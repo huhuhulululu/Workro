@@ -1,0 +1,915 @@
+"""Acceptance and boundary tests for workro.slots (Issue 309, part A)."""
+
+from __future__ import annotations
+
+import fcntl
+import inspect
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+import unittest
+from unittest.mock import patch
+from typing import Any, Dict, List, Optional, Tuple
+
+from tests import config_test_dir
+from workro import host_reservations
+from workro import slots
+from workro.exec_local_support import default_runner
+from workro.slots import (
+    SlotCaps,
+    SlotError,
+    SlotRefused,
+    SlotSnapshot,
+    capacity_dir,
+    load_caps,
+    slot_path,
+    snapshot,
+    take,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+
+
+def _subproc_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    parts = [str(_SRC_DIR)]
+    if existing:
+        parts.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _spawn_holder(
+    cfg_dir: Path,
+    *,
+    key: str,
+    placement: str,
+    lane: str,
+    plane: Optional[str] = None,
+    caps: Optional[SlotCaps] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+    use_env_config: bool = False,
+) -> subprocess.Popen[str]:
+    """Spawn a real child process that takes a slot, reports JSON on stdout, and waits on stdin."""
+    payload = {
+        "cfg": None if use_env_config else str(cfg_dir),
+        "key": key,
+        "placement": placement,
+        "lane": lane,
+        "plane": plane,
+        "caps": None if caps is None else {
+            "total": caps.total,
+            "placement": dict(caps.placement),
+            "lane": dict(caps.lane),
+            "plane": dict(caps.plane),
+        },
+    }
+    script = (
+        "import json, sys\n"
+        "from workro import slots\n"
+        "p = json.loads(sys.argv[1])\n"
+        "caps = None if p['caps'] is None else slots.SlotCaps(**p['caps'])\n"
+        "try:\n"
+        "    with slots.take(p['key'], placement=p['placement'], lane=p['lane'], "
+        "plane=p['plane'], caps=caps, config_dir=p['cfg']) as slot:\n"
+        "        print(json.dumps({'status': 'taken', 'path': str(slot.path), 'fd': slot.fd}), flush=True)\n"
+        "        sys.stdin.readline()\n"
+        "except slots.SlotRefused as exc:\n"
+        "    print(json.dumps({'status': 'refused', 'code': exc.code, 'cap_kind': exc.cap_kind, "
+        "'cap_target': exc.cap_target, 'cap': exc.cap, 'current': exc.current, 'message': str(exc)}), flush=True)\n"
+    )
+    env = _subproc_env(extra_env)
+    if use_env_config:
+        env["WORKRO_CONFIG_DIR"] = str(cfg_dir)
+    return subprocess.Popen(
+        [sys.executable, "-B", "-c", script, json.dumps(payload)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+
+
+def _read_json_line(proc: subprocess.Popen[str]) -> Dict[str, Any]:
+    assert proc.stdout is not None
+    line = proc.stdout.readline()
+    if not line:
+        err = proc.stderr.read() if proc.stderr is not None else ""
+        raise AssertionError(f"subprocess exited without output (rc={proc.poll()}): {err!r}")
+    return json.loads(line)
+
+
+def _cleanup_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        try:
+            os.kill(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _run_concurrent_takers(
+    cfg_dir: Path,
+    specs: List[Dict[str, Any]],
+    *,
+    while_held: Optional[Any] = None,
+) -> Tuple[List[Dict[str, Any]], SlotSnapshot]:
+    """Race N separate processes into slots.take() and snapshot while winners still hold locks."""
+    script = (
+        "import json, sys\n"
+        "from workro import slots\n"
+        "p = json.loads(sys.argv[1])\n"
+        "caps = slots.SlotCaps(**p['caps'])\n"
+        "print('ready', flush=True)\n"
+        "if sys.stdin.readline().strip() != 'go':\n"
+        "    sys.exit(2)\n"
+        "try:\n"
+        "    with slots.take(p['key'], placement=p['placement'], lane=p['lane'], "
+        "plane=p['plane'], caps=caps, config_dir=p['cfg']) as slot:\n"
+        "        print(json.dumps({'status': 'taken', 'key': p['key']}), flush=True)\n"
+        "        sys.stdin.readline()\n"
+        "except slots.SlotRefused as exc:\n"
+        "    print(json.dumps({'status': 'refused', 'key': p['key'], 'code': exc.code, "
+        "'cap_kind': exc.cap_kind, 'cap_target': exc.cap_target, 'cap': exc.cap, "
+        "'current': exc.current, 'message': str(exc)}), flush=True)\n"
+    )
+    env = _subproc_env()
+    procs: List[subprocess.Popen[str]] = []
+    try:
+        for spec in specs:
+            payload = dict(spec, cfg=str(cfg_dir))
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, json.dumps(payload)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            procs.append(proc)
+
+        for proc in procs:
+            assert proc.stdout is not None
+            ready = proc.stdout.readline().strip()
+            if ready != "ready":
+                err = proc.stderr.read() if proc.stderr is not None else ""
+                raise AssertionError(f"worker failed to start: {ready!r} stderr={err!r}")
+
+        for proc in procs:
+            assert proc.stdin is not None
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+
+        results = [_read_json_line(proc) for proc in procs]
+        live_snap = snapshot(config_dir=cfg_dir)
+        if while_held is not None:
+            while_held(live_snap)
+
+        for proc, res in zip(procs, results):
+            if res["status"] == "taken" and proc.stdin is not None:
+                proc.stdin.write("release\n")
+                proc.stdin.flush()
+
+        for proc in procs:
+            proc.wait(timeout=5.0)
+        return results, live_snap
+    finally:
+        for proc in procs:
+            _cleanup_proc(proc)
+
+
+class TestSlotsAcceptance(unittest.TestCase):
+    """Acceptance criteria A1-A6 and invariants 1-4 for workro.slots."""
+
+    def test_a1_child_holder_stays_counted_without_timeout(self) -> None:
+        # No timeout, TTL, expiry, deadline, heartbeat, PID, or state_dir parameters on the slot API.
+        forbidden_fragments = ("timeout", "ttl", "expire", "deadline", "heartbeat", "pid", "now", "state_dir")
+        for fn in (take, snapshot, load_caps, capacity_dir, slot_path, slots.Slot.__init__):
+            params = list(inspect.signature(fn).parameters)
+            for name in params:
+                low = name.lower()
+                for bad in forbidden_fragments:
+                    self.assertNotIn(bad, low, f"{fn.__qualname__} unexpectedly exposes parameter {name!r}")
+
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=2, plane={"local": 2})
+
+            child: Optional[subprocess.Popen[str]] = None
+            grandchild_pid: Optional[int] = None
+            try:
+                # 1. Direct pass_fds handoff via Popen: parent exits take context while child lives.
+                with take(
+                    "task-a1:n1:1:f1",
+                    placement="local",
+                    lane="local_orca_worker",
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                ) as slot:
+                    # Global host lock must NOT be held while the slot is held.
+                    lock_fd = os.open(host_reservations.lock_path(cfg), os.O_RDWR)
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(lock_fd)
+
+                    child = subprocess.Popen(
+                        [sys.executable, "-B", "-c", "import sys, time; print('up', flush=True); time.sleep(30)"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        pass_fds=slot.pass_fds,
+                    )
+                    assert child.stdout is not None
+                    self.assertEqual(child.stdout.readline().strip(), "up")
+
+                # Parent FD is closed, child still lives -> stays counted across a real sleep.
+                time.sleep(0.35)
+                snap = snapshot(config_dir=cfg)
+                self.assertEqual(snap.total, 1)
+                self.assertEqual(snap.placement, {"local": 1})
+                self.assertEqual(snap.lane, {"local_orca_worker": 1})
+                self.assertEqual(snap.plane, {"local": 1})
+                self.assertEqual(snap.keys, frozenset({"task-a1:n1:1:f1"}))
+
+                # 2. Handoff via exec_local_support.default_runner(pass_fds=...) to a surviving grandchild.
+                launcher_code = (
+                    "import os, subprocess, sys\n"
+                    "fd = int(sys.argv[1])\n"
+                    "p = subprocess.Popen("
+                    "[sys.executable, '-B', '-c', 'import time; time.sleep(30)'], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+                    "pass_fds=(fd,), start_new_session=True)\n"
+                    "print(p.pid, flush=True)\n"
+                )
+                with take(
+                    "task-a1:n2:1:f1",
+                    placement="local",
+                    lane="local_audit",
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                ) as slot2:
+                    res = default_runner(
+                        [sys.executable, "-B", "-c", launcher_code, str(slot2.fd)],
+                        pass_fds=slot2.pass_fds,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    grandchild_pid = int(res.stdout.strip())
+
+                time.sleep(0.25)
+                snap2 = snapshot(config_dir=cfg)
+                self.assertEqual(snap2.total, 2)
+                self.assertEqual(snap2.lane, {"local_audit": 1, "local_orca_worker": 1})
+                self.assertEqual(snap2.keys, frozenset({"task-a1:n1:1:f1", "task-a1:n2:1:f1"}))
+            finally:
+                if child is not None:
+                    _cleanup_proc(child)
+                if grandchild_pid is not None:
+                    try:
+                        os.kill(grandchild_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(grandchild_pid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.02)
+
+            # Once both holders are dead, snapshot drops immediately to zero.
+            self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+
+    def test_a2_sigkill_holder_retake_counts_once_and_live_duplicate_refused(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=4, placement={"remote-a": 4}, lane={"lane-r1": 4}, plane={"remote": 4})
+            key = "task-a2:node-1:1:f7"
+
+            proc1 = _spawn_holder(cfg, key=key, placement="remote-a", lane="lane-r1", plane="remote", caps=caps)
+            proc2: Optional[subprocess.Popen[str]] = None
+            proc3: Optional[subprocess.Popen[str]] = None
+            try:
+                r1 = _read_json_line(proc1)
+                self.assertEqual(r1["status"], "taken", r1)
+                self.assertEqual(snapshot(config_dir=cfg).total, 1)
+
+                # While original holder lives, duplicate take for the same key is refused.
+                with self.assertRaises(SlotRefused) as dup1:
+                    take(key, placement="remote-a", lane="lane-r1", plane="remote", caps=caps, config_dir=cfg)
+                self.assertEqual(dup1.exception.code, "slot_already_held")
+                self.assertEqual(snapshot(config_dir=cfg).total, 1)
+
+                # Kill original holder with SIGKILL.
+                os.kill(proc1.pid, signal.SIGKILL)
+                proc1.wait(timeout=5.0)
+                self.assertEqual(snapshot(config_dir=cfg).total, 0)
+
+                # Re-take same fenced key in a new process -> succeeds and counts exactly once.
+                proc2 = _spawn_holder(cfg, key=key, placement="remote-a", lane="lane-r1", plane="remote", caps=caps)
+                r2 = _read_json_line(proc2)
+                self.assertEqual(r2["status"], "taken", r2)
+                snap = snapshot(config_dir=cfg)
+                self.assertEqual(snap.total, 1)
+                self.assertEqual(snap.placement, {"remote-a": 1})
+                self.assertEqual(snap.lane, {"lane-r1": 1})
+                self.assertEqual(snap.plane, {"remote": 1})
+                self.assertEqual(snap.keys, frozenset({key}))
+
+                # Second re-take while proc2 lives is refused (both in-process and cross-process).
+                with self.assertRaises(SlotRefused) as dup2:
+                    take(key, placement="remote-a", lane="lane-r1", plane="remote", caps=caps, config_dir=cfg)
+                self.assertEqual(dup2.exception.code, "slot_already_held")
+
+                proc3 = _spawn_holder(cfg, key=key, placement="remote-a", lane="lane-r1", plane="remote", caps=caps)
+                r3 = _read_json_line(proc3)
+                self.assertEqual(r3["status"], "refused", r3)
+                self.assertEqual(r3["code"], "slot_already_held")
+                proc3.wait(timeout=5.0)
+
+                self.assertEqual(snapshot(config_dir=cfg).total, 1)
+            finally:
+                _cleanup_proc(proc1)
+                if proc2 is not None:
+                    _cleanup_proc(proc2)
+                if proc3 is not None:
+                    _cleanup_proc(proc3)
+
+            self.assertEqual(snapshot(config_dir=cfg).total, 0)
+
+    def test_a3_exception_and_sigkill_before_launch_leave_snapshot_unchanged(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=2, plane={"local": 2})
+
+            # Hold one baseline slot so we prove snapshot returns to the exact prior state.
+            with take(
+                "task-a3:baseline:1:f1",
+                placement="local",
+                lane="local_orca_worker",
+                plane="local",
+                caps=caps,
+                config_dir=cfg,
+            ):
+                before = snapshot(config_dir=cfg)
+                self.assertEqual(before.total, 1)
+
+                # 1. Exception inside take context after lock is acquired.
+                exc_key = "task-a3:exc:1:f1"
+                with self.assertRaisesRegex(RuntimeError, "boom before launch"):
+                    with take(
+                        exc_key,
+                        placement="local",
+                        lane="local_audit",
+                        plane="local",
+                        caps=caps,
+                        config_dir=cfg,
+                    ):
+                        self.assertEqual(snapshot(config_dir=cfg).total, 2)
+                        raise RuntimeError("boom before launch")
+
+                self.assertEqual(snapshot(config_dir=cfg), before)
+                # Later take for the same key is not blocked.
+                with take(
+                    exc_key,
+                    placement="local",
+                    lane="local_audit",
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                ):
+                    self.assertEqual(snapshot(config_dir=cfg).total, 2)
+                self.assertEqual(snapshot(config_dir=cfg), before)
+
+                # 2. SIGKILL of taker process after lock is taken, before launch boundary.
+                kill_key = "task-a3:killed:1:f1"
+                taker = _spawn_holder(
+                    cfg,
+                    key=kill_key,
+                    placement="local",
+                    lane="local_audit",
+                    plane="local",
+                    caps=caps,
+                )
+                try:
+                    taken = _read_json_line(taker)
+                    self.assertEqual(taken["status"], "taken", taken)
+                    self.assertEqual(snapshot(config_dir=cfg).total, 2)
+                    os.kill(taker.pid, signal.SIGKILL)
+                    taker.wait(timeout=5.0)
+                finally:
+                    _cleanup_proc(taker)
+
+                self.assertEqual(snapshot(config_dir=cfg), before)
+                with take(
+                    kill_key,
+                    placement="local",
+                    lane="local_audit",
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                ):
+                    self.assertEqual(snapshot(config_dir=cfg).total, 2)
+                self.assertEqual(snapshot(config_dir=cfg), before)
+
+    def test_a4_killed_waiting_dispatcher_leaves_nothing_blocking_or_counted(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=1, placement={"local": 1}, lane={"local_orca_worker": 1}, plane={"local": 1})
+            old_key = "task-a4:waiter:1:f1"
+
+            dispatcher = _spawn_holder(
+                cfg,
+                key=old_key,
+                placement="local",
+                lane="local_orca_worker",
+                plane="local",
+                caps=caps,
+            )
+            try:
+                info = _read_json_line(dispatcher)
+                self.assertEqual(info["status"], "taken", info)
+                stale_file = Path(info["path"])
+                self.assertTrue(stale_file.is_file())
+
+                # While dispatcher waits, cap=1 refuses another taker.
+                with self.assertRaises(SlotRefused) as blocked:
+                    take(
+                        "task-a4:next:1:f1",
+                        placement="local",
+                        lane="local_orca_worker",
+                        plane="local",
+                        caps=caps,
+                        config_dir=cfg,
+                    )
+                self.assertEqual(blocked.exception.code, "total_cap_reached")
+
+                # Kill the waiting dispatcher with SIGKILL.
+                os.kill(dispatcher.pid, signal.SIGKILL)
+                dispatcher.wait(timeout=5.0)
+            finally:
+                _cleanup_proc(dispatcher)
+
+            # Snapshot immediately stops counting the killed dispatcher's slot.
+            self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+
+            # A new take with a different key succeeds and removes the dead dispatcher's stale file.
+            with take(
+                "task-a4:next:1:f1",
+                placement="local",
+                lane="local_orca_worker",
+                plane="local",
+                caps=caps,
+                config_dir=cfg,
+            ):
+                self.assertFalse(stale_file.exists())
+                snap = snapshot(config_dir=cfg)
+                self.assertEqual(snap.total, 1)
+                self.assertEqual(snap.keys, frozenset({"task-a4:next:1:f1"}))
+
+            # Re-taking the old key also succeeds cleanly.
+            with take(
+                old_key,
+                placement="local",
+                lane="local_orca_worker",
+                plane="local",
+                caps=caps,
+                config_dir=cfg,
+            ):
+                self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({old_key}))
+
+    def test_a5_concurrent_caps_total_placement_lane_plane(self) -> None:
+        # 1. Total cap = N (N=3, 4 concurrent processes across distinct placements/lanes/planes).
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = {"total": 3, "placement": {}, "lane": {}, "plane": {}}
+            specs = [
+                {"key": f"task-a5-tot:{i}:1:f1", "placement": f"place-{i}", "lane": f"lane-{i}", "plane": f"plane-{i}", "caps": caps}
+                for i in range(4)
+            ]
+            results, live_snap = _run_concurrent_takers(cfg, specs)
+            taken = [r for r in results if r["status"] == "taken"]
+            refused = [r for r in results if r["status"] == "refused"]
+            self.assertEqual(len(taken), 3, results)
+            self.assertEqual(len(refused), 1, results)
+            self.assertEqual(live_snap.total, 3)
+            self.assertEqual(refused[0]["code"], "total_cap_reached")
+            self.assertEqual(refused[0]["cap_kind"], "total")
+            self.assertEqual(refused[0]["cap"], 3)
+            self.assertIn("total", refused[0]["message"])
+
+        # 2. Placement cap = N (N=2, 3 concurrent processes on one placement, higher total/plane/lane caps).
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = {"total": 10, "placement": {"remote-a": 2}, "lane": {}, "plane": {"remote": 10}}
+            specs = [
+                {"key": f"task-a5-pl:{i}:1:f1", "placement": "remote-a", "lane": f"lane-r-{i}", "plane": "remote", "caps": caps}
+                for i in range(3)
+            ]
+
+            def _check_other_placement(_snap: SlotSnapshot) -> None:
+                with take(
+                    "task-a5-pl:other:1:f1",
+                    placement="remote-b",
+                    lane="lane-other",
+                    plane="remote",
+                    caps=SlotCaps(**caps),
+                    config_dir=cfg,
+                ):
+                    self.assertEqual(snapshot(config_dir=cfg).placement, {"remote-a": 2, "remote-b": 1})
+
+            results, live_snap = _run_concurrent_takers(cfg, specs, while_held=_check_other_placement)
+            taken = [r for r in results if r["status"] == "taken"]
+            refused = [r for r in results if r["status"] == "refused"]
+            self.assertEqual(len(taken), 2, results)
+            self.assertEqual(len(refused), 1, results)
+            self.assertEqual(live_snap.total, 2)
+            self.assertEqual(live_snap.placement, {"remote-a": 2})
+            self.assertEqual(refused[0]["code"], "placement_cap_reached")
+            self.assertEqual(refused[0]["cap_kind"], "placement")
+            self.assertEqual(refused[0]["cap_target"], "remote-a")
+            self.assertEqual(refused[0]["cap"], 2)
+            self.assertIn("placement", refused[0]["message"])
+            self.assertIn("remote-a", refused[0]["message"])
+
+        # 3. Lane cap = N (N=2, 3 concurrent processes on one lane, higher total/plane/placement caps).
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = {"total": 10, "placement": {"remote-a": 10}, "lane": {"lane-alpha": 2}, "plane": {"remote": 10}}
+            specs = [
+                {"key": f"task-a5-ln:{i}:1:f1", "placement": "remote-a", "lane": "lane-alpha", "plane": "remote", "caps": caps}
+                for i in range(3)
+            ]
+
+            def _check_other_lane(_snap: SlotSnapshot) -> None:
+                with take(
+                    "task-a5-ln:other:1:f1",
+                    placement="remote-a",
+                    lane="lane-beta",
+                    plane="remote",
+                    caps=SlotCaps(**caps),
+                    config_dir=cfg,
+                ):
+                    self.assertEqual(snapshot(config_dir=cfg).lane, {"lane-alpha": 2, "lane-beta": 1})
+
+            results, live_snap = _run_concurrent_takers(cfg, specs, while_held=_check_other_lane)
+            taken = [r for r in results if r["status"] == "taken"]
+            refused = [r for r in results if r["status"] == "refused"]
+            self.assertEqual(len(taken), 2, results)
+            self.assertEqual(len(refused), 1, results)
+            self.assertEqual(live_snap.total, 2)
+            self.assertEqual(live_snap.lane, {"lane-alpha": 2})
+            self.assertEqual(refused[0]["code"], "lane_cap_reached")
+            self.assertEqual(refused[0]["cap_kind"], "lane")
+            self.assertEqual(refused[0]["cap_target"], "lane-alpha")
+            self.assertEqual(refused[0]["cap"], 2)
+            self.assertIn("lane", refused[0]["message"])
+            self.assertIn("lane-alpha", refused[0]["message"])
+
+        # 4. Plane cap = N (N=2, 3 concurrent processes across distinct placements/lanes on one plane).
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = {"total": 10, "placement": {}, "lane": {}, "plane": {"cloud": 2}}
+            specs = [
+                {"key": f"task-a5-pn:{i}:1:f1", "placement": f"cloud-p{i}", "lane": f"cloud-l{i}", "plane": "cloud", "caps": caps}
+                for i in range(3)
+            ]
+
+            def _check_other_plane(_snap: SlotSnapshot) -> None:
+                with take(
+                    "task-a5-pn:other:1:f1",
+                    placement="vm-p0",
+                    lane="vm-l0",
+                    plane="vm",
+                    caps=SlotCaps(**caps),
+                    config_dir=cfg,
+                ):
+                    self.assertEqual(snapshot(config_dir=cfg).plane, {"cloud": 2, "vm": 1})
+
+            results, live_snap = _run_concurrent_takers(cfg, specs, while_held=_check_other_plane)
+            taken = [r for r in results if r["status"] == "taken"]
+            refused = [r for r in results if r["status"] == "refused"]
+            self.assertEqual(len(taken), 2, results)
+            self.assertEqual(len(refused), 1, results)
+            self.assertEqual(live_snap.total, 2)
+            self.assertEqual(live_snap.plane, {"cloud": 2})
+            self.assertEqual(refused[0]["code"], "plane_cap_reached")
+            self.assertEqual(refused[0]["cap_kind"], "plane")
+            self.assertEqual(refused[0]["cap_target"], "cloud")
+            self.assertEqual(refused[0]["cap"], 2)
+            self.assertIn("plane", refused[0]["message"])
+            self.assertIn("cloud", refused[0]["message"])
+
+    def test_a6_stale_slot_file_uncounted_and_does_not_block_take(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cap_dir = capacity_dir(cfg)
+            cap_dir.mkdir(parents=True)
+
+            target_key = "task-a6:node-1:1:f1"
+            other_key = "task-a6:node-2:1:f1"
+
+            stale_same = slot_path(target_key, config_dir=cfg)
+            stale_same.write_text(
+                json.dumps({"key": target_key, "placement": "local", "lane": "local_orca_worker", "plane": "local"}) + "\n",
+                encoding="utf-8",
+            )
+            stale_other = slot_path(other_key, config_dir=cfg)
+            stale_other.write_text(
+                json.dumps({"key": other_key, "placement": "local", "lane": "local_orca_worker", "plane": "local"}) + "\n",
+                encoding="utf-8",
+            )
+            stale_corrupt = cap_dir / "corrupt-stale.slot"
+            stale_corrupt.write_text("{truncated", encoding="utf-8")
+
+            # Stale files with no lock holder must not be counted, and snapshot does not sweep them.
+            self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+            self.assertTrue(stale_same.exists())
+            self.assertTrue(stale_other.exists())
+            self.assertTrue(stale_corrupt.exists())
+
+            # Taking with cap=1 for the exact same key succeeds and prunes stale unlocked files.
+            with take(
+                target_key,
+                placement="local",
+                lane="local_orca_worker",
+                plane="local",
+                caps=SlotCaps(total=1, placement={"local": 1}, lane={"local_orca_worker": 1}, plane={"local": 1}),
+                config_dir=cfg,
+            ):
+                self.assertFalse(stale_other.exists())
+                self.assertFalse(stale_corrupt.exists())
+                snap = snapshot(config_dir=cfg)
+                self.assertEqual(snap.total, 1)
+                self.assertEqual(snap.keys, frozenset({target_key}))
+
+
+class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
+    """Cross-run sharing, limits.json caps, resumed run re-take, and fail-closed checks."""
+
+    def test_shared_capacity_dir_independent_of_state_dir(self) -> None:
+        with config_test_dir() as td:
+            root = Path(td)
+            cfg = root / "cfg"
+            cfg.mkdir()
+            state_a = root / "state-run-a"
+            state_b = root / "state-run-b"
+            state_a.mkdir()
+            state_b.mkdir()
+            caps = SlotCaps(total=1, plane={"local": 1})
+
+            p1 = _spawn_holder(
+                cfg,
+                key="run-a:n1:1:f1",
+                placement="local",
+                lane="local_orca_worker",
+                plane="local",
+                caps=caps,
+                extra_env={"WORKRO_STATE_DIR": str(state_a)},
+                use_env_config=True,
+            )
+            p2: Optional[subprocess.Popen[str]] = None
+            try:
+                r1 = _read_json_line(p1)
+                self.assertEqual(r1["status"], "taken", r1)
+                self.assertEqual(Path(r1["path"]).parent, capacity_dir(cfg))
+
+                # Second run with a completely different WORKRO_STATE_DIR shares the same cap.
+                p2 = _spawn_holder(
+                    cfg,
+                    key="run-b:n1:1:f1",
+                    placement="local",
+                    lane="local_orca_worker",
+                    plane="local",
+                    caps=caps,
+                    extra_env={"WORKRO_STATE_DIR": str(state_b)},
+                    use_env_config=True,
+                )
+                r2 = _read_json_line(p2)
+                self.assertEqual(r2["status"], "refused", r2)
+                self.assertEqual(r2["code"], "total_cap_reached")
+                p2.wait(timeout=5.0)
+                self.assertEqual(list(state_a.iterdir()), [])
+                self.assertEqual(list(state_b.iterdir()), [])
+            finally:
+                _cleanup_proc(p1)
+                if p2 is not None:
+                    _cleanup_proc(p2)
+
+    def test_resumed_run_retakes_multiple_inflight_dispatches_once_each(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=2, plane={"remote": 2})
+
+            p1 = _spawn_holder(cfg, key="resume:n1:1:f1", placement="remote-a", lane="lane-r1", plane="remote", caps=caps)
+            p2 = _spawn_holder(cfg, key="resume:n2:1:f1", placement="remote-a", lane="lane-r2", plane="remote", caps=caps)
+            try:
+                self.assertEqual(_read_json_line(p1)["status"], "taken")
+                self.assertEqual(_read_json_line(p2)["status"], "taken")
+                self.assertEqual(snapshot(config_dir=cfg).total, 2)
+                os.kill(p1.pid, signal.SIGKILL)
+                os.kill(p2.pid, signal.SIGKILL)
+                p1.wait(timeout=5.0)
+                p2.wait(timeout=5.0)
+            finally:
+                _cleanup_proc(p1)
+                _cleanup_proc(p2)
+
+            # Resumed run re-takes both in-flight keys; each counts once.
+            with take("resume:n1:1:f1", placement="remote-a", lane="lane-r1", plane="remote", caps=caps, config_dir=cfg):
+                with take("resume:n2:1:f1", placement="remote-a", lane="lane-r2", plane="remote", caps=caps, config_dir=cfg):
+                    snap = snapshot(config_dir=cfg)
+                    self.assertEqual(snap.total, 2)
+                    self.assertEqual(snap.placement, {"remote-a": 2})
+                    self.assertEqual(snap.lane, {"lane-r1": 1, "lane-r2": 1})
+                    self.assertEqual(snap.plane, {"remote": 2})
+                    self.assertEqual(
+                        snap.to_dict(),
+                        {
+                            "total": 2,
+                            "placement": {"remote-a": 2},
+                            "lane": {"lane-r1": 1, "lane-r2": 1},
+                            "plane": {"remote": 2},
+                        },
+                    )
+                    with self.assertRaises(SlotRefused) as dup:
+                        take("resume:n1:1:f1", placement="remote-a", lane="lane-r1", plane="remote", caps=caps, config_dir=cfg)
+                    self.assertEqual(dup.exception.code, "slot_already_held")
+
+    def test_limits_json_loading_and_plane_inference(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            (cfg / "limits.json").write_text(
+                json.dumps({
+                    "freshness_s": {"value": 600, "source": "synthetic"},
+                    "local_workers": {"value": [1, 2], "source": "synthetic"},
+                    "plane_caps": {"value": {"cloud": 2, "remote": 2, "vm": 1, "local": 2}},
+                    "max_inflight_dispatches": {"value": 3, "source": "synthetic"},
+                    "max_inflight_dispatches_by_placement": {"value": {"remote-a": 1}},
+                    "max_inflight_dispatches_by_lane": {"value": {"lane-zero": 0, "local_orca_worker": 2}},
+                }),
+                encoding="utf-8",
+            )
+            loaded = load_caps(config_dir=cfg)
+            self.assertEqual(loaded.total, 3)
+            self.assertEqual(loaded.placement, {"remote-a": 1})
+            self.assertEqual(loaded.lane, {"lane-zero": 0, "local_orca_worker": 2})
+            self.assertEqual(loaded.plane, {"cloud": 2, "remote": 2, "vm": 1, "local": 2})
+
+            # Plane inferred from placement when omitted; lane cap 0 refuses immediately.
+            with self.assertRaises(SlotRefused) as zero_lane:
+                take("lim:n0:1:f1", placement="local", lane="lane-zero", config_dir=cfg)
+            self.assertEqual(zero_lane.exception.code, "lane_cap_reached")
+            self.assertEqual(zero_lane.exception.cap_target, "lane-zero")
+
+            with take("lim:n1:1:f1", placement="remote-a", lane="lane-r1", config_dir=cfg) as slot1:
+                self.assertEqual(slot1.plane, "remote")
+                # Permissions check: capacity dir 0o700, slot file 0o600.
+                self.assertEqual(stat.S_IMODE(os.stat(capacity_dir(cfg)).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.stat(slot1.path).st_mode), 0o600)
+                with self.assertRaises(SlotRefused) as pl_ref:
+                    take("lim:n2:1:f1", placement="remote-a", lane="lane-r2", config_dir=cfg)
+                self.assertEqual(pl_ref.exception.code, "placement_cap_reached")
+
+            # Unknown plane fails closed when caps are loaded from limits.json.
+            with self.assertRaises(SlotError) as unk:
+                take("lim:n3:1:f1", placement="custom-zone", lane="lane-c", plane="custom", config_dir=cfg)
+            self.assertEqual(unk.exception.code, "plane_cap_unknown")
+
+    def test_fail_closed_on_symlinks_corrupt_locked_slot_and_bad_inputs(self) -> None:
+        with config_test_dir() as td:
+            root = Path(td)
+            cfg = root / "cfg"
+            cfg.mkdir()
+
+            # Non-existent config_dir returns empty snapshot without creating directories.
+            missing_cfg = root / "does-not-exist"
+            self.assertEqual(snapshot(config_dir=missing_cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+            self.assertFalse(missing_cfg.exists())
+
+            # Path traversal in config_dir fails closed.
+            with self.assertRaises(SlotError) as trav:
+                snapshot(config_dir=str(cfg / ".." / "cfg"))
+            self.assertEqual(trav.exception.code, "config_dir_invalid")
+
+            # Symlinked config_dir fails closed.
+            sym_cfg = root / "sym-cfg"
+            os.symlink(str(cfg), str(sym_cfg))
+            with self.assertRaises(SlotError) as sym_err:
+                snapshot(config_dir=sym_cfg)
+            self.assertEqual(sym_err.exception.code, "config_dir_invalid")
+
+            # Symlinked capacity_dir fails closed.
+            decoy_dir = root / "decoy-cap"
+            decoy_dir.mkdir()
+            os.symlink(str(decoy_dir), str(capacity_dir(cfg)))
+            with self.assertRaises(SlotError) as cap_sym:
+                snapshot(config_dir=cfg)
+            self.assertEqual(cap_sym.exception.code, "capacity_dir_invalid")
+            capacity_dir(cfg).unlink()
+
+            # Symlinked .slot entry inside capacity_dir fails closed.
+            cap_dir = capacity_dir(cfg)
+            cap_dir.mkdir()
+            decoy_file = root / "decoy.slot"
+            decoy_file.write_text("{}", encoding="utf-8")
+            os.symlink(str(decoy_file), str(cap_dir / "link.slot"))
+            with self.assertRaises(SlotError) as file_sym:
+                snapshot(config_dir=cfg)
+            self.assertEqual(file_sym.exception.code, "capacity_dir_invalid")
+            (cap_dir / "link.slot").unlink()
+
+            # Locked corrupt .slot file fails closed.
+            bad_path = cap_dir / "locked-corrupt.slot"
+            bad_fd = os.open(bad_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                os.write(bad_fd, b"{not-json")
+                fcntl.flock(bad_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(SlotError) as corrupt_err:
+                    snapshot(config_dir=cfg)
+                self.assertEqual(corrupt_err.exception.code, "slot_corrupt")
+            finally:
+                os.close(bad_fd)
+            bad_path.unlink()
+
+            # Invalid inputs and cap types fail closed.
+            with self.assertRaises(SlotError):
+                take("   ", placement="local", lane="l1", caps=SlotCaps(total=1), config_dir=cfg)
+            with self.assertRaises(SlotError):
+                take("k1", placement="local", lane="l1", caps=SlotCaps(total=-1), config_dir=cfg)
+            with self.assertRaises(SlotError):
+                take("k1", placement="local", lane="l1", caps=SlotCaps(total=True), config_dir=cfg)  # type: ignore[arg-type]
+            with self.assertRaises(SlotError) as both_err:
+                take("k1", placement="local", lane="l1", caps=SlotCaps(total=1), limits_path=cfg / "limits.json", config_dir=cfg)
+            self.assertEqual(both_err.exception.code, "invalid_slot_input")
+
+            # Slot.close() is idempotent and accessing fd / re-entering after close fails closed.
+            slot_obj = take("close-k1", placement="local", lane="l1", caps=SlotCaps(total=1), config_dir=cfg)
+            slot_obj.close()
+            slot_obj.close()
+            self.assertTrue(slot_obj.closed)
+            with self.assertRaises(SlotError) as closed_fd:
+                _ = slot_obj.fd
+            self.assertEqual(closed_fd.exception.code, "slot_closed")
+            with self.assertRaises(SlotError) as closed_enter:
+                with slot_obj:
+                    pass
+            self.assertEqual(closed_enter.exception.code, "slot_closed")
+
+            # WORKRO_CONFIG_DIR env resolution works when config_dir is omitted.
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg)}):
+                with take("env-k1", placement="local", lane="l1", caps=SlotCaps(total=1)):
+                    self.assertEqual(snapshot().total, 1)
+                self.assertEqual(snapshot().total, 0)
+
+    def test_reuses_host_reservations_host_lock(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            calls: List[Path] = []
+            real_lock = host_reservations._host_lock
+
+            def spy_lock(lock_cfg: Path, timeout_s: float):
+                calls.append(lock_cfg)
+                return real_lock(lock_cfg, timeout_s)
+
+            with patch.object(slots, "_host_lock", side_effect=spy_lock):
+                with take("spy:k1:1:f1", placement="local", lane="l1", caps=SlotCaps(total=1), config_dir=cfg):
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(snapshot(config_dir=cfg).total, 1)
+                    self.assertEqual(len(calls), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
