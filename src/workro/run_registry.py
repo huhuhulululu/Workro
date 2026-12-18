@@ -247,6 +247,70 @@ def _registry_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
         os.close(fd)
 
 
+def _pending_guard_path(cfg_dir: Path, guard_id: str) -> Path:
+    return cfg_dir / f".run-registry-pending-{guard_id}.lock"
+
+
+def _pending_guard_held(cfg_dir: Path, guard_id: Optional[str]) -> bool:
+    if guard_id is None:
+        return False
+    path = _pending_guard_path(cfg_dir, guard_id)
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RunRegistryError("invalid pending guard lock", code="run_registry_lock_invalid")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RunRegistryError("cannot check pending guard lock", code="run_registry_lock_invalid") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _cleanup_pending_guard(cfg_dir: Path, guard_id: Optional[str]) -> None:
+    if not guard_id:
+        return
+    try:
+        _pending_guard_held(cfg_dir, guard_id)
+    except RunRegistryError:
+        pass
+
+
+@contextmanager
+def pending_guard(config_dir: Optional[Union[str, Path]] = None) -> Iterator[str]:
+    """Hold an exclusive lock for the exact lifetime of a single dispatch invocation."""
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
+    guard_id = os.urandom(16).hex()
+    path = _pending_guard_path(cfg_dir, guard_id)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise RunRegistryError("cannot create pending guard lock", code="run_registry_lock_invalid") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RunRegistryError("cannot acquire pending guard lock", code="run_registry_lock_invalid") from exc
+        yield guard_id
+    finally:
+        os.close(fd)
+        try:
+            _pending_guard_held(cfg_dir, guard_id)
+        except RunRegistryError:
+            pass
+
+
 def _validate_run_entry(sd_key: Any, raw: Any) -> Dict[str, Any]:
     if not isinstance(sd_key, str) or not sd_key or not os.path.isabs(sd_key) or _CONTROL_CHAR_RE.search(sd_key) is not None:
         raise RunRegistryError("invalid state_dir key in run registry", code="run_registry_unreadable")
@@ -331,6 +395,16 @@ def _validate_pending_entry(pid_key: Any, raw: Any) -> Dict[str, Any]:
         if not _is_canonical_token(lane):
             raise RunRegistryError("invalid lane in pending entry", code="run_registry_unreadable")
         entry["lane"] = lane
+    guard_id = raw.get("guard_id")
+    if guard_id is not None:
+        if not isinstance(guard_id, str) or not _PENDING_ID_RE.fullmatch(guard_id):
+            raise RunRegistryError("invalid guard_id in pending entry", code="run_registry_unreadable")
+        entry["guard_id"] = guard_id
+    if "ledger_offset" in raw and raw["ledger_offset"] is not None:
+        ledger_offset = raw["ledger_offset"]
+        if not _is_strict_int(ledger_offset) or ledger_offset < 0:
+            raise RunRegistryError("invalid ledger_offset in pending entry", code="run_registry_unreadable")
+        entry["ledger_offset"] = ledger_offset
     return entry
 
 
@@ -452,7 +526,94 @@ def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
     return events
 
 
-def _reconcile_locked(doc: Mapping[str, Any], *, now: float) -> Tuple[Dict[str, Any], bool]:
+def _pending_event_matches_lane(pending_entry: Mapping[str, Any], ev: Mapping[str, Any]) -> bool:
+    p_lane = pending_entry.get("lane")
+    ev_lane = ev.get("lane")
+    return not (isinstance(p_lane, str) and isinstance(ev_lane, str) and p_lane != ev_lane)
+
+
+def _pending_ledger_outcome(
+    pending_entry: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+) -> Optional[str]:
+    """Classify definitive ledger evidence for a pending entry.
+
+    Returns ``"settled"`` on a terminal post-submit receipt, ``"submitted"`` on an
+    open ``submit`` or ``unknown_submitted``, ``"aborted"`` on pre-submit failure
+    evidence with no submit, or ``None`` when no definitive outcome exists yet.
+    """
+    node = pending_entry["node_id"]
+    attempt = pending_entry["attempt"]
+    fence = pending_entry["fence"]
+    offset = pending_entry.get("ledger_offset", 0)
+    tail = events[offset:] if _is_strict_int(offset) and offset > 0 else events
+    has_submitted = False
+    has_aborted = False
+    for ev in tail:
+        if ev.get("node") != node:
+            continue
+        etype = ev.get("type")
+        ev_attempt = ev.get("attempt")
+        ev_fence = ev.get("fence")
+        if etype == "claim":
+            if (
+                (ev.get("status") == "write_ahead" or ev.get("state") == "write_ahead")
+                and ev_attempt == attempt
+                and ev_fence == fence
+                and _pending_event_matches_lane(pending_entry, ev)
+            ):
+                has_aborted = False
+            continue
+        if etype == "submit":
+            if (
+                ev_attempt == attempt
+                and ev_fence == fence
+                and ev.get("status") == "submitted"
+                and ev.get("state") in (None, "submitted")
+            ):
+                has_submitted = True
+            continue
+        if etype == "unknown_submitted":
+            if ev_attempt in (None, attempt) and ev_fence in (None, fence):
+                has_submitted = True
+            continue
+        if etype == "receipt":
+            state = ev.get("state")
+            status = ev.get("status")
+            if state == "before_submit_point":
+                if (
+                    status in ("submit_not_started", "before_submit_point", "backpressure")
+                    and ev_attempt == attempt
+                    and ev_fence in (None, fence)
+                    and _pending_event_matches_lane(pending_entry, ev)
+                ):
+                    has_aborted = True
+            elif status not in ("before_submit_point", "backpressure"):
+                if ev_attempt == attempt and ev_fence == fence:
+                    return "settled"
+            continue
+        if etype == "dispatch_failed":
+            if (
+                ev.get("status") == "pre_submit_failure"
+                and ev_attempt == attempt
+                and ev_fence == fence
+                and _pending_event_matches_lane(pending_entry, ev)
+            ):
+                has_aborted = True
+    if has_submitted:
+        return "submitted"
+    if has_aborted:
+        return "aborted"
+    return None
+
+
+def _reconcile_locked(
+    doc: Mapping[str, Any],
+    *,
+    now: float,
+    cfg_dir: Optional[Path] = None,
+    ledger_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Tuple[Dict[str, Any], bool]:
     live_runs: Dict[str, Dict[str, Any]] = {}
     dirty = False
     for sd, entry in doc["runs"].items():
@@ -461,9 +622,27 @@ def _reconcile_locked(doc: Mapping[str, Any], *, now: float) -> Tuple[Dict[str, 
             continue
         live_runs[sd] = dict(entry)
 
+    cache = ledger_cache if ledger_cache is not None else {}
     live_pending: Dict[str, Dict[str, Any]] = {}
     for pid_key, entry in doc["pending"].items():
-        if not os.path.isdir(entry["state_dir"]) or is_pid_dead(entry["dispatcher_pid"]):
+        p_sd = entry["state_dir"]
+        guard_id = entry.get("guard_id")
+        if not os.path.isdir(p_sd) or is_pid_dead(entry["dispatcher_pid"]):
+            if cfg_dir is not None:
+                _cleanup_pending_guard(cfg_dir, guard_id)
+            dirty = True
+            continue
+        if cfg_dir is not None and guard_id is not None and not _pending_guard_held(cfg_dir, guard_id):
+            dirty = True
+            continue
+        p_events = cache.get(p_sd)
+        if p_events is None:
+            p_events = _read_ledger_events_readonly(p_sd)
+            cache[p_sd] = p_events
+        outcome = _pending_ledger_outcome(entry, p_events)
+        if outcome in ("aborted", "settled") or (outcome == "submitted" and p_sd in live_runs):
+            if cfg_dir is not None:
+                _cleanup_pending_guard(cfg_dir, guard_id)
             dirty = True
             continue
         live_pending[pid_key] = dict(entry)
@@ -481,32 +660,11 @@ def _normalize_placement(raw: Any) -> Optional[str]:
 
 
 def _pending_already_in_ledger(pending_entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
-    node = pending_entry["node_id"]
-    attempt = pending_entry["attempt"]
-    fence = pending_entry["fence"]
-    for ev in events:
-        if ev.get("node") != node or ev.get("attempt") != attempt or ev.get("fence") != fence:
-            continue
-        etype = ev.get("type")
-        if etype == "submit" and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
-            return True
-        if etype == "unknown_submitted":
-            return True
-        if etype == "receipt" and ev.get("state") != "before_submit_point" and ev.get("status") not in ("before_submit_point", "backpressure"):
-            return True
-    return False
+    return _pending_ledger_outcome(pending_entry, events) is not None
 
 
 def _pending_settled_in_ledger(pending_entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> bool:
-    node = pending_entry["node_id"]
-    attempt = pending_entry["attempt"]
-    fence = pending_entry["fence"]
-    for ev in events:
-        if ev.get("node") != node or ev.get("attempt") != attempt or ev.get("fence") != fence:
-            continue
-        if ev.get("type") == "receipt" and ev.get("state") != "before_submit_point" and ev.get("status") not in ("before_submit_point", "backpressure"):
-            return True
-    return False
+    return _pending_ledger_outcome(pending_entry, events) in ("aborted", "settled")
 
 
 def _compute_combined_totals_locked(
@@ -516,12 +674,14 @@ def _compute_combined_totals_locked(
     *,
     norm_self: Optional[str],
     exclude_pending_id: Optional[str],
+    ledger_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Tuple[int, Dict[str, int], Dict[str, int]]:
     cur_total, cur_placements, cur_lanes = totals_fn(events)
     total = cur_total
     placements = dict(cur_placements)
     lanes = dict(cur_lanes)
 
+    cache = ledger_cache if ledger_cache is not None else {}
     events_by_dir: Dict[str, Sequence[Mapping[str, Any]]] = {}
     if norm_self is not None:
         events_by_dir[norm_self] = events
@@ -532,7 +692,10 @@ def _compute_combined_totals_locked(
     for sd in doc["runs"]:
         if norm_self is not None and sd == norm_self:
             continue
-        peer_events = _read_ledger_events_readonly(sd)
+        peer_events = cache.get(sd)
+        if peer_events is None:
+            peer_events = _read_ledger_events_readonly(sd)
+            cache[sd] = peer_events
         if (
             not skipped_self
             and events_list is not None
@@ -550,7 +713,6 @@ def _compute_combined_totals_locked(
         for k, v in pln.items():
             lanes[k] = lanes.get(k, 0) + v
 
-    extra_events_by_dir: Dict[str, Sequence[Mapping[str, Any]]] = {}
     for pid_key, p in doc["pending"].items():
         if exclude_pending_id is not None and pid_key == exclude_pending_id:
             continue
@@ -559,10 +721,10 @@ def _compute_combined_totals_locked(
             if _pending_already_in_ledger(p, events_by_dir[p_sd]):
                 continue
         else:
-            p_events = extra_events_by_dir.get(p_sd)
+            p_events = cache.get(p_sd)
             if p_events is None:
                 p_events = _read_ledger_events_readonly(p_sd)
-                extra_events_by_dir[p_sd] = p_events
+                cache[p_sd] = p_events
             if _pending_settled_in_ledger(p, p_events):
                 continue
         total += 1
@@ -602,7 +764,7 @@ def register_run(
 
     with _registry_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        reconciled, _ = _reconcile_locked(doc, now=ts)
+        reconciled, _ = _reconcile_locked(doc, now=ts, cfg_dir=cfg_dir)
         prior = reconciled["runs"].get(norm_sd)
         entry: Dict[str, Any] = {
             "state_dir": norm_sd,
@@ -630,7 +792,7 @@ def list_live_runs(
         return {}
     with _registry_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        reconciled, dirty = _reconcile_locked(doc, now=ts)
+        reconciled, dirty = _reconcile_locked(doc, now=ts, cfg_dir=cfg_dir)
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
         return {k: dict(v) for k, v in reconciled["runs"].items()}
@@ -655,7 +817,8 @@ def shared_inflight_totals(
     norm_self = _normalize_state_dir(state_dir) if state_dir is not None else None
     with _registry_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        reconciled, dirty = _reconcile_locked(doc, now=ts)
+        ledger_cache: Dict[str, List[Dict[str, Any]]] = {}
+        reconciled, dirty = _reconcile_locked(doc, now=ts, cfg_dir=cfg_dir, ledger_cache=ledger_cache)
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
         return _compute_combined_totals_locked(
@@ -664,6 +827,7 @@ def shared_inflight_totals(
             totals_fn,
             norm_self=norm_self,
             exclude_pending_id=exclude_pending_id,
+            ledger_cache=ledger_cache,
         )
 
 
@@ -684,6 +848,7 @@ def admit_dispatch(
     ttl_s: Optional[float] = None,
     pending_ttl_s: Optional[float] = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    guard_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Atomically register ``state_dir``, check shared caps, and reserve a pending dispatch intent."""
     if (
@@ -694,6 +859,7 @@ def admit_dispatch(
         or attempt < 1
         or not _is_strict_int(fence)
         or fence < 1
+        or (guard_id is not None and (not isinstance(guard_id, str) or not _PENDING_ID_RE.fullmatch(guard_id)))
     ):
         raise RunRegistryError("invalid dispatch admission input", code="invalid_run_registry_input")
     ts = _resolve_now(now)
@@ -710,7 +876,8 @@ def admit_dispatch(
 
     with _registry_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        reconciled, _ = _reconcile_locked(doc, now=ts)
+        ledger_cache: Dict[str, List[Dict[str, Any]]] = {}
+        reconciled, _ = _reconcile_locked(doc, now=ts, cfg_dir=cfg_dir, ledger_cache=ledger_cache)
         prior = reconciled["runs"].get(norm_sd)
         reconciled["runs"][norm_sd] = {
             "state_dir": norm_sd,
@@ -725,10 +892,14 @@ def admit_dispatch(
             totals_fn,
             norm_self=norm_sd,
             exclude_pending_id=None,
+            ledger_cache=ledger_cache,
         )
         if cap_exceeded_fn(total, placements, lanes):
             _atomic_write_registry_locked(cfg_dir, reconciled)
             return False, None
+        self_disk_events = ledger_cache.get(norm_sd)
+        if self_disk_events is None:
+            self_disk_events = _read_ledger_events_readonly(norm_sd)
         pending_id = os.urandom(16).hex()
         pending_entry: Dict[str, Any] = {
             "pending_id": pending_id,
@@ -739,9 +910,12 @@ def admit_dispatch(
             "fence": fence,
             "dispatcher_pid": os.getpid(),
             "created_at": ts,
+            "ledger_offset": len(self_disk_events),
         }
         if lane is not None:
             pending_entry["lane"] = lane
+        if guard_id is not None:
+            pending_entry["guard_id"] = guard_id
         reconciled["pending"][pending_id] = pending_entry
         _atomic_write_registry_locked(cfg_dir, reconciled)
         return True, pending_id
@@ -780,6 +954,7 @@ __all__ = [
     "is_pid_dead",
     "list_live_runs",
     "lock_path",
+    "pending_guard",
     "register_run",
     "registry_path",
     "release_pending",

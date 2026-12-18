@@ -1077,33 +1077,34 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
                 return error
             vm_ttl_s = max(run_registry.DEFAULT_LIVENESS_TTL_S, float(budget) + 300.0)
             vm_cfg_dir = policy.resolve_config_dir()
-            try:
-                admitted, vm_pending_id = run_registry.admit_dispatch(
-                    fresh,
-                    _inflight_totals,
-                    lambda t, pl, ln: _totals_exceed_cap(
-                        t, pl, ln, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps
-                    ),
-                    state_dir=ledger.state_dir,
-                    placement=lane_placement,
-                    lane=consumed["lane"],
-                    node_id=node["id"],
-                    attempt=state["attempt"],
-                    fence=state["fence"],
-                    config_dir=vm_cfg_dir,
-                    ttl_s=vm_ttl_s,
-                )
-            except run_registry.RunRegistryError as exc:
-                return exc.code
-            if not admitted:
-                return "workro_inflight_cap"
-            try:
+            with ExitStack() as vm_pending_locks:
+                try:
+                    vm_guard_id = vm_pending_locks.enter_context(run_registry.pending_guard(vm_cfg_dir))
+                    admitted, vm_pending_id = run_registry.admit_dispatch(
+                        fresh,
+                        _inflight_totals,
+                        lambda t, pl, ln: _totals_exceed_cap(
+                            t, pl, ln, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps
+                        ),
+                        state_dir=ledger.state_dir,
+                        placement=lane_placement,
+                        lane=consumed["lane"],
+                        node_id=node["id"],
+                        attempt=state["attempt"],
+                        fence=state["fence"],
+                        config_dir=vm_cfg_dir,
+                        ttl_s=vm_ttl_s,
+                        guard_id=vm_guard_id,
+                    )
+                except run_registry.RunRegistryError as exc:
+                    return exc.code
+                if not admitted:
+                    return "workro_inflight_cap"
+                vm_pending_locks.callback(_release_pending_safe, vm_pending_id, vm_cfg_dir)
                 if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
                     return "stale_fence_at_submit"
                 ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
                 submitted = True
-            finally:
-                _release_pending_safe(vm_pending_id, vm_cfg_dir)
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="workro-vm-accept-") as directory:
@@ -1365,6 +1366,7 @@ def dispatch_node(
         run_ttl_s = max(run_registry.DEFAULT_LIVENESS_TTL_S, float(timeout_s) + 300.0) if timeout_s is not None else run_registry.DEFAULT_LIVENESS_TTL_S
         dispatch_cfg_dir = policy.resolve_config_dir()
         try:
+            guard_id = locks.enter_context(run_registry.pending_guard(dispatch_cfg_dir))
             admitted, pending_id = run_registry.admit_dispatch(
                 locked_events,
                 _inflight_totals,
@@ -1379,6 +1381,7 @@ def dispatch_node(
                 fence=initial_fence,
                 config_dir=dispatch_cfg_dir,
                 ttl_s=run_ttl_s,
+                guard_id=guard_id,
             )
         except run_registry.RunRegistryError as exc:
             return _refuse_dispatch(exc.code)

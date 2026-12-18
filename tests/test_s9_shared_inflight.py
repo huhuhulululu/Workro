@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -1337,6 +1338,235 @@ class SharedInflightAcceptanceTests(unittest.TestCase):
             any(entry.get("dispatcher_pid") == child.pid for entry in reg_after.get("pending", {}).values()),
             reg_after,
         )
+
+    def test_g1_aborted_dispatch_cleanup_timeout_does_not_leak_reservation(self) -> None:
+        """Aborted pre-submit dispatch must not keep a pending reservation when cleanup times out in a live process."""
+        tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-s9-g1-abort-")))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+
+        bad_script = tmp / "missing_interp_dispatch.sh"
+        write_exec(bad_script, "#!/nonexistent/workro-missing-interpreter\necho never\n")
+
+        cfg_dir, _, base_sha, env = _setup_cloud_fixture(
+            tmp, cloud_cap=1, total_cap=1, dispatch_script=bad_script,
+        )
+        state_1 = tmp / "state-1"
+        state_2 = tmp / "state-2"
+
+        s1 = _admit_and_claim(state_1, node_id="r1-abort", repo=REPO_KEY, base_sha=base_sha, env=env)
+        s2 = _admit_and_claim(state_2, node_id="r2-peer", repo=REPO_KEY, base_sha=base_sha, env=env, allowed_file="other.txt")
+        for sd, nid in ((state_1, "r1-abort"), (state_2, "r2-peer")):
+            ledger.Ledger(str(sd)).append({
+                "type": "route", "node": nid, "attempt": 1, "fence": 1, "timestamp": 1700000001.0,
+                "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+                "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1",
+                "family": "openai", "single_legal_candidate": True, "reason": "routed",
+            })
+
+        # Hold the actual registry flock when release_pending runs (lock_timeout_s=0), then release the lock.
+        orig_release = run_registry.release_pending
+        release_timed_out = False
+
+        def _contended_release(pending_id, *, config_dir=None, lock_timeout_s=run_registry.DEFAULT_LOCK_TIMEOUT_S):
+            nonlocal release_timed_out
+            lpath = run_registry.lock_path(config_dir)
+            fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    return orig_release(pending_id, config_dir=config_dir, lock_timeout_s=0.0)
+                except run_registry.RunRegistryError as exc:
+                    if exc.code == "run_registry_lock_timeout":
+                        release_timed_out = True
+                    raise
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+        # Invoke first dispatch in this long-lived Python process (dispatcher_pid stays alive).
+        with patch.dict(os.environ, dict(env, FAKE_BRANCH="workro/r1-abort"), clear=False), \
+                patch.object(run_registry, "release_pending", side_effect=_contended_release):
+            rc1, doc1 = workro_dispatch.dispatch_node(
+                ledger=ledger.Ledger(str(state_1)),
+                node_id="r1-abort",
+                spec_file=str(s1),
+                find_node_context=cli._find_node_context,
+                handover_record_loader=cli._handover_record,
+            )
+
+        self.assertNotEqual(rc1, 0, doc1)
+        self.assertEqual(doc1.get("failure_class"), "pre_submit_failure", doc1)
+        self.assertTrue(release_timed_out, "expected release_pending to hit run_registry_lock_timeout")
+
+        s1_events = ledger.Ledger(str(state_1)).read_events()
+        self.assertTrue(
+            any(
+                ev.get("type") == "receipt"
+                and ev.get("state") == "before_submit_point"
+                and ev.get("status") == "submit_not_started"
+                for ev in s1_events
+            ),
+            s1_events,
+        )
+        self.assertFalse(any(ev.get("type") == "submit" for ev in s1_events), s1_events)
+
+        # Cleanup timed out, so the raw registry file still holds the abandoned pending row before reconciliation.
+        reg_before = json.loads((cfg_dir / run_registry.REGISTRY_FILENAME).read_text(encoding="utf-8"))
+        self.assertTrue(
+            any(entry.get("node_id") == "r1-abort" for entry in reg_before.get("pending", {}).values()),
+            reg_before,
+        )
+
+        # Restore a valid executable and advance the registry clock 150s while this caller PID stays alive.
+        le_path = cfg_dir / "local-exec.json"
+        le_doc = json.loads(le_path.read_text(encoding="utf-8"))
+        le_doc["remote_dispatch"]["script"] = str(FAKE_AGY_DISPATCH)
+        le_path.write_text(json.dumps(le_doc), encoding="utf-8")
+
+        real_now = time.time()
+        with patch.dict(
+            os.environ,
+            dict(env, FAKE_BRANCH="workro/r2-peer", FAKE_TERMINAL="term_00000000-0000-4000-8000-0000000000h1"),
+            clear=False,
+        ), patch.object(run_registry.time, "time", return_value=real_now + 150.0):
+            rc2, doc2 = workro_dispatch.dispatch_node(
+                ledger=ledger.Ledger(str(state_2)),
+                node_id="r2-peer",
+                spec_file=str(s2),
+                find_node_context=cli._find_node_context,
+                handover_record_loader=cli._handover_record,
+            )
+
+        self.assertEqual(rc2, 0, doc2)
+        self.assertTrue(doc2.get("dispatched"), doc2)
+        reg_after = json.loads((cfg_dir / run_registry.REGISTRY_FILENAME).read_text(encoding="utf-8"))
+        self.assertFalse(
+            any(entry.get("node_id") == "r1-abort" for entry in reg_after.get("pending", {}).values()),
+            reg_after,
+        )
+        self.assertEqual(list(cfg_dir.glob(".run-registry-pending-*.lock")), [])
+
+    def test_g1_ledger_abort_and_retry_offset_and_silent_reject_reconciliation(self) -> None:
+        """Ledger pre-submit evidence drops abandoned pending rows immediately without breaking same-fence retries; silent reject guard releases too."""
+        tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-s9-g1-reconcile-")))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        cfg_dir, _, base_sha, env = _setup_cloud_fixture(tmp, cloud_cap=1, total_cap=1)
+        sd1 = tmp / "state-1"
+        sd2 = tmp / "state-2"
+        sd1.mkdir()
+        sd2.mkdir()
+
+        # 1. Direct admit_dispatch (no guard_id): writing submit_not_started reclaims the pending slot immediately even while dispatcher PID is alive.
+        admitted, pid1 = run_registry.admit_dispatch(
+            [],
+            workro_dispatch._inflight_totals,
+            lambda t, pl, ln: t >= 1,
+            state_dir=sd1,
+            placement="agy_cloud",
+            lane="agy-cloud-codex",
+            node_id="n-direct",
+            attempt=1,
+            fence=1,
+            config_dir=cfg_dir,
+        )
+        self.assertTrue(admitted)
+        self.assertIsNotNone(pid1)
+        self.assertEqual(
+            run_registry.shared_inflight_totals([], workro_dispatch._inflight_totals, state_dir=sd2, config_dir=cfg_dir)[0],
+            1,
+        )
+        ledger.Ledger(str(sd1)).append({
+            "type": "receipt", "node": "n-direct", "attempt": 1, "fence": 1, "timestamp": 1700000000.0,
+            "state": "before_submit_point", "status": "submit_not_started",
+            "reason": "before_submit_point:remote_dispatch_exec_failed", "placement": "agy_cloud",
+        })
+        self.assertEqual(
+            run_registry.shared_inflight_totals([], workro_dispatch._inflight_totals, state_dir=sd2, config_dir=cfg_dir)[0],
+            0,
+        )
+        reg_mid = json.loads((cfg_dir / run_registry.REGISTRY_FILENAME).read_text(encoding="utf-8"))
+        self.assertNotIn(pid1, reg_mid.get("pending", {}))
+
+        # 2. A retry on the same (node, attempt, fence) admitted AFTER the earlier submit_not_started must stay live.
+        admitted_retry, pid_retry = run_registry.admit_dispatch(
+            ledger.Ledger(str(sd1)).read_events(),
+            workro_dispatch._inflight_totals,
+            lambda t, pl, ln: t >= 1,
+            state_dir=sd1,
+            placement="agy_cloud",
+            lane="agy-cloud-codex",
+            node_id="n-direct",
+            attempt=1,
+            fence=1,
+            config_dir=cfg_dir,
+        )
+        self.assertTrue(admitted_retry)
+        self.assertIsNotNone(pid_retry)
+        self.assertEqual(
+            run_registry.shared_inflight_totals([], workro_dispatch._inflight_totals, state_dir=sd2, config_dir=cfg_dir)[0],
+            1,
+        )
+        run_registry.release_pending(pid_retry, config_dir=cfg_dir)
+
+        # 3. Silent pre-submit rejection (no ledger event written) + contended release_pending timeout in a live process.
+        sd3 = tmp / "state-3"
+        sd4 = tmp / "state-4"
+        s3 = _admit_and_claim(sd3, node_id="r3-silent", repo=REPO_KEY, base_sha=base_sha, env=env)
+        s4 = _admit_and_claim(sd4, node_id="r4-peer", repo=REPO_KEY, base_sha=base_sha, env=env, allowed_file="other.txt")
+        for sd, nid in ((sd3, "r3-silent"), (sd4, "r4-peer")):
+            ledger.Ledger(str(sd)).append({
+                "type": "route", "node": nid, "attempt": 1, "fence": 1, "timestamp": 1700000001.0,
+                "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+                "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1",
+                "family": "openai", "single_legal_candidate": True, "reason": "routed",
+            })
+        before_count = len(ledger.Ledger(str(sd3)).read_events())
+        orig_release = run_registry.release_pending
+
+        def _timeout_release(pending_id, *, config_dir=None, lock_timeout_s=run_registry.DEFAULT_LOCK_TIMEOUT_S):
+            lpath = run_registry.lock_path(config_dir)
+            fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    return orig_release(pending_id, config_dir=config_dir, lock_timeout_s=0.0)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+        silent_reject = lambda validated, **kw: workro_dispatch.exec_local._result_from_dispatch(
+            validated, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="synthetic_silent_reject",
+        )
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(workro_dispatch.remote_dispatch, "execute_remote", side_effect=silent_reject), \
+                patch.object(run_registry, "release_pending", side_effect=_timeout_release):
+            rc3, doc3 = workro_dispatch.dispatch_node(
+                ledger=ledger.Ledger(str(sd3)),
+                node_id="r3-silent",
+                spec_file=str(s3),
+                find_node_context=cli._find_node_context,
+                handover_record_loader=cli._handover_record,
+            )
+        self.assertNotEqual(rc3, 0, doc3)
+        self.assertEqual(len(ledger.Ledger(str(sd3)).read_events()), before_count)
+
+        # Immediately (0s elapsed) while this process stays alive, peer dispatch must succeed.
+        with patch.dict(
+            os.environ,
+            dict(env, FAKE_BRANCH="workro/r4-peer", FAKE_TERMINAL="term_00000000-0000-4000-8000-0000000000h2"),
+            clear=False,
+        ):
+            rc4, doc4 = workro_dispatch.dispatch_node(
+                ledger=ledger.Ledger(str(sd4)),
+                node_id="r4-peer",
+                spec_file=str(s4),
+                find_node_context=cli._find_node_context,
+                handover_record_loader=cli._handover_record,
+            )
+        self.assertEqual(rc4, 0, doc4)
+        self.assertTrue(doc4.get("dispatched"), doc4)
 
 
 if __name__ == "__main__":
