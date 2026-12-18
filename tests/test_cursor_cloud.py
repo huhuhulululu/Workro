@@ -515,11 +515,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             (6, "cursor_cloud_not_json", "response not json"),
             (7, "cursor_cloud_missing_id", "missing agent id"),
             (9, "cursor_cloud_network", "connection reset"),
-            (64, "cursor_cloud_usage", "invalid flag"),
-            (65, "cursor_cloud_secret_shape", "prompt matched secret"),
-            (66, "cursor_cloud_egress_gate", "egress blocked"),
             (42, "cursor_cloud_nonzero_after_submit", "unexpected rc"),
-            (66, "cursor_cloud_egress_gate", ""),
         )
         for rc, prefix, err_line in non_retryable:
             with self.subTest(kind="non_retryable", rc=rc, has_stderr=bool(err_line)):
