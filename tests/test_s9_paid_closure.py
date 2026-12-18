@@ -14,7 +14,7 @@ from tests._helpers_route import make_account, make_node
 from tests.test_s9_paid_row_drop import (
     BOB_LAUNCH, NOW, SUMMARY_B, SUMMARY_C, _env, _partition, _reasons, _snapshot, _summary,
 )
-from workro.route import paid_closed_groups, partition_accounts, route
+from workro.route import DroppedReading, paid_closed_groups, partition_accounts, route
 
 PAID_REFUSED = "subscription_not_exhausted"
 WINDOW_VARIANTS = ({"5h": 90, "7d": 90}, {"5h": None, "7d": None})
@@ -37,6 +37,21 @@ def _closure(config, accounts):
     result = partition_accounts(accounts, config["routing"], config["lanes"], now=NOW,
                                 readings_map=config["readings_map"])
     return result, paid_closed_groups(*result)
+
+
+def _fixture_c_with_x9():
+    """Wide fixture C plus a positive-balance xai paid row: on the unedited config route() picks xai-paid."""
+    return _snapshot(_summary(SUMMARY_C), wide=True)["accounts"] + [
+        make_account("acct-x9", lane="xai-paid", family="xai", group="xai", paid=True, windows={"balance": 50.0})]
+
+
+def _map_without(config, lane, key=None):
+    readings_map = copy.deepcopy(config["readings_map"])
+    if key is None:
+        del readings_map["lanes"][lane]
+    else:
+        del readings_map["lanes"][lane][key]
+    return readings_map
 
 
 def _assert_no_paid(case, res, account="acct-b1"):
@@ -103,6 +118,50 @@ class PaidClosureTests(unittest.TestCase):
                     self.assertTrue(close_all)
                     _assert_no_paid(self, res)
 
+    def test_c3_configured_wrong_text_never_places_a_lane_without_valid_entry(self):
+        config, _unused = _env(self.base_b, True)
+        invalid_list = copy.deepcopy(config["readings_map"])
+        invalid_list["lanes"]["codex"] = dict(invalid_list["lanes"]["codex"], group=["openai"])
+        not_object = copy.deepcopy(config["readings_map"])
+        not_object["lanes"]["codex"] = "openai"
+        cases = {"missing": _map_without(config, "codex"), "no_group_key": _map_without(config, "codex", "group"),
+                 "invalid_list": invalid_list, "not_object": not_object}
+        for name, readings_map in cases.items():
+            for windows in WINDOW_VARIANTS:
+                with self.subTest(entry=name, windows=windows):
+                    accounts = copy.deepcopy(self.base_b) + [_stray_codex(windows, group="Gemini Models")]
+                    config, res = _route(accounts, readings_map=readings_map)
+                    (_kept, dropped), (_groups, close_all) = _closure(config, accounts)
+                    self.assertIn("acct-o9", {item.account for item in dropped})
+                    self.assertTrue(close_all, name)
+                    _assert_no_paid(self, res)
+
+    def test_c3_missing_entry_closes_every_paid_group_on_fixture_c(self):
+        accounts = _fixture_c_with_x9()
+        config, _unused = _env(accounts, True)
+        # Dropped acct-o2 names openai; with no codex entry its lane cannot be placed, so xai closes too.
+        _config, res = _route(copy.deepcopy(accounts), readings_map=_map_without(config, "codex"))
+        _assert_no_paid(self, res, account="acct-x9")
+        # A grok row naming a configured non-xai group, with the grok entry's group key removed.
+        rows = copy.deepcopy(accounts) + [make_account("acct-g9", lane="grok", family="xai", group="Gemini Models",
+                                                       state="enough", windows={"7d": 90})]
+        readings_map = _map_without(config, "grok", "group")
+        config, res = _route(rows, readings_map=readings_map)
+        config["readings_map"] = readings_map
+        _parts, (_groups, close_all) = _closure(config, rows)
+        self.assertTrue(close_all)
+        _assert_no_paid(self, res, account="acct-x9")
+
+    def test_c4_codex_row_with_unknown_text_closes_other_paid_groups(self):
+        accounts = _fixture_c_with_x9()
+        for windows in WINDOW_VARIANTS:
+            with self.subTest(windows=windows):
+                rows = copy.deepcopy(accounts) + [_stray_codex(windows)]
+                config, res = _route(rows)
+                _parts, (_groups, close_all) = _closure(config, rows)
+                self.assertTrue(close_all)
+                _assert_no_paid(self, res, account="acct-x9")
+
     def test_c4_other_paid_group_closes_for_its_subscription_lane(self):
         accounts = _snapshot(_summary(SUMMARY_C), wide=True)["accounts"] + [
             make_account("acct-x9", lane="xai-paid", family="xai", group="xai", paid=True,
@@ -119,6 +178,26 @@ class PaidClosureTests(unittest.TestCase):
                 self.assertIn(("acct-g9", "group_unmapped"), {(item.account, item.reason) for item in dropped})
                 self.assertTrue(close_all or "xai" in groups, (groups, close_all))
                 _assert_no_paid(self, res, account="acct-x9")
+
+    def test_c5_dropped_agy_rows_close_by_their_agy_group_only(self):
+        for windows in WINDOW_VARIANTS:
+            with self.subTest(windows=windows):
+                bad = make_account("acct-a9", lane="agy", family="google", group="Gemini Models", state="enough",
+                                   windows={"5h": "bad", "7d": 40})
+                accounts = copy.deepcopy(self.base_b) + [bad]
+                config, res = _route(accounts)
+                _parts, (groups, close_all) = _closure(config, accounts)
+                self.assertIn("Gemini Models", groups)
+                self.assertFalse(close_all)
+                self.assertFalse({"openai", "xai"} & groups, groups)
+                self.assertEqual((res.get("lane_id"), res.get("paid")), ("bob-paid", True), res)
+                stray = make_account("acct-a9", lane="agy", family="google", group="unknown", state="enough",
+                                     windows=dict(windows))
+                accounts = copy.deepcopy(self.base_b) + [stray]
+                config, res = _route(accounts)
+                _parts, (_groups, close_all) = _closure(config, accounts)
+                self.assertTrue(close_all)
+                _assert_no_paid(self, res)
 
     def test_c5_agy_two_group_account_is_not_a_dropped_duplicate(self):
         for wide in (False, True):
@@ -149,6 +228,8 @@ class PaidClosureTests(unittest.TestCase):
             "lane_unmapped_null_windows": make_account("acct-c8", lane="cursor", family="anthropic",
                                                        group="Claude and GPT models",
                                                        windows={"5h": None, "7d": None}),
+            "lane_unmapped_openai_text": make_account("acct-c8", lane="cursor", family="openai", group="openai",
+                                                      windows={"5h": 90, "7d": 90}),
         }
         for wide in (False, True):
             base = _snapshot(_summary(SUMMARY_B), wide=wide)["accounts"]
@@ -158,11 +239,23 @@ class PaidClosureTests(unittest.TestCase):
                     config, res = _route(accounts, wide=wide)
                     (_kept, dropped), (groups, close_all) = _closure(config, accounts)
                     self.assertEqual(dropped[-1].lane, "cursor")
-                    self.assertEqual(dropped[-1].reason, reason.replace("_null_windows", ""))
+                    self.assertEqual(dropped[-1].reason, reason.replace("_null_windows", "").replace("_openai_text", ""))
                     self.assertFalse(close_all)
                     self.assertNotIn("openai", groups)
                     self.assertEqual((res.get("lane_id"), res.get("account"), res.get("paid")),
                                      ("bob-paid", "acct-b1", True), res)
+
+
+    def test_hand_built_dropped_reading_fails_closed_as_before(self):
+        self.assertEqual(paid_closed_groups((), (DroppedReading(0, "codex", "acct-o9", "openai", "windows_invalid"),)),
+                         (frozenset({"openai"}), False))
+        self.assertEqual(paid_closed_groups((), (DroppedReading(0, None, None, None, "not_object"),)),
+                         (frozenset(), True))
+
+    def test_dropped_reading_stays_out_of_the_route_result(self):
+        accounts = copy.deepcopy(self.base_b) + [_stray_codex(WINDOW_VARIANTS[0])]
+        _config, res = _route(accounts)
+        self.assertNotIn("acct-o9", repr(res))
 
 
 if __name__ == "__main__":

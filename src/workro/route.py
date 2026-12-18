@@ -1492,6 +1492,7 @@ def _schema_view(raw, routing, readings_map):
 
 # DroppedReading holds raw, untrusted row fields (account ids included) in memory only: route() uses it to
 # decide which paid groups stay closed, and nothing writes it to the ledger, logs or the route result.
+# Keep it that way: never serialise a DroppedReading (or its account) into a ledger entry, a log line or route().
 @dataclass(frozen=True)
 class DroppedReading:
     index: int
@@ -1499,8 +1500,11 @@ class DroppedReading:
     account: object
     group: object
     reason: str
-    closes: tuple = ()
-    close_all: bool = False
+    # Paid groups this row keeps closed and whether it closes every paid group, as partition_accounts computed
+    # them. None means not computed (a DroppedReading built by hand): paid_closed_groups then fails closed on
+    # `group` as before (that group, or every group when it is None).
+    closes: object = None
+    close_all: object = None
 
 def _dropped_group(raw, readings_map):
     """Group a dropped row belongs to: its own group text, else the readings-map group of its lane, else None."""
@@ -1523,38 +1527,52 @@ def _paid_provider_lane(lane, readings_map):
     return any(isinstance(entry, dict) and entry.get("lane") == lane and entry.get("paid") is True
                for entry in providers.values())
 
-def _dropped_closure(raw, readings_map, groups, account_lanes):
-    """Paid groups a dropped row keeps closed: (groups tuple, close_all).
+def _paid_group_names(routing, groups):
+    """Groups paid selection can open for: the paid register's groups, or every configured group if unreadable."""
+    register = routing.get("paid_accounts") if isinstance(routing, dict) else None
+    if isinstance(register, dict) and all(type(name) is str for name in register):
+        return frozenset(register)
+    return frozenset(groups)
 
-    The row's own group text is untrusted. A configured group text closes that group, as a kept row of that
-    group would; text that is not a configured group never narrows the closure. The group the row's lane maps
-    to in the readings map closes too. When the lane has no valid entry mapping to a configured group, every
-    paid group closes unless the lane is shown to sit outside every subscription set: no routing lane reads
-    it (it can never yield a kept reading), or it is a paid provider lane and the row is a paid row.
-    """
-    if not isinstance(raw, dict):
-        return (), True
-    closes = []
-    text = raw.get("group")
-    text_configured = type(text) is str and text in groups
-    if text_configured:
-        closes.append(text)
-    lane = raw.get("lane")
-    if type(lane) is not str:
-        return tuple(closes), True
-    valid_map = isinstance(readings_map, dict) and readings_map.get("valid") is True
-    lanes = readings_map.get("lanes") if valid_map else None
+def _mapped_lane_group(lane, readings_map, groups):
+    """Configured group the readings map gives `lane`, or None when the entry is missing or invalid."""
+    lanes = readings_map.get("lanes") if isinstance(readings_map, dict) and readings_map.get("valid") is True else None
     entry = lanes.get(lane) if isinstance(lanes, dict) else None
     mapped = entry.get("group") if isinstance(entry, dict) else None
-    if type(mapped) is str and mapped in groups:
-        if mapped not in closes:
-            closes.append(mapped)
-        return tuple(closes), False
-    if text_configured or lane not in account_lanes:
-        return tuple(closes), False
+    return mapped if type(mapped) is str and mapped in groups else None
+
+def _dropped_closure(raw, ctx):
+    """Paid groups a dropped row keeps closed: (groups tuple, close_all).
+
+    The row's own group text is untrusted and never narrows the closure. A row no routing lane reads can
+    never yield a kept reading, so it closes only the paid group its lane maps to (if any). For a read lane:
+    - a valid readings-map entry closes the mapped group, plus the configured group text and every paid group
+      the lane's kept subscription readings feed; when the group text is not a configured group and the lane
+      feeds a paid group (by its map entry or its kept readings), every paid group closes;
+    - with no valid entry, every paid group closes, except an agy row naming one of the agy groups (agy rows
+      name their group by design) when agy feeds no paid group, and a paid row of a paid provider lane.
+    """
+    readings_map, groups, account_lanes, paid_groups, fed = ctx
+    if not isinstance(raw, dict) or type(raw.get("lane")) is not str:
+        return (), True
+    lane, text = raw["lane"], raw.get("group")
+    mapped = _mapped_lane_group(lane, readings_map, groups)
+    if lane not in account_lanes:
+        return ((mapped,) if mapped is not None else ()), False
+    text_configured = type(text) is str and text in groups
+    lane_fed = fed.get(lane, frozenset())
+    closes = {text} if text_configured else set()
+    closes |= lane_fed
+    if mapped is not None:
+        closes.add(mapped)
+        close_all = not text_configured and (mapped in paid_groups or bool(lane_fed))
+        return tuple(sorted(closes)), close_all
+    if (lane == "agy" and text_configured and text in _AGY_GROUPS and text not in paid_groups
+            and not lane_fed):
+        return tuple(sorted(closes)), False
     if raw.get("paid") is True and _paid_provider_lane(lane, readings_map):
-        return tuple(closes), False
-    return tuple(closes), True
+        return tuple(sorted(closes)), False
+    return tuple(sorted(closes)), True
 
 def _account_row_reading(raw, ctx):
     """Validate one capacity row; return (AccountReading, None) or (None, drop reason)."""
@@ -1631,21 +1649,30 @@ def partition_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map
     _valid, duplicates = _reading_violations(identified)
     kept, dropped = [], []
 
-    def drop(index, raw, reason):
-        row = raw if isinstance(raw, dict) else {}
-        closes, close_all = _dropped_closure(raw, readings_map, groups, account_lanes)
-        dropped.append(DroppedReading(index, row.get("lane"), row.get("account"),
-                                      _dropped_group(raw, readings_map), reason, closes, close_all))
-
     for index, raw in enumerate(raw_list):
         reading, reason = _account_row_reading(raw, ctx)
         if reason is None and raw["account"] in duplicates:
             reading, reason = None, "account_duplicate"
         if reason is not None:
-            drop(index, raw, reason)
+            dropped.append((index, raw, reason))
         else:
             kept.append((index, raw, reading))
-    return tuple(reading for _index, _raw, reading in kept), tuple(dropped)
+    # Closures are worked out once every row is read: a lane whose kept subscription readings sit in a paid
+    # group feeds that group, whatever its readings-map entry says.
+    paid_groups = _paid_group_names(routing, groups)
+    fed = {}
+    for _index, _raw, reading in kept:
+        if reading.paid is False and reading.group in paid_groups:
+            fed.setdefault(reading.lane, set()).add(reading.group)
+    closure_ctx = (readings_map, groups, account_lanes, paid_groups,
+                   {lane: frozenset(names) for lane, names in fed.items()})
+    dropped_readings = []
+    for index, raw, reason in dropped:
+        row = raw if isinstance(raw, dict) else {}
+        closes, close_all = _dropped_closure(raw, closure_ctx)
+        dropped_readings.append(DroppedReading(index, row.get("lane"), row.get("account"),
+                                               _dropped_group(raw, readings_map), reason, closes, close_all))
+    return tuple(reading for _index, _raw, reading in kept), tuple(dropped_readings)
 
 def paid_closed_groups(readings, dropped):
     """Groups whose paid selection stays refused: a dropped row or an unknown reading in the group.
@@ -1654,9 +1681,16 @@ def paid_closed_groups(readings, dropped):
     its own text names; close_all is True when a dropped row's lane cannot be shown to sit outside every paid
     group's subscription set. Acts on paid selection only; the valid readings of those groups stay parsed.
     """
-    closed = {group for item in dropped for group in item.closes}
+    closed, close_all = set(), False
+    for item in dropped:
+        if isinstance(item.closes, tuple):
+            closed.update(item.closes)
+            close_all = close_all or item.close_all is not False
+        else:
+            # Not computed by partition_accounts: fail closed on the row's group as before.
+            closed.add(item.group)
+            close_all = close_all or item.group is None or item.close_all not in (None, False)
     closed |= {item.group for item in readings if item.state == "unknown"}
-    close_all = any(item.close_all is not False for item in dropped)
     return frozenset(group for group in closed if group is not None), close_all
 
 def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
