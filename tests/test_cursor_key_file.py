@@ -814,6 +814,283 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         for var in _CURSOR_FOUR_ENV_VARS:
             self.assertNotIn(var, claude_env)
 
+    # ------------------------------------------------------------------
+    # Review regression tests (Findings 1-6)
+    # ------------------------------------------------------------------
+    def test_r1_c3_fake_dispatch_receives_only_allowlist_plus_configured_four(self) -> None:
+        self._write_configs(
+            cursor_cloud_extra={
+                "key_file": str(self.dummy_key),
+                "repo_policy": str(self.dummy_policy),
+                "cloud_lane_file": str(self.dummy_lane),
+                "policy_required": self.dummy_policy_required,
+            },
+        )
+        parent_noise = {
+            "WORKRO_CURSOR_API_KEY_FILE": str(self.root / "inherited_key"),
+            "WORKRO_REPO_POLICY": str(self.root / "inherited_policy"),
+            "WORKRO_CLOUD_LANE_FILE": str(self.root / "inherited_lane"),
+            "WORKRO_POLICY_REQUIRED": "inherited/repo",
+            "WORKRO_CONSOLE_STATE_DIR": str(self.root / "inherited_console"),
+            "UNRELATED_SENTINEL_VAR": "must-never-cross",
+            "SYNTHETIC_PARENT_NOISE_VAR": "synth-not-real-env-noise",
+        }
+        seen_env: Dict[str, str] = {}
+        ledger = Ledger(str(self.root / "state_r1_boundary"))
+        with patch.dict(os.environ, parent_noise, clear=False):
+            expected_base = cursor_cloud._clean_env()
+            ex = cursor_cloud.execute_cursor_cloud(
+                self._make_record("impl-r1-c3", "impl-r1-c3"),
+                placement="cursor_cloud",
+                ledger=ledger,
+                handover={"node": "impl-r1-c3", "data_level": "normal"},
+                config_dir=self.config_dir,
+                now=1700000000.0,
+                runner=lambda argv, cwd=None, env=None, timeout=None: (
+                    seen_env.update(env or {}),
+                    exec_local.CommandResult(0, "agent=bc_r1_c3 branch=workro/impl-r1-c3 url=https://cursor.example/r1\n"),
+                )[1],
+            )
+        self.assertEqual(ex.status, "submitted", ex.reason)
+        expected_env = {
+            **expected_base,
+            "WORKRO_CURSOR_API_KEY_FILE": str(self.dummy_key),
+            "WORKRO_REPO_POLICY": str(self.dummy_policy),
+            "WORKRO_CLOUD_LANE_FILE": str(self.dummy_lane),
+            "WORKRO_POLICY_REQUIRED": self.dummy_policy_required,
+        }
+        self.assertEqual(seen_env, expected_env)
+
+    def test_r2_k5_claude_collect_without_placement_ignores_broken_cursor_key_file(self) -> None:
+        claude_script = self.root / "fake_claude_r2.py"
+        claude_script.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        claude_script.chmod(0o700)
+        self._write_configs(
+            cursor_cloud_extra={"key_file": str(self.dummy_key)},
+            claude_cloud_block={
+                "dispatch_script": str(claude_script),
+                "base": "main",
+                "wait_timeout_s": 60,
+                "poll_s": 1,
+            },
+        )
+        state_dir = self.root / "state_r2_claude"
+        ledger = Ledger(str(state_dir))
+        rec = exec_local.DispatchRecord(
+            node_id="impl-r2-claude", task_id="impl-r2-claude", attempt_id=1, lane="claude-cloud",
+            agent="claude", model="sonnet", effort="high", account_handle="acct-cl1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: synthetic claude task", node_type="implement", family="claude",
+            fence=1, branch="workro/impl-r2-claude",
+        )
+        with patch("workro.cursor_cloud._claude_plane_refusal", return_value=None):
+            ex = cursor_cloud.execute_cursor_cloud(
+                rec,
+                placement="claude_cloud",
+                ledger=ledger,
+                handover={"node": "impl-r2-claude", "data_level": "normal"},
+                config_dir=self.config_dir,
+                now=1700000000.0,
+                runner=lambda argv, cwd=None, env=None, timeout=None: exec_local.CommandResult(
+                    0, json.dumps({"dispatch_id": "cl_r2_001", "branch": "workro/impl-r2-claude"}) + "\n"
+                ),
+            )
+        self.assertEqual(ex.status, "submitted", ex.reason)
+
+        # Break cursor_cloud.key_file after Claude submit.
+        self._write_configs(
+            cursor_cloud_extra={"key_file": str(self.secrets_dir / "missing_dummy_key_r2")},
+            claude_cloud_block={
+                "dispatch_script": str(claude_script),
+                "base": "main",
+                "wait_timeout_s": 60,
+                "poll_s": 1,
+            },
+        )
+
+        def _empty_git(argv, cwd=None, env=None, timeout=None):
+            return exec_local.CommandResult(0, "", "")
+
+        t_now = [0.0]
+
+        def _mono() -> float:
+            return t_now[0]
+
+        def _sleep(dt: float) -> None:
+            t_now[0] += max(dt, 0.5)
+
+        # Inferring placement from the Claude submit event must not fail with cursor_key_file_missing.
+        cres_inferred = cursor_cloud.collect_cursor_cloud(
+            ex,
+            ledger=ledger,
+            timeout_s=0.2,
+            poll_s=0.1,
+            config_dir=self.config_dir,
+            git_runner=_empty_git,
+            now=1700000010.0,
+            sleep_fn=_sleep,
+            monotonic_fn=_mono,
+        )
+        self.assertEqual(
+            (cres_inferred.outcome, cres_inferred.commit, cres_inferred.reason),
+            ("timeout", None, "claude_cloud_collect_timeout"),
+        )
+
+        # Explicit placement="claude_cloud" also still returns the Claude timeout.
+        t_now[0] = 0.0
+        cres_explicit = cursor_cloud.collect_cursor_cloud(
+            ex,
+            ledger=ledger,
+            timeout_s=0.2,
+            poll_s=0.1,
+            placement="claude_cloud",
+            config_dir=self.config_dir,
+            git_runner=_empty_git,
+            now=1700000020.0,
+            sleep_fn=_sleep,
+            monotonic_fn=_mono,
+        )
+        self.assertEqual(
+            (cres_explicit.outcome, cres_explicit.commit, cres_explicit.reason),
+            ("timeout", None, "claude_cloud_collect_timeout"),
+        )
+
+    def test_r3_any_symlink_ancestor_including_sys_symlink_is_rejected(self) -> None:
+        sym_parent = self.root / "sym_ancestor_r3"
+        sym_parent.symlink_to(self.secrets_dir)
+        state_r3 = self.root / "state_r3"
+        state_r3.mkdir()
+
+        for field, target_file in (
+            ("key_file", self.dummy_key),
+            ("repo_policy", self.dummy_policy),
+            ("cloud_lane_file", self.dummy_lane),
+        ):
+            expected = f"cursor_{field}_symlink"
+            candidates = [("local_sym_parent", str(sym_parent / target_file.name))]
+            if os.path.islink("/var") and os.path.realpath("/var") == "/private/var" and str(target_file).startswith("/private/var/"):
+                var_spelling = "/var" + str(target_file)[len("/private/var"):]
+                candidates.append(("var_sys_symlink", var_spelling))
+            for variant, bad_path in candidates:
+                with self.subTest(field=field, variant=variant):
+                    self.call_marker.unlink(missing_ok=True)
+                    self._write_configs(cursor_cloud_extra={field: bad_path})
+                    cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir=str(state_r3))
+                    self.assertIsNone(cfg)
+                    self.assertEqual(err, expected)
+                    ex = cursor_cloud.execute_cursor_cloud(
+                        self._make_record(f"impl-r3-{field}-{variant}", f"impl-r3-{field}-{variant}"),
+                        placement="cursor_cloud",
+                        ledger=Ledger(str(state_r3)),
+                        handover={"node": f"impl-r3-{field}-{variant}", "data_level": "normal"},
+                        config_dir=self.config_dir,
+                        now=1700000000.0,
+                    )
+                    self.assertEqual((ex.status, ex.submitted, ex.reason), ("rejected", False, expected))
+                    self.assertFalse(self.call_marker.exists())
+
+    def test_r4_lone_surrogate_in_json_path_returns_invalid_reason(self) -> None:
+        state_r4 = self.root / "state_r4"
+        state_r4.mkdir()
+        self._write_configs()
+        cfg_path = self.config_dir / "local-exec.json"
+        base_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+        for field, expected in (
+            ("key_file", "invalid_cursor_key_file"),
+            ("repo_policy", "invalid_cursor_repo_policy"),
+            ("cloud_lane_file", "invalid_cursor_cloud_lane_file"),
+            ("policy_required", "invalid_cursor_policy_required"),
+        ):
+            with self.subTest(field=field):
+                self.call_marker.unlink(missing_ok=True)
+                doc = json.loads(json.dumps(base_doc))
+                placeholder = "__SURROGATE_SENTINEL__"
+                doc["cursor_cloud"][field] = (f"/{placeholder}" if field != "policy_required" else f"{self.REPO} {placeholder}")
+                raw_json = json.dumps(doc).replace(placeholder, "bad\\ud800")
+                cfg_path.write_text(raw_json, encoding="utf-8")
+
+                cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir=str(state_r4))
+                self.assertIsNone(cfg)
+                self.assertEqual(err, expected)
+
+                ex = cursor_cloud.execute_cursor_cloud(
+                    self._make_record(f"impl-r4-{field}", f"impl-r4-{field}"),
+                    placement="cursor_cloud",
+                    ledger=Ledger(str(state_r4)),
+                    handover={"node": f"impl-r4-{field}", "data_level": "normal"},
+                    config_dir=self.config_dir,
+                    now=1700000000.0,
+                )
+                self.assertEqual((ex.status, ex.submitted, ex.reason), ("rejected", False, expected))
+                self.assertFalse(self.call_marker.exists())
+
+    def test_r5_mode_0400_key_file_rejected_before_vendored_dispatch(self) -> None:
+        key_0400 = self.secrets_dir / "sentinel_cursor_key_0400"
+        key_0400.write_text("synth-dummy-key-0400\n", encoding="utf-8")
+        key_0400.chmod(0o400)
+        self.addCleanup(lambda: key_0400.exists() and key_0400.chmod(0o600))
+        state_r5 = self.root / "state_r5"
+        state_r5.mkdir()
+
+        self._write_configs(
+            dispatch_script=_VENDOR_CURSOR_DISPATCH,
+            cursor_cloud_extra={
+                "key_file": str(key_0400),
+                "repo_policy": str(self.dummy_policy),
+                "cloud_lane_file": str(self.dummy_lane),
+                "policy_required": self.REPO,
+            },
+        )
+        cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir=str(state_r5))
+        self.assertIsNone(cfg)
+        self.assertEqual(err, "cursor_key_file_permissions")
+
+        ledger = Ledger(str(state_r5))
+        before = ledger.read_events()
+        ex = cursor_cloud.execute_cursor_cloud(
+            self._make_record("impl-r5-0400", "impl-r5-0400"),
+            placement="cursor_cloud",
+            ledger=ledger,
+            handover={"node": "impl-r5-0400", "data_level": "normal"},
+            config_dir=self.config_dir,
+            now=1700000000.0,
+        )
+        self.assertEqual((ex.status, ex.submitted, ex.slot_kept, ex.reason), ("rejected", False, False, "cursor_key_file_permissions"))
+        self.assertEqual(ledger.read_events(), before)
+
+    def test_r6_policy_required_accepts_multiple_ascii_spaces_like_egress_gate(self) -> None:
+        multi_space_req = f"{self.REPO}  other/repo"
+        dual_policy = self.secrets_dir / "sentinel_dual_policy.json"
+        dual_policy.write_text(
+            json.dumps({self.REPO: {"local_only": False}, "other/repo": {"local_only": True}}) + "\n",
+            encoding="utf-8",
+        )
+        self._write_configs(
+            cursor_cloud_extra={
+                "key_file": str(self.dummy_key),
+                "repo_policy": str(dual_policy),
+                "cloud_lane_file": str(self.dummy_lane),
+                "policy_required": multi_space_req,
+            },
+        )
+        cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir=self.state)
+        self.assertIsNone(err)
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["policy_required"], multi_space_req)
+
+        # Confirm the vendored _egress_policy_sane accepts the exact same list.
+        egress_sh = _REPO_ROOT / "vendor" / "legacy" / "scripts" / "lib" / "egress-gate.sh"
+        proc = subprocess.run(
+            ["/bin/bash", "-c", '. "$1" && _egress_policy_sane "$2" "$3"', "_", str(egress_sh), str(dual_policy), multi_space_req],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
