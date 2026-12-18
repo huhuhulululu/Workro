@@ -147,21 +147,16 @@ run_build_mode() {
   printf '%s/objects\n' "$git_common_dir" > "$stage/.git/objects/info/alternates"
   git -C "$stage" -c core.hooksPath=/dev/null checkout --quiet --detach "$base"
 
-  local current="$base" head merge_out tree=""
+  # Advance the worktree and index so each merge sees the accumulated attributes.
+  local head tree
   for head in "$@"; do
-    if ! merge_out="$(git -C "$stage" merge-tree --write-tree "$current" "$head")"; then
+    if ! git -C "$stage" -c core.hooksPath=/dev/null -c user.name=Workro -c user.email=workro \
+      merge --no-edit "$head" >&2; then
       printf 'merge-gate: merge failed for head %s\n' "$head" >&2
       exit 1
     fi
-    tree="${merge_out%%$'\n'*}"
-    if [[ ! "$tree" =~ ^[0-9a-fA-F]{40}$ ]]; then
-      printf 'merge-gate: merge failed for head %s\n' "$head" >&2
-      exit 1
-    fi
-    current="$(git -C "$stage" -c user.name=Workro -c user.email=workro \
-      commit-tree "$tree" -p "$current" -p "$head" -m "merge-gate")"
   done
-  tree="$(printf '%s' "$tree" | tr '[:upper:]' '[:lower:]')"
+  tree="$(git -C "$stage" rev-parse 'HEAD^{tree}')"
 
   if [[ -n "$bundle_path" ]]; then
     local snap

@@ -653,6 +653,59 @@ class MergeGateV2Tests(unittest.TestCase):
         self.assertEqual(gh_output.read_text(encoding="utf-8").strip(), f"tree_sha={expected_tree}")
         self.assertTrue(self.bundle.is_file())
 
+    def test_v2_build_rejects_conflict_using_attributes_added_by_an_earlier_head(self):
+        build_run = _extract_step_run(
+            _extract_job_raw(WORKFLOW.read_text(encoding="utf-8"), "build"),
+            "Fetch and build the merged tree",
+        )
+        initial = self.commit("sample.txt", "start\nunchanged\nend", self.base)
+        origin = self.directory / "origin.git"
+        self.git("init", "-q", "--bare", "--template=", str(origin), cwd=self.directory)
+        self.git("remote", "add", "origin", str(origin))
+        output = self.directory / "gh-output"
+
+        for mode in ("legacy", "stale-v2"):
+            with self.subTest(base=mode):
+                base = initial
+                if mode == "stale-v2":
+                    # A base can advertise --build while predating the fix in this workflow.
+                    base = self.commit(
+                        "scripts/ci/merge_gate.sh", 'case "$1" in\n  --build) exit 0 ;;\nesac', base,
+                    )
+                self.git("checkout", "-q", "--detach", base)
+                (self.repo / ".gitattributes").write_text("sample.txt merge=binary\n", encoding="utf-8")
+                self.git("add", "--", ".gitattributes")
+                first = self.commit("sample.txt", "first\nunchanged\nend")
+                second = self.commit("sample.txt", "start\nunchanged\nsecond", base)
+                self.git(
+                    "push", "-q", "origin", f"{first}:refs/heads/{mode}-first",
+                    f"{second}:refs/heads/{mode}-second",
+                )
+                self.git("checkout", "-q", "--detach", base)
+
+                workflow = ["bash", "-c", build_run]
+                cli = [
+                    "bash", str(GATE), "--build", "--bundle", str(self.bundle),
+                    "--output", str(output), base, first, second,
+                ]
+                for entry, command in (("workflow", workflow), ("cli", cli)):
+                    with self.subTest(entry=entry):
+                        output.unlink(missing_ok=True)
+                        result = subprocess.run(
+                            command, cwd=self.repo, env={
+                                **self.base_env,
+                                "BASE_SHA": base,
+                                "HEAD_SHAS": f"{first} {second}",
+                                "WORKRO_GATE_BUNDLE": str(self.bundle),
+                                "GITHUB_OUTPUT": str(output),
+                            },
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+                        self.assertIn(f"merge failed for head {second}", result.stderr)
+                        self.assertFalse(self.bundle.exists())
+                        self.assertFalse(output.exists())
+
     def test_v2_workflow_end_to_end_on_legacy_and_v2_base(self):
         workflow_text = WORKFLOW.read_text(encoding="utf-8")
         build_run = _extract_step_run(_extract_job_raw(workflow_text, "build"), "Fetch and build the merged tree")
@@ -965,61 +1018,31 @@ class MergeGateWorkflowTests(unittest.TestCase):
             stub = textwrap.dedent("""\
                 git() {
                     printf 'git %s\\n' "$*" >> "$CALL_LOG"
-                    return 0
-                }
-                bash() {
-                    printf 'bash %s\\n' "$*" >> "$CALL_LOG"
-                    return 0
+                    return 1
                 }
             """)
+            base_env = {"PATH": os.defpath, "CALL_LOG": str(call_log)}
             for step_name, run_script in (("Validate inputs", validate_run), ("Fetch and build the merged tree", fetch_build_run)):
-                for label, base_sha, head_shas in invalid_cases:
+                for label, base_sha, head_shas in (*invalid_cases, ("valid", valid_base, f"{valid_h1} {valid_h2}")):
                     with self.subTest(step=step_name, case=label):
-                        if call_log.exists():
-                            call_log.unlink()
+                        call_log.unlink(missing_ok=True)
                         res = subprocess.run(
                             ["bash", "-c", stub + "\n" + run_script],
                             cwd=tmp_path,
-                            env={
-                                "PATH": os.defpath,
-                                "BASE_SHA": base_sha,
-                                "HEAD_SHAS": head_shas,
-                                "CALL_LOG": str(call_log),
-                                "WORKRO_GATE_BUNDLE": str(tmp_path / "bundle"),
-                                "GITHUB_OUTPUT": str(tmp_path / "gh-out"),
-                            },
+                            env={**base_env, "BASE_SHA": base_sha, "HEAD_SHAS": head_shas},
                             capture_output=True,
                             text=True,
                             timeout=10,
                         )
-                        self.assertEqual(res.returncode, 2, f"{step_name}/{label}: {res.stderr + res.stdout}")
-                        self.assertFalse(call_log.exists(), f"{step_name}/{label} fetched despite invalid input")
-
-            # Positive sanity: valid single-line 40-hex inputs reach git fetch and merge_gate.sh --build.
-            v2_script = tmp_path / "scripts" / "ci" / "merge_gate.sh"
-            v2_script.parent.mkdir(parents=True, exist_ok=True)
-            v2_script.write_text("case \"$1\" in\n  --build) ;;\nesac\n", encoding="utf-8")
-            if call_log.exists():
-                call_log.unlink()
-            ok = subprocess.run(
-                ["bash", "-c", stub + "\n" + fetch_build_run],
-                cwd=tmp_path,
-                env={
-                    "PATH": os.defpath,
-                    "BASE_SHA": valid_base,
-                    "HEAD_SHAS": f"{valid_h1} {valid_h2}",
-                    "CALL_LOG": str(call_log),
-                    "WORKRO_GATE_BUNDLE": str(tmp_path / "bundle"),
-                    "GITHUB_OUTPUT": str(tmp_path / "gh-out"),
-                },
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
-            calls = call_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(calls[0], f"git fetch --no-tags origin {valid_base} {valid_h1} {valid_h2}")
-            self.assertIn("scripts/ci/merge_gate.sh --build", calls[1])
+                        if label == "valid" and step_name == "Fetch and build the merged tree":
+                            self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+                            self.assertEqual(
+                                call_log.read_text(encoding="utf-8").splitlines(),
+                                [f"git fetch --no-tags origin {base_sha} {head_shas}"],
+                            )
+                        else:
+                            self.assertEqual(res.returncode, 0 if label == "valid" else 2, res.stderr + res.stdout)
+                            self.assertFalse(call_log.exists(), "validation unexpectedly ran git")
 
     def test_g5_workflow_boundary(self):
         text = WORKFLOW.read_text(encoding="utf-8")
