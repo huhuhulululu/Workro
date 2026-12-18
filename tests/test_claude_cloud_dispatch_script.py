@@ -484,15 +484,17 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         marker = self.spec_path.parent / "retried-ps"
         result, receipt = self._dispatch_with_watcher_fixture(fr'''
             import subprocess
+            real_run = subprocess.run
             ps_calls = 0
             def empty_start_time(argv, *args, **kwargs):
                 global ps_calls
                 if Path(argv[0]).name == 'ps':
                     ps_calls += 1
-                    if ps_calls >= 3:
+                    if ps_calls == 2:
+                        return subprocess.CompletedProcess(argv, 0, stdout=b'S \n', stderr=b'')
+                    if ps_calls == 3:
                         Path({str(marker)!r}).touch()
-                    output = b'S fixture-start\n' if ps_calls == 1 else b'S \n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=output, stderr=b'')
+                return real_run(argv, *args, **kwargs)
             subprocess.run = empty_start_time
         ''')
         self.assertEqual(result.returncode, 0, result.stderr)
