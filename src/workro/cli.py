@@ -22,6 +22,7 @@ from . import keyallow
 from . import readings
 from . import cursor_cloud, orca_remote, remote_dispatch
 from . import vm_adapter
+from . import intake_split
 from .ledger import Ledger, LedgerError
 from .policy import ConfigFileError, read_optional_config_object, resolve_config_dir
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
@@ -740,6 +741,11 @@ def _build_parser():
         "help": "Check one or more PLAN_FILE paths with workro.plan_check and return its exit code.",
     })
     _add_args(sub.add_parser("intake-handover"), ("file",))
+    _add_args(sub.add_parser("split", help="Split one goal file into validated task specs; launches nothing."), (
+        "goal", (("--repo",), {"required": True}), (("--base-sha",), {"required": True}),
+        (("--out",), {"required": True}), "--reply-file", "--repo-id",
+        (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
+    ))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
     _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}), (("--verify-stopped",), {"action": "store_true"})))
@@ -1399,7 +1405,46 @@ def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=N
     return 3 if findings else 0
 
 
-def main(argv=None, runner=None, gateway_runner=None):
+def _split_route_fn(runner, gateway_runner):
+    """Route the decompose diagnose node with the existing routing; no ledger, no reservations."""
+    def route_fn(node):
+        config = load_config(enforce_launch_qualification=False)
+        if not isinstance(config, dict) or "reason" in config:
+            return {"reason": config.get("reason") if isinstance(config, dict) else "invalid_routing_config"}
+        node = {**node, "data_level": "normal", "data": _derive_node_data(node.get("repo"), "normal", config)}
+        gateway_exec = gateway_runner if gateway_runner is not None else runner
+        try:
+            provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))
+        except ConfigFileError as exc:
+            return {"reason": str(exc)}
+        snapshot_kwargs = {"key_allow_provider": provider}
+        if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
+        if runner is not None: snapshot_kwargs["run_cmd"] = runner
+        snapshot = readings.snapshot(**snapshot_kwargs)
+        if isinstance(snapshot, dict) and "reason" in snapshot: return {"reason": snapshot["reason"]}
+        return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat())
+    return route_fn
+
+
+def _run_split(args, reply_source, route_fn, runner, gateway_runner):
+    if route_fn is None:
+        route_fn = _split_route_fn(runner, gateway_runner)
+    if reply_source is None:
+        reply_source = (intake_split.reply_file_source(args.reply_file) if args.reply_file is not None
+                        else intake_split.no_launcher_reply_source)
+    try:
+        paths = intake_split.split_goal(args.goal, args.repo, args.base_sha, args.out, route_fn=route_fn,
+                                        reply_source=reply_source, risk=args.risk, repo_id=args.repo_id)
+    except intake_split.SplitRefused as exc:
+        message, payload = intake_split.render_refusal(exc)
+        print(message, file=sys.stderr)
+        print(payload)
+        return 1
+    _emit({"ok": True, "task_specs": [str(path) for path in paths]})
+    return 0
+
+
+def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, split_route_fn=None):
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -1454,6 +1499,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                 args.state_dir or _state_dir(), as_json=args.json, config_dir=explicit_cfg,
             ))
             return 0
+        if args.command == "split":
+            return _run_split(args, split_reply_source, split_route_fn, runner, gateway_runner)
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
