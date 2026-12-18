@@ -231,12 +231,26 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         )
         fake_agy.chmod(0o755)
 
-    def _write_dispatch_wrapper(self, name: str, *, before_wait_hook: str = "") -> Path:
+    def _write_dispatch_wrapper(
+        self,
+        name: str,
+        *,
+        before_wait_hook: str = "",
+        wait_stderr_log: Path | None = None,
+    ) -> Path:
         """Thin wrapper exporting isolated test env vars, then execing the REAL agy-dispatch.sh."""
         wrapper = self.root_real / name
         hook_block = ""
         if before_wait_hook:
             hook_block = f'if [ "$1" = "wait" ]; then\n{before_wait_hook}\nfi\n'
+        if wait_stderr_log is not None:
+            wait_exec = (
+                f'  "{self.fake_bin / "bash"}" "{AGY_DISPATCH}" wait --poll 1 "$@" 2>"{wait_stderr_log}"; _rc=$?\n'
+                f'  cat "{wait_stderr_log}" >&2\n'
+                '  exit "$_rc"\n'
+            )
+        else:
+            wait_exec = f'  exec "{self.fake_bin / "bash"}" "{AGY_DISPATCH}" wait --poll 1 "$@"\n'
         wrapper.write_text(
             "#!/bin/sh\n"
             f'export HOME="{self.fake_home}"\n'
@@ -253,7 +267,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             f"{hook_block}"
             'if [ "$1" = "wait" ]; then\n'
             '  shift\n'
-            f'  exec "{self.fake_bin / "bash"}" "{AGY_DISPATCH}" wait --poll 1 "$@"\n'
+            f"{wait_exec}"
             "fi\n"
             f'exec "{self.fake_bin / "bash"}" "{AGY_DISPATCH}" "$@"\n',
             encoding="utf-8",
@@ -531,6 +545,32 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(rcpt["ask_lines"][0], expected_pointer)
         self.assertEqual(remote_dispatch.latest_ask_lines(ledger.read_events(), "impl-a2")[0], expected_pointer)
 
+        # Ignored uncommitted regular CLOUD_ASK.md (via .git/info/exclude) is still committed, pushed, and recorded.
+        self._write_fake_agy(
+            'printf "def answer():\\n    return 43\\n" > src/app.py\n'
+            'git add src/app.py && git commit -q -m "update app" || exit 3\n'
+            'printf "/CLOUD_ASK.md\\n" >> .git/info/exclude\n'
+            'printf "Question: ignored uncommitted ask needs decision.\\n" > CLOUD_ASK.md\n'
+            'printf \'{"status":"SUCCESS","response":"Wrote ignored CLOUD_ASK.md without committing it."}\\n\'\n'
+            "exit 0"
+        )
+        wrapper_ign = self._write_dispatch_wrapper("dispatch_a2_ignored.sh")
+        cres_i, rcpt_i, ledger_i = self._dispatch_and_collect("impl-a2-ign", wrapper_ign)
+        branch_i = "workro/impl-a2-ign"
+        tip_i = self._origin_ref_sha(branch_i)
+        self.assertTrue(tip_i, f"expected task branch {branch_i} pushed to fake origin")
+        self.assertEqual(len(self._origin_rev_list(branch_i)), 2)
+        self.assertIn("ignored uncommitted ask needs decision", self._origin_show(f"{tip_i}:CLOUD_ASK.md"))
+        self.assertIn("return 43", self._origin_show(f"{tip_i}:src/app.py"))
+        self.assertEqual((cres_i.outcome, cres_i.exit_code, cres_i.commit), ("needs_human", 20, tip_i))
+        self.assertEqual(rcpt_i["status"], "needs_human")
+        self.assertEqual(rcpt_i.get("report_path"), "CLOUD_ASK.md")
+        self.assertEqual(rcpt_i.get("commit"), tip_i)
+        expected_pointer_i = f"question in CLOUD_ASK.md on branch {branch_i} at {tip_i}"
+        self.assertEqual(rcpt_i["ask_lines"][0], expected_pointer_i)
+        self.assertIn("Question: ignored uncommitted ask needs decision.", rcpt_i["ask_lines"])
+        self.assertEqual(remote_dispatch.latest_ask_lines(ledger_i.read_events(), "impl-a2-ign")[0], expected_pointer_i)
+
     def test_a3_commits_without_cloud_ask_or_done_marker_pushed_and_needs_human(self) -> None:
         """A3: commits on task branch, no CLOUD_ASK.md, no completion marker -> pushed and needs_human with sha."""
         self._write_fake_agy(
@@ -559,6 +599,32 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.assertIn(branch, rcpt["ask_lines"][0])
         self.assertEqual(remote_dispatch.latest_ask_lines(ledger.read_events(), "impl-a3"), rcpt["ask_lines"])
 
+        # Missing or malformed headless-result.json after status appears must still yield needs_human with tip sha.
+        for tag, action in (
+            ("miss", 'rm -f "$(dirname "$_f")/headless-result.json"'),
+            ("bad", 'printf "{not-valid-json" > "$(dirname "$_f")/headless-result.json"'),
+        ):
+            item_ref = f"impl-a3-{tag}"
+            hook = (
+                'for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n'
+                f'  for _f in "$WORKRO_CLOUD_STATE_DIR"/agy-tasks/{item_ref}-*/headless-status.json; do\n'
+                f'    [ -f "$_f" ] && {action} && break 2\n'
+                "  done\n"
+                "  sleep 0.1\n"
+                "done"
+            )
+            w = self._write_dispatch_wrapper(f"dispatch_a3_{tag}.sh", before_wait_hook=hook)
+            cres_x, rcpt_x, _ = self._dispatch_and_collect(item_ref, w)
+            br_x = f"workro/{item_ref}"
+            tip_x = self._origin_ref_sha(br_x)
+            self.assertTrue(tip_x, f"{tag}: expected branch {br_x} pushed")
+            self.assertEqual((cres_x.outcome, cres_x.exit_code, cres_x.commit), ("needs_human", 20, tip_x))
+            self.assertEqual(rcpt_x["status"], "needs_human")
+            self.assertEqual(rcpt_x["exit_code"], 20)
+            self.assertEqual(rcpt_x.get("commit"), tip_x)
+            self.assertNotIn("report_path", rcpt_x)
+            self.assertIn(tip_x, (rcpt_x.get("ask_lines") or [""])[0])
+
     def test_a4_out_of_scope_commit_refuses_push_and_keeps_existing_receipt(self) -> None:
         """A4: commit touching a file outside allowed list -> no push, clone kept, receipt/message as today."""
         self._write_fake_agy(
@@ -581,13 +647,32 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(rcpt["reason"], "needs_human: 需要人工介入")
         self.assertNotIn("commit", rcpt)
         self.assertNotIn("report_path", rcpt)
-        self.assertNotIn("ask_lines", rcpt)
+        self.assertEqual(rcpt.get("ask_lines"), ["Question: touched outside file."])
 
         # Clone directory is kept for human inspection.
         meta_files = list((self.agy_state / "agy-tasks").glob("impl-a4-*/meta.json"))
         self.assertEqual(len(meta_files), 1)
         clone_dir = Path(json.loads(meta_files[0].read_text(encoding="utf-8"))["clone_dir"])
         self.assertTrue(clone_dir.is_dir(), f"expected clone kept at {clone_dir}")
+
+        # Committed ask plus an unrelated untracked file also refuses push while preserving ask_lines.
+        self._write_fake_agy(
+            'printf "def answer():\\n    return 42\\n" > src/app.py\n'
+            'git add src/app.py && git commit -q -m "update app" || exit 3\n'
+            'printf "Question: choose a value.\\n" > CLOUD_ASK.md\n'
+            'git add CLOUD_ASK.md && git commit -q -m "add ask" || exit 3\n'
+            'printf "stray\\n" > stray.txt\n'
+            'printf \'{"status":"SUCCESS","response":"Left stray file."}\\n\'\n'
+            "exit 0"
+        )
+        wrapper_dirty = self._write_dispatch_wrapper("dispatch_a4_dirty.sh")
+        cres_d, rcpt_d, _ = self._dispatch_and_collect("impl-a4-dirty", wrapper_dirty, owned_files=["src/app.py"])
+        self.assertEqual(self._origin_ref_sha("workro/impl-a4-dirty"), "", "dirty clone must never be pushed")
+        self.assertEqual((cres_d.outcome, cres_d.exit_code, cres_d.commit, cres_d.reason),
+                         ("needs_human", 20, None, "needs_human: 需要人工介入"))
+        self.assertNotIn("commit", rcpt_d)
+        self.assertNotIn("report_path", rcpt_d)
+        self.assertEqual(rcpt_d.get("ask_lines"), ["Question: choose a value."])
 
     def test_a5_headless_result_response_scrubbed_bounded_and_malformed_safe(self) -> None:
         """A5: response text is scrubbed and bounded with the ask; missing/malformed file changes nothing else."""
@@ -625,6 +710,28 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             self.assertLessEqual(len(ln.encode("utf-8")), 400)
         self.assertNotIn("R" * 401, joined)
         self.assertNotIn("detail-line-44", joined)
+
+        # Single-line 6000-byte response must also be bounded in wait stderr diagnostic output.
+        huge_payload = self.root_real / "a5_huge.json"
+        huge_payload.write_text(json.dumps({"status": "SUCCESS", "response": "B" * 6000}) + "\n", encoding="utf-8")
+        wait_stderr_log = self.root_real / "a5_huge_wait.stderr"
+        self._write_fake_agy(
+            'printf "def answer():\\n    return 42\\n" > src/app.py\n'
+            'git add src/app.py && git commit -q -m "update app" || exit 3\n'
+            'printf "Question: bounded stderr check.\\n" > CLOUD_ASK.md\n'
+            'git add CLOUD_ASK.md && git commit -q -m "add ask" || exit 3\n'
+            f'cat "{huge_payload}"\n'
+            "exit 0"
+        )
+        wrapper_huge = self._write_dispatch_wrapper("dispatch_a5_huge.sh", wait_stderr_log=wait_stderr_log)
+        cres_h, rcpt_h, _ = self._dispatch_and_collect("impl-a5-huge", wrapper_huge)
+        tip_h = self._origin_ref_sha("workro/impl-a5-huge")
+        self.assertTrue(tip_h)
+        self.assertEqual((cres_h.outcome, cres_h.exit_code, cres_h.commit), ("needs_human", 20, tip_h))
+        wait_err = wait_stderr_log.read_text(encoding="utf-8")
+        self.assertIn("B" * 400, wait_err)
+        self.assertNotIn("B" * 401, wait_err)
+        self.assertNotIn("B" * 401, "\n".join(rcpt_h.get("ask_lines") or []))
 
         # Missing headless-result.json changes nothing else about the ask push/recording.
         self._write_fake_agy(
