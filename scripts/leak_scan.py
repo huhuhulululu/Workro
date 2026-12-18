@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan tracked working-tree files for leak shapes using only the stdlib."""
+"""Scan indexed Git blobs for leak shapes using only the stdlib."""
 
 import argparse
 from collections import Counter
@@ -63,7 +63,7 @@ def high_entropy(value):
     return classes == 3 and entropy >= ENTROPY_THRESHOLD
 
 
-def load_allowlist(root):
+def load_allowlist(root, *, read_blob=None):
     path = root / ".leakscan-allow"
     if path.is_symlink():
         raise ValueError("allowlist must be a regular repository file")
@@ -72,7 +72,8 @@ def load_allowlist(root):
     if not path.is_file():
         raise ValueError("allowlist must be a regular repository file")
     rules = {}
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    data = path.read_bytes() if read_blob is None else read_blob(path.name)
+    for number, line in enumerate(data.decode("utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         name, separator, expression = line.partition(":")
@@ -117,13 +118,13 @@ def _concatenated_tailnet_suffixes(line):
                 yield match.group()
 
 
-def scan(root, paths, allowed, words):
+def scan(root, paths, allowed, words, *, read_blob=None):
     found = False
     for name in paths:
         path = root / name
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
             raise ValueError("tracked files must be readable regular files")
-        data = path.read_bytes()
+        data = path.read_bytes() if read_blob is None else read_blob(name)
         encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
         file_patterns = [
             (kind, pattern)
@@ -165,6 +166,35 @@ def scan(root, paths, allowed, words):
     return int(found)
 
 
+def _index_blobs(root):
+    entries = subprocess.check_output(
+        ["git", "ls-files", "--stage", "-z"], cwd=root, stderr=subprocess.DEVNULL,
+    )
+    blobs = {}
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        metadata, name = entry.split(b"\t", 1)
+        mode, oid, stage = metadata.split()
+        if stage != b"0" or mode not in (b"100644", b"100755"):
+            raise ValueError("tracked files must have regular, resolved index entries")
+        blobs[os.fsdecode(name)] = oid
+    return blobs
+
+
+def _read_blob(process, oid):
+    process.stdin.write(oid + b"\n")
+    process.stdin.flush()
+    header = process.stdout.readline().split()
+    if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+        raise ValueError("cannot read indexed blob")
+    size = int(header[2])
+    data = process.stdout.read(size)
+    if len(data) != size or process.stdout.read(1) != b"\n":
+        raise ValueError("truncated indexed blob")
+    return data
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
@@ -172,9 +202,7 @@ def main(argv=None):
         root = Path(subprocess.check_output(
             ["git", "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL,
         ).decode().strip())
-        paths = os.fsdecode(subprocess.check_output(
-            ["git", "ls-files", "-z"], cwd=root, stderr=subprocess.DEVNULL,
-        )).split("\0")
+        blobs = _index_blobs(root)
         words = []
         words_file = os.environ.get("WORKRO_LEAK_WORDS_FILE")
         if words_file:
@@ -183,7 +211,19 @@ def main(argv=None):
                 raise ValueError("denylist must be a readable regular file")
             words = [("denylist", re.compile(re.escape(word), re.I))
                      for word in word_path.read_text(encoding="utf-8").splitlines() if word.strip()]
-        return scan(root, [name for name in paths if name], load_allowlist(root), words)
+        with subprocess.Popen(
+            ["git", "--no-replace-objects", "cat-file", "--batch"], cwd=root,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as process:
+            def read_blob(name):
+                return _read_blob(process, blobs[name])
+
+            allowed = load_allowlist(root, read_blob=read_blob if ".leakscan-allow" in blobs else None)
+            result = scan(root, blobs, allowed, words, read_blob=read_blob)
+            process.stdin.close()
+            if process.wait() != 0:
+                raise ValueError("cannot read repository blobs")
+            return result
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
         # Exception messages may contain a local path, a denylist word, or regex text.
         print("leak-scan: cannot load repository files or scanner configuration", file=sys.stderr)
