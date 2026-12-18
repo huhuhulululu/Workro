@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 5c5f8b31a19024e9d75172d2
+SHA: b6e9c5a9bd5f3cac81e86e671dd672b9aac73e46
+Scope: ad0aa37..b6e9c5a adds src/workro/vm_keyscan.py and tests/test_s9_vm_keyscan.py only (1007 insertions, no existing code touched, no callers yet).
+Checks: PYTHONPATH=src python3 -m pytest -q tests/test_s9_vm_keyscan.py -> 7 passed (K1-K7).
+Correctness: chunked scan keeps len(key)-1 overlap so boundary-split keys are found; O_NOFOLLOW plus fstat regular-file checks guard against swaps; key file is validated (owner, mode <= 0600, regular, size cap) on both lstat and fstat; hit beats error, error beats clean; walk is iterative and never follows symlinks.
+Leak safety: hits are relative names, redacted to <redacted-path> when the name or escaped name contains the key; audit record contains only run_id, classes, file_count and status; no key bytes in exceptions or repr.
+Non-blocking notes:
+- A top-level target that is itself a symlink is skipped and can produce status clean with file_count 0 (asserted by K4). Callers should not treat clean with file_count 0 as proof that an artifact was scanned.
+- _strip_trailing_sep is also applied to the key path, so "key/" resolves to the regular file "key" and is not rejected.
+- The tests need PYTHONPATH=src (or an installed package) to import workro; this matches how other tests are run but is not self-contained.
