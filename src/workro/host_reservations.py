@@ -1214,6 +1214,23 @@ def _reconcile_registry(
 # ---------- Public API ----------
 
 
+def register_state_dir(
+    state_dir: Union[str, Path],
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> None:
+    """Track a dispatch ledger for host counts without creating a reservation."""
+    norm_state_dir = _normalize_state_dir(state_dir)
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
+    with _host_lock(cfg_dir, timeout):
+        doc = _read_registry_locked(cfg_dir)
+        if norm_state_dir not in doc["state_dirs"]:
+            doc["state_dirs"].append(norm_state_dir)
+            _atomic_write_registry_locked(cfg_dir, doc)
+
+
 def reserve(
     host: str,
     pool: str,
