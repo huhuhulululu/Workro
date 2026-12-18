@@ -8,6 +8,7 @@ home directory, touches the network, or starts a subprocess.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -788,6 +789,281 @@ class TestVmKeyscan(unittest.TestCase):
         self.assertEqual(fifo_hit_res.status, STATUS_ERROR)
         self.assertEqual(fifo_hit_res.error, "non_regular_entry")
         self.assertEqual(fifo_hit_res.hits, ("leaked.log",))
+
+    # ------------------------------------------------------------------
+    # Round 2 review findings F1-F7 (each red on the round 1 module).
+    # ------------------------------------------------------------------
+
+    def _assert_never_renders(self, res: KeyScanResult, key: str) -> None:
+        key_bytes = key.encode("utf-8")
+        for text in (repr(res), str(res), ascii(res), json.dumps(list(res.hits))):
+            self.assertNotIn(key, text)
+            self.assertNotIn(key_bytes, text.encode("utf-8", "surrogateescape"))
+        for hit_name in res.hits:
+            self.assertNotIn(key_bytes, os.fsencode(hit_name))
+
+    # F1: an intermediate symlink component is never followed, for targets
+    # and for the key file path.
+    def test_f1_intermediate_symlink_component_not_followed(self) -> None:
+        self._write_file(
+            self.outside_dir, "record", b"leaked=" + self.fake_key_bytes + b"\n"
+        )
+        self._write_file(
+            self.outside_dir,
+            os.path.join("sub", "deep.log"),
+            b"leaked=" + self.fake_key_bytes + b"\n",
+        )
+        tree = os.path.join(self.root, "f1-tree")
+        os.makedirs(tree)
+        os.symlink(self.outside_dir, os.path.join(tree, "link"))
+
+        # Sanity: the outside file really holds the key.
+        direct = scan_for_key(self.key_file, [os.path.join(self.outside_dir, "record")])
+        self.assertEqual(direct.status, STATUS_HIT)
+
+        for target in (
+            os.path.join(tree, "link", "record"),
+            os.path.join(tree, "link", "sub"),
+            os.path.join(tree, "link", "sub", "deep.log"),
+        ):
+            res = scan_for_key(self.key_file, [target])
+            self.assertEqual(res.status, STATUS_CLEAN, msg="symlink component followed")
+            self.assertEqual(res.hits, ())
+            self.assertEqual(res.file_count, 0)
+            self.assertIsNone(res.error)
+
+        # Key file reached through a symlinked directory: never read.
+        key_dir_link = os.path.join(self.root, "keys-link")
+        os.symlink(self.key_dir, key_dir_link)
+        self._write_file(self.scan_root, "ok.txt", b"clean\n")
+        kres = scan_for_key(
+            os.path.join(key_dir_link, os.path.basename(self.key_file)),
+            [self.scan_root],
+        )
+        self.assertEqual(kres.status, STATUS_ERROR)
+        self.assertEqual(kres.error, "key_file_not_regular")
+
+    # F2: multi-level dot-dot behind a symlink behaves like the one-level case.
+    def test_f2_multilevel_dotdot_through_symlink_not_followed(self) -> None:
+        self._write_file(
+            self.outside_dir,
+            os.path.join("sub", "record.log"),
+            b"leaked=" + self.fake_key_bytes + b"\n",
+        )
+        os.makedirs(os.path.join(self.outside_dir, "sub", "x", "y"))
+        tree = os.path.join(self.root, "f2-tree")
+        os.makedirs(tree)
+        link = os.path.join(tree, "link")
+        os.symlink(self.outside_dir, link)
+
+        for target in (
+            os.path.join(link, "sub", "x", ".."),
+            os.path.join(link, "sub", "x", "y", "..", ".."),
+            os.path.join(link, "sub", "x", "..", "record.log"),
+        ):
+            res = scan_for_key(self.key_file, [target])
+            self.assertEqual(res.status, STATUS_CLEAN, msg="dot-dot followed symlink")
+            self.assertEqual(res.hits, ())
+            self.assertEqual(res.file_count, 0)
+
+        # Positive control: multi-level dot-dot over real directories works.
+        real = os.path.join(tree, "real")
+        os.makedirs(os.path.join(real, "a", "b"))
+        self._write_file(real, "hit.log", b"k=" + self.fake_key_bytes + b"\n")
+        res = scan_for_key(self.key_file, [os.path.join(real, "a", "b", "..", "..")])
+        self.assertEqual(res.status, STATUS_HIT)
+        self.assertEqual(res.hits, ("hit.log",))
+        self.assertEqual(res.file_count, 1)
+
+    # F3: the walk opens each child relative to its parent descriptor, so an
+    # ancestor swapped for a symlink between listing and open stays inside.
+    def test_f3_ancestor_swapped_for_symlink_during_walk(self) -> None:
+        tree = os.path.join(self.root, "f3-tree")
+        self._write_file(tree, os.path.join("a", "b", "clean.txt"), b"clean\n")
+        decoy = os.path.join(self.root, "f3-outside")
+        self._write_file(
+            decoy,
+            os.path.join("b", "secret.log"),
+            b"leaked=" + self.fake_key_bytes + b"\n",
+        )
+        ancestor = os.path.join(tree, "a")
+        moved = os.path.join(self.root, "f3-moved")
+        real_stat = os.stat
+        fired = []
+
+        def _swapping_stat(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if not fired and path == "b" and kwargs.get("dir_fd") is not None:
+                fired.append(True)
+                os.rename(ancestor, moved)
+                os.symlink(decoy, ancestor)
+            return result
+
+        with mock.patch("workro.vm_keyscan.os.stat", side_effect=_swapping_stat):
+            res = scan_for_key(self.key_file, [tree])
+        self.assertEqual(fired, [True])
+        self.assertNotEqual(res.status, STATUS_HIT, msg="walk left the tree")
+        self.assertEqual(res.status, STATUS_CLEAN)
+        self.assertEqual(res.hits, ())
+        self.assertEqual(res.file_count, 1)
+
+    # F4: a dot-dot step that cannot be checked (no search permission) is an
+    # error, never dropped into a clean result.
+    def test_f4_inaccessible_dotdot_step_is_error(self) -> None:
+        tree = os.path.join(self.root, "f4-tree")
+        locked = os.path.join(tree, "locked")
+        os.makedirs(locked)
+        self._write_file(tree, "clean", b"clean\n")
+        os.chmod(locked, 0o600)  # readable, but no search permission
+        self.addCleanup(self._restore_mode, locked, 0o700)
+        target = os.path.join(locked, "..", "clean")
+
+        with contextlib.ExitStack() as stack:
+            if os.geteuid() == 0:
+                # Root bypasses permission bits: emulate the kernel's refusal
+                # of any lookup that has to search inside ``locked``.
+                locked_st = os.lstat(locked)
+                real_open, real_stat, real_lstat = os.open, os.stat, os.lstat
+
+                def _denied(path, dir_fd) -> bool:
+                    if dir_fd is not None:
+                        return os.path.samestat(os.fstat(dir_fd), locked_st)
+                    return isinstance(path, str) and path.startswith(locked + os.sep)
+
+                def _wrap(real):
+                    def _inner(path, *args, **kwargs):
+                        if _denied(path, kwargs.get("dir_fd")):
+                            raise PermissionError(13, "Permission denied")
+                        return real(path, *args, **kwargs)
+
+                    return _inner
+
+                for name, real in (
+                    ("open", real_open),
+                    ("stat", real_stat),
+                    ("lstat", real_lstat),
+                ):
+                    stack.enter_context(
+                        mock.patch(f"workro.vm_keyscan.os.{name}", side_effect=_wrap(real))
+                    )
+            res = scan_for_key(self.key_file, [target])
+
+        self.assertEqual(res.status, STATUS_ERROR, msg="unchecked step dropped")
+        self.assertEqual(res.error, "walk_error")
+        self.assertEqual(res.hits, ())
+
+    # F5: a hit name whose escaped rendering completes the key is redacted, so
+    # the key never appears in repr/str/ascii of any result.
+    def test_f5_escaped_hit_name_cannot_render_key(self) -> None:
+        escape_key = "x01synth-escape-tail-0042"
+        escape_key_file = self._write_key_file(
+            "escape.key", escape_key.encode("utf-8") + b"\n", 0o600
+        )
+        tree = os.path.join(self.root, "f5-tree")
+        os.makedirs(tree)
+        crafted = "\x01synth-escape-tail-0042"
+        self.assertNotIn(escape_key, crafted)
+        self.assertIn(escape_key, repr(crafted))
+        crafted_path = self._write_file(
+            tree, crafted, b"v=" + escape_key.encode("utf-8") + b"\n"
+        )
+
+        for targets in ([tree], [crafted_path]):
+            res = scan_for_key(escape_key_file, targets)
+            self.assertEqual(res.status, STATUS_HIT)
+            self.assertEqual(res.hits, (REDACTED_PATH_PLACEHOLDER,))
+            self._assert_never_renders(res, escape_key)
+            line = format_zero_hit_record("run-f5-001", res)
+            self.assertNotIn(escape_key, line)
+
+    # F6: the audit line never holds key bytes, even for an error result that
+    # carries no fingerprint and a run id that embeds the key.
+    def test_f6_unfingerprinted_error_result_never_echoes_run_id_key(self) -> None:
+        loose_key = self._write_key_file("loose.key", self.fake_key_bytes + b"\n", 0o644)
+        self._write_file(self.scan_root, "ok.txt", b"clean\n")
+        perm_res = scan_for_key(loose_key, [self.scan_root])
+        self.assertEqual(perm_res.status, STATUS_ERROR)
+        self.assertEqual(perm_res.error, "key_file_permissions")
+        missing_res = scan_for_key(
+            os.path.join(self.key_dir, "absent.key"), [self.scan_root]
+        )
+        manual_res = KeyScanResult(status=STATUS_ERROR)
+
+        leaky_run_id = f"run-{self.fake_key}"
+        for res in (perm_res, missing_res, manual_res):
+            line = format_zero_hit_record(leaky_run_id, res)
+            self.assertNotIn(self.fake_key, line)
+            self.assertNotIn(self.fake_key_bytes, line.encode("utf-8"))
+            parsed = json.loads(line)
+            self.assertEqual(parsed["run_id"], vm_keyscan.REDACTED_RUN_ID)
+            self.assertRegex(parsed["run_id_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(parsed["result"], STATUS_ERROR)
+            self.assertEqual(tuple(parsed["artifact_classes"]), DEFAULT_ARTIFACT_CLASSES)
+            # Custom class names cannot be proven key-free without a key.
+            with self.assertRaises(ValueError) as ctx:
+                format_zero_hit_record(
+                    "run-f6-001", res, artifact_classes=[self.fake_key]
+                )
+            self.assertNotIn(self.fake_key, str(ctx.exception))
+
+    # F7: any read error makes the result an error even when a file hits, and
+    # a run id cannot carry the key into the line via a stripped result.
+    def test_f7_read_error_beats_hit_and_run_id_validated(self) -> None:
+        tree = os.path.join(self.root, "f7-tree")
+        os.makedirs(tree)
+        self._write_file(tree, "a-hit.log", b"k=" + self.fake_key_bytes + b"\n")
+        failing = self._write_file(
+            tree,
+            "b-big.bin",
+            self.fake_key_bytes + (b"C" * (CHUNK_SIZE + 64)),
+        )
+        failing_st = os.stat(failing)
+        real_fdopen = os.fdopen
+
+        class _FailOnSecondRead:
+            def __init__(self, fh) -> None:
+                self._fh = fh
+                self._reads = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                self._fh.close()
+
+            def fileno(self) -> int:
+                return self._fh.fileno()
+
+            def read(self, *args):
+                self._reads += 1
+                if self._reads >= 2:
+                    raise OSError(5, "Input/output error")
+                return self._fh.read(*args)
+
+        def _fdopen(fd, *args, **kwargs):
+            fh = real_fdopen(fd, *args, **kwargs)
+            if os.path.samestat(os.fstat(fd), failing_st):
+                return _FailOnSecondRead(fh)
+            return fh
+
+        with mock.patch("workro.vm_keyscan.os.fdopen", side_effect=_fdopen):
+            res = scan_for_key(self.key_file, [tree])
+        self.assertEqual(res.status, STATUS_ERROR, msg="read error masked by hit")
+        self.assertEqual(res.error, "unreadable_file")
+        self.assertEqual(res.hits, ("a-hit.log",))
+        self.assertEqual(res.file_count, 2)
+
+        # A result copied without the scan fingerprint must not let a
+        # valid-looking run id carry the key into the line.
+        hit_res = scan_for_key(self.key_file, [os.path.join(tree, "a-hit.log")])
+        self.assertEqual(hit_res.status, STATUS_HIT)
+        stripped = dataclasses.replace(hit_res)
+        line = format_zero_hit_record(f"run-{self.fake_key}", stripped)
+        self.assertNotIn(self.fake_key, line)
+        self.assertEqual(json.loads(line)["result"], STATUS_HIT)
+        with self.assertRaises(ValueError) as ctx:
+            format_zero_hit_record(f"run-{self.fake_key}", hit_res)
+        self.assertNotIn(self.fake_key, str(ctx.exception))
 
 
 if __name__ == "__main__":
