@@ -1565,8 +1565,11 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
         ):
             if token not in macos_exec:
                 violations.append(f"ci.yml macOS pull_request execution missing: {token}")
-        if "tests/test_workro_run.py" not in ubuntu_exec:
-            violations.append("ci.yml Ubuntu pull_request execution missing: tests/test_workro_run.py")
+        partition_call = 'partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"'
+        if ubuntu_exec.lstrip().partition("\n")[0].rstrip() != partition_call:
+            violations.append(
+                "ci.yml Ubuntu pull_request execution must partition tests/test_workro_run.py into the serial pass"
+            )
         xdist_match = re.search(
             r"(?ms)^(\s*)if python -c 'import xdist' >/dev/null 2>&1; then\n(.*?)^\1else\n(.*?)^\1fi\b",
             ubuntu_exec,
@@ -2322,6 +2325,15 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     1,
                 ),
                 "-n auto --dist loadfile",
+            ),
+            (
+                "ubuntu_pr_uses_wrong_serial_partition_target",
+                workflow.replace(
+                    'partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"',
+                    'partition_pr_tests Linux tests/test_workro_run.py.bak "${pr_tests[@]}"',
+                    1,
+                ),
+                "must partition tests/test_workro_run.py into the serial pass",
             ),
             (
                 "ubuntu_pr_drops_parallel_xdist",
