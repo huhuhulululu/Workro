@@ -810,6 +810,12 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
 class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
     _configure_remote_env = remote_tests.RemoteDispatchAdapterTests._configure_remote_env
 
+    def fresh_snapshot(self):
+        snap = super().fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
+        return snap
+
     def setUp(self) -> None:
         super().setUp()
         self.ssh_bin = self.root / "fake_ssh_bin"

@@ -2849,6 +2849,8 @@ class CliRoutePlacementConstraintTests(CliFlowMixin, unittest.TestCase):
 
     def _snapshot(self):
         snap = self.fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
         snap["accounts"].append({
             "lane": "grok", "account": "acct-x1", "family": "xai", "group": "xai",
             "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80},

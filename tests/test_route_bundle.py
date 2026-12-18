@@ -151,6 +151,7 @@ def _pool_to_fixtures(pool, rules, task_type="implement"):
         "readings_map": {"lanes": map_lanes, "providers": {}, "valid": True},
     }, {
         "taken_at": BUNDLE_NOW,
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": BUNDLE_NOW, "reason": None},
         "accounts": accounts,
         "key_allow": key_allow,
         "local": {"state": "enough"},

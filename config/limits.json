@@ -3,6 +3,20 @@
     "value": 600,
     "source": "default-unsourced"
   },
+  "remote_host_load_max": {
+    "value": {
+      "writer": 3,
+      "review": 4
+    },
+    "source": "default-unsourced"
+  },
+  "placement_exec_host": {
+    "value": {
+      "remote-a": "remote-a",
+      "agy_cloud": "remote-a"
+    },
+    "source": "default-unsourced"
+  },
   "local_workers": {
     "value": [
       2,

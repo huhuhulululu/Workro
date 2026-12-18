@@ -174,6 +174,7 @@ def _backup_review_env(
         accts.extend(extra_accounts)
     snap: Dict[str, Any] = {
         "taken_at": _NOW_ISO,
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": _NOW_ISO, "reason": None},
         "accounts": accts,
         "key_allow": [],
         "local": {"state": "enough", "external_procs": 0},

@@ -361,11 +361,16 @@ def build_env(
         "repo_policy": repo_policy(
             repos if repos is not None else {"org-a/repo-open": {"local_only": False}}
         ),
-        "limits": limits(freshness_s=freshness_s),
+        "limits": limits(freshness_s=freshness_s, extra={"placement_exec_host": {"value": {
+            "remote-a": "remote-a", "agy_cloud": "remote-a",
+            "remote-x": "fixture-off-host", "remote-y": "fixture-off-host",
+            "cloud-x": "fixture-off-host", "cloud-y": "fixture-off-host",
+        }}}),
         "readings_map": readings_map,
     }
     snapshot = {
         "taken_at": taken_at,
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": taken_at, "reason": None},
         "accounts": accounts,
         "key_allow": [] if key_allow is None else key_allow,
         "local": {"state": "enough"} if local is None else local,
@@ -466,6 +471,7 @@ def review_delivery_env(
     }
     snapshot = {
         "taken_at": now,
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": now, "reason": None},
         "accounts": accounts,
         "key_allow": [],
         "local": {

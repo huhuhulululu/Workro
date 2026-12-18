@@ -15,7 +15,9 @@ import subprocess
 
 CLI_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cli"
 PLAN_SHA = "a" * 64
-SSH_STUB = '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n'
+SSH_STUB = ('#!/bin/sh\nfor arg do command=$arg; done\n'
+            'if [ "$command" = "cat /proc/loadavg" ]; then printf "0.5 0.5 0.5\\n"; exit 0; fi\n'
+            'exec /bin/sh -c "$command"\n')
 
 
 def load_cli_json(name: str):
@@ -27,6 +29,8 @@ def load_cli_config_snapshot(*, stamp: bool = False):
     snapshot = load_cli_json("snapshot.json")
     if stamp:
         snapshot["taken_at"] = datetime.now(timezone.utc).isoformat()
+    snapshot["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snapshot["taken_at"], "reason": None}
     return config, snapshot
 
 
