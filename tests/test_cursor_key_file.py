@@ -1091,6 +1091,235 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    # ------------------------------------------------------------------
+    # Round-3 regression tests (F1-F4, red on 8125a64a before fixes)
+    # ------------------------------------------------------------------
+    def test_f1_egress_jq_child_does_not_see_cursor_key_file(self) -> None:
+        self._write_configs(
+            dispatch_script=_VENDOR_CURSOR_DISPATCH,
+            cursor_cloud_extra={
+                "key_file": str(self.dummy_key),
+                "repo_policy": str(self.dummy_policy),
+                "cloud_lane_file": str(self.dummy_lane),
+                "policy_required": self.dummy_policy_required,
+            },
+        )
+        shim_bin = self.root / "f1_jq_shim_bin"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        jq_record = self.root / "f1_jq_seen.json"
+        jq_shim = shim_bin / "jq"
+        jq_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"rec = {str(jq_record)!r}\n"
+            f"dummy_path = {str(self.dummy_key)!r}\n"
+            "val = os.environ.get('WORKRO_CURSOR_API_KEY_FILE')\n"
+            "with open(rec, 'w', encoding='utf-8') as f:\n"
+            "    json.dump({'present': 'WORKRO_CURSOR_API_KEY_FILE' in os.environ, 'equals_dummy': val == dummy_path}, f)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        jq_shim.chmod(0o700)
+
+        ledger = Ledger(str(self.root / "state_f1_jq"))
+        new_path = f"{shim_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        with patch.dict(os.environ, {"PATH": new_path}, clear=False):
+            ex = cursor_cloud.execute_cursor_cloud(
+                self._make_record("impl-f1-jq", "impl-f1-jq"),
+                placement="cursor_cloud",
+                ledger=ledger,
+                handover={"node": "impl-f1-jq", "data_level": "normal"},
+                config_dir=self.config_dir,
+                now=1700000000.0,
+            )
+        self.assertTrue(jq_record.is_file(), "jq shim must be invoked by egress-gate.sh")
+        seen = json.loads(jq_record.read_text(encoding="utf-8"))
+        self.assertFalse(seen["present"], f"jq child saw WORKRO_CURSOR_API_KEY_FILE: {seen}")
+        self.assertFalse(seen["equals_dummy"], f"jq child saw dummy key path: {seen}")
+        self.assertEqual(ex.exit_code, 66, ex)
+        self.assertTrue(ex.reason and ex.reason.startswith("cursor_cloud_egress_gate"), ex.reason)
+
+    def test_f1_post_line53_child_does_not_see_cursor_key_file(self) -> None:
+        self._write_configs(
+            dispatch_script=_VENDOR_CURSOR_DISPATCH,
+            cursor_cloud_extra={
+                "key_file": str(self.dummy_key),
+                "repo_policy": str(self.dummy_policy),
+                "cloud_lane_file": str(self.dummy_lane),
+                "policy_required": self.dummy_policy_required,
+            },
+        )
+        shim_bin = self.root / "f1_grep_shim_bin"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        grep_record = self.root / "f1_grep_seen.json"
+        grep_shim = shim_bin / "grep"
+        grep_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"rec = {str(grep_record)!r}\n"
+            f"dummy_path = {str(self.dummy_key)!r}\n"
+            "val = os.environ.get('WORKRO_CURSOR_API_KEY_FILE')\n"
+            "with open(rec, 'w', encoding='utf-8') as f:\n"
+            "    json.dump({'present': 'WORKRO_CURSOR_API_KEY_FILE' in os.environ, 'equals_dummy': val == dummy_path}, f)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        grep_shim.chmod(0o700)
+
+        ledger = Ledger(str(self.root / "state_f1_grep"))
+        new_path = f"{shim_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        with patch.dict(os.environ, {"PATH": new_path}, clear=False):
+            ex = cursor_cloud.execute_cursor_cloud(
+                self._make_record("impl-f1-grep", "impl-f1-grep"),
+                placement="cursor_cloud",
+                ledger=ledger,
+                handover={"node": "impl-f1-grep", "data_level": "normal"},
+                config_dir=self.config_dir,
+                now=1700000000.0,
+            )
+        self.assertTrue(grep_record.is_file(), "grep child after line 53 / pyrun check must be invoked")
+        seen = json.loads(grep_record.read_text(encoding="utf-8"))
+        self.assertFalse(seen["present"], f"post-line-53 child saw WORKRO_CURSOR_API_KEY_FILE: {seen}")
+        self.assertFalse(seen["equals_dummy"], f"post-line-53 child saw dummy key path: {seen}")
+        self.assertEqual(ex.exit_code, 2, ex)
+        self.assertNotEqual(ex.status, "submitted")
+
+    def test_f2_policy_required_accepts_absolute_path_key_with_trailing_slash(self) -> None:
+        abs_key = "/fixture/repo/"
+        abs_policy = self.secrets_dir / "sentinel_abs_trailing_policy.json"
+        abs_policy.write_text(
+            json.dumps({self.REPO: {"local_only": False}, abs_key: {"local_only": True}}) + "\n",
+            encoding="utf-8",
+        )
+        egress_sh = _REPO_ROOT / "vendor" / "legacy" / "scripts" / "lib" / "egress-gate.sh"
+        proc = subprocess.run(
+            [
+                "/bin/bash",
+                "-c",
+                '. "$1" && egress_gate "$2" "$3" "$4" "$5"',
+                "_",
+                str(egress_sh),
+                self.REPO,
+                str(abs_policy),
+                str(self.dummy_lane),
+                abs_key,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        for req_val in (abs_key, f"{self.REPO} {abs_key}"):
+            with self.subTest(policy_required=req_val):
+                self._write_configs(
+                    cursor_cloud_extra={
+                        "key_file": str(self.dummy_key),
+                        "repo_policy": str(abs_policy),
+                        "cloud_lane_file": str(self.dummy_lane),
+                        "policy_required": req_val,
+                    },
+                )
+                cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir=self.state)
+                self.assertIsNone(err)
+                self.assertIsNotNone(cfg)
+                self.assertEqual(cfg["policy_required"], req_val)
+
+    def test_f3_state_dir_root_refuses_key_file_under_resolved_state_dir(self) -> None:
+        self._write_configs(
+            cursor_cloud_extra={
+                "key_file": str(self.dummy_key),
+                "repo_policy": str(self.dummy_policy),
+                "cloud_lane_file": str(self.dummy_lane),
+            },
+        )
+        # state_dir="/" resolves to "/", which contains every absolute file path.
+        cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir="/")
+        self.assertIsNone(cfg)
+        self.assertEqual(err, "cursor_key_file_in_state_dir")
+
+        # Also check via WORKRO_STATE_DIR="/" with no explicit state_dir argument.
+        with patch.dict(os.environ, {"WORKRO_STATE_DIR": "/"}, clear=False):
+            cfg_env, err_env = cursor_cloud.load_cursor_cloud_config(self.config_dir)
+        self.assertIsNone(cfg_env)
+        self.assertEqual(err_env, "cursor_key_file_in_state_dir")
+
+        # Also verify repo_policy and cloud_lane_file are refused when state_dir="/".
+        for field, path_val in (("repo_policy", str(self.dummy_policy)), ("cloud_lane_file", str(self.dummy_lane))):
+            with self.subTest(field=field):
+                self._write_configs(cursor_cloud_extra={field: path_val})
+                c, e = cursor_cloud.load_cursor_cloud_config(self.config_dir, state_dir="/")
+                self.assertIsNone(c)
+                self.assertEqual(e, f"cursor_{field}_in_state_dir")
+
+    def test_f4_k5_claude_collect_without_placement_preserves_base_timing(self) -> None:
+        claude_script = self.root / "fake_claude_f4.py"
+        claude_script.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        claude_script.chmod(0o700)
+        self._write_configs(
+            claude_cloud_block={
+                "dispatch_script": str(claude_script),
+                "base": "main",
+                "wait_timeout_s": 4,
+                "poll_s": 1,
+                "deadline_s": 60,
+            },
+        )
+        # Set cursor_cloud wait_timeout_s=2, poll_s=0.1 and claude_cloud wait_timeout_s=4, poll_s=1, deadline_s=60.
+        cfg_path = self.config_dir / "local-exec.json"
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        doc["cursor_cloud"]["wait_timeout_s"] = 2
+        doc["cursor_cloud"]["poll_s"] = 0.1
+        cfg_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        ledger = Ledger(str(self.root / "state_f4_timing"))
+        rec = exec_local.DispatchRecord(
+            node_id="impl-f4-timing", task_id="impl-f4-timing", attempt_id=1, lane="claude-cloud",
+            agent="claude", model="sonnet", effort="high", account_handle="acct-cl1",
+            target_repo_key=self.REPO, base_sha=self.base_sha, owned_files=("src/app.py",),
+            spec_text="Goal: synthetic claude timing test", node_type="implement", family="claude",
+            fence=1, branch="workro/impl-f4-timing",
+        )
+        with patch("workro.cursor_cloud._claude_plane_refusal", return_value=None):
+            ex = cursor_cloud.execute_cursor_cloud(
+                rec,
+                placement="claude_cloud",
+                ledger=ledger,
+                handover={"node": "impl-f4-timing", "data_level": "normal"},
+                config_dir=self.config_dir,
+                now=1700000000.0,
+                runner=lambda argv, cwd=None, env=None, timeout=None: exec_local.CommandResult(
+                    0, json.dumps({"dispatch_id": "cl_f4_001", "branch": "workro/impl-f4-timing"}) + "\n"
+                ),
+            )
+        self.assertEqual(ex.status, "submitted", ex.reason)
+
+        clock = [0.0]
+
+        def _mono() -> float:
+            return clock[0]
+
+        def _sleep(dt: float) -> None:
+            clock[0] += dt
+
+        def _empty_git(argv, cwd=None, env=None, timeout=None):
+            return exec_local.CommandResult(0, "", "")
+
+        # Collect without placement or timing overrides must keep base timing (2 s, not 4 s).
+        cres = cursor_cloud.collect_cursor_cloud(
+            ex,
+            ledger=ledger,
+            config_dir=self.config_dir,
+            git_runner=_empty_git,
+            now=1700000010.0,
+            sleep_fn=_sleep,
+            monotonic_fn=_mono,
+        )
+        self.assertEqual((cres.outcome, cres.commit, cres.reason), ("timeout", None, "claude_cloud_collect_timeout"))
+        self.assertAlmostEqual(clock[0], 2.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

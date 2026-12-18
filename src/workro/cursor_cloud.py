@@ -37,7 +37,7 @@ _CURSOR_CFG_ENV_MAP: Tuple[Tuple[str, str], ...] = (
     ("policy_required", "WORKRO_POLICY_REQUIRED"),
 )
 _POLICY_REQUIRED_TOKEN_RE = re.compile(
-    r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)?|/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)$",
+    r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)?|/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?)$",
     re.ASCII,
 )
 _valid_poll_s, _valid_sha = (lambda v: type(v) in (int, float) and math.isfinite(v) and 0 < v <= 3600.0), (lambda raw: s if (s := accept._normalize_git_sha(raw)) and s.strip("0") else None)
@@ -80,12 +80,10 @@ def _cursor_child_env(cfg: Mapping[str, Any], base=None) -> Dict[str, str]:
     """Allowlisted child env for cursor_cloud plus the four explicitly configured variables only.
 
     Boundary note (C3): cursor_cloud.py confines these four variables strictly to the
-    configured cursor_cloud dispatch child (never git or claude_cloud children). The
-    unedited vendored cursor-dispatch.sh reads WORKRO_CURSOR_API_KEY_FILE into C_KEY_FILE
-    without unsetting it, so bash re-exports WORKRO_CURSOR_API_KEY_FILE to binaries the
-    script itself runs (such as egress-gate.sh / jq); that exposes the key file path, not
-    key bytes, to those grandchildren. Closing that re-export requires editing the
-    vendored script and is deferred out of this task.
+    configured cursor_cloud dispatch child (never git or claude_cloud children), and
+    vendored cursor-dispatch.sh immediately unsets WORKRO_CURSOR_API_KEY_FILE after
+    reading it into C_KEY_FILE so downstream children (egress-gate.sh / jq, grep, git)
+    do not inherit the key file path.
     """
     env = _clean_env(base)
     for cfg_key, env_key in _CURSOR_CFG_ENV_MAP:
@@ -129,12 +127,21 @@ def _valid_script(raw: Any, check_exec: bool, *, tag: str = "cursor") -> Tuple[O
     except OSError: return (None, not_exec) if check_exec else (script, None)
     if not stat.S_ISREG(st.st_mode): return None, bad
     return (None, not_exec) if (check_exec and (not (st.st_mode & 0o111) or not os.access(script, os.X_OK))) else (script, None)
-def _in_repo(path: str, roots: Sequence[str] = ()) -> bool:
-    p = os.path.realpath(os.path.abspath(path))
-    return _ledger._is_inside_git_work_tree(p) or any(p == (rr := os.path.realpath(os.path.abspath(r))) or p.startswith(rr + os.sep) for r in roots if r) or any(os.path.isfile(d / "HEAD") and os.path.isdir(d / "objects") for d in (pathlib.Path(p), *pathlib.Path(p).parents))
 def _path_within_roots(path: str, roots: Sequence[str]) -> bool:
     p = os.path.realpath(os.path.abspath(path))
-    return any(p == (rr := os.path.realpath(os.path.abspath(r))) or p.startswith(rr + os.sep) for r in roots if r)
+    for r in roots:
+        if not r:
+            continue
+        rr = os.path.realpath(os.path.abspath(r))
+        try:
+            if os.path.commonpath([p, rr]) == rr:
+                return True
+        except ValueError:
+            continue
+    return False
+def _in_repo(path: str, roots: Sequence[str] = ()) -> bool:
+    p = os.path.realpath(os.path.abspath(path))
+    return _ledger._is_inside_git_work_tree(p) or _path_within_roots(p, roots) or any(os.path.isfile(d / "HEAD") and os.path.isdir(d / "objects") for d in (pathlib.Path(p), *pathlib.Path(p).parents))
 def _is_encodable_path_str(raw: Any) -> bool:
     if type(raw) is not str or "\x00" in raw:
         return False
@@ -242,7 +249,7 @@ def _meta_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> s
     p = os.path.join(state_dir, "cursor_meta", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), f"attempt-{attempt_id}.json")
     if not exec_local._is_within_dir(p, state_dir): raise exec_local.ExecLocalError("cursor meta escapes state_dir", code="path_escapes_state_dir")
     return p
-def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, check_exec: bool = False, config_key: str = "cursor_cloud", state_dir=None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, check_exec: bool = False, config_key: str = "cursor_cloud", state_dir=None, _validate_cursor_env: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Load cursor_cloud or claude_cloud settings strictly from WORKRO_CONFIG_DIR/local-exec.json."""
     tag = "claude" if config_key == "claude_cloud" else "cursor"
     try: doc = exec_local._read_regular_json(policy.resolve_config_dir(config_dir) / "local-exec.json", missing_code="missing_exec_config", invalid_code="invalid_exec_config")
@@ -260,7 +267,7 @@ def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, ch
         if (raw := cc.get(key)) is not None:
             if (val := fn(raw)) is None: return None, ec
             cfg[key] = val
-    if config_key == "cursor_cloud":
+    if config_key == "cursor_cloud" and _validate_cursor_env:
         raw_repos = doc.get("repos")
         if raw_repos is not None and (type(raw_repos) is not dict or any(not _is_encodable_path_str(v) for v in raw_repos.values())):
             return None, "invalid_exec_config"
@@ -871,32 +878,17 @@ def _check_claude_attempt_fenced(state_dir: str, execution: exec_local.Execution
     return bool(doc.get("fenced"))
 def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float], poll_s: Optional[float], placement: Optional[str], config_dir, now, branch_override: Optional[str] = None, aid_override: Optional[str] = None, status_ok: Optional[bool] = None, require_submit: bool = False):
     aid, tid, br = (execution.dispatch_id if aid_override is None else aid_override), execution.task_id, (execution.branch if branch_override is None else branch_override)
-    ok_st = (execution.status == "submitted" and execution.submitted is True) if status_ok is None else status_ok
-    if not ok_st or not (aid and tid and br): return None, "not_submitted"
-    if timeout_s is not None and not remote_dispatch._valid_wait_timeout(timeout_s): return None, "invalid_timeout"
-    if poll_s is not None and not _valid_poll_s(poll_s): return None, "invalid_poll_s"
-    try: state_dir, sd_err = _ledger.resolve_state_dir(ledger.state_dir), None
-    except _ledger.LedgerError: state_dir, sd_err = None, "state_dir_inside_git_work_tree"
-    cfg_pl = placement
-    if cfg_pl is None and sd_err is None and (lpath := getattr(ledger, "path", None)) and os.path.isfile(lpath):
-        try:
-            with ledger.exclusive_lock():
-                peek_sub, _ = remote_dispatch._submit_state(ledger.read_events(), execution)
-            if peek_sub and peek_sub.get("placement") in _CLOUD_ROWS:
-                cfg_pl = peek_sub.get("placement")
-        except (_ledger.LedgerError, OSError):
-            pass
-    br_ok = bool(br and (br.startswith("workro/") or (cfg_pl == "claude_cloud" and br.startswith("claude/"))) and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
-    try: ts, ids_ok = exec_local._resolve_now(now), bool(aid and tid and _valid_agent_id(aid) and exec_local._validate_identifier(tid, "task_id") and br_ok)
-    except (ValueError, exec_local.ExecLocalError): ts, ids_ok = None, False
-    if not ids_ok or ts is None: return None, "invalid_collect_args"
-    if sd_err: return None, sd_err
-    cfg_key = "claude_cloud" if cfg_pl == "claude_cloud" else "cursor_cloud"
-    cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False, config_key=cfg_key, state_dir=(state_dir if cfg_key == "cursor_cloud" else None))
+    cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False, config_key=("claude_cloud" if placement == "claude_cloud" else "cursor_cloud"), _validate_cursor_env=False)
     try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
     except exec_local.ExecLocalError as exc: lcfg, lcfg_err = None, exc.code
+    br_ok = bool(br and (br.startswith("workro/") or (placement == "claude_cloud" and br.startswith("claude/"))) and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
+    try: ts, ids_ok = exec_local._resolve_now(now), bool(aid and tid and _valid_agent_id(aid) and exec_local._validate_identifier(tid, "task_id") and br_ok)
+    except (ValueError, exec_local.ExecLocalError): ts, ids_ok = None, False
+    try: state_dir, sd_err = _ledger.resolve_state_dir(ledger.state_dir), None
+    except _ledger.LedgerError: state_dir, sd_err = None, "state_dir_inside_git_work_tree"
     url, repo_roots = (lcfg.repo_push_urls.get(execution.target_repo_key) if (lcfg and execution.target_repo_key) else None), (tuple(lcfg.repos.values()) if lcfg else ())
-    err = ((cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else "missing_push_url" if not accept._is_valid_push_url(url) else "tmpdir_inside_repo" if _unsafe_tmpdir(repo_roots) else None)
+    ok_st = (execution.status == "submitted" and execution.submitted is True) if status_ok is None else status_ok
+    err = ("not_submitted" if (not ok_st or not (aid and tid and br)) else "invalid_timeout" if (timeout_s is not None and not remote_dispatch._valid_wait_timeout(timeout_s)) else "invalid_poll_s" if (poll_s is not None and not _valid_poll_s(poll_s)) else "invalid_collect_args" if (not ids_ok or ts is None) else sd_err if sd_err else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else "missing_push_url" if not accept._is_valid_push_url(url) else "tmpdir_inside_repo" if _unsafe_tmpdir(repo_roots) else None)
     if err: return None, err
     with ledger.exclusive_lock():
         sub_ev, st_err = remote_dispatch._submit_state(ledger.read_events(), execution)
