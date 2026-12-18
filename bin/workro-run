@@ -35,7 +35,7 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     return p.stdout
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None) -> dict:
     deadline, started = time.monotonic() + capacity_wait, False
-    cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap")
+    cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", route.REMOTE_HOST_LOAD_EXCLUSION)
     while True:
         if started and time.monotonic() >= deadline: break
         started, p = True, sh(cmd, env)

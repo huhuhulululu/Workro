@@ -612,6 +612,8 @@ def _parse_local_workers(doc: Dict[str, Any]) -> Tuple[Optional[int], Optional[i
 REMOTE_LOAD_HOST = "remote-a"
 REMOTE_LOAD_LIMIT_KEY = "remote_host_load_max"
 DEFAULT_REMOTE_LOAD_MAX = {"writer": 3, "review": 4}
+PLACEMENT_EXEC_HOST_KEY = "placement_exec_host"
+DEFAULT_PLACEMENT_EXEC_HOST = {"remote-a": REMOTE_LOAD_HOST, "agy_cloud": REMOTE_LOAD_HOST}
 REMOTE_LOAD_CACHE_S = 30
 REMOTE_LOAD_TIMEOUT_S = 15
 REMOTE_LOAD_CACHE_FILE = "remote-load-cache.json"
@@ -624,24 +626,40 @@ def _clean_limit_text(value: Any) -> bool:
             and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value))
 
 
+def _finite_remote_load_number(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _load_limit_value(doc: Any, key: str, defaults: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(doc, Mapping) or key not in doc:
+        return dict(defaults)
+    raw = doc[key]
+    if type(raw) is not dict or not raw.keys() <= _REMOTE_LOAD_WRAPPER_KEYS or "value" not in raw:
+        return None
+    if not all(_clean_limit_text(val) for key, val in raw.items() if key != "value"):
+        return None
+    value = raw["value"]
+    return value if type(value) is dict else None
+
+
+def parse_placement_exec_hosts(doc: Any) -> Tuple[Optional[Dict[str, str]], bool]:
+    value = _load_limit_value(doc, PLACEMENT_EXEC_HOST_KEY, DEFAULT_PLACEMENT_EXEC_HOST)
+    if value is None or not all(strict_reading_token(placement) and strict_reading_token(host) for placement, host in value.items()):
+        return None, False
+    return dict(value), True
+
+
 def parse_remote_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Return ({"writer": n, "review": n}, ok). An absent key means the defaults, never no limit."""
-    if not isinstance(doc, Mapping) or REMOTE_LOAD_LIMIT_KEY not in doc:
-        return dict(DEFAULT_REMOTE_LOAD_MAX), True
-    raw = doc[REMOTE_LOAD_LIMIT_KEY]
-    if type(raw) is not dict or not raw.keys() <= _REMOTE_LOAD_WRAPPER_KEYS or "value" not in raw:
+    value = _load_limit_value(doc, REMOTE_LOAD_LIMIT_KEY, DEFAULT_REMOTE_LOAD_MAX)
+    if value is None or set(value) != set(DEFAULT_REMOTE_LOAD_MAX):
         return None, False
-    if not all(_clean_limit_text(val) for key, val in raw.items() if key != "value"):
+    if not all(_finite_remote_load_number(val) and val > 0 for val in value.values()):
         return None, False
-    value = raw["value"]
-    if type(value) is not dict or set(value) != set(DEFAULT_REMOTE_LOAD_MAX):
-        return None, False
-    out: Dict[str, Any] = {}
-    for kind, val in value.items():
-        if type(val) not in (int, float) or not math.isfinite(val) or val <= 0:
-            return None, False
-        out[kind] = val
-    return out, True
+    return dict(value), True
 
 
 def _remote_load_missing(now_dt: datetime, reason: str) -> Dict[str, Any]:
@@ -650,17 +668,17 @@ def _remote_load_missing(now_dt: datetime, reason: str) -> Dict[str, Any]:
 
 
 def parse_loadavg(text: Any) -> Optional[float]:
-    """First field of /proc/loadavg as a finite non-negative float, else None."""
+    """Return the 1-minute load if all three load averages are finite and non-negative."""
     if not isinstance(text, str):
         return None
     fields = text.strip().split()
     if len(fields) < 3:
         return None
     try:
-        val = float(fields[0])
+        loads = [float(field) for field in fields[:3]]
     except ValueError:
         return None
-    return val if math.isfinite(val) and val >= 0 else None
+    return loads[0] if all(math.isfinite(load) and load >= 0 for load in loads) else None
 
 
 def _remote_load_host_alias(config_dir: Any = None) -> Tuple[Optional[str], Optional[str], bool]:
@@ -692,11 +710,11 @@ def _remote_load_host_alias(config_dir: Any = None) -> Tuple[Optional[str], Opti
     return host, None, True
 
 
-def _remote_load_cache_path(explicit: Optional[Path]) -> Optional[Path]:
+def _remote_load_cache_path(explicit: Optional[Path], config_dir: Any) -> Optional[Path]:
     if explicit is not None:
         return Path(explicit)
     raw = (os.environ.get("WORKRO_STATE_DIR") or "").strip()
-    state_dir = Path(os.path.expanduser(raw)) if raw else Path(os.path.expanduser("~/.config/workro")) / "state"
+    state_dir = Path(raw).expanduser() if raw else resolve_config_dir(config_dir) / "state"
     return state_dir / REMOTE_LOAD_CACHE_FILE if state_dir.is_dir() else None
 
 
@@ -711,7 +729,7 @@ def _valid_remote_load_reading(reading: Any) -> bool:
         return False
     load = reading.get("load_1m")
     if reading.get("state") == "ok":
-        return type(load) in (int, float) and math.isfinite(load) and load >= 0 and reading.get("reason") is None
+        return _finite_remote_load_number(load) and load >= 0 and reading.get("reason") is None
     return reading.get("state") == "missing" and load is None and _clean_limit_text(reading.get("reason"))
 
 
@@ -759,12 +777,12 @@ def remote_load_reading(
     reader: Optional[Callable[[], Tuple[int, str]]] = None, config_dir: Any = None,
     cache_path: Optional[Path] = None, cache_s: float = REMOTE_LOAD_CACHE_S,
 ) -> Optional[Dict[str, Any]]:
-    """Read the remote host's 1-minute load average, cached for cache_s seconds.
+    """Read the remote host's 1-minute load average, cached for at most cache_s seconds.
 
     reader, when given, replaces the ssh call (tests inject it); otherwise the read runs over ssh
     with BatchMode and a connect timeout, the same call shape remote_dispatch uses, to the host
-    alias of the remote_dispatch entry in local-exec.json. Returns None only when local-exec.json
-    is absent. A failed, unparsable or timed-out read is recorded as missing with a reason.
+    alias of the remote_dispatch entry in local-exec.json. Returns None when no remote dispatch
+    entry is configured. A failed, unparsable or timed-out read is recorded as missing with a reason.
     """
     now_dt = _now_utc(now)
     if reader is None:
@@ -780,8 +798,8 @@ def remote_load_reading(
     else:
         key = _remote_load_cache_key("injected")
         call = reader
-    path = _remote_load_cache_path(cache_path)
-    cached = _read_remote_load_cache(path, key, now_dt, cache_s)
+    path = _remote_load_cache_path(cache_path, config_dir)
+    cached = _read_remote_load_cache(path, key, now_dt, min(cache_s, REMOTE_LOAD_CACHE_S))
     if cached is not None:
         return cached
     try:
@@ -831,7 +849,7 @@ def parse_limits(doc: Dict[str, Any], filename: str = "limits.json") -> Dict[str
     result = {
         "freshness_s": freshness_s,
         "max_external_procs": max_procs,
-        "valid": bool(ok1 and ok2 and ok3 and ok4),
+        "valid": bool(ok1 and ok2 and ok3 and ok4 and parse_placement_exec_hosts(doc)[1]),
     }
     if ok4:
         result["remote_load_max"] = remote_load_max
@@ -2127,6 +2145,7 @@ def snapshot(
     if include_accounts if include_remote_load is None else include_remote_load:
         remote_load = remote_load_reading(
             now_dt, run_cmd=runner, reader=remote_load_reader, cache_path=remote_load_cache_path,
+            cache_s=eff_freshness,
         )
         if remote_load is not None:
             result["remote_load"] = remote_load

@@ -17,7 +17,8 @@ from .policy import (ConfigFileError, default_catalog_path, load_json_config, lo
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
-from .readings import (REMOTE_LOAD_HOST, parse_remote_load_limits, restrict_lane_accounts)
+from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_placement_exec_hosts,
+                       parse_remote_load_limits, restrict_lane_accounts)
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
@@ -88,17 +89,16 @@ def _parse_plane_caps(limits):
     return dict(values), None
 
 REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
-# Placements whose work never executes on the shared remote host. A lane without exec_host and
-# with any other placement is treated as executing there (fail closed).
-OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free"})
+# VM leases and providers run on the operator host; writers and suites run on the per-task VM.
+OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free", "vm_pro"})
 
-def lane_executes_on_remote_host(lane):
-    """True when the lane's work runs on the shared remote host (scope is the host, not the lane name)."""
-    if not isinstance(lane, Mapping):
-        return True
-    if "exec_host" in lane:
-        return lane["exec_host"] == REMOTE_LOAD_HOST
-    return lane.get("placement") not in OFF_REMOTE_HOST_PLACEMENTS
+def _placement_load_exclusion(placement, placement_hosts, remote_host_blocked):
+    """Unclassified placements are excluded even when the shared host has headroom."""
+    if placement in placement_hosts:
+        blocked = placement_hosts[placement] == REMOTE_LOAD_HOST and remote_host_blocked
+    else:
+        blocked = placement not in OFF_REMOTE_HOST_PLACEMENTS
+    return REMOTE_HOST_LOAD_EXCLUSION if blocked else None
 
 def _remote_load_value(reading, now_dt, freshness):
     """Load of a valid reading no older than freshness seconds, else None (missing or stale)."""
@@ -106,7 +106,7 @@ def _remote_load_value(reading, now_dt, freshness):
         return None
     load = reading.get("load_1m")
     taken_dt = _time(reading.get("taken_at"))
-    if type(load) not in (int, float) or not math.isfinite(load) or load < 0:
+    if not _finite_remote_load_number(load) or load < 0:
         return None
     if now_dt is None or taken_dt is None or freshness is None:
         return None
@@ -114,17 +114,12 @@ def _remote_load_value(reading, now_dt, freshness):
     return load if 0 <= age <= freshness else None
 
 def remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type):
-    """(True, reason) for an invalid threshold value; None when the snapshot carries no remote
-    load field; else (blocked, None).
-
-    Blocked when the reading is missing or stale, or the load is at or above the threshold for
-    the node kind (review legs use the review value, every other node the writer value)."""
+    """Return (blocked, invalid-limits reason or None) for the node's remote host load gate."""
     thresholds, ok = parse_remote_load_limits(limits)
     if not ok:
         return True, "invalid threshold in limits.json"
-    if not isinstance(snapshot, Mapping) or "remote_load" not in snapshot:
-        return None
-    load = _remote_load_value(snapshot.get("remote_load"), now_dt, freshness)
+    reading = snapshot.get("remote_load") if isinstance(snapshot, Mapping) else None
+    load = _remote_load_value(reading, now_dt, freshness)
     threshold = thresholds["review" if node_type == "review" else "writer"]
     return (load is None or load >= threshold), None
 
@@ -1233,7 +1228,7 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
                 return {"reason": plane_error}
             if not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
                 return {"reason": "invalid threshold in limits.json"}
-            if not parse_remote_load_limits(limits)[1]:
+            if not parse_remote_load_limits(limits)[1] or not parse_placement_exec_hosts(limits)[1]:
                 return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
     try:
@@ -2027,7 +2022,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             return f"repo_local_only_no_local_lane ({repo_name or repo}: {non_local})"
     return None
 
-def _route_vm_accept(node, config, now, constraint, excluded_lanes, lane_loads, plane_loads, stop):
+def _route_vm_accept(node, config, snapshot, now, constraint, excluded_lanes, lane_loads, plane_loads, stop):
     lanes = config.get("lanes")
     if not _valid_lanes_config(lanes):
         return stop("invalid_lanes_config")
@@ -2047,6 +2042,11 @@ def _route_vm_accept(node, config, now, constraint, excluded_lanes, lane_loads, 
     plane_caps, error = _parse_plane_caps(limits)
     if error or not valid:
         return stop(error or "invalid threshold in limits.json")
+    now_dt = _time(now)
+    remote_host_blocked, error = remote_host_load_blocked(snapshot, limits, now_dt, _limit_number(config, "freshness_s"), "vm_accept")
+    placement_hosts, valid = parse_placement_exec_hosts(limits)
+    if error or not valid:
+        return stop(error or "invalid threshold in limits.json")
     lane_loads = lane_loads if isinstance(lane_loads, Mapping) else {}
     vm_load = (_positive_count(plane_loads, "vm") if isinstance(plane_loads, Mapping) else
                sum(_positive_count(lane_loads, lane["id"]) for lane in lanes["lanes"] if _plane_of(lane["placement"]) == "vm"))
@@ -2058,7 +2058,8 @@ def _route_vm_accept(node, config, now, constraint, excluded_lanes, lane_loads, 
             reason = _or_reason(
                 lambda: "invalid_vm_accept_lane" if not _vm_accept_lane(lane) else None,
                 lambda: "previous_attempt_failed" if lid in excluded_lanes else None,
-                lambda: "lane_paused" if _lane_paused(lane, _time(now)) else None,
+                lambda: "lane_paused" if _lane_paused(lane, now_dt) else None,
+                lambda: _placement_load_exclusion(lane["placement"], placement_hosts, remote_host_blocked),
                 lambda: "lane_inflight_cap" if _positive_count(lane_loads, lid) >= lane_caps.get(lid, math.inf) else None,
                 lambda: "plane_inflight_cap" if vm_load >= plane_caps["vm"] else None,
             )
@@ -2173,7 +2174,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     if not isinstance(config, dict):
         config = {}
     if node_type == "vm_accept":
-        return _route_vm_accept(node, config, now, run_constraint, excluded_lanes, inflight_by_lane, inflight_by_plane, stop)
+        return _route_vm_accept(node, config, snapshot, now, run_constraint, excluded_lanes, inflight_by_lane, inflight_by_plane, stop)
 
     raw_lanes_cfg = config.get("lanes")
     if data_level_local_only:
@@ -2321,10 +2322,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     fresh = bool( now_dt is not None and taken_dt is not None and freshness is not None
         and 0 <= (now_dt - taken_dt).total_seconds() <= freshness )
     local_ok = _local_capacity_ok(snapshot, config, fresh)
-    remote_gate = remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type)
-    if remote_gate is not None and remote_gate[1] is not None:
-        return stop(remote_gate[1])
-    remote_host_blocked = remote_gate is not None and remote_gate[0]
+    remote_host_blocked, error = remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type)
+    placement_hosts, valid = parse_placement_exec_hosts(limits)
+    if error or not valid:
+        return stop(error or "invalid threshold in limits.json")
 
     lane_list = lanes_cfg.get("lanes") if isinstance(lanes_cfg.get("lanes"), list) else []
     if isinstance(inflight_by_plane, Mapping):
@@ -2409,8 +2410,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lambda: "work_kind_mismatch" if (
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
-            ) or _placement_rule_reason(lane, **rule_args) or (
-                REMOTE_HOST_LOAD_EXCLUSION if remote_host_blocked and lane_executes_on_remote_host(lane) else None)
+            ) or _placement_rule_reason(lane, **rule_args) or _placement_load_exclusion(
+                lane["placement"], placement_hosts, remote_host_blocked)
             if reason is None:
                 plane = _plane_of(lane.get("placement"))
                 lane_capped = lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]

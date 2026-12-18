@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import copy
+from contextlib import redirect_stderr
+import io
 import json
+import os
+import runpy
 import subprocess
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests._helpers_route import (account, config_dir, digested_policy, lane, limits, orca_remote, rating,
                                   real_config_root, verified_writer)
-from workro import readings, route as workro_route
+from workro import dispatch, orca_remote as workro_orca_remote, readings, route as workro_route, schema
 
 _NOW = datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)
 _NOW_ISO = "2026-12-17T12:00:00+00:00"
@@ -21,6 +25,7 @@ _REASON = "remote_host_load"
 _CODEX_MODEL = "gpt-6.2-sol"
 _CLAUDE_MODEL = "claude-fable-5-2"
 _AGY_MODEL = "gemini-4-neon"
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _env(*, risk: str = "high", node_type: str = "review", limits_extra: Optional[Dict[str, Any]] = None,
@@ -123,9 +128,8 @@ def _load_rows(result: Dict[str, Any], lane_id: str) -> List[Dict[str, Any]]:
 
 
 def _next_legal_lane(node, cfg, snap):
-    """Today's pick once every lane on the remote host is out of the running (existing order)."""
-    on_host = [ln["id"] for ln in cfg["lanes"]["lanes"] if workro_route.lane_executes_on_remote_host(ln)]
-    return _route(node, cfg, snap, excluded_lanes=tuple(on_host)).get("lane_id")
+    """Pick using the original ordering after the two shared-host lanes fail."""
+    return _route(node, cfg, _with_load(snap, _reading(0.5)), excluded_lanes=("codex-remote", "agy-cloud")).get("lane_id")
 
 
 class RemoteLoadRouteTests(unittest.TestCase):
@@ -139,7 +143,7 @@ class RemoteLoadRouteTests(unittest.TestCase):
     def test_l1_high_load_moves_high_risk_review_leg_to_local_alternative(self):
         node, cfg, snap = _env(risk="high", node_type="review")
         self.assertEqual(node["risk"], "high")
-        today = _route(node, cfg, snap)
+        today = _route(node, cfg, _with_load(snap, _reading(0.5)))
         self.assertEqual((today.get("lane_id"), today.get("placement")), ("codex-remote", "remote-a"), today)
         result = _route(node, cfg, _with_load(snap, _reading(4.2)))
         self.assertIsNone(result.get("reason"), result)
@@ -150,7 +154,7 @@ class RemoteLoadRouteTests(unittest.TestCase):
     def test_l2_load_between_thresholds_excludes_writer_only(self):
         reading = _reading(3.4)
         node, cfg, snap = _env(node_type="implement", risk="normal")
-        self.assertEqual(_route(node, cfg, snap).get("lane_id"), "codex-remote")
+        self.assertEqual(_route(node, cfg, _with_load(snap, _reading(0.5))).get("lane_id"), "codex-remote")
         writer = _route(node, cfg, _with_load(snap, reading))
         self.assertLoadExcluded(writer, "codex-remote")
         self.assertEqual(writer.get("lane_id"), _next_legal_lane(node, cfg, snap), writer)
@@ -161,8 +165,9 @@ class RemoteLoadRouteTests(unittest.TestCase):
         self.assertNotLoadExcluded(review, "codex-remote")
         self.assertEqual(review.get("lane_id"), "codex-remote", review)
 
-    def test_l3_missing_or_stale_reading_fails_closed_for_writers_and_reviews(self):
+    def test_l3_absent_missing_or_stale_reading_fails_closed_for_writers_and_reviews(self):
         cases = {
+            "absent": None,
             "missing": _reading(None),
             "unknown_state": _reading(0.5, age_s=1) | {"state": "missing", "reason": "remote_load_timeout"},
             "stale": _reading(0.5, age_s=301),
@@ -174,7 +179,7 @@ class RemoteLoadRouteTests(unittest.TestCase):
             for node_type, risk in (("implement", "normal"), ("review", "high")):
                 with self.subTest(case=name, node_type=node_type):
                     node, cfg, snap = _env(node_type=node_type, risk=risk)
-                    result = _route(node, cfg, _with_load(snap, reading))
+                    result = _route(node, cfg, snap if name == "absent" else _with_load(snap, reading))
                     self.assertLoadExcluded(result, "codex-remote")
                     self.assertLoadExcluded(result, "agy-cloud")
                     self.assertEqual(result.get("lane_id"), _next_legal_lane(node, cfg, snap), result)
@@ -192,11 +197,11 @@ class RemoteLoadRouteTests(unittest.TestCase):
         for node_type, risk in (("implement", "normal"), ("review", "high"), ("review", "normal")):
             with self.subTest(node_type=node_type, risk=risk):
                 node, cfg, snap = _env(node_type=node_type, risk=risk)
-                today = _route(node, cfg, snap)
+                today = _route(node, cfg, _with_load(snap, _reading(0.0)))
                 self.assertIsNone(today.get("reason"), today)
                 self.assertEqual(_route(node, cfg, _with_load(snap, _reading(1.0))), today)
         node, cfg, snap = _env(node_type="review", risk="high")
-        pair_today = workro_route.route(node, cfg, snap, _NOW_ISO)
+        pair_today = workro_route.route(node, cfg, _with_load(snap, _reading(0.0)), _NOW_ISO)
         self.assertEqual(workro_route.route(node, cfg, _with_load(snap, _reading(1.0)), _NOW_ISO), pair_today)
 
     def test_l5_absent_key_defaults_to_writer_3_review_4(self):
@@ -267,42 +272,108 @@ class RemoteLoadRouteTests(unittest.TestCase):
         low = _route(node, cfg, _with_load(snap, _reading(1.0)))
         self.assertNotLoadExcluded(low, "agy-cloud")
 
-    def test_scope_follows_exec_host_not_lane_name(self):
+    def test_scope_follows_placement_exec_host_not_lane_name(self):
         node, cfg, snap = _env(node_type="review", risk="high", writer_family="xai")
-        lanes_by_id = {ln["id"]: ln for ln in cfg["lanes"]["lanes"]}
-        # A remote-a placement whose work runs elsewhere is not covered; a local placement whose
-        # work runs on the remote host is.
-        lanes_by_id["codex-remote"]["exec_host"] = "other-host"
-        lanes_by_id["claude-local"]["exec_host"] = "remote-a"
+        cfg["limits"]["placement_exec_host"] = {"value": {"remote-a": "fixture-off-host", "local": "remote-a"}}
         result = _route(node, cfg, _with_load(snap, _reading(4.2)))
         self.assertNotLoadExcluded(result, "codex-remote")
         self.assertLoadExcluded(result, "claude-local")
         self.assertEqual(result.get("lane_id"), "codex-remote", result)
 
-    def test_lane_without_exec_host_off_host_only_for_known_placements(self):
-        self.assertEqual(workro_route.REMOTE_HOST_LOAD_EXCLUSION, _REASON)
-        for placement in ("local", "claude_cloud", "cursor_cloud", "vm_free"):
-            self.assertFalse(workro_route.lane_executes_on_remote_host({"placement": placement}), placement)
-        for placement in ("remote-a", "agy_cloud", "vm_pro", "remote-b", None):
-            self.assertTrue(workro_route.lane_executes_on_remote_host({"placement": placement}), placement)
-        self.assertTrue(workro_route.lane_executes_on_remote_host({"placement": "local", "exec_host": "remote-a"}))
-        self.assertFalse(workro_route.lane_executes_on_remote_host({"placement": "remote-a", "exec_host": "local"}))
+    def test_unclassified_placement_is_excluded_even_when_shared_host_is_idle(self):
+        node, cfg, snap = _env(node_type="implement", risk="normal")
+        cfg["limits"]["placement_exec_host"] = {"value": {"agy_cloud": "remote-a"}}
+        result = _route(node, cfg, _with_load(snap, _reading(0.5)))
+        self.assertLoadExcluded(result, "codex-remote")
+        self.assertNotLoadExcluded(result, "agy-cloud")
 
-    def test_invalid_exec_host_value_makes_lanes_invalid(self):
+    def test_invalid_placement_exec_host_makes_limits_invalid(self):
         node, cfg, snap = _env(node_type="review", risk="high")
-        cfg["lanes"]["lanes"][0]["exec_host"] = ""
-        result = _route(node, cfg, _with_load(snap, _reading(1.0)))
-        self.assertEqual(result.get("reason"), "invalid_lanes_config", result)
+        for value in (None, {"remote-a": "remote-a"}, {"value": []}, {"value": {"remote-a": ""}},
+                      {"value": {"remote-a": "invalid host"}}, {"value": {"": "remote-a"}},
+                      {"value": {"remote-a": True}}, {"value": {}, "source": " "}):
+            with self.subTest(value=value):
+                cfg["limits"]["placement_exec_host"] = value
+                expected = "invalid threshold in limits.json"
+                self.assertEqual(readings.parse_limits(cfg["limits"]).get("reason"), expected)
+                self.assertEqual(_route(node, cfg, _with_load(snap, _reading(1.0))).get("reason"), expected)
 
-    def test_shipped_example_lanes_scope(self):
-        doc = json.loads((Path(__file__).resolve().parents[1] / "config" / "lanes.json").read_text())
-        covered = {ln["id"] for ln in doc["lanes"] if workro_route.lane_executes_on_remote_host(ln)}
-        by_id = {ln["id"]: ln for ln in doc["lanes"]}
-        for lane_id, ln in by_id.items():
-            if ln["placement"] in ("remote-a", "agy_cloud"):
-                self.assertIn(lane_id, covered)
-            if ln["placement"] in ("local", "claude_cloud"):
-                self.assertNotIn(lane_id, covered)
+    def test_old_lane_schema_and_limits_route_with_default_or_explicit_table(self):
+        node, cfg, snap = _env()
+        expected_hosts = {"remote-a": "remote-a", "agy_cloud": "remote-a"}
+        shipped_limits = json.loads((_ROOT / "config" / "limits.json").read_text(encoding="utf-8"))
+        shipped_lanes = json.loads((_ROOT / "config" / "lanes.json").read_text(encoding="utf-8"))
+        self.assertEqual(shipped_limits["placement_exec_host"]["value"], expected_hosts)
+        self.assertTrue(schema.validate(shipped_lanes, schema.LANES))
+        self.assertTrue(all("exec_host" not in row for row in shipped_lanes["lanes"]))
+        with config_dir() as tmp:
+            root = real_config_root(tmp)
+            self.assertTrue(schema.validate(cfg["lanes"], schema.LANES))
+            (root / "lanes.json").write_text(json.dumps(cfg["lanes"]), encoding="utf-8")
+            for explicit in (False, True):
+                with self.subTest(explicit=explicit):
+                    doc = dict(cfg["limits"])
+                    if explicit:
+                        doc.update(placement_exec_host=shipped_limits["placement_exec_host"],
+                                   remote_host_load_max=shipped_limits["remote_host_load_max"])
+                    (root / "limits.json").write_text(json.dumps(doc), encoding="utf-8")
+                    loaded = workro_route.load_config(config_dir=root, model_free=True)
+                    self.assertNotIn("reason", loaded, loaded)
+                    loaded_cfg = dict(cfg, lanes=loaded["lanes"], limits=loaded["limits"])
+                    self.assertEqual(_route(node, loaded_cfg, _with_load(snap, _reading(0.5)))["lane_id"], "codex-remote")
+                    self.assertLoadExcluded(_route(node, loaded_cfg, snap), "codex-remote")
+
+    def test_b2_vm_accept_uses_writer_threshold_and_validates_limits(self):
+        node, cfg, snap = _env(node_type="vm_accept", risk="normal")
+        for placement in ("vm_pro", "vm_free"):
+            with self.subTest(placement=placement):
+                cfg["lanes"]["lanes"] = [lane("instabox-vm", agent="vm", account_lane="instabox", placement=placement,
+                                              submit_point="lease acquired", key="none")]
+                cfg["limits"] = limits()
+                self.assertEqual(_route(node, cfg, snap)["lane_id"], "instabox-vm")
+                cfg["limits"]["placement_exec_host"] = {"value": {placement: "remote-a"}}
+                self.assertEqual(_route(node, cfg, _with_load(snap, _reading(2.99)))["lane_id"], "instabox-vm")
+                for gated in (snap, _with_load(snap, _reading(3.0))):
+                    res = _route(node, cfg, gated)
+                    self.assertEqual(res["reason"], "no_legal_candidate", res)
+                    self.assertLoadExcluded(res, "instabox-vm")
+                cfg["limits"][readings.REMOTE_LOAD_LIMIT_KEY] = {"value": {"writer": 0, "review": 4}}
+                self.assertEqual(_route(node, cfg, snap)["reason"], "invalid threshold in limits.json")
+
+    def test_b3_review_reroute_preserves_remote_load_exclusion_after_dispatch_failure(self):
+        node, cfg, snap = _env()
+        cfg["lanes"]["lanes"] = [ln for ln in cfg["lanes"]["lanes"] if ln["id"].startswith("codex-")]
+        events = [{"node": node["id"], "type": "dispatch_failed", "status": "pre_submit_failure",
+                   "lane": "codex-local", "attempt": 1, "fence": 1}]
+        result = dispatch.route_after_dispatch_failures(workro_route.route, node, cfg, _with_load(snap, _reading(4)),
+                                                        _NOW_ISO, events=events, fence=1, attempt=1,
+                                                        required_reviewer_families=1)
+        self.assertEqual(result["reason"], "no_legal_candidate", result)
+        self.assertLoadExcluded(result, "codex-remote")
+        self.assertIn({"cand": "codex-local", "reason": "lane_excluded:codex-local:dispatch_failed"}, result["excluded"])
+
+    def test_b3_driver_waits_and_retries_when_remote_load_is_the_only_exclusion(self):
+        driver = runpy.run_path(str(_ROOT / "bin" / "workro-run"))["main"].__globals__
+        blocked = {"routed": False, "reason": "no_legal_candidate",
+                   "excluded": [{"cand": "codex-remote", "reason": _REASON}]}
+        shell = Mock(side_effect=[subprocess.CompletedProcess([], 1, json.dumps(blocked), ""),
+                                  subprocess.CompletedProcess([], 0, '{"routed": true}', "")])
+        args = ["route", "node-1"]
+        with patch.dict(driver, {"sh": shell}), patch.object(driver["time"], "monotonic", return_value=0), \
+                patch.object(driver["time"], "sleep") as sleep, redirect_stderr(io.StringIO()) as err:
+            try:
+                result = driver["run_json"](args, {}, "cfg", "route", ["status"], capacity_wait=3, review=True)
+            except SystemExit:
+                self.fail(err.getvalue())
+        self.assertTrue(result["routed"])
+        self.assertEqual(shell.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+
+    def test_b6_huge_json_integer_is_an_invalid_threshold(self):
+        raw = json.loads(json.dumps({readings.REMOTE_LOAD_LIMIT_KEY: {"value": {"writer": 10**400, "review": 4}}}))
+        node, cfg, snap = _env(limits_extra=raw)
+        self.assertEqual(readings.parse_limits(cfg["limits"])["reason"], "invalid threshold in limits.json")
+        self.assertEqual(_route(node, cfg, snap)["reason"], "invalid threshold in limits.json")
 
 
 class _Counter:
@@ -383,6 +454,29 @@ class RemoteLoadReadingTests(unittest.TestCase):
         for bad in ("", "x y z", "-1 0 0", "nan 0 0", "inf 0 0", "1.0", None, 3):
             self.assertIsNone(readings.parse_loadavg(bad), bad)
 
+    def test_b6_invalid_second_or_third_load_field_is_unparsable(self):
+        for output in ("0.5 garbage 0", "0.5 0 -1", "0.5 nan 0", "0.5 0 inf"):
+            with self.subTest(output=output):
+                snap = self._snapshot(_NOW, _Counter(result=(0, output)))
+                self.assertEqual(snap["remote_load"]["reason"], "remote_load_unparsable")
+                self.cache.unlink()
+
+    def test_b4_cache_defaults_to_configured_state_and_respects_effective_freshness(self):
+        state = self.root / "state"
+        state.mkdir()
+        cache = state / readings.REMOTE_LOAD_CACHE_FILE
+        reader = _Counter()
+        with patch.dict(os.environ, {"HOME": str(self.root), "WORKRO_CONFIG_DIR": str(self.root)}):
+            os.environ.pop("WORKRO_STATE_DIR", None)
+            for offset, freshness, calls in ((0, 5, 1), (2, 5, 1), (6, 5, 2), (36, 600, 3)):
+                with self.subTest(offset=offset, freshness=freshness):
+                    result = readings.snapshot(now=_NOW + timedelta(seconds=offset), include_accounts=False,
+                                               parsed_limits=readings.parse_limits(limits()), freshness_s=freshness,
+                                               include_remote_load=True, remote_load_reader=reader, run_cmd=_quiet_runner)
+                    self.assertIn("remote_load", result)
+                    self.assertTrue(cache.is_file())
+                    self.assertEqual(reader.calls, calls)
+
     def test_ssh_read_uses_dispatch_host_alias_with_batch_mode(self):
         script = self.root / "remote-dispatch.sh"
         script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -434,6 +528,22 @@ class RemoteLoadReadingTests(unittest.TestCase):
         snap = readings.snapshot(now=_NOW, parsed_limits=readings.parse_limits(limits()), include_accounts=False,
                                  include_remote_load=True, run_cmd=_quiet_runner)
         self.assertNotIn("remote_load", snap)
+
+    def test_b1_orca_only_snapshot_excludes_shared_host_for_writers_and_reviews(self):
+        orca = orca_remote(agents=("codex",), repo="synth/repo")
+        (self.root / "local-exec.json").write_text(json.dumps({"orca": orca}), encoding="utf-8")
+        parsed, error = workro_orca_remote.load_orca_remote_config(self.root)
+        self.assertIsNone(error)
+        snap = readings.snapshot(now=_NOW, parsed_limits=readings.parse_limits(limits()), include_accounts=False,
+                                 include_remote_load=True, run_cmd=_quiet_runner)
+        self.assertNotIn("remote_load", snap)
+        for node_type, risk in (("implement", "normal"), ("review", "high")):
+            with self.subTest(node_type=node_type):
+                node, cfg, fixture = _env(node_type=node_type, risk=risk)
+                cfg["orca_remote"] = parsed
+                result = _route(node, cfg, dict(snap, accounts=fixture["accounts"], local=fixture["local"]))
+                self.assertTrue(_load_rows(result, "codex-remote"), result)
+                self.assertTrue(_load_rows(result, "agy-cloud"), result)
 
 
 if __name__ == "__main__":

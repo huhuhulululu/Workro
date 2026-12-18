@@ -104,8 +104,6 @@ _LANE_BASE_OPTIONAL = {
     "paused": BOOLEAN, "timeout_s": {"type": "number", "gt": 0},
     "orca_agent": {"type": "str", "enum": VALID_ORCA_AGENTS},
     "launch_model": TEXT,
-    # Host key of the machine the lane's work executes on (e.g. "remote-a"); see route.lane_executes_on_remote_host.
-    "exec_host": TEXT,
 }
 LANE = {"any_of": [
     {"type": "dict",
