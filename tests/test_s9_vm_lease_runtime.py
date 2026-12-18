@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from tests import config_test_dir
 from tests._helpers_remote_dispatch import write_repo_policy
+from tests.test_keyless_entry import _default_provider_cfg, _write_fake_provider
 from tests.test_vm_adapter import _init_test_git_repos
 from workro import exec_local, remote_dispatch, rule_bundle, vm_adapter
 from workro.lane_contract import Attempt
@@ -224,29 +225,42 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
         self.assertEqual(self.slot_rows(), [])
 
     def test_l2_deadline_exceeding_provider_max_refuses_before_acquire(self) -> None:
-        for label, rem_s in (("7000s", 7000.0), ("just_above_instabox_cap", 6241.0), ("7500s", 7500.0)):
+        for label, rem_s, explicit_provider in (
+            ("7000s", 7000.0, None),
+            ("just_above_instabox_cap", 6241.0, None),
+            ("7500s", 7500.0, None),
+            ("explicit_instabox_7000s", 7000.0, "instabox"),
+        ):
             with self.subTest(case=label):
                 self.reset_provider_logs()
-                writer = self.make_writer()
+                adapter = self.make_lease_adapter()
+                writer = self.make_writer(lease_adapter=adapter)
                 attempt = Attempt(
                     "instabox-vm", f"task-{label}", 1, self.base_sha, 100.0 + rem_s, 100.0, f"tok-{label}"
                 )
-                result = writer.execute(
-                    attempt,
-                    task={"task_text": "Edit greeting"},
-                    branch_out=f"workro/task-{label}",
-                    base_repo=self.base,
-                    push_url=str(self.bare),
-                    now_fn=lambda: 100.0,
-                    extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
-                    patch_text=_PATCH_TEXT,
-                )
+                with patch.object(adapter, "acquire", side_effect=AssertionError("acquire must not run")):
+                    result = writer.execute(
+                        attempt,
+                        task={"task_text": "Edit greeting"},
+                        branch_out=f"workro/task-{label}",
+                        base_repo=self.base,
+                        push_url=str(self.bare),
+                        now_fn=lambda: 100.0,
+                        extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+                        patch_text=_PATCH_TEXT,
+                        provider=explicit_provider,
+                    )
                 self.assertEqual(result.status, "refused", result)
                 self.assertEqual(result.reason, vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON)
                 self.assertTrue(result.fallthrough)
                 self.assertIsNone(result.contract_lease)
                 self.assertFalse(result.released)
-                self.assertEqual(self.provider_calls(), [])
+                calls = self.provider_calls()
+                if explicit_provider is not None:
+                    self.assertEqual(calls, [])
+                else:
+                    self.assertEqual(calls, [["--list"]])
+                self.assertEqual([argv for argv in calls if len(argv) >= 2 and argv[1] == "create"], [])
                 self.assertFalse((self.root / "reserved.json").exists())
                 self.assertEqual(self.slot_rows(), [])
 
@@ -490,6 +504,117 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
         receipt = ledger.read_events()[-1]
         self.assertEqual(receipt["type"], "receipt")
         self.assertIn(vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON, receipt["reason"])
+
+    def _configure_mode_a_provider(self, cfg: dict, *, name: str = "fake-mode-a-provider") -> Path:
+        provider_script, _, p_state = _write_fake_provider(self.root, cfg, name=name)
+        (self.cfg_dir / "config.json").write_text(
+            json.dumps({
+                "vm_lease_entry": str(SHIM_PATH),
+                "vm_provider_cmd": str(provider_script),
+            }),
+            encoding="utf-8",
+        )
+        return p_state
+
+    def test_auto_provider_selection_allows_non_instabox_provider_above_instabox_ttl(self) -> None:
+        for label, explicit_provider in (("omitted_provider", None), ("explicit_provider", "fakeprov")):
+            with self.subTest(case=label):
+                p_state = self._configure_mode_a_provider(_default_provider_cfg(), name=f"fake-prov-{label}")
+                writer = self.make_writer()
+                attempt = Attempt("vm-lane", f"task-mode-a-{label}", 1, self.base_sha, 7100.0, 100.0, f"tok-{label}")
+                result = writer.execute(
+                    attempt,
+                    task={"task_text": "Edit greeting"},
+                    branch_out=f"workro/task-mode-a-{label}",
+                    base_repo=self.base,
+                    push_url=str(self.bare),
+                    now_fn=lambda: 100.0,
+                    extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+                    patch_text=_PATCH_TEXT,
+                    provider=explicit_provider,
+                )
+                self.assertEqual(result.status, "succeeded", result)
+                self.assertTrue(result.released)
+                calls = [
+                    json.loads(line)["argv"]
+                    for line in (p_state / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                creates = [argv for argv in calls if len(argv) >= 2 and argv[1] == "create"]
+                self.assertEqual(len(creates), 1, calls)
+                self.assertEqual(creates[0][0], "fakeprov")
+                self.assertEqual(int(creates[0][-1]), 118)
+                observed = json.loads((p_state / "create_observed.json").read_text(encoding="utf-8"))
+                self.assertEqual(observed["slot"]["provider"], "fakeprov")
+                self.assertEqual(observed["slot"]["max_runtime_s"], 7060)
+                self.assertEqual(self.slot_rows(), [])
+
+    def test_auto_provider_selection_mixed_list_bypasses_instabox_and_refuses_above_entry_max(self) -> None:
+        # Mixed list with instabox first and non-instabox second: 7000s remaining must use fakeprov, not clamp instabox.
+        cfg = _default_provider_cfg()
+        cfg["providers"] = ["instabox", "fakeprov"]
+        p_state = self._configure_mode_a_provider(cfg, name="fake-prov-mixed")
+        writer = self.make_writer()
+        attempt = Attempt("vm-lane", "task-mixed-7000", 1, self.base_sha, 7100.0, 100.0, "tok-mixed")
+        result = writer.execute(
+            attempt,
+            task={"task_text": "Edit greeting"},
+            branch_out="workro/task-mixed-7000",
+            base_repo=self.base,
+            push_url=str(self.bare),
+            now_fn=lambda: 100.0,
+            extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+            patch_text=_PATCH_TEXT,
+        )
+        self.assertEqual(result.status, "succeeded", result)
+        self.assertTrue(result.released)
+        observed = json.loads((p_state / "create_observed.json").read_text(encoding="utf-8"))
+        self.assertEqual(observed["slot"]["provider"], "fakeprov")
+        self.assertEqual(observed["slot"]["max_runtime_s"], 7060)
+        self.assertEqual(self.slot_rows(), [])
+
+        # Above keyless_entry MAX_MAX_RUNTIME_S (86400s): refused before acquire even for non-instabox providers.
+        p_state_over = self._configure_mode_a_provider(_default_provider_cfg(), name="fake-prov-over-86400")
+        adapter_over = self.make_lease_adapter()
+        writer_over = self.make_writer(lease_adapter=adapter_over)
+        over_attempt = Attempt("vm-lane", "task-over-86400", 1, self.base_sha, 86500.0, 100.0, "tok-over-86400")
+        with patch.object(adapter_over, "acquire", side_effect=AssertionError("acquire must not run")):
+            over_res = writer_over.execute(
+                over_attempt,
+                task={"task_text": "Edit greeting"},
+                branch_out="workro/task-over-86400",
+                base_repo=self.base,
+                push_url=str(self.bare),
+                now_fn=lambda: 100.0,
+                extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+                patch_text=_PATCH_TEXT,
+            )
+        self.assertEqual(over_res.status, "refused", over_res)
+        self.assertEqual(over_res.reason, vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON)
+        self.assertTrue(over_res.fallthrough)
+        self.assertFalse((p_state_over / "calls.jsonl").exists())
+        self.assertEqual(self.slot_rows(), [])
+
+    def test_auto_provider_list_cooldown_not_masked_as_runtime_exceeded(self) -> None:
+        cfg = _default_provider_cfg()
+        cfg["list_providers_rc"] = 3
+        cfg["list_providers_doc"] = {"http_status": 429}
+        self._configure_mode_a_provider(cfg, name="fake-prov-list-429")
+        writer = self.make_writer()
+        attempt = Attempt("vm-lane", "task-list-429", 1, self.base_sha, 7100.0, 100.0, "tok-list-429")
+        result = writer.execute(
+            attempt,
+            task={"task_text": "Edit greeting"},
+            branch_out="workro/task-list-429",
+            base_repo=self.base,
+            push_url=str(self.bare),
+            now_fn=lambda: 100.0,
+            extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+            patch_text=_PATCH_TEXT,
+        )
+        self.assertEqual(result.status, "cooling_down", result)
+        self.assertNotEqual(result.reason, vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON)
+        self.assertEqual(self.slot_rows(), [])
 
 
 if __name__ == "__main__":

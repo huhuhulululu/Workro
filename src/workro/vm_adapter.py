@@ -197,17 +197,67 @@ def _valid_run_overhead(v):
     return math.isfinite(val) and 0.0 <= val <= MAX_TIMEOUT_S
 
 
+_PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _exceeds_instabox_max_runtime(requested_s: int) -> bool:
+    minutes = (requested_s + 59) // 60
+    return minutes * 60 + INSTABOX_TTL_MARGIN_S > INSTABOX_MAX_TTL_S
+
+
+def _parse_provider_list(raw: bytes) -> Optional[List[str]]:
+    doc = _decode_json_object(raw)
+    if doc is None:
+        try:
+            items = raw.decode("ascii").removesuffix("\n").split("\n")
+        except UnicodeDecodeError:
+            return None
+    else:
+        items = doc.get("providers")
+    if type(items) is not list or not items:
+        return None
+    if all(type(x) is str and _PROVIDER_ID_RE.fullmatch(x) for x in items) and len(set(items)) == len(items):
+        return items
+    return None
+
+
+def _probe_listed_providers(lease_adapter: "VMLeaseAdapter", *, timeout: float) -> Optional[List[str]]:
+    """Query provider_cmd --list when auto-selecting a provider for a long lease."""
+    if lease_adapter._has_legacy_ssh_key():
+        return None
+    if lease_adapter.provider_cmd is not None:
+        cmd = _validate_entry(lease_adapter.provider_cmd)
+    else:
+        raw_cmd = lease_adapter._child_env.get("PROVIDER_CMD")
+        if not raw_cmd:
+            return None
+        try:
+            cmd = _validate_entry(raw_cmd)
+        except ValueError:
+            return None
+    if not _valid_timeout(timeout):
+        return None
+    probe_env = {k: v for k, v in lease_adapter._child_env.items() if k != "PROVIDER_CMD"}
+    rc, raw = _run_capped([cmd, "--list"], timeout, probe_env, lease_adapter.max_output_bytes)
+    if rc != 0 or raw is None:
+        return None
+    return _parse_provider_list(raw)
+
+
 def _resolve_acquire_max_runtime_s(
     remaining_s: Optional[float],
     *,
     margin_s: float = DEFAULT_RUN_OVERHEAD_S,
     provider: Optional[str] = None,
+    listed_providers: Optional[Sequence[str]] = None,
 ) -> Tuple[Optional[int], Optional[str]]:
     """Derive --max-runtime-s from remaining deadline time, refusing if above provider max.
 
     Returns ``(max_runtime_s, refusal_reason)``. When ``remaining_s`` is ``None`` (no
     deadline known), returns ``(None, None)`` so callers keep the entry's default behavior.
-    Never silently clamps a lease below the dispatch or inside instabox's entry margin.
+    Never silently clamps a lease below the dispatch or inside instabox's entry margin, and
+    only enforces instabox's TTL ceiling when instabox is explicitly selected or is the only
+    listed provider during automatic selection.
     """
     if remaining_s is None or type(remaining_s) not in (int, float):
         return None, None
@@ -218,9 +268,17 @@ def _resolve_acquire_max_runtime_s(
         return None, None
     margin = max(0, int(math.ceil(float(margin_s))))
     requested = max(MIN_LEASE_MAX_RUNTIME_S, int(math.ceil(rem)) + margin)
-    if provider is None or provider == "instabox":
-        minutes = (requested + 59) // 60
-        if minutes * 60 + INSTABOX_TTL_MARGIN_S > INSTABOX_MAX_TTL_S:
+    instabox_only = (
+        provider == "instabox"
+        or (
+            provider is None
+            and listed_providers is not None
+            and bool(listed_providers)
+            and all(p == "instabox" for p in listed_providers)
+        )
+    )
+    if instabox_only:
+        if _exceeds_instabox_max_runtime(requested):
             return None, VM_LEASE_RUNTIME_EXCEEDED_REASON
     elif requested > MAX_LEASE_MAX_RUNTIME_S:
         return None, VM_LEASE_RUNTIME_EXCEEDED_REASON
@@ -1991,20 +2049,39 @@ class VMWriterAdapter:
             rem = attempt.deadline - float(now_fn())
             if rem <= 0:
                 return _make_res("timeout", "deadline_exceeded", fallthrough=True)
+            eff_provider = provider or self.lease_adapter._child_env.get("PROVIDER_ID") or None
+            margin_s = max(DEFAULT_RUN_OVERHEAD_S, self.cleanup_timeout_s)
             max_runtime_s, runtime_err = _resolve_acquire_max_runtime_s(
-                rem,
-                margin_s=max(DEFAULT_RUN_OVERHEAD_S, self.cleanup_timeout_s),
-                provider=provider,
+                rem, margin_s=margin_s, provider=eff_provider,
             )
             if runtime_err is not None:
                 return _make_res("refused", runtime_err, fallthrough=True)
+            acquire_provider = provider
+            if (eff_provider is None and max_runtime_s is not None
+                    and _exceeds_instabox_max_runtime(max_runtime_s)):
+                listed = _probe_listed_providers(
+                    self.lease_adapter,
+                    timeout=min(self.lease_adapter.acquire_timeout, rem),
+                )
+                if listed is not None:
+                    max_runtime_s, runtime_err = _resolve_acquire_max_runtime_s(
+                        rem, margin_s=margin_s, provider=None, listed_providers=listed,
+                    )
+                    if runtime_err is not None:
+                        return _make_res("refused", runtime_err, fallthrough=True)
+                    non_instabox = [p for p in listed if p != "instabox"]
+                    if "instabox" in listed and non_instabox and max_runtime_s <= INSTABOX_MAX_TTL_S:
+                        acquire_provider = non_instabox[0]
+                rem = attempt.deadline - float(now_fn())
+                if rem <= 0:
+                    return _make_res("timeout", "deadline_exceeded", fallthrough=True)
 
             common_args = ["--task-id", vm_task_id, "--max-turns", str(self.turn_budget)]
             acquire_args = list(common_args)
             if max_runtime_s is not None:
                 acquire_args.extend(["--max-runtime-s", str(max_runtime_s)])
-            if provider is not None:
-                acquire_args.extend(["--provider", provider])
+            if acquire_provider is not None:
+                acquire_args.extend(["--provider", acquire_provider])
             if image is not None:
                 acquire_args.extend(["--image", image])
             lease_res = self.lease_adapter.acquire(args=acquire_args, timeout=min(self.lease_adapter.acquire_timeout, rem))
