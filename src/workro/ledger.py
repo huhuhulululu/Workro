@@ -50,6 +50,11 @@ _VERDICT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REVIEW_DISPATCH_KEYS = frozenset({"review_nonce", "receipt_sha", "dispatched_agent_id", "review_verdict_file"})
 _REVIEW_RECEIPT_KEYS = frozenset({"review_verdict", "review_findings"})
 _ROUTE_ONLY_KEYS = frozenset({"group", "paid"})
+_REROUTE_FIELDS = {
+    "review_round": ("pos_int", None),
+    "previous_placement": ("str", None),
+    "new_placement": ("str", None),
+}
 
 # Assemble sensitive detection patterns from fragments so static repo boundary
 # scanners never flag literals inside this module.
@@ -477,7 +482,12 @@ def validate_event(event):
         exp = event.get("expires_at")
         if not _is_finite_number(exp) or exp < 0:
             raise LedgerError("review submit with review_nonce requires finite non-negative expires_at")
-    _validate_dict_against_schema(event, _FIELD_SCHEMAS, require_all=False)
+    schema = _FIELD_SCHEMAS
+    if event["type"] == "route" and event.get("reason") == "implement_placement_changed":
+        if _REROUTE_FIELDS.keys() - event.keys():
+            raise LedgerError("re-route requires its review round and both placement constraints")
+        schema = {**schema, **_REROUTE_FIELDS}
+    _validate_dict_against_schema(event, schema, require_all=False)
     return event
 
 
