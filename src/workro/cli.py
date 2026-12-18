@@ -896,11 +896,9 @@ def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None
         if orca_err or orca_cfg is None or not orca_cfg.enabled:
             return None, None, orca_err or "remote_a_orca_unconfigured"
         recorded_env, _ = orca_remote.parse_environment_binding(sub_ev.get("reason"))
-        eff_cfg = (
-            dataclasses.replace(orca_cfg, environment=recorded_env)
-            if (recorded_env and recorded_env != orca_cfg.environment)
-            else orca_cfg
-        )
+        if recorded_env is None:
+            return None, None, "missing_recorded_orca_environment"
+        eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
         try:
             argv = orca_remote.build_worker_stop_argv(eff_cfg, dispatch_id)
         except ValueError:
@@ -931,10 +929,10 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
         return 2, {"stopped": False, "reason": "stop_reason_required"}
     workro_dispatch._ledger._scan_raw_string("reason", reason_text)
     with ledger.exclusive_lock():
-        fresh = ledger.read_events()
         ctx, reason = workro_dispatch.load_node_state(ledger, node_id, _find_release_node_context, reject_done=True)
         if ctx is None:
             return 1, {"stopped": False, "reason": reason}
+        fresh = ctx["events"]
         inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
         node_inflight = [entry for entry in inflight if entry["node"] == node_id]
         if node_id in unknown:
@@ -942,6 +940,12 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
         state, _, task_id = ctx["state"], ctx["node"], ctx["task_id"]
         if workro_dispatch.unresolved_write_ahead(fresh, node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, task_id, node_id):
             return 1, {"stopped": False, "reason": "unresolved_write_ahead"}
+        if len(node_inflight) > 1:
+            return 1, {"stopped": False, "reason": "multiple_inflight_submits"}
+        # A durable worker_release can precede either or both terminal rows.
+        # Finish that release for this node only, preserving its original failure.
+        if remote_dispatch.reconcile_released_orca_failures(ledger, node_id=node_id):
+            return 1, {"stopped": False, "reason": "no_inflight_submit", "recovered": True}
         if not node_inflight:
             prev_rec = _latest_operator_stopped_receipt(fresh, node_id, state)
             if prev_rec is not None:
@@ -950,8 +954,6 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
                     payload["dispatch_id"] = prev_rec["sample_ref"]
                 return 0, payload
             return 1, {"stopped": False, "reason": "no_inflight_submit"}
-        if len(node_inflight) > 1:
-            return 1, {"stopped": False, "reason": "multiple_inflight_submits"}
         entry = node_inflight[0]
         if not state["active"] or state["fence"] < 1 or state["attempt"] < 1 or entry.get("attempt") != state["attempt"] or entry.get("fence") != state["fence"]:
             return 1, {"stopped": False, "reason": "no_inflight_submit"}
