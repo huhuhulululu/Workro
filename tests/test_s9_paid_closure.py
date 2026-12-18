@@ -258,5 +258,63 @@ class PaidClosureTests(unittest.TestCase):
         self.assertNotIn("acct-o9", repr(res))
 
 
+    def test_c7_dropped_paid_row_on_a_fed_lane_without_entry_closes_every_paid_group(self):
+        accounts = _fixture_c_with_x9()
+        for row in accounts:
+            if row["account"] == "acct-o1":
+                row["lane"] = "openai"
+            elif row["account"] == "acct-p2":
+                row["group"] = ""
+        config, res = _route(copy.deepcopy(accounts))
+        (kept, dropped), (_groups, close_all) = _closure(config, accounts)
+        self.assertIn(("openai", "acct-o1", "openai", False, "exhausted"),
+                      {(item.lane, item.account, item.group, item.paid, item.state) for item in kept})
+        self.assertIn(("openai", "acct-p2", "group_unmapped"), {(item.lane, item.account, item.reason) for item in dropped})
+        self.assertNotIn("openai", config["readings_map"]["lanes"])
+        self.assertTrue(close_all)
+        self.assertNotEqual((res.get("lane_id"), res.get("paid")), ("xai-paid", True), res)
+        _assert_no_paid(self, res, account="acct-x9")
+
+    def test_c8_identity_invalid_row_with_empty_or_padded_lane_fails_closed(self):
+        config, _unused = _env(self.base_b, True)
+        for lane in ("", "   ", " codex", "codex ", " cursor "):
+            with self.subTest(lane=lane):
+                row = make_account("acct-o9", lane=lane, family="openai", group="openai", state="enough",
+                                   windows={"5h": 90, "7d": 90})
+                accounts = copy.deepcopy(self.base_b) + [row]
+                (_kept, dropped), (_groups, close_all) = _closure(config, accounts)
+                self.assertEqual((dropped[-1].lane, dropped[-1].reason), (lane, "identity_invalid"))
+                self.assertIsNot(dropped[-1].close_all, False)
+                self.assertTrue(close_all)
+
+    def test_c9_agy_exception_needs_a_valid_or_omitted_agy_entry(self):
+        config, _unused = _env(self.base_b, True)
+        self.assertNotIn("agy", config["readings_map"]["lanes"])
+        bad = make_account("acct-a9", lane="agy", family="google", group="Gemini Models", state="enough",
+                           windows={"5h": "bad", "7d": 40})
+        accounts = copy.deepcopy(self.base_b) + [bad]
+        valid = copy.deepcopy(config["readings_map"])
+        valid["lanes"]["agy"] = {"family": "google", "required_windows": ["5h", "7d"]}
+        # Omitted or valid (no group of its own): the agy row closes only its agy group.
+        for name, readings_map in (("omitted", config["readings_map"]), ("valid", valid)):
+            with self.subTest(entry=name):
+                cfg = dict(config, readings_map=readings_map)
+                _parts, (groups, close_all) = _closure(cfg, accounts)
+                self.assertEqual((groups & {"Gemini Models", "openai", "xai"}, close_all),
+                                 ({"Gemini Models"}, False))
+                _cfg, res = _route(copy.deepcopy(accounts), readings_map=readings_map)
+                self.assertEqual((res.get("lane_id"), res.get("paid")), ("bob-paid", True), res)
+        invalid = {"not_object": "Gemini Models", "list": ["Gemini Models"], "none": None,
+                   "group_unconfigured": {"group": "unknown"}, "group_not_str": {"group": ["Gemini Models"]},
+                   "group_empty": {"group": ""}, "family_bad": {"family": "nope"}}
+        for name, entry in invalid.items():
+            with self.subTest(entry=name):
+                readings_map = copy.deepcopy(config["readings_map"])
+                readings_map["lanes"]["agy"] = entry
+                cfg = dict(config, readings_map=readings_map)
+                _parts, (_groups, close_all) = _closure(cfg, accounts)
+                self.assertTrue(close_all)
+
+
 if __name__ == "__main__":
     unittest.main()

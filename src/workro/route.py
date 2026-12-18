@@ -1541,6 +1541,25 @@ def _mapped_lane_group(lane, readings_map, groups):
     mapped = entry.get("group") if isinstance(entry, dict) else None
     return mapped if type(mapped) is str and mapped in groups else None
 
+def _agy_entry_allows_exception(readings_map):
+    """True when the readings map omits agy or gives it a valid entry; a present but invalid entry fails closed.
+
+    An agy entry naming a configured group is placed by that group before this check, so a valid entry here is
+    an object with no group key and, if it names a family, a known one.
+    """
+    if readings_map is None:
+        return True
+    if not isinstance(readings_map, dict) or readings_map.get("valid") is not True:
+        return False
+    lanes = readings_map.get("lanes")
+    if not isinstance(lanes, dict):
+        return False
+    if "agy" not in lanes:
+        return True
+    entry = lanes["agy"]
+    return (isinstance(entry, dict) and "group" not in entry
+            and ("family" not in entry or _valid_family(entry["family"])))
+
 def _dropped_closure(raw, ctx):
     """Paid groups a dropped row keeps closed: (groups tuple, close_all).
 
@@ -1550,10 +1569,12 @@ def _dropped_closure(raw, ctx):
       the lane's kept subscription readings feed; when the group text is not a configured group and the lane
       feeds a paid group (by its map entry or its kept readings), every paid group closes;
     - with no valid entry, every paid group closes, except an agy row naming one of the agy groups (agy rows
-      name their group by design) when agy feeds no paid group, and a paid row of a paid provider lane.
+      name their group by design) when agy feeds no paid group and the map omits agy or gives it a valid entry,
+      and a paid row of a paid provider lane that feeds no paid group's subscriptions.
+    A row whose lane is not a strict reading token (empty or whitespace-padded included) closes every paid group.
     """
     readings_map, groups, account_lanes, paid_groups, fed = ctx
-    if not isinstance(raw, dict) or type(raw.get("lane")) is not str:
+    if not isinstance(raw, dict) or not strict_reading_token(raw.get("lane")):
         return (), True
     lane, text = raw["lane"], raw.get("group")
     mapped = _mapped_lane_group(lane, readings_map, groups)
@@ -1568,9 +1589,9 @@ def _dropped_closure(raw, ctx):
         close_all = not text_configured and (mapped in paid_groups or bool(lane_fed))
         return tuple(sorted(closes)), close_all
     if (lane == "agy" and text_configured and text in _AGY_GROUPS and text not in paid_groups
-            and not lane_fed):
+            and not lane_fed and _agy_entry_allows_exception(readings_map)):
         return tuple(sorted(closes)), False
-    if raw.get("paid") is True and _paid_provider_lane(lane, readings_map):
+    if raw.get("paid") is True and not lane_fed and _paid_provider_lane(lane, readings_map):
         return tuple(sorted(closes)), False
     return tuple(sorted(closes)), True
 
