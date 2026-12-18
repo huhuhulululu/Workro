@@ -226,20 +226,34 @@ def reusable_collected_receipt(events, node_id, dispatch_id=None):
     return rec if workro_dispatch.remote_writer_ok(rec, bad) else None
 
 
+def _submitted_attempt_keys(events, node_id):
+    return {(ev.get("attempt"), ev.get("fence")) for ev in events
+            if ev.get("node") == node_id and ((ev.get("type") == "submit" and ev.get("status") == "submitted") or ev.get("sample_ref"))}
+
+
 def _pre_submit_attempt_keys(events, node_id):
     """(attempt, fence) pairs of node_id that ended strictly before the submit point: no submit and no dispatch id (sample_ref) ever issued."""
-    submitted = {(ev.get("attempt"), ev.get("fence")) for ev in events
-                 if ev.get("node") == node_id and ((ev.get("type") == "submit" and ev.get("status") == "submitted") or ev.get("sample_ref"))}
+    submitted = _submitted_attempt_keys(events, node_id)
     return {(ev.get("attempt"), ev.get("fence")) for ev in events
             if ev.get("node") == node_id and ev.get("type") == "receipt" and ev.get("state") == "before_submit_point"
             and ev.get("status") == "submit_not_started" and (ev.get("attempt"), ev.get("fence")) not in submitted}
 
 
+_POOL_CAP_RECEIPT_REASONS = frozenset({"pool_cap_reached", "before_submit_point:pool_cap_reached"})
+
+
+def _is_pool_cap_pre_submit_receipt(ev, node_id, submitted):
+    """A full host reservation pool refused this attempt before submit; the receipt says nothing about the lane."""
+    return (ev.get("node") == node_id and ev.get("type") == "receipt" and ev.get("state") == "before_submit_point"
+            and ev.get("reason") in _POOL_CAP_RECEIPT_REASONS and (ev.get("attempt"), ev.get("fence")) not in submitted)
+
+
 def without_pre_submit_receipts(events, node_id):
     """Drop node_id receipts of attempts that never reached the submit point, so they do not burn the lane."""
     keys = _pre_submit_attempt_keys(events, node_id)
-    if not keys: return list(events)
-    return [ev for ev in events if not (ev.get("node") == node_id and ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("fence")) in keys)]
+    submitted = _submitted_attempt_keys(events, node_id)
+    return [ev for ev in events if not ((ev.get("node") == node_id and ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("fence")) in keys)
+                                        or _is_pool_cap_pre_submit_receipt(ev, node_id, submitted))]
 
 
 _lanes_burned_by_events = workro_dispatch.failed_lanes

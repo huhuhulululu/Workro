@@ -402,7 +402,8 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
 # Pre-submit receipts for refusals that say nothing about the lane itself (the claim moved on, or
 # capacity was taken while the ledger lock was released) must not exclude the lane from a retry.
 # "lane_paused:vm_plane_breaker_open" is a VM plane breaker refusal made before any VM was acquired.
-_NOT_LANE_FAILURE_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap", "lane_paused:vm_plane_breaker_open"})
+# "pool_cap_reached" is a full host reservation pool, refused before submit; the driver waits for a slot.
+_NOT_LANE_FAILURE_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap", "lane_paused:vm_plane_breaker_open", "pool_cap_reached", "before_submit_point:pool_cap_reached"})
 
 
 def failed_lanes(events, node_id, attempt, *, fence=None):

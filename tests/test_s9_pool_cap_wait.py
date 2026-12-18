@@ -7,8 +7,9 @@ import subprocess
 import sys
 import unittest
 
+from tests.cli_harness import CliFlowMixin
 from tests.test_workro_run import REPO_KEY, _WorkroRunDriverBase
-from workro import accept, ledger
+from workro import accept, cli, dispatch, ledger
 
 
 def _pool_cap_backpressure_body(node_id: str, *, reason: str = "pool_cap_reached", status: str = "backpressure") -> dict:
@@ -222,6 +223,79 @@ class PoolCapWaitDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertFalse(accept.is_pool_cap_backpressure({**base, "receipt": {**base["receipt"], "reached_submit_point": True}}))
         self.assertFalse(accept.is_pool_cap_backpressure({**base, "receipt": {**base["receipt"], "submitted": True}}))
         self.assertFalse(accept.is_pool_cap_backpressure({**base, "receipt": {**base["receipt"], "reason": "other"}}))
+
+
+class PoolCapKeepsLaneTests(CliFlowMixin, unittest.TestCase):
+    """The pool cap is a host refusal before submit: it never burns the routed lane."""
+
+    LANE = "local_orca_worker"
+
+    def _set_local_pool_cap(self, cap: int) -> None:
+        limits_path = self.config_dir / "limits.json"
+        doc = json.loads(limits_path.read_text(encoding="utf-8"))
+        doc["host_pool_caps"] = {"value": {"local": {"local": cap}}}
+        limits_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def _claim(self) -> dict:
+        events = ledger.Ledger(self.state).read_events()
+        return next(ev for ev in reversed(events) if ev.get("type") == "claim" and ev.get("node") == "impl-1")
+
+    def _routed_lane(self) -> str:
+        code, rows, _ = self.route_node("impl-1")
+        self.assertEqual(code, 0, rows)
+        return rows[0]["decision"]["lane_id"]
+
+    def test_a5_pool_cap_refusal_in_real_ledger_keeps_lane_and_same_lane_dispatch_succeeds(self) -> None:
+        self.intake_plan_claim()
+        self._set_local_pool_cap(0)
+        self.assertEqual(self._routed_lane(), self.LANE)
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 1, rows)
+        self.assertTrue(accept.is_pool_cap_backpressure(rows[0]), rows)
+
+        events = ledger.Ledger(self.state).read_events()
+        receipts = [ev for ev in events if ev.get("type") == "receipt" and ev.get("node") == "impl-1"]
+        self.assertEqual(
+            [(ev.get("state"), ev.get("status"), ev.get("reason")) for ev in receipts],
+            [("before_submit_point", "backpressure", "before_submit_point:pool_cap_reached")],
+        )
+        claim = self._claim()
+        self.assertNotIn(self.LANE, dispatch.failed_lanes(events, "impl-1", claim["attempt"], fence=claim["fence"]))
+        self.assertNotIn(self.LANE, cli.failed_lanes_after_submit(events, "impl-1", claim["attempt"], fence=claim["fence"]))
+
+        # A slot frees: the same node routes to the same lane again and the dispatch submits.
+        self._set_local_pool_cap(1)
+        self.assertEqual(self._routed_lane(), self.LANE)
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        self.assertEqual((rows[0].get("status"), rows[0].get("dispatched")), ("submitted", True), rows)
+        submits = [ev for ev in ledger.Ledger(self.state).read_events() if ev.get("type") == "submit" and ev.get("node") == "impl-1"]
+        self.assertEqual([ev.get("lane") or ev.get("placement") for ev in submits][-1:], [self.LANE])
+
+    def test_a6_other_or_missing_before_submit_reason_still_burns_lane(self) -> None:
+        for reason in ("before_submit_point:reservation_lock_failed", "before_submit_point:worker_start_exec_failed", None):
+            with self.subTest(reason=reason):
+                self.tearDown()
+                self.setUp()
+                self.intake_plan_claim()
+                self.assertEqual(self._routed_lane(), self.LANE)
+                claim = self._claim()
+                row = {
+                    "type": "receipt", "node": "impl-1", "node_type": "implement", "lane": self.LANE,
+                    "placement": self.LANE, "attempt": claim["attempt"], "timestamp": 20.0,
+                    "state": "before_submit_point", "status": "backpressure",
+                }
+                if reason is not None:
+                    row["reason"] = reason
+                history = ledger.Ledger(self.state)
+                history.append(row)
+                events = history.read_events()
+                self.assertIn(self.LANE, dispatch.failed_lanes(events, "impl-1", claim["attempt"], fence=claim["fence"]))
+                self.assertIn(self.LANE, cli.failed_lanes_after_submit(events, "impl-1", claim["attempt"], fence=claim["fence"]))
+                code, rows, _ = self.route_node("impl-1")
+                self.assertEqual(code, 1, rows)
+                self.assertFalse(rows[0].get("routed"), rows)
 
 
 if __name__ == "__main__":
