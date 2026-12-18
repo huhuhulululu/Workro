@@ -1,4 +1,5 @@
 from __future__ import annotations
+from workro import gateway_usage
 from workro.exec_local_support import *
 
 # ---------- Async Worker Report Collection (for accept.py) ----------
@@ -119,6 +120,7 @@ def record_worker_report(
     exec_config: Optional[Union[LocalExecConfig, Mapping[str, Any]]] = None,
     config_dir: Optional[Union[str, Path]] = None,
     now: Optional[float] = None,
+    gateway_runner: Optional[gateway_usage.RunnerFn] = None,
 ) -> ExecutionResult:
     """Record a submitted local worker's report into the ledger, copy report_path into state_dir,
     and release the Orca worker.
@@ -392,6 +394,21 @@ def record_worker_report(
         ledger.append_terminal_receipt(receipt_event, release_reason="failed" if release_status != "release_failed" else None, following=following)
     else:
         ledger.append_many(following)
+
+    gateway_usage.record_seat_usage(
+        ledger,
+        node_id=execution.node_id,
+        attempt=execution.attempt_id,
+        fence=execution.fence,
+        agent=execution.agent,
+        lane=(sub_ev.get("lane") if isinstance(sub_ev, Mapping) and sub_ev.get("lane") else execution.lane),
+        model=(sub_ev.get("model") if isinstance(sub_ev, Mapping) and sub_ev.get("model") else execution.model),
+        launch_model=(sub_ev.get("launch_model") if isinstance(sub_ev, Mapping) and sub_ev.get("launch_model") else execution.launch_model),
+        submit_ts=sub_ev.get("timestamp") if isinstance(sub_ev, Mapping) else None,
+        receipt_ts=ts,
+        config_dir=config_dir,
+        runner=gateway_runner,
+    )
 
     resolved_verdict = (
         os.path.join(ledger.state_dir, rel_report_path)

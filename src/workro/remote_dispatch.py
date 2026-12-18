@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
-from . import accept, automerge, exec_local, exec_local_config, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
+from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
@@ -2491,7 +2491,32 @@ def _read_orca_review_verdict(sub, branch, commit, state_dir, config_dir, git_ru
         return None, "invalid_review_verdict"
 
 
-def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None) -> CollectResult:
+def _record_remote_gateway_usage(
+    ledger: _ledger.Ledger,
+    execution: exec_local.ExecutionResult,
+    sub_ev: Optional[Mapping[str, Any]],
+    rec_ts: float,
+    *,
+    config_dir: Any = None,
+    gateway_runner: Optional[gateway_usage.RunnerFn] = None,
+) -> None:
+    gateway_usage.record_seat_usage(
+        ledger,
+        node_id=execution.node_id,
+        attempt=execution.attempt_id,
+        fence=execution.fence,
+        agent=execution.agent or (sub_ev.get("agent") if isinstance(sub_ev, Mapping) else None),
+        lane=(sub_ev.get("lane") if isinstance(sub_ev, Mapping) and sub_ev.get("lane") else execution.lane),
+        model=(sub_ev.get("model") if isinstance(sub_ev, Mapping) and sub_ev.get("model") else execution.model),
+        launch_model=(sub_ev.get("launch_model") if isinstance(sub_ev, Mapping) and sub_ev.get("launch_model") else execution.launch_model),
+        submit_ts=sub_ev.get("timestamp") if isinstance(sub_ev, Mapping) else None,
+        receipt_ts=rec_ts,
+        config_dir=config_dir,
+        runner=gateway_runner,
+    )
+
+
+def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None, gateway_runner: Optional[gateway_usage.RunnerFn] = None) -> CollectResult:
     """Poll Orca worker-show within one shared deadline, resolve SHA via ls-remote, record receipt, and release worker."""
     did, tid, br = execution.dispatch_id, execution.task_id, execution.branch
     refuse = lambda r: CollectResult("refused", did, tid, br, None, r)
@@ -2683,6 +2708,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             result, should_release = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha), True
     if should_release:
         _release(rec_ts, release_claim_reason)
+        _record_remote_gateway_usage(ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner)
     return result
 
 
@@ -2843,7 +2869,7 @@ def _record_remote_stall(execution, ledger, host, term, tid, br, *, eff_placemen
     return CollectResult("failed", term, tid, br, 1, reason)
 
 
-def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None) -> CollectResult:
+def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None, gateway_runner: Optional[gateway_usage.RunnerFn] = None) -> CollectResult:
     """Collect a remote submission (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh wait)."""
     term, tid, br, refuse = execution.dispatch_id, execution.task_id, execution.branch, (lambda r: CollectResult("refused", execution.dispatch_id, execution.task_id, execution.branch, None, r))
     peek_sub: Optional[Mapping[str, Any]] = None
@@ -2863,7 +2889,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         return _collect_orca_remote(
             execution, ledger=ledger, timeout_s=timeout_s, placement=placement,
             config_dir=config_dir, runner=runner, git_runner=git_runner, now=now,
-            sleep=sleep, monotonic=monotonic,
+            sleep=sleep, monotonic=monotonic, gateway_runner=gateway_runner,
         )
     cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=execution.lane,
                                       repo=execution.target_repo_key, require_worktree=False)
@@ -2960,6 +2986,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         if result.reason == REMOTE_STALL_REASON:
             _reap_tracked_remote_worktree(ledger.state_dir, execution, cfg["host"], expected_commit=None,
                                           timeout=float(eff_t), runner=runner)
+        _record_remote_gateway_usage(ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner)
         return result
     with ledger.exclusive_lock():
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
@@ -3012,6 +3039,8 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             expected_commit=(result.commit if result.outcome == "pushed" else resolved_commit_sha),
             timeout=float(eff_t), runner=runner,
         )
+    if result.exit_code != 24:
+        _record_remote_gateway_usage(ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner)
     return result
 
 
