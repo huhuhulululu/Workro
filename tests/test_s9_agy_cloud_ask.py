@@ -218,15 +218,57 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         )
         fake_agy.chmod(0o755)
 
+    def _clean_git_env(self) -> dict[str, str]:
+        """Return an env stripped of caller Git config/repo overrides with file:// allowed."""
+        stripped_keys = {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_ALLOW_PROTOCOL",
+        }
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in stripped_keys and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
+        env.update({
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_TERMINAL_PROMPT": "0",
+        })
+        return env
+
+    def git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-c", "user.name=workro-test", "-c", "user.email=workro-test.invalid", "-C", str(repo), *args],
+            env=self._clean_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        return proc.stdout.decode("utf-8", "replace").strip()
+
     def _git_instead_of_env(self) -> dict[str, str]:
         """Map https://github.com/<REPO>.git -> file://<origin_bare> independent of global gitconfig."""
         return {
             "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.file://{self.origin_bare}.insteadOf",
             "GIT_CONFIG_VALUE_0": f"https://github.com/{self.REPO}.git",
             "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_TERMINAL_PROMPT": "0",
         }
 
     def _write_dispatch_wrapper(
@@ -351,6 +393,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
     def _origin_ref_sha(self, branch: str) -> str:
         proc = subprocess.run(
             ["git", "--git-dir", str(self.origin_bare), "rev-parse", "-q", "--verify", f"refs/heads/{branch}"],
+            env=self._clean_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -360,6 +403,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
     def _origin_rev_list(self, branch: str) -> list[str]:
         proc = subprocess.run(
             ["git", "--git-dir", str(self.origin_bare), "rev-list", f"{self.base_sha}..refs/heads/{branch}"],
+            env=self._clean_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -371,6 +415,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
     def _origin_show(self, spec: str) -> str:
         proc = subprocess.run(
             ["git", "--git-dir", str(self.origin_bare), "show", spec],
+            env=self._clean_git_env(),
             capture_output=True,
             text=True,
             check=True,
@@ -406,12 +451,13 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             rcode, rrows, _ = self.invoke("route", item_ref, "--placement", "agy-cloud")
         self.assertEqual(rcode, 0, rrows)
 
-        env_patch = {
+        clean_env = self._clean_git_env()
+        clean_env.update({
             "PATH": f"{self.fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             "HOME": str(self.fake_home),
             **self._git_instead_of_env(),
-        }
-        with patch.dict(os.environ, env_patch, clear=False):
+        })
+        with patch.dict(os.environ, clean_env, clear=True):
             dcode, drows, _ = self.invoke("dispatch", item_ref, "--spec-file", str(self.spec_file))
             self.assertEqual(dcode, 0, drows)
             row = drows[0]
@@ -900,6 +946,81 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((result.outcome, result.exit_code), ("pushed", 0))
         self.assertEqual(receipt["status"], "completed")
         self.assertEqual(out.read_text(encoding="utf-8"), result_text + "\n")
+
+    def test_r4_1_surrogate_in_optional_response_does_not_block_clean_ship(self) -> None:
+        """Lone surrogates in optional response text must not prevent a clean writer from shipping."""
+        payload = self.root_real / "r41_result.json"
+        payload.write_text(
+            '{"status":"SUCCESS","result":"AGY-SHIP-OK workro/impl-r41","response":"Summary \\ud800"}\n',
+            encoding="utf-8",
+        )
+        self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f'cat "{payload}"\n')
+        out = self.root_real / "r41_wait.out"
+        wrapper = self._write_dispatch_wrapper("dispatch_r41.sh", wait_out=out)
+        result, receipt, _ = self._dispatch_and_collect("impl-r41", wrapper)
+        tip = self._origin_ref_sha("workro/impl-r41")
+        self.assertTrue(tip, "expected task branch workro/impl-r41 pushed to fake origin")
+        self.assertEqual((result.outcome, result.exit_code, result.commit), ("pushed", 0, tip))
+        self.assertEqual(receipt["status"], "completed")
+        self.assertEqual(receipt.get("commit"), tip)
+        self.assertEqual(out.read_text(encoding="utf-8"), "AGY-SHIP-OK workro/impl-r41\n")
+
+        # On a handoff (no done marker), a lone surrogate in response is replaced with U+FFFD and surfaced.
+        handoff_payload = self.root_real / "r41_handoff.json"
+        handoff_payload.write_text(
+            '{"status":"SUCCESS","response":"Question \\ud800 confirm value."}\n',
+            encoding="utf-8",
+        )
+        self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f'cat "{handoff_payload}"\n')
+        wrapper_h = self._write_dispatch_wrapper("dispatch_r41_handoff.sh")
+        res_h, rcpt_h, _ = self._dispatch_and_collect("impl-r41-handoff", wrapper_h)
+        tip_h = self._origin_ref_sha("workro/impl-r41-handoff")
+        self.assertTrue(tip_h)
+        self.assertEqual((res_h.outcome, res_h.exit_code, res_h.commit), ("needs_human", 20, tip_h))
+        self.assertIn("Question \ufffd confirm value.", "\n".join(rcpt_h.get("ask_lines") or []))
+
+    def test_r4_2_response_only_handoff_surfaces_bounded_scrubbed_response(self) -> None:
+        """Headless handoff with nonempty string response surfaces it even when status/result metadata is absent or invalid."""
+        cases = (
+            ("response-only", '{"response":"Question: confirm the expected value."}'),
+            (
+                "invalid-meta",
+                json.dumps({
+                    "status": 123,
+                    "result": False,
+                    "response": f"Question: confirm value without {_SYNTH_SK} or Bearer {_SYNTH_BEARER}.\n" + ("Q" * 500),
+                }),
+            ),
+        )
+        for tag, raw_json in cases:
+            with self.subTest(case=tag):
+                item = f"impl-r42-{tag}"
+                payload = self.root_real / f"r42_{tag}.json"
+                payload.write_text(raw_json + "\n", encoding="utf-8")
+                self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f'cat "{payload}"\n')
+                wrapper = self._write_dispatch_wrapper(f"dispatch_{item}.sh")
+                result, receipt, ledger = self._dispatch_and_collect(item, wrapper)
+                branch = f"workro/{item}"
+                tip = self._origin_ref_sha(branch)
+                self.assertTrue(tip, f"{tag}: expected branch {branch} pushed")
+                self.assertEqual((result.outcome, result.exit_code, result.commit), ("needs_human", 20, tip))
+                self.assertEqual(receipt["status"], "needs_human")
+                self.assertEqual(receipt["exit_code"], 20)
+                self.assertEqual(receipt.get("commit"), tip)
+                ask_lines = receipt.get("ask_lines") or []
+                self.assertIn(branch, ask_lines[0])
+                self.assertIn(tip, ask_lines[0])
+                joined = "\n".join(ask_lines)
+                if tag == "response-only":
+                    self.assertIn("Question: confirm the expected value.", joined)
+                else:
+                    self.assertIn("Question: confirm value without", joined)
+                    self.assertNotIn(_SYNTH_SK, joined)
+                    self.assertNotIn(_SYNTH_BEARER, joined)
+                    self.assertNotIn("Q" * 401, joined)
+                    for ln in ask_lines:
+                        self.assertLessEqual(len(ln.encode("utf-8")), 400)
+                self.assertEqual(remote_dispatch.latest_ask_lines(ledger.read_events(), item), ask_lines)
 
 
 if __name__ == "__main__":
