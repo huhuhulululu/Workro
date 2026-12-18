@@ -564,6 +564,20 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((drv_rcpt["status"], drv_rcpt.get("report_path"), drv_rcpt.get("commit")),
                          ("needs_human", "CLOUD_ASK.md", drv_tip))
 
+    def test_error_with_committed_question_does_not_publish(self) -> None:
+        self._write_fake_agy(
+            _COMMIT_ALLOWED_CHANGE
+            + 'printf "Question: confirm scope.\n" > CLOUD_ASK.md\n'
+            + 'git add CLOUD_ASK.md && git commit -q -m "add ask" || exit 3\n'
+            + 'printf \'{"status":"ERROR"}\\n\'\n'
+            + 'exit 1\n'
+        )
+        wrapper = self._write_dispatch_wrapper("dispatch_error_ask.sh")
+        result, receipt, _ = self._dispatch_and_collect("impl-error-ask", wrapper)
+        self.assertEqual((result.outcome, result.exit_code), ("needs_human", 20))
+        self.assertEqual(self._origin_ref_sha("workro/impl-error-ask"), "", "failed writer published its task ref")
+        self.assertEqual(receipt["ask_lines"], ["Question: confirm scope."])
+
     def test_a2_uncommitted_cloud_ask_is_committed_pushed_and_recorded(self) -> None:
         """A2: allowed commit + uncommitted CLOUD_ASK.md commits CLOUD_ASK.md, pushes both, and records ask."""
         self._write_fake_agy(
@@ -978,6 +992,44 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.assertTrue(tip_h)
         self.assertEqual((res_h.outcome, res_h.exit_code, res_h.commit), ("needs_human", 20, tip_h))
         self.assertIn("Question \ufffd confirm value.", "\n".join(rcpt_h.get("ask_lines") or []))
+
+    def test_exit_zero_handoff_with_empty_or_missing_result(self) -> None:
+        response = f"Confirm scope without Bearer {_SYNTH_BEARER}.\n" + "Q" * 500
+        for suffix, result_fields in (("empty", {"result": ""}), ("missing", {})):
+            with self.subTest(result=suffix):
+                item = f"impl-exit-zero-{suffix}"
+                payload = json.dumps({"response": response, **result_fields})
+                self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f"printf '%s\\n' '{payload}'\nexit 0\n")
+                wrapper = self._write_dispatch_wrapper(f"dispatch_{item}.sh")
+                result, receipt, _ = self._dispatch_and_collect(item, wrapper)
+                self.assertEqual((result.outcome, result.exit_code), ("needs_human", 20))
+                tip = self._origin_ref_sha(f"workro/{item}")
+                self.assertTrue(tip)
+                self.assertEqual(result.commit, tip)
+                self.assertEqual(receipt["commit"], tip)
+                ask = "\n".join(receipt["ask_lines"])
+                self.assertIn("Confirm scope without Bearer", ask)
+                self.assertNotIn(_SYNTH_BEARER, ask)
+                self.assertIn("Q" * 400, ask)
+                self.assertNotIn("Q" * 401, ask)
+
+    def test_exit_20_status_commit_without_origin_ref_is_not_recorded(self) -> None:
+        self._write_fake_agy('printf \'{"status":"WAITING"}\\n\'\nexit 0\n')
+        branch = "workro/impl-local-tip"
+        wrapper = self._write_dispatch_wrapper(
+            "dispatch_local_tip.sh",
+            before_wait_hook=(
+                "printf '%s\\n' 'ask-begin' 'ask| Question: confirm scope.' 'ask-end' "
+                f"'status=needs_human branch={branch} commit={self.base_sha}'\n"
+                "exit 20"
+            ),
+        )
+        result, receipt, _ = self._dispatch_and_collect("impl-local-tip", wrapper)
+        self.assertEqual(self._origin_ref_sha(branch), "")
+        self.assertEqual((result.outcome, result.exit_code), ("needs_human", 20))
+        self.assertIsNone(result.commit, "status commit is not a verified remote tip")
+        self.assertNotIn("commit", receipt)
+        self.assertEqual(receipt["ask_lines"], ["Question: confirm scope."])
 
     def test_r4_2_response_only_handoff_surfaces_bounded_scrubbed_response(self) -> None:
         """Headless handoff with nonempty string response surfaces it even when status/result metadata is absent or invalid."""

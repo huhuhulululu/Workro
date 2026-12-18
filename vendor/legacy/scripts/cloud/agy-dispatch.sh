@@ -3256,7 +3256,7 @@ try:
             raw_res = rdoc.get("result")
             raw_resp = rdoc.get("response")
             status_valid = isinstance(raw_status, str) and re.fullmatch(r"[A-Za-z_]{1,32}", raw_status.strip())
-            if status_valid or isinstance(raw_res, str):
+            if status_valid or (isinstance(raw_res, str) and raw_res):
                 res_valid = 1
 except (OSError, ValueError, RecursionError):
     pass
@@ -3391,7 +3391,7 @@ EOF_HL
       fi
       check_ask
       if [ "${ASK}" = "yes" ]; then
-        if [ "${HL_LOCAL}" = 1 ]; then
+        if [ "${HL_LOCAL}" = 1 ] && { [ "${hl_status}" != "ERROR" ] || [ "${hl_rc}" = 0 ]; }; then
           local_ship_ask "${HL_FAIL_WHY}"
         fi
         emit_ask_file

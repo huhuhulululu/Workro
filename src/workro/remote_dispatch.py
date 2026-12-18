@@ -3000,7 +3000,9 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     if run_err is None and rc == 0:
         commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if sha else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
     elif run_err is None and rc == 20 and not agy_review and not bad and sha:
-        commit_sha, commit_err = sha, None
+        # A handoff can report a local commit even when nothing was pushed.
+        remote_tip, _ = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner)
+        commit_sha, commit_err = (sha if remote_tip == sha else None), None
     else:
         commit_sha, commit_err = None, None
     resolved_commit_sha = commit_sha if (not agy_review and run_err is None and rc == 0 and commit_err is None and commit_sha) else None
