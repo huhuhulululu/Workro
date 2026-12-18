@@ -269,11 +269,19 @@ jobs:
             else
               partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"
               if python -c 'import xdist' >/dev/null 2>&1; then
+                parallel_rc=0
+                serial_rc=0
                 if [[ ${#pr_parallel[@]} -gt 0 ]]; then
-                  python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"
+                  python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?
                 fi
                 if [[ ${#pr_serial[@]} -gt 0 ]]; then
-                  python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"
+                  python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}" || serial_rc=$?
+                fi
+                if [[ "$parallel_rc" -ne 0 ]]; then
+                  exit "$parallel_rc"
+                fi
+                if [[ "$serial_rc" -ne 0 ]]; then
+                  exit "$serial_rc"
                 fi
               else
                 echo "pytest-xdist unavailable; falling back to serial pytest."

@@ -1565,16 +1565,45 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
         ):
             if token not in macos_exec:
                 violations.append(f"ci.yml macOS pull_request execution missing: {token}")
-        for token in (
-            "tests/test_workro_run.py",
-            "python -c 'import xdist'",
-            'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
-            'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
-            "falling back to serial",
-            'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
+        if "tests/test_workro_run.py" not in ubuntu_exec:
+            violations.append("ci.yml Ubuntu pull_request execution missing: tests/test_workro_run.py")
+        xdist_match = re.search(
+            r"(?ms)^(\s*)if python -c 'import xdist' >/dev/null 2>&1; then\n(.*?)^\1else\n(.*?)^\1fi\b",
+            ubuntu_exec,
+        )
+        if not xdist_match:
+            violations.append(
+                "ci.yml Ubuntu pull_request execution missing: python -c 'import xdist' with serial fallback"
+            )
+            ubuntu_xdist = ubuntu_exec
+            ubuntu_fallback = ""
+        else:
+            ubuntu_xdist, ubuntu_fallback = xdist_match.group(2), xdist_match.group(3)
+
+        xdist_lines = [line.strip() for line in ubuntu_xdist.splitlines() if line.strip()]
+        for required_line in (
+            'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?',
+            'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}" || serial_rc=$?',
+            'exit "$parallel_rc"',
+            'exit "$serial_rc"',
         ):
-            if token not in ubuntu_exec:
-                violations.append(f"ci.yml Ubuntu pull_request execution missing: {token}")
+            if required_line not in xdist_lines:
+                violations.append(f"ci.yml Ubuntu pull_request execution missing: {required_line}")
+
+        fallback_lines = [line.strip() for line in ubuntu_fallback.splitlines() if line.strip()]
+        expected_fallback_lines = [
+            'echo "pytest-xdist unavailable; falling back to serial pytest."',
+            'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
+        ]
+        for required_line in expected_fallback_lines:
+            if required_line not in fallback_lines:
+                violations.append(f"ci.yml Ubuntu pull_request execution missing: {required_line}")
+        if xdist_match and fallback_lines != expected_fallback_lines and all(
+            line in fallback_lines for line in expected_fallback_lines
+        ):
+            violations.append(
+                "ci.yml Ubuntu pull_request execution fallback must emit the fallback notice and run serial pytest directly"
+            )
         if "--deselect" in ubuntu_exec:
             violations.append("ci.yml Ubuntu pull_request execution must not use --deselect")
 
@@ -2340,6 +2369,59 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     1,
                 ),
                 "python -c 'import xdist'",
+            ),
+            (
+                "ubuntu_pr_fallback_noop_colon",
+                workflow.replace(
+                    'echo "pytest-xdist unavailable; falling back to serial pytest."',
+                    ': "pytest-xdist unavailable; falling back to serial pytest."',
+                    1,
+                ),
+                'echo "pytest-xdist unavailable; falling back to serial pytest."',
+            ),
+            (
+                "ubuntu_pr_fallback_redirect_devnull",
+                workflow.replace(
+                    'echo "pytest-xdist unavailable; falling back to serial pytest."',
+                    'echo "pytest-xdist unavailable; falling back to serial pytest." >/dev/null',
+                    1,
+                ),
+                'echo "pytest-xdist unavailable; falling back to serial pytest."',
+            ),
+            (
+                "ubuntu_pr_fallback_notice_moved_to_then_branch",
+                workflow.replace(
+                    "              if python -c 'import xdist' >/dev/null 2>&1; then\n",
+                    "              if python -c 'import xdist' >/dev/null 2>&1; then\n"
+                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n',
+                    1,
+                ).replace(
+                    '              else\n'
+                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n',
+                    '              else\n',
+                    1,
+                ),
+                'echo "pytest-xdist unavailable; falling back to serial pytest."',
+            ),
+            (
+                "ubuntu_pr_fallback_wrapped_in_if_false",
+                workflow.replace(
+                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n',
+                    '                if false; then\n'
+                    '                  echo "pytest-xdist unavailable; falling back to serial pytest."\n'
+                    '                fi\n',
+                    1,
+                ),
+                "emit the fallback notice and run serial pytest directly",
+            ),
+            (
+                "ubuntu_pr_drops_parallel_rc_capture",
+                workflow.replace(
+                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?',
+                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
+                    1,
+                ),
+                "|| parallel_rc=$?",
             ),
         )
         for label, mutated, expected_substring in mutations:

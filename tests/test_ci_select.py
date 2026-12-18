@@ -687,6 +687,10 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         deselect_override=None,
         skip_xml="",
         xdist_available=True,
+        parallel_rc=0,
+        serial_rc=0,
+        junit_capture_dir=None,
+        serial_marker_path=None,
         cwd=ROOT,
     ):
         shim = textwrap.dedent("""
@@ -716,16 +720,34 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                     shift 2
                     _record_call pytest "$@"
                     junit=""
+                    has_workro_run=0
                     for arg in "$@"; do
                         case "$arg" in
                             --junitxml=*) junit="${arg#--junitxml=}" ;;
+                            tests/test_workro_run.py|tests/test_workro_run.py::*) has_workro_run=1 ;;
                         esac
                     done
-                    if [[ "$TEST_SKIP_XML" == "any" || ( -n "$TEST_SKIP_XML" && "$(basename "$junit")" == "$TEST_SKIP_XML" ) ]]; then
+                    junit_name="$(basename "$junit")"
+                    rc=0
+                    if [[ "$junit_name" == "parallel.xml" ]]; then
+                        rc="${TEST_PARALLEL_RC:-0}"
+                    elif [[ "$junit_name" == "serial.xml" ]]; then
+                        rc="${TEST_SERIAL_RC:-0}"
+                    fi
+                    if [[ "$has_workro_run" -eq 1 && -n "${TEST_SERIAL_MARKER:-}" ]]; then
+                        printf 'ran\\n' > "$TEST_SERIAL_MARKER"
+                    fi
+                    if [[ "$TEST_SKIP_XML" == "any" || ( -n "$TEST_SKIP_XML" && "$junit_name" == "$TEST_SKIP_XML" ) ]]; then
                         printf '%s\\n' '<testsuite><testcase classname="c" name="t"><skipped type="pytest.skip"/></testcase></testsuite>' > "$junit"
+                    elif [[ "$rc" -ne 0 ]]; then
+                        printf '%s\\n' '<testsuite><testcase classname="c" name="t"><failure message="boom"/></testcase></testsuite>' > "$junit"
                     else
                         printf '%s\\n' '<testsuite><testcase classname="c" name="t"/></testsuite>' > "$junit"
                     fi
+                    if [[ -n "${TEST_JUNIT_CAPTURE_DIR:-}" ]]; then
+                        cp "$junit" "$TEST_JUNIT_CAPTURE_DIR/$junit_name"
+                    fi
+                    return "$rc"
                 else
                     "$TEST_PYTHON" -I -B "$@"
                 fi
@@ -756,7 +778,13 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 "TEST_CALL_LOG": str(call_log),
                 "TEST_SKIP_XML": skip_xml,
                 "TEST_XDIST_AVAILABLE": "1" if xdist_available else "0",
+                "TEST_PARALLEL_RC": str(parallel_rc),
+                "TEST_SERIAL_RC": str(serial_rc),
             }
+            if junit_capture_dir is not None:
+                env["TEST_JUNIT_CAPTURE_DIR"] = str(junit_capture_dir)
+            if serial_marker_path is not None:
+                env["TEST_SERIAL_MARKER"] = str(serial_marker_path)
             if deselect_override is not None:
                 deselect_file = base / "deselect.bin"
                 deselect_file.write_bytes(deselect_override)
@@ -952,6 +980,46 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertEqual(set(parallel_targets) | set(serial_targets), set(expected_with))
         self.assertEqual(len(parallel_targets) + len(serial_targets), len(expected_with))
         self.assertNotIn("falling back to serial", result_with.stdout)
+
+    def test_ubuntu_pr_runs_serial_workro_run_and_records_junit_even_when_parallel_fails(self):
+        cases = (
+            ("parallel_fails_serial_passes", 1, 0, 1, True, False),
+            ("parallel_passes_serial_fails", 0, 1, 1, False, True),
+            ("both_fail", 2, 1, 2, True, True),
+        )
+        for label, parallel_rc, serial_rc, expected_rc, parallel_failed, serial_failed in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(os.path.realpath(tmp))
+                    junit_dir = base / "junit"
+                    junit_dir.mkdir()
+                    marker = base / "workro_run.marker"
+                    result, calls = self._run_pr_step(
+                        runner_os="Linux",
+                        diff_paths=["tests/test_readings.py", "tests/test_workro_run.py"],
+                        changed_path_bytes=b"tests/test_route_scenarios.py\0",
+                        xdist_available=True,
+                        parallel_rc=parallel_rc,
+                        serial_rc=serial_rc,
+                        junit_capture_dir=junit_dir,
+                        serial_marker_path=marker,
+                    )
+                    self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+
+                    pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
+                    self.assertEqual(len(pytest_calls), 2, pytest_calls)
+                    parallel, serial = pytest_calls
+                    self.assertEqual(parallel[:6], ["-n", "auto", "--dist", "loadfile", "-q", "--durations=10"])
+                    self.assertEqual(serial[:2], ["-q", "--durations=10"])
+                    self.assertEqual(serial[3:], ["tests/test_workro_run.py"])
+
+                    self.assertTrue(marker.is_file(), "tests/test_workro_run.py serial pass did not execute")
+                    parallel_xml = junit_dir / "parallel.xml"
+                    serial_xml = junit_dir / "serial.xml"
+                    self.assertTrue(parallel_xml.is_file(), "parallel.xml was not produced")
+                    self.assertTrue(serial_xml.is_file(), "serial.xml was not produced")
+                    self.assertEqual("<failure" in parallel_xml.read_text(encoding="utf-8"), parallel_failed)
+                    self.assertEqual("<failure" in serial_xml.read_text(encoding="utf-8"), serial_failed)
 
     def test_ubuntu_pr_falls_back_to_serial_when_xdist_import_fails(self):
         cases = (
