@@ -4,6 +4,9 @@
 #   Meant to be sourced by launch scripts (also runnable directly).
 #   Refuses (non-zero, one line to stderr) unless WORKRO_OPS_PREMISE exists,
 #   is non-empty, and has a newer modification time than WORKRO_OPS_SPEC.
+#   After starting the background runner, call scripts/ops/launch-wait.sh to wait
+#   for the first route row or surface a preflight refusal in the launch call:
+#     scripts/ops/launch-wait.sh <state-dir> <runner-pid> <log-file> [wait-seconds]
 
 _workro_launch_guard() {
   local premise="${WORKRO_OPS_PREMISE:-}"

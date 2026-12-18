@@ -20,6 +20,7 @@ LOAD_GATE = OPS_DIR / "load-gate.sh"
 PREMISE_SCAN = OPS_DIR / "premise-scan.py"
 SUITE2 = OPS_DIR / "suite2.sh"
 LAUNCH_GUARD = OPS_DIR / "launch-guard.sh"
+LAUNCH_WAIT = OPS_DIR / "launch-wait.sh"
 
 SYNTH_REPO = "example-org/demo"
 SYNTH_HOST = "ops-suite.invalid"
@@ -677,6 +678,497 @@ print(os.environ.get("FAKE_WRITERS", "0"))
                     combined = (res.stdout + res.stderr).strip()
                     self.assertEqual(len(combined.splitlines()), 1, f"{label}: expected 1 line, got: {combined!r}")
                     self.assertIn(missing_var, combined)
+
+    def _make_batch_merge_fixture(self, *, conflicting: bool = False) -> tuple:
+        origin = self.root / ("origin-conflict.git" if conflicting else "origin-batch.git")
+        origin.mkdir()
+        _git(origin, "init", "-q", "--bare", "-b", "main", home=self.home)
+        _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true", home=self.home)
+
+        seed = self.root / ("seed-conflict" if conflicting else "seed-batch")
+        seed.mkdir()
+        _git(seed, "init", "-q", "-b", "main", home=self.home)
+        (seed / "README.md").write_text("demo\n", encoding="utf-8")
+        (seed / "shared.txt").write_text("base\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "base", home=self.home)
+        base_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "remote", "add", "origin", str(origin), home=self.home)
+        _git(seed, "push", "-q", "origin", "main", home=self.home)
+
+        # Clone before pushing feature heads so merge-pr.sh must fetch both heads.
+        engine = self.root / ("engine-conflict" if conflicting else "engine-batch")
+        _git(self.root, "clone", "-q", str(origin), str(engine), home=self.home)
+
+        _git(seed, "checkout", "-q", "-b", "workro/head1", "main", home=self.home)
+        if conflicting:
+            (seed / "shared.txt").write_text("head1 change\n", encoding="utf-8")
+        else:
+            (seed / "head1.txt").write_text("head1 change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "head1", home=self.home)
+        head1_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/head1", home=self.home)
+
+        _git(seed, "checkout", "-q", "-b", "workro/head2", "main", home=self.home)
+        if conflicting:
+            (seed / "shared.txt").write_text("head2 change\n", encoding="utf-8")
+        else:
+            (seed / "head2.txt").write_text("head2 change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "head2", home=self.home)
+        head2_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/head2", home=self.home)
+
+        _git(seed, "checkout", "-q", "--detach", base_sha, home=self.home)
+        _git(seed, "merge", "-q", "--no-edit", head1_sha, home=self.home)
+        single_tree = _git(seed, "rev-parse", "HEAD^{tree}", home=self.home)
+        batch_tree = ""
+        if not conflicting:
+            _git(seed, "merge", "-q", "--no-edit", head2_sha, home=self.home)
+            batch_tree = _git(seed, "rev-parse", "HEAD^{tree}", home=self.home)
+
+        calls_log = self.root / ("gh-calls-conflict.jsonl" if conflicting else "gh-calls-batch.jsonl")
+        calls_log.write_text("", encoding="utf-8")
+
+        fake_gh = self.fake_bin / "gh"
+        _write_executable(
+            fake_gh,
+            f"""#!{sys.executable}
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["pr", "merge"]:
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    print(json.dumps({{
+        "data": {{
+            "repository": {{
+                "pullRequest": {{
+                    "reviewThreads": {{
+                        "totalCount": 1,
+                        "nodes": [{{"isResolved": True}}],
+                    }}
+                }}
+            }}
+        }}
+    }}))
+    sys.exit(0)
+if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42":
+    print(json.dumps({{
+        "number": 42,
+        "state": "open",
+        "merged": False,
+        "base": {{"ref": "main", "repo": {{"full_name": os.environ["WORKRO_OPS_REPO"]}}}},
+        "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
+    }}))
+    sys.exit(0)
+sys.stderr.write("unexpected gh invocation: " + repr(args) + "\\n")
+sys.exit(1)
+""",
+        )
+
+        env = self._base_env(
+            WORKRO_OPS_REPO=SYNTH_REPO,
+            WORKRO_OPS_ENGINE=str(engine),
+            FAKE_GH_CALLS=str(calls_log),
+            FAKE_PR_HEAD=head1_sha,
+        )
+        return env, calls_log, head1_sha, head2_sha, single_tree, batch_tree
+
+    def _write_gate_record(self, path: Path, tree_sha: str) -> Path:
+        path.write_text(
+            "\n".join([
+                tree_sha,
+                "suite_jobs=2",
+                "10 passed in 1.00s",
+                "2 passed in 0.20s",
+                "leak=0",
+                "suite_seconds=5",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_o10_merge_pr_batch_refused_and_full_batch_tree_passes(self) -> None:
+        env, calls_log, head1_sha, head2_sha, single_tree, batch_tree = self._make_batch_merge_fixture()
+        self.assertNotEqual(single_tree, batch_tree)
+
+        # Record with main + head1 only is refused when head2 is listed in the batch.
+        single_gate = self._write_gate_record(self.root / "o10-single.gate", single_tree)
+        res_refused = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head1_sha, str(single_gate), head2_sha],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_refused.returncode, 9, res_refused.stdout + res_refused.stderr)
+        out_lines = [line for line in res_refused.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(out_lines), 1, res_refused.stdout)
+        self.assertIn("batch", out_lines[0].lower())
+        self.assertIn(head2_sha, out_lines[0])
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+        # Invalid batch head argument is refused with exit 9 without calling gh.
+        res_invalid = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head1_sha, str(single_gate), "not-a-sha"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_invalid.returncode, 9, res_invalid.stdout + res_invalid.stderr)
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+        # Record with full batch tree (main + head1 + head2) passes the tree check and merges head1.
+        batch_gate = self._write_gate_record(self.root / "o10-batch.gate", batch_tree)
+        res_ok = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head1_sha, str(batch_gate), head2_sha],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertIn(f"merge-pr: gate record ok for batch tree {batch_tree}", res_ok.stdout)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        merge_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merge_calls), 1, calls)
+        self.assertEqual(merge_calls[0][merge_calls[0].index("--match-head-commit") + 1], head1_sha)
+
+    def test_o11_merge_pr_batch_conflict_refuses(self) -> None:
+        env, calls_log, head1_sha, head2_sha, single_tree, _ = self._make_batch_merge_fixture(conflicting=True)
+        gate = self._write_gate_record(self.root / "o11-conflict.gate", single_tree)
+        res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head1_sha, str(gate), head2_sha],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
+        out_lines = [line for line in res.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(out_lines), 1, res.stdout)
+        self.assertIn("batch", out_lines[0].lower())
+        self.assertIn("conflict", out_lines[0].lower())
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+    def test_o12_merge_pr_no_batch_args_preserves_o1_behaviour(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+
+        bad_gate = self._write_gate_record(self.root / "o12-bad.gate", "0" * 40)
+        res_bad = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(bad_gate)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_bad.returncode, 9, res_bad.stdout + res_bad.stderr)
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+        good_gate = self._write_gate_record(self.root / "o12-good.gate", merge_tree)
+        res_ok = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(good_gate)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertIn(f"merge-pr: gate record ok for tree {merge_tree}", res_ok.stdout)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        merge_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merge_calls), 1, calls)
+        self.assertEqual(merge_calls[0][merge_calls[0].index("--match-head-commit") + 1], head_sha)
+
+    def test_o13_launch_wait_routed_exited_and_timeout(self) -> None:
+        # launch-guard.sh documents calling launch-wait.sh after runner startup.
+        self.assertIn("launch-wait.sh", LAUNCH_GUARD.read_text(encoding="utf-8"))
+
+        # 1) ROUTED: ledger has a route row (tested for both compact and spaced JSON).
+        route_event = {
+            "type": "route",
+            "node": "demo-1-impl",
+            "placement": "local",
+            "lane": "lane-a",
+            "agent": "codex",
+            "model": "demo-model",
+            "effort": "high",
+        }
+        for label, sep in (("compact", (",", ":")), ("spaced", (", ", ": "))):
+            with self.subTest(json_format=label):
+                st_dir = self.root / f"state-routed-{label}"
+                st_dir.mkdir()
+                (st_dir / "ledger.jsonl").write_text(
+                    json.dumps({"type": "note", "msg": "boot"}, separators=sep)
+                    + "\n"
+                    + json.dumps(route_event, separators=sep)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                log_file = self.root / f"routed-{label}.log"
+                log_file.write_text("runner started\n", encoding="utf-8")
+                cmd = ["bash", str(LAUNCH_WAIT), str(st_dir), str(os.getpid()), str(log_file)]
+                if label == "spaced":
+                    cmd.append("2")
+                res = subprocess.run(
+                    cmd,
+                    env=self._base_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                lines = [line for line in res.stdout.splitlines() if line.strip()]
+                self.assertEqual(len(lines), 1, res.stdout)
+                self.assertEqual(
+                    lines[0],
+                    "ROUTED node=demo-1-impl placement=local lane=lane-a agent=codex model=demo-model effort=high",
+                )
+
+        # 2) RUNNER EXITED: dead pid and log holding a preflight refusal.
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = short_proc.pid
+        short_proc.wait()
+        exited_state = self.root / "state-exited"
+        exited_state.mkdir()
+        exited_log = self.root / "exited.log"
+        exited_log.write_text(
+            "\n".join([
+                "companion-test advisory: non-blocking notice",
+                "workro-run: preflight: rated_lane_not_live (lane-a)",
+                "workro-run: error: secondary trailing failure",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        res_exited = subprocess.run(
+            ["bash", str(LAUNCH_WAIT), str(exited_state), str(dead_pid), str(exited_log)],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_exited.returncode, 3, res_exited.stdout + res_exited.stderr)
+        exited_lines = [line for line in res_exited.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(exited_lines), 1, res_exited.stdout)
+        self.assertTrue(exited_lines[0].startswith("RUNNER EXITED"), exited_lines[0])
+        self.assertIn("workro-run: preflight: rated_lane_not_live (lane-a)", exited_lines[0])
+        self.assertNotIn("advisory", exited_lines[0])
+        self.assertNotIn("secondary trailing failure", exited_lines[0])
+
+        # 3) NO ROUTE: live pid, empty ledger, short bound.
+        timeout_state = self.root / "state-timeout"
+        timeout_state.mkdir()
+        (timeout_state / "ledger.jsonl").write_text("", encoding="utf-8")
+        timeout_log = self.root / "timeout.log"
+        timeout_log.write_text("runner booted\nwaiting for slot\n", encoding="utf-8")
+        live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            res_timeout = subprocess.run(
+                ["bash", str(LAUNCH_WAIT), str(timeout_state), str(live_proc.pid), str(timeout_log), "0.4"],
+                env=self._base_env(),
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+        self.assertEqual(res_timeout.returncode, 4, res_timeout.stdout + res_timeout.stderr)
+        timeout_lines = [line for line in res_timeout.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(timeout_lines), 1, res_timeout.stdout)
+        self.assertTrue(timeout_lines[0].startswith("NO ROUTE"), timeout_lines[0])
+        self.assertIn("0.4", timeout_lines[0])
+
+    def test_o11_merge_pr_batch_first_merge_conflict_names_batch(self) -> None:
+        origin = self.root / "origin-first-conflict.git"
+        origin.mkdir()
+        _git(origin, "init", "-q", "--bare", "-b", "main", home=self.home)
+        _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true", home=self.home)
+
+        seed = self.root / "seed-first-conflict"
+        seed.mkdir()
+        _git(seed, "init", "-q", "-b", "main", home=self.home)
+        (seed / "shared.txt").write_text("base\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "base", home=self.home)
+        base_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "remote", "add", "origin", str(origin), home=self.home)
+        _git(seed, "push", "-q", "origin", "main", home=self.home)
+
+        engine = self.root / "engine-first-conflict"
+        _git(self.root, "clone", "-q", str(origin), str(engine), home=self.home)
+
+        (seed / "shared.txt").write_text("main change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "main edit", home=self.home)
+        _git(seed, "push", "-q", "origin", "main", home=self.home)
+
+        _git(seed, "checkout", "-q", "-b", "workro/head1", base_sha, home=self.home)
+        (seed / "shared.txt").write_text("head1 change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "head1 edit", home=self.home)
+        head1_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/head1", home=self.home)
+
+        _git(seed, "checkout", "-q", "-b", "workro/head2", base_sha, home=self.home)
+        (seed / "head2.txt").write_text("head2 change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "head2 edit", home=self.home)
+        head2_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/head2", home=self.home)
+
+        calls_log = self.root / "gh-calls-first-conflict.jsonl"
+        calls_log.write_text("", encoding="utf-8")
+        gate = self._write_gate_record(self.root / "o11-first-conflict.gate", "0" * 40)
+        env = self._base_env(
+            WORKRO_OPS_REPO=SYNTH_REPO,
+            WORKRO_OPS_ENGINE=str(engine),
+            FAKE_GH_CALLS=str(calls_log),
+            FAKE_PR_HEAD=head1_sha,
+        )
+        res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head1_sha, str(gate), head2_sha],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
+        out_lines = [line for line in res.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(out_lines), 1, res.stdout)
+        self.assertIn("batch", out_lines[0].lower())
+        self.assertIn("conflict", out_lines[0].lower())
+        self.assertIn(head2_sha, out_lines[0])
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+    def test_o13_launch_wait_refusal_containing_advisory_and_unreaped_zombie(self) -> None:
+        refusal_line = "workro-run: preflight: invalid config in advisory-config: invalid JSON"
+
+        # 1) Refusal line naming "advisory-config" must not be filtered out as an advisory notice.
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = short_proc.pid
+        short_proc.wait()
+
+        for label, log_lines in (
+            ("sole-refusal", [refusal_line]),
+            (
+                "after-plan-check-advisory",
+                [
+                    "plan check advisory; unlisted companion tests (not refused):",
+                    "  companion-test workro.route: tests/test_route_error.py",
+                    refusal_line,
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                st_dir = self.root / f"state-adv-{label}"
+                st_dir.mkdir()
+                log_file = self.root / f"adv-{label}.log"
+                log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(LAUNCH_WAIT), str(st_dir), str(dead_pid), str(log_file)],
+                    env=self._base_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+                lines = [line for line in res.stdout.splitlines() if line.strip()]
+                self.assertEqual(len(lines), 1, res.stdout)
+                self.assertTrue(lines[0].startswith("RUNNER EXITED"), lines[0])
+                self.assertIn(refusal_line, lines[0])
+                self.assertNotIn("(no refusal line in log)", lines[0])
+
+        # 2) Unreaped (zombie) child that exited before routing must still report RUNNER EXITED (exit 3).
+        zombie_state = self.root / "state-zombie"
+        zombie_state.mkdir()
+        zombie_log = self.root / "zombie.log"
+        zombie_log.write_text(refusal_line + "\n", encoding="utf-8")
+        zombie_proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"])
+        try:
+            if hasattr(os, "waitid") and hasattr(os, "WEXITED") and hasattr(os, "WNOWAIT"):
+                os.waitid(os.P_PID, zombie_proc.pid, os.WEXITED | os.WNOWAIT)
+            else:
+                import time
+
+                time.sleep(0.2)
+            res_zombie = subprocess.run(
+                ["bash", str(LAUNCH_WAIT), str(zombie_state), str(zombie_proc.pid), str(zombie_log), "0.2"],
+                env=self._base_env(),
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            zombie_proc.wait(timeout=5)
+        self.assertEqual(res_zombie.returncode, 3, res_zombie.stdout + res_zombie.stderr)
+        z_lines = [line for line in res_zombie.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(z_lines), 1, res_zombie.stdout)
+        self.assertTrue(z_lines[0].startswith("RUNNER EXITED"), z_lines[0])
+        self.assertIn(refusal_line, z_lines[0])
+
+    def test_o13_launch_wait_no_route_bounded_with_huge_log(self) -> None:
+        # F1: with a live runner, no route row and a 2,097,152-line log, NO ROUTE
+        # must be printed within the wait bound plus a small fixed margin.
+        import time
+
+        bound = 0.05
+        margin = 0.35
+        st_dir = self.root / "state-huge-log"
+        st_dir.mkdir()
+        log_file = self.root / "huge.log"
+        line = "runner progress: waiting for slot, synthetic padding text here\n"
+        with open(log_file, "w", encoding="utf-8") as fh:
+            for _ in range(64):
+                fh.write(line * 32768)
+            fh.write("runner final synthetic line\n")
+        live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            started = time.monotonic()
+            res = subprocess.run(
+                ["bash", str(LAUNCH_WAIT), str(st_dir), str(live_proc.pid), str(log_file), str(bound)],
+                env=self._base_env(),
+                capture_output=True,
+                text=True,
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, res.stdout)
+        self.assertTrue(lines[0].startswith("NO ROUTE"), lines[0])
+        self.assertIn("runner final synthetic line", lines[0])
+        self.assertLess(elapsed, bound + margin, f"took {elapsed:.3f}s")
+
+    def test_o13_launch_wait_long_refusal_keeps_trailing_error(self) -> None:
+        # F2: a long refusal line keeps its start and its trailing error text.
+        prefix = "workro-run: preflight: invalid config in /"
+        suffix = ": invalid JSON"
+        middle_parts = []
+        while len(prefix) + len("/".join(middle_parts)) + len(suffix) < 340:
+            middle_parts.append("synthetic-long-path-component-%02d" % len(middle_parts))
+        body = prefix + "/".join(middle_parts)
+        refusal = body[: 340 - len(suffix)] + suffix
+        self.assertEqual(len(refusal), 340)
+
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = short_proc.pid
+        short_proc.wait()
+        st_dir = self.root / "state-long-refusal"
+        st_dir.mkdir()
+        log_file = self.root / "long-refusal.log"
+        log_file.write_text("runner booted\n" + refusal + "\n", encoding="utf-8")
+        res = subprocess.run(
+            ["bash", str(LAUNCH_WAIT), str(st_dir), str(dead_pid), str(log_file)],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, res.stdout)
+        self.assertTrue(lines[0].startswith("RUNNER EXITED: " + prefix), lines[0])
+        self.assertTrue(lines[0].endswith("invalid JSON"), lines[0])
+        self.assertIn("...", lines[0])
+        self.assertLessEqual(len(lines[0]) - len("RUNNER EXITED: "), 240)
 
 
 if __name__ == "__main__":
