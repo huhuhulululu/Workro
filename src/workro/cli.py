@@ -1408,16 +1408,17 @@ def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=N
 def _split_route_fn(runner, gateway_runner):
     """Route the decompose diagnose node with the existing routing; no ledger, no reservations."""
     def route_fn(node):
-        config = load_config(enforce_launch_qualification=False)
+        cfg_dir = resolve_config_dir()
+        config = load_config(config_dir=cfg_dir, enforce_launch_qualification=False)
         if not isinstance(config, dict) or "reason" in config:
             return {"reason": config.get("reason") if isinstance(config, dict) else "invalid_routing_config"}
         node = {**node, "data_level": "normal", "data": _derive_node_data(node.get("repo"), "normal", config)}
         gateway_exec = gateway_runner if gateway_runner is not None else runner
         try:
-            provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))
+            provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
         except ConfigFileError as exc:
             return {"reason": str(exc)}
-        snapshot_kwargs = {"key_allow_provider": provider}
+        snapshot_kwargs = {"key_allow_provider": provider, "config_dir": cfg_dir}
         if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
         if runner is not None: snapshot_kwargs["run_cmd"] = runner
         snapshot = readings.snapshot(**snapshot_kwargs)
@@ -1708,7 +1709,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     scheduler.nodes,
                 )
                 model_free = node.get("type") == "vm_accept"
-                config = load_config(enforce_launch_qualification=False, **({"model_free": True} if model_free else {}))
+                cfg_dir = resolve_config_dir()
+                config = load_config(config_dir=cfg_dir, enforce_launch_qualification=False, **({"model_free": True} if model_free else {}))
                 if not isinstance(config, dict):
                     return _route_excluded("invalid_routing_config")
                 if "reason" in config:
@@ -1724,9 +1726,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 if not model_free:
                     gateway_exec = gateway_runner if gateway_runner is not None else runner
                     try:
-                        provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], runner=gateway_exec, settings=config.get("settings"))
+                        provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
                     except ConfigFileError as exc: return _route_excluded(str(exc))
-                    snapshot_kwargs = {"key_allow_provider": provider}
+                    snapshot_kwargs = {"key_allow_provider": provider, "config_dir": cfg_dir}
                     if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
                     if runner is not None: snapshot_kwargs["run_cmd"] = runner
                     snapshot = readings.snapshot(**snapshot_kwargs)
