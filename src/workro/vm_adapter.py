@@ -205,9 +205,15 @@ def _resolve_acquire_max_runtime_s(
 ) -> Tuple[Optional[int], Optional[str]]:
     """Derive --max-runtime-s from remaining deadline time, refusing if above provider max.
 
+    The instabox ceiling (with the entry's 15 minute margin) is applied only when the
+    caller names ``provider="instabox"``; otherwise only the entry's accepted range
+    (at most MAX_LEASE_MAX_RUNTIME_S) is checked and provider selection is left to the
+    entry. The adapter never lists or probes providers itself.
+
     Returns ``(max_runtime_s, refusal_reason)``. When ``remaining_s`` is ``None`` (no
     deadline known), returns ``(None, None)`` so callers keep the entry's default behavior.
-    Never silently clamps a lease below the dispatch or inside instabox's entry margin.
+    Never silently clamps a lease below the dispatch (nor, for an explicit instabox
+    request, inside instabox's entry margin).
     """
     if remaining_s is None or type(remaining_s) not in (int, float):
         return None, None
@@ -218,7 +224,10 @@ def _resolve_acquire_max_runtime_s(
         return None, None
     margin = max(0, int(math.ceil(float(margin_s))))
     requested = max(MIN_LEASE_MAX_RUNTIME_S, int(math.ceil(rem)) + margin)
-    if provider is None or provider == "instabox":
+    # Only an explicit instabox request is checked here. With automatic selection the
+    # entry's provider loop decides which provider can grant the runtime (it skips
+    # instabox when its capped lease is too short and moves on to later providers).
+    if provider == "instabox":
         minutes = (requested + 59) // 60
         if minutes * 60 + INSTABOX_TTL_MARGIN_S > INSTABOX_MAX_TTL_S:
             return None, VM_LEASE_RUNTIME_EXCEEDED_REASON
