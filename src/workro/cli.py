@@ -915,7 +915,15 @@ def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None
         orca_cmd = workro_dispatch.exec_local.load_local_exec_config(config_dir=config_dir).orca_cmd
     except workro_dispatch.exec_local.ExecLocalError:
         orca_cmd = (os.environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
-    return [orca_cmd, "orchestration", "worker-stop", "--dispatch", dispatch_id], 15.0, None
+    return [
+        orca_cmd,
+        "orchestration",
+        "worker-stop",
+        "--environment",
+        workro_dispatch.exec_local.orca_probe.LOCAL_ENVIRONMENT,
+        "--dispatch",
+        dispatch_id,
+    ], 15.0, None
 
 
 def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
@@ -1002,7 +1010,7 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
         }
 
 
-def _is_operator_stopped_review_receipt(events, node_id):
+def _is_operator_stopped_review_receipt(events, node_id, *, execution=None):
     if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
         return False
     tail, _, sub_pair = remote_dispatch._latest_claim_submit(events, node_id)
@@ -1011,8 +1019,10 @@ def _is_operator_stopped_review_receipt(events, node_id):
     sub_idx, sub_ev = sub_pair
     if sub_ev.get("node_type") != "review":
         return False
-    after = [ev for ev in tail[sub_idx + 1:] if ev.get("node") == node_id]
     sub_att, sub_did, sub_fence = sub_ev.get("attempt"), sub_ev.get("sample_ref"), sub_ev.get("fence")
+    if execution is not None and (sub_att, sub_did, sub_fence) != (execution.attempt_id, execution.dispatch_id, execution.fence):
+        return False
+    after = [ev for ev in tail[sub_idx + 1:] if ev.get("node") == node_id]
     if any(ev.get("type") == "reject" and (sub_fence is None or ev.get("fence") in (None, sub_fence)) for ev in after):
         return False
     if any(ev.get("type") == "release" and ev.get("status") == "released" and (sub_fence is None or ev.get("fence") in (None, sub_fence)) for ev in after):
@@ -1664,7 +1674,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
-        if args.command != "collect":
+        if args.command not in ("collect", "stop"):
             remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
         if args.command == "intake-handover":
@@ -1989,6 +1999,14 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 cres = remote_dispatch.collect_remote(execution, ledger=ledger, placement=placement, runner=cmd_runner, git_runner=cmd_runner)
                 status = "completed" if cres.outcome == "pushed" and cres.commit else ("needs_human" if cres.outcome == "needs_human" else "failed")
             post_events = ledger.read_events()
+            if (
+                not cloud_placement
+                and cres.outcome == "refused"
+                and cres.reason == "already_collected"
+                and _is_operator_stopped_review_receipt(post_events, args.node_id, execution=execution)
+            ):
+                stopped_res = cres._replace(outcome="failed", exit_code=1, reason="operator_stopped")
+                return _emit_result(1, _collect_row(args.node_id, "failed", "failed", False, "operator_stopped", stopped_res, False))
             has_unknown = any(ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id for ev in post_events)
             is_orca = remote_dispatch._uses_orca_remote(execution.agent, placement)
             pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)

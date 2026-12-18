@@ -143,7 +143,7 @@ import fcntl, json, os, sys
 from pathlib import Path
 
 sys.path.insert(0, {src_dir!r})
-from workro import cli, dispatch, exec_local, ledger, schema
+from workro import cli, dispatch, exec_local, ledger, remote_dispatch, schema
 
 cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
 log = Path({log_file!r})
@@ -329,6 +329,7 @@ elif cmd == "dispatch":
     }})
     save_db()
     sub_ts = cfg.get("submit_ts_by_did", {{}}).get(did, 1_800_000_005.0)
+    sub_branch = remote_dispatch._orca_review_branch(nid, att) if (is_rev and rt["placement"] == "remote-a") else ("workro/" + nid)
     sub_ev_doc = {{
         "type": "submit", "node": nid, "graph": nid, "feature": nid,
         "node_type": ho["kind"], "attempt": att, "fence": fence,
@@ -336,9 +337,9 @@ elif cmd == "dispatch":
         "agent": rt.get("agent", "agy"), "family": rt["family"], "model": rt["model"],
         "effort": "high", "account": "acct-synth",
         "risk": ho.get("risk_tier", "high"), "repo": ho["repo"],
-        "sha": ho["base_sha"], "branch": "workro/" + nid, "sample_ref": did,
+        "sha": ho["base_sha"], "branch": sub_branch, "sample_ref": did,
         "timestamp": sub_ts,
-        **({{}} if is_rev else {{"worktree_path": wt}}),
+        **({{"commit": cfg.get("tip_sha", {default_tip!r})}} if is_rev else {{"worktree_path": wt}}),
     }}
     if rt.get("submit_reason"):
         sub_ev_doc["reason"] = rt["submit_reason"]
@@ -450,13 +451,14 @@ class StopVerbTests(unittest.TestCase):
 
         self._saved_env = {
             key: os.environ.get(key)
-            for key in ("HOME", "TMPDIR", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR", "ORCA_CLI_COMMAND")
+            for key in ("HOME", "TMPDIR", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR", "ORCA_CLI_COMMAND", "ORCA_ENVIRONMENT")
         }
         os.environ["HOME"] = str(self.home_dir)
         os.environ["TMPDIR"] = str(self.tmp_dir)
         os.environ["WORKRO_CONFIG_DIR"] = str(self.config_dir)
         os.environ.pop("WORKRO_STATE_DIR", None)
         os.environ.pop("ORCA_CLI_COMMAND", None)
+        os.environ.pop("ORCA_ENVIRONMENT", None)
 
         self._write_configs()
 
@@ -663,9 +665,10 @@ class StopVerbTests(unittest.TestCase):
                 "attempt": attempt,
                 "fence": fence,
                 "sample_ref": dispatch_id,
-                "branch": f"workro/{node_id}",
+                "branch": remote_dispatch._orca_review_branch(node_id, attempt) if kind == "review" else f"workro/{node_id}",
                 "repo": self.REPO,
                 "sha": self.BASE_SHA,
+                **({"commit": TIP_SHA} if kind == "review" else {}),
                 "reason": orca_remote.format_environment_binding(recorded_env, attempt_id=attempt),
                 "timestamp": 1700000001.0,
             },
@@ -724,7 +727,7 @@ class StopVerbTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ["orca", "orchestration", "worker-stop", "--dispatch", self.LOCAL_DID],
+                ["orca", "orchestration", "worker-stop", "--environment", "local", "--dispatch", self.LOCAL_DID],
                 ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.LOCAL_DID, "--json"],
             ],
         )
@@ -747,6 +750,46 @@ class StopVerbTests(unittest.TestCase):
         self.assertEqual((rels[0]["status"], rels[0]["reason"]), ("attempt_failed", "operator stop local"))
         self.assertEqual(dispatch.count_inflight_dispatches(events), 0)
         self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
+
+    def test_s1_local_stop_overrides_orca_environment_selector(self) -> None:
+        """Local stop passes --environment local so ORCA_ENVIRONMENT cannot redirect worker-stop to a paired environment."""
+        self._setup_open_local_submit()
+        os.environ["ORCA_ENVIRONMENT"] = "paired-synth-env"
+        observed: list[tuple[str, str]] = []
+        workers_by_env = {
+            "local": {self.LOCAL_DID: "running"},
+            "paired-synth-env": {},
+        }
+
+        def _env_aware_runner(argv, **kwargs):
+            env_map = kwargs.get("env") or os.environ
+            if "--environment" in argv:
+                target_env = argv[argv.index("--environment") + 1]
+            else:
+                target_env = env_map.get("ORCA_ENVIRONMENT") or "local"
+            verb = argv[2]
+            did = argv[argv.index("--dispatch") + 1]
+            observed.append((verb, target_env))
+            if verb == "worker-stop":
+                if did in workers_by_env.get(target_env, {}):
+                    workers_by_env[target_env][did] = "stopped"
+                return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": did, "stopped": True}}), "")
+            if verb == "worker-show":
+                st = workers_by_env.get(target_env, {}).get(did, "running")
+                res = {"dispatchId": did, "state": st}
+                if st == "stopped":
+                    res.update(stage="process_stopped", liveness="exited", terminalState="released", waitingOnHuman="unknown")
+                else:
+                    res.update(stage="running", liveness="live")
+                return exec_local.CommandResult(0, json.dumps({"ok": True, "result": res}), "")
+            raise AssertionError(f"unexpected runner argv: {argv}")
+
+        code, rows, err = self._invoke("stop", self.NODE_ID, "--reason", "override paired env", runner=_env_aware_runner)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["stopped"], True)
+        self.assertEqual(rows[0]["reason"], "operator_stopped")
+        self.assertEqual(observed, [("worker-stop", "local"), ("worker-show", "local")])
+        self.assertEqual(workers_by_env["local"][self.LOCAL_DID], "stopped")
 
     def test_s2_remote_a_stop_uses_orca_remote_and_writes_same_receipt(self) -> None:
         """S2: remote-a `workro stop` builds argv via orca_remote, verifies stopped, and writes the same operator_stopped receipt."""
@@ -1014,6 +1057,48 @@ class StopVerbTests(unittest.TestCase):
             self.assertEqual(self._ledger_bytes(), before)
             self.assertEqual(forbid_calls, [])
 
+        with self.subTest("refusal_does_not_reconcile_unrelated_released_remote_a_node"):
+            self.tearDown()
+            self.setUp()
+            rem_att, rem_fence = self._setup_open_remote_a_submit(
+                node_id="remote-unsettled-1",
+                dispatch_id="ctx_remunsettled1",
+            )
+            self._intake_plan_claim("unsubmitted-other")
+            ledger.Ledger(str(self.state_dir)).append({
+                "type": "worker_release",
+                "status": "released",
+                "state": "released",
+                "node": "remote-unsettled-1",
+                "graph": "remote-unsettled-1",
+                "feature": "remote-unsettled-1",
+                "node_type": "implement",
+                "placement": "remote-a",
+                "lane": "codex-remote",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account": "acct-r1",
+                "family": "openai",
+                "attempt": rem_att,
+                "fence": rem_fence,
+                "sample_ref": "ctx_remunsettled1",
+                "branch": "workro/remote-unsettled-1",
+                "repo": self.REPO,
+                "sha": self.BASE_SHA,
+                "reason": "orca_worker_dead",
+                "timestamp": 1700000005.0,
+            })
+            self.assertTrue(
+                remote_dispatch._collect_unsettled_released_orca_events(ledger.Ledger(str(self.state_dir)).read_events()),
+                "precondition: unrelated remote-a node must have an unsettled worker_release before workro stop",
+            )
+            before = self._ledger_bytes()
+            code, rows, _ = self._invoke("stop", "unsubmitted-other", "--reason", "unrelated node", runner=_forbid_runner)
+            self.assertEqual((code, rows[0]["stopped"], rows[0]["reason"]), (1, False, "no_inflight_submit"))
+            self.assertEqual(self._ledger_bytes(), before)
+            self.assertEqual(forbid_calls, [])
+
     def test_collect_surfaces_operator_stopped_only_for_stopped_review_nodes(self) -> None:
         """`workro collect` surfaces operator_stopped for a stopped remote-a review node, keeping already_collected for implement nodes."""
         # Complete an implement node so a review node can be planned against it.
@@ -1065,6 +1150,79 @@ class StopVerbTests(unittest.TestCase):
         col_rc2, col_rows2, _ = self._invoke("collect", "impl-rem-1")
         self.assertEqual(col_rc2, 1)
         self.assertEqual((col_rows2[0]["status"], col_rows2[0]["reason"], col_rows2[0]["collected"]), ("failed", "already_collected", False))
+
+    def test_in_progress_collect_surfaces_operator_stopped_for_concurrently_stopped_review(self) -> None:
+        """An in-progress `workro collect` surfaces operator_stopped when `workro stop` stops a remote-a review leg mid-poll."""
+        w_att, w_fence = self._intake_plan_claim("writer-race")
+        ledger.Ledger(str(self.state_dir)).append_many([
+            {
+                "type": "route", "node": "writer-race", "attempt": w_att, "fence": w_fence,
+                "placement": "local", "lane": "local_orca_worker", "agent": "codex",
+                "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+                "timestamp": 1700000000.0,
+            },
+            {
+                "type": "submit", "status": "submitted", "state": "submitted",
+                "node": "writer-race", "graph": "writer-race", "feature": "writer-race", "node_type": "implement",
+                "placement": "local", "lane": "local_orca_worker", "agent": "codex",
+                "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+                "attempt": w_att, "fence": w_fence, "sample_ref": "ctx_writerrace1",
+                "repo": self.REPO, "sha": self.BASE_SHA, "timestamp": 1700000001.0,
+            },
+            {
+                "type": "receipt", "status": "completed", "state": "completed",
+                "node": "writer-race", "graph": "writer-race", "feature": "writer-race", "node_type": "implement",
+                "placement": "local", "lane": "local_orca_worker", "agent": "codex",
+                "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+                "attempt": w_att, "fence": w_fence, "sample_ref": "ctx_writerrace1",
+                "repo": self.REPO, "sha": self.BASE_SHA, "commit": TIP_SHA, "exit_code": 0,
+                "timestamp": 1700000002.0,
+            },
+        ])
+
+        for kind, nid, did, expected_reason in (
+            ("review", "rev-race-1", "ctx_remrevrace1", "operator_stopped"),
+            ("implement", "impl-race-1", "ctx_remimplrace1", "already_collected"),
+        ):
+            with self.subTest(kind=kind):
+                self._setup_open_remote_a_submit(
+                    node_id=nid,
+                    dispatch_id=did,
+                    agent="grok" if kind == "review" else "codex",
+                    kind=kind,
+                    writer_id="writer-race" if kind == "review" else None,
+                )
+                stop_runner, _ = self._make_stop_and_show_runner(did)
+                triggered = {"done": False}
+
+                def _racing_collect_runner(argv, **kwargs):
+                    if argv[:1] == ["git"] and "ls-remote" in argv:
+                        return exec_local.CommandResult(0, "", "")
+                    if len(argv) >= 3 and argv[1] == "orchestration" and argv[2] == "worker-show":
+                        if not triggered["done"]:
+                            triggered["done"] = True
+                            s_rc, s_rows, s_err = self._invoke("stop", nid, "--reason", "concurrent stop", runner=stop_runner)
+                            self.assertEqual(s_rc, 0, (s_rows, s_err))
+                        return exec_local.CommandResult(
+                            0,
+                            json.dumps({
+                                "ok": True,
+                                "result": {
+                                    "dispatchId": did,
+                                    "state": "stopped",
+                                    "stage": "process_stopped",
+                                    "liveness": "exited",
+                                    "terminalState": "released",
+                                    "waitingOnHuman": "unknown" if kind == "review" else False,
+                                },
+                            }),
+                            "",
+                        )
+                    raise AssertionError(f"unexpected collect runner argv: {argv}")
+
+                c_rc, c_rows, c_err = self._invoke("collect", nid, runner=_racing_collect_runner)
+                self.assertEqual(c_rc, 1, (c_rows, c_err))
+                self.assertEqual((c_rows[0]["status"], c_rows[0]["reason"], c_rows[0]["collected"]), ("failed", expected_reason, False))
 
 
 class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
@@ -1205,7 +1363,7 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
 
         orca_calls = self._read_log(self.orca_log)
         self.assertIn(
-            ["orchestration", "worker-stop", "--dispatch", "ctx_synth_blind_secondary_a1"],
+            ["orchestration", "worker-stop", "--environment", "local", "--dispatch", "ctx_synth_blind_secondary_a1"],
             orca_calls,
             orca_calls,
         )
@@ -1322,6 +1480,102 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         ]
         self.assertEqual(len(op_stopped), 1, events)
         self.assertEqual((op_stopped[0].get("attempt"), op_stopped[0].get("sample_ref")), (1, "ctx_remstopsec1"))
+        self.assertFalse(remote_dispatch.has_pending_orca_release(events, secondary))
+        self.assertEqual(dispatch.count_inflight_dispatches(events), 0)
+
+        db = self._read_db()
+        self.assertEqual(len(db["dispatches"][writer]), 1)
+        self.assertEqual(len(db["dispatches"][primary]), 1)
+        self.assertEqual(len(db["dispatches"][secondary]), 2)
+        self.assertEqual(db["dispatches"][secondary][0]["lane"], "remote_rev_grok_1")
+        self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_google_1")
+        self.assertEqual([c[1] for c in workro_calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual(workro_calls[-1][:2], ["open-pr", writer])
+
+    def test_s5_remote_a_review_leg_stopped_during_collect_without_leg_deadline_is_reassigned(self) -> None:
+        """S5 (remote-a, no leg deadline): driver waits in `workro collect`; concurrent `workro stop` surfaces operator_stopped and reassigns the seat."""
+        primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+
+        wt = self.tmp / "wt-writer-real-s5-collect"
+        git_env = self._git_env()
+        subprocess.run(["git", "-C", str(self.repo_dir), "worktree", "add", "-q", "-b", "workro/t1-impl", str(wt), "HEAD"], env=git_env, check=True)
+        (wt / "note.txt").write_text("remote-a stop verb during collect change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "note.txt"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "synth remote-a collect stop review change"], env=git_env, check=True)
+        real_tip = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+        real_diff = accept_policy.review_diff_sha256(self.base_sha, real_tip, repo_path=str(self.repo_dir), writer_worktree=str(wt))
+        self.assertIsNotNone(real_diff)
+        self.writer_wt = wt
+
+        self._write_local_exec(extra={
+            "orca": {
+                "enabled": True,
+                "command": "orca",
+                "environment": "remote-a-env",
+                "repo_selector": f"id:{PROJ_ID}",
+                "agents": ["codex", "grok"],
+                "worker_identity": {"name": "Synth Bot", "email": mail_address("synth-bot", "example.invalid")},
+                "poll_interval_s": 1.0,
+                "timeouts": {"submit_s": 30, "poll_s": 10, "collect_s": 60, "release_s": 10},
+            },
+        })
+        # Omit review_leg_deadline_s so ReviewLegCollection.wait_remote returns False and bin/workro-run waits in `workro collect`.
+        self._write_limits({
+            "freshness_s": {"value": 600, "source": "synthetic-s5-remote-no-deadline"},
+        })
+        self._write_stop_stubs(
+            workro_overrides={
+                "tip_sha": real_tip,
+                "diff_sha256": real_diff,
+                "did_by_node_attempt": {f"{secondary}:a1": "ctx_remstopcol1"},
+                "submit_ts_by_did": {"ctx_remstopcol1": 1_800_000_000.0},
+                "impl_family": "openai",
+                "review_lanes": [
+                    {"lane": "local_rev_anthropic_1", "placement": "local", "family": "anthropic", "model": "claude-opus-4-6"},
+                    {
+                        "lane": "remote_rev_grok_1", "placement": "remote-a", "family": "xai",
+                        "agent": "grok", "model": "grok-4", "submit_reason": "orca_env:remote-a-env;attempt_task=0",
+                    },
+                    {"lane": "local_rev_google_1", "placement": "local", "family": "google", "model": "gemini-3-pro"},
+                ],
+                "worker_modes": {"ctx_remstopcol1": "hang"},
+            },
+            orca_overrides={
+                "operator_stop_triggers": {
+                    "ctx_remstopcol1": {
+                        "state_dir": str(self.state_dir),
+                        "config_dir": str(self.cfg_dir),
+                        "node_id": secondary,
+                        "reason": "operator stopped remote-a review during collect",
+                    },
+                },
+            },
+        )
+
+        proc, _ = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="120")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        orca_calls = self._read_log(self.orca_log)
+        self.assertIn(
+            ["orchestration", "worker-stop", "--environment", "remote-a-env", "--dispatch", "ctx_remstopcol1"],
+            orca_calls,
+            orca_calls,
+        )
+
+        workro_calls = self._read_log(self.workro_log)
+        self.assertIn(["collect", secondary], workro_calls, workro_calls)
+
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in events), events)
+        op_stopped = [
+            ev for ev in events
+            if ev.get("type") == "receipt"
+            and ev.get("node") == secondary
+            and ev.get("status") == "failed"
+            and ev.get("reason") == "operator_stopped"
+        ]
+        self.assertEqual(len(op_stopped), 1, events)
+        self.assertEqual((op_stopped[0].get("attempt"), op_stopped[0].get("sample_ref")), (1, "ctx_remstopcol1"))
         self.assertFalse(remote_dispatch.has_pending_orca_release(events, secondary))
         self.assertEqual(dispatch.count_inflight_dispatches(events), 0)
 
