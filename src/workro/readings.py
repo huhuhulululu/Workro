@@ -4,6 +4,8 @@ Produces the shared Readings snapshot JSON dict:
   - accounts: capacity-script summary when `WORKRO_CAPACITY_SCRIPT`, `local-exec.json` `entries.capacity_script`, or `capacity_script` is set; otherwise quota rows from `gateway_snapshot.fetch_snapshot`
   - key_allow: account gateway key->account/model allow list (unknown/null when unread)
   - local: Orca local active workers + external exec process count
+  - remote_load: 1-minute load average of the shared remote-a host with the time it was read,
+    or a missing reading with a reason (never zero); cached for REMOTE_LOAD_CACHE_TTL_S
 """
 
 from __future__ import annotations
@@ -53,6 +55,15 @@ MAX_CLAUDE_USAGE_TIMEOUT_S = 30.0
 DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES = 256 * 1024
 DEFAULT_ORCA_TIMEOUT_S = 10
 DEFAULT_PS_TIMEOUT_S = 5
+# Remote host load guard for the shared remote-a placement.
+REMOTE_LOAD_PLACEMENT = "remote-a"
+REMOTE_LOAD_LIMIT_KEY = "remote_load_max"
+DEFAULT_REMOTE_LOAD_MAX = {"writer": 3.0, "review": 4.0}
+_REMOTE_LOAD_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
+REMOTE_LOAD_CACHE_TTL_S = 30
+REMOTE_LOAD_TIMEOUT_S = 15
+REMOTE_LOAD_COMMAND = "cat /proc/loadavg"
+_REMOTE_HOST_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MAX_ORCA_PAGES = 10
 MAX_FUTURE_SKEW_S = 60
 _CLAUDE_PROBE_ENV_KEYS = ("PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
@@ -610,6 +621,7 @@ def load_limits(limits_path: Optional[Path] = None) -> Dict[str, Any]:
         "freshness_s": DEFAULT_FRESHNESS_S,
         "max_external_procs": DEFAULT_MAX_EXTERNAL_PROCS,
         "max_active_workers": DEFAULT_MAX_ACTIVE_WORKERS,
+        "remote_load_max": dict(DEFAULT_REMOTE_LOAD_MAX),
         "valid": False,
     }
     try:
@@ -620,6 +632,36 @@ def load_limits(limits_path: Optional[Path] = None) -> Dict[str, Any]:
     return parse_limits(doc, path.name)
 
 
+def _remote_load_threshold(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def parse_remote_load_max(doc: Any) -> Tuple[Optional[Dict[str, float]], bool]:
+    """Parse the remote host load thresholds; an absent key means the defaults, never no limit."""
+    if not isinstance(doc, Mapping) or REMOTE_LOAD_LIMIT_KEY not in doc:
+        return dict(DEFAULT_REMOTE_LOAD_MAX), True
+    raw = doc[REMOTE_LOAD_LIMIT_KEY]
+    if type(raw) is not dict or "value" not in raw or not set(raw) <= _REMOTE_LOAD_WRAPPER_KEYS:
+        return None, False
+    if any(type(val) is not str or not val.strip() for key, val in raw.items() if key != "value"):
+        return None, False
+    value = raw["value"]
+    if type(value) is not dict or set(value) != set(DEFAULT_REMOTE_LOAD_MAX):
+        return None, False
+    parsed: Dict[str, float] = {}
+    for kind in DEFAULT_REMOTE_LOAD_MAX:
+        threshold = _remote_load_threshold(value[kind])
+        if threshold is None:
+            return None, False
+        parsed[kind] = threshold
+    return parsed, True
+
+
 def parse_limits(doc: Dict[str, Any], filename: str = "limits.json") -> Dict[str, Any]:
     freshness_s, ok1 = _extract_limit_number(doc, ("freshness_s",), DEFAULT_FRESHNESS_S)
     max_procs, ok2 = _extract_limit_number(
@@ -628,11 +670,14 @@ def parse_limits(doc: Dict[str, Any], filename: str = "limits.json") -> Dict[str
         DEFAULT_MAX_EXTERNAL_PROCS,
     )
     soft_workers, hard_workers, ok3 = _parse_local_workers(doc)
+    remote_load_max, ok4 = parse_remote_load_max(doc)
     result = {
         "freshness_s": freshness_s,
         "max_external_procs": max_procs,
-        "valid": bool(ok1 and ok2 and ok3),
+        "valid": bool(ok1 and ok2 and ok3 and ok4),
     }
+    if ok4:
+        result["remote_load_max"] = remote_load_max
     if ok3:
         result["local_workers_soft"] = soft_workers
         result["max_active_workers"] = hard_workers
@@ -1847,10 +1892,167 @@ def _accounts_from_gateway_snapshot(
     return accounts, generated, fresh
 
 
+def remote_load_missing(reason: str) -> Dict[str, Any]:
+    """A remote load reading that could not be taken; routing treats it as fail closed."""
+    return {"placement": REMOTE_LOAD_PLACEMENT, "load1": None, "read_at": None, "reason": reason}
+
+
+def parse_loadavg(text: Any) -> Optional[float]:
+    """Return the 1-minute load average from /proc/loadavg text, or None when unparsable."""
+    if not isinstance(text, str):
+        return None
+    fields = text.strip().split()
+    if len(fields) < 3:
+        return None
+    try:
+        load1 = float(fields[0])
+    except ValueError:
+        return None
+    return load1 if math.isfinite(load1) and load1 >= 0 else None
+
+
+def remote_load_argv(host: str) -> List[str]:
+    """Same ssh call shape remote_dispatch uses for the remote host: BatchMode and a connect timeout."""
+    return ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, REMOTE_LOAD_COMMAND]
+
+
+def _remote_dispatch_declared(config_dir: Optional[Any] = None) -> bool:
+    """False only when local-exec.json is absent or declares no remote dispatch entry at all."""
+    from . import exec_local
+
+    try:
+        doc = exec_local._read_regular_json(
+            resolve_config_dir(config_dir) / "local-exec.json",
+            missing_code="missing_exec_config", invalid_code="invalid_exec_config",
+        )
+    except exec_local.ExecLocalError as exc:
+        return exc.code != "missing_exec_config"
+    if not isinstance(doc, Mapping):
+        return True
+    return any(key == "remote_dispatch" or key.startswith("remote_") for key in doc if isinstance(key, str))
+
+
+def _remote_load_host(config_dir: Optional[Any] = None) -> Tuple[Optional[str], Optional[str]]:
+    from . import remote_dispatch
+
+    cfg, err = remote_dispatch.load_remote_config(config_dir, require_worktree=False)
+    if err is not None or not isinstance(cfg, Mapping):
+        return None, "remote_config_" + (err or "invalid")
+    host = cfg.get("host")
+    if host is None:
+        return None, "remote_host_unconfigured"
+    if type(host) is not str or not _REMOTE_HOST_ALIAS_RE.fullmatch(host):
+        return None, "invalid_remote_host"
+    return host, None
+
+
+def read_remote_load(
+    run_cmd: RunCmdFn, now_dt: datetime, host: Optional[str] = None, host_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Take one reading of the remote host's 1-minute load average over ssh.
+
+    A failed, timed-out or unparsable read is a missing reading with a reason, never zero.
+    """
+    if host_error is not None:
+        return remote_load_missing(host_error)
+    if type(host) is not str or not _REMOTE_HOST_ALIAS_RE.fullmatch(host):
+        return remote_load_missing("invalid_remote_host")
+    try:
+        rc, out = run_cmd(remote_load_argv(host), REMOTE_LOAD_TIMEOUT_S, None)
+    except subprocess.TimeoutExpired:
+        return remote_load_missing("remote_load_timeout")
+    except Exception:
+        return remote_load_missing("remote_load_read_failed")
+    if rc != 0:
+        return remote_load_missing("remote_load_read_failed")
+    load1 = parse_loadavg(out)
+    if load1 is None:
+        return remote_load_missing("remote_load_unparsable")
+    return {"placement": REMOTE_LOAD_PLACEMENT, "load1": load1, "read_at": _iso_utc(now_dt), "reason": None}
+
+
+class RemoteLoadCache:
+    """Keep one remote load reading for a short window so routing does not ssh per decision."""
+
+    def __init__(self, ttl_s: float = REMOTE_LOAD_CACHE_TTL_S) -> None:
+        self.ttl_s = ttl_s
+        self._entries: Dict[Any, Tuple[datetime, Dict[str, Any]]] = {}
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def get(self, key: Any, now_dt: datetime, read: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+        hit = self._entries.get(key)
+        if hit is not None:
+            taken, reading = hit
+            age = (now_dt - taken).total_seconds()
+            if 0 <= age < self.ttl_s:
+                return dict(reading)
+        reading = read()
+        self._entries = {k: v for k, v in self._entries.items()
+                         if 0 <= (now_dt - v[0]).total_seconds() < self.ttl_s}
+        self._entries[key] = (now_dt, dict(reading))
+        return dict(reading)
+
+
+_REMOTE_LOAD_CACHE = RemoteLoadCache()
+
+
+def collect_remote_load(
+    run_cmd: RunCmdFn, now_dt: datetime, *,
+    reader: Optional[Callable[[datetime], Dict[str, Any]]] = None,
+    cache: Optional[RemoteLoadCache] = None,
+) -> Optional[Dict[str, Any]]:
+    """Cached remote load reading for the route snapshot; `reader` replaces the ssh read (tests inject one).
+
+    Returns None (no reading attached) only when no remote dispatch is configured, since then no
+    ssh host alias exists to read from; a configured but unusable entry is a missing reading.
+    """
+    store = _REMOTE_LOAD_CACHE if cache is None else cache
+    if reader is not None:
+        key: Any = ("reader", reader)
+        read = lambda: reader(now_dt)
+    else:
+        try:
+            declared = _remote_dispatch_declared()
+            host, host_error = _remote_load_host() if declared else (None, None)
+        except Exception:
+            declared, host, host_error = True, None, "remote_config_unreadable"
+        if not declared:
+            return None
+        key = ("ssh", host, host_error, run_cmd)
+        read = lambda: read_remote_load(run_cmd, now_dt, host=host, host_error=host_error)
+
+    def checked() -> Dict[str, Any]:
+        try:
+            raw = read()
+        except Exception:
+            return remote_load_missing("remote_load_read_failed")
+        return normalize_remote_load(raw)
+
+    return store.get(key, now_dt, checked)
+
+
+def normalize_remote_load(raw: Any) -> Dict[str, Any]:
+    """Validate a remote load reading; anything malformed becomes a missing reading."""
+    if not isinstance(raw, Mapping):
+        return remote_load_missing("remote_load_invalid")
+    reason = raw.get("reason")
+    load1, read_at = raw.get("load1"), raw.get("read_at")
+    if load1 is None:
+        why = reason if isinstance(reason, str) and reason.strip() else "remote_load_missing"
+        return remote_load_missing(why)
+    if (isinstance(load1, bool) or not isinstance(load1, (int, float)) or not math.isfinite(float(load1))
+            or float(load1) < 0 or not isinstance(read_at, str) or _parse_iso(read_at) is None):
+        return remote_load_missing("remote_load_invalid")
+    return {"placement": REMOTE_LOAD_PLACEMENT, "load1": float(load1), "read_at": read_at, "reason": None}
+
+
 def _blocked_snapshot(now_dt: datetime, reason: str) -> Dict[str, Any]:
     return {
         "taken_at": _iso_utc(now_dt), "accounts": [], "key_allow": [],
         "local": {"active_workers": None, "orphans_excluded": None, "external_procs": None, "state": "unknown"},
+        "remote_load": remote_load_missing("snapshot_blocked"),
         "reason": reason,
     }
 
@@ -1863,6 +2065,8 @@ def snapshot(
     parsed_limits: Optional[Dict[str, Any]] = None, include_accounts: bool = True,
     gateway_runner: Optional[Callable[..., Any]] = None,
     claude_usage_runner: Optional[Callable[..., Any]] = None,
+    remote_load_reader: Optional[Callable[[datetime], Dict[str, Any]]] = None,
+    remote_load_cache: Optional[RemoteLoadCache] = None,
 ) -> Dict[str, Any]:
     now_dt = _now_utc(now)
     limits = load_limits(limits_path) if parsed_limits is None else parsed_limits
@@ -1915,10 +2119,16 @@ def snapshot(
         runner, max_active_workers=limits["max_active_workers"], max_external_procs=limits["max_external_procs"],
         orca_cmd=orca_cmd, limits_valid=limits_valid,
     )
-    return {
+    result = {
         "taken_at": _iso_utc(taken_dt), "capacity_fresh": cap_fresh,
         "accounts": accounts, "key_allow": key_allow, "local": local,
     }
+    if include_accounts:
+        # Route snapshots only: the local saturation check never opens a remote connection.
+        remote_load = collect_remote_load(runner, now_dt, reader=remote_load_reader, cache=remote_load_cache)
+        if remote_load is not None:
+            result["remote_load"] = remote_load
+    return result
 
 def main() -> int:
     result = snapshot()

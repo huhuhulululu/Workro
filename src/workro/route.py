@@ -17,7 +17,7 @@ from .policy import (ConfigFileError, default_catalog_path, load_json_config, lo
                      validate_routing_catalog, _entry_explicitly_allows_egress)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
-from .readings import restrict_lane_accounts
+from .readings import REMOTE_LOAD_PLACEMENT, normalize_remote_load, parse_remote_load_max, restrict_lane_accounts
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
@@ -122,6 +122,9 @@ DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "vm
 # Backup review placement: chosen only when every higher-priority review candidate is gone.
 REVIEW_BACKUP_PLACEMENT = "claude_cloud"
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
+# Shared remote host guard: remote-a lanes are excluded when its load reading is missing, stale
+# or at/above the limits.json remote_load_max threshold for the node kind.
+REMOTE_LOAD_EXCLUSION = "remote_host_load"
 DEFAULT_ACCOUNT_WINDOWS = { "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
     "paid": {"required": (), "optional": ("5h", "7d", "30d")}, }
 ROUTE_ITEM_KEYS = ( "placement", "agent", "family", "model", "effort", "account", "lane_id", "entry", "submit_point",
@@ -1192,6 +1195,8 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
                 return {"reason": plane_error}
             if not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
                 return {"reason": "invalid threshold in limits.json"}
+            if not parse_remote_load_max(limits)[1]:
+                return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
     try:
         config["settings"] = read_optional_config_object(local_dir / "config.json")
@@ -1984,6 +1989,26 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             return f"repo_local_only_no_local_lane ({repo_name or repo}: {non_local})"
     return None
 
+def _remote_load_kind(node_type):
+    return "review" if node_type == "review" else "writer"
+
+def _remote_load_blocks(snapshot, now_dt, freshness_s, threshold):
+    """True when remote-a must be excluded: a missing or stale reading fails closed.
+
+    A snapshot without a remote_load key carries no reading from the caller (hand-built
+    snapshots, plan checks, or no remote dispatch entry in local-exec.json, so there is no
+    ssh host to read). readings.snapshot attaches one whenever remote dispatch is configured.
+    """
+    if "remote_load" not in snapshot:
+        return False
+    reading = normalize_remote_load(snapshot.get("remote_load"))
+    read_dt = _time(reading.get("read_at"))
+    if reading.get("load1") is None or read_dt is None or now_dt is None or freshness_s is None:
+        return True
+    if not 0 <= (now_dt - read_dt).total_seconds() <= freshness_s:
+        return True
+    return reading["load1"] >= threshold
+
 def _route_vm_accept(node, config, now, constraint, excluded_lanes, lane_loads, plane_loads, stop):
     lanes = config.get("lanes")
     if not _valid_lanes_config(lanes):
@@ -2265,6 +2290,9 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         return stop(plane_error)
     if not lane_caps_ok or lane_caps is None:
         return stop("invalid threshold in limits.json")
+    remote_load_max, remote_load_ok = parse_remote_load_max(limits)
+    if not remote_load_ok:
+        return stop("invalid threshold in limits.json")
     lane_inflight = inflight_by_lane if isinstance(inflight_by_lane, Mapping) else {}
 
     effective_policy = parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy"))
@@ -2278,6 +2306,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     fresh = bool( now_dt is not None and taken_dt is not None and freshness is not None
         and 0 <= (now_dt - taken_dt).total_seconds() <= freshness )
     local_ok = _local_capacity_ok(snapshot, config, fresh)
+    remote_load_blocked = _remote_load_blocks(
+        snapshot, now_dt, freshness, remote_load_max[_remote_load_kind(node_type)])
 
     lane_list = lanes_cfg.get("lanes") if isinstance(lanes_cfg.get("lanes"), list) else []
     if isinstance(inflight_by_plane, Mapping):
@@ -2368,7 +2398,9 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lane_capped = lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]
                 plane_capped = (plane not in ("", "local") and type(plane_caps.get(plane)) is int
                                 and _positive_count(plane_loads, plane) >= plane_caps[plane])
+                remote_loaded = remote_load_blocked and lane.get("placement") == REMOTE_LOAD_PLACEMENT
                 reason = ("lane_inflight_cap" if lane_capped else "plane_inflight_cap" if plane_capped else
+                          REMOTE_LOAD_EXCLUSION if remote_loaded else
                           remote_dispatch_exclusion(rating_agent, lane.get("placement"), orca_config=orca_remote_cfg)
                           or ("below_min_tier" if below_min_tier else None))
             if reason:
