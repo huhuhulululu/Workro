@@ -93,6 +93,7 @@ import importlib.util
 import io
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
@@ -160,6 +161,198 @@ MAIN_REF = f"refs/heads/{deploy_gate.BASE_BRANCH}"
 ORIGIN_MAIN_REF = f"refs/remotes/origin/{deploy_gate.BASE_BRANCH}"
 
 
+def _workro_config_dir() -> str:
+    raw = os.environ.get("WORKRO_CONFIG_DIR", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.join(os.path.expanduser("~"), ".config", "workro")
+
+
+def _compile_denylist_entry(entry: str, *, entry_no: int) -> re.Pattern:
+    if entry.startswith("re:"):
+        try:
+            return re.compile(entry[3:])
+        except re.error as exc:
+            raise ValueError(f"local denylist entry #{entry_no} has invalid regex") from exc
+    escaped = re.escape(entry)
+    prefix = r"(?<![A-Za-z0-9])" if entry[0].isalnum() else ""
+    suffix = r"(?![A-Za-z0-9])" if entry[-1].isalnum() else ""
+    is_short_upper = len(entry) <= 3 and any(ch.isupper() for ch in entry)
+    flags = 0 if is_short_upper else re.IGNORECASE
+    return re.compile(prefix + escaped + suffix, flags)
+
+
+def _load_denylist_patterns(denylist_path: str) -> list:
+    try:
+        os.lstat(denylist_path)
+    except FileNotFoundError:
+        print("merge-pr: denylist unavailable")
+        sys.exit(9)
+    except OSError:
+        print("merge-pr: denylist unavailable")
+        sys.exit(9)
+
+    try:
+        st = os.stat(denylist_path)
+    except FileNotFoundError:
+        print("merge-pr: denylist unavailable")
+        sys.exit(9)
+    except OSError:
+        print("merge-pr: denylist unavailable")
+        sys.exit(9)
+
+    if not stat.S_ISREG(st.st_mode):
+        print("merge-pr: denylist unavailable")
+        sys.exit(9)
+
+    try:
+        raw_text = Path(denylist_path).read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError):
+        print("merge-pr: denylist unavailable")
+        sys.exit(9)
+
+    patterns = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            patterns.append(_compile_denylist_entry(line, entry_no=len(patterns) + 1))
+        except ValueError:
+            print("merge-pr: denylist unavailable")
+            sys.exit(9)
+    return patterns
+
+
+def _denylist_text_hits(text: str, patterns: list) -> int:
+    if not text or not patterns:
+        return 0
+    hits = 0
+    for line in text.splitlines():
+        for pat in patterns:
+            if pat.search(line):
+                hits += 1
+                break
+    return hits
+
+
+def _denylist_field_hit(text: str, patterns: list) -> int:
+    if not text or not patterns:
+        return 0
+    for pat in patterns:
+        if pat.search(text):
+            return 1
+    return 0
+
+
+def _git_tree_bytes(*args: str) -> bytes:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", engine, "-c", "core.quotepath=off", *args],
+            env=deploy_gate.clean_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print("merge-pr: cannot scan merge tree for denylist")
+        sys.exit(9)
+    if cp.returncode != 0:
+        print("merge-pr: cannot scan merge tree for denylist")
+        sys.exit(9)
+    return cp.stdout
+
+
+def _tree_file_hits(tree_sha: str, patterns: list) -> int:
+    if not patterns:
+        return 0
+    ls_raw = _git_tree_bytes("ls-tree", "-r", "-z", tree_sha)
+    file_hits = 0
+    for entry in ls_raw.split(b"\0"):
+        if not entry:
+            continue
+        meta, tab, _ = entry.partition(b"\t")
+        parts = meta.split()
+        if not tab or len(parts) != 3 or parts[1] not in (b"blob", b"tree", b"commit"):
+            print("merge-pr: cannot scan merge tree for denylist")
+            sys.exit(9)
+        if parts[1] != b"blob":
+            continue
+        blob_sha = parts[2].decode("ascii")
+        try:
+            blob_cp = subprocess.run(
+                ["git", "-C", engine, "cat-file", "-p", blob_sha],
+                env=deploy_gate.clean_git_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            print("merge-pr: cannot scan merge tree for denylist")
+            sys.exit(9)
+        if blob_cp.returncode != 0:
+            print("merge-pr: cannot scan merge tree for denylist")
+            sys.exit(9)
+        payload = blob_cp.stdout
+        if b"\x00" in payload:
+            continue
+        if _denylist_text_hits(payload.decode("utf-8", errors="replace"), patterns) > 0:
+            file_hits += 1
+    return file_hits
+
+
+def _pr_commit_messages_for_denylist() -> list:
+    try:
+        rev_cp = deploy_gate.run_git(engine, "rev-list", "--reverse", f"{merge_base}..{head}")
+    except SystemExit:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    if rev_cp.returncode != 0:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    messages = []
+    for line in rev_cp.stdout.splitlines():
+        sha = line.strip()
+        if not deploy_gate.SHA_RE.fullmatch(sha):
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        try:
+            log_cp = deploy_gate.run_git(engine, "log", "-1", "--format=%B", sha)
+        except SystemExit:
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        if log_cp.returncode != 0:
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        messages.append(log_cp.stdout)
+    return messages
+
+
+def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
+    denylist_path = os.path.join(_workro_config_dir(), "denylist.txt")
+    patterns = _load_denylist_patterns(denylist_path)
+
+    pr_title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+    pr_body = pr.get("body") if isinstance(pr.get("body"), str) else ""
+    title_hits = _denylist_field_hit(pr_title, patterns)
+    body_hits = _denylist_text_hits(pr_body, patterns)
+
+    commit_hits = 0
+    for message in _pr_commit_messages_for_denylist():
+        if _denylist_text_hits(message, patterns) > 0:
+            commit_hits += 1
+
+    tree_hits = _tree_file_hits(tree_sha, patterns)
+    if title_hits or body_hits or commit_hits or tree_hits:
+        print(
+            "merge-pr: denylist refused: "
+            f"pr_title={title_hits} pr_body={body_hits} commits={commit_hits} tree_files={tree_hits}"
+        )
+        sys.exit(9)
+
+
 def _remove_tree(path: str) -> None:
     for dirpath, dirnames, _ in os.walk(path, topdown=True, followlinks=False):
         try:
@@ -192,10 +385,9 @@ def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
         sys.exit(9)
 
     run_bad = []
-    if "id" in run:
-        rid = run.get("id")
-        if isinstance(rid, bool) or not isinstance(rid, int) or str(rid) != run_id:
-            run_bad.append(f"run id {rid!r} != {run_id}")
+    rid = run.get("id")
+    if isinstance(rid, bool) or not isinstance(rid, int) or str(rid) != run_id:
+        run_bad.append(f"run id {rid!r} != {run_id}")
     run_repo_obj = run.get("repository")
     run_repo = (
         run_repo_obj.get("full_name").strip()
@@ -204,11 +396,13 @@ def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
     )
     if run_repo.lower() != repo.lower():
         run_bad.append(f"repository {run_repo!r} != {repo}")
-    if "head_repository" in run:
-        head_repo_obj = run.get("head_repository")
+    head_repo_obj = run.get("head_repository")
+    if not isinstance(head_repo_obj, dict):
+        run_bad.append("head_repository missing")
+    else:
         head_repo = (
             head_repo_obj.get("full_name").strip()
-            if isinstance(head_repo_obj, dict) and isinstance(head_repo_obj.get("full_name"), str)
+            if isinstance(head_repo_obj.get("full_name"), str)
             else ""
         )
         if head_repo.lower() != repo.lower():
@@ -663,6 +857,8 @@ if unresolved != 0:
     sys.exit(9)
 
 print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
+
+_check_denylist_before_merge(gh_bin, first_tree)
 
 
 def _read_squash_commit():
