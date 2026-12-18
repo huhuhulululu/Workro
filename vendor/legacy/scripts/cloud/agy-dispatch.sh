@@ -2063,7 +2063,7 @@ out.write(b"ask-end\n")
 PY
   }
 
-  # 退出 20 前若无头结果 JSON 提供了 response，把已脱敏且有界的正文按 response-begin / response| / response-end 写到 stdout。
+  # 交回人工前，将已脱敏且有界的 response 写到 stdout，并用它作为早退时的末尾行。
   emit_headless_response() {
     local rf="${TMP_W}/headless-response.txt"
     [ -f "${rf}" ] && [ ! -L "${rf}" ] && [ -s "${rf}" ] || return 0
@@ -2090,6 +2090,7 @@ for ln in lines[:20]:
     out.write(("response| " + "".join(kept) + "\n").encode("utf-8"))
 out.write(b"response-end\n")
 PY
+    SCREEN_FILE="${rf}"
   }
 
   local CLOSE_OK=0 CLOSED_ALREADY=0
@@ -2712,7 +2713,7 @@ PYEOF
   # 早退（20 / 21 / 22）：不关终端、不结束驱动（留给人处理），通知一次，日志与输出文件写原因并附画面最后若干行。
   # 画面文件由 save_transcript 写出，写盘前已抹除部署密钥。
   leave_for_human() {
-    local rc="$1" label="$2" why="$3"
+    local rc="$1" label="$2" why="$3" guard_refused="${4:-0}"
     local v_msg=""
     if ! v_msg=$(verify_cloud_refs_scope); then
       fail_ref_scope_violation "${v_msg}"
@@ -2753,6 +2754,10 @@ PYEOF
     wait_board_sync "卡住" "${board_outcome}" "${board_outcome}（分支 ${BRANCH}，终端 ${HANDLE}）"
     notify_once "${label}" "${SHORT_SHA}"
     printf '%s\n画面最后若干行（已抹除密钥）：\n%s\n' "${why}" "${tail_txt}" >&2
+    # 固定标签作为守卫拒绝的最后一行，供收集端判定失败原因。
+    if [ "${HL_LOCAL}:${guard_refused}" = "1:1" ]; then
+      printf '%s\n' "${label}" >&2
+    fi
     printf 'status=%s terminal=%s branch=%s commit=%s\n' "${label}" "${HANDLE}" "${BRANCH}" "${SHORT_SHA}"
     exit "${rc}"
   }
@@ -2960,10 +2965,10 @@ PY
   local_ship() {
     local lsr
     if ! check_local_clean 0; then
-      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}"
+      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}" 1
     fi
     if ! local_check_ancestry_and_allowed 0; then
-      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}"
+      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}" 1
     fi
     if ! local_git push -q origin "${CUR_SHA}:refs/heads/${BRANCH}" >/dev/null 2>&1; then
       leave_for_human 23 "推送失败" "推送 ${BRANCH} 失败；终端与克隆目录 ${CLONE_DIR} 保留"
@@ -2981,15 +2986,15 @@ PY
     local why_extra="${1:-}"
     if ! local_commit_uncommitted_ask; then
       emit_ask_file
-      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}"
+      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}" 1
     fi
     if ! check_local_clean 0; then
       emit_ask_file
-      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}"
+      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}" 1
     fi
     if ! local_check_ancestry_and_allowed 0; then
       emit_ask_file
-      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}"
+      leave_for_human 20 "需要人工介入" "${LOCAL_GUARD_WHY}" 1
     fi
     local_ship
     emit_ask_file
@@ -3197,13 +3202,13 @@ EOF_T
     fi
 
     # 3a. 本机无头模式：agy 结束后包装器写 headless-status.json（结果 JSON 的 status 与退出码）。
-    #     SUCCESS 且退出 0 才进入既有收尾（提问文件、允许写入清单、推送）；WAITING / ERROR / 其他一律不推送、立即失败。
+    #     SUCCESS 且退出 0 进入既有收尾；退出 0 但结果无效时，等读到新提交后再进入同样的守卫。
     #     结果 JSON 的 denied_actions 为非空列表时（即使 SUCCESS 且退出 0）按 DENIED 立即失败（退出码 22），不推送、不转人工。
     #     先读摘要再取分支尖（摘要出现时 agy 已退出），收尾只推这一个已核对的提交；结果 JSON 的 result 字段作为 --out 回复。
+    local hl_status="" hl_rc="" hl_denied="" hl_check_marker="0" hl_has_marker="0" hl_result_valid="0"
     if [ "${WHERE}" = "local" ] && [ -n "${TASK_DIR}" ] && [ -f "${TASK_DIR}/headless-status.json" ] && [ ! -L "${TASK_DIR}/headless-status.json" ]; then
-      local hl_status="" hl_rc="" hl_denied="" hl_check_marker="0" hl_has_marker="0"
       HL_NO_MARKER=0
-      read -r hl_status hl_rc hl_denied hl_check_marker hl_has_marker <<EOF_HL
+      read -r hl_status hl_rc hl_denied hl_check_marker hl_has_marker hl_result_valid <<EOF_HL
 $(_AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c '
 import json, os, re, sys, unicodedata
 def denied_names(v):
@@ -3231,10 +3236,9 @@ except Exception:
 res_valid = 0
 check_marker = 0
 has_marker = 0
-res = None
 raw_resp = None
 raw_res = None
-rpath, last_path, py_wait, resp_path, done_marker, branch = sys.argv[2:8]
+rpath, last_path, py_wait, resp_path, done_marker, branch, tail_path = sys.argv[2:9]
 task_dir = os.path.dirname(rpath)
 mpath = os.path.join(task_dir, "headless-marker.json")
 if os.path.lexists(resp_path):
@@ -3244,23 +3248,18 @@ if os.path.lexists(resp_path):
         pass
 try:
     if os.path.isfile(rpath) and not os.path.islink(rpath):
-        with open(rpath, "rb") as rf:
-            raw_bytes = rf.read(1048577)
-        if len(raw_bytes) <= 1048576:
-            rdoc = json.loads(raw_bytes.decode("utf-8"))
-            if isinstance(rdoc, dict):
+        with open(rpath, encoding="utf-8") as rf:
+            rdoc = json.load(rf)
+        if isinstance(rdoc, dict):
+            den = den or denied_names(rdoc.get("denied_actions"))
+            raw_status = rdoc.get("status")
+            raw_res = rdoc.get("result")
+            status_valid = isinstance(raw_status, str) and re.fullmatch(r"[A-Za-z_]{1,32}", raw_status.strip())
+            if status_valid or isinstance(raw_res, str):
                 res_valid = 1
                 raw_resp = rdoc.get("response")
-                raw_res = rdoc.get("result")
-                if isinstance(raw_resp, str) and raw_resp:
-                    res = raw_resp
-                elif isinstance(raw_res, str):
-                    res = raw_res
-                elif isinstance(raw_resp, str):
-                    res = raw_resp
-                den = den or denied_names(rdoc.get("denied_actions"))
-except Exception:
-    res = None
+except (OSError, ValueError, RecursionError):
+    pass
 if den:
     st = "DENIED"
 ns = None
@@ -3318,15 +3317,18 @@ if isinstance(raw_resp, str) and raw_resp.strip():
         os.umask(0o077)
         with open(resp_path, "w", encoding="utf-8") as f:
             f.write("\n".join(r_parts) + "\n")
-if isinstance(res, str):
-    l_parts = clean_bounded_lines(res, 20, 400, keep_tail=True)
+if isinstance(raw_res, str):
+    n = get_ns()
     os.umask(0o077)
     with open(last_path, "w", encoding="utf-8") as f:
+        f.write(n["scrub_cloud_secrets"](n["ANSI"].sub("", raw_res)).rstrip("\n") + "\n")
+    l_parts = clean_bounded_lines(raw_res, 20, 400, keep_tail=True)
+    with open(tail_path, "w", encoding="utf-8") as f:
         f.write("\n".join(l_parts) + "\n")
-print(st, rc, ",".join(den) or "-", check_marker, has_marker)
-' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" "${TMP_W}/headless-response.txt" "${DONE_MARKER}" "${BRANCH}" 2>/dev/null)
+print(st, rc, ",".join(den) or "-", check_marker, has_marker, res_valid)
+' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" "${TMP_W}/headless-response.txt" "${DONE_MARKER}" "${BRANCH}" "${TMP_W}/headless-tail.txt" 2>/dev/null)
 EOF_HL
-      SCREEN_FILE="${TMP_W}/last.txt"
+      SCREEN_FILE="${TMP_W}/headless-tail.txt"
       [ -n "${hl_denied}" ] || hl_denied="-"
       if [ "${hl_denied}" != "-" ]; then
         printf 'headless status=%s exit=%s denied_actions=%s\n' "${hl_status:-UNREADABLE}" "${hl_rc:--1}" "${hl_denied}" >&2
@@ -3364,7 +3366,13 @@ EOF_HL
       fi
     fi
 
-    # 3b. 无头非 SUCCESS：不推送、立即失败；代理留下提问文件时先按既有提问判定输出并以 20 退出（DENIED 除外：直接失败）。
+    if [ "${HL_LOCAL}:${NEW_COMMIT}:${hl_status}:${hl_rc}:${hl_result_valid}" = "1:1:UNKNOWN:0:0" ]; then
+      HL_FAIL_RC=""
+      READ_STATE="done"
+      [ "${hl_has_marker}" = 1 ] || HL_NO_MARKER=1
+    fi
+
+    # 3b. 其余无头失败状态：代理留下提问文件时先按既有提问判定输出并以 20 退出（DENIED 除外：直接失败）。
     if [ -n "${HL_FAIL_RC}" ]; then
       if [ "${HL_FAIL_LABEL}" = "DENIED" ]; then
         leave_for_human "${HL_FAIL_RC}" "${HL_FAIL_LABEL}" "${HL_FAIL_WHY}"
