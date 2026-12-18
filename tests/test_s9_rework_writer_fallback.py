@@ -79,7 +79,9 @@ class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         for flags in ((), ("--retry-failed",)):
             same = self._run_rework(self.WRITER, *flags)
             self.assertEqual(same.returncode, 20, same.stderr)
-            self.assertEqual(same.stderr, stopped.stderr)
+            start = "workro-run: engine source=unenforced"
+            self.assertEqual(stopped.stderr.splitlines().count(start), 1)
+            self.assertEqual(stopped.stderr.partition("\n"), (start, "\n", same.stderr))
         self.assertFalse(self._reroutes())
         self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1, 2])
 
@@ -98,7 +100,9 @@ class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertIn("three reviewed revisions exhausted", stopped.stderr)
         resumed = self._run_rework(self.REWRITE, "--retry-failed")
         self.assertEqual(resumed.returncode, 20, resumed.stderr)
-        self.assertEqual(resumed.stderr, stopped.stderr)
+        start = "workro-run: engine source=unenforced"
+        self.assertEqual(stopped.stderr.splitlines().count(start), 1)
+        self.assertEqual(stopped.stderr.partition("\n"), (start, "\n", resumed.stderr))
         self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1, 2, 3])
         self.assertFalse(self._reroutes())
 
