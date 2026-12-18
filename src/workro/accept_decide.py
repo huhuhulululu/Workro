@@ -218,7 +218,7 @@ def _validate_pr_url(
     *,
     expected_host: str = "github.com",
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Safely validate gh pr view URL; never raises ValueError on malformed URLs."""
+    """Validate a PR URL without raising on malformed input."""
     if not _is_clean_str(pr_url):
         return "pr_url_mismatch", "gh pr view missing or untrimmed PR url"
     try:
@@ -238,10 +238,10 @@ def _validate_pr_url(
     m = _PR_URL_PATH_RE.match(parsed.path)
     if not m:
         return "pr_url_mismatch", f"PR url path does not match /<owner>/<repo>/pull/<num>: {pr_url!r}"
-    url_repo, url_num = m.group(1), int(m.group(2))
+    url_repo, url_num = m.groups()
     if url_repo.lower() != expected_repo.lower():
         return "pr_url_mismatch", f"PR url targets repo {url_repo!r}, not {expected_repo!r}"
-    if url_num != expected_number:
+    if url_num != str(expected_number):
         return "pr_url_mismatch", f"PR url number {url_num} disagrees with pr number {expected_number}"
     return None, None
 
@@ -320,6 +320,101 @@ def _validate_gh_pr_view_json(
         return None, None, url_reason, url_detail
 
     return pr_number, pr_url, None, None
+
+
+def _find_existing_open_pr(
+    runner: Optional[RunnerFn],
+    *,
+    cwd: str,
+    repo: str,
+    branch: str,
+    base_branch: str,
+    tip_sha: str,
+) -> Tuple[Optional[int], Optional[str], Optional[str], Optional[str]]:
+    """Resolve a unique open PR, checking every page and detecting a different base."""
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        return None, None, None, None
+    # Include other base branches so an open PR against the wrong base can be reported.
+    result, error = _invoke_runner(
+        runner,
+        ["gh", "api", f"repos/{repo}/pulls", "--method", "GET", "--paginate", "--slurp",
+         "--raw-field", "state=open", "--raw-field", f"head={owner}:{branch}"],
+        cwd=cwd,
+    )
+    if error is not None or result is None or result.returncode != 0:
+        return None, None, None, None
+
+    malformed = (None, None, "pr_list_malformed", "invalid pull request list response")
+    try:
+        pages = json.loads(result.stdout, object_pairs_hook=_no_dup_object_pairs_hook, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return malformed
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        return malformed
+
+    candidate = None
+    other_base = False
+    for pr in (row for page in pages for row in page):
+        if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed", "merged"):
+            return malformed
+        if pr["state"] != "open":
+            continue
+        head, base = pr.get("head"), pr.get("base")
+        if not all(isinstance(ref, dict) and _is_clean_str(ref.get("ref")) for ref in (head, base)):
+            return malformed
+        head_repo, base_repo = head.get("repo"), base.get("repo")
+        if head_repo is None and "repo" in head:
+            continue  # The source repository was deleted.
+        if not all(isinstance(ref_repo, dict) and _is_clean_str(ref_repo.get("full_name")) for ref_repo in (head_repo, base_repo)):
+            return malformed
+        if head_repo["full_name"].lower() != repo.lower() or base_repo["full_name"].lower() != repo.lower() or head["ref"] != branch:
+            continue
+        if base["ref"] != base_branch:
+            other_base = True
+            continue
+        if candidate is not None:
+            return None, None, "pr_list_ambiguous", "multiple open PRs match the repository, head and base"
+        candidate = pr
+
+    if candidate is None:
+        if other_base:
+            return None, None, "pr_branch_mismatch", "existing open PR targets a different base branch"
+        return None, None, None, None
+
+    pr_number, pr_url = candidate.get("number"), candidate.get("html_url")
+    if not _is_strict_int(pr_number) or pr_number < 1:
+        return malformed
+    raw_head_oid = candidate["head"].get("sha")
+    if not _is_clean_str(raw_head_oid) or _normalize_git_sha(raw_head_oid) != tip_sha:
+        return None, None, "pr_head_sha_mismatch", "existing open PR head does not match the accepted tip"
+    url_reason, url_detail = _validate_pr_url(pr_url, repo, pr_number)
+    if url_reason is not None:
+        return None, None, url_reason, url_detail
+    return pr_number, pr_url, None, None
+
+
+def _read_created_pr(
+    runner: Optional[RunnerFn],
+    *,
+    cwd: str,
+    repo: str,
+    branch: str,
+    base_branch: str,
+    tip_sha: str,
+) -> Tuple[Optional[int], Optional[str], Optional[str], Optional[str], Optional[int]]:
+    result, error = _invoke_runner(
+        runner,
+        ["gh", "pr", "view", branch, "--repo", repo, "--json", "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner"],
+        cwd=cwd,
+    )
+    if error is not None or result is None or result.returncode != 0:
+        detail = error or (result.stderr.strip() if result else "gh pr view failed")
+        return None, None, "pr_view_failed", detail, result.returncode if result else -1
+    return (*_validate_gh_pr_view_json(
+        result.stdout, expected_repo=repo, expected_branch=branch, expected_base=base_branch, expected_tip=tip_sha,
+    ), None)
+
 
 def verify_head_matches(
     repo_path: Union[str, Path],
@@ -492,18 +587,23 @@ def open_pr(
 
             gh_cwd = os.path.realpath(tempfile.mkdtemp(prefix="workro-gh-"))
             try:
+                pr_number, pr_url = None, None
                 create_res, create_err = _invoke_runner(
                     runner,
                     ["gh", "pr", "create", "--repo", norm_repo, "--base", base_branch, "--head", branch, "--title", title, "--body", body],
                     cwd=gh_cwd,
                 )
                 if create_err is not None or create_res is None or create_res.returncode != 0:
-                    return _fail_pr(
-                        "gh_pr_create_failed",
-                        create_err or (create_res.stderr.strip() if create_res else "gh pr create failed"),
-                        exit_code=create_res.returncode if create_res else -1,
-                        void_accept=False,
+                    pr_number, pr_url, reason, detail = _find_existing_open_pr(
+                        runner, cwd=gh_cwd, repo=norm_repo, branch=branch, base_branch=base_branch, tip_sha=norm_tip,
                     )
+                    if pr_number is None or pr_url is None:
+                        return _fail_pr(
+                            reason or "gh_pr_create_failed",
+                            detail or create_err or (create_res.stderr.strip() if create_res else "gh pr create failed"),
+                            exit_code=create_res.returncode if create_res else -1,
+                            void_accept=False,
+                        )
 
                 ls_res, ls_err = _invoke_runner(
                     runner,
@@ -518,33 +618,22 @@ def open_pr(
                 if remote_sha != norm_tip:
                     return _fail_pr("remote_branch_sha_mismatch", f"remote branch SHA {remote_sha} != expected tip {norm_tip}")
 
-                view_res, view_err = _invoke_runner(
-                    runner,
-                    ["gh", "pr", "view", branch, "--repo", norm_repo, "--json", "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner"],
-                    cwd=gh_cwd,
-                )
+                if pr_number is None:
+                    pr_number, pr_url, reason, detail, exit_code = _read_created_pr(
+                        runner, cwd=gh_cwd, repo=norm_repo, branch=branch, base_branch=base_branch, tip_sha=norm_tip,
+                    )
+                    if reason is not None or pr_number is None or pr_url is None:
+                        return _fail_pr(
+                            reason or "pr_view_malformed",
+                            detail if detail is not None else "gh pr view validation failed",
+                            exit_code=exit_code,
+                            void_accept=False,
+                        )
             finally:
                 shutil.rmtree(gh_cwd, ignore_errors=True)
         finally:
             for root in clean_roots:
                 shutil.rmtree(root, ignore_errors=True)
-        if view_err is not None or view_res is None or view_res.returncode != 0:
-            return _fail_pr(
-                "pr_view_failed",
-                view_err or (view_res.stderr.strip() if view_res else "gh pr view failed"),
-                exit_code=view_res.returncode if view_res else -1,
-                void_accept=False,
-            )
-
-        pr_number, pr_url, view_reason, view_detail = _validate_gh_pr_view_json(
-            view_res.stdout, expected_repo=norm_repo, expected_branch=branch, expected_base=base_branch, expected_tip=norm_tip
-        )
-        if view_reason is not None or pr_number is None or pr_url is None:
-            return _fail_pr(
-                view_reason or "pr_view_malformed",
-                view_detail or "gh pr view validation failed",
-                void_accept=False,
-            )
 
         try:
             ledger_ev = _build_whitelisted_event(
@@ -577,9 +666,9 @@ def open_remote_pr(
 ) -> OpenPRResult:
     """Open the PR for a remote writer's already-pushed branch, bound to its remote guard accept.
 
-    Mirrors open_pr's checks without pushing: the remote ref must equal the accepted tip before and after
-    ``gh pr create`` and the PR head oid must equal it too. Runs under ``ledger.exclusive_lock()`` so the
-    accept/pr_opened check and the pr_opened append cannot interleave with another driver.
+    The remote ref must equal the accepted tip before and after PR creation, and
+    the head oid of a created or existing PR must match it too. The ledger lock
+    prevents another driver from interleaving the acceptance check and PR recording.
     """
     with ledger.exclusive_lock():
         return _open_remote_pr_locked(ledger=ledger, node=node, repo=repo, branch=branch, base_branch=base_branch, base_sha=base_sha,
@@ -643,24 +732,39 @@ def _open_remote_pr_locked(
             sha, reason, detail = _parse_ls_remote_heads_strict(res.stdout, branch)
             return sha, reason, detail or ""
 
+        pr_number, pr_url = None, None
         for phase in ("before", "after"):
             if phase == "after":
                 create_res, create_err = _invoke_runner(runner, ["gh", "pr", "create", "--repo", repo, "--base", base_branch, "--head", branch, "--title", title, "--body-file", str(body_file)], cwd=gh_cwd)
                 if create_err is not None or create_res is None or create_res.returncode != 0:
-                    return _fail("gh_pr_create_failed", create_err or (create_res.stderr.strip() if create_res else "gh pr create failed"), void_accept=False, exit_code=create_res.returncode if create_res else -1)
+                    pr_number, pr_url, reason, detail = _find_existing_open_pr(
+                        runner, cwd=gh_cwd, repo=repo, branch=branch, base_branch=base_branch, tip_sha=norm_tip,
+                    )
+                    if pr_number is None or pr_url is None:
+                        return _fail(
+                            reason or "gh_pr_create_failed",
+                            detail or create_err or (create_res.stderr.strip() if create_res else "gh pr create failed"),
+                            void_accept=False,
+                            exit_code=create_res.returncode if create_res else -1,
+                        )
             remote_sha, ls_reason, ls_detail = _remote_sha()
             if ls_reason is not None or remote_sha is None:
                 return _fail(ls_reason or "remote_branch_missing", ls_detail or "ls-remote verification failed", void_accept=False)
             if remote_sha != norm_tip:
                 return _fail("remote_branch_sha_mismatch", f"remote branch SHA {remote_sha} != accepted tip {norm_tip} ({phase} gh pr create)", void_accept=True)
-        view_res, view_err = _invoke_runner(runner, ["gh", "pr", "view", branch, "--repo", repo, "--json", "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner"], cwd=gh_cwd)
+        if pr_number is None:
+            pr_number, pr_url, reason, detail, exit_code = _read_created_pr(
+                runner, cwd=gh_cwd, repo=repo, branch=branch, base_branch=base_branch, tip_sha=norm_tip,
+            )
+            if reason is not None or pr_number is None or pr_url is None:
+                return _fail(
+                    reason or "pr_view_malformed",
+                    detail if detail is not None else "gh pr view validation failed",
+                    void_accept=reason == "pr_head_sha_mismatch",
+                    exit_code=exit_code,
+                )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    if view_err is not None or view_res is None or view_res.returncode != 0:
-        return _fail("pr_view_failed", view_err or (view_res.stderr.strip() if view_res else "gh pr view failed"), void_accept=False, exit_code=view_res.returncode if view_res else -1)
-    pr_number, pr_url, view_reason, view_detail = _validate_gh_pr_view_json(view_res.stdout, expected_repo=repo, expected_branch=branch, expected_base=base_branch, expected_tip=norm_tip)
-    if view_reason is not None or pr_number is None or pr_url is None:
-        return _fail(view_reason or "pr_view_malformed", view_detail or "gh pr view validation failed", void_accept=view_reason == "pr_head_sha_mismatch")
     try:
         ev = _build_whitelisted_event("pr_opened", timestamp=ts, node=node, node_type="implement", repo=repo, commit=norm_base, sha=norm_tip, diff_sha256=diff, pr_number=pr_number, status="opened")
         ledger.append(ev)

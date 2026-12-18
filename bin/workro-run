@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, automerge, cli, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, route, scopecheck, slot_hold  # noqa: E402
+from workro import accept, automerge, cli, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 12 * 60
 def review_time_left():
@@ -35,7 +35,6 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     return p.stdout
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None, invoke=None) -> dict:
     deadline, started = time.monotonic() + capacity_wait, False
-    cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", route.REMOTE_HOST_LOAD_EXCLUSION)
     while True:
         if started and time.monotonic() >= deadline: break
         started, p = True, (invoke or sh)(cmd, env)
@@ -45,8 +44,10 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
             if reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{step}: {reason}")
             if reason == "report_artifact_empty": return doc
         if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc
-        ex = [i.get("reason") if isinstance(i, dict) else None for i in (doc.get("excluded") or ())]
-        pool_cap, neutral = accept.is_pool_cap_backpressure(doc), any(cap(r) for r in ex)
+        excluded = doc.get("excluded") or ()
+        ex = [i.get("reason") if isinstance(i, dict) else None for i in excluded]
+        pool_cap = accept.is_pool_cap_backpressure(doc)
+        neutral = reason == "no_legal_candidate" and p.returncode and rework_writer.capacity_exclusion_can_clear(excluded, cfg_dir)
         waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
         if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
         remaining = review_time_left()
@@ -57,7 +58,7 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         if ((allow_reroute and pool_cap) or (reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused")) and time.monotonic() < deadline: return doc
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
-        if "--codex-rewrite" in cmd: raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
+        rework_writer.check_route_failure(cmd, cfg_dir, doc, detail)
         nxt = st_cmd if ("unknown_submitted" in (doc.get("status"), doc.get("reason")) or doc.get("terminal_reason") == "submission_unknown") else (resume or cmd)
         fail(f"{step} failed (rc={p.returncode}): {detail}", fmt_cmd(nxt, cfg_dir), p.returncode)
     return doc if doc else fail(f"{step} returned invalid JSON", fmt_cmd(cmd, cfg_dir))
@@ -111,11 +112,6 @@ def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
         if verify and commands != verify:
             raise ValueError("--verify disagrees with the pinned accept policy for this run")
     return path, digest, commands
-def review_needs_human(reason: str) -> None:
-    try: write_json(_task.review_state_path, {**_task.review_state, "status": "needs_human", "escalation": "needs_human", "reason": reason})
-    except OSError: print("workro-run: could not persist the review stop", file=sys.stderr)
-    _task.hook = None
-    fail(f"needs_human: {reason}", _task.review_status_cmd, rc=20)
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
     return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]
 def remote_open_pr(sd: str, run_dir: Path, impl_id: str, reviews: list[tuple[str, dict]], placement: str, repo: str, base_b: str, branch: str, wbase: str, tip: str, title: str, env: dict[str, str], cfg_dir: str, st_cmd: list[str], node_ref: list[str | None], push_url: str, push_cred, git_cmd: str, repo_path: str) -> str:
@@ -150,7 +146,8 @@ def run_task(a, raw_argv, batch=False):
     try:
         return _run_task(a, raw_argv, batch)
     except ReviewNeedsHuman as exc:
-        review_needs_human(str(exc))
+        _task.hook = None
+        rework_writer.stop_review(_task.review_state_path, _task.review_state, exc, _task.review_status_cmd, fail)
     except accept.ReviewRejected as exc:
         fail(str(exc), _task.review_status_cmd)
     finally:
@@ -175,7 +172,7 @@ def _run_task(a, raw_argv, batch):
     _task.review_status_cmd = fmt_cmd(st_cmd, cfg_dir)
     review_state_path = _task.review_state_path = run_dir / "review-state.json"
     review_state = _task.review_state = accept.load_review_state(review_state_path)
-    _task.review_deadline = accept.reconcile_review_clock(review_state_path, review_state, REVIEW_BUDGET_S, sd, impl_id)
+    _task.review_deadline = rework_writer.review_deadline(review_state_path, review_state, REVIEW_BUDGET_S, sd, impl_id, a.implement_placement)
     review_time_left()
     orca_cmd, git_cmd, repo_path, push_url, verify, push_cred, _ = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=a.data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file)
     if getattr(a, "checkout", None) is not None and Path(repo_path) != a.checkout:
@@ -204,6 +201,7 @@ def _run_task(a, raw_argv, batch):
     def pinned_env(path=policy_path):
         checked_policy(path)
         return dict(env, WORKRO_RUN_ACCEPT_POLICY_PATH=str(path), WORKRO_RUN_ACCEPT_POLICY_SHA256=policy_digest)
+    _task.review_deadline = rework_writer.resume_rewrite(review_state_path, review_state, REVIEW_BUDGET_S, history, impl_id, a.implement_placement, _task.review_deadline, fail)
     node_ref: list[str | None] = [None]
     _task.hook = lambda: node_ref[0] and remote_dispatch.print_cloud_ask(sd, node_ref[0], git_cmd, push_url, push_cred, env, repo_path, dispatch.latest_node, plan_check.git_remote_opts)
     def publish_review():

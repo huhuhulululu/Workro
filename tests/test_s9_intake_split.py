@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from tests.replay_helpers import load_replay_fixture
-from workro import cli, host_reservations, intake_split, plan_check, route
+from workro import cli, host_reservations, intake_split, plan_check, policy, route
 
 _GIT_READ_ONLY = frozenset({"rev-parse", "ls-tree", "ls-files", "cat-file"})
 
@@ -92,7 +92,12 @@ class IntakeSplitTests(unittest.TestCase):
         git("-C", str(self.repo), "commit", "-q", "-m", "fixture")
         self.base = git("-C", str(self.repo), "rev-parse", "HEAD").strip()
         self.goal = self.root / "goal.md"
-        self.goal.write_text("# Goal\n\nUpdate alpha and beta independently.\n", encoding="utf-8")
+        self.goal.write_text(
+            "# Goal\n\nUpdate alpha and beta independently.\n\n"
+            "Keep the module interfaces unchanged.\n"
+            "The project uses Python and unittest.\n",
+            encoding="utf-8",
+        )
         self.out = self.root / "out"
         self.config_dir = self.root / "config"
         self.config_dir.mkdir()
@@ -117,7 +122,7 @@ class IntakeSplitTests(unittest.TestCase):
     def _split(self, plan, *, route_fn="default", extra=()):
         out, err = io.StringIO(), io.StringIO()
         argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out), *extra]
-        kwargs = {"split_reply_source": self._source(plan)}
+        kwargs = {} if plan is None else {"split_reply_source": self._source(plan)}
         if route_fn is not None:
             kwargs["split_route_fn"] = self._route() if route_fn == "default" else route_fn
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -126,6 +131,69 @@ class IntakeSplitTests(unittest.TestCase):
 
     def _out_entries(self) -> list:
         return sorted(p.name for p in self.out.iterdir()) if self.out.exists() else []
+
+    def _write_repo_policy(self, entry: dict, *, legacy_entry: dict | None = None) -> None:
+        doc = {"version": 1, "repos": {"example/repo": entry}, "legacy_policy_path": "legacy.json"}
+        doc["sha256"] = policy.policy_digest(doc)
+        legacy = {"repos": {"example/repo": entry if legacy_entry is None else legacy_entry}}
+        for name, value in (("repo-policy.json", doc), ("legacy.json", legacy)):
+            (self.config_dir / name).write_text(json.dumps(value), encoding="utf-8")
+
+    def _replay_policy_plan(self, **fields):
+        plan = {"tasks": [
+            {**_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"]), **fields},
+            {**_task("beta", ["src/pkg/beta.py", "tests/test_beta.py"]), **fields},
+        ]}
+        reply = self.root / "reply.json"
+        reply.write_text(json.dumps(plan), encoding="utf-8")
+        return self._split(None, extra=["--repo-id", "example/repo", "--reply-file", str(reply)])
+
+    def test_replayed_plan_cannot_override_normal_data_level(self) -> None:
+        self._write_repo_policy({"local_only": False, "repo_class": "normal"})
+        code, out, err = self._replay_policy_plan(data_level="local_only", placement_constraint="host:local")
+        self.assertFalse(self.out.exists())
+        self.assertEqual(code, 1, err)
+        refusal = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(refusal["kind"], "data_level_policy_mismatch")
+        self.assertIn("alpha", refusal["finding"])
+        self.assertIn("'local_only'", refusal["finding"])
+        self.assertIn("'normal'", refusal["finding"])
+
+    def test_replayed_plan_agrees_with_normal_policy(self) -> None:
+        self._write_repo_policy({"local_only": False, "repo_class": "normal"})
+        code, _, err = self._replay_policy_plan(data_level="normal")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._out_entries(), ["alpha.json", "alpha.md", "beta.json", "beta.md"])
+        for task_id in ("alpha", "beta"):
+            spec = json.loads((self.out / f"{task_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual(spec["data_level"], "normal")
+            self.assertNotIn("placement_constraint", spec)
+
+    def test_replayed_plan_inherits_normal_policy_when_fields_are_omitted(self) -> None:
+        self._write_repo_policy({"local_only": False})
+        code, _, err = self._replay_policy_plan()
+        self.assertEqual(code, 0, err)
+        spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec["data_level"], "normal")
+        self.assertNotIn("placement_constraint", spec)
+
+    def test_replayed_plan_cannot_add_placement_to_normal_policy(self) -> None:
+        self._write_repo_policy({"local_only": False, "repo_class": "normal"})
+        code, out, err = self._replay_policy_plan(data_level="normal", placement_constraint="host:local")
+        self.assertEqual(code, 1, err)
+        refusal = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(refusal["kind"], "placement_constraint_policy_mismatch")
+        self.assertIn("alpha", refusal["finding"])
+        self.assertIn("'host:local'", refusal["finding"])
+        self.assertFalse(self.out.exists())
+
+    def test_replayed_plan_uses_legacy_policy_restriction(self) -> None:
+        self._write_repo_policy({"local_only": False}, legacy_entry={"local_only": True, "repo_class": "phi"})
+        code, _, err = self._replay_policy_plan(placement_constraint="local_only")
+        self.assertEqual(code, 0, err)
+        spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec["data_level"], "phi")
+        self.assertEqual(spec["placement_constraint"], "host:local")
 
     def test_s1_two_disjoint_tasks_emit_two_checked_specs(self) -> None:
         plan = {"tasks": [
@@ -145,6 +213,8 @@ class IntakeSplitTests(unittest.TestCase):
         spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
         self.assertEqual(spec["task_file"], "alpha.md")
         self.assertEqual(spec["allowed_files"], ["src/pkg/alpha.py", "tests/test_alpha.py"])
+        self.assertEqual(spec["data_level"], "local_only")
+        self.assertEqual(spec["placement_constraint"], "host:local")
         self.assertIn("Change the alpha module", (self.out / "alpha.md").read_text(encoding="utf-8"))
         # The diagnose node is routed first; the reply call gets the brief, node and decision.
         self.assertEqual(len(self.routed), 1)
@@ -155,6 +225,7 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         brief, node, decision = self.calls[0]
         self.assertIn("# Decompose a task", brief)
+        self.assertIn("Omit `data_level` and `placement_constraint` from each task.", brief)
         self.assertIn("Update alpha and beta independently.", brief)
         self.assertIn(self.base, brief)
         self.assertEqual(node, routed)

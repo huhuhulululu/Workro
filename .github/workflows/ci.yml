@@ -113,7 +113,7 @@ jobs:
     # These two check names are required by branch protection: keep them ungated.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -176,6 +176,21 @@ jobs:
           unset CI_CHANGED_PATH_TESTS_LIST CHANGED_PATH_TESTS_FILE
           reports="$(mktemp -d)"
           trap 'rm -rf "$reports"' EXIT
+          partition_pr_tests() {
+            local label="$1"
+            local serial_target="$2"
+            shift 2
+            pr_parallel=()
+            pr_serial=()
+            local item
+            for item in "$@"; do
+              case "$item" in
+                ''|-*) echo "CI FAIL: invalid ${label} target record: $item" >&2; exit 1 ;;
+                "$serial_target"|"$serial_target"::*) pr_serial+=("$item") ;;
+                *) pr_parallel+=("$item") ;;
+              esac
+            done
+          }
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             if [[ "$RUNNER_OS" == macOS ]]; then
               git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
@@ -230,16 +245,10 @@ jobs:
             fi
             if [[ "$RUNNER_OS" == macOS ]]; then
               python scripts/ci/changed_paths.py --runner-os macOS --linux-only < /dev/null > "$reports/macos-deselect"
-              macos_parallel=()
-              macos_serial=()
+              partition_pr_tests macOS tests/test_workro_run.py "${pr_tests[@]}"
+              macos_parallel=(${pr_parallel[@]+"${pr_parallel[@]}"})
+              macos_serial=(${pr_serial[@]+"${pr_serial[@]}"})
               macos_deselect=()
-              for target in "${pr_tests[@]}"; do
-                case "$target" in
-                  ''|-*) echo "CI FAIL: invalid macOS target record: $target" >&2; exit 1 ;;
-                  tests/test_workro_run.py|tests/test_workro_run.py::*) macos_serial+=("$target") ;;
-                  *) macos_parallel+=("$target") ;;
-                esac
-              done
               target=""
               while IFS= read -r -d '' target; do
                 case "$target" in
@@ -258,7 +267,26 @@ jobs:
                 python -m pytest -q "${macos_serial[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/serial.xml"
               fi
             else
-              python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"
+              partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"
+              if python -c 'import xdist' >/dev/null 2>&1; then
+                parallel_rc=0
+                serial_rc=0
+                if [[ ${#pr_parallel[@]} -gt 0 ]]; then
+                  python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?
+                fi
+                if [[ ${#pr_serial[@]} -gt 0 ]]; then
+                  python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}" || serial_rc=$?
+                fi
+                if [[ "$parallel_rc" -ne 0 ]]; then
+                  exit "$parallel_rc"
+                fi
+                if [[ "$serial_rc" -ne 0 ]]; then
+                  exit "$serial_rc"
+                fi
+              else
+                echo "pytest-xdist unavailable; falling back to serial pytest."
+                python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"
+              fi
             fi
           elif [[ "$RUNNER_OS" == macOS ]]; then
             # Push/workflow_dispatch on macOS: run only the platform-sensitive modules that
@@ -328,7 +356,7 @@ jobs:
     if: needs.plan.outputs.need_macos == 'true'
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

@@ -1,12 +1,15 @@
 """Intake split: turn one goal file into validated task specs without launching anything.
 
+The goal file must include the decided design rulings and platform facts.
+Splitting from bare issue text is unreliable.
+
 ``split_goal`` builds a read-only decompose brief (the decompose skill plus the goal
 text) and a ``diagnose`` node, routes that node through the existing routing (an
 injectable ``route_fn``; the node names no lane, agent or model), hands the brief, the
 node and the routed decision to an injectable reply source that obtains one plan JSON
-reply from the routed worker, runs ``workro.plan_check`` on the plan and the intake scope check on every task,
-and only then writes one task-spec JSON plus one task Markdown per task through
-``plan_check.emit_task_specs``. Any finding refuses before anything is written.
+reply from the routed worker, applies repository policy, and runs ``workro.plan_check``
+and the intake scope check. It writes one task-spec JSON plus one task Markdown per
+task through ``plan_check.emit_task_specs`` once all checks pass.
 
 The split never launches a run, never dispatches a writer, never opens the ledger and
 never reads or writes the host reservation registry.
@@ -21,7 +24,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from workro import plan_check, scopecheck
+from workro import plan_check, policy, route, scopecheck
 
 DECOMPOSE_NODE_TYPE = "diagnose"
 DECOMPOSE_NODE_ID = "intake-split-decompose"
@@ -69,7 +72,8 @@ def build_brief(skill_text: str, goal_text: str, *, repo: str, base_sha: str) ->
         "# Read-only decompose request\n\n"
         "Do not edit files, create branches, push, or launch runs. Read the repository at the base "
         "commit only. Reply with exactly one plan JSON object with a `tasks` list as described above, "
-        "and nothing else.\n\n"
+        "and nothing else. Omit `data_level` and `placement_constraint` from each task. "
+        "Split derives those fields from repository policy.\n\n"
         f"Repository: {repo}\nBase commit: {base_sha}\n\n"
         "# Goal\n\n"
         f"{goal_text.rstrip()}\n"
@@ -132,6 +136,47 @@ def _finding_kind(message: str, exc: BaseException) -> str:
         if kind in message:
             return kind
     return "plan_check"
+
+
+def _apply_repo_policy(plan: Dict[str, Any], repo: str) -> None:
+    """Resolve task fields from the same merged policy used for routing."""
+    merged = policy.load_repo_policy()
+    effective = route.parse_repo_policy(merged)
+    if effective is not None and dict(effective.repos).get(repo) is False:
+        data_level, placement = "normal", None
+    else:
+        # Routing keeps unknown repositories and invalid policy local as well.
+        data_level, placement = "local_only", "host:local"
+        if effective is not None:
+            entry = merged["repos"].get(repo, {})
+            legacy_entry = merged["legacy_policy"].get("repos", {}).get(repo, {})
+            if any(item.get("repo_class") == "phi" for item in (entry, legacy_entry)):
+                data_level = "phi"
+
+    _, required_placement = route.parse_run_placement_constraint(placement)
+    for task in plan["tasks"]:
+        if not isinstance(task, dict) or not isinstance(task.get("id"), str):
+            # Leave task shape and ID validation to plan_check.
+            continue
+        task_id = task["id"]
+        plan_level = task.get("data_level", data_level)
+        if plan_level != data_level:
+            raise SplitRefused(
+                "data_level_policy_mismatch",
+                f"task {task_id!r} has data_level {plan_level!r}. Repository policy requires {data_level!r}.",
+            )
+        if "placement_constraint" in task:
+            plan_placement = task["placement_constraint"]
+            error, parsed = route.parse_run_placement_constraint(plan_placement)
+            if placement is None or error is not None or parsed != required_placement:
+                requirement = f"requires {placement!r}" if placement is not None else "requires no constraint"
+                raise SplitRefused(
+                    "placement_constraint_policy_mismatch",
+                    f"task {task_id!r} has placement_constraint {plan_placement!r}. Repository policy {requirement}.",
+                )
+        task["data_level"] = data_level
+        if placement is not None:
+            task["placement_constraint"] = placement
 
 
 def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
@@ -200,6 +245,7 @@ def split_goal(
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
     plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+    _apply_repo_policy(plan, node["repo"])
     _check_plan(plan, repo_path)
     _check_scope(plan, repo_path, base_sha)
     try:
