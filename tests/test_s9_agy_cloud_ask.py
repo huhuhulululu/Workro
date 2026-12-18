@@ -25,6 +25,8 @@ from workro.policy import policy_digest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AGY_DISPATCH = REPO_ROOT / "vendor" / "legacy" / "scripts" / "cloud" / "agy-dispatch.sh"
 WORKRO_RUN = REPO_ROOT / "bin" / "workro-run"
+_DISPATCH_HOST = "synth-remote-host"
+_LOAD_PROBE_HOST = "synth-load-probe"
 
 _SAFE_TOOLS = (
     "awk",
@@ -183,10 +185,19 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         )
         fake_orca.chmod(0o755)
 
-        # Fake ssh: executes the forwarded command locally (like test_remote_ask_surface).
+        # The load probe accepts only the load command. Keep dispatch forwarding local.
         fake_ssh = self.fake_bin / "ssh"
         fake_ssh.write_text(
-            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
+            "#!/bin/sh\n"
+            '[ "$#" -ge 2 ] || exit 64\n'
+            "for arg do host=$command; command=$arg; done\n"
+            'case "$host" in\n'
+            f"  {_LOAD_PROBE_HOST})\n"
+            '    [ "$command" = "cat /proc/loadavg" ] || exit 64\n'
+            "    printf '0.10 0.20 0.30 1/2 3\\n' ;;\n"
+            f'  {_DISPATCH_HOST}) exec /bin/sh -c "$command" ;;\n'
+            "  *) exit 64 ;;\n"
+            "esac\n",
             encoding="utf-8",
         )
         fake_ssh.chmod(0o755)
@@ -351,12 +362,13 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
             "entries": {"orca_cmd": str(self.fake_bin / "orca"), "git_cmd": str(self.fake_bin / "git")},
             "remote_dispatch_script": str(wrapper),
-            "remote_host": "synth-remote-host",
+            "remote_host": _LOAD_PROBE_HOST,
             "remote_dispatch": {
                 "worktree": f"id:{self.REPO_PROJECT_ID}::{repo_real}",
                 "where": "local",
                 "wait_timeout_s": 60,
             },
+            "remote_dispatch_by_lane": {"agy-cloud": {"host": _DISPATCH_HOST}},
         }
         self.write_operator_configs(lanes=lanes_doc, local_exec=local_exec)
         legacy = {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}}
