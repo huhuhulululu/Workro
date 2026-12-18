@@ -344,9 +344,15 @@ class TestCIChangedPaths(unittest.TestCase):
                         shift 2
                         junit=""
                         : > "$TEST_PYTEST_ARGS"
+                        skip_next=0
                         for arg in "$@"; do
+                            if [[ "$skip_next" -eq 1 ]]; then
+                                skip_next=0
+                                continue
+                            fi
                             case "$arg" in
                                 --junitxml=*) junit="${arg#--junitxml=}" ;;
+                                -n|--dist) skip_next=1 ;;
                                 -*) ;;
                                 *) printf '%s\\n' "$arg" >> "$TEST_PYTEST_ARGS" ;;
                             esac
@@ -512,9 +518,15 @@ XML
                     printf 'tests/test_fixed.py\\0'
                 elif [[ "$1" == "-m" && "$2" == "pytest" ]]; then
                     shift 2
+                    skip_next=0
                     for arg in "$@"; do
+                        if [[ "$skip_next" -eq 1 ]]; then
+                            skip_next=0
+                            continue
+                        fi
                         case "$arg" in
                             --junitxml=*) junit="${arg#--junitxml=}" ;;
+                            -n|--dist) skip_next=1 ;;
                             -*) ;;
                             *) printf '%s\\n' "$arg" >> "$TEST_PYTEST_ARGS" ;;
                         esac
