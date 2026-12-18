@@ -3,17 +3,23 @@
 #   Required env:
 #     WORKRO_OPS_REPO    GitHub repository slug owner/name (no default).
 #     WORKRO_OPS_ENGINE  Local engine git checkout used for fetch and merge-tree (no default).
-#   With --run <run-id> (positive decimal GitHub Actions workflow run id), reads the run on
-#   github.com and refuses (exit 9), naming the reason, unless all hold:
+#   With --run <run-id> (positive decimal GitHub Actions workflow run id), first refuses
+#   (exit 9) before any gh call if any given head (PR head or trailing batch head) is a
+#   duplicate or is already contained in origin/main. Then reads the run on github.com and
+#   refuses (exit 9), naming the reason, unless all hold:
 #     - repository matches WORKRO_OPS_REPO (and head_repository if present)
-#     - workflow path is .github/workflows/merge-gate.yml
+#     - workflow path is .github/workflows/merge-gate.yml (optionally @main or @refs/heads/main)
 #     - event is workflow_dispatch
 #     - head_branch is main
 #     - status is completed
 #     - conclusion is success
-#   Then downloads only the artifact merge-gate-record into a fresh temporary directory
-#   (removed on every exit path), refuses (exit 9) if missing, not a single regular file, or
-#   empty, and runs the exact same record and batch tree checks as the local <gate-record> form.
+#   Then downloads only the artifact merge-gate-record of that run into a fresh temporary
+#   directory (removed on every exit path, including SIGHUP/SIGINT/SIGTERM/SIGQUIT), refuses
+#   (exit 9) if missing, over the size cap, not a single regular file, or empty, re-fetches
+#   origin/main to compute the current merge/batch tree, runs the exact same record checks as
+#   the local <gate-record> form, and enforces the strict 5-line hosted gate format in order
+#   (40-hex tree SHA, suite pytest summary, test_workro_run pytest summary, leak=0,
+#   suite_seconds=<int>).
 #   Optional trailing arguments list the other heads of the same gated batch that are
 #   not merged yet. Without them, <gate-record> line 1 must equal the tree from
 #   git merge-tree --write-tree origin/main <head-sha>. With them, each listed head is
@@ -47,7 +53,7 @@ R="$WORKRO_OPS_REPO"
 E="$WORKRO_OPS_ENGINE"
 
 if [ -z "$N" ] || [ -z "$H" ]; then
-  echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> (<gate-record> | --run <run-id>) [<other-batch-head>...]" >&2
+  echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]" >&2
   exit 2
 fi
 if [ "$G" = "--run" ]; then
@@ -58,6 +64,10 @@ if [ "$G" = "--run" ]; then
   else
     shift 3
   fi
+  trap 'trap - HUP; kill -HUP $$' HUP
+  trap 'trap - INT; kill -INT $$' INT
+  trap 'trap - TERM; kill -TERM $$' TERM
+  trap 'trap - QUIT; kill -QUIT $$' QUIT
 else
   if [ -z "$G" ] || [ ! -f "$G" ]; then
     echo "merge-pr: gate record missing"
@@ -77,6 +87,7 @@ fi
 
 GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
 import importlib.util
+import io
 import json
 import os
 import re
@@ -91,6 +102,14 @@ VERIFIED_GH_HOST = "github.com"
 HOSTED_WORKFLOW_PATH = ".github/workflows/merge-gate.yml"
 HOSTED_ARTIFACT_NAME = "merge-gate-record"
 MAX_HOSTED_RECORD_BYTES = 1024 * 1024
+HOSTED_TREE_RE = re.compile(r"[0-9a-f]{40}")
+HOSTED_PYTEST_SUMMARY_RE = re.compile(
+    r"[1-9][0-9]* passed"
+    r"(?:, [1-9][0-9]* (?:skipped|deselected|xfailed|xpassed|warnings?))*"
+    r" in [0-9]+\.[0-9]{2}s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?"
+)
+HOSTED_LEAK_RE = re.compile(r"leak=0")
+HOSTED_SUITE_SECONDS_RE = re.compile(r"suite_seconds=(?:0|[1-9][0-9]*)")
 
 deploy_gate_py, repo, engine, pr_num, head, gate_mode, gate_arg = sys.argv[1:8]
 batch_heads = sys.argv[8:]
@@ -119,6 +138,21 @@ for other in batch_heads:
     if not deploy_gate.SHA_RE.fullmatch(other):
         print(f"merge-pr: invalid batch head SHA: {other}")
         sys.exit(9)
+
+if gate_mode == "run":
+    seen_heads = set()
+    for candidate in (head, *batch_heads):
+        key = candidate.lower()
+        if key in seen_heads:
+            print(f"merge-pr: duplicate head SHA: {candidate}")
+            sys.exit(9)
+        seen_heads.add(key)
+
+HOSTED_WORKFLOW_PATHS = (
+    HOSTED_WORKFLOW_PATH,
+    f"{HOSTED_WORKFLOW_PATH}@{deploy_gate.BASE_BRANCH}",
+    f"{HOSTED_WORKFLOW_PATH}@refs/heads/{deploy_gate.BASE_BRANCH}",
+)
 
 
 def _remove_tree(path: str) -> None:
@@ -175,7 +209,7 @@ def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
         if head_repo.lower() != repo.lower():
             run_bad.append(f"head_repository {head_repo!r} != {repo}")
     run_path = run.get("path")
-    if not isinstance(run_path, str) or run_path != HOSTED_WORKFLOW_PATH:
+    if not isinstance(run_path, str) or run_path not in HOSTED_WORKFLOW_PATHS:
         run_bad.append(f"workflow path {run_path!r} != {HOSTED_WORKFLOW_PATH}")
     run_event = run.get("event")
     if not isinstance(run_event, str) or run_event != "workflow_dispatch":
@@ -193,11 +227,26 @@ def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
         print(f"merge-pr: workflow run {run_id} refused: " + "; ".join(run_bad))
         sys.exit(9)
 
-    def _on_sigterm(_signum, _frame):
-        sys.exit(143)
+    handled_sigs = [
+        sig
+        for sig in (
+            getattr(signal, "SIGHUP", None),
+            getattr(signal, "SIGINT", None),
+            getattr(signal, "SIGTERM", None),
+            getattr(signal, "SIGQUIT", None),
+        )
+        if sig is not None
+    ]
+
+    def _on_signal(signum, _frame):
+        sys.exit(128 + signum)
 
     tmp_dir = None
-    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    prev_handlers = {}
+    for sig in handled_sigs:
+        prev = signal.getsignal(sig)
+        if prev != signal.SIG_IGN:
+            prev_handlers[sig] = signal.signal(sig, _on_signal)
     try:
         tmp_dir = tempfile.mkdtemp(prefix="workro-merge-pr-")
         try:
@@ -280,9 +329,14 @@ def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
                 fd = -1
                 print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} record exceeds size limit for run {run_id}")
                 sys.exit(9)
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            with os.fdopen(fd, "rb") as fh:
                 fd = -1
-                lines = [line.rstrip("\r\n") for line in fh.readlines()]
+                raw_bytes = fh.read(MAX_HOSTED_RECORD_BYTES + 1)
+            if len(raw_bytes) > MAX_HOSTED_RECORD_BYTES:
+                print(f"merge-pr: artifact {HOSTED_ARTIFACT_NAME} record exceeds size limit for run {run_id}")
+                sys.exit(9)
+            text = raw_bytes.decode("utf-8")
+            lines = [line.rstrip("\r\n") for line in io.StringIO(text, newline=None).readlines()]
         except (OSError, UnicodeDecodeError):
             if fd >= 0:
                 try:
@@ -297,9 +351,34 @@ def _load_hosted_gate_lines(gh_bin: str, run_id: str) -> list:
             sys.exit(9)
         return lines
     finally:
-        if tmp_dir is not None:
-            _remove_tree(tmp_dir)
-        signal.signal(signal.SIGTERM, prev_sigterm)
+        for sig in prev_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if tmp_dir is not None:
+                _remove_tree(tmp_dir)
+        finally:
+            for sig, prev in prev_handlers.items():
+                signal.signal(sig, prev)
+
+
+def _check_hosted_record_strict(lines: list) -> None:
+    if len(lines) != 5:
+        print(f"merge-pr: hosted gate record refused: expected 5 lines, got {len(lines)}")
+        sys.exit(9)
+    checks = (
+        (1, HOSTED_TREE_RE, "tree SHA"),
+        (2, HOSTED_PYTEST_SUMMARY_RE, "suite pytest summary"),
+        (3, HOSTED_PYTEST_SUMMARY_RE, "test_workro_run pytest summary"),
+        (4, HOSTED_LEAK_RE, "leak=0"),
+        (5, HOSTED_SUITE_SECONDS_RE, "suite_seconds=<int>"),
+    )
+    bad_strict = []
+    for lineno, pat, label in checks:
+        if not pat.fullmatch(lines[lineno - 1]):
+            bad_strict.append(f"line {lineno} does not match {label}")
+    if bad_strict:
+        print("merge-pr: hosted gate record refused: " + "; ".join(bad_strict))
+        sys.exit(9)
 
 
 def _fetch_failed(target_head: str = "") -> None:
@@ -334,12 +413,55 @@ def _merge_tree(ref_a: str, ref_b: str, target_head: str) -> str:
     return tree_sha
 
 
-try:
-    fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
-except SystemExit:
-    _fetch_failed(head)
-if fetch_cp.returncode != 0:
-    _fetch_failed(head)
+def _check_heads_not_in_main() -> None:
+    for candidate in (head, *batch_heads):
+        try:
+            anc = deploy_gate.run_git(engine, "merge-base", "--is-ancestor", candidate, "origin/main")
+        except SystemExit:
+            print(f"merge-pr: cannot check ancestry for {candidate}")
+            sys.exit(9)
+        if anc.returncode == 0:
+            print(f"merge-pr: head already in origin/main: {candidate}")
+            sys.exit(9)
+        if anc.returncode != 1:
+            print(f"merge-pr: cannot check ancestry for {candidate}")
+            sys.exit(9)
+
+
+def _fetch_all_heads() -> None:
+    try:
+        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
+    except SystemExit:
+        _fetch_failed(head)
+    if fetch_cp.returncode != 0:
+        _fetch_failed(head)
+    for other in batch_heads:
+        try:
+            other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
+        except SystemExit:
+            _fetch_failed(other)
+        if other_fetch.returncode != 0:
+            _fetch_failed(other)
+
+
+gh_bin = None
+if gate_mode == "run":
+    _fetch_all_heads()
+    _check_heads_not_in_main()
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        print("merge-pr: gh not found")
+        sys.exit(9)
+    raw_lines = _load_hosted_gate_lines(gh_bin, gate_arg)
+    _fetch_all_heads()
+    _check_heads_not_in_main()
+else:
+    try:
+        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
+    except SystemExit:
+        _fetch_failed(head)
+    if fetch_cp.returncode != 0:
+        _fetch_failed(head)
 
 want = _merge_tree("origin/main", head, head)
 
@@ -372,24 +494,18 @@ if batch_heads:
 
     cur_commit = _batch_commit(want, "origin/main", head)
     for idx, other in enumerate(batch_heads):
-        try:
-            other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
-        except SystemExit:
-            _fetch_failed(other)
-        if other_fetch.returncode != 0:
-            _fetch_failed(other)
+        if gate_mode != "run":
+            try:
+                other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
+            except SystemExit:
+                _fetch_failed(other)
+            if other_fetch.returncode != 0:
+                _fetch_failed(other)
         want = _merge_tree(cur_commit, other, other)
         if idx + 1 < len(batch_heads):
             cur_commit = _batch_commit(want, cur_commit, other)
 
-gh_bin = None
-if gate_mode == "run":
-    gh_bin = shutil.which("gh")
-    if not gh_bin:
-        print("merge-pr: gh not found")
-        sys.exit(9)
-    raw_lines = _load_hosted_gate_lines(gh_bin, gate_arg)
-else:
+if gate_mode != "run":
     try:
         with open(gate_arg, encoding="utf-8") as fh:
             raw_lines = [line.rstrip("\r\n") for line in fh.readlines()]
@@ -417,6 +533,8 @@ if not any(re.fullmatch(r"suite_seconds=\d+", line) for line in stripped):
 if bad:
     print("merge-pr: gate record refused: " + "; ".join(bad))
     sys.exit(9)
+if gate_mode == "run":
+    _check_hosted_record_strict(raw_lines)
 if batch_heads:
     print(f"merge-pr: gate record ok for batch tree {want} (batch: {batch_desc})")
 else:

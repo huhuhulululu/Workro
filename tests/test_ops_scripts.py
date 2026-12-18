@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -1178,7 +1180,9 @@ sys.exit(1)
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh:
@@ -1235,8 +1239,31 @@ if args[:2] == ["run", "download"]:
     if name != "merge-gate-record" or dest is None:
         sys.stderr.write("unexpected download args: " + repr(args) + "\\n")
         sys.exit(1)
+    if os.environ.get("FAKE_ADVANCE_MAIN_SEED"):
+        seed = Path(os.environ["FAKE_ADVANCE_MAIN_SEED"])
+        git_bin = os.environ["FAKE_REAL_GIT"]
+        git_env = {{
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ["HOME"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Workro Test",
+            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+            "GIT_COMMITTER_NAME": "Workro Test",
+            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+            "GIT_AUTHOR_DATE": "2026-01-02T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-01-02T00:00:00Z",
+        }}
+        subprocess.run([git_bin, "-C", str(seed), "checkout", "-q", "main"], env=git_env, check=True)
+        (seed / "advance.txt").write_text("main moved during download\\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(seed), "add", "-A"], env=git_env, check=True)
+        subprocess.run([git_bin, "-C", str(seed), "commit", "-q", "-m", "advance main"], env=git_env, check=True)
+        subprocess.run([git_bin, "-C", str(seed), "push", "-q", "origin", "main"], env=git_env, check=True)
     mode = os.environ.get("FAKE_ARTIFACT_MODE", "single")
-    body = os.environ.get("FAKE_ARTIFACT_BODY", "")
+    body_file = os.environ.get("FAKE_ARTIFACT_BODY_FILE")
+    if body_file:
+        body = Path(body_file).read_text(encoding="utf-8")
+    else:
+        body = os.environ.get("FAKE_ARTIFACT_BODY", "")
     if mode == "missing":
         sys.stderr.write("no artifact matches any of the names or patterns provided\\n")
         sys.exit(1)
@@ -1261,6 +1288,9 @@ if args[:2] == ["run", "download"]:
         sub.chmod(0o555)
         sys.exit(0)
     (dest / "record.txt").write_text(body, encoding="utf-8")
+    if os.environ.get("FAKE_WAIT_MARKER"):
+        Path(os.environ["FAKE_WAIT_MARKER"]).write_text(str(dest), encoding="utf-8")
+        time.sleep(30)
     sys.exit(0)
 sys.stderr.write("unexpected gh invocation: " + repr(args) + "\\n")
 sys.exit(1)
@@ -1284,7 +1314,6 @@ sys.exit(1)
     def _valid_gate_body(self, tree_sha: str) -> str:
         return "\n".join([
             tree_sha,
-            "suite_jobs=2",
             "10 passed in 1.00s",
             "2 passed in 0.20s",
             "leak=0",
@@ -1297,42 +1326,59 @@ sys.exit(1)
         tmp_dir = self.root / "h1-tmpdir"
         tmp_dir.mkdir()
         env_log = self.root / "h1-gh-env.jsonl"
-        run_env = dict(
-            env,
-            TMPDIR=str(tmp_dir),
-            GH_HOST="alt-gh.invalid",
-            FAKE_GH_ENV_LOG=str(env_log),
-            FAKE_RUN_JSON=self._hosted_run_payload(),
-            FAKE_ARTIFACT_BODY=self._valid_gate_body(merge_tree),
-        )
-        res = subprocess.run(
-            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(list(tmp_dir.iterdir()), [])
+        for label, wf_path, body in (
+            ("plain-path", ".github/workflows/merge-gate.yml", self._valid_gate_body(merge_tree)),
+            ("ref-qualified-main", ".github/workflows/merge-gate.yml@main", self._valid_gate_body(merge_tree)),
+            (
+                "full-ref-main-long-summary",
+                ".github/workflows/merge-gate.yml@refs/heads/main",
+                "\n".join([
+                    merge_tree,
+                    "245 passed, 1 skipped, 2 warnings in 83.21s (0:01:23)",
+                    "3 passed in 0.12s",
+                    "leak=0",
+                    "suite_seconds=85",
+                ]) + "\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                calls_log.write_text("", encoding="utf-8")
+                env_log.write_text("", encoding="utf-8")
+                run_env = dict(
+                    env,
+                    TMPDIR=str(tmp_dir),
+                    GH_HOST="alt-gh.invalid",
+                    FAKE_GH_ENV_LOG=str(env_log),
+                    FAKE_RUN_JSON=self._hosted_run_payload(path=wf_path),
+                    FAKE_ARTIFACT_BODY=body,
+                )
+                res = subprocess.run(
+                    ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(list(tmp_dir.iterdir()), [])
 
-        records = [json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-        self.assertGreaterEqual(len(records), 5, records)
-        for rec in records:
-            with self.subTest(argv=rec["argv"]):
-                self.assertEqual(rec["gh_host"], "github.com")
-                self.assertNotIn("alt-gh.invalid", " ".join(rec["argv"]))
-        api_calls = [rec["argv"] for rec in records if rec["argv"][:1] == ["api"]]
-        self.assertTrue(any(argv[1] == f"repos/{SYNTH_REPO}/actions/runs/7001" for argv in api_calls), api_calls)
-        for argv in api_calls:
-            self.assertEqual(argv[argv.index("--hostname") + 1], "github.com")
-        dl_calls = [rec["argv"] for rec in records if rec["argv"][:2] == ["run", "download"]]
-        self.assertEqual(len(dl_calls), 1, records)
-        self.assertEqual(dl_calls[0][2], "7001")
-        self.assertEqual(dl_calls[0][dl_calls[0].index("-R") + 1], "github.com/" + SYNTH_REPO)
-        self.assertEqual(dl_calls[0][dl_calls[0].index("-n") + 1], "merge-gate-record")
-        merges = [rec["argv"] for rec in records if rec["argv"][:2] == ["pr", "merge"]]
-        self.assertEqual(len(merges), 1, records)
-        self.assertEqual(merges[0][merges[0].index("-R") + 1], "github.com/" + SYNTH_REPO)
-        self.assertEqual(merges[0][merges[0].index("--match-head-commit") + 1], head_sha)
+                records = [json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertGreaterEqual(len(records), 5, records)
+                for rec in records:
+                    self.assertEqual(rec["gh_host"], "github.com")
+                    self.assertNotIn("alt-gh.invalid", " ".join(rec["argv"]))
+                api_calls = [rec["argv"] for rec in records if rec["argv"][:1] == ["api"]]
+                self.assertTrue(any(argv[1] == f"repos/{SYNTH_REPO}/actions/runs/7001" for argv in api_calls), api_calls)
+                for argv in api_calls:
+                    self.assertEqual(argv[argv.index("--hostname") + 1], "github.com")
+                dl_calls = [rec["argv"] for rec in records if rec["argv"][:2] == ["run", "download"]]
+                self.assertEqual(len(dl_calls), 1, records)
+                self.assertEqual(dl_calls[0][2], "7001")
+                self.assertEqual(dl_calls[0][dl_calls[0].index("-R") + 1], "github.com/" + SYNTH_REPO)
+                self.assertEqual(dl_calls[0][dl_calls[0].index("-n") + 1], "merge-gate-record")
+                merges = [rec["argv"] for rec in records if rec["argv"][:2] == ["pr", "merge"]]
+                self.assertEqual(len(merges), 1, records)
+                self.assertEqual(merges[0][merges[0].index("-R") + 1], "github.com/" + SYNTH_REPO)
+                self.assertEqual(merges[0][merges[0].index("--match-head-commit") + 1], head_sha)
 
     def test_h2_merge_pr_hosted_run_refuses_invalid_run_metadata(self) -> None:
         env, calls_log, head_sha, merge_tree = self._merge_fixture()
@@ -1346,6 +1392,7 @@ sys.exit(1)
             ("event-push", {"event": "push"}, "event"),
             ("branch-other", {"head_branch": "workro/feature"}, "head_branch"),
             ("workflow-other", {"path": ".github/workflows/ci.yml"}, "workflow"),
+            ("workflow-ref-other", {"path": ".github/workflows/merge-gate.yml@workro/feature"}, "workflow"),
             ("repo-other", {"repository": {"full_name": "other-org/other-repo"}}, "repository"),
             ("head-repo-other", {"head_repository": {"full_name": "other-org/fork-repo"}}, "repository"),
         ]
@@ -1538,6 +1585,239 @@ sys.exit(1)
         self.assertEqual(len(merge_calls), 1, calls)
         self.assertEqual(merge_calls[0][merge_calls[0].index("--match-head-commit") + 1], head1_sha)
         self.assertEqual(list(tmp_dir.iterdir()), [])
+
+    def test_h6_merge_pr_hosted_run_refuses_when_main_advances_during_download(self) -> None:
+        env, calls_log, head_sha, initial_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        tmp_dir = self.root / "h6-tmpdir"
+        tmp_dir.mkdir()
+        seed = self.root / "seed"
+        old_body = self._valid_gate_body(initial_tree)
+
+        run_res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(
+                env,
+                TMPDIR=str(tmp_dir),
+                FAKE_RUN_JSON=self._hosted_run_payload(),
+                FAKE_ARTIFACT_BODY=old_body,
+                FAKE_ADVANCE_MAIN_SEED=str(seed),
+                FAKE_REAL_GIT=REAL_GIT,
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run_res.returncode, 9, run_res.stdout + run_res.stderr)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+
+        # Confirm the file form against the advanced main refuses with the exact same message.
+        old_gate = self.root / "h6-old.gate"
+        old_gate.write_text(old_body, encoding="utf-8")
+        file_res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(old_gate)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(file_res.returncode, 9, file_res.stdout + file_res.stderr)
+        self.assertEqual(run_res.stdout, file_res.stdout)
+
+    def test_h7_merge_pr_hosted_run_sighup_cleans_tmpdir(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        tmp_dir = self.root / "h7-tmpdir"
+        tmp_dir.mkdir()
+        marker = self.root / "h7-ready.marker"
+
+        def _reset_sighup() -> None:
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+        with subprocess.Popen(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(
+                env,
+                TMPDIR=str(tmp_dir),
+                FAKE_RUN_JSON=self._hosted_run_payload(),
+                FAKE_ARTIFACT_BODY=self._valid_gate_body(merge_tree),
+                FAKE_WAIT_MARKER=str(marker),
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            preexec_fn=_reset_sighup,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 10.0
+                while not marker.exists():
+                    self.assertIsNone(proc.poll(), "merge-pr exited before fake download wrote record")
+                    self.assertLess(time.monotonic(), deadline, "timed out waiting for fake download")
+                    time.sleep(0.02)
+                created = list(tmp_dir.iterdir())
+                self.assertEqual(len(created), 1, created)
+                self.assertTrue(created[0].name.startswith("workro-merge-pr-"), created)
+                os.killpg(proc.pid, signal.SIGHUP)
+                proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(list(tmp_dir.iterdir()), [])
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
+
+    def test_h8_merge_pr_hosted_run_strict_record_lines_and_size_cap(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        tmp_dir = self.root / "h8-tmpdir"
+        tmp_dir.mkdir()
+        valid_body = self._valid_gate_body(merge_tree)
+        padded_over_mib = valid_body + ("\n" * (1024 * 1024 + 64))
+
+        bad_records = [
+            (
+                "extra-suite-jobs-line",
+                "\n".join([
+                    merge_tree,
+                    "suite_jobs=2",
+                    "10 passed in 1.00s",
+                    "2 passed in 0.20s",
+                    "leak=0",
+                    "suite_seconds=5",
+                ]) + "\n",
+            ),
+            ("extra-trailing-line", valid_body + "note=extra\n"),
+            ("extra-blank-line", valid_body + "\n"),
+            ("padded-over-1mib", padded_over_mib),
+            (
+                "malformed-summary-missing-duration",
+                "\n".join([
+                    merge_tree,
+                    "10 passed",
+                    "2 passed in 0.20s",
+                    "leak=0",
+                    "suite_seconds=5",
+                ]) + "\n",
+            ),
+            (
+                "malformed-summary-leading-junk",
+                "\n".join([
+                    merge_tree,
+                    "prefix 10 passed in 1.00s",
+                    "2 passed in 0.20s",
+                    "leak=0",
+                    "suite_seconds=5",
+                ]) + "\n",
+            ),
+            (
+                "malformed-summary-trailing-junk",
+                "\n".join([
+                    merge_tree,
+                    "10 passed in 1.00s extra",
+                    "2 passed in 0.20s",
+                    "leak=0",
+                    "suite_seconds=5",
+                ]) + "\n",
+            ),
+            (
+                "reordered-leak-and-seconds",
+                "\n".join([
+                    merge_tree,
+                    "10 passed in 1.00s",
+                    "2 passed in 0.20s",
+                    "suite_seconds=5",
+                    "leak=0",
+                ]) + "\n",
+            ),
+        ]
+        for label, body in bad_records:
+            with self.subTest(case=label):
+                calls_log.write_text("", encoding="utf-8")
+                body_file = self.root / f"h8-{label}.txt"
+                body_file.write_text(body, encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+                    env=dict(
+                        env,
+                        TMPDIR=str(tmp_dir),
+                        FAKE_RUN_JSON=self._hosted_run_payload(),
+                        FAKE_ARTIFACT_BODY_FILE=str(body_file),
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
+                calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
+                self.assertEqual(list(tmp_dir.iterdir()), [])
+
+        # File form stays unchanged and still accepts a >1 MiB blank-padded valid record.
+        calls_log.write_text("", encoding="utf-8")
+        padded_file = self.root / "h8-file-padded.gate"
+        padded_file.write_text(padded_over_mib, encoding="utf-8")
+        file_res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, str(padded_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(file_res.returncode, 0, file_res.stdout + file_res.stderr)
+        file_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(call[:2] == ["pr", "merge"] for call in file_calls), file_calls)
+
+    def test_h9_merge_pr_without_run_preserves_usage_diagnostic(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        gate_file = self._write_gate_record(self.root / "h9.gate", merge_tree)
+        res = subprocess.run(
+            ["bash", str(MERGE_PR), "", head_sha, str(gate_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(
+            res.stderr,
+            "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> "
+            "merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]\n",
+        )
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+    def test_h10_merge_pr_hosted_run_refuses_duplicate_or_merged_heads_before_gh(self) -> None:
+        env, calls_log, head1_sha, head2_sha, _, batch_tree = self._make_batch_merge_fixture()
+        self._install_hosted_fake_gh()
+        tmp_dir = self.root / "h10-tmpdir"
+        tmp_dir.mkdir()
+        seed = self.root / "seed-batch"
+        main_sha = _git(seed, "rev-parse", "main", home=self.home)
+
+        refused_cmds = [
+            ("duplicate-pr-and-batch-head", ["bash", str(MERGE_PR), "42", head1_sha, "--run", "7001", head1_sha]),
+            ("duplicate-case-insensitive", ["bash", str(MERGE_PR), "42", head1_sha, "--run", "7001", head1_sha.upper()]),
+            ("duplicate-trailing-batch-heads", ["bash", str(MERGE_PR), "42", head1_sha, "--run", "7001", head2_sha, head2_sha]),
+            ("pr-head-already-in-main", ["bash", str(MERGE_PR), "42", main_sha, "--run", "7001"]),
+            ("batch-head-already-in-main", ["bash", str(MERGE_PR), "42", head1_sha, "--run", "7001", main_sha]),
+        ]
+        for label, cmd in refused_cmds:
+            with self.subTest(case=label):
+                calls_log.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    cmd,
+                    env=dict(
+                        env,
+                        TMPDIR=str(tmp_dir),
+                        FAKE_RUN_JSON=self._hosted_run_payload(),
+                        FAKE_ARTIFACT_BODY=self._valid_gate_body(batch_tree),
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
+                self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+                self.assertEqual(list(tmp_dir.iterdir()), [])
 
 
 if __name__ == "__main__":
