@@ -267,7 +267,7 @@ def _run_task(a, raw_argv, batch):
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
-            lock, deadline = (_batch_route_lock if batch_writer else None), (time.monotonic() + a.timeout if _run_deadline is None else _run_deadline)
+            lock, deadline = (_batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=time.monotonic)
             capacity_left = lambda: max(0.0, deadline - time.monotonic())
             while True:
                 if lock is not None: lock.acquire()
@@ -294,38 +294,19 @@ def _run_task(a, raw_argv, batch):
         if disp.get("status") == "completed": return placement
         if feedback and nid == impl_id and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): _task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
         did = disp.get("dispatch_id")
-        cur_sub = sub_ev if pending_sub else {}
-        if not pending_sub:
-            latest_sub, _, _ = dispatch.latest_node(ledger.Ledger(sd).read_events(), nid)
-            if (
-                latest_sub
-                and (not isinstance(did, str) or not did.strip() or latest_sub.get("sample_ref") in (None, did))
-                and latest_sub.get("attempt") in (None, attempt)
-            ):
-                cur_sub = latest_sub
-        leg_deadline = accept.review_leg_remaining_s(cfg_dir, placement, sub_ev=cur_sub) if is_review else None
-        collect_timeout = a.timeout if _run_deadline is None else max(0.0, _run_deadline - time.monotonic())
-        next_run_deadline = (time.monotonic() + collect_timeout) if _run_deadline is None else _run_deadline
+        review_leg = accept.ReviewLegCollection(history, nid, attempt, cfg_dir=cfg_dir, placement=placement, did=did, is_review=is_review,
+                                               pending_submit=sub_ev if pending_sub else None, timeout_s=a.timeout, run_deadline=_run_deadline, clock=time.monotonic)
         if placement != "local":
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
-            if is_review and leg_deadline is not None and accept.is_remote_orca_review_submit(cur_sub, placement):
-                dead_reason, released = accept.wait_remote_orca_review_leg(
-                    cfg_dir, cur_sub, did if isinstance(did, str) else None, a.poll_interval, collect_timeout, env,
-                    run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left, leg_deadline_s=leg_deadline,
-                )
-                if isinstance(dead_reason, str) and dead_reason in dispatch._REVIEW_DEAD_REASONS:
-                    eff_did = cur_sub.get("sample_ref") if isinstance(cur_sub.get("sample_ref"), str) and cur_sub.get("sample_ref") else (did if isinstance(did, str) else None)
-                    dispatch.record_review_leg_failure(
-                        history, nid, reason=dead_reason, attempt=attempt, dispatch_id=eff_did, worker_released=released,
-                    )
-                    return drive(nid, ho, spec_fn, on_routed, _run_deadline=next_run_deadline)
+            if review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left):
+                return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
             p = sh([*base, "collect", nid], env); col = parse_json(p.stdout)
             if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(ledger.Ledger(sd).read_events(), nid, disp.get("dispatch_id"))): return placement
             collected_reason = col.get("reason")
             if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
                 accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)
-                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=next_run_deadline)
+                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
                 if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(ledger.Ledger(sd).read_events(), nid)) is not None:
@@ -335,9 +316,8 @@ def _run_task(a, raw_argv, batch):
             fail(f"collect {nid} did not complete (status={col.get('status')!r}, rc={p.returncode}): {detail}", fmt_cmd(resume_cmd, cfg_dir), p.returncode or 1)
         if not isinstance(did, str) or not did.strip():
             fail(f"dispatch {nid} missing dispatch_id", fmt_cmd(st_cmd, cfg_dir))
-        if isinstance(dead_reason := collect_local(orca_cmd, did, rf, a.poll_interval, collect_timeout, env, (sd, nid, attempt) if is_review else None, **({"leg_deadline_s": leg_deadline} if leg_deadline is not None else {})), str) and is_review and dead_reason in dispatch._REVIEW_DEAD_REASONS:
-            dispatch.record_review_leg_failure(history, nid, reason=dead_reason, attempt=attempt, dispatch_id=did)
-            return drive(nid, ho, spec_fn, on_routed, _run_deadline=next_run_deadline)
+        if review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect_local):
+            return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
         if feedback and nid == impl_id: _task.review_deadline = accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         report_cmd = [*base, "report", nid, "--file", str(rf)]
         if run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, review=is_review).get("reason") == "report_artifact_empty" and is_review:

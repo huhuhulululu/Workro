@@ -273,6 +273,11 @@ def review_leg_remaining_s(
     return leg_deadline
 
 
+def review_leg_run_deadline(timeout_s: float, run_deadline: float | None, *, clock) -> float:
+    """Start a deadline for the current phase, or keep the one inherited from a prior leg."""
+    return clock() + timeout_s if run_deadline is None else run_deadline
+
+
 def review_diff_sha256(
     base_sha: str, tip_sha: str, *, repo_path: Optional[str], writer_worktree: Optional[str] = None, remote_writer: bool = False,
 ) -> Optional[str]:
@@ -789,6 +794,64 @@ def collect_local_review_aware(
                 fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
     write_json(rfile, payload)
     return None
+
+
+class ReviewLegCollection:
+    """Bind collection to the current submit and retain its run budget for rerouting."""
+
+    def __init__(
+        self, history: Ledger, nid: str, attempt: int, *, cfg_dir: str, placement: str,
+        did: object, is_review: bool, pending_submit: Mapping[str, Any] | None,
+        timeout_s: float, run_deadline: float | None, clock,
+    ):
+        from . import dispatch
+
+        submit = pending_submit
+        if submit is None:
+            latest, _, _ = dispatch.latest_node(history.read_events(), nid)
+            if (
+                latest
+                and (not isinstance(did, str) or not did.strip() or latest.get("sample_ref") in (None, did))
+                and latest.get("attempt") in (None, attempt)
+            ):
+                submit = latest
+        self._submit = submit if submit is not None else {}
+        self._leg_deadline_s = review_leg_remaining_s(cfg_dir, placement, sub_ev=self._submit) if is_review else None
+        self._collect_timeout_s = timeout_s if run_deadline is None else max(0.0, run_deadline - clock())
+        self.retry_deadline = review_leg_run_deadline(self._collect_timeout_s, run_deadline, clock=clock)
+        self._history, self._nid, self._attempt = history, nid, attempt
+        self._cfg_dir, self._placement, self._is_review = cfg_dir, placement, is_review
+        self._did = did if isinstance(did, str) else None
+
+    def _record_failure(self, reason: Optional[str], did: Optional[str], *, worker_released: bool = False) -> bool:
+        from . import dispatch
+
+        if not self._is_review or not isinstance(reason, str) or reason not in dispatch._REVIEW_DEAD_REASONS:
+            return False
+        dispatch.record_review_leg_failure(
+            self._history, self._nid, reason=reason, attempt=self._attempt,
+            dispatch_id=did, worker_released=worker_released,
+        )
+        return True
+
+    def wait_remote(self, poll_s: float, env: dict[str, str], *, run_ok, sh, fail, review_time_left) -> bool:
+        """Return whether the remote review leg ended and should be rerouted."""
+        if self._leg_deadline_s is None or not is_remote_orca_review_submit(self._submit, self._placement):
+            return False
+        reason, released = wait_remote_orca_review_leg(
+            self._cfg_dir, self._submit, self._did, poll_s, self._collect_timeout_s, env,
+            run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left, leg_deadline_s=self._leg_deadline_s,
+        )
+        sample_ref = self._submit.get("sample_ref")
+        did = sample_ref if isinstance(sample_ref, str) and sample_ref else self._did
+        return self._record_failure(reason, did, worker_released=released)
+
+    def collect_local(self, orca_cmd: str, did: str, rfile: Path, poll_s: float, env: dict[str, str], *, collect) -> bool:
+        """Collect locally and return whether a failed review leg should be rerouted."""
+        verdict_ref = (self._history.state_dir, self._nid, self._attempt) if self._is_review else None
+        deadline_args = {"leg_deadline_s": self._leg_deadline_s} if self._leg_deadline_s is not None else {}
+        reason = collect(orca_cmd, did, rfile, poll_s, self._collect_timeout_s, env, verdict_ref, **deadline_args)
+        return self._record_failure(reason, did)
 
 
 def write_json(path: Path, doc: dict) -> None:
