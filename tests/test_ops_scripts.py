@@ -978,6 +978,131 @@ sys.exit(1)
         self.assertTrue(timeout_lines[0].startswith("NO ROUTE"), timeout_lines[0])
         self.assertIn("0.4", timeout_lines[0])
 
+    def test_o11_merge_pr_batch_first_merge_conflict_names_batch(self) -> None:
+        origin = self.root / "origin-first-conflict.git"
+        origin.mkdir()
+        _git(origin, "init", "-q", "--bare", "-b", "main", home=self.home)
+        _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true", home=self.home)
+
+        seed = self.root / "seed-first-conflict"
+        seed.mkdir()
+        _git(seed, "init", "-q", "-b", "main", home=self.home)
+        (seed / "shared.txt").write_text("base\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "base", home=self.home)
+        base_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "remote", "add", "origin", str(origin), home=self.home)
+        _git(seed, "push", "-q", "origin", "main", home=self.home)
+
+        engine = self.root / "engine-first-conflict"
+        _git(self.root, "clone", "-q", str(origin), str(engine), home=self.home)
+
+        (seed / "shared.txt").write_text("main change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "main edit", home=self.home)
+        _git(seed, "push", "-q", "origin", "main", home=self.home)
+
+        _git(seed, "checkout", "-q", "-b", "workro/head1", base_sha, home=self.home)
+        (seed / "shared.txt").write_text("head1 change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "head1 edit", home=self.home)
+        head1_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/head1", home=self.home)
+
+        _git(seed, "checkout", "-q", "-b", "workro/head2", base_sha, home=self.home)
+        (seed / "head2.txt").write_text("head2 change\n", encoding="utf-8")
+        _git(seed, "add", "-A", home=self.home)
+        _git(seed, "commit", "-q", "-m", "head2 edit", home=self.home)
+        head2_sha = _git(seed, "rev-parse", "HEAD", home=self.home)
+        _git(seed, "push", "-q", "origin", "workro/head2", home=self.home)
+
+        calls_log = self.root / "gh-calls-first-conflict.jsonl"
+        calls_log.write_text("", encoding="utf-8")
+        gate = self._write_gate_record(self.root / "o11-first-conflict.gate", "0" * 40)
+        env = self._base_env(
+            WORKRO_OPS_REPO=SYNTH_REPO,
+            WORKRO_OPS_ENGINE=str(engine),
+            FAKE_GH_CALLS=str(calls_log),
+            FAKE_PR_HEAD=head1_sha,
+        )
+        res = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head1_sha, str(gate), head2_sha],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
+        out_lines = [line for line in res.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(out_lines), 1, res.stdout)
+        self.assertIn("batch", out_lines[0].lower())
+        self.assertIn("conflict", out_lines[0].lower())
+        self.assertIn(head2_sha, out_lines[0])
+        self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
+
+    def test_o13_launch_wait_refusal_containing_advisory_and_unreaped_zombie(self) -> None:
+        refusal_line = "workro-run: preflight: invalid config in advisory-config: invalid JSON"
+
+        # 1) Refusal line naming "advisory-config" must not be filtered out as an advisory notice.
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = short_proc.pid
+        short_proc.wait()
+
+        for label, log_lines in (
+            ("sole-refusal", [refusal_line]),
+            (
+                "after-plan-check-advisory",
+                [
+                    "plan check advisory; unlisted companion tests (not refused):",
+                    "  companion-test workro.route: tests/test_route_error.py",
+                    refusal_line,
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                st_dir = self.root / f"state-adv-{label}"
+                st_dir.mkdir()
+                log_file = self.root / f"adv-{label}.log"
+                log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(LAUNCH_WAIT), str(st_dir), str(dead_pid), str(log_file)],
+                    env=self._base_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+                lines = [line for line in res.stdout.splitlines() if line.strip()]
+                self.assertEqual(len(lines), 1, res.stdout)
+                self.assertTrue(lines[0].startswith("RUNNER EXITED"), lines[0])
+                self.assertIn(refusal_line, lines[0])
+                self.assertNotIn("(no refusal line in log)", lines[0])
+
+        # 2) Unreaped (zombie) child that exited before routing must still report RUNNER EXITED (exit 3).
+        zombie_state = self.root / "state-zombie"
+        zombie_state.mkdir()
+        zombie_log = self.root / "zombie.log"
+        zombie_log.write_text(refusal_line + "\n", encoding="utf-8")
+        zombie_proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"])
+        try:
+            if hasattr(os, "waitid") and hasattr(os, "WEXITED") and hasattr(os, "WNOWAIT"):
+                os.waitid(os.P_PID, zombie_proc.pid, os.WEXITED | os.WNOWAIT)
+            else:
+                import time
+
+                time.sleep(0.2)
+            res_zombie = subprocess.run(
+                ["bash", str(LAUNCH_WAIT), str(zombie_state), str(zombie_proc.pid), str(zombie_log), "0.2"],
+                env=self._base_env(),
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            zombie_proc.wait(timeout=5)
+        self.assertEqual(res_zombie.returncode, 3, res_zombie.stdout + res_zombie.stderr)
+        z_lines = [line for line in res_zombie.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(z_lines), 1, res_zombie.stdout)
+        self.assertTrue(z_lines[0].startswith("RUNNER EXITED"), z_lines[0])
+        self.assertIn(refusal_line, z_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,35 +79,54 @@ if not re.fullmatch(r"[1-9][0-9]*", pr_num):
 if not deploy_gate.SHA_RE.fullmatch(head):
     print(f"merge-pr: invalid head SHA: {head}")
     sys.exit(9)
+batch_desc = " ".join(batch_heads)
 for other in batch_heads:
     if not deploy_gate.SHA_RE.fullmatch(other):
         print(f"merge-pr: invalid batch head SHA: {other}")
         sys.exit(9)
 
+
+def _fetch_failed(target_head: str = "") -> None:
+    if batch_heads:
+        suffix = f" for {target_head}" if target_head else ""
+        print(f"merge-pr: batch fetch failed{suffix} (batch: {batch_desc})")
+    else:
+        print("merge-pr: fetch failed")
+    sys.exit(9)
+
+
+def _conflict_msg(target_head: str) -> str:
+    if batch_heads:
+        return f"merge-pr: batch merge-tree conflict for {target_head} (batch: {batch_desc})"
+    return "merge-pr: merge-tree conflict"
+
+
+def _merge_tree(ref_a: str, ref_b: str, target_head: str) -> str:
+    try:
+        mt_cp = deploy_gate.run_git(engine, "merge-tree", "--write-tree", ref_a, ref_b)
+    except SystemExit:
+        print(_conflict_msg(target_head))
+        sys.exit(9)
+    if mt_cp.returncode != 0:
+        print(_conflict_msg(target_head))
+        sys.exit(9)
+    mt_lines = [line.strip() for line in mt_cp.stdout.splitlines() if line.strip()]
+    tree_sha = mt_lines[0] if mt_lines else ""
+    if not deploy_gate.SHA_RE.fullmatch(tree_sha):
+        print(_conflict_msg(target_head))
+        sys.exit(9)
+    return tree_sha
+
+
 try:
     fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
 except SystemExit:
-    print("merge-pr: fetch failed")
-    sys.exit(9)
+    _fetch_failed(head)
 if fetch_cp.returncode != 0:
-    print("merge-pr: fetch failed")
-    sys.exit(9)
+    _fetch_failed(head)
 
-try:
-    mt_cp = deploy_gate.run_git(engine, "merge-tree", "--write-tree", "origin/main", head)
-except SystemExit:
-    print("merge-pr: merge-tree conflict")
-    sys.exit(9)
-if mt_cp.returncode != 0:
-    print("merge-pr: merge-tree conflict")
-    sys.exit(9)
-mt_lines = [line.strip() for line in mt_cp.stdout.splitlines() if line.strip()]
-want = mt_lines[0] if mt_lines else ""
-if not deploy_gate.SHA_RE.fullmatch(want):
-    print("merge-pr: merge-tree conflict")
-    sys.exit(9)
+want = _merge_tree("origin/main", head, head)
 
-batch_desc = " ".join(batch_heads)
 if batch_heads:
     def _batch_commit(tree_sha: str, parent_a: str, parent_b: str) -> str:
         try:
@@ -140,24 +159,10 @@ if batch_heads:
         try:
             other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
         except SystemExit:
-            print(f"merge-pr: batch fetch failed for {other}")
-            sys.exit(9)
+            _fetch_failed(other)
         if other_fetch.returncode != 0:
-            print(f"merge-pr: batch fetch failed for {other}")
-            sys.exit(9)
-        try:
-            mt_cp = deploy_gate.run_git(engine, "merge-tree", "--write-tree", cur_commit, other)
-        except SystemExit:
-            print(f"merge-pr: batch merge-tree conflict for {other} (batch: {batch_desc})")
-            sys.exit(9)
-        if mt_cp.returncode != 0:
-            print(f"merge-pr: batch merge-tree conflict for {other} (batch: {batch_desc})")
-            sys.exit(9)
-        mt_lines = [line.strip() for line in mt_cp.stdout.splitlines() if line.strip()]
-        want = mt_lines[0] if mt_lines else ""
-        if not deploy_gate.SHA_RE.fullmatch(want):
-            print(f"merge-pr: batch merge-tree conflict for {other} (batch: {batch_desc})")
-            sys.exit(9)
+            _fetch_failed(other)
+        want = _merge_tree(cur_commit, other, other)
         if idx + 1 < len(batch_heads):
             cur_commit = _batch_commit(want, cur_commit, other)
 

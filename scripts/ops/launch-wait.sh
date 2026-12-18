@@ -33,7 +33,9 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import time
 
@@ -53,8 +55,15 @@ if not math.isfinite(bound_seconds) or bound_seconds < 0:
     sys.exit(2)
 
 ledger_path = os.path.join(state_dir, "ledger.jsonl")
-_SKIP_RE = re.compile(r"companion-test|advisory", re.IGNORECASE)
+_ADVISORY_RE = re.compile(
+    r"^(?:companion-test\b|(?![^:;]*\b(?:workro-run|preflight|error|fail(?:ed|ure)?|refus\w*)\b)[^:;]*\badvisory\s*[:;])",
+    re.IGNORECASE,
+)
 _REFUSAL_RE = re.compile(r"workro-run:|preflight|error|refus", re.IGNORECASE)
+_PS_BIN = next(
+    (p for p in ("/bin/ps", "/usr/bin/ps") if os.path.isfile(p) and os.access(p, os.X_OK)),
+    shutil.which("ps"),
+)
 
 
 def _is_regular_file(path: str) -> bool:
@@ -93,14 +102,62 @@ def format_routed(ev: dict) -> str:
     return " ".join(parts)
 
 
+def _kill_zero_missing(target_pid: int) -> bool:
+    try:
+        os.kill(target_pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
+def _process_state_dead(target_pid: int) -> bool:
+    proc_stat = f"/proc/{target_pid}/stat"
+    try:
+        with open(proc_stat, encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except FileNotFoundError:
+        if os.path.isdir("/proc"):
+            return _kill_zero_missing(target_pid)
+    except OSError:
+        pass
+    else:
+        rparen = data.rfind(")")
+        if rparen != -1:
+            rest = data[rparen + 1 :].lstrip()
+            return bool(rest) and rest[0] in ("Z", "X", "x")
+        return False
+
+    if not _PS_BIN:
+        return False
+    try:
+        cp = subprocess.run(
+            [_PS_BIN, "-o", "state=", "-p", str(target_pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if cp.returncode != 0:
+        return _kill_zero_missing(target_pid)
+    st = cp.stdout.strip()
+    if not st:
+        return _kill_zero_missing(target_pid)
+    return st[0] in ("Z", "X", "x")
+
+
 def pid_alive(target_pid: int) -> bool:
     try:
         os.kill(target_pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
+    return not _process_state_dead(target_pid)
 
 
 def first_refusal_line(path: str) -> str:
@@ -111,7 +168,7 @@ def first_refusal_line(path: str) -> str:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for raw in fh:
                 cleaned = " ".join(raw.split())
-                if not cleaned or _SKIP_RE.search(cleaned):
+                if not cleaned or _ADVISORY_RE.search(cleaned):
                     continue
                 if not fallback:
                     fallback = cleaned
