@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -519,6 +520,74 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
         self.assertTrue(res_ok.accepted, res_ok.decision)
         self.assertEqual(res_ok.reason, "ok")
         self.assertEqual(set(res_ok.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
+
+    def test_timeout_ledger_keeps_safe_command_display_with_absolute_argument(self) -> None:
+        private_arg = "/var/demo-fixture/input"
+        command = f"{SLOW_CMD} {private_arg}"
+        safe_display = shlex.join(shlex.split(SLOW_CMD)) + " [REDACTED]"
+        policy = {"repos": {REPO_NAME: {
+            "repo": REPO_NAME, "verify_commands": [command], "verify_timeout_s": 2,
+        }}}
+
+        with self.subTest(lane="local"):
+            ledger, main_repo, writer, base_sha, _tip_sha, run_dir = self._make_local_accept_fixture("t1-path")
+            _, _, pinned = _write_pinned_policy(run_dir, policy)
+            res = accept_worker_result(
+                ledger=ledger,
+                worker_path=writer,
+                main_repo_path=main_repo,
+                repo=REPO_NAME,
+                base_sha=base_sha,
+                owned_files=["src/app.py"],
+                node="n-impl-t1-path",
+                repo_policy=pinned,
+                review_nodes=["n-rev-1"],
+                writer_actual=WRITER_ACTUAL,
+                attempt=1,
+                fence=1,
+                runner=default_runner,
+                now=1000.0,
+            )
+            self.assertEqual(res.reason, "infra_red")
+            self.assertIsNotNone(res.verify)
+            self.assertEqual(res.verify.failed_command, command)
+            self._assert_redacted_timeout_row(ledger, safe_display, "infra_red", "infra_retry")
+
+        with self.subTest(lane="remote"):
+            repo_key = "owner/demo-repo"
+            remote_policy = {"repos": {repo_key: {
+                "repo": repo_key, "verify_commands": [command], "verify_timeout_s": 2,
+            }}}
+            root, info, harness, ledger = self._make_remote_guard_fixture("t4-path", policy_doc=remote_policy)
+            res = exec_local.accept_remote_writer(
+                state_dir=str(harness.env.state_dir),
+                config_dir=str(harness.env.config_dir),
+                repo_key=repo_key,
+                branch=info["branch"],
+                expected_base=info["base"],
+                tip_sha=info["tip"],
+                allowed_files=["app.txt"],
+                verify_commands=[command],
+                timeout_s=30.0,
+                ledger=ledger,
+                node="run-impl",
+                decision_path=root / "decision.json",
+            )
+            self.assertEqual(res.reason, "verify_timeout")
+            self.assertEqual(res.decision["command"], command)
+            self._assert_redacted_timeout_row(ledger, safe_display, "remote_accept_verify_timeout", "rejected")
+
+    def _assert_redacted_timeout_row(self, ledger: Ledger, display: str, reason: str, status: str) -> None:
+        rejects = [ev for ev in ledger.read_events() if ev["type"] == "reject"]
+        self.assertEqual(len(rejects), 1)
+        event = rejects[0]
+        validate_event(event)
+        self.assertEqual(event["reason"], reason)
+        self.assertEqual(event["status"], status)
+        self.assertIs(event["timed_out"], True)
+        self.assertEqual(event.get("command"), display)
+        self.assertEqual(event["timeout_s"], 2.0)
+        self.assertGreaterEqual(event["elapsed_s"], 1.5)
 
     def test_t5_default_verify_timeout_is_300_when_absent(self) -> None:
         """T5: without verify_timeout_s in the pinned policy, the limit is 300s on local and remote paths."""

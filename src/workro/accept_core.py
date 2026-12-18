@@ -539,8 +539,25 @@ def _record_pr_open_failed(ledger: Ledger, *, reason: str, timestamp: float, **k
     """Record a post-push PR-open failure without voiding a prior accept (retry open-pr idempotently)."""
     return _record_named(ledger, "pr_open_failed", reason=reason, timestamp=timestamp, fallback="pr_open_failed", keys=("repo", "commit", "sha", "diff_sha256", "exit_code", "status", "node"), per_field=False, fields=kwargs)
 
+def _ledger_command_display(command: str) -> str:
+    """Redact whole shell words so a matched path prefix cannot leave a private suffix."""
+    redacted = "[REDACTED]"
+
+    def sensitive(text: str) -> bool:
+        return _has_control_chars(text) or any(pattern.search(text) for _, pattern in _LEDGER_SENSITIVE_PATTERNS)
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return redacted
+    scrubbed = [redacted if sensitive(word) else shlex.quote(word) for word in words]
+    display = " ".join(scrubbed) if redacted in scrubbed or sensitive(command) else command
+    return display if display.strip() and not sensitive(display) else redacted
+
 def _record_reject(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a whitelisted reject event; falls back to minimal sanitized event so LedgerError never escapes."""
+    if kwargs.get("timed_out") is True and isinstance(command := kwargs.get("command"), str):
+        kwargs["command"] = _ledger_command_display(command)
     return _record_named(
         ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected",
         keys=(

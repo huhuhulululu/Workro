@@ -465,7 +465,7 @@ def _parse_command_sequence(
         argv, env_ov, err = _parse_policy_command(raw_cmd)
         if err is not None or argv is None:
             return None, err
-        display = raw_cmd.strip() if isinstance(raw_cmd, str) else " ".join(argv)
+        display = raw_cmd.strip() if isinstance(raw_cmd, str) else shlex.join(argv)
         parsed.append((argv, env_ov, display))
     return parsed, None
 

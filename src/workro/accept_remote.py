@@ -349,7 +349,7 @@ def guard_remote_snapshot(
             k in _REMOTE_VERIFY_FORBIDDEN_OVERRIDE_KEYS or k.startswith(_REMOTE_VERIFY_FORBIDDEN_OVERRIDE_PREFIXES) for k in env_ov
         ):
             return _remote_decision("verify_command_invalid", **fields)
-        display = raw.strip() if isinstance(raw, str) else " ".join(argv)
+        display = raw.strip() if isinstance(raw, str) else shlex.join(argv)
         parsed.append((argv, env_ov, display))
     out = b""
     for idx, (argv, env_ov, display) in enumerate(parsed, 1):
