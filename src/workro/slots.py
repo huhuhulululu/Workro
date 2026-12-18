@@ -28,7 +28,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, Union
 
 from .host_reservations import DEFAULT_LOCK_TIMEOUT_S, HostReservationError, _host_lock
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
@@ -49,6 +49,8 @@ TOTAL_INFLIGHT_CAP_KEY = "max_inflight_dispatches"
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_SLOT_BYTES = 16384
 _SLOT_METADATA_KEYS = frozenset({"key", "placement", "lane", "plane"})
+_STAGING_PREFIX = ".tmp-"
+_STAGING_SUFFIX = ".slot.tmp"
 
 
 class SlotError(ValueError):
@@ -220,12 +222,18 @@ def _is_strict_int(val: Any) -> bool:
 
 
 def _is_canonical_token(val: Any) -> bool:
-    return (
+    if not (
         isinstance(val, str)
         and bool(val)
         and val == val.strip()
         and _CONTROL_CHAR_RE.search(val) is None
-    )
+    ):
+        return False
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -283,6 +291,10 @@ def _resolve_validated_config_dir(config_dir: Optional[Union[str, Path]], *, cre
             raise SlotError(f"cannot create config_dir: {exc}", code="config_dir_invalid") from exc
         if os.path.islink(abs_path) or not os.path.isdir(abs_path):
             raise SlotError("config_dir must be a real directory", code="config_dir_invalid")
+        try:
+            os.chmod(abs_path, 0o700)
+        except OSError as exc:
+            raise SlotError(f"cannot set permissions on config_dir: {exc}", code="config_dir_invalid") from exc
     return abs_path
 
 
@@ -292,14 +304,21 @@ def _resolve_validated_capacity_dir(cfg_dir: Path, *, create: bool) -> Path:
         if os.path.islink(cap_dir) or not os.path.isdir(cap_dir):
             raise SlotError("capacity_dir must be a real directory", code="capacity_dir_invalid")
     elif create:
+        created = False
         try:
             os.mkdir(cap_dir, 0o700)
+            created = True
         except FileExistsError:
             pass
         except OSError as exc:
             raise SlotError(f"cannot create capacity_dir: {exc}", code="capacity_dir_invalid") from exc
         if os.path.islink(cap_dir) or not os.path.isdir(cap_dir):
             raise SlotError("capacity_dir must be a real directory", code="capacity_dir_invalid")
+        if created:
+            try:
+                os.chmod(cap_dir, 0o700)
+            except OSError as exc:
+                raise SlotError(f"cannot set permissions on capacity_dir: {exc}", code="capacity_dir_invalid") from exc
     return cap_dir
 
 
@@ -337,6 +356,37 @@ def _read_bounded(fd: int, limit: int = _MAX_SLOT_BYTES) -> bytes:
     return b"".join(chunks)
 
 
+def _flock_nonblocking(fd: int) -> bool:
+    """Attempt a non-blocking exclusive flock; return True if acquired, False if held."""
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            return False
+
+
+def _encode_slot_metadata(*, key: str, placement: str, lane: str, plane: str) -> bytes:
+    payload = (
+        json.dumps(
+            {"key": key, "placement": placement, "lane": lane, "plane": plane},
+            ensure_ascii=True,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    if len(payload) > _MAX_SLOT_BYTES:
+        raise SlotError(
+            f"slot metadata exceeds maximum size ({len(payload)} > {_MAX_SLOT_BYTES} bytes)",
+            code="invalid_slot_input",
+        )
+    return payload
+
+
 def _parse_slot_metadata(raw: bytes) -> Dict[str, str]:
     try:
         text = raw.decode("utf-8")
@@ -366,9 +416,7 @@ def _unlink_if_same_inode_unheld(dir_fd: int, filename: str, expected_dev: int, 
             return
         if st.st_dev != expected_dev or st.st_ino != expected_ino:
             return
-        try:
-            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _flock_nonblocking(probe_fd):
             return
         try:
             os.unlink(filename, dir_fd=dir_fd)
@@ -378,62 +426,138 @@ def _unlink_if_same_inode_unheld(dir_fd: int, filename: str, expected_dev: int, 
         os.close(probe_fd)
 
 
+def _prune_orphan_staging_files(dir_fd: int, all_names: List[str]) -> None:
+    """Remove leftover staging temp files from crashed takers while holding ``_host_lock``."""
+    for name in all_names:
+        if not (name.startswith(_STAGING_PREFIX) and name.endswith(_STAGING_SUFFIX)):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SlotError(f"cannot stat staging entry {name!r}: {exc}", code="capacity_dir_invalid") from exc
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise SlotError(f"cannot remove stale staging file {name!r}: {exc}", code="capacity_dir_invalid") from exc
+
+
+def _open_and_probe_slot(
+    dir_fd: int,
+    name: str,
+    *,
+    read_meta: bool,
+    prune_stale: bool,
+    expected_identity: Optional[Tuple[int, int]] = None,
+) -> Optional[Tuple[int, int, Optional[Dict[str, str]]]]:
+    """Probe one ``*.slot`` entry under ``_host_lock``.
+
+    Returns ``(dev, ino, meta)`` when currently locked by a live holder, or
+    ``None`` when absent or unlocked (unlinking unlocked files when
+    ``prune_stale`` is True).
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        probe_fd = os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise SlotError(f"invalid slot entry {name!r}", code="capacity_dir_invalid") from exc
+        raise SlotError(f"cannot open slot entry {name!r}: {exc}", code="capacity_dir_invalid") from exc
+
+    try:
+        st = os.fstat(probe_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SlotError(f"slot entry {name!r} must be a regular file", code="capacity_dir_invalid")
+        identity = (st.st_dev, st.st_ino)
+        if expected_identity is not None and identity != expected_identity:
+            return None
+        try:
+            acquired = _flock_nonblocking(probe_fd)
+        except OSError as exc:
+            raise SlotError(f"cannot probe slot lock {name!r}: {exc}", code="slot_lock_error") from exc
+        if not acquired:
+            meta = _parse_slot_metadata(_read_bounded(probe_fd)) if read_meta else None
+            return (st.st_dev, st.st_ino, meta)
+        if prune_stale:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise SlotError(f"cannot remove stale slot {name!r}: {exc}", code="capacity_dir_invalid") from exc
+        return None
+    finally:
+        os.close(probe_fd)
+
+
 def _scan_slots_locked(cap_dir: Path, *, prune_stale: bool) -> SlotSnapshot:
-    """Scan all ``*.slot`` files under ``cap_dir`` while holding ``_host_lock``."""
+    """Scan all ``*.slot`` files under ``cap_dir`` while holding ``_host_lock``.
+
+    Because ``_host_lock`` blocks all new slot acquisitions while live holders
+    may exit concurrently, the held set is monotonically non-increasing during
+    the scan. Re-probing the surviving candidates until two consecutive passes
+    observe the exact same set yields a true point-in-time snapshot at the
+    boundary between the final two passes.
+    """
     dir_fd = _open_capacity_dir_fd(cap_dir)
+    try:
+        all_names = sorted(os.listdir(dir_fd))
+        if prune_stale:
+            _prune_orphan_staging_files(dir_fd, all_names)
+        names = [name for name in all_names if name.endswith(SLOT_SUFFIX)]
+
+        held: List[Tuple[str, int, int, Dict[str, str]]] = []
+        for name in names:
+            probed = _open_and_probe_slot(dir_fd, name, read_meta=True, prune_stale=prune_stale)
+            if probed is not None:
+                dev, ino, meta = probed
+                assert meta is not None
+                held.append((name, dev, ino, meta))
+
+        while held:
+            verified: List[Tuple[str, int, int, Dict[str, str]]] = []
+            for name, dev, ino, meta in held:
+                probed = _open_and_probe_slot(
+                    dir_fd,
+                    name,
+                    read_meta=False,
+                    prune_stale=prune_stale,
+                    expected_identity=(dev, ino),
+                )
+                if probed is not None:
+                    verified.append((name, dev, ino, meta))
+            if len(verified) == len(held):
+                held = verified
+                break
+            held = verified
+    finally:
+        os.close(dir_fd)
+
     by_placement: Dict[str, int] = {}
     by_lane: Dict[str, int] = {}
     by_plane: Dict[str, int] = {}
     held_keys = set()
-    total = 0
-
-    try:
-        names = sorted(name for name in os.listdir(dir_fd) if name.endswith(SLOT_SUFFIX))
-        for name in names:
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            try:
-                probe_fd = os.open(name, flags, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
-                    raise SlotError(f"invalid slot entry {name!r}", code="capacity_dir_invalid") from exc
-                raise SlotError(f"cannot open slot entry {name!r}: {exc}", code="capacity_dir_invalid") from exc
-
-            try:
-                if not stat.S_ISREG(os.fstat(probe_fd).st_mode):
-                    raise SlotError(f"slot entry {name!r} must be a regular file", code="capacity_dir_invalid")
-                try:
-                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    meta = _parse_slot_metadata(_read_bounded(probe_fd))
-                    if meta["key"] in held_keys:
-                        raise SlotError("duplicate live slot file for fenced dispatch key", code="slot_corrupt")
-                    held_keys.add(meta["key"])
-                    total += 1
-                    pl = meta["placement"]
-                    ln = meta["lane"]
-                    pn = meta["plane"]
-                    by_placement[pl] = by_placement.get(pl, 0) + 1
-                    by_lane[ln] = by_lane.get(ln, 0) + 1
-                    by_plane[pn] = by_plane.get(pn, 0) + 1
-                except OSError as exc:
-                    raise SlotError(f"cannot probe slot lock {name!r}: {exc}", code="slot_lock_error") from exc
-                else:
-                    if prune_stale:
-                        try:
-                            os.unlink(name, dir_fd=dir_fd)
-                        except FileNotFoundError:
-                            pass
-                        except OSError as exc:
-                            raise SlotError(f"cannot remove stale slot {name!r}: {exc}", code="capacity_dir_invalid") from exc
-            finally:
-                os.close(probe_fd)
-    finally:
-        os.close(dir_fd)
+    for _name, _dev, _ino, meta in held:
+        key = meta["key"]
+        if key in held_keys:
+            raise SlotError("duplicate live slot file for fenced dispatch key", code="slot_corrupt")
+        held_keys.add(key)
+        pl = meta["placement"]
+        ln = meta["lane"]
+        pn = meta["plane"]
+        by_placement[pl] = by_placement.get(pl, 0) + 1
+        by_lane[ln] = by_lane.get(ln, 0) + 1
+        by_plane[pn] = by_plane.get(pn, 0) + 1
 
     return SlotSnapshot(
-        total=total,
+        total=len(held),
         placement=dict(sorted(by_placement.items())),
         lane=dict(sorted(by_lane.items())),
         plane=dict(sorted(by_plane.items())),
@@ -515,33 +639,33 @@ def _create_and_lock_slot(
     placement: str,
     lane: str,
     plane: str,
+    payload: bytes,
 ) -> Slot:
+    if len(payload) > _MAX_SLOT_BYTES:
+        raise SlotError(
+            f"slot metadata exceeds maximum size ({len(payload)} > {_MAX_SLOT_BYTES} bytes)",
+            code="invalid_slot_input",
+        )
     filename = _slot_filename(key)
     path = cap_dir / filename
-    payload = (
-        json.dumps(
-            {"key": key, "placement": placement, "lane": lane, "plane": plane},
-            ensure_ascii=True,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode("utf-8")
+    tmp_name = f"{_STAGING_PREFIX}{os.getpid()}-{os.urandom(8).hex()}{_STAGING_SUFFIX}"
 
     dir_fd = _open_capacity_dir_fd(cap_dir)
     fd = -1
-    created = False
+    tmp_created = False
+    published = False
     try:
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
         try:
-            fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
-            created = True
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+            tmp_created = True
+            os.fchmod(fd, 0o600)
         except OSError as exc:
             raise SlotError(f"cannot create slot file: {exc}", code="slot_create_failed") from exc
 
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not _flock_nonblocking(fd):
+                raise SlotError("cannot lock slot file: already locked", code="slot_lock_error")
         except OSError as exc:
             raise SlotError(f"cannot lock slot file: {exc}", code="slot_lock_error") from exc
 
@@ -551,6 +675,14 @@ def _create_and_lock_slot(
             st = os.fstat(fd)
         except OSError as exc:
             raise SlotError(f"cannot persist slot metadata: {exc}", code="slot_write_failed") from exc
+
+        try:
+            os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            published = True
+            os.unlink(tmp_name, dir_fd=dir_fd)
+            tmp_created = False
+        except OSError as exc:
+            raise SlotError(f"cannot publish slot file: {exc}", code="slot_create_failed") from exc
 
         slot = Slot(
             fd=fd,
@@ -566,12 +698,17 @@ def _create_and_lock_slot(
             plane=plane,
         )
         fd = -1
-        created = False
+        published = False
         return slot
     finally:
-        if created:
+        if published:
             try:
                 os.unlink(filename, dir_fd=dir_fd)
+            except OSError:
+                pass
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
         if fd >= 0:
@@ -660,12 +797,18 @@ def take(
     validated_placement = _validate_token(placement, "placement")
     validated_lane = _validate_token(lane, "lane")
     eff_plane = _validate_token(_plane_of(validated_placement) if plane is None else plane, "plane")
+    payload = _encode_slot_metadata(
+        key=validated_key,
+        placement=validated_placement,
+        lane=validated_lane,
+        plane=eff_plane,
+    )
 
     if caps is not None and limits_path is not None:
         raise SlotError("cannot specify both caps and limits_path", code="invalid_slot_input")
-    cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
     from_limits = caps is None
-    eff_caps = load_caps(config_dir=cfg_dir, limits_path=limits_path) if from_limits else _normalize_caps(caps)
+    eff_caps = load_caps(config_dir=config_dir, limits_path=limits_path) if from_limits else _normalize_caps(caps)
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
 
     try:
         with _host_lock(cfg_dir, DEFAULT_LOCK_TIMEOUT_S):
@@ -687,6 +830,7 @@ def take(
                 placement=validated_placement,
                 lane=validated_lane,
                 plane=eff_plane,
+                payload=payload,
             )
     except HostReservationError as exc:
         raise SlotError(str(exc), code=exc.code) from exc

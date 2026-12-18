@@ -58,6 +58,7 @@ def _spawn_holder(
     caps: Optional[SlotCaps] = None,
     extra_env: Optional[Dict[str, str]] = None,
     use_env_config: bool = False,
+    umask: Optional[int] = None,
 ) -> subprocess.Popen[str]:
     """Spawn a real child process that takes a slot, reports JSON on stdout, and waits on stdin."""
     payload = {
@@ -66,6 +67,7 @@ def _spawn_holder(
         "placement": placement,
         "lane": lane,
         "plane": plane,
+        "umask": umask,
         "caps": None if caps is None else {
             "total": caps.total,
             "placement": dict(caps.placement),
@@ -74,9 +76,11 @@ def _spawn_holder(
         },
     }
     script = (
-        "import json, sys\n"
+        "import json, os, sys\n"
         "from workro import slots\n"
         "p = json.loads(sys.argv[1])\n"
+        "if p['umask'] is not None:\n"
+        "    os.umask(p['umask'])\n"
         "caps = None if p['caps'] is None else slots.SlotCaps(**p['caps'])\n"
         "try:\n"
         "    with slots.take(p['key'], placement=p['placement'], lane=p['lane'], "
@@ -909,6 +913,281 @@ class TestSlotsInvariantsAndBoundaries(unittest.TestCase):
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(snapshot(config_dir=cfg).total, 1)
                     self.assertEqual(len(calls), 2)
+
+    def test_oversized_metadata_rejected_and_exact_boundary_readable(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=2)
+
+            # Oversized lane (16384 ASCII chars -> > 16384-byte JSON payload) must fail before creating a slot.
+            with self.assertRaises(SlotError) as too_big:
+                take(
+                    "run:node:1:f1",
+                    placement="local",
+                    lane="x" * 16384,
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                )
+            self.assertEqual(too_big.exception.code, "invalid_slot_input")
+            self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+
+            # Exact _MAX_SLOT_BYTES payload succeeds and stays readable to snapshot and unrelated takes.
+            base_payload = slots._encode_slot_metadata(
+                key="run:node:1:f1",
+                placement="local",
+                lane="x",
+                plane="local",
+            )
+            exact_lane = "x" * (1 + slots._MAX_SLOT_BYTES - len(base_payload))
+            self.assertEqual(
+                len(
+                    slots._encode_slot_metadata(
+                        key="run:node:1:f1",
+                        placement="local",
+                        lane=exact_lane,
+                        plane="local",
+                    )
+                ),
+                slots._MAX_SLOT_BYTES,
+            )
+
+            with take(
+                "run:node:1:f1",
+                placement="local",
+                lane=exact_lane,
+                plane="local",
+                caps=caps,
+                config_dir=cfg,
+            ):
+                snap = snapshot(config_dir=cfg)
+                self.assertEqual(snap.total, 1)
+                self.assertEqual(snap.lane, {exact_lane: 1})
+                with take(
+                    "run:node:2:f1",
+                    placement="local",
+                    lane="short",
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                ):
+                    self.assertEqual(snapshot(config_dir=cfg).total, 2)
+
+            # One byte past _MAX_SLOT_BYTES is rejected cleanly.
+            with self.assertRaises(SlotError) as one_over:
+                take(
+                    "run:node:1:f1",
+                    placement="local",
+                    lane=exact_lane + "x",
+                    plane="local",
+                    caps=caps,
+                    config_dir=cfg,
+                )
+            self.assertEqual(one_over.exception.code, "invalid_slot_input")
+            self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+
+            # Lone surrogate input fails closed as invalid_slot_input rather than raw UnicodeEncodeError.
+            with self.assertRaises(SlotError) as surr_err:
+                take("bad-\ud800-key", placement="local", lane="short", plane="local", caps=caps, config_dir=cfg)
+            self.assertEqual(surr_err.exception.code, "invalid_slot_input")
+
+    def test_restrictive_umask_slot_stays_readable_and_sigkill_does_not_block(self) -> None:
+        for mask in (0o400, 0o777):
+            with self.subTest(umask=oct(mask)):
+                with config_test_dir() as td:
+                    cfg = Path(td) / "cfg"
+                    cfg.mkdir()
+                    caps = SlotCaps(total=2, plane={"local": 2})
+
+                    # Initialize capacity directory and host lock with a normal take and close.
+                    with take("init:n1:1:f1", placement="local", lane="l1", plane="local", caps=caps, config_dir=cfg):
+                        pass
+
+                    # Another process with restrictive umask takes a slot.
+                    proc = _spawn_holder(
+                        cfg,
+                        key="umask:n1:1:f1",
+                        placement="local",
+                        lane="l1",
+                        plane="local",
+                        caps=caps,
+                        umask=mask,
+                    )
+                    try:
+                        info = _read_json_line(proc)
+                        self.assertEqual(info["status"], "taken", info)
+                        slot_file = Path(info["path"])
+                        self.assertEqual(stat.S_IMODE(os.stat(slot_file).st_mode), 0o600)
+
+                        # While holder lives, snapshot succeeds and counts the slot.
+                        snap = snapshot(config_dir=cfg)
+                        self.assertEqual(snap.total, 1)
+                        self.assertEqual(snap.keys, frozenset({"umask:n1:1:f1"}))
+
+                        # SIGKILL and wait for the holder.
+                        os.kill(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5.0)
+                    finally:
+                        _cleanup_proc(proc)
+
+                    # Dead holder's file does not block snapshot or a new take.
+                    self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+                    with take("after:n2:1:f1", placement="local", lane="l1", plane="local", caps=caps, config_dir=cfg):
+                        self.assertFalse(slot_file.exists())
+                        self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({"after:n2:1:f1"}))
+
+        # Restrictive umask also creates capacity_dir with 0o700 when it does not yet exist,
+        # and an orphan 0o000 staging file from a mid-create crash is ignored by snapshot and pruned by take.
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=2, plane={"local": 2})
+            # Initialize host lock only (remove capacity dir if absent).
+            with host_reservations._host_lock(cfg, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
+                pass
+            self.assertFalse(capacity_dir(cfg).exists())
+
+            proc = _spawn_holder(
+                cfg,
+                key="umask-newdir:n1:1:f1",
+                placement="local",
+                lane="l1",
+                plane="local",
+                caps=caps,
+                umask=0o777,
+            )
+            try:
+                info = _read_json_line(proc)
+                self.assertEqual(info["status"], "taken", info)
+                self.assertEqual(stat.S_IMODE(os.stat(capacity_dir(cfg)).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.stat(info["path"]).st_mode), 0o600)
+                self.assertEqual(snapshot(config_dir=cfg).total, 1)
+            finally:
+                _cleanup_proc(proc)
+
+            orphan_tmp = capacity_dir(cfg) / ".tmp-99999-0123456789abcdef.slot.tmp"
+            orphan_fd = os.open(orphan_tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.fchmod(orphan_fd, 0o000)
+            os.close(orphan_fd)
+            self.assertEqual(snapshot(config_dir=cfg), SlotSnapshot(0, {}, {}, {}, frozenset()))
+            with take("after-orphan:n1:1:f1", placement="local", lane="l1", plane="local", caps=caps, config_dir=cfg):
+                self.assertFalse(orphan_tmp.exists())
+                self.assertEqual(snapshot(config_dir=cfg).total, 1)
+
+    def test_snapshot_is_linearizable_point_in_time_under_concurrent_kills(self) -> None:
+        # Pick two keys whose .slot filenames sort deterministically with A < B.
+        candidates = ["pt-in-time:a:1:f1", "pt-in-time:b:1:f1"]
+        key_a, key_b = sorted(candidates, key=slots._slot_filename)
+        self.assertLess(slots._slot_filename(key_a), slots._slot_filename(key_b))
+
+        # Case 1: Held sets transition {A, B} -> {B} -> {}; {A} never existed.
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=4)
+            proc_a = _spawn_holder(cfg, key=key_a, placement="local", lane="lane-a", plane="local", caps=caps)
+            proc_b = _spawn_holder(cfg, key=key_b, placement="local", lane="lane-b", plane="local", caps=caps)
+            try:
+                self.assertEqual(_read_json_line(proc_a)["status"], "taken")
+                self.assertEqual(_read_json_line(proc_b)["status"], "taken")
+
+                real_parse = slots._parse_slot_metadata
+                triggered = False
+
+                def pause_after_reading_a(raw: bytes) -> Dict[str, str]:
+                    nonlocal triggered
+                    meta = real_parse(raw)
+                    if not triggered and meta["key"] == key_a:
+                        triggered = True
+                        os.kill(proc_a.pid, signal.SIGKILL)
+                        proc_a.wait(timeout=5.0)
+                        os.kill(proc_b.pid, signal.SIGKILL)
+                        proc_b.wait(timeout=5.0)
+                    return meta
+
+                with patch.object(slots, "_parse_slot_metadata", side_effect=pause_after_reading_a):
+                    snap = snapshot(config_dir=cfg)
+                self.assertTrue(triggered)
+                self.assertEqual(snap, SlotSnapshot(0, {}, {}, {}, frozenset()))
+            finally:
+                _cleanup_proc(proc_a)
+                _cleanup_proc(proc_b)
+
+        # Case 2: Held sets transition {A, B} -> {B} (only A dies after A is read); snapshot must return {B}.
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps = SlotCaps(total=4)
+            proc_a = _spawn_holder(cfg, key=key_a, placement="local", lane="lane-a", plane="local", caps=caps)
+            proc_b = _spawn_holder(cfg, key=key_b, placement="local", lane="lane-b", plane="local", caps=caps)
+            try:
+                self.assertEqual(_read_json_line(proc_a)["status"], "taken")
+                self.assertEqual(_read_json_line(proc_b)["status"], "taken")
+
+                real_parse = slots._parse_slot_metadata
+                triggered = False
+
+                def kill_a_after_reading_a(raw: bytes) -> Dict[str, str]:
+                    nonlocal triggered
+                    meta = real_parse(raw)
+                    if not triggered and meta["key"] == key_a:
+                        triggered = True
+                        os.kill(proc_a.pid, signal.SIGKILL)
+                        proc_a.wait(timeout=5.0)
+                    return meta
+
+                with patch.object(slots, "_parse_slot_metadata", side_effect=kill_a_after_reading_a):
+                    snap = snapshot(config_dir=cfg)
+                self.assertTrue(triggered)
+                self.assertEqual(snap.total, 1)
+                self.assertEqual(snap.lane, {"lane-b": 1})
+                self.assertEqual(snap.keys, frozenset({key_b}))
+            finally:
+                _cleanup_proc(proc_a)
+                _cleanup_proc(proc_b)
+
+        # Case 3: take() with total cap 1 when A and B both die mid-scan prunes both and succeeds.
+        with config_test_dir() as td:
+            cfg = Path(td) / "cfg"
+            cfg.mkdir()
+            caps_init = SlotCaps(total=2)
+            proc_a = _spawn_holder(cfg, key=key_a, placement="local", lane="lane-a", plane="local", caps=caps_init)
+            proc_b = _spawn_holder(cfg, key=key_b, placement="local", lane="lane-b", plane="local", caps=caps_init)
+            try:
+                self.assertEqual(_read_json_line(proc_a)["status"], "taken")
+                self.assertEqual(_read_json_line(proc_b)["status"], "taken")
+
+                real_parse = slots._parse_slot_metadata
+                triggered = False
+
+                def kill_both_after_reading_a(raw: bytes) -> Dict[str, str]:
+                    nonlocal triggered
+                    meta = real_parse(raw)
+                    if not triggered and meta["key"] == key_a:
+                        triggered = True
+                        os.kill(proc_a.pid, signal.SIGKILL)
+                        proc_a.wait(timeout=5.0)
+                        os.kill(proc_b.pid, signal.SIGKILL)
+                        proc_b.wait(timeout=5.0)
+                    return meta
+
+                with patch.object(slots, "_parse_slot_metadata", side_effect=kill_both_after_reading_a):
+                    with take(
+                        "pt-in-time:c:1:f1",
+                        placement="local",
+                        lane="lane-c",
+                        plane="local",
+                        caps=SlotCaps(total=1),
+                        config_dir=cfg,
+                    ):
+                        self.assertTrue(triggered)
+                        self.assertFalse(slot_path(key_a, config_dir=cfg).exists())
+                        self.assertFalse(slot_path(key_b, config_dir=cfg).exists())
+                        self.assertEqual(snapshot(config_dir=cfg).keys, frozenset({"pt-in-time:c:1:f1"}))
+            finally:
+                _cleanup_proc(proc_a)
+                _cleanup_proc(proc_b)
 
 
 if __name__ == "__main__":
