@@ -9,11 +9,16 @@ and reports only whether the artifacts contain the key.
 Output channels are fixed fields only. A :class:`KeyScanResult` holds a
 status (``clean``, ``hit`` or ``error``), a hit count, a file count and an
 :class:`ErrorClass` member; it stores no file name, path, caller text or
-anything derived from the key or from file contents. Exceptions raised out
-of this module are :class:`KeyScanError` instances carrying only an
-:class:`ErrorClass`. The key is never placed in argv, the environment, a
-return value or an exception. A key that could occur inside the fixed output
-text itself is refused before scanning (``key_in_output_vocabulary``).
+anything derived from the key or from file contents. Counts are bounded
+ints, so rendering never raises. Exceptions raised out of this module are
+:class:`KeyScanError` instances carrying only an :class:`ErrorClass`. The key
+is never placed in argv, the environment, a return value or an exception.
+
+A key shorter than :data:`MIN_KEY_BYTES` is refused before scanning
+(``key_too_short``); the key's content is otherwise irrelevant. Whenever the
+key bytes occur in the repr, str or audit text of a result, those renderings
+are the constant :data:`WITHHELD_RENDERING` instead, which is shorter than any
+accepted key and so can never contain one.
 
 Every path (key file and targets) is resolved one component at a time from
 directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
@@ -37,6 +42,13 @@ PathLikeStr = Union[str, os.PathLike]
 
 CHUNK_SIZE: int = 1024 * 1024
 MAX_KEY_BYTES: int = CHUNK_SIZE
+# Shortest key accepted for scanning. Every text a result can render is
+# either built from its fixed fields (and checked against the key) or the
+# withheld constant below, which is shorter than this and so can never
+# contain an accepted key.
+MIN_KEY_BYTES: int = 24
+# Inclusive upper bound for hit_count and file_count.
+MAX_COUNT: int = 10**12
 
 STATUS_CLEAN: str = "clean"
 STATUS_HIT: str = "hit"
@@ -45,13 +57,20 @@ VALID_STATUSES = frozenset({STATUS_CLEAN, STATUS_HIT, STATUS_ERROR})
 
 RESULT_FIELDS: Tuple[str, ...] = ("status", "hit_count", "file_count", "error_class")
 
+# The single replacement for repr, str and audit_record of a withheld result.
+WITHHELD_RENDERING: str = "KeyScanResult(withheld)"
+
 _OWNER_RW_MASK: int = 0o600
 # bytes.strip() whitespace set, applied to the key file contents.
 _KEY_WHITESPACE = frozenset(b" \t\n\r\x0b\x0c")
 
 
 class ErrorClass(str, enum.Enum):
-    """Fixed set of error classes; the only error detail ever reported."""
+    """Fixed set of error classes; the only error detail ever reported.
+
+    ``str``, ``repr`` and ``format`` of a member render its value only, so no
+    rendering of a member is as long as :data:`MIN_KEY_BYTES`.
+    """
 
     KEY_FILE_INVALID = "key_file_invalid"
     KEY_FILE_UNREADABLE = "key_file_unreadable"
@@ -61,16 +80,29 @@ class ErrorClass(str, enum.Enum):
     KEY_FILE_PERMISSIONS = "key_file_permissions"
     KEY_FILE_TOO_LARGE = "key_file_too_large"
     KEY_FILE_EMPTY = "key_file_empty"
+    KEY_TOO_SHORT = "key_too_short"
     INVALID_PATHS = "invalid_paths"
     WALK_ERROR = "walk_error"
     UNREADABLE_FILE = "unreadable_file"
     NON_REGULAR_ENTRY = "non_regular_entry"
-    KEY_IN_OUTPUT_VOCABULARY = "key_in_output_vocabulary"
     INTERNAL_ERROR = "internal_error"
     INVALID_RESULT = "invalid_result"
 
+    def __str__(self) -> str:
+        return str.__str__(self.value)
+
+    def __repr__(self) -> str:
+        return repr(str.__str__(self.value))
+
+    def __format__(self, format_spec: str) -> str:
+        return format(str.__str__(self.value), format_spec)
+
 
 _ERROR_CLASS_BY_VALUE = {member.value: member for member in ErrorClass}
+
+assert len(WITHHELD_RENDERING) < MIN_KEY_BYTES
+assert all(len(repr(member)) < MIN_KEY_BYTES for member in ErrorClass)
+assert len(str(MAX_COUNT)) < MIN_KEY_BYTES
 
 
 class KeyScanError(Exception):
@@ -94,7 +126,7 @@ def _invalid_result() -> KeyScanError:
 
 
 def _coerce_count(value: object) -> int:
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= MAX_COUNT:
         raise _invalid_result()
     return value
 
@@ -109,16 +141,41 @@ def _coerce_error_class(value: object) -> Optional[ErrorClass]:
     raise _invalid_result()
 
 
+_Fields = Tuple[str, int, int, Optional[str]]
+
+
+def _render_repr(fields: _Fields) -> str:
+    status, hit_count, file_count, error_class = fields
+    return (
+        f"KeyScanResult(status={status!r}, hit_count={hit_count}, "
+        f"file_count={file_count}, error_class={error_class!r})"
+    )
+
+
+def _render_audit(fields: _Fields) -> str:
+    status, hit_count, file_count, error_class = fields
+    record = {
+        "error_class": error_class,
+        "file_count": file_count,
+        "hit_count": hit_count,
+        "status": status,
+    }
+    return json.dumps(record, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+
 class KeyScanResult:
     """Immutable scan result made of the fixed fields in :data:`RESULT_FIELDS`.
 
     ``status`` is ``clean``, ``hit`` or ``error``; ``error_class`` is an
     :class:`ErrorClass` member exactly when ``status`` is ``error``. An error
     result may still carry a non-zero ``hit_count``: any error outranks any
-    hit. ``repr`` and ``str`` render these four fields and nothing else.
+    hit. Counts are ints from 0 to :data:`MAX_COUNT`. ``repr`` and ``str``
+    render these four fields and nothing else, or, for a withheld result, the
+    constant :data:`WITHHELD_RENDERING`. Rendering never raises.
     """
 
     __slots__ = RESULT_FIELDS
+    _withheld = False
 
     def __init__(
         self,
@@ -149,7 +206,7 @@ class KeyScanResult:
     def __delattr__(self, name: str) -> None:
         raise _invalid_result()
 
-    def _fields(self) -> Tuple[str, int, int, Optional[str]]:
+    def _fields(self) -> _Fields:
         error_class = self.error_class
         return (
             self.status,
@@ -159,16 +216,14 @@ class KeyScanResult:
         )
 
     def __repr__(self) -> str:
-        status, hit_count, file_count, error_class = self._fields()
-        return (
-            f"KeyScanResult(status={status!r}, hit_count={hit_count}, "
-            f"file_count={file_count}, error_class={error_class!r})"
-        )
+        if self._withheld:
+            return WITHHELD_RENDERING
+        return _render_repr(self._fields())
 
     __str__ = __repr__
 
     def __eq__(self, other: object) -> bool:
-        if type(other) is not KeyScanResult:
+        if not isinstance(other, KeyScanResult):
             return NotImplemented
         return self._fields() == other._fields()
 
@@ -176,25 +231,51 @@ class KeyScanResult:
         return hash(self._fields())
 
     def __reduce__(self):
-        return (KeyScanResult, (self.status, self.hit_count, self.file_count, self.error_class))
+        return (type(self), (self.status, self.hit_count, self.file_count, self.error_class))
+
+
+class _WithheldKeyScanResult(KeyScanResult):
+    """A result whose repr, str and audit text are :data:`WITHHELD_RENDERING`.
+
+    Same fields, same validation; adds no attribute.
+    """
+
+    __slots__ = ()
+    _withheld = True
 
 
 def audit_record(result: KeyScanResult) -> str:
     """Return one JSON object line holding exactly the result's fixed fields.
 
     Takes a result only; the caller adds its own context (run id and so on)
-    outside this record.
+    outside this record. For a withheld result it returns
+    :data:`WITHHELD_RENDERING` instead.
     """
-    if type(result) is not KeyScanResult:
+    if type(result) not in (KeyScanResult, _WithheldKeyScanResult):
         raise _invalid_result()
-    status, hit_count, file_count, error_class = result._fields()
-    record = {
-        "error_class": error_class,
-        "file_count": file_count,
-        "hit_count": hit_count,
-        "status": status,
-    }
-    return json.dumps(record, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    if result._withheld:
+        return WITHHELD_RENDERING
+    return _render_audit(result._fields())
+
+
+def _withheld(result: KeyScanResult) -> KeyScanResult:
+    return _WithheldKeyScanResult(
+        result.status, result.hit_count, result.file_count, result.error_class
+    )
+
+
+def _withhold_if_rendered(result: KeyScanResult, key_bytes: bytearray) -> KeyScanResult:
+    """Withhold every rendering of ``result`` when any of them holds the key.
+
+    The renderings are pure ASCII without backslashes, so an escaped form of
+    the key (which adds a backslash or non-ASCII bytes) cannot occur in them
+    unless the raw key does.
+    """
+    fields = result._fields()
+    for text in (_render_repr(fields), _render_audit(fields)):
+        if bytes(key_bytes) in text.encode("ascii"):
+            return _withheld(result)
+    return result
 
 
 def _error_result(
@@ -814,86 +895,30 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         resolved.close()
 
 
-_DIGITS = frozenset(b"0123456789")
-
-
-def _collapse_digit_runs(data: Union[bytes, bytearray]) -> bytearray:
-    """Copy ``data`` with every maximal run of ASCII digits replaced by ``0``."""
-    out = bytearray()
-    in_run = False
-    for byte in data:
-        if byte in _DIGITS:
-            if not in_run:
-                out.append(0x30)
-            in_run = True
-        else:
-            out.append(byte)
-            in_run = False
-    return out
-
-
-_OUTPUT_VOCABULARY: Optional[Tuple[bytes, ...]] = None
-
-
-def _output_vocabulary() -> Tuple[bytes, ...]:
-    """Every text this module can emit, with each digit run collapsed to ``0``.
-
-    Covers ``repr``, ``str`` and :func:`audit_record` of a result for every
-    status and every error class, and ``str``/``repr`` of :class:`KeyScanError`
-    for every error class. The only variable parts of those texts are the two
-    counts, and the fixed text around them holds no digits, so a key occurs in
-    some possible output exactly when its digit-collapsed form occurs in one of
-    these digit-collapsed templates.
-    """
-    global _OUTPUT_VOCABULARY
-    if _OUTPUT_VOCABULARY is None:
-        samples = [
-            KeyScanResult(STATUS_CLEAN, 0, 0),
-            KeyScanResult(STATUS_HIT, 1, 0),
-        ]
-        samples.extend(KeyScanResult(STATUS_ERROR, 0, 0, member) for member in ErrorClass)
-        texts: List[str] = []
-        for sample in samples:
-            texts.extend((repr(sample), str(sample), audit_record(sample)))
-        for member in ErrorClass:
-            exc = KeyScanError(member)
-            texts.extend((str(exc), repr(exc)))
-        _OUTPUT_VOCABULARY = tuple(
-            bytes(_collapse_digit_runs(text.encode("ascii"))) for text in texts
-        )
-    return _OUTPUT_VOCABULARY
-
-
-def _key_in_output_vocabulary(key_bytes: bytearray) -> bool:
-    """True when the key could appear inside any text this module emits.
-
-    Such a key cannot be kept out of a fixed-field rendering, so it is
-    rejected before any scan. Every emitted text is plain ASCII without
-    backslashes, so a key escaped by ``repr``/``ascii``/JSON can only match
-    in its raw form, which is what is checked here.
-    """
-    collapsed = _collapse_digit_runs(key_bytes)
-    try:
-        return any(collapsed in text for text in _output_vocabulary())
-    finally:
-        _wipe(collapsed)
-
-
 def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
     key_bytes, key_err = _load_key_bytes(key_file)
     if key_bytes is None:
-        return _error_result(key_err or ErrorClass.KEY_FILE_INVALID)
+        result = _error_result(key_err or ErrorClass.KEY_FILE_INVALID)
+        if key_err is ErrorClass.KEY_FILE_EMPTY:
+            # The key file holds nothing but whitespace: there is no key.
+            return result
+        # The key was not read (or not fully), so its bytes cannot be checked
+        # against the rendering: withhold it unconditionally.
+        return _withheld(result)
 
     try:
-        if _key_in_output_vocabulary(key_bytes):
-            return _error_result(ErrorClass.KEY_IN_OUTPUT_VOCABULARY)
-        target_paths = _coerce_scan_paths(paths)
-        if target_paths is None:
-            return _error_result(ErrorClass.INVALID_PATHS)
-        tally = _Tally()
-        for raw_target in target_paths:
-            _scan_target(raw_target, key_bytes, tally)
-        return tally.result()
+        if len(key_bytes) < MIN_KEY_BYTES:
+            result = _error_result(ErrorClass.KEY_TOO_SHORT)
+        else:
+            target_paths = _coerce_scan_paths(paths)
+            if target_paths is None:
+                result = _error_result(ErrorClass.INVALID_PATHS)
+            else:
+                tally = _Tally()
+                for raw_target in target_paths:
+                    _scan_target(raw_target, key_bytes, tally)
+                result = tally.result()
+        return _withhold_if_rendered(result, key_bytes)
     finally:
         _wipe(key_bytes)
 
@@ -905,21 +930,21 @@ def scan_for_key(
     """Scan ``paths`` in process for key material loaded from ``key_file``.
 
     Returns a :class:`KeyScanResult` holding only its fixed fields. The status
-    is ``error`` on an unreadable, empty or badly protected key file, a
-    missing target, an unreadable file, an unverifiable path step or a walk
-    error, even when another file hits. No symlink is followed in any
+    is ``error`` on an unreadable, empty, too short or badly protected key
+    file, a missing target, an unreadable file, an unverifiable path step or
+    a walk error, even when another file hits. No symlink is followed in any
     component of the key file path, a target path, or a walked tree.
 
     A file, directory or symlink whose name holds the key counts as a hit, as
     does a regular file whose contents hold it; each entry counts once.
 
-    A key that could occur inside any text this module emits (for example
-    ``"o"``, ``"file"`` or ``"hit_count="``) is unusable: no fixed-field
-    output could be kept free of it. Such a key gives an ``error`` result with
-    ``ErrorClass.KEY_IN_OUTPUT_VOCABULARY`` before any target is scanned. For
-    every other key, no rendering of any result can contain it, including the
-    results for key files that are refused before being read. This function
-    never raises.
+    A key shorter than :data:`MIN_KEY_BYTES` gives an ``error`` result with
+    ``ErrorClass.KEY_TOO_SHORT`` before any target is scanned; its content is
+    otherwise irrelevant. When the key bytes occur in the repr, str or audit
+    text of the result, all three render as :data:`WITHHELD_RENDERING`; the
+    fields stay correct. Results for key files refused before their key was
+    read, and internal errors, are always withheld. This function never
+    raises.
     """
     try:
         return _scan(key_file, paths)
@@ -927,4 +952,4 @@ def scan_for_key(
         # Leaving this block drops the exception and its traceback, whose
         # frames may reference paths or the key buffer.
         pass
-    return _error_result(ErrorClass.INTERNAL_ERROR)
+    return _withheld(_error_result(ErrorClass.INTERNAL_ERROR))
