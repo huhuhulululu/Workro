@@ -212,11 +212,12 @@ def _is_strict_int(val):
 
 
 def _is_finite_number(val):
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    )
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def is_disallowed_ask_char(ch):

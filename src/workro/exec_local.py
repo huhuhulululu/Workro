@@ -785,11 +785,12 @@ def accept_remote_writer(
         return _no("missing_allowed_files")
     if isinstance(verify_commands, (str, bytes)) or not isinstance(verify_commands, Sequence):
         return _no("verify_command_invalid")
-    if not (isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s) and timeout_s > 0):
+    overall_timeout_s = _accept._finite_float_or_none(timeout_s)
+    if overall_timeout_s is None or overall_timeout_s <= 0:
         return _no("invalid_timeout")
     # Reviews that disagree yield None here and are refused by the review proof under the ledger lock.
     review_diff, _ = _accept.remote_review_diff_sha256(ledger, evs, node=node, repo=repo_key, base=base, tip=tip)
-    deadline = time.monotonic() + float(timeout_s)
+    deadline = time.monotonic() + overall_timeout_s
     try:
         cfg = load_local_exec_config(config_dir=config_dir)
     except ExecLocalError:
@@ -812,7 +813,7 @@ def accept_remote_writer(
     forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
     scratch_root: Optional[str] = None
     try:
-        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, float(timeout_s))
+        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, overall_timeout_s)
         if err is not None or cwd is None or scratch_root is None:
             return _no("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
         verify_home = os.path.join(scratch_root, "verify-home")
@@ -824,22 +825,7 @@ def accept_remote_writer(
             return _no("scratch_unavailable")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            first_cmd = None
-            if verify_commands:
-                raw0 = verify_commands[0]
-                argv0, _, err0 = _accept._parse_policy_command(raw0)
-                if err0 is None and argv0 is not None:
-                    first_cmd = raw0.strip() if isinstance(raw0, str) else " ".join(argv0)
-            elapsed_s = round(max(0.0, float(timeout_s) - remaining), 3)
-            limit_s = verify_timeout_s if verify_timeout_s is not None else float(timeout_s)
-            return _done(_accept._remote_decision(
-                "verify_timeout",
-                base_sha=base,
-                tip_sha=tip,
-                command=first_cmd,
-                timeout_s=limit_s,
-                elapsed_s=elapsed_s,
-            ))
+            return _no("verify_timeout")
         # The verified review report digest (any risk tier) is compared exactly with the snapshot's own diff.
         res = _accept.guard_remote_snapshot(cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
                                             env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining,

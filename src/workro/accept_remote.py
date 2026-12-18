@@ -294,7 +294,10 @@ def guard_remote_snapshot(
             return _remote_decision("invalid_timeout", **fields)
     else:
         eff_verify_timeout_s = DEFAULT_VERIFY_TIMEOUT_S
-    deadline = time.monotonic() + max(0.0, timeout_s)
+    overall_timeout_s = _finite_float_or_none(timeout_s)
+    if overall_timeout_s is None:
+        return _remote_decision("invalid_timeout", **fields)
+    deadline = time.monotonic() + max(0.0, overall_timeout_s)
 
     def _git(*args: str) -> Optional[CommandResult]:
         rem = deadline - time.monotonic()
@@ -356,9 +359,6 @@ def guard_remote_snapshot(
                 "verify_timeout",
                 verify_commands_run=idx - 1,
                 verify_output=out,
-                command=display,
-                timeout_s=eff_verify_timeout_s,
-                elapsed_s=0.0,
                 **fields,
             )
         cmd_limit = min(rem, eff_verify_timeout_s)
@@ -368,7 +368,11 @@ def guard_remote_snapshot(
         elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
         out += chunk
         if timed_out:
-            reported_limit = eff_verify_timeout_s if cmd_limit == eff_verify_timeout_s else max(0.001, round(cmd_limit, 3))
+            reported_limit = (
+                eff_verify_timeout_s
+                if cmd_limit == eff_verify_timeout_s
+                else (round(cmd_limit, 3) if cmd_limit >= 0.001 else cmd_limit)
+            )
             return _remote_decision(
                 "verify_timeout",
                 verify_commands_run=idx,
@@ -410,13 +414,23 @@ def record_remote_accept_decision(
             kw[key] = d[src]
     if not result.accepted:
         if result.reason == "verify_timeout":
-            kw["timed_out"] = True
-            if isinstance(d.get("command"), str) and d["command"].strip():
-                kw["command"] = d["command"]
-            if not isinstance(d.get("timeout_s"), bool) and isinstance(d.get("timeout_s"), (int, float)):
-                kw["timeout_s"] = float(d["timeout_s"])
-            if not isinstance(d.get("elapsed_s"), bool) and isinstance(d.get("elapsed_s"), (int, float)):
-                kw["elapsed_s"] = float(d["elapsed_s"])
+            cmd = d.get("command")
+            to_val = _finite_float_or_none(d.get("timeout_s"))
+            el_val = _finite_float_or_none(d.get("elapsed_s"))
+            if (
+                _is_strict_int(d.get("verify_commands_run"))
+                and d["verify_commands_run"] >= 1
+                and isinstance(cmd, str)
+                and cmd.strip()
+                and to_val is not None
+                and to_val > 0
+                and el_val is not None
+                and el_val >= 0
+            ):
+                kw["timed_out"] = True
+                kw["command"] = cmd.strip()
+                kw["timeout_s"] = to_val
+                kw["elapsed_s"] = el_val
         return _record_reject(ledger, timestamp=timestamp, status="rejected", **kw)
     scope = d.get("changed_files")
     try:

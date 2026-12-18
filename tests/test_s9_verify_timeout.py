@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from unittest import mock
@@ -24,7 +28,7 @@ from workro.accept import (
     default_runner,
     run_verify_commands,
 )
-from workro.ledger import Ledger, validate_event
+from workro.ledger import Ledger, LedgerError, validate_event
 from tests._helpers_accept_exec import (
     REPO_NAME,
     FakeRunner,
@@ -628,6 +632,158 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
             )
         self.assertTrue(res_r.accepted, res_r.decision)
         self.assertEqual(remote_timeouts, [300.0])
+
+    def test_t3_huge_int_verify_timeout_refused_without_overflow(self) -> None:
+        """Huge JSON integers (e.g. 10**400) are refused with invalid_verify_timeout, never OverflowError."""
+        driver_path = Path(__file__).resolve().parents[1] / "bin" / "workro-run"
+        driver_ns = runpy.run_path(str(driver_path))
+        pin_run_policy = driver_ns["pin_run_policy"]
+
+        for label, huge in (("huge_pos", 10**400), ("huge_neg", -(10**400))):
+            with self.subTest(case=label):
+                val, err = accept.validate_verify_timeout_s(huge)
+                self.assertIsNone(val)
+                self.assertIsNotNone(err)
+
+                cfg_dir = self.tmp / f"pin-cfg-{label}"
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                (cfg_dir / "accept-policy.json").write_text(
+                    json.dumps({"repos": {REPO_NAME: {"repo": REPO_NAME, "verify_timeout_s": huge}}}) + "\n",
+                    encoding="utf-8",
+                )
+                history = Ledger(str(self.tmp / f"pin-state-{label}"))
+                run_dir = self.tmp / f"pin-state-{label}" / "runs" / f"run-{label}"
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as caught:
+                    pin_run_policy(history, run_dir, cfg_dir, REPO_NAME, ["true"])
+                self.assertNotEqual(caught.exception.code, 0)
+                self.assertIn("invalid_verify_timeout", stderr_buf.getvalue())
+
+                for field in ("timeout_s", "elapsed_s"):
+                    with self.assertRaises(LedgerError):
+                        validate_event(
+                            {
+                                "type": "reject",
+                                "timestamp": 1.0,
+                                "reason": "infra_red",
+                                field: huge,
+                            }
+                        )
+
+    def test_t4_remote_guard_pre_verify_budget_expiry_has_no_named_timeout_receipt(self) -> None:
+        """Budget expiry during checkout/prep before verification starts must not name a command or assert timed_out."""
+        root, info, harness, ledger = self._make_remote_guard_fixture(
+            "t4-prep-timeout",
+            policy_doc={
+                "repos": {
+                    "owner/demo-repo": {
+                        "repo": "owner/demo-repo",
+                        "verify_commands": [FAST_CMD],
+                        "verify_timeout_s": 10,
+                    }
+                }
+            },
+        )
+
+        prep_budget_s = 3.0
+        t_start = time.monotonic()
+
+        def slow_checkout_runner(argv, *, cwd=None, env=None, timeout=None):
+            res = exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            if "checkout" in argv and res.returncode == 0:
+                delay = (t_start + prep_budget_s + 0.15) - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            return res
+
+        decision_path = root / "decision.json"
+        res = exec_local.accept_remote_writer(
+            state_dir=str(harness.env.state_dir),
+            config_dir=str(harness.env.config_dir),
+            repo_key="owner/demo-repo",
+            branch=info["branch"],
+            expected_base=info["base"],
+            tip_sha=info["tip"],
+            allowed_files=["app.txt"],
+            verify_commands=[FAST_CMD],
+            timeout_s=prep_budget_s,
+            ledger=ledger,
+            node="run-impl",
+            runner=slow_checkout_runner,
+            decision_path=decision_path,
+        )
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.reason, "verify_timeout")
+        self.assertEqual(res.decision["verify_commands_run"], 0)
+        self.assertNotIn("command", res.decision)
+        self.assertNotIn("timeout_s", res.decision)
+        self.assertNotIn("elapsed_s", res.decision)
+        self.assertEqual(set(res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
+
+        rejects = [ev for ev in ledger.read_events() if ev["type"] == "reject"]
+        self.assertEqual(len(rejects), 1)
+        ev = rejects[0]
+        validate_event(ev)
+        self.assertEqual(ev["reason"], "remote_accept_verify_timeout")
+        self.assertNotIn("timed_out", ev)
+        self.assertNotIn("command", ev)
+        self.assertNotIn("timeout_s", ev)
+        self.assertNotIn("elapsed_s", ev)
+
+        # Also verify guard_remote_snapshot directly when overall budget expires before command 1 starts.
+        seed = root / "seed"
+        git_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(root / "git-home"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        guard_budget_s = 2.0
+        t_guard = time.monotonic()
+
+        def slow_diff_runner(argv, *, cwd=None, env=None, timeout=None):
+            r = default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            if "diff" in argv and f"{info['base']}..{info['tip']}" in argv:
+                delay = (t_guard + guard_budget_s + 0.15) - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            return r
+
+        gres = accept.guard_remote_snapshot(
+            str(seed),
+            base_sha=info["base"],
+            tip_sha=info["tip"],
+            allowed_files=["app.txt"],
+            verify_commands=[FAST_CMD],
+            env=git_env,
+            timeout_s=guard_budget_s,
+            verify_timeout_s=10.0,
+            git_runner=slow_diff_runner,
+        )
+        self.assertFalse(gres.accepted)
+        self.assertEqual(gres.reason, "verify_timeout")
+        self.assertEqual(gres.decision["verify_commands_run"], 0)
+        self.assertNotIn("command", gres.decision)
+        self.assertNotIn("timeout_s", gres.decision)
+        self.assertNotIn("elapsed_s", gres.decision)
+
+        direct_ledger = Ledger(str(root / "direct-state"))
+        rec = accept.record_remote_accept_decision(
+            direct_ledger,
+            node="run-impl",
+            repo="owner/demo-repo",
+            attempt=1,
+            fence=1,
+            result=gres,
+            timestamp=2.0,
+        )
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["reason"], "remote_accept_verify_timeout")
+        self.assertNotIn("timed_out", rec)
+        self.assertNotIn("command", rec)
+        self.assertNotIn("timeout_s", rec)
+        self.assertNotIn("elapsed_s", rec)
 
 
 if __name__ == "__main__":

@@ -405,12 +405,21 @@ def _is_valid_branch_name(val: Any) -> bool:
         return False
     return _BRANCH_BAD_RE.search(stripped) is None
 
+def _finite_float_or_none(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        val = float(raw)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
 def validate_verify_timeout_s(raw: Any) -> Tuple[Optional[float], Optional[str]]:
     """Validate verify_timeout_s: finite positive number <= MAX_VERIFY_TIMEOUT_S; never clamped."""
     if (
         isinstance(raw, bool)
         or not isinstance(raw, (int, float))
-        or not math.isfinite(raw)
+        or (isinstance(raw, float) and not math.isfinite(raw))
         or raw <= 0
         or raw > MAX_VERIFY_TIMEOUT_S
     ):
@@ -420,9 +429,10 @@ def validate_verify_timeout_s(raw: Any) -> Tuple[Optional[float], Optional[str]]
 def _resolve_now_safe(now: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
     if now is None:
         return time.time(), None
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now) or now < 0:
+    val = _finite_float_or_none(now)
+    if val is None or val < 0:
         return None, "now must be a finite non-negative number"
-    return float(now), None
+    return val, None
 
 def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
@@ -454,10 +464,12 @@ def _build_whitelisted_event(
             ev[key] = val
     if _is_strict_bool(timed_out):
         ev["timed_out"] = timed_out
-    if not isinstance(timeout_s, bool) and isinstance(timeout_s, (int, float)) and math.isfinite(timeout_s) and timeout_s > 0:
-        ev["timeout_s"] = float(timeout_s)
-    if not isinstance(elapsed_s, bool) and isinstance(elapsed_s, (int, float)) and math.isfinite(elapsed_s) and elapsed_s >= 0:
-        ev["elapsed_s"] = float(elapsed_s)
+    to_val = _finite_float_or_none(timeout_s)
+    if to_val is not None and to_val > 0:
+        ev["timeout_s"] = to_val
+    el_val = _finite_float_or_none(elapsed_s)
+    if el_val is not None and el_val >= 0:
+        ev["elapsed_s"] = el_val
     if isinstance(routing, Mapping):
         routed: Dict[str, Any] = {}
         for key in ("placement", "agent", "model", "effort", "account", "family"):
