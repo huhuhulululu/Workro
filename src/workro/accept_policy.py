@@ -843,13 +843,26 @@ class ReviewLegCollection:
         self._did = did if isinstance(did, str) else None
 
     def _record_failure(self, reason: Optional[str], did: Optional[str], *, worker_released: bool = False) -> bool:
-        from . import dispatch
+        from . import dispatch, gateway_usage
 
         if not self._is_review or not isinstance(reason, str) or reason not in dispatch._REVIEW_DEAD_REASONS:
             return False
-        dispatch.record_review_leg_failure(
+        receipt = dispatch.record_review_leg_failure(
             self._history, self._nid, reason=reason, attempt=self._attempt,
             dispatch_id=did, worker_released=worker_released,
+        )
+        gateway_usage.record_seat_usage(
+            self._history,
+            node_id=self._nid,
+            attempt=receipt.get("attempt"),
+            fence=receipt.get("fence"),
+            agent=receipt.get("agent") or self._submit.get("agent"),
+            lane=receipt.get("lane") or self._submit.get("lane"),
+            model=receipt.get("model") or self._submit.get("model"),
+            launch_model=receipt.get("launch_model") or self._submit.get("launch_model"),
+            submit_ts=self._submit.get("timestamp"),
+            receipt_ts=receipt.get("timestamp"),
+            config_dir=self._cfg_dir,
         )
         return True
 

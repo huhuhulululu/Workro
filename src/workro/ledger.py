@@ -34,6 +34,7 @@ EVENT_TYPES = frozenset(
         "cancel",
         "release",
         "worker_release",
+        "gateway_usage",
     }
 )
 
@@ -50,6 +51,14 @@ _VERDICT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REVIEW_DISPATCH_KEYS = frozenset({"review_nonce", "receipt_sha", "dispatched_agent_id", "review_verdict_file"})
 _REVIEW_RECEIPT_KEYS = frozenset({"review_verdict", "review_findings"})
 _ROUTE_ONLY_KEYS = frozenset({"group", "paid"})
+# gateway_usage counts are gateway-wide for the requested model in the seat window, not proof for one seat.
+_GATEWAY_USAGE_ONLY_KEYS = frozenset(
+    {"gateway_wide_counts", "gateway_wide_window", "gateway_wide_scope", "gateway_usage_line"}
+)
+_GATEWAY_USAGE_PROVIDER_CLASSES = frozenset({"own", "fallback"})
+_GATEWAY_USAGE_SCOPES = frozenset({"gateway_wide_model_window_not_seat_proof"})
+_GATEWAY_USAGE_LINE_PREFIX = "served by fallback as "
+
 _REROUTE_FIELDS = {
     "review_round": ("pos_int", None),
     "previous_placement": ("str", None),
@@ -203,6 +212,10 @@ _FIELD_SCHEMAS = {
     "rules_digest": ("sha256", None),
     "local_load_before": ("local_load", "sample"),
     "local_load_delta": ("local_load", "delta"),
+    "gateway_wide_counts": ("gateway_wide_counts", None),
+    "gateway_wide_window": ("gateway_wide_window", None),
+    "gateway_wide_scope": ("enum", _GATEWAY_USAGE_SCOPES),
+    "gateway_usage_line": ("gateway_usage_line", None),
 }
 
 ALLOWED_KEYS = frozenset(_FIELD_SCHEMAS.keys())
@@ -359,6 +372,19 @@ def _validate_scalar(key, value, kind, param):
             return
         raise LedgerError(f"field {key!r} must be a finite number >= 0 or ISO string")
 
+    if kind == "gateway_usage_line":
+        if (
+            not isinstance(value, str)
+            or value != value.strip()
+            or not value.startswith(_GATEWAY_USAGE_LINE_PREFIX)
+            or len(value) <= len(_GATEWAY_USAGE_LINE_PREFIX)
+            or any(ch.isspace() for ch in value[len(_GATEWAY_USAGE_LINE_PREFIX):])
+            or has_disallowed_control_or_format_char(value)
+        ):
+            raise LedgerError(f"field {key!r} must be 'served by fallback as <served_model>'")
+        _scan_raw_string(key, value)
+        return
+
     raise LedgerError(f"unknown schema kind {kind!r} for field {key!r}")
 
 
@@ -427,6 +453,49 @@ def _validate_dict_against_schema(obj, schema, *, path_prefix="", require_all=Fa
             wp = v["writer_processes"]
             if wp is not None and (not _is_strict_int(wp) or (param == "sample" and wp < 0)):
                 raise LedgerError(f"field {full!r}.writer_processes must be None or an int")
+        elif kind == "gateway_wide_counts":
+            if not isinstance(v, dict):
+                raise LedgerError(f"field {full!r} must be a dict keyed by provider class")
+            for pclass, by_model in v.items():
+                if not isinstance(pclass, str) or pclass not in _GATEWAY_USAGE_PROVIDER_CLASSES:
+                    raise LedgerError(f"invalid provider class {pclass!r} in field {full!r}")
+                if not isinstance(by_model, dict) or not by_model or len(by_model) > 256:
+                    raise LedgerError(f"field {full}.{pclass!r} must be a non-empty dict of served models")
+                for served_model, by_status in by_model.items():
+                    if (
+                        not isinstance(served_model, str)
+                        or not served_model
+                        or served_model != served_model.strip()
+                        or any(ch.isspace() for ch in served_model)
+                        or has_disallowed_control_or_format_char(served_model)
+                    ):
+                        raise LedgerError(f"invalid served model {served_model!r} in field {full!r}")
+                    _scan_raw_string(f"{full}.{pclass}", served_model)
+                    if not isinstance(by_status, dict) or not by_status or len(by_status) > 64:
+                        raise LedgerError(f"field {full}.{pclass}.{served_model!r} must be a non-empty status count dict")
+                    for status_key, count in by_status.items():
+                        if (
+                            not isinstance(status_key, str)
+                            or not status_key
+                            or status_key != status_key.strip()
+                            or any(ch.isspace() for ch in status_key)
+                            or has_disallowed_control_or_format_char(status_key)
+                        ):
+                            raise LedgerError(f"invalid status key {status_key!r} in field {full!r}")
+                        _scan_raw_string(f"{full}.{pclass}.{served_model}", status_key)
+                        if not _is_strict_int(count) or count < 1:
+                            raise LedgerError(f"count for {full}.{pclass}.{served_model}.{status_key!r} must be an int >= 1")
+        elif kind == "gateway_wide_window":
+            if not isinstance(v, dict) or set(v.keys()) != {"start", "end"}:
+                raise LedgerError(f"field {full!r} must be a dict with exact keys 'start' and 'end'")
+            start_val, end_val = v["start"], v["end"]
+            if (
+                not _is_finite_number(start_val)
+                or not _is_finite_number(end_val)
+                or start_val < 0
+                or end_val < start_val
+            ):
+                raise LedgerError(f"field {full!r} must have finite 0 <= start <= end")
         elif kind == "dict":
             if not isinstance(v, dict) or not v:
                 raise LedgerError(f"field {full!r} must be a non-empty dict")
@@ -453,6 +522,8 @@ def validate_event(event):
     route_extra = _ROUTE_ONLY_KEYS.intersection(event)
     if route_extra and event["type"] != "route":
         raise LedgerError("group and paid are only allowed on route events")
+    if _GATEWAY_USAGE_ONLY_KEYS.intersection(event) and event.get("type") != "gateway_usage":
+        raise LedgerError("gateway_usage fields are only allowed on gateway_usage events")
     if "group" in event and (type(event["group"]) is not str or not event["group"] or event["group"] != event["group"].strip()):
         raise LedgerError("field 'group' must be a non-empty canonical string")
     if "paid" in event and type(event["paid"]) is not bool:

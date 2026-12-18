@@ -136,6 +136,7 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
             "cancel",
             "release",
             "worker_release",
+            "gateway_usage",
         }
         self.assertEqual(EVENT_TYPES, expected)
         with tempfile.TemporaryDirectory() as d:

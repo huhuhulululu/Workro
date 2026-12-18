@@ -20,6 +20,7 @@ from . import plan_check as workro_plan_check
 from . import route as workro_route
 from .bench_report import render_bench_report
 from . import keyallow
+from . import gateway_usage
 from . import readings
 from . import cursor_cloud, orca_remote, remote_dispatch
 from . import vm_adapter
@@ -2030,7 +2031,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 base_branch=args.base_branch, title=args.title, body=args.body, body_file=args.body_file, remote=args.remote, required_checks=args.required_checks,
             )
         if args.command == "status":
-            nodes = {nid: {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")} for nid, st in workro_dispatch.replay_ledger_nodes(events).items()}
+            nodes = {}
+            for nid, st in workro_dispatch.replay_ledger_nodes(events).items():
+                entry = {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")}
+                if (gw_line := gateway_usage.latest_derived_line(events, nid, fence=st.get("fence"))):
+                    entry["gateway_usage"] = gw_line
+                nodes[nid] = entry
             payload = {"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes}
             if args.planes: payload["planes"] = plane_status.plane_counts(events)
             _emit(payload)
