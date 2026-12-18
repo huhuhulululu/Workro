@@ -187,7 +187,10 @@ def _run_task(a, raw_argv, batch):
     plan_src = Path(a.plan_file) if a.plan_file else task_path
     if not plan_src.is_file(): fail(f"plan file missing: {plan_src}")
     plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    from workro.engine_pin import check_start; check_start(ROOT, run_dir, cfg_dir, getattr(a, "engine_pin", None), os.environ, fail)  # noqa: E402
+    from workro.engine_pin import check_start  # noqa: E402
+    engine = check_start(ROOT, run_dir, cfg_dir, getattr(a, "engine_pin", None), os.environ, fail)
+    if __name__ == "__main__" and engine.get("source") == "unenforced":
+        print("workro-run: engine source=unenforced", file=sys.stderr)
     history = ledger.Ledger(sd)
     try:
         policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)

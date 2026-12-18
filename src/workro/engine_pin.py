@@ -3,6 +3,7 @@
 bin/workro-run calls :func:`check_start` once per run, before any dispatch.
 It refuses, each with its own named reason, to start from:
 
+* ``engine_deploy_root_unavailable`` a configured deploy root that cannot be read or traversed;
 * ``engine_release_directory``  the deploy release directory (mutable; a later deploy swaps it mid-run);
 * ``engine_not_git_checkout``   a tree that is not the top of a git checkout;
 * ``engine_checkout_dirty``     a checkout with modified or untracked files;
@@ -11,15 +12,14 @@ It refuses, each with its own named reason, to start from:
 * ``engine_pin_mismatch``       an explicit pin naming a commit other than the tree's;
 * ``engine_pin_invalid``        an explicit pin that is not a full commit sha.
 
-On the first start it writes ``engine.json`` (``commit``, ``root``, ``recorded_at``) in the run's
+On the first start it writes ``engine.json`` (``commit``, ``root``, ``recorded_at``, ``source``) in the run's
 state directory; on resume it refuses with ``engine_resume_commit_changed`` when the tree's commit
 differs from the recorded one.
 
 The deploy root comes from ``WORKRO_DEPLOY_ROOT`` or the ``deploy_root`` key of
-``$WORKRO_CONFIG_DIR/deploy.json``. The checks are enforced when a deploy root is configured, when an
-explicit pin is given, or when the tree itself is shaped like a release directory. A tree with none of
-these (a development or test copy) still gets ``engine.json`` (commit ``null`` when not a checkout) and
-the resume comparison, but no start refusal.
+``$WORKRO_CONFIG_DIR/deploy.json``. Only an explicit root or pin enables checkout enforcement.
+Development and test copies without either record ``source=unenforced`` (commit ``null`` outside a
+checkout). Release directory detection and resume commit comparisons always apply.
 """
 from __future__ import annotations
 
@@ -76,24 +76,35 @@ def _read_regular(path: Path, label: str, reason: str, max_bytes: int = _MAX_SMA
 
 
 def deploy_root(config_dir: str | os.PathLike | None, environ) -> Path | None:
-    raw = (environ.get(DEPLOY_ROOT_ENV) or "").strip()
-    if not raw and config_dir is not None:
+    if DEPLOY_ROOT_ENV in environ:
+        value = environ[DEPLOY_ROOT_ENV]
+    elif config_dir is not None:
         text = _read_regular(Path(config_dir, "deploy.json"), "deploy.json", "engine_deploy_config_invalid")
-        if text is not None:
-            try:
-                doc = json.loads(text)
-            except ValueError:
-                _refuse("engine_deploy_config_invalid", "deploy.json is not valid JSON")
-            if not isinstance(doc, dict):
-                _refuse("engine_deploy_config_invalid", "deploy.json is not a JSON object")
-            value = doc.get("deploy_root")
-            if value is not None and not isinstance(value, str):
-                _refuse("engine_deploy_config_invalid", "deploy.json deploy_root must be a string")
-            raw = (value or "").strip()
-    if not raw:
+        if text is None:
+            return None
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            _refuse("engine_deploy_config_invalid", "deploy.json is not valid JSON")
+        if not isinstance(doc, dict):
+            _refuse("engine_deploy_config_invalid", "deploy.json is not a JSON object")
+        if "deploy_root" not in doc:
+            return None
+        value = doc["deploy_root"]
+    else:
         return None
-    if not os.path.isabs(raw):
+    if not isinstance(value, str):
+        _refuse("engine_deploy_config_invalid", "deploy_root must be a string")
+    raw = value.strip()
+    if not os.path.isabs(raw) or "\0" in raw:
         _refuse("engine_deploy_config_invalid", "deploy root must be an absolute path")
+    try:
+        mode = os.stat(raw).st_mode
+    except OSError as exc:
+        _refuse("engine_deploy_root_unavailable", f"部署根目录无法访问（{exc.strerror}）")
+    if (not stat.S_ISDIR(mode) or not mode & 0o444 or not mode & 0o111
+            or not os.access(raw, os.R_OK | os.X_OK)):
+        _refuse("engine_deploy_root_unavailable", "部署根目录必须是可读取、可进入的目录")
     return Path(os.path.realpath(raw))
 
 
@@ -189,11 +200,12 @@ def _write_record(run_dir: Path, doc: dict) -> bool:
     return True
 
 
-def _check_resume(record: dict, commit: str | None) -> dict:
-    if record.get("commit") != commit:
+def _check_commit(record: dict | None, commit: str | None, pin: str | None) -> None:
+    if record is not None and record.get("commit") != commit:
         _refuse("engine_resume_commit_changed",
                 f"run started from engine commit {record.get('commit')}, current tree is {commit}")
-    return record
+    if pin is not None and pin != commit:
+        _refuse("engine_pin_mismatch", f"--engine-pin {pin} does not name the tree's commit {commit}")
 
 
 def check_start(root, run_dir, config_dir=None, pin: str | None = None, environ=None, fail=None, *, now=None) -> dict:
@@ -223,11 +235,11 @@ def _check_start(root: Path, run_dir: Path, config_dir, pin, environ, now) -> di
         _refuse("engine_not_git_checkout", "engine tree is not the top of a git checkout")
     if enforced and (dirty := tree_dirty(root)):
         _refuse("engine_checkout_dirty", f"engine checkout is dirty: {dirty}")
-    if (record := read_record(run_dir)) is not None:
+    record = read_record(run_dir)
+    _check_commit(record, commit, pin)
+    if record is not None:
         # The recorded commit binds a resumed run; a later deploy may have moved the pointer.
-        return _check_resume(record, commit)
-    if pin is not None and pin != commit:
-        _refuse("engine_pin_mismatch", f"--engine-pin {pin} does not name the tree's commit {commit}")
+        return record
     source = "unenforced"
     if enforced:
         pointer = read_pointer(droot)
@@ -240,5 +252,6 @@ def _check_start(root: Path, run_dir: Path, config_dir, pin, environ, now) -> di
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = {"commit": commit, "root": str(root), "recorded_at": stamp, "source": source}
     if not _write_record(run_dir, doc):
-        return _check_resume(read_record(run_dir) or {}, commit)
+        doc = read_record(run_dir) or {}
+        _check_commit(doc, commit, pin)
     return doc

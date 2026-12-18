@@ -104,11 +104,42 @@ class EngineStartRefusalTests(_TreeBase, unittest.TestCase):
 
     def test_refuses_missing_pointer_without_pin(self):
         self.assertRefused("engine_pointer_missing")
-        # A deploy root named only through deploy.json behaves the same.
+
+    def test_configured_root_also_requires_a_pointer(self):
         cfg = self.tmp / "cfg"
         cfg.mkdir()
         (cfg / "deploy.json").write_text(json.dumps({"deploy_root": str(self.deploy_root)}), encoding="utf-8")
         self.assertRefused("engine_pointer_missing", environ={})
+
+    def test_refuses_missing_deploy_root_even_with_exact_pin(self):
+        env = {"WORKRO_DEPLOY_ROOT": str(self.tmp / "missing")}
+        for pin in (None, self.commit):
+            with self.subTest(pin=pin):
+                self.assertRefused("engine_deploy_root_unavailable", environ=env, pin=pin)
+
+    def test_refuses_unreadable_deploy_root_even_with_matching_pointer(self):
+        _write_pointer(self.deploy_root, self.commit)
+        self.addCleanup(self.deploy_root.chmod, 0o700)
+        self.deploy_root.chmod(0o111)  # The pointer can still be reached by name.
+        self.assertRefused("engine_deploy_root_unavailable")
+
+    def test_refuses_deploy_root_configured_as_a_file(self):
+        cfg = self.tmp / "cfg"
+        cfg.mkdir()
+        path = cfg / "deploy.json"
+        path.write_text(json.dumps({"deploy_root": str(path)}), encoding="utf-8")
+        self.assertRefused("engine_deploy_root_unavailable", environ={})
+
+    def test_empty_environment_setting_is_invalid(self):
+        self.assertRefused("engine_deploy_config_invalid", environ={"WORKRO_DEPLOY_ROOT": " "})
+
+    def test_empty_or_null_config_setting_is_invalid(self):
+        cfg = self.tmp / "cfg"
+        cfg.mkdir()
+        for value in ("", None):
+            with self.subTest(value=value):
+                (cfg / "deploy.json").write_text(json.dumps({"deploy_root": value}), encoding="utf-8")
+                self.assertRefused("engine_deploy_config_invalid", environ={})
 
     def test_missing_pointer_with_exact_pin_starts(self):
         doc = self.start(pin=self.commit.upper())
@@ -116,6 +147,15 @@ class EngineStartRefusalTests(_TreeBase, unittest.TestCase):
 
 
 class EngineRecordTests(_TreeBase, unittest.TestCase):
+    def test_resume_refuses_pin_for_another_commit_on_unchanged_tree(self):
+        _write_pointer(self.deploy_root, self.commit)
+        first = self.start()
+        _write_pointer(self.deploy_root, "c" * 40)
+        with self.assertRaises(EngineStartRefused) as ctx:
+            self.start(pin="c" * 40)
+        self.assertEqual(ctx.exception.reason, "engine_pin_mismatch")
+        self.assertEqual(self.start(pin=self.commit), first)
+
     def test_exact_pin_allows_start_that_differs_from_pointer(self):
         _write_pointer(self.deploy_root, "c" * 40)
         doc = self.start(pin=self.commit)
@@ -131,12 +171,11 @@ class EngineRecordTests(_TreeBase, unittest.TestCase):
         (self.engine / "bin" / "driver.txt").write_text("next engine\n", encoding="utf-8")
         newer = _commit_all(self.engine, "newer")
         _write_pointer(self.deploy_root, newer)  # a later deploy moved the pointer, too
-        with self.assertRaises(EngineStartRefused) as ctx:
-            self.start()
-        self.assertEqual(ctx.exception.reason, "engine_resume_commit_changed")
-        with self.assertRaises(EngineStartRefused) as ctx:
-            self.start(pin=newer)
-        self.assertEqual(ctx.exception.reason, "engine_resume_commit_changed")
+        for pin in (None, newer, self.commit):
+            with self.subTest(pin=pin):
+                with self.assertRaises(EngineStartRefused) as ctx:
+                    self.start(pin=pin)
+                self.assertEqual(ctx.exception.reason, "engine_resume_commit_changed")
         recorded = json.loads((self.run_dir / "engine.json").read_text(encoding="utf-8"))
         self.assertEqual(recorded["commit"], self.commit)
 
@@ -177,7 +216,7 @@ class _EngineDriverBase(_WorkroRunDriverBase):
             "#!/bin/sh\n"
             f"if [ -f '{record}' ]; then seen=1; else seen=0; fi\n"
             f"printf '{{\"engine_json\": %s, \"cmd\": \"%s\"}}\\n' \"$seen\" \"$3\" >> '{self.dispatch_seen}'\n"
-            f"exec '{self.tmp / "bin" / "workro"}' \"$@\"\n", encoding="utf-8")
+            f"exec '{self.stub_bin}/workro' \"$@\"\n", encoding="utf-8")
         stub.chmod(0o755)
 
     def run_engine(self, extra=None):
@@ -190,6 +229,31 @@ class _EngineDriverBase(_WorkroRunDriverBase):
 
 
 class EngineDriverTests(_EngineDriverBase, unittest.TestCase):
+    def test_configured_driver_refuses_missing_pointer_with_repo_only_config(self):
+        (self.cfg_dir / "deploy.json").write_text('{"repo":"example/project"}', encoding="utf-8")
+        proc = self.run_engine()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("engine_pointer_missing", proc.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.state_dir / "runs" / "t1" / "engine.json").exists())
+
+    def test_configured_driver_refuses_non_git_tree_before_recording(self):
+        (self.engine / ".git").rename(self.tmp / "git-metadata")
+        proc = self.run_engine()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("engine_not_git_checkout", proc.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.state_dir / "runs" / "t1" / "engine.json").exists())
+
+    def test_unconfigured_driver_records_and_reports_unenforced_start(self):
+        (self.engine / ".git").rename(self.tmp / "git-metadata")
+        (self.cfg_dir / "deploy.json").write_text('{"repo":"example/project"}', encoding="utf-8")
+        proc = self._run_driver(extra_env={"WORKRO_DEPLOY_ROOT": None})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads((self.state_dir / "runs" / "t1" / "engine.json").read_text(encoding="utf-8"))
+        self.assertEqual((doc["commit"], doc["source"]), (None, "unenforced"))
+        self.assertIn("source=unenforced", proc.stderr)
+
     def test_engine_json_written_before_first_dispatch(self):
         _write_pointer(self.deploy_root, self.engine_commit)
         proc = self.run_engine()
