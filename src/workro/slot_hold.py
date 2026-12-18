@@ -202,8 +202,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 *, batch_route_lock, review_time_left, fmt_cmd, fail, run_json, sh, run_ok, collect_local,
                 pinned_env, publish_review, writer_revision, clock):
     """Bind the driver’s route, dispatch, and collection sequence to one slot owner."""
-    from . import accept, cli, dispatch, exec_local, remote_dispatch, scheduler
-    from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json
+    from . import accept, cli, dispatch, exec_local, remote_dispatch, rework_writer, scheduler
+    from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, write_json
 
     holds = _DriverSlots(history, cfg_dir)
     parse_json = accept.parse_driver_response
@@ -280,9 +280,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             while True:
                 if lock is not None: lock.acquire()
                 try:
-                    if not decision.get("placement"):
-                        decision = run_json([*base, "route", nid, *(["--placement", impl_pl] if impl_pl is not None else []), *(["--codex-rewrite"] if rewrite else [])], env, cfg_dir, f"route {nid}", st_cmd, capacity_wait=capacity_left(), wait_lock=lock).get("decision") or {}
-                    if rewrite and (accept.normalize_family(decision.get("family")) != "openai" or decision.get("agent") != "codex"): raise ReviewNeedsHuman("no stronger writer available")
+                    decision = rework_writer.writer_decision(decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
+                                                            run_json=run_json, capacity_wait=capacity_left, wait_lock=lock)
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
