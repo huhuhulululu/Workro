@@ -14,9 +14,9 @@ import shutil
 import stat
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, vm_adapter
+from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, run_registry, scheduler as _scheduler, vm_adapter
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
 
@@ -536,13 +536,17 @@ def count_inflight_dispatches_by_lane(events: Sequence[Mapping[str, Any]]) -> Di
     return _inflight_totals(events)[2]
 
 
-def count_inflight_dispatches_by_plane(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
-    """Fold placement inflight counts into route plane buckets (cloud, remote, vm, local)."""
+def _fold_placements_to_planes(placement_counts: Mapping[str, int]) -> Dict[str, int]:
     totals: Dict[str, int] = {}
-    for placement, count in count_inflight_dispatches_by_placement(events).items():
+    for placement, count in placement_counts.items():
         plane = route._plane_of(placement)
         totals[plane] = totals.get(plane, 0) + count
     return totals
+
+
+def count_inflight_dispatches_by_plane(events: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Fold placement inflight counts into route plane buckets (cloud, remote, vm, local)."""
+    return _fold_placements_to_planes(count_inflight_dispatches_by_placement(events))
 
 
 def count_inflight_dispatches(
@@ -556,11 +560,34 @@ def count_inflight_dispatches(
     return 0 if target is None else counts.get(target, 0)
 
 
-def _inflight_cap_exceeded(
-    events: Sequence[Mapping[str, Any]], placement: str, total_cap: int, placement_caps: Mapping[str, int],
-    lane: Optional[str] = None, lane_caps: Optional[Mapping[str, int]] = None,
+def _shared_inflight_totals(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    state_dir: Optional[Union[str, Path]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+    exclude_pending_id: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Tuple[int, Dict[str, int], Dict[str, int]]:
+    return run_registry.shared_inflight_totals(
+        events,
+        _inflight_totals,
+        state_dir=state_dir,
+        config_dir=config_dir,
+        exclude_pending_id=exclude_pending_id,
+        now=now,
+    )
+
+
+def _totals_exceed_cap(
+    total: int,
+    counts: Mapping[str, int],
+    lane_counts: Mapping[str, int],
+    placement: str,
+    total_cap: int,
+    placement_caps: Mapping[str, int],
+    lane: Optional[str] = None,
+    lane_caps: Optional[Mapping[str, int]] = None,
 ) -> bool:
-    total, counts, lane_counts = _inflight_totals(events)
     if total >= total_cap: return True
     target = _normalize_event_placement(placement)
     if target is not None:
@@ -575,6 +602,31 @@ def _inflight_cap_exceeded(
             if type(plane_cap) is int and folded >= plane_cap: return True
     if lane is not None and lane_caps is not None and lane_caps.get(lane) is not None and lane_counts.get(lane, 0) >= lane_caps[lane]: return True
     return False
+
+
+def _release_pending_safe(pending_id: Optional[str], config_dir: Optional[Union[str, Path]] = None) -> None:
+    try:
+        run_registry.release_pending(pending_id, config_dir=config_dir)
+    except run_registry.RunRegistryError:
+        pass
+
+
+def _inflight_cap_exceeded(
+    events: Sequence[Mapping[str, Any]], placement: str, total_cap: int, placement_caps: Mapping[str, int],
+    lane: Optional[str] = None, lane_caps: Optional[Mapping[str, int]] = None,
+    *,
+    state_dir: Optional[Union[str, Path]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+    exclude_pending_id: Optional[str] = None,
+    shared: bool = True,
+) -> bool:
+    if shared:
+        total, counts, lane_counts = _shared_inflight_totals(
+            events, state_dir=state_dir, config_dir=config_dir, exclude_pending_id=exclude_pending_id,
+        )
+    else:
+        total, counts, lane_counts = _inflight_totals(events)
+    return _totals_exceed_cap(total, counts, lane_counts, placement, total_cap, placement_caps, lane, lane_caps)
 
 
 def _compose_spec(raw: str, *, node_id: str, task_id: str, attempt_id: int, branch: str) -> str:
@@ -616,14 +668,22 @@ def route_after_dispatch_failures(
     review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
     required_reviewer_families: Optional[int] = None,
     placement_constraint: Optional[str] = None,
+    state_dir: Optional[Union[str, Path]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
     extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
+    try:
+        _, placement_counts, lane_counts = _shared_inflight_totals(
+            events, state_dir=state_dir, config_dir=config_dir,
+        )
+    except run_registry.RunRegistryError as exc:
+        return {"placement": None, "reason": exc.code, "excluded": []}
     result = router(
         node, config, snapshot, now,
-        inflight_by_lane=count_inflight_dispatches_by_lane(events),
-        inflight_by_plane=count_inflight_dispatches_by_plane(events),
+        inflight_by_lane=lane_counts,
+        inflight_by_plane=_fold_placements_to_planes(placement_counts),
         review_excluded_families=review_excluded_families,
         excluded_lanes=excluded,
         required_reviewer_families=required_reviewer_families,
@@ -959,8 +1019,11 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
     total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
     if error:
         return _refuse_dispatch(error)
-    if _inflight_cap_exceeded(events, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
-        return _refuse_dispatch("workro_inflight_cap")
+    try:
+        if _inflight_cap_exceeded(events, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps, state_dir=ledger.state_dir):
+            return _refuse_dispatch("workro_inflight_cap")
+    except run_registry.RunRegistryError as exc:
+        return _refuse_dispatch(exc.code)
     inflight, _ = _resolve_inflight_entries(events)
     if unresolved_write_ahead(events, node["id"]) or any(row["node"] == node["id"] for row in inflight):
         return _refuse_dispatch("prior_attempt_pending_submit")
@@ -1010,14 +1073,37 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
             total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
             if error:
                 return error
-            if _inflight_cap_exceeded(fresh, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
-                return "workro_inflight_cap"
             if error := _vm_accept_egress(ctx, record, lane):
                 return error
-            if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
-                return "stale_fence_at_submit"
-            ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
-            submitted = True
+            vm_ttl_s = max(run_registry.DEFAULT_LIVENESS_TTL_S, float(budget) + 300.0)
+            vm_cfg_dir = policy.resolve_config_dir()
+            try:
+                admitted, vm_pending_id = run_registry.admit_dispatch(
+                    fresh,
+                    _inflight_totals,
+                    lambda t, pl, ln: _totals_exceed_cap(
+                        t, pl, ln, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps
+                    ),
+                    state_dir=ledger.state_dir,
+                    placement=lane_placement,
+                    lane=consumed["lane"],
+                    node_id=node["id"],
+                    attempt=state["attempt"],
+                    fence=state["fence"],
+                    config_dir=vm_cfg_dir,
+                    ttl_s=vm_ttl_s,
+                )
+            except run_registry.RunRegistryError as exc:
+                return exc.code
+            if not admitted:
+                return "workro_inflight_cap"
+            try:
+                if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
+                    return "stale_fence_at_submit"
+                ledger.append(event("submit", state="submitted", status="submitted", sample_ref=task_id))
+                submitted = True
+            finally:
+                _release_pending_safe(vm_pending_id, vm_cfg_dir)
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="workro-vm-accept-") as directory:
@@ -1182,7 +1268,11 @@ def dispatch_node(
     if not raw_spec: return _refuse_dispatch("empty_spec_file")
     inflight_cap, placement_caps, lane_caps, cap_err = _load_all_inflight_caps()
     if cap_err is not None or inflight_cap is None or placement_caps is None or lane_caps is None: return _refuse_dispatch(cap_err or "invalid_config")
-    if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return _refuse_dispatch("workro_inflight_cap")
+    try:
+        if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps, state_dir=ledger.state_dir):
+            return _refuse_dispatch("workro_inflight_cap")
+    except run_registry.RunRegistryError as exc:
+        return _refuse_dispatch(exc.code)
     risk = node.get("risk", "normal")
     allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
     if models_err is not None or allowed_models is None: return _refuse_dispatch(models_err or "invalid_model_config")
@@ -1219,6 +1309,8 @@ def dispatch_node(
         ), allowed_models_by_agent=allowed_models)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
+    pending_id: Optional[str] = None
+
     def _recheck_under_lock() -> Optional[str]:
         _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err: return config_err
@@ -1229,7 +1321,14 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
-        if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return "workro_inflight_cap"
+        try:
+            if _inflight_cap_exceeded(
+                cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps,
+                state_dir=ledger.state_dir, exclude_pending_id=pending_id,
+            ):
+                return "workro_inflight_cap"
+        except run_registry.RunRegistryError as exc:
+            return exc.code
         return None
 
     if target_placement != "local":
@@ -1258,12 +1357,38 @@ def dispatch_node(
         if reason: return _refuse_dispatch(reason)
         if exec_lane in failed_lanes(locked_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         extra: Dict[str, Any] = {}
-        if target_placement == "local":
-            result = exec_local.execute_local(validated, **exec_kwargs)
-        elif claude_cloud_review:
+        receipt_sha = branch_to_review = None
+        if claude_cloud_review:
             receipt_sha, branch_to_review, target_err = _resolve_claude_cloud_review_target(locked_events, ledger.state_dir, validated)
             if target_err or not receipt_sha or not branch_to_review:
                 return _refuse_dispatch(target_err or "missing_remote_writer_revision")
+        run_ttl_s = max(run_registry.DEFAULT_LIVENESS_TTL_S, float(timeout_s) + 300.0) if timeout_s is not None else run_registry.DEFAULT_LIVENESS_TTL_S
+        dispatch_cfg_dir = policy.resolve_config_dir()
+        try:
+            admitted, pending_id = run_registry.admit_dispatch(
+                locked_events,
+                _inflight_totals,
+                lambda t, pl, ln: _totals_exceed_cap(
+                    t, pl, ln, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps
+                ),
+                state_dir=ledger.state_dir,
+                placement=target_placement,
+                lane=exec_lane,
+                node_id=node_id,
+                attempt=initial_attempt,
+                fence=initial_fence,
+                config_dir=dispatch_cfg_dir,
+                ttl_s=run_ttl_s,
+            )
+        except run_registry.RunRegistryError as exc:
+            return _refuse_dispatch(exc.code)
+        if not admitted:
+            return _refuse_dispatch("workro_inflight_cap")
+        locks.callback(_release_pending_safe, pending_id, dispatch_cfg_dir)
+        if target_placement == "local":
+            result = exec_local.execute_local(validated, **exec_kwargs)
+        elif claude_cloud_review:
+            assert receipt_sha is not None and branch_to_review is not None
             rev_res = cursor_cloud.execute_cursor_cloud_review(
                 validated,
                 receipt_sha=receipt_sha,
