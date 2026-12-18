@@ -16,10 +16,13 @@
 #   Then downloads only the artifact merge-gate-record of that run into a fresh temporary
 #   directory (removed on every exit path, including SIGHUP/SIGINT/SIGTERM/SIGQUIT), refuses
 #   (exit 9) if missing, over the size cap, not a single regular file, or empty, re-fetches
-#   origin/main to compute the current merge/batch tree, runs the exact same record checks as
-#   the local <gate-record> form, and enforces the strict 5-line hosted gate format in order
+#   origin/main by explicit refspec and verifies its SHA with GitHub before computing the
+#   current merge/batch tree. Runs the same record checks as the local <gate-record> form
+#   and enforces the strict 5-line hosted gate format in order
 #   (40-hex tree SHA, suite pytest summary, test_workro_run pytest summary, leak=0,
 #   suite_seconds=<int>).
+#   Rechecks GitHub main immediately before the squash. After success, verifies the resulting
+#   squash commit's parent and tree (the first-head tree for a batch), or fails loudly.
 #   Optional trailing arguments list the other heads of the same gated batch that are
 #   not merged yet. Without them, <gate-record> line 1 must equal the tree from
 #   git merge-tree --write-tree origin/main <head-sha>. With them, each listed head is
@@ -64,10 +67,6 @@ if [ "$G" = "--run" ]; then
   else
     shift 3
   fi
-  trap 'trap - HUP; kill -HUP $$' HUP
-  trap 'trap - INT; kill -INT $$' INT
-  trap 'trap - TERM; kill -TERM $$' TERM
-  trap 'trap - QUIT; kill -QUIT $$' QUIT
 else
   if [ -z "$G" ] || [ ! -f "$G" ]; then
     echo "merge-pr: gate record missing"
@@ -85,7 +84,11 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
   exit 9
 fi
 
-GH_HOST="$VERIFIED_GH_HOST" python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
+PYTHON=(python3)
+if [ "$GATE_MODE" = "run" ]; then
+  PYTHON=(exec python3)
+fi
+GH_HOST="$VERIFIED_GH_HOST" "${PYTHON[@]}" -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
 import importlib.util
 import io
 import json
@@ -153,6 +156,8 @@ HOSTED_WORKFLOW_PATHS = (
     f"{HOSTED_WORKFLOW_PATH}@{deploy_gate.BASE_BRANCH}",
     f"{HOSTED_WORKFLOW_PATH}@refs/heads/{deploy_gate.BASE_BRANCH}",
 )
+MAIN_REF = f"refs/heads/{deploy_gate.BASE_BRANCH}"
+ORIGIN_MAIN_REF = f"refs/remotes/origin/{deploy_gate.BASE_BRANCH}"
 
 
 def _remove_tree(path: str) -> None:
@@ -413,10 +418,10 @@ def _merge_tree(ref_a: str, ref_b: str, target_head: str) -> str:
     return tree_sha
 
 
-def _check_heads_not_in_main() -> None:
+def _check_heads_not_in_main(main_sha: str) -> None:
     for candidate in (head, *batch_heads):
         try:
-            anc = deploy_gate.run_git(engine, "merge-base", "--is-ancestor", candidate, "origin/main")
+            anc = deploy_gate.run_git(engine, "merge-base", "--is-ancestor", candidate, main_sha)
         except SystemExit:
             print(f"merge-pr: cannot check ancestry for {candidate}")
             sys.exit(9)
@@ -428,9 +433,9 @@ def _check_heads_not_in_main() -> None:
             sys.exit(9)
 
 
-def _fetch_all_heads() -> None:
+def _fetch_hosted_heads() -> str:
     try:
-        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
+        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}", head)
     except SystemExit:
         _fetch_failed(head)
     if fetch_cp.returncode != 0:
@@ -442,19 +447,46 @@ def _fetch_all_heads() -> None:
             _fetch_failed(other)
         if other_fetch.returncode != 0:
             _fetch_failed(other)
+    try:
+        main_cp = deploy_gate.run_git(engine, "rev-parse", "--verify", f"{ORIGIN_MAIN_REF}^{{commit}}")
+    except SystemExit:
+        _fetch_failed()
+    main_sha = main_cp.stdout.strip()
+    if main_cp.returncode != 0 or not deploy_gate.SHA_RE.fullmatch(main_sha):
+        _fetch_failed()
+    return main_sha.lower()
+
+
+def _github_main_sha(gh_bin: str) -> str:
+    try:
+        ref = deploy_gate.gh_api_json(gh_bin, f"repos/{repo}/git/ref/heads/{deploy_gate.BASE_BRANCH}", head, "main ref")
+    except SystemExit:
+        ref = None
+    if isinstance(ref, dict) and ref.get("ref") == MAIN_REF:
+        obj = ref.get("object")
+        if isinstance(obj, dict) and obj.get("type") == "commit":
+            sha = obj.get("sha")
+            if isinstance(sha, str) and deploy_gate.SHA_RE.fullmatch(sha):
+                return sha.lower()
+    print("merge-pr: cannot verify GitHub main SHA")
+    sys.exit(9)
 
 
 gh_bin = None
+merge_base = "origin/main"
 if gate_mode == "run":
-    _fetch_all_heads()
-    _check_heads_not_in_main()
+    _check_heads_not_in_main(_fetch_hosted_heads())
     gh_bin = shutil.which("gh")
     if not gh_bin:
         print("merge-pr: gh not found")
         sys.exit(9)
     raw_lines = _load_hosted_gate_lines(gh_bin, gate_arg)
-    _fetch_all_heads()
-    _check_heads_not_in_main()
+    merge_base = _fetch_hosted_heads()
+    github_main = _github_main_sha(gh_bin)
+    if merge_base != github_main:
+        print(f"merge-pr: fetched origin/main {merge_base} != GitHub main {github_main}, refusing")
+        sys.exit(9)
+    _check_heads_not_in_main(merge_base)
 else:
     try:
         fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
@@ -463,7 +495,7 @@ else:
     if fetch_cp.returncode != 0:
         _fetch_failed(head)
 
-want = _merge_tree("origin/main", head, head)
+first_tree = want = _merge_tree(merge_base, head, head)
 
 if batch_heads:
     def _batch_commit(tree_sha: str, parent_a: str, parent_b: str) -> str:
@@ -492,7 +524,7 @@ if batch_heads:
             sys.exit(9)
         return commit_sha
 
-    cur_commit = _batch_commit(want, "origin/main", head)
+    cur_commit = _batch_commit(want, merge_base, head)
     for idx, other in enumerate(batch_heads):
         if gate_mode != "run":
             try:
@@ -547,8 +579,9 @@ if gh_bin is None:
         sys.exit(9)
 
 deploy_gate.REPO = repo
+pr_endpoint = f"repos/{repo}/pulls/{pr_num}"
 try:
-    pr = deploy_gate.gh_api_json(gh_bin, f"repos/{repo}/pulls/{pr_num}", head, f"PR #{pr_num}")
+    pr = deploy_gate.gh_api_json(gh_bin, pr_endpoint, head, f"PR #{pr_num}")
 except SystemExit:
     print(f"merge-pr: cannot read PR {pr_num}")
     sys.exit(9)
@@ -630,6 +663,49 @@ if unresolved != 0:
     sys.exit(9)
 
 print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
+
+
+def _read_squash_commit():
+    try:
+        merged_pr = deploy_gate.gh_api_json(gh_bin, pr_endpoint, head, f"merged PR #{pr_num}")
+        if not isinstance(merged_pr, dict) or merged_pr.get("merged") is not True or not deploy_gate.valid_pr_base(merged_pr):
+            return None
+        squash_sha = merged_pr.get("merge_commit_sha")
+        if not isinstance(squash_sha, str) or not deploy_gate.SHA_RE.fullmatch(squash_sha):
+            return None
+        squash = deploy_gate.gh_api_json(gh_bin, f"repos/{repo}/git/commits/{squash_sha}", head, "squash commit")
+    except SystemExit:
+        return None
+    return squash if isinstance(squash, dict) and squash.get("sha") == squash_sha else None
+
+
+if gate_mode == "run":
+    github_main = _github_main_sha(gh_bin)
+    if github_main != merge_base:
+        print(f"merge-pr: main moved before merge ({merge_base} -> {github_main}), refusing")
+        sys.exit(9)
+    sys.stdout.flush()
+    try:
+        merged = subprocess.run(
+            [gh_bin, "pr", "merge", pr_num, "-R", f"{VERIFIED_GH_HOST}/{repo}", "--squash", "--match-head-commit", head],
+            timeout=deploy_gate.GH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
+        sys.exit(9)
+    if merged.returncode != 0:
+        sys.exit(merged.returncode)
+    squash = _read_squash_commit()
+    if squash is None:
+        print(f"merge-pr: cannot verify resulting squash for PR {pr_num}; inspect main and PR merge status")
+        sys.exit(9)
+    parents, tree = squash.get("parents"), squash.get("tree")
+    if (
+        not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], dict)
+        or parents[0].get("sha") != merge_base or not isinstance(tree, dict) or tree.get("sha") != first_tree
+    ):
+        print(f"merge-pr: PR {pr_num} was merged, but squash {squash['sha']} does not match the gated parent/tree; inspect main")
+        sys.exit(9)
 PY
 
 GH_HOST="$VERIFIED_GH_HOST" gh pr merge "$N" -R "$VERIFIED_GH_HOST/$R" --squash --match-head-commit "$H"

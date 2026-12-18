@@ -110,7 +110,7 @@ class OpsScriptsSmokeTests(unittest.TestCase):
         return origin, clone, base_sha, head_sha
 
     def _merge_fixture(self) -> tuple:
-        _, engine, _, head_sha = self._make_origin_and_clone()
+        origin, engine, _, head_sha = self._make_origin_and_clone()
         _git(engine, "fetch", "-q", "origin", "main", head_sha, home=self.home)
         merge_tree = _git(engine, "merge-tree", "--write-tree", "origin/main", head_sha, home=self.home).splitlines()[0]
 
@@ -167,7 +167,9 @@ sys.exit(1)
             WORKRO_OPS_REPO=SYNTH_REPO,
             WORKRO_OPS_ENGINE=str(engine),
             FAKE_GH_CALLS=str(calls_log),
+            FAKE_ORIGIN=str(origin),
             FAKE_PR_HEAD=head_sha,
+            FAKE_REAL_GIT=REAL_GIT,
             FAKE_THREADS_RESOLVED="yes",
         )
         return env, calls_log, head_sha, merge_tree
@@ -779,7 +781,9 @@ sys.exit(1)
             WORKRO_OPS_REPO=SYNTH_REPO,
             WORKRO_OPS_ENGINE=str(engine),
             FAKE_GH_CALLS=str(calls_log),
+            FAKE_ORIGIN=str(origin),
             FAKE_PR_HEAD=head1_sha,
+            FAKE_REAL_GIT=REAL_GIT,
         )
         return env, calls_log, head1_sha, head2_sha, single_tree, batch_tree
 
@@ -1185,16 +1189,62 @@ import sys
 import time
 
 args = sys.argv[1:]
-with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh:
+calls_log = Path(os.environ["FAKE_GH_CALLS"])
+with calls_log.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
 if os.environ.get("FAKE_GH_ENV_LOG"):
     with open(os.environ["FAKE_GH_ENV_LOG"], "a", encoding="utf-8") as fh:
         fh.write(json.dumps({{"argv": args, "gh_host": os.environ.get("GH_HOST")}}) + "\\n")
 
 repo = os.environ["WORKRO_OPS_REPO"]
+origin = Path(os.environ["FAKE_ORIGIN"])
+squash_file = calls_log.with_suffix(".squash.json")
+
+
+def git(path, *argv):
+    git_env = {{
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ["HOME"],
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Workro Test",
+        "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+        "GIT_COMMITTER_NAME": "Workro Test",
+        "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+        "GIT_AUTHOR_DATE": "2026-01-02T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2026-01-02T00:00:00Z",
+    }}
+    return subprocess.check_output(
+        [os.environ["FAKE_REAL_GIT"], "-C", str(path), *argv], env=git_env, text=True,
+    ).strip()
+
+
+def advance_main():
+    seed = Path(os.environ["FAKE_ADVANCE_MAIN_SEED"])
+    git(seed, "checkout", "-q", "main")
+    (seed / "advance.txt").write_text("main moved\\n", encoding="utf-8")
+    git(seed, "add", "advance.txt")
+    git(seed, "commit", "-q", "-m", "advance main")
+    git(seed, "push", "-q", "origin", "main")
+
+
 if args[:2] == ["pr", "merge"]:
+    advance_on_merge = os.environ.get("FAKE_ADVANCE_MAIN_ON") == "merge"
+    wrong_tree = os.environ.get("FAKE_WRONG_SQUASH_TREE") == "yes"
+    if advance_on_merge:
+        advance_main()
+    base = git(origin, "rev-parse", "refs/heads/main")
+    if wrong_tree:
+        tree = git(origin, "rev-parse", base + "^{{tree}}")
+    else:
+        tree = git(origin, "merge-tree", "--write-tree", base, os.environ["FAKE_PR_HEAD"]).splitlines()[0]
+    sha = git(origin, "commit-tree", tree, "-p", base, "-m", "fake squash")
+    squash_file.write_text(json.dumps({{"sha": sha, "tree": {{"sha": tree}}, "parents": [{{"sha": base}}]}}), encoding="utf-8")
+    if advance_on_merge or wrong_tree:
+        git(origin, "update-ref", "refs/heads/main", sha, base)
     sys.exit(0)
 if args[:2] == ["api", "graphql"]:
+    if os.environ.get("FAKE_ADVANCE_MAIN_ON") == "reviews":
+        advance_main()
     print(json.dumps({{
         "data": {{
             "repository": {{
@@ -1209,13 +1259,24 @@ if args[:2] == ["api", "graphql"]:
     }}))
     sys.exit(0)
 if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/pulls/42":
+    merged = any(json.loads(line)[:2] == ["pr", "merge"] for line in calls_log.read_text(encoding="utf-8").splitlines())
     print(json.dumps({{
         "number": 42,
-        "state": "open",
-        "merged": False,
+        "state": "closed" if merged else "open",
+        "merged": merged,
+        "merge_commit_sha": json.loads(squash_file.read_text(encoding="utf-8"))["sha"] if merged else None,
         "base": {{"ref": "main", "repo": {{"full_name": repo}}}},
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
     }}))
+    sys.exit(0)
+if args[:1] == ["api"] and args[1].startswith(f"repos/{{repo}}/git/commits/"):
+    squash = json.loads(squash_file.read_text(encoding="utf-8"))
+    if args[1].endswith("/" + squash["sha"]):
+        print(json.dumps(squash))
+        sys.exit(0)
+if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/git/ref/heads/main":
+    sha = os.environ.get("FAKE_GITHUB_MAIN_SHA") or git(origin, "rev-parse", "refs/heads/main")
+    print(json.dumps({{"ref": "refs/heads/main", "object": {{"type": "commit", "sha": sha}}}}))
     sys.exit(0)
 if args[:1] == ["api"] and args[1].startswith(f"repos/{{repo}}/actions/runs/"):
     print(os.environ["FAKE_RUN_JSON"])
@@ -1239,25 +1300,8 @@ if args[:2] == ["run", "download"]:
     if name != "merge-gate-record" or dest is None:
         sys.stderr.write("unexpected download args: " + repr(args) + "\\n")
         sys.exit(1)
-    if os.environ.get("FAKE_ADVANCE_MAIN_SEED"):
-        seed = Path(os.environ["FAKE_ADVANCE_MAIN_SEED"])
-        git_bin = os.environ["FAKE_REAL_GIT"]
-        git_env = {{
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": os.environ["HOME"],
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "Workro Test",
-            "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-            "GIT_COMMITTER_NAME": "Workro Test",
-            "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-            "GIT_AUTHOR_DATE": "2026-01-02T00:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-01-02T00:00:00Z",
-        }}
-        subprocess.run([git_bin, "-C", str(seed), "checkout", "-q", "main"], env=git_env, check=True)
-        (seed / "advance.txt").write_text("main moved during download\\n", encoding="utf-8")
-        subprocess.run([git_bin, "-C", str(seed), "add", "-A"], env=git_env, check=True)
-        subprocess.run([git_bin, "-C", str(seed), "commit", "-q", "-m", "advance main"], env=git_env, check=True)
-        subprocess.run([git_bin, "-C", str(seed), "push", "-q", "origin", "main"], env=git_env, check=True)
+    if os.environ.get("FAKE_ADVANCE_MAIN_SEED") and os.environ.get("FAKE_ADVANCE_MAIN_ON", "download") == "download":
+        advance_main()
     mode = os.environ.get("FAKE_ARTIFACT_MODE", "single")
     body_file = os.environ.get("FAKE_ARTIFACT_BODY_FILE")
     if body_file:
@@ -1658,7 +1702,7 @@ sys.exit(1)
                 created = list(tmp_dir.iterdir())
                 self.assertEqual(len(created), 1, created)
                 self.assertTrue(created[0].name.startswith("workro-merge-pr-"), created)
-                os.killpg(proc.pid, signal.SIGHUP)
+                proc.send_signal(signal.SIGHUP)
                 proc.communicate(timeout=5)
             finally:
                 if proc.poll() is None:
@@ -1818,6 +1862,136 @@ sys.exit(1)
                 self.assertEqual(res.returncode, 9, res.stdout + res.stderr)
                 self.assertEqual(calls_log.read_text(encoding="utf-8"), "")
                 self.assertEqual(list(tmp_dir.iterdir()), [])
+
+    def test_s1_merge_pr_hosted_run_fetches_main_despite_narrow_refspec(self) -> None:
+        env, calls_log, head_sha, initial_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        engine = Path(env["WORKRO_OPS_ENGINE"])
+        seed = self.root / "seed"
+        origin = Path(env["FAKE_ORIGIN"])
+        tracking_ref = "refs/remotes/origin/main"
+        initial_main = _git(engine, "rev-parse", tracking_ref, home=self.home)
+        _git(
+            engine, "config", "remote.origin.fetch", "+refs/heads/workro/*:refs/remotes/origin/workro/*",
+            home=self.home,
+        )
+        _git(seed, "checkout", "-q", "main", home=self.home)
+        (seed / "advance.txt").write_text("main moved\n", encoding="utf-8")
+        _git(seed, "add", "advance.txt", home=self.home)
+        _git(seed, "commit", "-q", "-m", "advance main", home=self.home)
+        _git(seed, "push", "-q", "origin", "main", home=self.home)
+        advanced_main = _git(origin, "rev-parse", "refs/heads/main", home=self.home)
+        self.assertNotEqual(initial_main, advanced_main)
+        self.assertEqual(_git(engine, "rev-parse", tracking_ref, home=self.home), initial_main)
+
+        result = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(env, FAKE_RUN_JSON=self._hosted_run_payload(), FAKE_ARTIFACT_BODY=self._valid_gate_body(initial_tree)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn("!= merge result", result.stdout)
+        self.assertEqual(_git(engine, "rev-parse", tracking_ref, home=self.home), advanced_main)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(["api", f"repos/{SYNTH_REPO}/git/ref/heads/main", "--hostname", "github.com"], calls)
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
+
+    def test_s1_merge_pr_hosted_run_refuses_git_github_main_mismatch(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+
+        result = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(
+                env,
+                FAKE_RUN_JSON=self._hosted_run_payload(),
+                FAKE_ARTIFACT_BODY=self._valid_gate_body(merge_tree),
+                FAKE_GITHUB_MAIN_SHA=head_sha,
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn("fetched origin/main", result.stdout)
+        self.assertIn("GitHub main", result.stdout)
+        self.assertNotIn("gate record ok", result.stdout)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
+
+    def test_s2_merge_pr_hosted_run_refuses_main_advance_after_gate_check(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        origin = Path(env["FAKE_ORIGIN"])
+        initial_main = _git(origin, "rev-parse", "refs/heads/main", home=self.home)
+
+        result = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(
+                env,
+                FAKE_RUN_JSON=self._hosted_run_payload(),
+                FAKE_ARTIFACT_BODY=self._valid_gate_body(merge_tree),
+                FAKE_ADVANCE_MAIN_SEED=str(self.root / "seed"),
+                FAKE_ADVANCE_MAIN_ON="reviews",
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(_git(origin, "rev-parse", "refs/heads/main", home=self.home), initial_main)
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn(f"gate record ok for tree {merge_tree}", result.stdout)
+        self.assertIn("main moved before merge", result.stdout)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
+
+    def test_s2_merge_pr_hosted_run_reports_main_advance_during_squash(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        origin = Path(env["FAKE_ORIGIN"])
+
+        result = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(
+                env,
+                FAKE_RUN_JSON=self._hosted_run_payload(),
+                FAKE_ARTIFACT_BODY=self._valid_gate_body(merge_tree),
+                FAKE_ADVANCE_MAIN_SEED=str(self.root / "seed"),
+                FAKE_ADVANCE_MAIN_ON="merge",
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn("was merged, but squash", result.stdout)
+        self.assertIn("inspect main", result.stdout)
+        main_tree = _git(origin, "rev-parse", "refs/heads/main^{tree}", home=self.home)
+        self.assertNotEqual(main_tree, merge_tree)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum(call[:2] == ["pr", "merge"] for call in calls), 1, calls)
+
+    def test_s2_merge_pr_hosted_run_checks_squash_tree_even_with_correct_parent(self) -> None:
+        env, calls_log, head_sha, merge_tree = self._merge_fixture()
+        self._install_hosted_fake_gh()
+        origin = Path(env["FAKE_ORIGIN"])
+        initial_main = _git(origin, "rev-parse", "refs/heads/main", home=self.home)
+
+        result = subprocess.run(
+            ["bash", str(MERGE_PR), "42", head_sha, "--run", "7001"],
+            env=dict(
+                env,
+                FAKE_RUN_JSON=self._hosted_run_payload(),
+                FAKE_ARTIFACT_BODY=self._valid_gate_body(merge_tree),
+                FAKE_WRONG_SQUASH_TREE="yes",
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn("was merged, but squash", result.stdout)
+        self.assertEqual(_git(origin, "rev-parse", "refs/heads/main^", home=self.home), initial_main)
+        self.assertNotEqual(_git(origin, "rev-parse", "refs/heads/main^{tree}", home=self.home), merge_tree)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum(call[:2] == ["pr", "merge"] for call in calls), 1, calls)
 
 
 if __name__ == "__main__":
