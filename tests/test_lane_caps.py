@@ -99,6 +99,7 @@ def _make_route_inputs(lanes: list, *, limits: Optional[dict] = None, accounts: 
     ]
     snapshot = {
         "taken_at": _NOW,
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": _NOW, "reason": None},
         "accounts": eff_accounts,
         "key_allow": [],
         "local": {"active_workers": 0, "external_procs": 2, "state": "enough"},

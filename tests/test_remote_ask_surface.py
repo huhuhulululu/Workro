@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_cli_run import SSH_STUB
 from tests.cli_harness import CliFlowMixin
 from tests.synthetic_shapes import macos_home_path, mail_address, tailnet_host, tilde_home_path
 from workro import exec_local, orca_probe, remote_dispatch
@@ -44,10 +45,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.ssh_bin = self.root_real / "fake_ssh_bin"
         self.ssh_bin.mkdir(exist_ok=True)
         fake_ssh = self.ssh_bin / "ssh"
-        fake_ssh.write_text(
-            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
-            encoding="utf-8",
-        )
+        fake_ssh.write_text(SSH_STUB, encoding="utf-8")
         fake_ssh.chmod(0o700)
         path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
         path_patch.start()

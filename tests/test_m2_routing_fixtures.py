@@ -222,6 +222,8 @@ class _IsolatedM2FixtureMixin(CliFlowMixin):
 
     def _route_with_snapshot(self, node_id: str, *extra_args: str, snapshot=None):
         snap = self.fresh_snapshot() if snapshot is None else snapshot
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
         with patch("workro.cli.readings.snapshot", return_value=snap):
             return self.invoke("route", node_id, *extra_args)
 

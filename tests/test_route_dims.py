@@ -157,6 +157,7 @@ def _build_fixture(ratings=None, lanes=None, accounts=None, local_only=False, st
     }
     snapshot = {
         "taken_at": NOW,
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": NOW, "reason": None},
         "accounts": accounts,
         "key_allow": [],
         "local": {"state": "enough"},

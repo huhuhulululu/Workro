@@ -131,6 +131,8 @@ class RouteBoundaryTest(unittest.TestCase):
     def setUp(self):
         from tests.test_replay import fixture
         self.x = fixture("R1")
+        self.x["snapshot"]["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                                             "taken_at": self.x["now"], "reason": None}
 
     def run_route(self):
         return route(self.x["node"], self.x["config"], self.x["snapshot"], self.x["now"])
@@ -3181,6 +3183,8 @@ class RunPlacementConstraintTests(unittest.TestCase):
             },
             "snapshot": {
                 "taken_at": "2026-12-10T00:04:00Z",
+                "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                                "taken_at": "2026-12-10T00:04:00Z", "reason": None},
                 "local": {"state": "enough", "external_procs": 0},
                 "accounts": [
                     {"lane": "codex", "account": "acct-o1", "family": "openai", "group": "openai", "paid": False, "state": "enough", "windows": {"5h": 80, "7d": 80}},
@@ -3423,6 +3427,8 @@ class UnconstrainedRemoteACandidateTests(unittest.TestCase):
             },
             "snapshot": {
                 "taken_at": "2026-12-11T00:04:00Z",
+                "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                                "taken_at": "2026-12-11T00:04:00Z", "reason": None},
                 "local": {"state": "enough", "external_procs": 0},
                 "accounts": [
                     {"lane": "grok", "account": "acct-g", "family": "xai", "group": "xai", "paid": False, "state": "enough", "windows": {"7d": 80}},
@@ -3540,6 +3546,7 @@ def _spread_env(lanes, accounts, lane_caps=None):
     }
     snapshot = {
         "taken_at": _SPREAD_NOW, "accounts": accounts, "key_allow": [],
+        "remote_load": {"host": "remote-a", "state": "ok", "load_1m": 0.5, "taken_at": _SPREAD_NOW, "reason": None},
         "local": {"active_workers": 0, "external_procs": 0, "state": "enough"},
     }
     return node, config, snapshot

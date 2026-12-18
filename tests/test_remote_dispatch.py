@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_cli_run import SSH_STUB
 from tests.cli_harness import CliFlowMixin
 from tests.synthetic_shapes import (
     linux_home_path,
@@ -77,6 +78,12 @@ _DEFAULT_WORKTREE = object()
 
 
 class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
+    def fresh_snapshot(self):
+        snap = super().fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
+        return snap
+
     def setUp(self) -> None:
         super().setUp()
         self.fake_log = self.root / "fake_calls.log"
@@ -225,6 +232,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         if rd:
             local_exec["remote_dispatch"] = rd
         self.write_operator_configs(lanes=lanes_doc, local_exec=local_exec)
+        limits_path = self.config_dir / "limits.json"
+        limits = json.loads(limits_path.read_text(encoding="utf-8"))
+        limits["placement_exec_host"] = {"value": {
+            "remote-a": "remote-a", "agy_cloud": "remote-a", "legacy_remote": "fixture-off-host",
+        }}
+        limits_path.write_text(json.dumps(limits), encoding="utf-8")
         write_repo_policy(self.config_dir, self.REPO)
 
     def _prepare_remote_routed_node(
@@ -3612,6 +3625,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
 class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
     """Tests for remote-a Codex/Grok dispatch, poll, collect, and release via Orca CLI."""
 
+    def fresh_snapshot(self):
+        snap = super().fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
+        return snap
+
     def setUp(self) -> None:
         super().setUp()
         self.bare_remote = self.root / "remote-origin.git"
@@ -5575,6 +5594,8 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         le_doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
         le_doc["entries"]["orca_cmd"] = str(fake_orca)
         le_doc["entries"]["git_cmd"] = git_bin
+        le_doc.setdefault("remote_dispatch", {"script": str(FAKE_SCRIPT), "host": "fixture-ssh", "where": "cloud"})
+        write_executable(stub_bin / "ssh", SSH_STUB)
         (self.config_dir / "local-exec.json").write_text(json.dumps(le_doc), encoding="utf-8")
         limits_doc = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
         limits_doc["external_procs"] = {"value": 9999, "source": "default-unsourced"}
@@ -6789,6 +6810,12 @@ class AgyCloudPermissionAndStallTests(CliFlowMixin, unittest.TestCase):
     _configure_remote_env = RemoteDispatchAdapterTests._configure_remote_env
     _prepare_remote_routed_node = RemoteDispatchAdapterTests._prepare_remote_routed_node
     _execution_from_dispatch_row = RemoteDispatchAdapterTests._execution_from_dispatch_row
+
+    def fresh_snapshot(self):
+        snap = super().fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
+        return snap
 
     def setUp(self) -> None:
         super().setUp()
