@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+import venv
 
 
 REPO_ROOT = Path(os.path.realpath(Path(__file__).resolve().parent.parent))
@@ -105,6 +109,319 @@ sys.exit(99)
     _write_executable(bin_dir / name, stub)
 
 
+_CI_PYTEST_STEP_MARKER = "      - name: Run pytest suite (fail on skip)\n"
+
+
+def _extract_ci_pytest_step(workflow_text: str) -> str:
+    if workflow_text.count(_CI_PYTEST_STEP_MARKER) != 1:
+        raise AssertionError("expected exactly one 'Run pytest suite (fail on skip)' step in ci.yml")
+    after_step = workflow_text.split(_CI_PYTEST_STEP_MARKER, 1)[1]
+    run_marker = "        run: |\n"
+    if run_marker not in after_step:
+        raise AssertionError("ci.yml pytest step missing 'run: |' block")
+    lines = after_step.split(run_marker, 1)[1].splitlines()
+    block: list[str] = []
+    for line in lines:
+        if line.strip() and not line.startswith("          "):
+            break
+        block.append(line)
+    return textwrap.dedent("\n".join(block)) + "\n"
+
+
+def _capture_ci_full_suite_pytest_calls(tmp_root: Path, real_python: str) -> list[list[str]]:
+    ci_run = _extract_ci_pytest_step(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    ci_home = tmp_root / "ci-home"
+    ci_tmp = tmp_root / "ci-tmp"
+    ci_home.mkdir(exist_ok=True)
+    ci_tmp.mkdir(exist_ok=True)
+    calls_log = tmp_root / "ci-pytest-calls.jsonl"
+    if calls_log.exists():
+        calls_log.unlink()
+
+    shim = textwrap.dedent("""
+        python() {
+            if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pytest" ]; then
+                "$TEST_PYTHON" -I -B - "$TEST_CI_CALLS_LOG" "$@" <<'REC'
+import json, sys
+from pathlib import Path
+log_path = Path(sys.argv[1])
+argv = sys.argv[2:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+junit = None
+for arg in argv:
+    if arg.startswith("--junitxml="):
+        junit = arg.split("=", 1)[1]
+if junit:
+    Path(junit).write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites><testsuite tests="1">'
+        '<testcase classname="tests.test_sample" name="test_ok"/>'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+REC
+                return 0
+            fi
+            "$TEST_PYTHON" -I -B "$@"
+        }
+    """)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(ci_home),
+        "TMPDIR": str(ci_tmp),
+        "GITHUB_EVENT_NAME": "push",
+        "RUNNER_OS": "Linux",
+        "PYTHONPATH": "src",
+        "TEST_PYTHON": real_python,
+        "TEST_CI_CALLS_LOG": str(calls_log),
+    }
+    proc = subprocess.run(
+        ["bash", "-c", shim + "\n" + ci_run],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"ci.yml full-suite step stub run failed: {proc.stdout}\n{proc.stderr}")
+    return [
+        json.loads(line)
+        for line in calls_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _extract_pytest_selection_args(argv: list[str]) -> list[str]:
+    if len(argv) < 2 or argv[0] != "-m" or argv[1] != "pytest":
+        raise AssertionError(f"not a pytest invocation: {argv!r}")
+    selection: list[str] = []
+    i = 2
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-q", "--quiet", "-v", "--verbose"):
+            i += 1
+        elif arg in ("-n", "--dist", "--junitxml", "--durations"):
+            if i + 1 >= len(argv):
+                raise AssertionError(f"missing value for pytest flag {arg!r} in {argv!r}")
+            i += 2
+        elif arg.startswith(("-n", "--dist=", "--junitxml=", "--durations=")):
+            i += 1
+        elif arg in ("--ignore", "--ignore-glob", "--deselect", "-k", "-m"):
+            if i + 1 >= len(argv):
+                raise AssertionError(f"missing value for selection flag {arg!r} in {argv!r}")
+            selection.extend((arg, argv[i + 1]))
+            i += 2
+        elif arg.startswith(("--ignore=", "--ignore-glob=", "--deselect=")):
+            selection.append(arg)
+            i += 1
+        elif arg.startswith("-"):
+            raise AssertionError(f"unrecognized pytest flag in suite selection parity check: {arg!r}")
+        else:
+            selection.append(arg)
+            i += 1
+    return selection
+
+
+def _is_separate_serial_workro_run_pass(pytest_calls: list[list[str]]) -> bool:
+    for argv in pytest_calls:
+        has_xdist = any(
+            a == "-n" or (a.startswith("-n") and len(a) > 2)
+            for a in argv[2:]
+        )
+        for idx, arg in enumerate(argv[2:], start=2):
+            if arg == "--ignore=tests/test_workro_run.py":
+                return True
+            if arg == "--ignore" and idx + 1 < len(argv) and argv[idx + 1] == "tests/test_workro_run.py":
+                return True
+            if not has_xdist and (arg == "tests/test_workro_run.py" or arg.startswith("tests/test_workro_run.py::")):
+                return True
+    return False
+
+
+def _active_python_executable() -> str:
+    """Return the active interpreter path without dereferencing venv symlinks."""
+    return os.path.abspath(sys.executable)
+
+
+def _collect_node_ids_via_pytest(
+    calls: list[list[str]],
+    python_exe: str | None = None,
+    *,
+    tmp_root: Path | None = None,
+) -> list[str]:
+    interpreter = python_exe if python_exe is not None else _active_python_executable()
+    env = dict(os.environ)
+    src_dir = str(REPO_ROOT / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    if existing_pp:
+        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+        if src_dir not in pp_parts:
+            env["PYTHONPATH"] = os.pathsep.join([src_dir, *pp_parts])
+    else:
+        env["PYTHONPATH"] = src_dir
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for var in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_CURRENT_TEST",
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_XDIST_WORKER_COUNT",
+        "PYTEST_XDIST_TESTRUNUID",
+        "__PYVENV_LAUNCHER__",
+    ):
+        env.pop(var, None)
+    cache_args: list[str] = []
+    if tmp_root is not None:
+        cache_args = ["-o", f"cache_dir={tmp_root / 'pytest-cache'}"]
+    collected: list[str] = []
+    for argv in calls:
+        selection = _extract_pytest_selection_args(argv)
+        proc = subprocess.run(
+            [interpreter, "-B", "-m", "pytest", *cache_args, "--collect-only", "-q", *selection],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"pytest --collect-only failed for {selection!r}: {proc.stdout}\n{proc.stderr}"
+            )
+        call_ids: list[str] = []
+        for line in proc.stdout.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                if call_ids:
+                    break
+                continue
+            if "::" in stripped:
+                call_ids.append(stripped)
+        collected.extend(call_ids)
+    return collected
+
+
+def _normalize_repo_rel(path_str: str) -> str:
+    return Path(path_str).as_posix().lstrip("./")
+
+
+def _load_unittest_file_node_ids(rel_path: str, cache: dict[str, list[str]]) -> list[str]:
+    if rel_path in cache:
+        return cache[rel_path]
+    module_name = rel_path[:-3].replace("/", ".")
+    if str(REPO_ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "src"))
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    suite = unittest.defaultTestLoader.loadTestsFromName(module_name)
+    node_ids: list[str] = []
+
+    def _walk(item: unittest.TestSuite | unittest.TestCase) -> None:
+        if isinstance(item, unittest.TestSuite):
+            for child in item:
+                _walk(child)
+        else:
+            node_ids.append(f"{rel_path}::{item.__class__.__name__}::{item._testMethodName}")
+
+    _walk(suite)
+    cache[rel_path] = node_ids
+    return node_ids
+
+
+def _collect_node_ids_via_unittest(calls: list[list[str]]) -> list[str]:
+    file_cache: dict[str, list[str]] = {}
+    collected: list[str] = []
+    for argv in calls:
+        selection = _extract_pytest_selection_args(argv)
+        ignores: list[str] = []
+        ignore_globs: list[str] = []
+        deselects: list[str] = []
+        targets: list[str] = []
+        i = 0
+        while i < len(selection):
+            arg = selection[i]
+            if arg == "--ignore":
+                ignores.append(_normalize_repo_rel(selection[i + 1]))
+                i += 2
+            elif arg.startswith("--ignore="):
+                ignores.append(_normalize_repo_rel(arg.split("=", 1)[1]))
+                i += 1
+            elif arg == "--ignore-glob":
+                ignore_globs.append(selection[i + 1])
+                i += 2
+            elif arg.startswith("--ignore-glob="):
+                ignore_globs.append(arg.split("=", 1)[1])
+                i += 1
+            elif arg == "--deselect":
+                deselects.append(selection[i + 1])
+                i += 2
+            elif arg.startswith("--deselect="):
+                deselects.append(arg.split("=", 1)[1])
+                i += 1
+            elif arg in ("-k", "-m"):
+                raise AssertionError(f"unsupported filter flag without pytest installed: {arg!r}")
+            else:
+                targets.append(arg)
+                i += 1
+        if not targets:
+            targets = ["tests"]
+
+        def _is_ignored(rel: str) -> bool:
+            for ign in ignores:
+                if rel == ign or rel.startswith(ign.rstrip("/") + "/"):
+                    return True
+            for pat in ignore_globs:
+                if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(Path(rel).name, pat):
+                    return True
+            return False
+
+        def _is_deselected(nid: str) -> bool:
+            for ds in deselects:
+                if nid == ds or nid.startswith(ds + "::"):
+                    return True
+            return False
+
+        for target in targets:
+            if "::" in target:
+                file_part, suffix = target.split("::", 1)
+                rel = _normalize_repo_rel(file_part)
+                if _is_ignored(rel):
+                    continue
+                prefix = f"{rel}::{suffix}"
+                for nid in _load_unittest_file_node_ids(rel, file_cache):
+                    if (nid == prefix or nid.startswith(prefix + "::")) and not _is_deselected(nid):
+                        collected.append(nid)
+                continue
+            rel_target = _normalize_repo_rel(target)
+            abs_target = REPO_ROOT / rel_target
+            if abs_target.is_dir():
+                files = sorted(
+                    p.relative_to(REPO_ROOT).as_posix()
+                    for p in abs_target.rglob("test_*.py")
+                )
+            elif abs_target.is_file():
+                files = [rel_target]
+            else:
+                raise AssertionError(f"test target does not exist: {target!r}")
+            for rel in files:
+                if _is_ignored(rel):
+                    continue
+                for nid in _load_unittest_file_node_ids(rel, file_cache):
+                    if not _is_deselected(nid):
+                        collected.append(nid)
+    return collected
+
+
+def _collect_node_ids(
+    calls: list[list[str]],
+    python_exe: str | None = None,
+    *,
+    tmp_root: Path | None = None,
+) -> list[str]:
+    if importlib.util.find_spec("pytest") is not None:
+        return _collect_node_ids_via_pytest(calls, python_exe, tmp_root=tmp_root)
+    return _collect_node_ids_via_unittest(calls)
+
+
 class RunFullSuiteTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -119,6 +436,7 @@ class RunFullSuiteTests(unittest.TestCase):
         self.log_path = self.tmp_root / "invocations.jsonl"
         self.cfg_path = self.tmp_root / "stub-cfg.json"
         self.real_python = os.path.realpath(sys.executable)
+        self.active_python = _active_python_executable()
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -182,9 +500,9 @@ class RunFullSuiteTests(unittest.TestCase):
     def test_happy_path_argv_env_cwd_timings_and_cleanup(self) -> None:
         proc, records = self._run_script(extra_env={"WORKRO_SUITE_JOBS": "4"})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(len(records), 4)
+        self.assertEqual(len(records), 3)
 
-        parallel, serial, junit_check, leak_scan = records
+        parallel, junit_check, leak_scan = records
 
         # Every phase executes from physical REPO_ROOT with PYTHONPATH=src
         for rec in records:
@@ -193,7 +511,7 @@ class RunFullSuiteTests(unittest.TestCase):
             self.assertEqual(rec["unbuffered"], "1")
             self.assertEqual(rec["dont_write_bytecode"], "1")
 
-        # Phase 1: parallel pytest
+        # Phase 1: single parallel pytest pass covering all of tests (including test_workro_run.py)
         self.assertEqual(parallel["bin"], "python")
         self.assertEqual(
             parallel["argv"][:-1],
@@ -203,40 +521,31 @@ class RunFullSuiteTests(unittest.TestCase):
                 "-n",
                 "4",
                 "--dist",
-                "loadfile",
+                "loadscope",
                 "-q",
                 "tests",
-                "--ignore=tests/test_workro_run.py",
             ],
         )
+        self.assertNotIn("--ignore=tests/test_workro_run.py", parallel["argv"])
         self.assertTrue(parallel["argv"][-1].startswith("--junitxml="))
-        parallel_xml = parallel["argv"][-1].split("=", 1)[1]
-        self.assertTrue(parallel_xml.endswith("/parallel.xml"))
+        junit_xml = parallel["argv"][-1].split("=", 1)[1]
+        self.assertTrue(junit_xml.endswith("/full-suite.xml"))
 
-        # Phase 2: serial pytest
-        self.assertEqual(serial["bin"], "python")
-        self.assertEqual(
-            serial["argv"][:-1],
-            ["-m", "pytest", "-q", "tests/test_workro_run.py"],
-        )
-        self.assertTrue(serial["argv"][-1].startswith("--junitxml="))
-        serial_xml = serial["argv"][-1].split("=", 1)[1]
-        self.assertTrue(serial_xml.endswith("/serial.xml"))
-
-        # Phase 3: junit skip check runs via python3 -I -B - <parallel.xml> <serial.xml>
+        # Phase 2: junit skip check runs via python3 -I -B - <full-suite.xml>
         self.assertEqual(junit_check["bin"], "python3")
-        self.assertEqual(junit_check["argv"], ["-I", "-B", "-", parallel_xml, serial_xml])
+        self.assertEqual(junit_check["argv"], ["-I", "-B", "-", junit_xml])
 
-        # Phase 4: leak scan runs via python3 -I -B scripts/leak_scan.py
+        # Phase 3: leak scan runs via python3 -I -B scripts/leak_scan.py
         self.assertEqual(leak_scan["bin"], "python3")
         self.assertEqual(leak_scan["argv"], ["-I", "-B", "scripts/leak_scan.py"])
 
-        # Per-phase elapsed seconds printed
-        for phase in ("parallel_pytest", "serial_pytest", "junit_skip_check", "leak_scan", "total"):
+        # Per-phase elapsed seconds printed; no separate serial_pytest pass
+        for phase in ("parallel_pytest", "junit_skip_check", "leak_scan", "total"):
             self.assertRegex(
                 proc.stdout,
                 rf"\[run-full-suite\] phase={phase} status=ok .*elapsed=[0-9]+s",
             )
+        self.assertNotIn("phase=serial_pytest", proc.stdout)
 
         # Temporary junit report directory cleaned up on exit
         self.assertEqual(list(self.run_tmp.iterdir()), [])
@@ -286,31 +595,22 @@ class RunFullSuiteTests(unittest.TestCase):
         self.assertEqual(records, [])
 
     def test_junit_skip_check_enforces_ci_rule(self) -> None:
-        # Skipped test in parallel report fails and blocks leak_scan
+        # Skipped test fails and blocks leak_scan
         proc, records = self._run_script(
             cfg={"parallel_xml": SKIPPED_XML},
             extra_env={"WORKRO_SUITE_JOBS": "2"},
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("skipped tests are forbidden", proc.stderr)
-        self.assertEqual(len(records), 3)
-
-        # Skipped test in serial report fails and blocks leak_scan
-        proc, records = self._run_script(
-            cfg={"serial_xml": SKIPPED_XML},
-            extra_env={"WORKRO_SUITE_JOBS": "2"},
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("skipped tests are forbidden", proc.stderr)
-        self.assertEqual(len(records), 3)
+        self.assertEqual(len(records), 2)
 
         # pytest.xfail is allowed (mirrors ci.yml)
         proc, records = self._run_script(
-            cfg={"parallel_xml": XFAIL_XML, "serial_xml": XFAIL_XML},
+            cfg={"parallel_xml": XFAIL_XML},
             extra_env={"WORKRO_SUITE_JOBS": "2"},
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(len(records), 4)
+        self.assertEqual(len(records), 3)
 
         # Zero testcases executed fails
         proc, records = self._run_script(
@@ -319,16 +619,16 @@ class RunFullSuiteTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("no tests were executed", proc.stderr)
-        self.assertEqual(len(records), 3)
+        self.assertEqual(len(records), 2)
 
         # Missing report file fails
         proc, records = self._run_script(
-            cfg={"serial_xml": None},
+            cfg={"parallel_xml": None},
             extra_env={"WORKRO_SUITE_JOBS": "2"},
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("unreadable junit report", proc.stderr)
-        self.assertEqual(len(records), 3)
+        self.assertEqual(len(records), 2)
 
     def test_phase_failure_exits_nonzero_and_stops_subsequent_phases(self) -> None:
         proc, records = self._run_script(
@@ -341,19 +641,11 @@ class RunFullSuiteTests(unittest.TestCase):
         self.assertEqual(list(self.run_tmp.iterdir()), [])
 
         proc, records = self._run_script(
-            cfg={"serial_rc": 3},
-            extra_env={"WORKRO_SUITE_JOBS": "2"},
-        )
-        self.assertEqual(proc.returncode, 3)
-        self.assertEqual(len(records), 2)
-        self.assertRegex(proc.stderr, r"phase=serial_pytest status=fail exit=3 elapsed=[0-9]+s")
-
-        proc, records = self._run_script(
             cfg={"leak_scan_rc": 1},
             extra_env={"WORKRO_SUITE_JOBS": "2"},
         )
         self.assertEqual(proc.returncode, 1)
-        self.assertEqual(len(records), 4)
+        self.assertEqual(len(records), 3)
         self.assertRegex(proc.stderr, r"phase=leak_scan status=fail exit=1 elapsed=[0-9]+s")
 
     def test_falls_back_to_python3_when_python_not_on_path(self) -> None:
@@ -362,9 +654,8 @@ class RunFullSuiteTests(unittest.TestCase):
             include_python=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(len(records), 4)
+        self.assertEqual(len(records), 3)
         self.assertEqual(records[0]["bin"], "python3")
-        self.assertEqual(records[1]["bin"], "python3")
 
     def test_symlinked_tmpdir_and_trailing_slash_cleanup(self) -> None:
         sym_tmp = self.tmp_root / "tmp-link"
@@ -376,9 +667,191 @@ class RunFullSuiteTests(unittest.TestCase):
             }
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(len(records), 4)
+        self.assertEqual(len(records), 3)
         self.assertEqual(records[0]["cwd"], str(REPO_ROOT))
         self.assertEqual(list(self.run_tmp.iterdir()), [])
+
+    def test_collected_node_ids_match_ci_full_suite_without_serial_workro_run_pass(self) -> None:
+        proc, records = self._run_script(extra_env={"WORKRO_SUITE_JOBS": "4"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        script_pytest_calls = [
+            rec["argv"]
+            for rec in records
+            if len(rec["argv"]) >= 2 and rec["argv"][0] == "-m" and rec["argv"][1] == "pytest"
+        ]
+        self.assertEqual(len(script_pytest_calls), 1, script_pytest_calls)
+        self.assertFalse(
+            _is_separate_serial_workro_run_pass(script_pytest_calls),
+            f"test_workro_run.py must not run in a separate serial pass: {script_pytest_calls}",
+        )
+        self.assertIn("-n", script_pytest_calls[0])
+
+        ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python)
+        self.assertTrue(ci_pytest_calls, "ci.yml full-suite branch produced no pytest calls")
+        self.assertTrue(
+            _is_separate_serial_workro_run_pass(ci_pytest_calls),
+            "ci.yml must remain unchanged (still runs test_workro_run.py separately)",
+        )
+
+        script_ids = _collect_node_ids(script_pytest_calls, self.active_python, tmp_root=self.tmp_root)
+        ci_ids = _collect_node_ids(ci_pytest_calls, self.active_python, tmp_root=self.tmp_root)
+        self.assertTrue(script_ids, "run-full-suite.sh collected zero test node ids")
+        self.assertEqual(len(script_ids), len(set(script_ids)), "duplicate node ids collected by run-full-suite.sh")
+        self.assertEqual(len(ci_ids), len(set(ci_ids)), "duplicate node ids collected by ci.yml")
+
+        script_set = set(script_ids)
+        ci_set = set(ci_ids)
+        self.assertEqual(
+            script_set,
+            ci_set,
+            f"collected node id mismatch: missing={sorted(ci_set - script_set)[:10]} extra={sorted(script_set - ci_set)[:10]}",
+        )
+        workro_run_ids = [nid for nid in script_ids if nid.startswith("tests/test_workro_run.py::")]
+        self.assertTrue(workro_run_ids, "tests/test_workro_run.py node ids must be collected in the parallel run")
+
+    def test_node_id_parity_negative_controls_catch_drops_substitutions_and_serial_split(self) -> None:
+        ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python)
+        ci_set = set(_collect_node_ids(ci_pytest_calls, self.active_python, tmp_root=self.tmp_root))
+
+        # 1) Dropping test_workro_run.py via --ignore breaks node id parity even though the rest of tests/ still runs.
+        dropped_calls = [
+            ["-m", "pytest", "-n", "4", "--dist", "loadscope", "-q", "tests", "--ignore=tests/test_workro_run.py"]
+        ]
+        dropped_set = set(_collect_node_ids(dropped_calls, self.active_python, tmp_root=self.tmp_root))
+        missing = ci_set - dropped_set
+        self.assertTrue(missing, "ignoring test_workro_run.py must cause missing node ids")
+        self.assertTrue(all(nid.startswith("tests/test_workro_run.py::") for nid in missing))
+
+        # 2) Reverting to the old two-pass split is flagged as a separate serial test_workro_run pass.
+        legacy_two_pass = [
+            ["-m", "pytest", "-n", "4", "--dist", "loadfile", "-q", "tests", "--ignore=tests/test_workro_run.py"],
+            ["-m", "pytest", "-q", "tests/test_workro_run.py"],
+        ]
+        self.assertTrue(_is_separate_serial_workro_run_pass(legacy_two_pass))
+
+        # 3) Node id comparison catches a substituted node id even when the total test count is identical.
+        sample_id = next(iter(sorted(ci_set)))
+        substituted = (ci_set - {sample_id}) | {"tests/test_fake_substitution.py::Fake::test_fake"}
+        self.assertEqual(len(substituted), len(ci_set))
+        self.assertNotEqual(substituted, ci_set)
+
+        # 4) Unrecognized pytest flags fail closed instead of being silently dropped.
+        with self.assertRaises(AssertionError):
+            _extract_pytest_selection_args(["-m", "pytest", "--unknown-selector", "tests"])
+
+    def test_pytest_collection_uses_active_symlinked_venv_interpreter(self) -> None:
+        venv_dir = self.tmp_root / "symlink-venv"
+        builder = venv.EnvBuilder(symlinks=True, with_pip=False)
+        context = builder.ensure_directories(venv_dir)
+        builder.create(venv_dir)
+        venv_python = Path(context.env_exe)
+        self.assertTrue(venv_python.is_symlink(), f"expected symlinked venv python: {venv_python}")
+        resolved_python = os.path.realpath(venv_python)
+        self.assertNotEqual(resolved_python, str(venv_python))
+
+        site_packages_proc = subprocess.run(
+            [str(venv_python), "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        site_packages = Path(os.path.realpath(site_packages_proc.stdout.strip()))
+        self.assertEqual(
+            os.path.commonpath([str(venv_dir), str(site_packages)]),
+            str(venv_dir),
+            f"venv purelib must live inside {venv_dir}: {site_packages}",
+        )
+
+        probe_log = self.tmp_root / "venv-pytest-probe.jsonl"
+        fake_pytest = site_packages / "pytest"
+        fake_pytest.mkdir(parents=True, exist_ok=True)
+        (fake_pytest / "__init__.py").write_text("# Synthetic venv-only pytest stub\n", encoding="utf-8")
+        (fake_pytest / "__main__.py").write_text(
+            textwrap.dedent("""
+                import json
+                import os
+                import sys
+                from pathlib import Path
+
+                expected_venv = os.path.realpath(os.environ["VENV_PROBE_EXPECTED_PREFIX"])
+                actual_prefix = os.path.realpath(sys.prefix)
+                if actual_prefix != expected_venv:
+                    sys.stderr.write(f"expected venv prefix {expected_venv}, got {actual_prefix}\\n")
+                    sys.exit(2)
+
+                args = sys.argv[1:]
+                if "--collect-only" not in args or "-q" not in args:
+                    sys.stderr.write(f"missing --collect-only/-q in {args!r}\\n")
+                    sys.exit(3)
+
+                log_path = Path(os.environ["VENV_PROBE_LOG_PATH"])
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "executable": os.path.abspath(sys.executable),
+                        "prefix": actual_prefix,
+                        "args": args,
+                    }) + "\\n")
+
+                if "tests/test_venv_probe_only.py" in args:
+                    print("tests/test_venv_probe_only.py::VenvProbe::test_only")
+                    print("")
+                    print("1 test collected in 0.01s")
+                    sys.exit(0)
+
+                if "--ignore=tests/test_workro_run.py" in args:
+                    print("tests/test_sample_venv.py::VenvProbe::test_main")
+                elif "tests/test_workro_run.py" in args:
+                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
+                else:
+                    print("tests/test_sample_venv.py::VenvProbe::test_main")
+                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
+                print("")
+                print("2 tests collected in 0.01s")
+            """).lstrip(),
+            encoding="utf-8",
+        )
+
+        # Positive case: run both parity tests inside the symlinked venv where pytest exists only in the venv.
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home_dir),
+            "TMPDIR": str(self.run_tmp),
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "VENV_PROBE_EXPECTED_PREFIX": str(venv_dir),
+            "VENV_PROBE_LOG_PATH": str(probe_log),
+        }
+        proc = subprocess.run(
+            [
+                str(venv_python),
+                "-B",
+                "-m",
+                "unittest",
+                "tests.test_run_full_suite.RunFullSuiteTests.test_collected_node_ids_match_ci_full_suite_without_serial_workro_run_pass",
+                "tests.test_run_full_suite.RunFullSuiteTests.test_node_id_parity_negative_controls_catch_drops_substitutions_and_serial_split",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"venv parity tests failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertTrue(probe_log.exists(), "venv pytest probe was never invoked")
+        invocations = [
+            json.loads(line)
+            for line in probe_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertGreaterEqual(len(invocations), 6, f"expected pytest collection calls from both tests: {invocations}")
+        for inv in invocations:
+            self.assertEqual(inv["prefix"], os.path.realpath(venv_dir))
+            self.assertEqual(inv["executable"], str(venv_python))
+
+        # Negative control: launching collection with os.path.realpath(venv_python) drops the venv
+        # and fails against a venv-only target (system python either lacks pytest or lacks the target).
+        probe_call = [["-m", "pytest", "-n", "4", "--dist", "loadscope", "-q", "tests/test_venv_probe_only.py"]]
+        with self.assertRaises(AssertionError):
+            _collect_node_ids_via_pytest(probe_call, resolved_python, tmp_root=self.tmp_root)
 
     def test_script_portability_and_ci_parity(self) -> None:
         syntax = subprocess.run(
@@ -410,14 +883,14 @@ class RunFullSuiteTests(unittest.TestCase):
 
         ci_text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
         for token in (
-            "--dist loadfile -q tests",
-            "--ignore=tests/test_workro_run.py",
-            "tests/test_workro_run.py",
             "pytest.xfail",
             "scripts/leak_scan.py",
         ):
             self.assertIn(token, ci_text)
             self.assertIn(token, script_text)
+        self.assertIn("--dist loadscope -q tests", script_text)
+        self.assertNotIn("--ignore=tests/test_workro_run.py", script_text)
+        self.assertNotIn("serial_pytest", script_text)
 
 
 if __name__ == "__main__":

@@ -46,15 +46,15 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
             if reason == "report_artifact_empty": return doc
         if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc
         ex = [i.get("reason") if isinstance(i, dict) else None for i in (doc.get("excluded") or ())]
-        neutral = any(cap(r) for r in ex)
-        waitable = (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
+        pool_cap, neutral = accept.is_pool_cap_backpressure(doc), any(cap(r) for r in ex)
+        waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
         if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
         remaining = review_time_left()
         if wait_lock is not None: wait_lock.release()
         try: time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
         finally:
             if wait_lock is not None: wait_lock.acquire()
-        if reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused" and time.monotonic() < deadline: return doc
+        if ((allow_reroute and pool_cap) or (reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused")) and time.monotonic() < deadline: return doc
     if p.returncode != 0:
         detail = dispatch.format_failure_detail(doc, p)
         if "--codex-rewrite" in cmd: raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
@@ -267,8 +267,8 @@ def _run_task(a, raw_argv, batch):
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
-            lock, deadline = (_batch_route_lock if batch_writer else None), (time.monotonic() + a.timeout if batch_writer else None)
-            capacity_left = lambda: max(0, deadline - time.monotonic()) if deadline is not None else (a.timeout if is_review else 0)
+            lock, deadline = (_batch_route_lock if batch_writer else None), time.monotonic() + a.timeout
+            capacity_left = lambda: max(0.0, deadline - time.monotonic())
             while True:
                 if lock is not None: lock.acquire()
                 try:
@@ -289,7 +289,7 @@ def _run_task(a, raw_argv, batch):
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
-                if not (pre_submit_failure or (batch_writer and reason == "workro_inflight_cap")): break
+                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (batch_writer and reason == "workro_inflight_cap")): break
                 decision = {}
         if disp.get("status") == "completed": return placement
         if feedback and nid == impl_id and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): _task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)

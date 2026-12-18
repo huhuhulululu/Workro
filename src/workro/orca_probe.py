@@ -34,6 +34,9 @@ REQUIRED_WORKER_START_FLAGS: Tuple[str, ...] = (
     "--spec-file",
 )
 OPTIONAL_WORKER_START_FLAGS: Tuple[str, ...] = ("--item",)
+EFFORT_FLAG = "--effort"
+# Canonical routed reasoning-effort tokens (mirrors exec_local_model.VALID_EFFORTS).
+VALID_WORKER_EFFORTS: FrozenSet[str] = frozenset({"low", "medium", "high", "xhigh"})
 ALL_WORKER_START_FLAGS: FrozenSet[str] = frozenset(
     REQUIRED_WORKER_START_FLAGS + OPTIONAL_WORKER_START_FLAGS
 )
@@ -158,6 +161,26 @@ def build_repo_list_argv(orca_cmd: str = "orca") -> List[str]:
     return [orca_cmd, *REPO_LIST_SUBCOMMAND, "--environment", LOCAL_ENVIRONMENT, "--json"]
 
 
+def is_valid_worker_effort(effort: Any) -> bool:
+    return isinstance(effort, str) and effort in VALID_WORKER_EFFORTS
+
+
+def worker_start_effort_args(model: str, effort: Optional[str]) -> List[str]:
+    """Return ``["--effort", effort]`` to place right after ``--model``.
+
+    Empty when no effort is routed, or when the launch model already encodes
+    the routed effort as a ``-<effort>`` suffix (argv stays as it was).
+    Raises ValueError for a non-canonical effort token.
+    """
+    if effort is None:
+        return []
+    if not is_valid_worker_effort(effort):
+        raise ValueError(f"invalid effort: {effort!r}")
+    if isinstance(model, str) and model.endswith(f"-{effort}"):
+        return []
+    return [EFFORT_FLAG, effort]
+
+
 def build_worker_start_argv(
     orca_cmd: str,
     *,
@@ -168,6 +191,7 @@ def build_worker_start_argv(
     base_sha: str,
     worktree_mode: str = DEFAULT_WORKTREE_MODE,
     item: Optional[int] = None,
+    effort: Optional[str] = None,
 ) -> List[str]:
     """Build exact contract argv for `orca orchestration worker-start`."""
     if not _is_canonical_str(orca_cmd):
@@ -182,6 +206,7 @@ def build_worker_start_argv(
         raise ValueError(f"invalid Orca agent: {agent!r}")
     if not _is_canonical_str(model) or any(ch.isspace() for ch in model):
         raise ValueError(f"invalid model: {model!r}")
+    effort_args = worker_start_effort_args(model, effort)
     if not _is_canonical_str(spec_file) or not os.path.isabs(spec_file):
         raise ValueError(f"spec_file must be an absolute path: {spec_file!r}")
     argv = [
@@ -199,6 +224,7 @@ def build_worker_start_argv(
         agent,
         "--model",
         model,
+        *effort_args,
         "--spec-file",
         spec_file,
     ]
@@ -332,7 +358,9 @@ def validate_worker_start_argv(
     parsed: Dict[str, str] = {}
     while idx < len(items):
         flag = items[idx]
-        if flag not in ALL_WORKER_START_FLAGS:
+        # --effort is contracted only in the slot right after --model's value.
+        effort_slot = flag == EFFORT_FLAG and idx >= 5 and items[idx - 2] == "--model"
+        if flag not in ALL_WORKER_START_FLAGS and not effort_slot:
             return None, "unknown_flag"
         if flag in parsed or idx + 1 >= len(items):
             return None, "invalid_arguments"
@@ -354,6 +382,8 @@ def validate_worker_start_argv(
     if not _is_canonical_str(parsed["--model"]):
         return None, "invalid_model"
     if not _is_canonical_str(parsed["--spec-file"]) or not os.path.isabs(parsed["--spec-file"]):
+        return None, "invalid_arguments"
+    if EFFORT_FLAG in parsed and not is_valid_worker_effort(parsed[EFFORT_FLAG]):
         return None, "invalid_arguments"
     if "--item" in parsed:
         if not parsed["--item"].isdigit() or int(parsed["--item"]) < 1:

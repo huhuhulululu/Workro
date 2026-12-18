@@ -12,12 +12,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from .exec_local import _KNOWN_REMOTE_PLACEMENTS
 from .export import _ReadOnlyLedger, _open_regular_readonly, _parse_timestamp
 from .gateway_snapshot import fetch_snapshot, load_gateway_snapshot_config, parse_time, summarize_usage
+from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .route import BASE_AGENT_ALLOWED_PLACEMENTS
 from .scheduler import is_needs_human_receipt
 
 _MISSING = object()
 _USAGE_WINDOW_RE = re.compile(r"^[1-9][0-9]*[smhd]$")
 _USAGE_WINDOW_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_MAX_USAGE_WINDOW_CHARS = 15  # timedelta.max is 86399999999999s (14 digits) + unit
 
 _PLACEMENTS = _KNOWN_REMOTE_PLACEMENTS | {"local", "vm"} | set().union(*BASE_AGENT_ALLOWED_PLACEMENTS.values())
 
@@ -118,7 +120,16 @@ def _spend(events: Sequence[Mapping[str, Any]]) -> Any:
         return "unknown"
     return round(total, 6)
 
-_NO_GATEWAY_CONFIG_ERRORS = frozenset({"missing_gateway_config", "missing_gateway_cmd"})
+def _config_dir_refused(config_dir: Any) -> bool:
+    """True when read_config_object refuses config_dir/config.json rather than reporting it missing."""
+    try:
+        cfg_path = resolve_config_dir(config_dir=config_dir) / "config.json"
+        read_config_object(cfg_path)
+    except ConfigFileError as exc:
+        return exc.kind != "missing"
+    except Exception:
+        return True
+    return True
 
 def _configured_usage_snapshot(config_dir: Any) -> Any:
     """Gateway usage for an explicit config dir. None when absent, 'unknown' when rejected or fetch fails."""
@@ -126,7 +137,9 @@ def _configured_usage_snapshot(config_dir: Any) -> Any:
         loaded, err = load_gateway_snapshot_config(config_dir=config_dir)
     except Exception:
         return "unknown"
-    if loaded is None and isinstance(err, str) and err in _NO_GATEWAY_CONFIG_ERRORS:
+    if loaded is None and err == "missing_gateway_config":
+        return "unknown" if _config_dir_refused(config_dir) else None
+    if loaded is None and err == "missing_gateway_cmd":
         return None
     if err or not isinstance(loaded, Mapping) or not loaded:
         return "unknown"
@@ -208,12 +221,23 @@ def _bounds(events: Sequence[Mapping[str, Any]]) -> Optional[Tuple[Any, Any]]:
         return None
     return min(stamps), max(stamps)
 
+def _parse_snapshot_time(raw: Any) -> Optional[Any]:
+    try:
+        return parse_time(raw)
+    except (OverflowError, ValueError):
+        return None
+
 def _snapshot_covers(snapshot: Any, bounds: Optional[Tuple[Any, Any]]) -> bool:
     if bounds is None or not isinstance(snapshot, Mapping):
         return False
-    read_at = parse_time(snapshot.get("read_at"))
+    read_at = _parse_snapshot_time(snapshot.get("read_at"))
     window = snapshot.get("window")
-    if read_at is None or type(window) is not str or _USAGE_WINDOW_RE.fullmatch(window) is None:
+    if (
+        read_at is None
+        or type(window) is not str
+        or len(window) > _MAX_USAGE_WINDOW_CHARS
+        or _USAGE_WINDOW_RE.fullmatch(window) is None
+    ):
         return False
     try:
         span = timedelta(seconds=int(window[:-1]) * _USAGE_WINDOW_SECONDS[window[-1]])
@@ -239,7 +263,7 @@ def _paid_window_cost(rows: Sequence[Mapping[str, Any]], providers: Sequence[str
     sub = {str(item) for item in providers}
     chosen: List[Mapping[str, Any]] = []
     for row in rows:
-        stamp = parse_time(row.get("t")) if isinstance(row, Mapping) else None
+        stamp = _parse_snapshot_time(row.get("t")) if isinstance(row, Mapping) else None
         if stamp is None:
             return "unknown"
         if stamp < start or stamp > end:

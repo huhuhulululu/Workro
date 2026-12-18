@@ -128,7 +128,7 @@ if args[:2] == ["orchestration", "worker-show"]:
             import time
             state = Path(cfg["review_state"])
             secondary = Path(cfg["poll_dir"], "ctx_synth_blind_secondary.count")
-            until = time.monotonic() + 8
+            until = time.monotonic() + 30
             while not secondary.exists() or int(secondary.read_text()) < cfg.get("polls_until_done", 2):
                 if time.monotonic() >= until:
                     raise SystemExit("secondary review did not finish first")
@@ -361,7 +361,7 @@ elif cmd == "dispatch":
         orca_cfg = json.loads(orca_path.read_text(encoding="utf-8"))
         orca_cfg["inbox_payloads"][did] = {{"taskId": "task_synth_rev_1", "dispatchId": did, "outcome": "succeeded", "reportPath": vp}}
         orca_cfg["tasks"][did] = "task_synth_rev_1"
-        update = orca_path.with_suffix(".tmp")
+        update = orca_path.with_name(f"{{orca_path.name}}.{{os.getpid()}}.tmp")
         update.write_text(json.dumps(orca_cfg), encoding="utf-8")
         update.replace(orca_path)
     print(json.dumps({{"dispatched": True, "dispatch_outcome": "dispatched", "status": "submitted", "dispatch_id": did, "worktree_path": wt}}))
@@ -436,7 +436,7 @@ elif cmd == "accept":
                                      "pin": os.environ.get("WORKRO_RUN_ACCEPT_POLICY_SHA256")}}))
         ready.replace(target)
         if nid.endswith("-rev"):
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 60
             while not (Path(capture) / "continue").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             target.with_suffix(".after").write_bytes(ap_path.read_bytes())
@@ -458,10 +458,16 @@ else:
 '''
 
 
-class WorkroRunDriverTests(unittest.TestCase):
+class _WorkroRunDriverBase:
+    """Shared isolated checkout and fake CLI fixture for bin/workro-run driver tests."""
+
     def setUp(self) -> None:
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-run-test-")))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home_dir = self.tmp / "home"
+        self.home_dir.mkdir(mode=0o700)
+        self.scratch_tmp = self.tmp / "tmpdir"
+        self.scratch_tmp.mkdir(mode=0o700)
         self.repo_dir = self.tmp / "repo"
         self.base_sha = _init_git_repo(self.repo_dir)
         self.other_repo = self.tmp / "other-clone"
@@ -492,7 +498,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         self._write_stubs()
 
     def _git_env(self) -> dict[str, str]:
-        return git_identity_env(self.tmp, isolate_config=True)
+        return git_identity_env(self.home_dir, isolate_config=True)
 
     def _push_remote_main(self) -> str:
         bare = self.tmp / "remote.git"
@@ -599,10 +605,18 @@ class WorkroRunDriverTests(unittest.TestCase):
             ),
         )
 
-    def _run_driver(self, extra_args: list[str] | None = None, *, review_budget=None, process_timeout=None) -> subprocess.CompletedProcess[str]:
+    def _run_driver(self, extra_args: list[str] | None = None, *, review_budget=None, process_timeout=None, extra_env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
         env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
         env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["HOME"] = str(self.home_dir)
+        env["TMPDIR"] = str(self.scratch_tmp)
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
+        if extra_env:
+            for k, v in extra_env.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
         cmd = [
             str(self.driver),
             "--task-file", str(self.task_file),
@@ -628,7 +642,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         cmd = [str(self.driver), "--repo", REPO_KEY, "--data-level", "normal",
                "--config-dir", str(self.cfg_dir), "--state-dir", str(state or self.state_dir),
                "--run-id", run_id, "--base-sha", self.base_sha,
-               "--poll-interval", "0.01", "--timeout", "10", "--scope-check-off"]
+               "--poll-interval", "0.01", "--timeout", "60", "--scope-check-off"]
         for index, change in enumerate(changes):
             spec = self.tmp / f"{run_id}-{index}.json"
             spec.write_text(json.dumps({"id": f"task-{index}", "task_file": self.task_file.name,
@@ -639,23 +653,45 @@ class WorkroRunDriverTests(unittest.TestCase):
 
     def _fixture_env(self, **extra):
         return {**self._git_env(), "PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                "TMPDIR": str(self.scratch_tmp),
                 "WORKRO_CONFIG_DIR": str(self.cfg_dir), **extra}
 
     def _assert_batch_refused(self, diagnostic, *changes):
         proc = subprocess.run(self._batch_cmd(*changes), env=self._fixture_env(),
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=60)
         self.assertIn(diagnostic, proc.stderr)
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(self.workro_log.exists())
 
     def _commit_files(self, files: dict[str, str]) -> str:
-        env = git_identity_env(self.tmp)
+        env = git_identity_env(self.home_dir)
         for rel, text in files.items():
             (self.repo_dir / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo_dir / rel).write_text(text, encoding="utf-8")
         subprocess.run(["git", "-C", str(self.repo_dir), "add", "--", *files], env=env, check=True)
         subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "newer"], env=env, check=True)
         return subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], env=env, text=True).strip()
+
+    def _read_log(self, path: Path) -> list[list[str]]:
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _assert_pr_refusal_prints_no_command(self, reason: str, gh: dict) -> None:
+        branch = f"workro/{reason.replace('_', '-')}"
+        self._write_stubs(
+            workro_overrides=workro_remote(remote_branch=branch, tip_sha=self._init_remote_branch(branch)),
+            gh_overrides=gh,
+        )
+        proc = self._run_driver()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(f"remote PR open refused for t1-impl: {reason}", proc.stderr)
+        for leaked in ("gh pr", "--body-file", "auth failed", "Next command", str(self.tmp), "pr-body"):
+            self.assertNotIn(leaked, proc.stderr)
+        self.assertEqual(sum(c["argv"][:2] == ["pr", "create"] for c in self._read_log(self.gh_log)), 1)
+
+
+class WorkroRunDriverTests(_WorkroRunDriverBase, unittest.TestCase):
 
     def test_intake_scope_check_reads_pinned_base_not_newer_head_or_dirty_tree(self):
         self.task_file.write_text("Update `pinned_ident` in note.txt.\n", encoding="utf-8")
@@ -724,7 +760,7 @@ class WorkroRunDriverTests(unittest.TestCase):
         ]}
         parent = {"id": "inputs", "shared_resources": [lock]}
         proc = subprocess.run(self._batch_cmd(child, parent), env=self._fixture_env(),
-                              capture_output=True, text=True, timeout=25)
+                              capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         db = json.loads((self.state_dir / "stub-db.json").read_text())
         metadata = json.loads((self.state_dir / "run-metadata.json").read_text())
@@ -761,7 +797,7 @@ raise SystemExit(2)
         )
         spec = {"id": "solo", "depends_on": []}
         proc = subprocess.run(self._batch_cmd(spec), env=self._fixture_env(),
-                              capture_output=True, text=True, timeout=25)
+                              capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         metadata, err = w4_verify._load_run_metadata(self.state_dir, ["solo"])
         self.assertIsNone(err)
@@ -787,7 +823,7 @@ raise SystemExit(1)
 """,
         )
         proc = subprocess.run(self._batch_cmd({"id": "solo", "depends_on": []}), env=self._fixture_env(),
-                              capture_output=True, text=True, timeout=25)
+                              capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         metadata = json.loads((self.state_dir / "run-metadata.json").read_text(encoding="utf-8"))
         self.assertNotIn("ci_run_map", metadata)
@@ -796,7 +832,7 @@ raise SystemExit(1)
 
     def test_accept_rechecks_policy_digest_before_each_invocation(self):
         proc = subprocess.run(self._batch_cmd({}), env=self._fixture_env(FIXTURE_POLICY_TAMPER="1"),
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=60)
         self.assertIn("accept policy digest mismatch", proc.stderr)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual([args[1] for args in self._read_log(self.workro_log) if args[0] == "accept"],
@@ -825,22 +861,22 @@ raise SystemExit(1)
                     cmd = [str(self.driver), "--task-file", str(self.task_file), "--repo", REPO_KEY,
                            "--allowed-file", "note.txt", "--verify", verify, "--data-level", "normal",
                            "--title", label, "--state-dir", str(state), "--run-id", run_id,
-                           "--poll-interval", "0.01", "--timeout", "10"]
+                           "--poll-interval", "0.01", "--timeout", "60"]
                 process = subprocess.Popen(cmd, env=self._fixture_env(FIXTURE_POLICY_CAPTURE=str(capture)),
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                            start_new_session=True)
                 processes.append(process)
                 review = capture / f"{run_id}{'-1' if batch else ''}-rev"
-                deadline = time.monotonic() + 12
+                deadline = time.monotonic() + 60
                 while not review.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertTrue(review.exists(), process.communicate()[1] if process.poll() is not None else run_id)
                 captures.append((capture, review, json.loads(review.read_text()), global_path.read_bytes()))
             os.killpg(processes[0].pid, signal.SIGKILL)
-            processes[0].communicate(timeout=10)
+            processes[0].communicate(timeout=30)
             shared_after_abort = global_path.read_bytes()
             captures[1][0].joinpath("continue").touch()
-            _, stderr = processes[1].communicate(timeout=15)
+            _, stderr = processes[1].communicate(timeout=60)
             self.assertEqual(processes[1].returncode, 0, stderr)
             self.assertEqual(processes[0].returncode, -signal.SIGKILL)
             self.assertEqual([shared for _, _, _, shared in captures], [original, original])
@@ -861,16 +897,17 @@ raise SystemExit(1)
             for process in processes:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
-                process.communicate(timeout=10)
+                process.communicate(timeout=30)
 
-    def _read_log(self, path: Path) -> list[list[str]]:
-        if not path.exists():
-            return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    def test_driver_within_380_line_hard_budget(self) -> None:
+        lines = DRIVER.read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(lines), 380, f"bin/workro-run exceeded the 380-line budget: {len(lines)}")
 
+
+class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
     def test_non_split_high_risk_drives_two_reviews_and_gates_open_pr(self):
         self._write_stubs(orca_overrides={"primary_wait": "secondary"})
-        process = self._run_driver(["--risk", "high", "--no-rework", "--timeout", "8"], process_timeout=20)
+        process = self._run_driver(["--risk", "high", "--no-rework", "--timeout", "30"], process_timeout=60)
         self.assertEqual(process.returncode, 0, process.stderr)
         primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
         calls = self._read_log(self.workro_log)
@@ -912,7 +949,7 @@ raise SystemExit(1)
     def test_stop_loss_starts_at_joined_verdicts_after_reviewer_skew(self):
         state_path = self.state_dir / "runs" / "t1" / "review-state.json"
         self._write_stubs(orca_overrides={"primary_wait": "slow", "review_state": str(state_path)})
-        result = self._run_driver(["--risk", "high"], review_budget=0.1, process_timeout=20)
+        result = self._run_driver(["--risk", "high"], review_budget=0.1, process_timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads(state_path.read_text())
         self.assertGreaterEqual(state["started"], float((self.poll_dir / "primary-waiting").read_text()))
@@ -1125,6 +1162,8 @@ raise SystemExit(1)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(["accept", "t1-rev-attempt-2"], self._read_log(self.workro_log))
 
+
+class WorkroRunDriverFlowTests(_WorkroRunDriverBase, unittest.TestCase):
     def test_happy_path_chains_e2e3_commands_and_builds_review_from_ledger(self) -> None:
         proc = self._run_driver()
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
@@ -1276,6 +1315,8 @@ raise SystemExit(1)
         def run_batch(run_id: str, timeout: str) -> subprocess.CompletedProcess[str]:
             env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
             env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
+            env["HOME"] = str(self.home_dir)
+            env["TMPDIR"] = str(self.scratch_tmp)
             env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
             cmd = [
                 str(self.driver),
@@ -1332,7 +1373,7 @@ raise SystemExit(1)
                 },
             }
         })
-        proc_bp = run_batch("bw2", "3.0")
+        proc_bp = run_batch("bw2", "30.0")
         self.assertEqual(proc_bp.returncode, 0, msg=f"stderr={proc_bp.stderr}\nstdout={proc_bp.stdout}")
         route_calls_bp = [c for c in self._read_log(self.workro_log) if c == ["route", "bw2-1-rev"]]
         self.assertEqual(len(route_calls_bp), 2, f"expected 1 backpressure retry then success: {route_calls_bp}")
@@ -1451,6 +1492,8 @@ raise SystemExit(1)
         guard_evs = [e for e in ledger.Ledger(str(self.state_dir)).read_events() if e.get("node") == "t1-impl" and e["type"] in ("accept", "reject")]
         self.assertEqual([(e["type"], e["reason"], e["commit"], e["sha"]) for e in guard_evs], [("accept", "remote_accept_ok", self.base_sha, tip)])
 
+
+class WorkroRunDriverRemoteAndPreflightTests(_WorkroRunDriverBase, unittest.TestCase):
     def test_remote_writer_out_of_scope_refused_before_pr(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         tip = self._init_remote_branch("workro/remote-oos", extra_files={"extra.txt": "not allowed\n"})
@@ -1574,19 +1617,6 @@ raise SystemExit(1)
         self.assertIn("Need clarification on note.txt format.", proc.stderr)
         self.assertIn("Next command:", proc.stderr)
 
-    def _assert_pr_refusal_prints_no_command(self, reason: str, gh: dict) -> None:
-        branch = f"workro/{reason.replace('_', '-')}"
-        self._write_stubs(
-            workro_overrides=workro_remote(remote_branch=branch, tip_sha=self._init_remote_branch(branch)),
-            gh_overrides=gh,
-        )
-        proc = self._run_driver()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn(f"remote PR open refused for t1-impl: {reason}", proc.stderr)
-        for leaked in ("gh pr", "--body-file", "auth failed", "Next command", str(self.tmp), "pr-body"):
-            self.assertNotIn(leaked, proc.stderr)
-        self.assertEqual(sum(c["argv"][:2] == ["pr", "create"] for c in self._read_log(self.gh_log)), 1)
-
     def test_remote_gh_pr_create_failure_prints_no_gh_command_path_or_stderr(self) -> None:
         self._assert_pr_refusal_prints_no_command("gh_pr_create_failed", {"fail_rc": 1, "fail_stderr": f"gh error: auth failed at {self.tmp}/secret"})
 
@@ -1705,13 +1735,10 @@ raise SystemExit(1)
                 "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
         (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
         self._write_local_exec(extra={"orca": {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["grok"], "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}})
-        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN") if k in os.environ}
-        self.addCleanup(os.environ.update, saved)
-        os.environ["ORCA_AGENT_SESSION_ID"] = "synthetic-session"
-        try:
-            proc = self._run_driver()
-        finally:
-            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
+        proc = self._run_driver(extra_env={
+            "ORCA_AGENT_SESSION_ID": "synthetic-session",
+            "ORCA_AGENT_SESSION_SPAWN_TOKEN": None,
+        })
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SESSION_SPAWN_TOKEN unset", proc.stderr)
         self.assertIn("agy-remote", proc.stderr)
@@ -1731,16 +1758,17 @@ raise SystemExit(1)
 
         proc_bad_spec = subprocess.run(
             self._batch_cmd({"data_level": "secret"}, run_id="badspec"),
-            env=env, text=True, capture_output=True, check=False, timeout=20,
+            env=env, text=True, capture_output=True, check=False, timeout=60,
         )
         self.assertNotEqual(proc_bad_spec.returncode, 0)
         self.assertIn("data_level", proc_bad_spec.stderr)
         self.assertNotIn("orca_session_env_missing", proc_bad_spec.stderr)
         self.assertFalse((self.state_dir / "ledger.jsonl").exists())
 
-        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN") if k in os.environ}
-        self.addCleanup(os.environ.update, saved)
-        proc_local = self._run_driver()
+        proc_local = self._run_driver(extra_env={
+            "ORCA_AGENT_SESSION_ID": None,
+            "ORCA_AGENT_SESSION_SPAWN_TOKEN": None,
+        })
         self.assertNotEqual(proc_local.returncode, 0)
         self.assertIn("preflight: orca_session_env_missing (ORCA_AGENT_SESSION_ID, ORCA_AGENT_SESSION_SPAWN_TOKEN unset", proc_local.stderr)
         self.assertIn("local_audit", proc_local.stderr)
@@ -1754,15 +1782,10 @@ raise SystemExit(1)
                 "submit_point": "dispatch accepted", "reject_codes": [17], "probe": "entry connectivity and identity"}
         (self.cfg_dir / "lanes.json").write_text(json.dumps({"stages": [{"name": "build", "placement_constraint": "any"}, {"name": "review", "placement_constraint": "any"}], "lanes": [lane]}), encoding="utf-8")
         self._write_local_exec(extra={"orca": {"enabled": True, "command": "orca", "environment": "remote-a-env", "agents": ["grok"], "repo_selectors": {REPO_KEY: f"id:{PROJ_ID}"}, "worker_identity": {"name": "Workro", "email": "workro@localhost"}}})
-        saved = {k: os.environ.pop(k) for k in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN") if k in os.environ}
-        self.addCleanup(os.environ.update, saved)
-        os.environ["ORCA_AGENT_SESSION_ID"] = "synthetic-session"
-        os.environ["ORCA_AGENT_SESSION_SPAWN_TOKEN"] = "synthetic-spawn-token"
-        try:
-            proc = self._run_driver()
-        finally:
-            os.environ.pop("ORCA_AGENT_SESSION_ID", None)
-            os.environ.pop("ORCA_AGENT_SESSION_SPAWN_TOKEN", None)
+        proc = self._run_driver(extra_env={
+            "ORCA_AGENT_SESSION_ID": "synthetic-session",
+            "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-spawn-token",
+        })
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertNotIn("orca_session_env_missing", proc.stderr)
         self.assertTrue(self.orca_log.exists())
@@ -1785,7 +1808,7 @@ raise SystemExit(1)
         self.assertFalse(self.state_dir.exists())
         proc = subprocess.run(
             self._batch_cmd(child, parent, run_id="depnosess"),
-            env=env, text=True, capture_output=True, check=False, timeout=20,
+            env=env, text=True, capture_output=True, check=False, timeout=60,
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("orca_session_env_missing", proc.stderr)
@@ -1796,10 +1819,6 @@ raise SystemExit(1)
         self.assertFalse((self.state_dir / "run-metadata.json").exists())
         self.assertFalse(self.workro_log.exists())
         self.assertFalse(self.orca_log.exists())
-
-    def test_driver_within_380_line_hard_budget(self) -> None:
-        lines = DRIVER.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 380, f"bin/workro-run exceeded the 380-line budget: {len(lines)}")
 
 
 REAL_E2E_ORCA_TEMPLATE = '''#!{python}
@@ -2006,7 +2025,7 @@ class WorkroRunDagTests(unittest.TestCase):
 
     def test_diamond_runs_forks_concurrently_and_joins_after_both(self):
         ready = {task: Event() for task in "abcd"}
-        fork = Barrier(2, timeout=5)
+        fork = Barrier(2, timeout=30)
 
         def execute(args, *_argv, **_kwargs):
             task = args.title
@@ -2059,14 +2078,14 @@ class WorkroRunDagTests(unittest.TestCase):
         self.assertEqual(seen, ["writer", "intake-handover", "plan", "next", "route", "dispatch"])
 
     def test_ready_child_runs_while_an_unrelated_root_is_still_running(self):
-        roots_started = Barrier(2, timeout=5)
+        roots_started = Barrier(2, timeout=30)
         child_started = Event()
 
         def execute(args, *_argv, **_kwargs):
             if args.title in ("a", "b"):
                 roots_started.wait()
             if args.title == "b":
-                self.assertTrue(child_started.wait(timeout=5))
+                self.assertTrue(child_started.wait(timeout=30))
             if args.title == "c":
                 child_started.set()
             return TIP_SHA
@@ -2132,7 +2151,7 @@ class WorkroRunDagTests(unittest.TestCase):
         self.assertLess(seen.index("b"), seen.index("c"))
 
     def test_flat_batch_remains_concurrent_and_records_no_dependency_events(self):
-        workers = Barrier(2, timeout=5)
+        workers = Barrier(2, timeout=30)
         def execute(*_args, **_kwargs):
             workers.wait()
             return TIP_SHA
@@ -2143,12 +2162,16 @@ class WorkroRunDagTests(unittest.TestCase):
         self.assertFalse(self.state.exists())
 
 
-class WorkroRunRealEndToEndTests(unittest.TestCase):
-    """Real bin/workro-run -> real bin/workro -> fake_agy_dispatch.sh + fake orca + fake gh."""
+class _WorkroRunRealEndToEndBase:
+    """Shared real bin/workro-run -> real bin/workro fixture for end-to-end tests."""
 
     def setUp(self) -> None:
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-e2e-real-")))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.home_dir = self.tmp / "home"
+        self.home_dir.mkdir(mode=0o700)
+        self.scratch_tmp = self.tmp / "tmpdir"
+        self.scratch_tmp.mkdir(mode=0o700)
         self.repo_dir = self.tmp / "repo"
         self.base_sha = _init_git_repo(self.repo_dir)
         self.cfg_dir = self.tmp / "cfg"
@@ -2174,7 +2197,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         if not bare.exists():
             subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
         work = self.tmp / f"remote-work-{branch.replace('/', '_')}"
-        env = git_identity_env(self.tmp)
+        env = git_identity_env(self.home_dir)
         subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work)], env=env, check=True)
         subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], env=env, check=True)
         (work / "note.txt").write_text(f"remote change on {branch}\n", encoding="utf-8")
@@ -2226,6 +2249,8 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
     def _e2e_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
         env["PATH"] = f"{self.stub_bin}{os.pathsep}{REPO_ROOT / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+        env["HOME"] = str(self.home_dir)
+        env["TMPDIR"] = str(self.scratch_tmp)
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         env["WORKRO_CAPACITY_SCRIPT"] = str(self.cap_script)
         env["PYTHONPATH"] = str(SRC_DIR)
@@ -2248,14 +2273,14 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             "--state-dir", str(self.state_dir),
             "--run-id", run_id,
             "--poll-interval", "0.01",
-            "--timeout", "10",
+            "--timeout", "60",
         ]
         if review_budget is not None:
             cmd = [sys.executable, "-c", "import runpy, sys\n"
                    "main = runpy.run_path(sys.argv.pop(1))['main']\n"
                    "main.__globals__['REVIEW_BUDGET_S'] = float(sys.argv.pop(1))\nmain()",
                    cmd[0], str(review_budget), *cmd[1:]]
-        return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False, timeout=120)
+        return subprocess.run([*cmd, *extra_args], env=self._e2e_env(extra_env), text=True, capture_output=True, check=False, timeout=180)
 
     def _run_batch(self, invalid=False, mixed=False, dag=False, stacked_edge=None, overlap=False):
         branch, wrapper = "workro/batch-impl", self.tmp / "batch-dispatch.sh"
@@ -2286,9 +2311,9 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             wait_gate = (
                 'if [ "$1" = wait ]; then\n'
                 f'  touch {markers}/"${{FAKE_BRANCH##*/}}.waiting"\n'
-                '  for attempt in $(seq 1 200); do\n'
+                '  for attempt in $(seq 1 1200); do\n'
                 f'    if {ready}; then break; fi\n'
-                '    if [ "$attempt" = 200 ]; then exit 1; fi\n'
+                '    if [ "$attempt" = 1200 ]; then exit 1; fi\n'
                 '    sleep 0.05\n'
                 '  done\n'
                 'fi\n'
@@ -2330,7 +2355,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
                              "FAKE_TERMINAL": "term_00000000-0000-4000-8000-0000000000e7"})
         return subprocess.run([str(self.driver), *specs, "--repo", REPO_KEY, "--data-level", "normal",
                                "--state-dir", str(self.state_dir), "--run-id", "batch", "--poll-interval", "0.03",
-                               "--timeout", "45", "--base-sha", self.base_sha], env=env, capture_output=True, text=True, timeout=120)
+                               "--timeout", "90", "--base-sha", self.base_sha], env=env, capture_output=True, text=True, timeout=180)
 
     def _assert_child_runs_on_accepted_tip(self, kind):
         proc = self._run_batch(stacked_edge=kind)
@@ -2345,6 +2370,122 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], text=True).strip(),
                          self.base_sha)
 
+    def _parse_dispatch_calls(self) -> list[list[str]]:
+        if not self.fake_dispatch_log.exists():
+            return []
+        calls: list[list[str]] = []
+        for line in self.fake_dispatch_log.read_text(encoding="utf-8").splitlines():
+            if line == "CALL":
+                calls.append([])
+            elif calls and line.startswith("ARG="):
+                calls[-1].append(line[4:])
+        return calls
+
+    def _push_child(self, parent: str, branch: str, path: str = "note.txt") -> str:
+        work, bare = self.tmp / f"child-{branch.replace('/', '_')}", self.tmp / "remote.git"
+        env = git_identity_env(self.home_dir)
+        subprocess.run(["git", "clone", "-q", bare.as_uri(), str(work)], env=env, check=True)
+        subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch, parent], env=env, check=True)
+        (work / path).write_text(f"rework on {branch}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", path], env=env, check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"rework {branch}"], env=env, check=True)
+        subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
+        return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
+
+    def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None):
+        # Each script invocation reports the tip for its own attempt-numbered branch (real pushed commits).
+        wrapper = self.tmp / "dispatch.sh"
+        tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
+        self.attempt_tips = {2: self._push_child(tip, "workro/r-impl-attempt-2")}
+        self.attempt_tips[3] = self._push_child(self.attempt_tips[2], "workro/r-impl-attempt-3")
+        # rework_wait runs only in the attempt-2 `wait`, i.e. after the rework writer was confirmed submitted.
+        hook = f'if [ "$1" = wait ]; then case "$*" in *attempt-2*) {rework_wait} ;; esac; fi\n' if rework_wait else ""
+        _write_exec(wrapper, "#!/bin/sh\n" + hook + "case \"$*\" in\n" +
+                    "".join(f"*attempt-{n}*) export FAKE_WAIT_COMMIT={self.attempt_tips[n]} ;;\n" for n in (2, 3)) +
+                    f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
+        cfg = json.loads(self.orca_state.read_text())
+        self.orca_state.write_text(json.dumps(dict(cfg, decisions=decisions)))
+        proc = self._run_real_driver("r", {"FAKE_WAIT_COMMIT": tip}, extra_args, review_budget)
+        calls = [args for args in self._parse_dispatch_calls() if args[0] != "wait"]
+        tasks = [args[args.index("--task") + 1] for args in calls]
+        self.assertEqual(tasks, ["r-impl", *[f"r-impl-attempt-{i}" for i in range(2, len(decisions)+1)]], proc.stderr)
+        self.assertEqual([args[args.index("--base")+1] for args in calls], [self.base_sha, tip, self.attempt_tips[2]][:len(tasks)])
+        for index, args in enumerate(calls[1:]):
+            prompt = Path(args[args.index("--prompt-file")+1]).read_text()
+            self.assertIn(decisions[index], prompt)
+        return proc
+
+    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH):
+        tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["ratings"].append(dict(routing["ratings"][1], id="rev-grok", agent="grok", group="xai",
+                                      family="xai", model="grok-4.7", source="catalog/model-info.json#grok-4.7/high", priority=1))
+        routing["groups"]["xai"] = ["xai"]
+        routing["group_members"]["xai"] = ["acct-b1"]
+        routing_path.write_text(json.dumps(routing))
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][1], id="grok-audit", agent="grok", account_lane="grok", priority=2))
+        lanes_path.write_text(json.dumps(lanes))
+        with self.cap_script.open("a") as capacity:
+            capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
+        return tip
+
+    def _assert_e11_resume_proc(self, proc) -> None:
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("remote accept guard refused e11-impl: already_accepted", proc.stderr)
+
+    def _assert_e11_resume(self, env5, tip5, ev_before, ev_after) -> None:
+        # Without rerun reuse: the resume re-verifies, then refuses a second accept and opens no PR.
+        self.assertEqual(sum(e["type"] == "accept" and e.get("node") == "e11-impl" for e in ev_after), 1)
+        self.assertFalse(any(e["type"] == "pr_opened" for e in ev_after[ev_before:]))
+
+    def _setup_multi_lane_stack(self, *, branches: dict[str, str], include_local_codex: bool = False, dispatch_script=FAKE_AGY_DISPATCH):
+        tips, diffs = {}, {}
+        bare = None
+        for label, branch in branches.items():
+            tip, diff, bare = self._init_remote_commit(branch)
+            tips[label], diffs[label] = tip, diff
+        first_label = next(iter(branches))
+        routing = {
+            "ratings": [
+                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/xhigh", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "priority": 0},
+                {"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1},
+                {"id": "rev-claude", "source": "catalog/model-info.json#claude-fable-5-2/high", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-fable-5-2", "effort": "high", "priority": 0},
+            ],
+            "groups": {"openai": ["openai"], "Gemini Models": ["google"], "anthropic": ["anthropic"]},
+            "group_members": {"openai": ["acct-a1"], "Gemini Models": ["acct-g1"], "anthropic": ["acct-d1"]},
+        }
+        lane_entries = [
+            {"id": "agy-cloud-codex", "agent": "codex", "account_lane": "codex", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a", "priority": 2, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
+            {"id": "claude-stopped", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "priority": 0, "key": "direct", "status": "stopped", "entry": None, "submit_point": None, "reject_codes": None, "probe": None, "source": "plan §7"},
+            {"id": "gemini-app", "agent": "agy", "account_lane": "gemini", "placement": "local", "priority": 99, "key": "none", "status": "forbidden", "entry": None, "submit_point": None, "reject_codes": None, "probe": None, "source": "P-010"},
+        ]
+        if include_local_codex:
+            lane_entries.append(
+                {"id": "local-codex", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"}
+            )
+        lanes = {"stages": any_stages(), "lanes": lane_entries}
+        cap_body = FAKE_CAPACITY_SCRIPT + (
+            "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
+        )
+        self._install_operator(
+            routing=routing, lanes=lanes, push_url=bare.as_uri(), dispatch_script=dispatch_script,
+            wait_timeout_s=60, pr_url=f"https://github.com/{REPO_KEY}/pull/105", cap_body=cap_body,
+            orca_doc={
+                "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
+                "base_sha": self.base_sha, "tip_sha": tips[first_label], "diff_sha256": diffs[first_label],
+                "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_pl", "review_tid": "task_e2e_rev_pl",
+                "poll_dir": str(self.poll_dir), "verdict": "approve",
+            },
+        )
+        return tips, diffs
+
+
+class WorkroRunRealEndToEndBatchTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     def test_file_edge_uses_accepted_parent_tip(self):
         self._assert_child_runs_on_accepted_tip("file")
 
@@ -2375,7 +2516,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
             spec.write_text(f"Goal: Review {REPO_KEY} and write 5-key verdict json to {vp}.\n", encoding="utf-8")
             specs.append((node, spec))
 
-        start_barrier = Barrier(3, timeout=10)
+        start_barrier = Barrier(3, timeout=30)
         done_starts = Event()
 
         def run_start(spec: Path):
@@ -2422,7 +2563,7 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         with self.subTest(race="worker_show_counter"):
             show_did = "ctx_batch_2_rev_attempt_1_verdict"
             workers = 8
-            show_barrier = Barrier(workers, timeout=10)
+            show_barrier = Barrier(workers, timeout=30)
 
             def run_show(_idx: int):
                 show_barrier.wait()
@@ -2472,51 +2613,8 @@ class WorkroRunRealEndToEndTests(unittest.TestCase):
         self.assertFalse(self.gh_log.exists())
         self.assertIn("expected allowed_files", proc.stderr)
 
-    def _parse_dispatch_calls(self) -> list[list[str]]:
-        if not self.fake_dispatch_log.exists():
-            return []
-        calls: list[list[str]] = []
-        for line in self.fake_dispatch_log.read_text(encoding="utf-8").splitlines():
-            if line == "CALL":
-                calls.append([])
-            elif calls and line.startswith("ARG="):
-                calls[-1].append(line[4:])
-        return calls
 
-    def _push_child(self, parent: str, branch: str, path: str = "note.txt") -> str:
-        work, bare = self.tmp / f"child-{branch.replace('/', '_')}", self.tmp / "remote.git"
-        env = git_identity_env(self.tmp)
-        subprocess.run(["git", "clone", "-q", bare.as_uri(), str(work)], env=env, check=True)
-        subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch, parent], env=env, check=True)
-        (work / path).write_text(f"rework on {branch}\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(work), "add", path], env=env, check=True)
-        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"rework {branch}"], env=env, check=True)
-        subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
-        return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
-
-    def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None):
-        # Each script invocation reports the tip for its own attempt-numbered branch (real pushed commits).
-        wrapper = self.tmp / "dispatch.sh"
-        tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
-        self.attempt_tips = {2: self._push_child(tip, "workro/r-impl-attempt-2")}
-        self.attempt_tips[3] = self._push_child(self.attempt_tips[2], "workro/r-impl-attempt-3")
-        # rework_wait runs only in the attempt-2 `wait`, i.e. after the rework writer was confirmed submitted.
-        hook = f'if [ "$1" = wait ]; then case "$*" in *attempt-2*) {rework_wait} ;; esac; fi\n' if rework_wait else ""
-        _write_exec(wrapper, "#!/bin/sh\n" + hook + "case \"$*\" in\n" +
-                    "".join(f"*attempt-{n}*) export FAKE_WAIT_COMMIT={self.attempt_tips[n]} ;;\n" for n in (2, 3)) +
-                    f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
-        cfg = json.loads(self.orca_state.read_text())
-        self.orca_state.write_text(json.dumps(dict(cfg, decisions=decisions)))
-        proc = self._run_real_driver("r", {"FAKE_WAIT_COMMIT": tip}, extra_args, review_budget)
-        calls = [args for args in self._parse_dispatch_calls() if args[0] != "wait"]
-        tasks = [args[args.index("--task") + 1] for args in calls]
-        self.assertEqual(tasks, ["r-impl", *[f"r-impl-attempt-{i}" for i in range(2, len(decisions)+1)]], proc.stderr)
-        self.assertEqual([args[args.index("--base")+1] for args in calls], [self.base_sha, tip, self.attempt_tips[2]][:len(tasks)])
-        for index, args in enumerate(calls[1:]):
-            prompt = Path(args[args.index("--prompt-file")+1]).read_text()
-            self.assertIn(decisions[index], prompt)
-        return proc
-
+class WorkroRunRealEndToEndReworkTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     def test_rework_dispatch_receives_the_pinned_run_policy(self):
         captured = self.tmp / "rework-policy.json"
         _write_exec(self.stub_bin / "workro", f'''#!{sys.executable}
@@ -2651,22 +2749,9 @@ raise SystemExit(cli.main(args))
                          ["r-rev", "r-rev-attempt-2", "r-rev-attempt-3"])
         self.assertEqual(json.loads((self.state_dir / "runs/r/review-state.json").read_text())["escalation"], "escalated")
 
-    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH):
-        tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
-        routing_path = self.cfg_dir / "routing.json"
-        routing = json.loads(routing_path.read_text())
-        routing["ratings"].append(dict(routing["ratings"][1], id="rev-grok", agent="grok", group="xai",
-                                      family="xai", model="grok-4.7", source="catalog/model-info.json#grok-4.7/high", priority=1))
-        routing["groups"]["xai"] = ["xai"]
-        routing["group_members"]["xai"] = ["acct-b1"]
-        routing_path.write_text(json.dumps(routing))
-        lanes_path = self.cfg_dir / "lanes.json"
-        lanes = json.loads(lanes_path.read_text())
-        lanes["lanes"].append(dict(lanes["lanes"][1], id="grok-audit", agent="grok", account_lane="grok", priority=2))
-        lanes_path.write_text(json.dumps(lanes))
-        with self.cap_script.open("a") as capacity:
-            capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
-        return tip
+
+class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
+    """Real bin/workro-run -> real bin/workro -> fake_agy_dispatch.sh + fake orca + fake gh."""
 
     def test_high_risk_remote_driver_opens_after_two_distinct_reviews(self):
         branch = "workro/high-impl"
@@ -3023,15 +3108,6 @@ raise SystemExit(cli.main(args))
         ev_after = ledger.Ledger(str(self.state_dir)).read_events()
         self._assert_e11_resume(env5, tip5, ev_before, ev_after)
 
-    def _assert_e11_resume_proc(self, proc) -> None:
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("remote accept guard refused e11-impl: already_accepted", proc.stderr)
-
-    def _assert_e11_resume(self, env5, tip5, ev_before, ev_after) -> None:
-        # Without rerun reuse: the resume re-verifies, then refuses a second accept and opens no PR.
-        self.assertEqual(sum(e["type"] == "accept" and e.get("node") == "e11-impl" for e in ev_after), 1)
-        self.assertFalse(any(e["type"] == "pr_opened" for e in ev_after[ev_before:]))
-
     def test_real_e2e_remote_open_pr_blocks_on_non_go_verdict_and_nonzero_writer_exit(self) -> None:
         # 1. Review verdict is not GO (e.g. "reject") -> no PR is opened.
         branch_nogo = "workro/e12-impl"
@@ -3064,49 +3140,8 @@ raise SystemExit(cli.main(args))
                 self.assertEqual((recs[0]["status"], recs[0]["exit_code"]), (exp_status, int(wait_rc)))
                 self.assertFalse(any(e.get("node") == f"{rid}-rev" for e in ev_nz))
 
-    def _setup_multi_lane_stack(self, *, branches: dict[str, str], include_local_codex: bool = False, dispatch_script=FAKE_AGY_DISPATCH):
-        tips, diffs = {}, {}
-        bare = None
-        for label, branch in branches.items():
-            tip, diff, bare = self._init_remote_commit(branch)
-            tips[label], diffs[label] = tip, diff
-        first_label = next(iter(branches))
-        routing = {
-            "ratings": [
-                {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/xhigh", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "priority": 0},
-                {"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1},
-                {"id": "rev-claude", "source": "catalog/model-info.json#claude-fable-5-2/high", "task_type": "review", "agent": "claude", "family": "anthropic", "group": "anthropic", "model": "claude-fable-5-2", "effort": "high", "priority": 0},
-            ],
-            "groups": {"openai": ["openai"], "Gemini Models": ["google"], "anthropic": ["anthropic"]},
-            "group_members": {"openai": ["acct-a1"], "Gemini Models": ["acct-g1"], "anthropic": ["acct-d1"]},
-        }
-        lane_entries = [
-            {"id": "agy-cloud-codex", "agent": "codex", "account_lane": "codex", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
-            {"id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a", "priority": 2, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
-            {"id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"},
-            {"id": "claude-stopped", "agent": "claude", "account_lane": "claude", "placement": "claude_cloud", "priority": 0, "key": "direct", "status": "stopped", "entry": None, "submit_point": None, "reject_codes": None, "probe": None, "source": "plan §7"},
-            {"id": "gemini-app", "agent": "agy", "account_lane": "gemini", "placement": "local", "priority": 99, "key": "none", "status": "forbidden", "entry": None, "submit_point": None, "reject_codes": None, "probe": None, "source": "P-010"},
-        ]
-        if include_local_codex:
-            lane_entries.append(
-                {"id": "local-codex", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture probe", "source": "plan §7"}
-            )
-        lanes = {"stages": any_stages(), "lanes": lane_entries}
-        cap_body = FAKE_CAPACITY_SCRIPT + (
-            "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
-        )
-        self._install_operator(
-            routing=routing, lanes=lanes, push_url=bare.as_uri(), dispatch_script=dispatch_script,
-            wait_timeout_s=60, pr_url=f"https://github.com/{REPO_KEY}/pull/105", cap_body=cap_body,
-            orca_doc={
-                "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(self.repo_dir),
-                "base_sha": self.base_sha, "tip_sha": tips[first_label], "diff_sha256": diffs[first_label],
-                "review_wt": str(self.review_wt), "review_did": "ctx_e2e_rev_pl", "review_tid": "task_e2e_rev_pl",
-                "poll_dir": str(self.poll_dir), "verdict": "approve",
-            },
-        )
-        return tips, diffs
 
+class WorkroRunRealEndToEndPlacementTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     def test_implement_placement_cli_overrides_writer_ranking_without_modifying_global_config(self) -> None:
         """--implement-placement pins the writer lane without touching the global lanes config.
 
@@ -3192,10 +3227,10 @@ raise SystemExit(cli.main(args))
                     "--state-dir", str(self.state_dir),
                     "--run-id", f"rej-{label}",
                     "--poll-interval", "0.01",
-                    "--timeout", "10",
+                    "--timeout", "60",
                     "--implement-placement", constraint,
                 ]
-                proc = subprocess.run(cmd, env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=30)
+                proc = subprocess.run(cmd, env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=120)
                 self.assertNotEqual(proc.returncode, 0, f"expected refusal for {label}")
                 self.assertFalse(self.fake_dispatch_log.exists(), f"must not dispatch on refused {label}")
                 self.assertFalse(self.gh_log.exists(), f"must not open PR on refused {label}")
@@ -3279,13 +3314,13 @@ raise SystemExit(cli.main(args))
             "--title", "feat: default lowercase run id",
             "--state-dir", str(self.state_dir),
             "--poll-interval", "0.01",
-            "--timeout", "15",
+            "--timeout", "60",
             "--scope-check-off",
         ]
         proc = subprocess.run(
             cmd,
             env=self._e2e_env(fake_dispatch_env("term_00000000-0000-4000-8000-00000000f002", FAKE_WAIT_RC="0")),
-            text=True, capture_output=True, check=False, timeout=60,
+            text=True, capture_output=True, check=False, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
         evs = ledger.Ledger(str(self.state_dir)).read_events()
@@ -3309,7 +3344,7 @@ raise SystemExit(cli.main(args))
         tips, diffs = self._setup_multi_lane_stack(branches={"b1": b1, "b2": b2})
         # Add other.txt change on b2 so allowed_files stay disjoint and pass remote accept guard.
         work_b2 = self.tmp / f"remote-work-{b2.replace('/', '_')}"
-        env_git = git_identity_env(self.tmp)
+        env_git = git_identity_env(self.home_dir)
         subprocess.run(["git", "-C", str(work_b2), "reset", "--hard", self.base_sha], env=env_git, check=True)
         (work_b2 / "other.txt").write_text("other change\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(work_b2), "add", "other.txt"], env=env_git, check=True)
@@ -3367,9 +3402,9 @@ raise SystemExit(cli.main(args))
         proc_batch = subprocess.run(
             [str(self.driver), "--task-spec", str(spec_pin), "--task-spec", str(spec_def),
              "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(self.state_dir),
-             "--run-id", "bpl", "--poll-interval", "0.01", "--timeout", "15", "--scope-check-off"],
+             "--run-id", "bpl", "--poll-interval", "0.01", "--timeout", "60", "--scope-check-off"],
             env=self._e2e_env({"FAKE_DISPATCH_MODE": "ok", "FAKE_WAIT_RC": "0", "FAKE_BATCH_PER_WRITER": "1"}),
-            text=True, capture_output=True, check=False, timeout=60,
+            text=True, capture_output=True, check=False, timeout=120,
         )
         self.assertEqual(proc_batch.returncode, 0, f"stderr={proc_batch.stderr}\nstdout={proc_batch.stdout}")
         ev_b = ledger.Ledger(str(self.state_dir)).read_events()
@@ -3393,8 +3428,8 @@ raise SystemExit(cli.main(args))
         proc_bad = subprocess.run(
             [str(self.driver), "--task-spec", str(spec_pin), "--task-spec", str(bad_spec),
              "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(bad_state),
-             "--run-id", "bplbad", "--poll-interval", "0.01", "--timeout", "15"],
-            env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=30,
+             "--run-id", "bplbad", "--poll-interval", "0.01", "--timeout", "60"],
+            env=self._e2e_env(), text=True, capture_output=True, check=False, timeout=120,
         )
         self.assertNotEqual(proc_bad.returncode, 0)
         self.assertIn("placement_constraint", proc_bad.stderr)

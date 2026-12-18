@@ -226,20 +226,34 @@ def reusable_collected_receipt(events, node_id, dispatch_id=None):
     return rec if workro_dispatch.remote_writer_ok(rec, bad) else None
 
 
+def _submitted_attempt_keys(events, node_id):
+    return {(ev.get("attempt"), ev.get("fence")) for ev in events
+            if ev.get("node") == node_id and ((ev.get("type") == "submit" and ev.get("status") == "submitted") or ev.get("sample_ref"))}
+
+
 def _pre_submit_attempt_keys(events, node_id):
     """(attempt, fence) pairs of node_id that ended strictly before the submit point: no submit and no dispatch id (sample_ref) ever issued."""
-    submitted = {(ev.get("attempt"), ev.get("fence")) for ev in events
-                 if ev.get("node") == node_id and ((ev.get("type") == "submit" and ev.get("status") == "submitted") or ev.get("sample_ref"))}
+    submitted = _submitted_attempt_keys(events, node_id)
     return {(ev.get("attempt"), ev.get("fence")) for ev in events
             if ev.get("node") == node_id and ev.get("type") == "receipt" and ev.get("state") == "before_submit_point"
             and ev.get("status") == "submit_not_started" and (ev.get("attempt"), ev.get("fence")) not in submitted}
 
 
+_POOL_CAP_RECEIPT_REASONS = frozenset({"pool_cap_reached", "before_submit_point:pool_cap_reached"})
+
+
+def _is_pool_cap_pre_submit_receipt(ev, node_id, submitted):
+    """A full host reservation pool refused this attempt before submit; the receipt says nothing about the lane."""
+    return (ev.get("node") == node_id and ev.get("type") == "receipt" and ev.get("state") == "before_submit_point"
+            and ev.get("reason") in _POOL_CAP_RECEIPT_REASONS and (ev.get("attempt"), ev.get("fence")) not in submitted)
+
+
 def without_pre_submit_receipts(events, node_id):
     """Drop node_id receipts of attempts that never reached the submit point, so they do not burn the lane."""
     keys = _pre_submit_attempt_keys(events, node_id)
-    if not keys: return list(events)
-    return [ev for ev in events if not (ev.get("node") == node_id and ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("fence")) in keys)]
+    submitted = _submitted_attempt_keys(events, node_id)
+    return [ev for ev in events if not ((ev.get("node") == node_id and ev.get("type") == "receipt" and (ev.get("attempt"), ev.get("fence")) in keys)
+                                        or _is_pool_cap_pre_submit_receipt(ev, node_id, submitted))]
 
 
 _lanes_burned_by_events = workro_dispatch.failed_lanes
@@ -679,12 +693,18 @@ def _find_release_node_context(events, ledger, node_id):
 
 
 def _review_plan_from_route_result(result):
+    plan_doc = {}
     second = result.get("second_reviewer")
-    if not isinstance(second, dict): return None
-    keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "group", "paid", "single_legal_candidate")
-    plan = {("lane" if key == "lane_id" else key): second[key] for key in keys if key in second and second[key] is not None}
-    if not plan: return None
-    return _ascii({"second_reviewer": plan}, sort=True)
+    if isinstance(second, dict):
+        keys = ("lane_id", "placement", "agent", "family", "model", "launch_model", "effort", "account", "group", "paid", "single_legal_candidate")
+        plan = {("lane" if key == "lane_id" else key): second[key] for key in keys if key in second and second[key] is not None}
+        if plan:
+            plan_doc["second_reviewer"] = plan
+    if result.get("last_resort") is True:
+        plan_doc["last_resort"] = True
+    if not plan_doc:
+        return None
+    return _ascii(plan_doc, sort=True)
 
 
 def _parse_timeout_s(raw):
@@ -1616,6 +1636,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                     if _writer_binding_mismatched(events, writer_node_id, binding.get("family")): return _route_excluded("writer_family_mismatch")
                 review_excluded_families = frozenset()
                 required_reviewer_families = None
+                allow_single_seat_last_resort = False
+                review_excluded_accounts = frozenset()
                 if node.get("type") == "review":
                     detail = scheduler.review_exclusion(args.node_id, now=0)
                     if detail["blocked"]:
@@ -1623,6 +1645,8 @@ def main(argv=None, runner=None, gateway_runner=None):
                         return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
                     review_excluded_families = detail["excluded"]
                     required_reviewer_families = detail["required_reviewer_families"]
+                    allow_single_seat_last_resort = bool(detail.get("live_sibling") and not detail.get("sibling_last_resort"))
+                    review_excluded_accounts = detail.get("sibling_accounts") or frozenset()
                 if args.placement is not None:
                     pl_err, _ = parse_run_placement_constraint(args.placement)
                     if pl_err is not None: return _route_excluded(pl_err)
@@ -1666,9 +1690,17 @@ def main(argv=None, runner=None, gateway_runner=None):
                 now = instant.isoformat()
                 config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
+                router_fn = route_node
+                if allow_single_seat_last_resort:
+                    router_fn = lambda *r_args, **r_kwargs: route_node(
+                        *r_args,
+                        **r_kwargs,
+                        allow_single_seat_last_resort=True,
+                        review_excluded_accounts=review_excluded_accounts,
+                    )
                 with _pre_submit_failures_keep_lane():
                     result = workro_dispatch.route_after_dispatch_failures(
-                        route_node, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
+                        router_fn, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
                         node_id=args.node_id, review_excluded_families=review_excluded_families, required_reviewer_families=required_reviewer_families, **route_extra,
                     )
                 if not result.get("placement"):

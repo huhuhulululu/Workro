@@ -411,7 +411,7 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         ws_cmd = next(c for c, _ in rev_calls if c[:3] == ["orca", "orchestration", "worker-start"])
         self.assertEqual(ws_cmd[ws_cmd.index("--repo") + 1], f"id:{self.REPO_PROJECT_ID}")
         self.assertEqual(ws_cmd[ws_cmd.index("--worktree") + 1], "new-top-level")
-        self.assertNotIn("--effort", ws_cmd)
+        self.assertEqual(ws_cmd[ws_cmd.index("--effort") + 1], "high")
         self.assertNotIn("--json", ws_cmd)
 
         # Review worker writes verdict JSON inside its recorded worktree (reportPath);
