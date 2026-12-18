@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -9,10 +10,11 @@ from pathlib import Path
 import random
 import secrets
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import unittest
 from unittest.mock import patch
 
@@ -517,6 +519,44 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.git(work, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
         return sha
 
+    # Real-time limit for every real git call these collect tests make. The product sizes each
+    # ls-remote timeout from the caller's monotonic clock, which here is a fake clock, so the last
+    # polls of a timeout_s=3.0 / poll_s=1.0 collect would otherwise get only 1 s of real time.
+    REAL_GIT_TIMEOUT_S = 60.0
+    SLOW_LS_REMOTE_S = 2.0
+
+    def _real_time_git(self, cmd, cwd=None, env=None, timeout=None):
+        """Test git runner: runs the real git, bounded by a real-time limit, not the fake-clock one."""
+        limit = max(float(timeout or 0.0), self.REAL_GIT_TIMEOUT_S)
+        p = subprocess.run(list(cmd), cwd=cwd, env=(dict(env) if env is not None else None), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit, check=False)
+        return p.returncode, p.stdout, p.stderr
+
+    def _collect_review(self, dres: Any, *, ledger: Ledger, **kw: Any) -> Any:
+        return cursor_cloud.collect_cursor_cloud_review(dres, ledger=ledger, config_dir=self.config_dir, git_runner=self._real_time_git, **kw)
+
+    @contextlib.contextmanager
+    def _slow_ls_remote_env(self) -> Iterator[None]:
+        """Put a git wrapper first on PATH that sleeps before each ls-remote (no CPU load).
+
+        The wrapper lives in its own temp dir so it survives tearDown/setUp inside the context.
+        """
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git, "git not found")
+        with tempfile.TemporaryDirectory(prefix="slow-git-") as wrap_dir:
+            wrapper = Path(wrap_dir) / "git"
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                'for a in "$@"; do\n'
+                f'  if [ "$a" = "ls-remote" ]; then sleep {self.SLOW_LS_REMOTE_S}; break; fi\n'
+                "done\n"
+                f'exec {shlex.quote(str(real_git))} "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o700)
+            with patch.dict(os.environ, {"PATH": f"{wrap_dir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                self.assertEqual(shutil.which("git"), str(wrapper))
+                yield
+
     def _fake_clock(self, start: float = 0.0) -> Tuple[List[float], Any, Any]:
         box = [start]
         return box, (lambda: box[0]), (lambda dt: box.__setitem__(0, box[0] + max(0.0, float(dt))))
@@ -625,7 +665,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((cf.outcome, cf.approved, cf.reason), ("refused", False, "review_branch_mismatch"))
         self.assertEqual(calls, [])
         _, mono, slp = self._fake_clock(0.0)
-        cm = cursor_cloud.collect_cursor_cloud_review(dres, ledger=ledger, config_dir=self.config_dir, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+        cm = self._collect_review(dres, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
         self.assertEqual((cm.outcome, cm.approved, cm.reason, cm.ledger_recorded), ("missing", False, "review_verdict_missing", True))
 
         # 2) Structural + content refusals -> all review_unparseable, approved=False, ledger recorded.
@@ -661,7 +701,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                     files_val = files_fn(dres.verdict_file, vb)
                 self._push_commit(dres.review_branch, parent_ref=(self.base_sha if use_base_parent else self.receipt_sha), files=files_val, mode_overrides=(modes_fn(dres.verdict_file) if modes_fn else None), second_commit_files=(second_fn(dres.verdict_file, vb) if second_fn else None), tag=label)
                 _, mono, slp = self._fake_clock(0.0)
-                cres = cursor_cloud.collect_cursor_cloud_review(dres, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+                cres = self._collect_review(dres, ledger=ledger, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
                 self.assertEqual((cres.outcome, cres.approved, cres.reason, cres.detail, cres.ledger_recorded), ("unparseable", False, "review_unparseable", exp_detail, True))
 
         # 3) Merge commit (2 parents: receipt_sha + base_sha) -> invalid_commit_parent.
@@ -683,7 +723,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         ).decode().strip()
         self.git(work, "push", "-q", "origin", f"{merge_sha}:refs/heads/{dres.review_branch}")
         _, mono, slp = self._fake_clock(0.0)
-        cmrg = cursor_cloud.collect_cursor_cloud_review(dres, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+        cmrg = self._collect_review(dres, ledger=ledger, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
         self.assertEqual((cmrg.outcome, cmrg.approved, cmrg.reason, cmrg.detail, cmrg.ledger_recorded), ("unparseable", False, "review_unparseable", "invalid_commit_parent", True))
 
         # 4) Rename case: moving an existing tracked file to the verdict filename must be refused.
@@ -702,7 +742,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.git(work_rn, "commit", "-q", "-m", "rename to verdict")
         self.git(work_rn, "push", "-q", "origin", f"HEAD:refs/heads/{dres.review_branch}")
         _, mono, slp = self._fake_clock(0.0)
-        crn = cursor_cloud.collect_cursor_cloud_review(dres, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+        crn = self._collect_review(dres, ledger=ledger, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
         self.assertEqual((crn.outcome, crn.approved, crn.reason, crn.detail, crn.ledger_recorded), ("unparseable", False, "review_unparseable", "extra_or_missing_files", True))
 
     def test_collect_bounded_fetch_and_pre_read_size_cap(self) -> None:
@@ -786,7 +826,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         dres = self._dispatch_review(ledger)
         self._push_commit(dres.review_branch, parent_ref=self.receipt_sha, files={dres.verdict_file: self._verdict_bytes("APPROVE", dres.nonce, self.receipt_sha)}, tag="ag_mis")
         _, mono, slp = self._fake_clock(0.0)
-        bad_ag = cursor_cloud.collect_cursor_cloud_review(dres, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono, reported_agent_id="bc_other_writer")
+        bad_ag = self._collect_review(dres, ledger=ledger, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono, reported_agent_id="bc_other_writer")
         self.assertEqual((bad_ag.outcome, bad_ag.approved, bad_ag.reason, bad_ag.detail, bad_ag.ledger_recorded), ("unparseable", False, "review_unparseable", "agent_mismatch", True))
 
         self.tearDown(); self.setUp()
@@ -794,7 +834,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         dres2 = self._dispatch_review(ledger)
         self._push_commit(dres2.review_branch, parent_ref=self.receipt_sha, files={dres2.verdict_file: self._verdict_bytes("APPROVE", dres2.nonce, self.receipt_sha)}, tag="ag_ok")
         _, mono, slp = self._fake_clock(0.0)
-        ok_ag = cursor_cloud.collect_cursor_cloud_review(dres2, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono, reported_agent_id=dres2.dispatched_agent_id)
+        ok_ag = self._collect_review(dres2, ledger=ledger, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono, reported_agent_id=dres2.dispatched_agent_id)
         self.assertEqual((ok_ag.outcome, ok_ag.approved, ok_ag.reason), ("approve", True, "review_approved"))
 
         # 2) Late verdict past expires_at -> NEVER APPROVE, records ledger receipt, no silent local fallback.
@@ -804,7 +844,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             dres3 = self._dispatch_review(ledger, now=1700000000.0, wait_timeout_s=30.0)
             self._push_commit(dres3.review_branch, parent_ref=self.receipt_sha, files={dres3.verdict_file: self._verdict_bytes("APPROVE", dres3.nonce, self.receipt_sha)}, tag="late_exp")
             _, mono, slp = self._fake_clock(0.0)
-            late1 = cursor_cloud.collect_cursor_cloud_review(dres3, ledger=ledger, config_dir=self.config_dir, now=1700000031.0, sleep_fn=slp, monotonic_fn=mono)
+            late1 = self._collect_review(dres3, ledger=ledger, now=1700000031.0, sleep_fn=slp, monotonic_fn=mono)
             self.assertEqual((late1.outcome, late1.approved, late1.verdict, late1.reason, late1.ledger_recorded), ("late", False, "late", "review_verdict_late", True))
 
             # 3) Late push stabilizing after expires_at during poll -> NEVER APPROVE.
@@ -820,7 +860,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                     self._push_commit(dres4.review_branch, parent_ref=self.receipt_sha, files={dres4.verdict_file: self._verdict_bytes("APPROVE", dres4.nonce, self.receipt_sha)}, tag="late_poll")
                     pushed[0] = True
 
-            late2 = cursor_cloud.collect_cursor_cloud_review(dres4, ledger=ledger, config_dir=self.config_dir, timeout_s=15.0, poll_s=3.0, now=1700000000.0, sleep_fn=delayed_slp, monotonic_fn=mono)
+            late2 = self._collect_review(dres4, ledger=ledger, timeout_s=15.0, poll_s=3.0, now=1700000000.0, sleep_fn=delayed_slp, monotonic_fn=mono)
             self.assertEqual((late2.outcome, late2.approved, late2.reason, late2.ledger_recorded), ("late", False, "review_verdict_late", True))
 
             # 4) Late push after missing timeout receipt cannot become APPROVE.
@@ -828,11 +868,11 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             ledger = Ledger(self.state)
             dres5 = self._dispatch_review(ledger, now=1700000000.0, wait_timeout_s=30.0)
             _, mono, slp = self._fake_clock(0.0)
-            miss = cursor_cloud.collect_cursor_cloud_review(dres5, ledger=ledger, config_dir=self.config_dir, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+            miss = self._collect_review(dres5, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
             self.assertEqual((miss.outcome, miss.approved, miss.reason, miss.ledger_recorded), ("missing", False, "review_verdict_missing", True))
             self._push_commit(dres5.review_branch, parent_ref=self.receipt_sha, files={dres5.verdict_file: self._verdict_bytes("APPROVE", dres5.nonce, self.receipt_sha)}, tag="late_after_miss")
             _, mono2, slp2 = self._fake_clock(0.0)
-            retry = cursor_cloud.collect_cursor_cloud_review(dres5, ledger=ledger, config_dir=self.config_dir, timeout_s=5.0, poll_s=1.0, now=1700000020.0, sleep_fn=slp2, monotonic_fn=mono2)
+            retry = self._collect_review(dres5, ledger=ledger, timeout_s=5.0, poll_s=1.0, now=1700000020.0, sleep_fn=slp2, monotonic_fn=mono2)
             self.assertEqual((retry.outcome, retry.approved, retry.reason), ("refused", False, "already_collected"))
             self.assertFalse(any(ev.get("review_verdict") == "approve" for ev in ledger.read_events()))
 
@@ -848,8 +888,27 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                     ev.pop("expires_at", None)
             Path(ledger.path).write_text("\n".join(json.dumps(ev) for ev in raw_lines) + "\n", encoding="utf-8")
             _, mono3, slp3 = self._fake_clock(0.0)
-            no_exp = cursor_cloud.collect_cursor_cloud_review(dres6, ledger=ledger, config_dir=self.config_dir, now=1700000005.0, sleep_fn=slp3, monotonic_fn=mono3)
+            no_exp = self._collect_review(dres6, ledger=ledger, now=1700000005.0, sleep_fn=slp3, monotonic_fn=mono3)
             self.assertEqual((no_exp.outcome, no_exp.approved, no_exp.verdict, no_exp.reason, no_exp.ledger_recorded), ("late", False, "late", "review_verdict_late", True))
+
+    def test_collect_missing_verdict_replay_with_slow_ls_remote(self) -> None:
+        # Issue 342 replay: each real ls-remote takes ~2 s, with no CPU load, and the same missing-verdict
+        # collect calls (timeout_s=3.0, poll_s=1.0 on a fake clock) as the two tests above must still
+        # report missing / review_verdict_missing / ledger recorded, not refused / ls_remote_failed.
+        with self._slow_ls_remote_env():
+            with self.subTest(case="other_branch_recorded_branch_absent"):
+                ledger = Ledger(self.state)
+                dres = self._dispatch_review(ledger)
+                _, mono, slp = self._fake_clock(0.0)
+                cm = self._collect_review(dres, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+                self.assertEqual((cm.outcome, cm.approved, cm.reason, cm.ledger_recorded), ("missing", False, "review_verdict_missing", True))
+            with self.subTest(case="late_push_after_missing_timeout"):
+                self.tearDown(); self.setUp()
+                ledger = Ledger(self.state)
+                dres5 = self._dispatch_review(ledger, now=1700000000.0, wait_timeout_s=30.0)
+                _, mono, slp = self._fake_clock(0.0)
+                miss = self._collect_review(dres5, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
+                self.assertEqual((miss.outcome, miss.approved, miss.reason, miss.ledger_recorded), ("missing", False, "review_verdict_missing", True))
 
 
 class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
