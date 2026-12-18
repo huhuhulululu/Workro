@@ -410,6 +410,183 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
         )
         self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
 
+    def test_settled_non_live_liveness_releases_without_reclaimable_terminal_state(self) -> None:
+        """Finding 1: settled succeeded/completed with liveness != live (e.g. unverifiable) releases even with active terminalState."""
+        records = (
+            (
+                "completed_settled_unverifiable_active",
+                {
+                    "ok": True,
+                    "result": {
+                        "dispatchId": self.DISPATCH_ID,
+                        "state": "completed",
+                        "stage": "settled",
+                        "liveness": "unverifiable",
+                        "terminalState": "active",
+                    },
+                },
+            ),
+            (
+                "succeeded_settled_unverifiable_active",
+                {
+                    "ok": True,
+                    "result": {
+                        "dispatchId": self.DISPATCH_ID,
+                        "state": "succeeded",
+                        "stage": "settled",
+                        "liveness": "unverifiable",
+                        "terminalState": "active",
+                    },
+                },
+            ),
+        )
+        for label, payload in records:
+            with self.subTest(record=label):
+                self._reset_fixture()
+                runner, _ = self._make_worker_show_runner(payload)
+                code, rows, err = self._invoke(
+                    "release",
+                    self.NODE_ID,
+                    "--reason",
+                    "settled non-live worker",
+                    "--verify-stopped",
+                    runner=runner,
+                )
+                self.assertEqual(code, 0, (rows, err))
+                self.assertEqual(
+                    rows[0],
+                    {
+                        "released": True,
+                        "node": self.NODE_ID,
+                        "dispatch_id": self.DISPATCH_ID,
+                        "reason": "operator_stopped",
+                    },
+                )
+                self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
+                reg = json.loads(host_reservations.registry_path(self.config_dir).read_text(encoding="utf-8"))
+                self.assertEqual(reg["entries"], {})
+
+    def test_existing_stopped_worker_nested_fields_unchanged_from_base(self) -> None:
+        """Finding 2: nested worker.waitingOnHuman/worker.stage must not regress existing stopped-state release."""
+        nested_stopped_records = (
+            (
+                "nested_worker_stopped_waiting_on_human_only_in_worker",
+                {
+                    "ok": True,
+                    "result": {
+                        "worker": {
+                            "dispatchId": self.DISPATCH_ID,
+                            "state": "stopped",
+                            "liveness": "exited",
+                            "waitingOnHuman": True,
+                        },
+                    },
+                },
+            ),
+            (
+                "nested_worker_stopped_server_record_only_in_worker",
+                {
+                    "ok": True,
+                    "result": {
+                        "worker": {
+                            "dispatchId": self.DISPATCH_ID,
+                            "state": "stopped",
+                            "liveness": "exited",
+                            "stage": "server_record",
+                        },
+                    },
+                },
+            ),
+        )
+        for label, payload in nested_stopped_records:
+            with self.subTest(record=label):
+                self._reset_fixture()
+                runner, _ = self._make_worker_show_runner(payload)
+                code, rows, err = self._invoke(
+                    "release",
+                    self.NODE_ID,
+                    "--reason",
+                    "stopped worker nested compatibility",
+                    "--verify-stopped",
+                    runner=runner,
+                )
+                self.assertEqual(code, 0, (rows, err))
+                self.assertEqual(
+                    rows[0],
+                    {
+                        "released": True,
+                        "node": self.NODE_ID,
+                        "dispatch_id": self.DISPATCH_ID,
+                        "reason": "operator_stopped",
+                    },
+                )
+                self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
+
+        # Negative cases: settled succeeded with worker-only waitingOnHuman/server_record and stopped with unverifiable liveness stay refused.
+        self._reset_fixture()
+        before = self._ledger_bytes()
+        refused_records = (
+            (
+                "nested_worker_succeeded_settled_waiting_on_human",
+                {
+                    "ok": True,
+                    "result": {
+                        "worker": {
+                            "dispatchId": self.DISPATCH_ID,
+                            "state": "succeeded",
+                            "stage": "settled",
+                            "liveness": "exited",
+                            "waitingOnHuman": True,
+                        },
+                    },
+                },
+            ),
+            (
+                "nested_worker_succeeded_server_record",
+                {
+                    "ok": True,
+                    "result": {
+                        "worker": {
+                            "dispatchId": self.DISPATCH_ID,
+                            "state": "succeeded",
+                            "stage": "server_record",
+                            "liveness": "exited",
+                        },
+                    },
+                },
+            ),
+            (
+                "stopped_unverifiable_liveness_stays_refused",
+                {
+                    "ok": True,
+                    "result": {
+                        "dispatchId": self.DISPATCH_ID,
+                        "state": "stopped",
+                        "stage": "settled",
+                        "liveness": "unverifiable",
+                        "terminalState": "reclaimable",
+                    },
+                },
+            ),
+        )
+        for label, payload in refused_records:
+            with self.subTest(refused=label):
+                runner, _ = self._make_worker_show_runner(payload)
+                code, rows, _ = self._invoke(
+                    "release",
+                    self.NODE_ID,
+                    "--reason",
+                    "check nested refusal",
+                    "--verify-stopped",
+                    runner=runner,
+                )
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(self._ledger_bytes(), before)
+                self.assertEqual(
+                    host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0),
+                    {"local": {"local": 1}},
+                )
+
     def test_completed_case_insensitive_and_unreadable_behavior(self) -> None:
         """Verify case-insensitive completed/succeeded settled rules and unreadable fail-closed behavior."""
         sub_ev = {"sample_ref": self.DISPATCH_ID, "placement": "local"}
@@ -418,6 +595,7 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
             ("SUCCEEDED_EXITED_no_terminal", {"dispatchId": self.DISPATCH_ID, "state": "SUCCEEDED", "stage": "SETTLED", "liveness": "EXITED"}, "succeeded"),
             ("completed_live_released", {"dispatchId": self.DISPATCH_ID, "state": "completed", "stage": "settled", "liveness": "live", "terminalState": "released"}, "completed"),
             ("completed_no_liveness", {"dispatchId": self.DISPATCH_ID, "state": "completed", "stage": "settled"}, "completed"),
+            ("completed_unverifiable_active", {"dispatchId": self.DISPATCH_ID, "state": "completed", "stage": "settled", "liveness": "unverifiable", "terminalState": "active"}, "completed"),
         )
         for label, result, expected_state in accepted:
             with self.subTest(accepted=label):
@@ -431,8 +609,8 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
 
         rejected = (
             ("completed_live_active", {"dispatchId": self.DISPATCH_ID, "state": "completed", "stage": "settled", "liveness": "live", "terminalState": "active"}, "worker_still_live"),
-            ("completed_unverifiable_active", {"dispatchId": self.DISPATCH_ID, "state": "completed", "stage": "settled", "liveness": "unverifiable", "terminalState": "active"}, "worker_still_live"),
             ("stopped_live_reclaimable_stays_refused", {"dispatchId": self.DISPATCH_ID, "state": "stopped", "stage": "settled", "liveness": "live", "terminalState": "reclaimable"}, "worker_still_live"),
+            ("stopped_unverifiable_active_stays_refused", {"dispatchId": self.DISPATCH_ID, "state": "stopped", "stage": "settled", "liveness": "unverifiable", "terminalState": "active"}, "worker_still_live"),
         )
         for label, result, expected_reason in rejected:
             with self.subTest(rejected=label):
