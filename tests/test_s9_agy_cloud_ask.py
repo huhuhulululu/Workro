@@ -66,6 +66,10 @@ _SAFE_TOOLS = (
 _SYNTH_SK = "sk" + "-synthsecret1234567890abcd"
 _SYNTH_GH = "gh" + "p_" + ("a" * 30)
 _SYNTH_BEARER = "Ab3Cd6Ef9Gh2Ij5Kl8Mn1Op4"
+_COMMIT_ALLOWED_CHANGE = (
+    'printf "def answer():\n    return 42\n" > src/app.py\n'
+    'git add src/app.py && git commit -q -m "update app" || exit 3\n'
+)
 
 
 def _signed_policy(repos: dict, legacy: dict) -> dict:
@@ -237,6 +241,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         *,
         before_wait_hook: str = "",
         wait_stderr_log: Path | None = None,
+        wait_out: Path | None = None,
     ) -> Path:
         """Thin wrapper exporting isolated test env vars, then execing the REAL agy-dispatch.sh."""
         wrapper = self.root_real / name
@@ -251,6 +256,8 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             )
         else:
             wait_exec = f'  exec "{self.fake_bin / "bash"}" "{AGY_DISPATCH}" wait --poll 1 "$@"\n'
+        if wait_out is not None:
+            wait_exec = f'  set -- --out "{wait_out}" "$@"\n' + wait_exec
         wrapper.write_text(
             "#!/bin/sh\n"
             f'export HOME="{self.fake_home}"\n'
@@ -788,6 +795,116 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
                 "Question: missing result json.",
             ],
         )
+
+
+    def test_r3_1_exit_zero_without_valid_result_pushes_unmarked_commit(self) -> None:
+        for suffix in ("missing", "empty", "invalid"):
+            with self.subTest(result=suffix):
+                item = f"impl-r31-{suffix}"
+                command = {
+                    "missing": f'rm -f "$WORKRO_CLOUD_STATE_DIR"/agy-tasks/{item}-*/headless-result.json',
+                    "empty": ":",
+                    "invalid": "printf '{not-valid-json'",
+                }[suffix]
+                self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f"{command} || exit 3\nexit 0")
+                wrapper = self._write_dispatch_wrapper(f"dispatch_{item}.sh")
+                result, receipt, _ = self._dispatch_and_collect(item, wrapper)
+                tip = self._origin_ref_sha(f"workro/{item}")
+                self.assertEqual((result.outcome, result.exit_code), ("needs_human", 20))
+                self.assertTrue(tip)
+                self.assertEqual(result.commit, tip)
+                self.assertEqual(receipt.get("commit"), tip)
+                self.assertNotIn("report_path", receipt)
+
+    def test_r3_2_malformed_result_does_not_override_observed_marker(self) -> None:
+        for suffix, replacement in (("empty", "{}"), ("response", '{"response":"No marker here."}')):
+            with self.subTest(result=suffix):
+                item = f"impl-r32-{suffix}"
+                payload = json.dumps({"status": "SUCCESS", "result": f"AGY-SHIP-OK workro/{item}"})
+                self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f"printf '%s\\n' '{payload}'\n")
+                wrapper = self._write_dispatch_wrapper(
+                    f"dispatch_{item}.sh",
+                    before_wait_hook=(
+                        '_i=0\n'
+                        'while [ "$_i" -lt 100 ]; do\n'
+                        f'  for _f in "$WORKRO_CLOUD_STATE_DIR"/agy-tasks/{item}-*/headless-status.json; do\n'
+                        '    if [ -f "$_f" ]; then\n'
+                        f'''      printf '%s\\n' '{replacement}' > "$(dirname "$_f")/headless-result.json" || exit 3\n'''
+                        '      _updated=yes\n'
+                        '      break 2\n'
+                        '    fi\n'
+                        '  done\n'
+                        '  sleep 0.1\n'
+                        '  _i=$((_i + 1))\n'
+                        'done\n'
+                        '[ "${_updated:-}" = yes ] || exit 3'
+                    ),
+                )
+                result, receipt, _ = self._dispatch_and_collect(item, wrapper)
+                tip = self._origin_ref_sha(f"workro/{item}")
+                self.assertEqual((result.outcome, result.exit_code), ("pushed", 0))
+                self.assertTrue(tip)
+                self.assertEqual(receipt.get("commit"), tip)
+                self.assertEqual(receipt["status"], "completed")
+
+    def test_r3_3_oversized_response_keeps_scrubbed_bounded_opening(self) -> None:
+        payload = self.root_real / "r33_result.json"
+        response = f"Opening note: Bearer {_SYNTH_BEARER}\n" + ("Z" * (1024 * 1024)) + "\nTrailing note"
+        payload.write_text(json.dumps({"status": "SUCCESS", "response": response}), encoding="utf-8")
+        stderr = self.root_real / "r33_wait.stderr"
+        self._write_fake_agy(
+            _COMMIT_ALLOWED_CHANGE
+            + 'printf "Question: confirm scope.\n" > CLOUD_ASK.md\n'
+            + f'cat "{payload}"\n'
+        )
+        wrapper = self._write_dispatch_wrapper("dispatch_r33.sh", wait_stderr_log=stderr)
+        result, receipt, _ = self._dispatch_and_collect("impl-r33", wrapper)
+        tip = self._origin_ref_sha("workro/impl-r33")
+        self.assertTrue(tip)
+        self.assertEqual((result.outcome, result.exit_code, result.commit), ("needs_human", 20, tip))
+        self.assertEqual(receipt.get("report_path"), "CLOUD_ASK.md")
+        ask = "\n".join(receipt["ask_lines"])
+        self.assertIn("Opening note: Bearer", ask)
+        for body in (ask, stderr.read_text(encoding="utf-8")):
+            self.assertNotIn(_SYNTH_BEARER, body)
+            self.assertNotIn("Z" * 401, body)
+
+    def test_r3_4_guard_refusal_keeps_original_reason(self) -> None:
+        self._write_fake_agy(
+            'printf "VALUE = 99\n" > src/other.py\n'
+            'git add src/other.py && git commit -q -m "out of scope" || exit 3\n'
+            'printf "Question: confirm scope.\n" > CLOUD_ASK.md\n'
+            'git add CLOUD_ASK.md && git commit -q -m "add ask" || exit 3\n'
+            'printf \'{"status":"SUCCESS","response":"Agent mentioned permission denied."}\n\'\n'
+        )
+        stderr = self.root_real / "r34_wait.stderr"
+        wrapper = self._write_dispatch_wrapper("dispatch_r34.sh", wait_stderr_log=stderr)
+        result, receipt, _ = self._dispatch_and_collect("impl-r34", wrapper)
+        self.assertEqual(result.reason, "needs_human: 需要人工介入")
+        self.assertEqual((result.outcome, result.exit_code, result.commit), ("needs_human", 20, None))
+        self.assertEqual(receipt["reason"], "needs_human: 需要人工介入")
+        self.assertEqual(receipt["ask_lines"], ["Question: confirm scope."])
+        self.assertEqual(self._origin_ref_sha("workro/impl-r34"), "")
+        self.assertNotIn("Agent mentioned permission denied.", stderr.read_text(encoding="utf-8"))
+
+    def test_r3_5_clean_completion_writes_original_result_to_wait_out(self) -> None:
+        result_text = "\n".join([
+            "Detailed result",
+            *[f"Line {i:02d} " + "x" * 400 for i in range(20)],
+            "AGY-SHIP-OK workro/impl-r35",
+        ])
+        payload = self.root_real / "r35_result.json"
+        payload.write_text(
+            json.dumps({"status": "SUCCESS", "result": result_text, "response": "Separate agent response."}),
+            encoding="utf-8",
+        )
+        self._write_fake_agy(_COMMIT_ALLOWED_CHANGE + f'cat "{payload}"\n')
+        out = self.root_real / "r35_wait.out"
+        wrapper = self._write_dispatch_wrapper("dispatch_r35.sh", wait_out=out)
+        result, receipt, _ = self._dispatch_and_collect("impl-r35", wrapper)
+        self.assertEqual((result.outcome, result.exit_code), ("pushed", 0))
+        self.assertEqual(receipt["status"], "completed")
+        self.assertEqual(out.read_text(encoding="utf-8"), result_text + "\n")
 
 
 if __name__ == "__main__":
