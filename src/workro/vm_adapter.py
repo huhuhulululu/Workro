@@ -55,6 +55,10 @@ MAX_SUITE_TIMEOUT_S = 600
 DEFAULT_ACQUIRE_TIMEOUT_S = 90.0
 MAX_ACQUIRE_TIMEOUT_S = 120.0
 DEFAULT_RUN_OVERHEAD_S = 60.0
+WRITER_RUN_ENV = "WORKRO_VM_WRITER_RUN"
+WRITER_DELETE_TIMEOUT_S = 25
+WRITER_TEARDOWN_S = 75.0
+WRITER_OUTER_MARGIN_S = 5.0
 MIN_LEASE_MAX_RUNTIME_S = 60
 MAX_LEASE_MAX_RUNTIME_S = 86400
 INSTABOX_MAX_TTL_S = 7200
@@ -103,6 +107,8 @@ class RunResult:
     raw_rc: Optional[int] = None
     http_status: Optional[int] = None
     ambiguous: bool = False
+    vm_deleted: bool = False
+    teardown_pending: bool = False
 
 
 def _clean_token(v, allow_dash=False):
@@ -396,7 +402,7 @@ def _wait_process_group_exit(pgid, deadline, argv, timeout):
 def _run_proc_capped(
     argv, timeout, env, max_stdout_bytes, *,
     capture_stderr=False, max_stderr_bytes=65536, on_spawn=None,
-    graceful_kill_s=0.5, escalate_sig=None, cwd=None,
+    graceful_kill_s=0.5, escalate_sig=None, cwd=None, defer_interrupt=False,
 ):
     """Run argv in its own process group/session with monotonic timeout, capped output, and full group reap."""
     deadline = time.monotonic() + max(0.0, float(timeout))
@@ -468,6 +474,12 @@ def _run_proc_capped(
         return None, None, b"".join(err_chunks), "exec_failed"
     except BaseException:
         try:
+            if defer_interrupt and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass
             _kill_process_group(proc, graceful_s=graceful_kill_s, escalate_sig=eff_escalate)
         except BaseException:
             _reap_process_group(proc)
@@ -481,8 +493,8 @@ def _run_proc_capped(
     return rc, b"".join(out_chunks), b"".join(err_chunks), None
 
 
-def _run_capped_detail(argv, timeout, env, max_bytes):
-    rc, raw, _, fail_reason = _run_proc_capped(argv, timeout, env, max_bytes)
+def _run_capped_detail(argv, timeout, env, max_bytes, **kwargs):
+    rc, raw, _, fail_reason = _run_proc_capped(argv, timeout, env, max_bytes, **kwargs)
     return rc, raw, fail_reason
 
 
@@ -532,7 +544,7 @@ def _validate_run_output(doc):
     if doc.get("v") is not None and (type(doc["v"]) is not int or doc["v"] < 1):
         return None
     if any(doc.get(k) is not None and type(doc.get(k)) is not bool
-           for k in ("timed_out", "oom_killed", "truncated", "invalid_utf8", "ambiguous")):
+           for k in ("timed_out", "oom_killed", "truncated", "invalid_utf8", "ambiguous", "vm_deleted", "teardown_pending")):
         return None
     if any(doc.get(k) is not None and type(doc.get(k)) is not str for k in ("stdout", "stderr", "error", "reason")):
         return None
@@ -572,6 +584,8 @@ def _map_run_result(rc, doc, *, fail_reason=None):
         "raw_rc": doc.get("raw_rc") if doc.get("raw_rc") is not None else rc,
         "http_status": doc.get("http_status"),
         "ambiguous": bool(doc.get("ambiguous", False)),
+        "vm_deleted": doc.get("vm_deleted") is True,
+        "teardown_pending": doc.get("teardown_pending") is True,
     }
 
     def _build(status, **overrides):
@@ -679,7 +693,7 @@ class VMLeaseAdapter:
         return _map_result("acquire", *self._exec("acquire", args, timeout=budget))
 
     def run(self, lease, args=(), *, suite_timeout, run_overhead_s=DEFAULT_RUN_OVERHEAD_S,
-            max_output_bytes=MAX_OUTPUT_LIMIT):
+            max_output_bytes=MAX_OUTPUT_LIMIT, writer=False):
         """Run a test suite on an unconsumed leased handle with dedicated timeout/output budgets."""
         if type(lease) is not LeaseResult:
             raise ValueError("run requires a LeaseResult")
@@ -701,7 +715,14 @@ class VMLeaseAdapter:
         run_args = _prepare_run_args(args, suite_timeout)
         outer_timeout = min(MAX_TIMEOUT_S, float(suite_timeout) + float(run_overhead_s))
         argv = [self._validated_entry(), "run", lease.handle] + run_args
-        rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, self._child_env, max_output_bytes)
+        writer = writer or any(arg == "--writer-cmd" or arg.startswith("--writer-cmd=") for arg in run_args)
+        env = self._child_env
+        if writer:
+            env = {**env, WRITER_RUN_ENV: "1"}
+            outer_timeout = max(outer_timeout, suite_timeout + WRITER_TEARDOWN_S + WRITER_OUTER_MARGIN_S)
+            rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, env, max_output_bytes, defer_interrupt=True)
+        else:
+            rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, env, max_output_bytes)
         doc = None if raw is None else _parse_run_output(raw)
         return _map_run_result(rc, doc, fail_reason=fail_reason)
 
@@ -2045,8 +2066,12 @@ class VMWriterAdapter:
             eff_overhead = max(0.0, min(DEFAULT_RUN_OVERHEAD_S, rem - float(eff_suite_timeout)))
             run_res = self.lease_adapter.run(
                 lease_res, list(common_args) + list(extra_run_args),
-                suite_timeout=eff_suite_timeout, run_overhead_s=eff_overhead,
+                suite_timeout=eff_suite_timeout, run_overhead_s=eff_overhead, writer=True,
             )
+            if run_res.vm_deleted or run_res.teardown_pending:
+                with _CONSUME_LOCK:
+                    object.__setattr__(lease_res, "_consumed", True)
+                released = run_res.vm_deleted
             if run_res.raw_rc == 5:
                 return _trip_rc5()
             if run_res.status == "timeout" or run_res.timed_out or float(now_fn()) > attempt.deadline:

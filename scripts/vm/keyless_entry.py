@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import errno
 import hashlib
 import json
@@ -48,6 +49,9 @@ from workro.vm_adapter import (
     MIN_SUITE_TIMEOUT_S,
     QUIET_HTTP_CODES,
     VM_WRITER_TURN_BUDGETS,
+    WRITER_RUN_ENV,
+    WRITER_TEARDOWN_S,
+    WRITER_DELETE_TIMEOUT_S,
     _SAFE_TASK_ID_RE,
     _decode_json_object,
     _kill_process_group,
@@ -65,6 +69,7 @@ PUSH_TIMEOUT_CAP_S = 30.0
 JOB_KILL_TIMEOUT_CAP_S = 15.0
 REMOTE_CLEANUP_TIMEOUT_CAP_S = 15.0
 JOB_WAIT_CHUNK_S = 60
+JOB_WAIT_MAX_FAILURES = 3
 JOB_KILL_CONFIRM_WAIT_S = 5
 EXEC_OVERHEAD_S = 30.0
 DEFAULT_MAX_RUNTIME_S = 1800
@@ -130,13 +135,19 @@ _SCHEMA_STMTS = (
         handle TEXT NOT NULL,
         claim_pid INTEGER NOT NULL,
         claim_token TEXT NOT NULL,
-        started_at_epoch INTEGER NOT NULL
+        started_at_epoch INTEGER NOT NULL,
+        teardown_reason TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS released_run (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        handle TEXT NOT NULL
     )""",
 )
 
 _REMOTE_EXTRACT_AND_RUN_PY = (
     "import os, shutil, signal, subprocess, sys, tarfile, tempfile\n"
     "tar_path, suite_cmd = sys.argv[1], sys.argv[2]\n"
+    "cancel_path = sys.argv[3] if len(sys.argv) > 3 else None\n"
     "use_data_filter = hasattr(tarfile, 'data_filter')\n"
     "def unsafe_member():\n"
     "    sys.stderr.write('unsafe tar member\\n'); sys.exit(125)\n"
@@ -195,10 +206,25 @@ _REMOTE_EXTRACT_AND_RUN_PY = (
     "                tf.extract(m, path=work, filter='data')\n"
     "            else:\n"
     "                manual_extract(tf, m, work)\n"
-    "    rc = subprocess.run(\n"
-    "        ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
-    "         'LANG=C', 'TMPDIR=' + vm_tmp, 'sh', '-c', suite_cmd], cwd=work\n"
-    "    ).returncode\n"
+    "    command = ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
+    "               'LANG=C', 'TMPDIR=' + vm_tmp, 'sh', '-c', suite_cmd]\n"
+    "    if cancel_path is None:\n"
+    "        rc = subprocess.run(command, cwd=work).returncode\n"
+    "    else:\n"
+    "        proc = subprocess.Popen(command, cwd=work, start_new_session=True)\n"
+    "        try:\n"
+    "            while not os.path.exists(cancel_path):\n"
+    "                try:\n"
+    "                    rc = proc.wait(timeout=0.25)\n"
+    "                    break\n"
+    "                except subprocess.TimeoutExpired:\n"
+    "                    pass\n"
+    "            else:\n"
+    "                rc = 124\n"
+    "        finally:\n"
+    "            try: os.killpg(proc.pid, signal.SIGKILL)\n"
+    "            except ProcessLookupError: pass\n"
+    "            proc.wait()\n"
     "finally:\n"
     "    shutil.rmtree(root, ignore_errors=True)\n"
     "    try: os.unlink(tar_path)\n"
@@ -211,6 +237,9 @@ _REMOTE_EXTRACT_AND_RUN_PY = (
     "    sys.exit(128 + sig)\n"
     "sys.exit(rc)\n"
 )
+
+
+_REMOTE_CANCEL_SUITE_PY = "import sys; open(sys.argv[1], 'ab').close()"
 
 
 _REMOTE_WRITER_SETUP_PY = (
@@ -668,6 +697,18 @@ print(json.dumps(dict(sha=sha, results=results)))
 """
 
 
+class _RunInterrupted(BaseException):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+
+
+def _interrupt_run(signum: int, _frame: Any) -> None:
+    # Further cancellation signals do not interrupt teardown.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1):
+        signal.signal(sig, signal.SIG_IGN)
+    raise _RunInterrupted(signum)
+
+
 class _CliError(Exception):
     pass
 
@@ -712,7 +753,8 @@ def _emit(payload: Dict[str, Any], rc: int) -> int:
 
 
 def _emit_run_err(error: str, rc: int, *, http_status: Optional[int] = None, ambiguous: bool = False,
-                  timed_out: bool = False, truncated: bool = False, raw_rc: Optional[int] = None) -> int:
+                  timed_out: bool = False, truncated: bool = False, raw_rc: Optional[int] = None,
+                  emit: Any = None) -> int:
     doc: Dict[str, Any] = {"status": "error", "error": error}
     if type(http_status) is int:
         doc["http_status"] = http_status
@@ -724,7 +766,7 @@ def _emit_run_err(error: str, rc: int, *, http_status: Optional[int] = None, amb
         doc["truncated"] = True
     if type(raw_rc) is int:
         doc["raw_rc"] = raw_rc
-    return _emit(doc, rc)
+    return (emit or _emit)(doc, rc)
 
 
 def _is_pid_dead(pid: int) -> bool:
@@ -1115,6 +1157,9 @@ def _open_state_db(sess_fd: int, sess_path: Path, deadline: float) -> sqlite3.Co
                             conn.execute("ALTER TABLE slot ADD COLUMN provider_pgid INTEGER")
                         if "image" not in slot_cols:
                             conn.execute("ALTER TABLE slot ADD COLUMN image TEXT")
+                        run_cols = {r[1] for r in conn.execute("PRAGMA table_info(run_claim)")}
+                        if "teardown_reason" not in run_cols:
+                            conn.execute("ALTER TABLE run_claim ADD COLUMN teardown_reason TEXT")
                         conn.execute("COMMIT")
                     except BaseException:
                         try:
@@ -1769,9 +1814,9 @@ def _emit_run_result(
     timed_out: bool = False, oom_killed: bool = False, truncated: bool = False,
     invalid_utf8: bool = False, stdout: str = "", stderr: str = "", error: str = "",
     duration_ms: Optional[int] = None, raw_rc: Optional[int] = None,
-    http_status: Optional[int] = None,
+    http_status: Optional[int] = None, emit: Any = None,
 ) -> int:
-    return _emit({
+    return (emit or _emit)({
         "status": status, "exit_code": exit_code, "signal": signal_val,
         "timed_out": timed_out, "oom_killed": oom_killed,
         "truncated": truncated, "invalid_utf8": invalid_utf8,
@@ -1825,11 +1870,12 @@ def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job
 
 def _run_writer_mode(
     *, args: argparse.Namespace, writer_cmd: str, provider_cmd: str,
-    pid: str, vm_id: str, remote_tar: str, deadline: float, suite_timeout: int,
-    clear_run_claim: Any, record_cooldown_and_clear_claim: Any,
+    pid: str, vm_id: str, remote_tar: str, deadline: float, work_deadline: float, suite_timeout: int,
+    emit: Any, record_cooldown: Any,
 ) -> int:
+    run_error = partial(_emit_run_err, emit=emit)
+    run_result = partial(_emit_run_result, emit=emit)
     run_start = time.monotonic()
-    work_deadline = min(deadline, run_start + float(suite_timeout))
     remote_root: Optional[str] = None
     remote_cleaned = False
     active_job_id: Optional[str] = None
@@ -1851,14 +1897,8 @@ def _run_writer_mode(
     def _elapsed_ms() -> int:
         return max(0, int((time.monotonic() - run_start) * 1000))
 
-    def _claim_releasable() -> bool:
+    def _job_settled() -> bool:
         return not job_unsettled and (status_read or not ended_by_wait)
-
-    def _release_claim_if_proven() -> bool:
-        if not _claim_releasable():
-            return False
-        clear_run_claim()
-        return True
 
     def _note_status_read(stdout_text: Any) -> None:
         nonlocal status_read
@@ -1866,11 +1906,10 @@ def _run_writer_mode(
             status_read = True
 
     def _quiet_stop(code: int, ra: Optional[int], reason: str, *, emit: bool = True) -> int:
-        # Cooldown and quiet_stop are persisted on every 429; the claim is cleared only when
-        # the writer job is proven ended (or never started), never by the cooldown itself.
+        # This provider cooldown applies to deletion as well as job calls.
         nonlocal quiet_stopped
         quiet_stopped = True
-        return record_cooldown_and_clear_claim(code, ra, reason, emit=emit, clear_claim=_claim_releasable())
+        return record_cooldown(code, ra, reason, report=emit)
 
     def _kill_active_job(*, emit_cooldown: bool = True) -> Tuple[bool, Optional[int], Optional[int], Optional[int]]:
         nonlocal active_job_id, job_unsettled, kill_acked
@@ -1955,16 +1994,16 @@ def _run_writer_mode(
             if cd_rc is not None:
                 return cd_rc
         if not kill_ok or job_unsettled:
-            return _emit_run_err(
+            return run_error(
                 "job_kill_unconfirmed", 4,
                 timed_out=True, raw_rc=jk_rc, http_status=jk_http, ambiguous=True,
             )
         cd_rc = _cleanup_remote()
         if cd_rc is not None:
             return cd_rc
-        if not _release_claim_if_proven():
-            return _emit_run_err("writer_status_unproven", 4, timed_out=True, ambiguous=True)
-        return _emit_run_result(
+        if not _job_settled():
+            return run_error("writer_status_unproven", 4, timed_out=True, ambiguous=True)
+        return run_result(
             status="timeout", timed_out=True, stdout="", stderr=stderr_msg,
             duration_ms=_elapsed_ms(),
         )
@@ -1986,14 +2025,14 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            return _emit_run_err(
+            return run_error(
                 err_code, rc,
                 truncated=truncated, raw_rc=raw_rc if raw_rc is not None else jk_rc,
                 http_status=http_status if http_status is not None else jk_http,
                 ambiguous=True,
             )
         if not kill_ok:
-            return _emit_run_err(
+            return run_error(
                 "job_kill_unconfirmed", 4,
                 truncated=truncated,
                 raw_rc=jk_rc if jk_rc is not None else raw_rc,
@@ -2004,7 +2043,7 @@ def _run_writer_mode(
         if cd_rc is not None:
             return cd_rc
         # The wait error itself stays ambiguous; the claim is left for the reconcile path.
-        return _emit_run_err(
+        return run_error(
             err_code, rc,
             truncated=truncated, raw_rc=raw_rc, http_status=http_status,
             ambiguous=True,
@@ -2031,27 +2070,21 @@ def _run_writer_mode(
         if s_rc is None:
             if s_fail == "provider_timeout":
                 return _finish_timeout("setup timed out\n")
-            clear_run_claim()
-            return _emit_run_err(s_fail or "exec_failed", 4, truncated=(s_fail == "output_overflow"), ambiguous=True)
+            return run_error(s_fail or "exec_failed", 4, truncated=(s_fail == "output_overflow"), ambiguous=True)
         if s_rc == 2:
-            clear_run_claim()
-            return _emit_run_err("egress_denied" if (isinstance(s_doc, dict) and s_doc.get("egress_denied") is True) else "exec_denied", 2)
+            return run_error("egress_denied" if (isinstance(s_doc, dict) and s_doc.get("egress_denied") is True) else "exec_denied", 2)
         if s_rc != 0:
-            clear_run_claim()
-            return _emit_run_err("exec_provider_error", 4, raw_rc=s_rc, http_status=s_http, ambiguous=True)
+            return run_error("exec_provider_error", 4, raw_rc=s_rc, http_status=s_http, ambiguous=True)
         s_parsed = _validate_run_output(s_doc)
         if s_parsed is None:
-            clear_run_claim()
-            return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
+            return run_error("malformed_exec_json", 4, ambiguous=True)
         s_st = s_parsed["status"]
         if s_st == "error" or s_parsed.get("ambiguous") is True:
-            clear_run_claim()
-            return _emit_run_err("exec_provider_error", 4, http_status=s_http, ambiguous=True)
+            return run_error("exec_provider_error", 4, http_status=s_http, ambiguous=True)
         if s_st == "timeout" or s_parsed.get("timed_out") is True:
             return _finish_timeout(s_parsed.get("stderr") or "setup timed out\n")
         if s_st != "exited" or s_parsed.get("exit_code") != 0:
-            clear_run_claim()
-            return _emit_run_result(
+            return run_result(
                 status=s_st, exit_code=s_parsed.get("exit_code"), signal_val=s_parsed.get("signal"),
                 oom_killed=bool(s_parsed.get("oom_killed", False)),
                 truncated=bool(s_parsed.get("truncated", False)),
@@ -2061,8 +2094,7 @@ def _run_writer_mode(
             )
         setup_payload = _decode_json_object((s_parsed.get("stdout") or "").encode("utf-8"))
         if setup_payload is None or not _valid_remote_root(setup_payload.get("root")):
-            clear_run_claim()
-            return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
+            return run_error("malformed_exec_json", 4, ambiguous=True)
         remote_root = setup_payload["root"]
 
         # Phase 2: Start writer command via job-start and wait via job-wait (job-kill on budget expiry).
@@ -2087,7 +2119,7 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            return _emit_run_err(
+            return run_error(
                 js_fail or "job_start_failed", 4,
                 timed_out=(js_fail == "provider_timeout"),
                 truncated=(js_fail == "output_overflow"),
@@ -2099,17 +2131,17 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            clear_run_claim()
-            return _emit_run_err("egress_denied" if (isinstance(js_doc, dict) and js_doc.get("egress_denied") is True) else "job_start_denied", 2)
+            return run_error("egress_denied" if (isinstance(js_doc, dict) and js_doc.get("egress_denied") is True) else "job_start_denied", 2)
         job_id = _parse_job_id(js_out) if js_rc == 0 else None
         if job_id is None:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            return _emit_run_err("job_start_failed", 4, raw_rc=js_rc, http_status=js_http, ambiguous=True)
+            return run_error("job_start_failed", 4, raw_rc=js_rc, http_status=js_http, ambiguous=True)
         active_job_id = job_id
 
         wait_rc: Optional[int] = None
+        wait_failures = 0
         while True:
             rem = work_deadline - time.monotonic()
             if rem <= 0:
@@ -2127,11 +2159,6 @@ def _run_writer_mode(
                 return _quiet_stop(w_http, w_ra, "job_wait_cooldown")
             if w_fail == "provider_timeout":
                 return _finish_timeout("writer timed out\n")
-            if w_rc is None:
-                return _finish_wait_error(
-                    w_fail or "job_wait_failed", 4,
-                    truncated=(w_fail == "output_overflow"),
-                )
             w_state = _classify_job_wait(w_rc, w_doc, job_id)
             if w_state == "denied":
                 err_code = "egress_denied" if (isinstance(w_doc, dict) and w_doc.get("egress_denied") is True) else "job_wait_denied"
@@ -2140,8 +2167,14 @@ def _run_writer_mode(
                 if wait_s < total_rem_s and (work_deadline - time.monotonic()) > 0.05:
                     continue
                 return _finish_timeout("writer timed out\n")
-            if w_state != "ended":
-                return _finish_wait_error("job_wait_failed", 4, raw_rc=w_rc, http_status=w_http)
+            if w_state == "error":
+                wait_failures += 1
+                if wait_failures < JOB_WAIT_MAX_FAILURES:
+                    continue
+                return _finish_wait_error(
+                    "job_wait_failed", 4, truncated=(w_fail == "output_overflow"),
+                    raw_rc=w_rc, http_status=w_http,
+                )
             wait_rc = w_rc
             active_job_id = None
             job_unsettled = False
@@ -2172,14 +2205,13 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            _release_claim_if_proven()
-            return _emit_run_err(f_fail or "exec_failed", 4, truncated=(f_fail == "output_overflow"), ambiguous=True)
+            return run_error(f_fail or "exec_failed", 4, truncated=(f_fail == "output_overflow"), ambiguous=True)
         if f_rc == 2:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            released = _release_claim_if_proven()
-            return _emit_run_err(
+            released = _job_settled()
+            return run_error(
                 "egress_denied" if (isinstance(f_doc, dict) and f_doc.get("egress_denied") is True) else "exec_denied", 2,
                 ambiguous=not released,
             )
@@ -2187,22 +2219,19 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            _release_claim_if_proven()
-            return _emit_run_err("exec_provider_error", 4, raw_rc=f_rc, http_status=f_http, ambiguous=True)
+            return run_error("exec_provider_error", 4, raw_rc=f_rc, http_status=f_http, ambiguous=True)
         f_parsed = _validate_run_output(f_doc)
         if f_parsed is None:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            _release_claim_if_proven()
-            return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
+            return run_error("malformed_exec_json", 4, ambiguous=True)
         f_st = f_parsed["status"]
         if f_st == "error" or f_parsed.get("ambiguous") is True:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            _release_claim_if_proven()
-            return _emit_run_err("exec_provider_error", 4, http_status=f_http, ambiguous=True)
+            return run_error("exec_provider_error", 4, http_status=f_http, ambiguous=True)
         if f_st == "timeout" or f_parsed.get("timed_out") is True:
             return _finish_timeout(f_parsed.get("stderr") or "suite timed out\n")
 
@@ -2218,12 +2247,12 @@ def _run_writer_mode(
         if (f_st == "exited" and f_parsed.get("exit_code") == 126 and allow_suite == "0"
                 and (f_parsed.get("stderr") or "").endswith("workro: job-wait failed\n")):
             # job-wait and the exit sentinel disagree: nothing is proven, the claim stays.
-            return _emit_run_err("job_wait_failed", 4, raw_rc=wait_rc, ambiguous=True)
+            return run_error("job_wait_failed", 4, raw_rc=wait_rc, ambiguous=True)
         if f_st != "exited" or f_parsed.get("exit_code") != 0:
-            if not _release_claim_if_proven():
+            if not _job_settled():
                 # No exit sentinel was read (e.g. "writer status missing"): the writer may still run.
-                return _emit_run_err("writer_status_unproven", 4, raw_rc=wait_rc, ambiguous=True)
-            return _emit_run_result(
+                return run_error("writer_status_unproven", 4, raw_rc=wait_rc, ambiguous=True)
+            return run_result(
                 status=f_st, exit_code=f_parsed.get("exit_code"), signal_val=f_parsed.get("signal"),
                 oom_killed=bool(f_parsed.get("oom_killed", False)),
                 truncated=bool(f_parsed.get("truncated", False)),
@@ -2237,11 +2266,10 @@ def _run_writer_mode(
         # The patch stays base64 end to end: validate it strictly, never decode it as text.
         if (patch_doc is None or set(patch_doc.keys()) != {"patch_b64"}
                 or decode_patch_b64(patch_doc["patch_b64"]) is None):
-            return _emit_run_err("malformed_patch_output", 4, ambiguous=True)
+            return run_error("malformed_patch_output", 4, ambiguous=True)
         # A patch is exported only after the finish wrapper read exit_code 0 from the sentinel.
         status_read = True
-        clear_run_claim()
-        return _emit_run_result(
+        return run_result(
             status="exited", exit_code=0,
             oom_killed=bool(f_parsed.get("oom_killed", False)),
             truncated=bool(f_parsed.get("truncated", False)),
@@ -2267,6 +2295,9 @@ def _run_writer_mode(
 
 def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connection, sess_fd: int, sess_path: Path, deadline: float, suite_timeout: int) -> int:
     run_token = secrets.token_hex(16)
+    managed = getattr(args, "writer_cmd", None) is not None or os.environ.get(WRITER_RUN_ENV) == "1"
+    work_deadline = deadline - WRITER_TEARDOWN_S if managed else deadline
+    teardown_deadline = deadline - WRITER_DELETE_TIMEOUT_S - 4 if managed else deadline
 
     def _check_slot_runnable() -> Tuple[Optional[Tuple[str, str, str]], Optional[int]]:
         cd_state, cd_code = _cooldown_status_in_tx(conn)
@@ -2277,115 +2308,236 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             return None, _emit_run_err("unknown_handle", 2)
         if row["quiet_stop"] == 1:
             return None, _emit_run_err("quiet_stop_active", 3, http_status=row["quiet_stop_http_status"])
-        if row["state"] != "leased":
+        if row["state"] != "leased" and not (row["state"] == "retained" and conn.execute(
+            "SELECT 1 FROM run_claim WHERE handle = ?", (args.handle,),
+        ).fetchone()):
             return None, _emit_run_err("slot_not_leased", 2)
         ids = _valid_slot_ids(row)
         return (ids, None) if ids is not None else (None, _emit_run_err("corrupt_session", 2))
 
-    # 1. Atomically acquire durable run_claim spanning staging, push, exec-json, AND cooldown persistence (Finding 4).
-    with _tx(conn, deadline):
-        ids, err_rc = _check_slot_runnable()
-        if err_rc is not None or ids is None:
-            return err_rc if err_rc is not None else 2
-        existing_rc = conn.execute("SELECT claim_pid FROM run_claim WHERE id = 1").fetchone()
-        if existing_rc is not None:
-            if not _is_pid_dead(existing_rc["claim_pid"]):
-                return _emit_run_err("run_in_flight", 2)
-            return _emit_run_err("prior_run_teardown_blocked", 4, ambiguous=True)
-        conn.execute(
-            "INSERT INTO run_claim (id, handle, claim_pid, claim_token, started_at_epoch) VALUES (1, ?, ?, ?, ?)",
-            (args.handle, os.getpid(), run_token, int(time.time())),
-        )
-        pid, account, vm_id = ids
+    outcome: Dict[str, Any] = {}
+    cooldown_seen = False
+    run_claimed = False
+    suite_in_flight = False
+    cancel_path = f"/tmp/workro-{run_token}.cancel"
 
-    def _clear_run_claim() -> None:
-        with _tx(conn, deadline):
-            conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
+    def cancel_suite() -> None:
+        # This request is best effort. Only provider deletion releases the claim.
+        command = f"exec python3 -I -B -c {shlex.quote(_REMOTE_CANCEL_SUITE_PY)} {shlex.quote(cancel_path)}"
+        try:
+            _, raw, _ = _run_provider(
+                [provider_cmd, pid, "exec-json", vm_id, str(int(JOB_KILL_TIMEOUT_CAP_S)), command],
+                deadline=teardown_deadline, cap_s=JOB_KILL_TIMEOUT_CAP_S,
+            )
+        except Exception:
+            return
+        code, retry = _http_and_retry(_decode_json_object(raw))
+        if code in QUIET_HTTP_CODES:
+            record_cooldown(code, retry, "suite_cancel_cooldown")
 
-    def _record_cooldown_and_clear_claim(
-        code: int, ra: Optional[int], reason: str, *, emit: bool = True, clear_claim: bool = True,
-    ) -> int:
-        # Single atomic tx: if persisting cooldown fails and rolls back, run_claim remains as a durable teardown blocker!
-        # With clear_claim=False (writer job not proven ended) the claim is kept for the reconcile path.
-        with _tx(conn, deadline):
-            _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=args.handle, post_create=True, reason=reason, retry_after_s=ra)
-            if clear_claim:
-                conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
-        rc = 3 if code == 429 else 4
-        if emit:
-            return _emit_run_err("provider_cooldown_triggered", rc, http_status=code, ambiguous=True)
+    def emit(payload: Dict[str, Any], rc: int) -> int:
+        outcome.update(payload)
         return rc
 
-    # 2. Copy-then-validate tarball inside pinned private stage dir, then push via pinned cwd.
-    with _validated_staged_tarball(args.tarball, sess_fd, sess_path, deadline) as staged:
-        if staged is None:
-            _clear_run_claim()
-            return _emit_run_err("invalid_tarball", 2)
-        push_cwd, staged_name = staged
-        remote_tar = f"/tmp/workro-{args.handle}.tar"
-        p_rc, p_out, p_fail = _run_provider(
-            [provider_cmd, pid, "push", vm_id, staged_name, remote_tar],
-            deadline=deadline, cap_s=PUSH_TIMEOUT_CAP_S, cwd=push_cwd,
-        )
-        p_doc = _decode_json_object(p_out)
-        code, ra = _http_and_retry(p_doc)
-        if code in QUIET_HTTP_CODES:
-            return _record_cooldown_and_clear_claim(code, ra, "push_cooldown")
-        if p_rc != 0:
-            _clear_run_claim()
-            if p_rc == 2:
-                return _emit_run_err("egress_denied" if (isinstance(p_doc, dict) and p_doc.get("egress_denied") is True) else "push_denied", 2)
-            return _emit_run_err(p_fail or "push_failed", 4, http_status=code, ambiguous=True)
+    run_error = partial(_emit_run_err, emit=emit)
 
-    # 3. Pre-exec recheck while holding run_claim.
+    def record_cooldown(code: int, ra: Optional[int], reason: str, *, report: bool = True) -> int:
+        nonlocal cooldown_seen
+        cooldown_seen = True
+        with _tx(conn, deadline):
+            _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code,
+                                    handle=args.handle, post_create=True, reason=reason, retry_after_s=ra)
+        rc = 3 if code == 429 else 4
+        if report:
+            return run_error("provider_cooldown_triggered", rc, http_status=code, ambiguous=True)
+        return rc
+
+    def run() -> int:
+        nonlocal suite_in_flight
+        # 2. Copy-then-validate tarball inside pinned private stage dir, then push via pinned cwd.
+        with _validated_staged_tarball(args.tarball, sess_fd, sess_path, work_deadline) as staged:
+            if staged is None:
+                return run_error("invalid_tarball", 2)
+            push_cwd, staged_name = staged
+            remote_tar = f"/tmp/workro-{args.handle}.tar"
+            p_rc, p_out, p_fail = _run_provider(
+                [provider_cmd, pid, "push", vm_id, staged_name, remote_tar],
+                deadline=work_deadline, cap_s=PUSH_TIMEOUT_CAP_S, cwd=push_cwd,
+            )
+            p_doc = _decode_json_object(p_out)
+            code, ra = _http_and_retry(p_doc)
+            if code in QUIET_HTTP_CODES:
+                return record_cooldown(code, ra, "push_cooldown")
+            if p_rc != 0:
+                if p_rc == 2:
+                    return run_error("egress_denied" if (isinstance(p_doc, dict) and p_doc.get("egress_denied") is True) else "push_denied", 2)
+                return run_error(p_fail or "push_failed", 4, http_status=code, ambiguous=True)
+
+        # Recheck cooldown before any further provider call after the push.
+        with _tx(conn, deadline):
+            cd_state, cd_code = _cooldown_status_in_tx(conn)
+            if cd_state == "active":
+                return run_error("cooldown_active", 3, http_status=cd_code)
+
+        # Run writer mode (if --writer-cmd provided) or existing isolated tarfile wrapper via exec-json.
+        writer_cmd = getattr(args, "writer_cmd", None)
+        if writer_cmd is not None:
+            return _run_writer_mode(
+                args=args, writer_cmd=writer_cmd, provider_cmd=provider_cmd,
+                pid=pid, vm_id=vm_id, remote_tar=remote_tar,
+                deadline=teardown_deadline, work_deadline=work_deadline, suite_timeout=suite_timeout,
+                emit=emit, record_cooldown=record_cooldown,
+            )
+        suite_cmd = args.suite_cmd if args.suite_cmd is not None else f"exec python3 -c {shlex.quote(_REMOTE_VM_ACCEPT_SUITE)}"
+        wrapper = f"exec python3 -c {shlex.quote(_REMOTE_EXTRACT_AND_RUN_PY)} {shlex.quote(remote_tar)} {shlex.quote(suite_cmd)}"
+        if managed:
+            wrapper += f" {shlex.quote(cancel_path)}"
+        for _ in range(JOB_WAIT_MAX_FAILURES if managed else 1):
+            remaining = work_deadline - time.monotonic()
+            if managed and remaining <= 0:
+                return run_error("provider_timeout", 4, timed_out=True)
+            exec_timeout = min(suite_timeout, max(1, math.ceil(remaining))) if managed else suite_timeout
+            suite_in_flight = managed
+            e_rc, e_out, e_fail = _run_provider(
+                [provider_cmd, pid, "exec-json", vm_id, str(exec_timeout), wrapper],
+                deadline=work_deadline, max_stdout_bytes=MAX_OUTPUT_LIMIT,
+            )
+            if e_fail != "spawn_failed":
+                break
+            # A lost response can hide a running suite. Retry only a local spawn failure.
+            suite_in_flight = False
+        e_doc = _decode_json_object(e_out)
+        top_http, top_ra = _http_and_retry(e_doc)
+
+        if top_http in QUIET_HTTP_CODES:
+            return record_cooldown(top_http, top_ra, "exec_cooldown")
+
+        if e_rc is None:
+            return run_error(e_fail or "exec_failed", 4, timed_out=(e_fail == "provider_timeout"), truncated=(e_fail == "output_overflow"), ambiguous=True)
+        if e_rc == 2:
+            return run_error("egress_denied" if (isinstance(e_doc, dict) and e_doc.get("egress_denied") is True) else "exec_denied", 2)
+        if e_rc == 0:
+            parsed = _validate_run_output(e_doc)
+            if parsed is None:
+                return run_error("malformed_exec_json", 4, ambiguous=True)
+            st = parsed["status"]
+            if st == "error" or parsed.get("ambiguous") is True:
+                return run_error("exec_provider_error", 4, http_status=top_http, ambiguous=True)
+            suite_in_flight = managed and (st == "timeout" or parsed.get("timed_out") is True)
+            return emit({
+                "status": st, "exit_code": parsed.get("exit_code"), "signal": parsed.get("signal"),
+                "timed_out": bool(parsed.get("timed_out", st == "timeout")), "oom_killed": bool(parsed.get("oom_killed", False)),
+                "truncated": bool(parsed.get("truncated", False)), "invalid_utf8": bool(parsed.get("invalid_utf8", False)),
+                "stdout": parsed.get("stdout") or "", "stderr": parsed.get("stderr") or "", "error": parsed.get("error") or "",
+                "duration_ms": parsed.get("duration_ms"), "raw_rc": parsed.get("raw_rc"), "http_status": parsed.get("http_status"), "ambiguous": False,
+            }, 0)
+        return run_error("exec_provider_error", 4, raw_rc=e_rc, http_status=top_http, ambiguous=True)
+
+    try:
+        with _tx(conn, deadline):
+            ids, err_rc = _check_slot_runnable()
+            if err_rc is not None or ids is None:
+                return err_rc if err_rc is not None else 2
+            existing_rc = conn.execute("SELECT claim_pid FROM run_claim WHERE id = 1").fetchone()
+            if existing_rc is not None:
+                if not _is_pid_dead(existing_rc["claim_pid"]):
+                    return _emit_run_err("run_in_flight", 2)
+                return _emit_run_err("prior_run_teardown_blocked", 4, ambiguous=True)
+            pid, account, vm_id = ids
+            run_claimed = True
+            conn.execute(
+                "INSERT INTO run_claim (id, handle, claim_pid, claim_token, started_at_epoch) VALUES (1, ?, ?, ?, ?)",
+                (args.handle, os.getpid(), run_token, int(time.time())),
+            )
+        rc = run()
+    finally:
+        if managed and run_claimed:
+            with _defer_run_signals():
+                if conn.execute("SELECT 1 FROM run_claim WHERE claim_token = ?", (run_token,)).fetchone():
+                    try:
+                        if suite_in_flight and not cooldown_seen:
+                            cancel_suite()
+                    finally:
+                        reason = "delete_cooldown" if cooldown_seen else _finish_run_delete(
+                            conn, provider_cmd, pid, account, vm_id, args.handle, run_token, deadline,
+                        )
+                        if reason:
+                            with _tx(conn, deadline):
+                                conn.execute("UPDATE run_claim SET teardown_reason = ? WHERE claim_token = ?",
+                                             (reason, run_token))
+                        else:
+                            outcome["vm_deleted"] = True
+        elif outcome:
+            # Standalone acceptance-suite leases retain their separate release verb.
+            if not cooldown_seen or outcome.get("error") == "provider_cooldown_triggered":
+                with _tx(conn, deadline):
+                    conn.execute("DELETE FROM run_claim WHERE claim_token = ?", (run_token,))
+
+    if managed and reason:
+        if not cooldown_seen and outcome.get("error") != "cooldown_active":
+            return _emit_run_err(reason, 4, ambiguous=True, timed_out=outcome.get("timed_out") is True,
+                                 emit=lambda doc, rc: _emit({**doc, "teardown_pending": True}, rc))
+        outcome["teardown_pending"] = True
+    return _emit(outcome, rc) if outcome else rc
+
+
+@contextmanager
+def _defer_run_signals() -> Iterator[None]:
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1)
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _delete_confirmed(rc: Optional[int], raw: bytes) -> bool:
+    # The provider contract uses empty stdout with rc 0 for a synchronous delete.
+    if rc != 0:
+        return False
+    if not raw.strip():
+        return True
+    doc = _decode_json_object(raw)
+    return (doc is not None and doc.get("ambiguous", False) is False and not doc.get("error")
+            and doc.get("status") in (None, "deleted", "released", "not_found")
+            and doc.get("http_status") in (None, 200, 204, 404)
+            and doc.get("deleted", True) is True
+            and (doc.get("status") is not None or doc.get("http_status") is not None
+                 or doc.get("deleted") is True))
+
+
+def _finish_run_delete(conn, provider_cmd, pid, account, vm_id, handle, token, deadline) -> Optional[str]:
     with _tx(conn, deadline):
-        _, err_rc = _check_slot_runnable()
-        if err_rc is not None:
-            conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
-            return err_rc
+        cooldown, _ = _cooldown_status_in_tx(conn)
+        if cooldown == "active":
+            return "delete_cooldown"
+        conn.execute("UPDATE slot SET state = 'retained' WHERE handle = ?", (handle,))
+        conn.execute("UPDATE run_claim SET teardown_reason = 'delete_unconfirmed' WHERE claim_token = ?", (token,))
 
-    # 4. Run writer mode (if --writer-cmd provided) or existing isolated tarfile wrapper via exec-json.
-    writer_cmd = getattr(args, "writer_cmd", None)
-    if writer_cmd is not None:
-        return _run_writer_mode(
-            args=args, writer_cmd=writer_cmd, provider_cmd=provider_cmd,
-            pid=pid, vm_id=vm_id, remote_tar=remote_tar,
-            deadline=deadline, suite_timeout=suite_timeout,
-            clear_run_claim=_clear_run_claim,
-            record_cooldown_and_clear_claim=_record_cooldown_and_clear_claim,
-        )
-    suite_cmd = args.suite_cmd if args.suite_cmd is not None else f"exec python3 -c {shlex.quote(_REMOTE_VM_ACCEPT_SUITE)}"
-    wrapper = f"exec python3 -c {shlex.quote(_REMOTE_EXTRACT_AND_RUN_PY)} {shlex.quote(remote_tar)} {shlex.quote(suite_cmd)}"
-    e_rc, e_out, e_fail = _run_provider(
-        [provider_cmd, pid, "exec-json", vm_id, str(suite_timeout), wrapper],
-        deadline=deadline, max_stdout_bytes=MAX_OUTPUT_LIMIT,
-    )
-    e_doc = _decode_json_object(e_out)
-    top_http, top_ra = _http_and_retry(e_doc)
+    def record_provider_group(proc: Optional[subprocess.Popen]) -> None:
+        if proc is not None:
+            with _tx(conn, deadline):
+                conn.execute("UPDATE slot SET provider_pgid = ? WHERE handle = ?", (proc.pid, handle))
 
-    if top_http in QUIET_HTTP_CODES:
-        return _record_cooldown_and_clear_claim(top_http, top_ra, "exec_cooldown")
-
-    _clear_run_claim()
-    if e_rc is None:
-        return _emit_run_err(e_fail or "exec_failed", 4, timed_out=(e_fail == "provider_timeout"), truncated=(e_fail == "output_overflow"), ambiguous=True)
-    if e_rc == 2:
-        return _emit_run_err("egress_denied" if (isinstance(e_doc, dict) and e_doc.get("egress_denied") is True) else "exec_denied", 2)
-    if e_rc == 0:
-        parsed = _validate_run_output(e_doc)
-        if parsed is None:
-            return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
-        st = parsed["status"]
-        if st == "error" or parsed.get("ambiguous") is True:
-            return _emit_run_err("exec_provider_error", 4, http_status=top_http, ambiguous=True)
-        return _emit({
-            "status": st, "exit_code": parsed.get("exit_code"), "signal": parsed.get("signal"),
-            "timed_out": bool(parsed.get("timed_out", st == "timeout")), "oom_killed": bool(parsed.get("oom_killed", False)),
-            "truncated": bool(parsed.get("truncated", False)), "invalid_utf8": bool(parsed.get("invalid_utf8", False)),
-            "stdout": parsed.get("stdout") or "", "stderr": parsed.get("stderr") or "", "error": parsed.get("error") or "",
-            "duration_ms": parsed.get("duration_ms"), "raw_rc": parsed.get("raw_rc"), "http_status": parsed.get("http_status"), "ambiguous": False,
-        }, 0)
-    return _emit_run_err("exec_provider_error", 4, raw_rc=e_rc, http_status=top_http, ambiguous=True)
+    try:
+        rc, raw, failure = _run_provider([provider_cmd, pid, "delete", vm_id, account],
+                                         deadline=deadline - 3, cap_s=WRITER_DELETE_TIMEOUT_S,
+                                         on_provider_spawn=record_provider_group)
+    except Exception:
+        return "delete_unconfirmed"
+    code, retry = _http_and_retry(_decode_json_object(raw))
+    with _tx(conn, deadline):
+        if code in QUIET_HTTP_CODES:
+            _persist_cooldown_in_tx(conn, provider=pid, account=account, http_status=code, handle=handle,
+                                    post_create=True, reason="delete_cooldown", retry_after_s=retry)
+            return "delete_cooldown"
+        if not _delete_confirmed(rc, raw):
+            return "delete_timeout" if failure == "provider_timeout" else "delete_unconfirmed"
+        conn.execute("INSERT OR REPLACE INTO released_run (id, handle) VALUES (1, ?)", (handle,))
+        conn.execute("DELETE FROM slot WHERE handle = ?", (handle,))
+        conn.execute("DELETE FROM run_claim WHERE handle = ? AND claim_token = ?", (handle, token))
+    return None
 
 
 def _cmd_release(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connection, sess_fd: int, deadline: float) -> int:
@@ -2400,28 +2552,30 @@ def _cmd_release(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
             if type(cd_code) is int:
                 p["http_status"] = cd_code
             return _emit(p, 4)
-        # Refuse release while a run claim is live OR left behind as a durable teardown blocker (Finding 4)!
-        rc_row = conn.execute("SELECT claim_pid FROM run_claim WHERE id = 1").fetchone()
-        if rc_row is not None:
-            reason = "run_in_flight" if not _is_pid_dead(rc_row["claim_pid"]) else "run_teardown_blocked"
-            return _emit({"ambiguous": True, "handle": args.handle, "reason": reason}, 5)
+        rc_row = conn.execute("SELECT * FROM run_claim WHERE handle = ?", (args.handle,)).fetchone()
+        if rc_row is not None and not _is_pid_dead(rc_row["claim_pid"]):
+            return _emit({"ambiguous": True, "handle": args.handle, "reason": "run_in_flight"}, 5)
         row = conn.execute("SELECT * FROM slot WHERE id = 1 AND handle = ?", (args.handle,)).fetchone()
         if row is None:
+            if conn.execute("SELECT 1 FROM released_run WHERE handle = ?", (args.handle,)).fetchone():
+                return _emit({"status": "released", "handle": args.handle}, 0)
             return _emit({"ambiguous": True, "handle": args.handle, "reason": "session_missing"}, 5)
-        if row["quiet_stop"] == 1:
+        if row["quiet_stop"] == 1 and rc_row is None:
             p = {"ambiguous": True, "handle": args.handle, "reason": "quiet_stop_active"}
             if type(row["quiet_stop_http_status"]) is int:
                 p["http_status"] = row["quiet_stop_http_status"]
             return _emit(p, 4)
         if row["state"] in ("releasing", "reconciling"):
             return _emit({"ambiguous": True, "handle": args.handle, "reason": "teardown_already_claimed"}, 5)
-        if row["state"] != "leased":
+        if row["provider_pgid"] is not None and not _is_pgid_dead(row["provider_pgid"]):
+            return _emit({"ambiguous": True, "handle": args.handle, "reason": "teardown_in_flight"}, 5)
+        if row["state"] != "leased" and not (rc_row is not None and row["state"] == "retained"):
             return _emit({"ambiguous": True, "handle": args.handle, "reason": "slot_not_leased"}, 5)
         ids = _valid_slot_ids(row)
         if ids is None:
             return _emit({"ambiguous": True, "handle": args.handle, "reason": "corrupt_session"}, 5)
         pid, account, vm_id = ids
-        conn.execute("UPDATE slot SET state = 'releasing', claim_pid = ?, claim_token = ?, provider_pgid = NULL WHERE id = 1 AND handle = ? AND state = 'leased'", (os.getpid(), claim_token, args.handle))
+        conn.execute("UPDATE slot SET state = 'releasing', claim_pid = ?, claim_token = ?, provider_pgid = NULL WHERE id = 1 AND handle = ?", (os.getpid(), claim_token, args.handle))
 
     def _record_release_pgid(proc: Optional[subprocess.Popen]) -> None:
         if proc is None:
@@ -2441,8 +2595,9 @@ def _cmd_release(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Conn
     code, ra = _http_and_retry(_decode_json_object(d_out))
 
     with _tx(conn, deadline):
-        if d_rc == 0 and code not in QUIET_HTTP_CODES:
+        if _delete_confirmed(d_rc, d_out):
             conn.execute("DELETE FROM slot WHERE id = 1 AND handle = ? AND claim_token = ?", (args.handle, claim_token))
+            conn.execute("DELETE FROM run_claim WHERE handle = ?", (args.handle,))
             return _emit({"status": "released", "handle": args.handle}, 0)
         conn.execute("UPDATE slot SET state = 'retained', claim_pid = NULL, claim_token = NULL, provider_pgid = NULL WHERE id = 1 AND handle = ? AND claim_token = ?", (args.handle, claim_token))
         if code in QUIET_HTTP_CODES:
@@ -2465,14 +2620,13 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
                 p["http_status"] = cd_code
             return _emit(p, 3)
         rc_row = conn.execute("SELECT claim_pid FROM run_claim WHERE id = 1").fetchone()
-        if rc_row is not None:
-            reason = "run_in_flight" if not _is_pid_dead(rc_row["claim_pid"]) else "run_teardown_blocked"
-            return _emit({"ambiguous": True, "reason": reason}, 5)
+        if rc_row is not None and not _is_pid_dead(rc_row["claim_pid"]):
+            return _emit({"ambiguous": True, "reason": "run_in_flight"}, 5)
         row = conn.execute("SELECT * FROM slot WHERE id = 1").fetchone()
         if row is None:
             return _emit({"status": "reconciled", "deleted": 0, "reason": "no_slot"}, 0)
         st = row["state"]
-        if st == "leased":
+        if st == "leased" and rc_row is None:
             return _emit({"status": "denied", "reason": "slot_live"}, 2)
         if st == "creating" and not _is_pid_dead(row["owner_pid"]):
             return _emit({"status": "denied", "reason": "create_in_flight"}, 2)
@@ -2484,7 +2638,7 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
             if (row["provider"] != "instabox" or row["quiet_stop"]
                     or not _instabox_available(row["account"], instabox_free_accounts(os.environ))):
                 return _emit({"status": "denied", "reason": "inspection_unavailable"}, 2)
-        elif row["provider"] == "instabox" or row["correlation_key_supported"] != 1:
+        elif rc_row is None and (row["provider"] == "instabox" or row["correlation_key_supported"] != 1):
             return _emit({"status": "denied", "reason": "manual_reconcile_required"}, 2)
         pid, account, corr_id = row["provider"], row["account"], row["correlation_id"]
         handle, recorded_vm_id, owner_token = row["handle"], row["vm_id"], row["owner_token"]
@@ -2507,7 +2661,9 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
                 (proc.pid, owner_token, claim_token),
             )
 
-    list_args = [provider_cmd, pid, "list", account] + ([] if inspect else [corr_id])
+    # An interrupted run has a bound machine ID even with a provider that cannot
+    # correlate ambiguous creates. Query its inventory without a label filter.
+    list_args = [provider_cmd, pid, "list", account] + ([] if inspect or rc_row is not None else [corr_id])
     l_rc, l_out, l_fail = _run_provider(list_args, deadline=deadline)
     code, ra = _http_and_retry(_decode_json_object(l_out))
     if code in QUIET_HTTP_CODES:
@@ -2529,8 +2685,10 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
         return _emit({"status": "denied", "reason": "manual_reconcile_required",
                       "own_count": sum(owner == "own" for _, _, owner in inventory)}, 2)
 
-    rows = _parse_authoritative_list(l_out)
-    if rows is None:
+    rows = _parse_instabox_list(l_out) if pid == "instabox" else _parse_authoritative_list(l_out)
+    if rows is None or (recorded_vm_id is not None and any(
+        vid == recorded_vm_id and own != "own" for vid, _, own in rows
+    )):
         with _tx(conn, deadline):
             _revert_retained()
         return _emit({"ambiguous": True, "reason": "reconcile_list_malformed"}, 5)
@@ -2554,7 +2712,7 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
             on_provider_spawn=_record_reconcile_pgid,
         )
         code, ra = _http_and_retry(_decode_json_object(d_out))
-        if d_rc != 0 or code in QUIET_HTTP_CODES:
+        if not _delete_confirmed(d_rc, d_out):
             with _tx(conn, deadline):
                 _revert_retained()
                 if code in QUIET_HTTP_CODES:
@@ -2566,7 +2724,9 @@ def _cmd_reconcile(provider_cmd: str, conn: sqlite3.Connection, deadline: float,
     with _tx(conn, deadline):
         if conn.execute("DELETE FROM slot WHERE id = 1 AND owner_token = ? AND claim_token = ?", (owner_token, claim_token)).rowcount != 1:
             return _emit({"ambiguous": True, "reason": "reconcile_claim_lost"}, 5)
-        conn.execute("DELETE FROM run_claim WHERE id = 1")
+        if rc_row is not None:
+            conn.execute("INSERT OR REPLACE INTO released_run (id, handle) VALUES (1, ?)", (handle,))
+            conn.execute("DELETE FROM run_claim WHERE handle = ?", (handle,))
     return _emit({"status": "reconciled", "deleted": deleted}, 0)
 
 
@@ -2634,7 +2794,8 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
             return None, None, _emit_run_err("invalid_timeout", 2)
         if not parsed.vm_accept and (not parsed.suite_cmd or "\x00" in parsed.suite_cmd):
             return None, None, _emit_run_err("invalid_suite_cmd", 2)
-        return float(suite_t) + EXEC_OVERHEAD_S, suite_t, None
+        managed = parsed.writer_cmd is not None or os.environ.get(WRITER_RUN_ENV) == "1"
+        return float(suite_t) + (WRITER_TEARDOWN_S if managed else EXEC_OVERHEAD_S), suite_t, None
     if verb == "release":
         if not _HANDLE_RE.fullmatch(parsed.handle):
             return None, None, _emit({"status": "denied", "reason": "invalid_handle"}, 2)
@@ -2720,10 +2881,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if verb == "acquire":
                 return _cmd_acquire(parsed, provider_cmd, conn, deadline, extra_int or DEFAULT_MAX_RUNTIME_S)
             if verb == "run":
+                if parsed.writer_cmd is not None or os.environ.get(WRITER_RUN_ENV) == "1":
+                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1):
+                        signal.signal(sig, _interrupt_run)
                 return _cmd_run(parsed, provider_cmd, conn, sess_fd, sess_path, deadline, extra_int or 1)
             if verb == "release":
                 return _cmd_release(parsed, provider_cmd, conn, sess_fd, deadline)
             return _cmd_reconcile(provider_cmd, conn, deadline, inspect=parsed.inspect)
+        except _RunInterrupted as exc:
+            return _emit_run_err("run_interrupted", 128 + exc.signum)
         except sqlite3.Error:
             return _emit_run_err("state_db_error", 4, ambiguous=True) if verb == "run" else _emit({"ambiguous": True, "reason": "state_db_error"}, 5)
     finally:

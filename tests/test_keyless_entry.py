@@ -1973,16 +1973,15 @@ class KeylessEntryTests(unittest.TestCase):
             self.assertEqual(_db_query(vm_state, "SELECT * FROM cooldown"), [])
             self.assertEqual(len(_db_query(vm_state, "SELECT * FROM run_claim")), 1)
 
-            # Drop trigger; BOTH release AND reconcile must refuse with run_teardown_blocked and 0 provider calls!
+            # A dead run owner permits release to ask its provider.
             _db_exec(vm_state, "DROP TRIGGER fail_cooldown_insert")
             calls_before = len(_read_provider_calls(p_state))
             rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
-            self.assertEqual(rc_rel, 5)
-            self.assertEqual(doc_rel["reason"], "run_teardown_blocked")
+            self.assertEqual((rc_rel, doc_rel["status"]), (0, "released"))
+            self.assertEqual([c["argv"][1] for c in _read_provider_calls(p_state)[calls_before:]], ["delete"])
+            self.assertEqual(_db_query(vm_state, "SELECT * FROM run_claim"), [])
             rc_rec, doc_rec, _ = _run_shim_cli(["reconcile"], env=env)
-            self.assertEqual(rc_rec, 5)
-            self.assertEqual(doc_rec["reason"], "run_teardown_blocked")
-            self.assertEqual(len(_read_provider_calls(p_state)), calls_before)
+            self.assertEqual((rc_rec, doc_rec["reason"]), (0, "no_slot"))
 
     def test_r2_finding5_release_outer_timeout_kills_provider_group_and_db_deadline_bounded(self):
         # Finding 5a: adapter outer timeout on release kills shim, provider delete, AND provider grandchild!
@@ -2757,6 +2756,24 @@ class RemoteExtractFallbackTests(unittest.TestCase):
         self.assertEqual(proc.stderr, "extract filter='data'\n")
 
 
+def _assert_reconcile_after_cooldown(test, handle, env, vm_state, cfg_path, p_state):
+    existing = _db_query(vm_state, "SELECT teardown_reason FROM run_claim")
+    test.assertEqual(existing, [{"teardown_reason": "delete_cooldown"}])
+    old_calls = len(_read_provider_calls(p_state))
+    rc, doc, _ = _run_shim_cli(["reconcile"], env=env)
+    test.assertEqual((rc, doc["reason"]), (3, "cooldown_active"))
+    test.assertEqual(len(_read_provider_calls(p_state)), old_calls)
+    slot = _db_query(vm_state, "SELECT vm_id, correlation_id FROM slot WHERE handle = ?", (handle,))[0]
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["list"]["doc"]["machines"] = [{**slot, "ownership": "own"}]
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    _db_exec(vm_state, "UPDATE cooldown SET backoff_until_epoch = 1 WHERE id = 1")
+    rc, doc, _ = _run_shim_cli(["reconcile"], env=env)
+    test.assertEqual((rc, doc), (0, {"status": "reconciled", "deleted": 1}))
+    test.assertEqual([c["argv"][1] for c in _read_provider_calls(p_state)[old_calls:]], ["list", "delete"])
+    test.assertEqual(_db_query(vm_state, "SELECT * FROM run_claim"), [])
+
+
 class WriterModeTests(unittest.TestCase):
     """End-to-end tests for keyless_entry.py run --writer-cmd using the real shim and local fake provider."""
 
@@ -2948,9 +2965,9 @@ class WriterModeTests(unittest.TestCase):
                 0o755,
             ),
         })
-        handle = self._acquire_handle()
         for propagate_rc in (False, True):
             with self.subTest(propagate_rc=propagate_rc):
+                handle = self._acquire_handle()
                 self.cfg["job_wait"] = {"propagate_rc": propagate_rc}
                 self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
                 marker = self.root / f"suite-should-not-run-{int(propagate_rc)}.marker"
@@ -3102,6 +3119,7 @@ class WriterModeTests(unittest.TestCase):
         self.assertTrue(marker.is_file())
 
         # Failing suite with no writer changes -> failure with no patch object.
+        handle = self._acquire_handle()
         rc_fail, doc_fail, err_fail = _run_shim_cli([
             "run", handle,
             "--tarball", str(tarball),
@@ -3132,7 +3150,6 @@ class WriterModeTests(unittest.TestCase):
         self.assertEqual(_read_provider_calls(self.p_state), [], "refused writer args must make zero provider calls")
 
     def test_8_gitattributes_minus_diff_still_exports_applicable_unified_patch(self):
-        handle = self._acquire_handle()
         git_env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": str(self.fake_home),
@@ -3147,6 +3164,7 @@ class WriterModeTests(unittest.TestCase):
         )
         for label, extra in cases:
             with self.subTest(case=label):
+                handle = self._acquire_handle()
                 repo, tarball, base_sha = self._build_synthetic_repo(extra, name=f"repo-{label}")
                 proc = self._run_raw([
                     "run", handle,
@@ -3278,9 +3296,9 @@ class WriterModeTests(unittest.TestCase):
         _, tarball, _ = self._build_synthetic_repo()
         self.cfg["job_wait"] = {"propagate_rc": True}
         self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
-        handle = self._acquire_handle()
         for code in (124, 2):
             with self.subTest(exit_code=code):
+                handle = self._acquire_handle()
                 before_calls = len(_read_provider_calls(self.p_state))
                 marker = self.root / f"suite-skipped-exit-{code}.marker"
                 rc, doc, err = _run_shim_cli([
@@ -3332,6 +3350,7 @@ class WriterModeTests(unittest.TestCase):
 
         # 2) Real entry, suite terminates via SIGTERM -> killed(15), no patch, vm-tmp clean.
         with self.subTest(case="suite_sigterm"):
+            handle = self._acquire_handle()
             rc, doc, err = _run_shim_cli([
                 "run", handle,
                 "--tarball", str(tarball),
@@ -3372,6 +3391,7 @@ class WriterModeTests(unittest.TestCase):
 
         # 4) Host defensive cleanup when Phase 3 is externally killed (e.g. SIGKILL/OOM) without running finally.
         with self.subTest(case="host_defensive_cleanup_on_external_kill"):
+            handle = self._acquire_handle()
             self.cfg["exec_json"]["kill_finish_without_running"] = int(signal.SIGKILL)
             self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
             try:
@@ -3438,12 +3458,13 @@ class WriterModeTests(unittest.TestCase):
             self.assertIn("job-start", actions)
             self.assertIn("job-wait", actions)
             self.assertIn("job-kill", actions, f"job-kill must be called after job-wait error; saw {actions}")
+            self.assertEqual(actions[-1], "delete")
             self.assertTrue(ready.is_file())
             writer_pid = int(ready.read_text(encoding="utf-8").strip())
             self.assertFalse(_pid_alive(writer_pid), "sleeping writer must be dead after job-kill")
 
-            # Lease run_claim must remain until resolved, refusing both a second run and release with 0 calls.
-            self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
+            # Confirmed deletion closes the lease. The old handle cannot start a second run.
+            self.assertEqual(_db_query(self.vm_state, "SELECT * FROM run_claim"), [])
             calls_before = len(_read_provider_calls(self.p_state))
             rc2, doc2, _ = _run_shim_cli([
                 "run", handle,
@@ -3452,21 +3473,20 @@ class WriterModeTests(unittest.TestCase):
                 "--suite-cmd", "true",
                 "--timeout", "10",
             ], env=self.env)
-            self.assertEqual(rc2, 4, doc2)
+            self.assertEqual(rc2, 2, doc2)
             assert doc2 is not None
             self.assertEqual(doc2["status"], "error", doc2)
-            self.assertEqual(doc2["error"], "prior_run_teardown_blocked", doc2)
-            self.assertTrue(doc2.get("ambiguous"), doc2)
+            self.assertEqual(doc2["error"], "unknown_handle", doc2)
             rc_rel_blk, doc_rel_blk, _ = _run_shim_cli(["release", handle], env=self.env)
-            self.assertEqual(rc_rel_blk, 5, doc_rel_blk)
+            self.assertEqual(rc_rel_blk, 0, doc_rel_blk)
             assert doc_rel_blk is not None
-            self.assertEqual(doc_rel_blk["reason"], "run_teardown_blocked", doc_rel_blk)
+            self.assertEqual(doc_rel_blk["status"], "released", doc_rel_blk)
             self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before)
 
-            # Once the claim is resolved and job-wait is healthy, run and release succeed again.
-            _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+            # With job-wait healthy, a fresh lease can run and release.
             self.cfg.pop("job_wait", None)
             self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+            handle = self._acquire_handle()
             rc_ok, doc_ok, err_ok = _run_shim_cli([
                 "run", handle,
                 "--tarball", str(tarball),
@@ -3512,7 +3532,8 @@ class WriterModeTests(unittest.TestCase):
                 c["argv"][1] for c in _read_provider_calls(self.p_state)[calls_start:] if len(c["argv"]) >= 2
             ]
             self.assertIn("job-kill", new_actions)
-            self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
+            self.assertEqual(new_actions[-1], "delete")
+            self.assertEqual(_db_query(self.vm_state, "SELECT * FROM run_claim"), [])
             rc2, doc2, _ = _run_shim_cli([
                 "run", handle,
                 "--tarball", str(tarball),
@@ -3520,10 +3541,9 @@ class WriterModeTests(unittest.TestCase):
                 "--suite-cmd", "true",
                 "--timeout", "10",
             ], env=self.env)
-            self.assertEqual(rc2, 4, doc2)
+            self.assertEqual(rc2, 2, doc2)
             assert doc2 is not None
-            self.assertEqual(doc2["error"], "prior_run_teardown_blocked", doc2)
-            _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+            self.assertEqual(doc2["error"], "unknown_handle", doc2)
             self.cfg.pop("job_wait", None)
             self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
             self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
@@ -3571,7 +3591,8 @@ class WriterModeTests(unittest.TestCase):
                         c["argv"][1] for c in _read_provider_calls(self.p_state)[calls_start:] if len(c["argv"]) >= 2
                     ]
                     self.assertIn("job-kill", new_actions)
-                    self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
+                    self.assertEqual(new_actions[-1], "delete")
+                    self.assertEqual(_db_query(self.vm_state, "SELECT * FROM run_claim"), [])
                     rc2, doc2, _ = _run_shim_cli([
                         "run", handle,
                         "--tarball", str(tarball),
@@ -3579,12 +3600,11 @@ class WriterModeTests(unittest.TestCase):
                         "--suite-cmd", "true",
                         "--timeout", "10",
                     ], env=self.env)
-                    self.assertEqual(rc2, 4, doc2)
+                    self.assertEqual(rc2, 2, doc2)
                     assert doc2 is not None
-                    self.assertEqual(doc2["error"], "prior_run_teardown_blocked", doc2)
+                    self.assertEqual(doc2["error"], "unknown_handle", doc2)
                 finally:
                     self._cleanup_any_jobs()
-                    _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
                     self.cfg.pop("job_wait", None)
                     self.cfg.pop("job_kill", None)
                     self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
@@ -3637,7 +3657,7 @@ class WriterModeTests(unittest.TestCase):
             slot_rows = _db_query(self.vm_state, "SELECT quiet_stop, quiet_stop_http_status FROM slot")
             self.assertEqual(slot_rows[0]["quiet_stop"], 1)
             self.assertEqual(slot_rows[0]["quiet_stop_http_status"], 429)
-            self.assertEqual(_db_query(self.vm_state, "SELECT * FROM run_claim"), [])
+            self.assertEqual(len(_db_query(self.vm_state, "SELECT * FROM run_claim")), 1)
 
             # Immediate release MUST make zero provider calls.
             calls_before_release = len(_read_provider_calls(self.p_state))
@@ -3663,6 +3683,8 @@ class WriterModeTests(unittest.TestCase):
             self.assertEqual(rc_run2, 3, doc_run2)
             self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before_release)
 
+            _assert_reconcile_after_cooldown(self, handle, self.env, self.vm_state, self.cfg_path, self.p_state)
+
         # F2b: HTTP 429 on job-kill itself also persists cooldown + quiet_stop and skips cleanup & release delete.
         with self.subTest(case="job_kill_429_skips_cleanup_and_release"):
             with config_test_dir() as tmp2:
@@ -3670,7 +3692,7 @@ class WriterModeTests(unittest.TestCase):
                 cfg2 = _default_provider_cfg()
                 cfg2["exec_json"] = {"run_wrapper_locally": True}
                 cfg2["job_kill"] = {"rc": 4, "doc": {"status": "error", "http_status": 429, "retry_after": 120}}
-                prov2, _, p_state2 = _write_fake_provider(root2, cfg2)
+                prov2, cfg_path2, p_state2 = _write_fake_provider(root2, cfg2)
                 vm_state2 = root2 / "vm-state"
                 home2 = root2 / "home"
                 home2.mkdir(mode=0o700)
@@ -3711,6 +3733,7 @@ class WriterModeTests(unittest.TestCase):
                     rc_rel2, doc_rel2, _ = _run_shim_cli(["release", handle2], env=env2)
                     self.assertEqual(rc_rel2, 4, doc_rel2)
                     self.assertEqual(len(_read_provider_calls(p_state2)), calls_before_rel2)
+                    _assert_reconcile_after_cooldown(self, handle2, env2, vm_state2, cfg_path2, p_state2)
                 finally:
                     jobs_dir2 = p_state2 / "jobs"
                     if jobs_dir2.is_dir():
@@ -3734,7 +3757,7 @@ class WriterModeTests(unittest.TestCase):
                     },
                 }
                 cfg3["job_start"] = {"rc": 5, "doc": {"status": "error"}}
-                prov3, _, p_state3 = _write_fake_provider(root3, cfg3)
+                prov3, cfg_path3, p_state3 = _write_fake_provider(root3, cfg3)
                 vm_state3 = root3 / "vm-state"
                 home3 = root3 / "home"
                 home3.mkdir(mode=0o700)
@@ -3771,6 +3794,7 @@ class WriterModeTests(unittest.TestCase):
                 rc_rel3, doc_rel3, _ = _run_shim_cli(["release", handle3], env=env3)
                 self.assertEqual(rc_rel3, 4, doc_rel3)
                 self.assertEqual(len(_read_provider_calls(p_state3)), calls_before_rel3)
+                _assert_reconcile_after_cooldown(self, handle3, env3, vm_state3, cfg_path3, p_state3)
 
 
 class WriterJobProofTests(unittest.TestCase):
@@ -3866,14 +3890,14 @@ class WriterJobProofTests(unittest.TestCase):
 
         writer_pid = self._writer_pid(marker)
         self.assertTrue(_pid_alive(writer_pid), "fixture: writer must still run")
-        self.assertEqual(len(self._claims()), 1, "claim must stay while the writer may run")
-        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(self._provider_actions()[-1], "delete")
+        self._assert_second_run_refused(handle, tarball, "unknown_handle", 2)
         rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
-        self.assertEqual((rc_rel, doc_rel["reason"]), (5, "run_teardown_blocked"), doc_rel)
+        self.assertEqual((rc_rel, doc_rel["status"]), (0, "released"), doc_rel)
 
         self._cleanup_any_jobs()
         self.assertTrue(self._wait_pid_gone(writer_pid))
-        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
         self._set_cfg(job_wait=None, job_kill=None)
         self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
 
@@ -3906,6 +3930,7 @@ class WriterJobProofTests(unittest.TestCase):
 
         self._cleanup_any_jobs()
         self.assertTrue(self._wait_pid_gone(writer_pid))
+        _assert_reconcile_after_cooldown(self, handle, self.env, self.vm_state, self.cfg_path, self.p_state)
 
     def test_3_job_wait_error_kills_job_and_keeps_claim(self):
         marker, tarball = self._sleep_writer("wait-error")
@@ -3920,13 +3945,14 @@ class WriterJobProofTests(unittest.TestCase):
         actions = self._provider_actions()
         self.assertIn("job-kill", actions)
         self.assertIn("job-wait", actions[actions.index("job-kill") + 1:], actions)
-        self.assertEqual(len(self._claims()), 1)
-        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(self._provider_actions()[-1], "delete")
+        self._assert_second_run_refused(handle, tarball, "unknown_handle", 2)
 
-        # Resolving the claim lets the handle run and release again.
+        # The confirmed delete makes room for a fresh lease.
         self._cleanup_any_jobs()
-        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
         self._set_cfg(job_wait=None)
+        handle = self._acquire_handle()
         rc_ok, doc_ok = self._run(handle, tarball, "true", "10")
         self.assertEqual(rc_ok, 0, doc_ok)
         self.assertEqual(self._claims(), [])
@@ -3955,15 +3981,16 @@ class WriterJobProofTests(unittest.TestCase):
         self.assertEqual(len(cd_rows), 1, cd_rows)
         self.assertGreaterEqual(cd_rows[0]["backoff_until_epoch"] - cd_rows[0]["recorded_at_epoch"], 120)
         self.assertEqual(_db_query(self.vm_state, "SELECT quiet_stop FROM slot")[0]["quiet_stop"], 1)
-        # The kill was confirmed by job-wait, so the writer is proven ended and the claim released.
+        # A confirmed job kill leaves the claim intact until VM deletion.
         self.assertTrue(self._wait_pid_gone(self._writer_pid(marker)))
-        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._claims()), 1)
 
         calls_before = len(_read_provider_calls(self.p_state))
         rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
         self.assertEqual(rc_rel, 4, doc_rel)
         self.assertEqual(doc_rel["reason"], "cooldown_active", doc_rel)
         self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before)
+        _assert_reconcile_after_cooldown(self, handle, self.env, self.vm_state, self.cfg_path, self.p_state)
 
     def _pid_running(self, pid: int) -> bool:
         # A zombie has ended; it only waits for a parent that may never reap it.
@@ -3983,13 +4010,13 @@ class WriterJobProofTests(unittest.TestCase):
 
     def test_5_writer_signalling_its_wrapper_cleans_tree_and_releases_proven_claim(self):
         _, tarball, _ = self._build_synthetic_repo(name="repo-sig-wrapper")
-        handle = self._acquire_handle()
         for label, writer_fmt in (
             ("exec_sleep", "printf '%s\\n' \"$$\" > {m}; kill -TERM \"$PPID\"; exec sleep 30"),
             # A background child of the writer must not outlive the wrapper's SIGTERM either.
             ("background_child", "sleep 30 & printf '%s\\n' \"$!\" > {m}; kill -TERM \"$PPID\"; wait"),
         ):
             with self.subTest(case=label):
+                handle = self._acquire_handle()
                 marker = self.root / f"sig-wrapper-{label}.pid"
                 calls_start = len(_read_provider_calls(self.p_state))
                 rc, doc = self._run(handle, tarball, writer_fmt.format(m=shlex.quote(str(marker))), "10")
@@ -4034,14 +4061,14 @@ class WriterJobProofTests(unittest.TestCase):
 
         writer_pid = self._writer_pid(marker)
         self.assertTrue(self._pid_running(writer_pid), "fixture: writer must still run")
-        self.assertEqual(len(self._claims()), 1, "claim must stay while the writer may run")
-        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(self._provider_actions()[-1], "delete")
+        self._assert_second_run_refused(handle, tarball, "unknown_handle", 2)
         rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
-        self.assertEqual((rc_rel, doc_rel["reason"]), (5, "run_teardown_blocked"), doc_rel)
+        self.assertEqual((rc_rel, doc_rel["status"]), (0, "released"), doc_rel)
 
         os.kill(writer_pid, signal.SIGKILL)
         self.assertTrue(self._wait_not_running(writer_pid))
-        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
         self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
 
     def test_8_job_wait_and_exit_sentinel_disagreeing_keeps_claim(self):
@@ -4062,11 +4089,11 @@ class WriterJobProofTests(unittest.TestCase):
         self.assertTrue(doc["ambiguous"], doc)
         self.assertEqual(doc.get("raw_rc"), 1, doc)
         self.assertNotIn("job-kill", self._provider_actions())
-        self.assertEqual(len(self._claims()), 1)
-        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(self._provider_actions()[-1], "delete")
+        self._assert_second_run_refused(handle, tarball, "unknown_handle", 2)
 
         self._cleanup_any_jobs()
-        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
         self._set_cfg(job_wait=None)
         self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
 
