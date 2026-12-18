@@ -11,14 +11,15 @@ Every path (key file and targets) is resolved one component at a time from
 directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
 skipped, never traversed, and a step that cannot be checked is an error.
 Directory trees are walked the same way, each child opened relative to its
-parent's descriptor.
+parent's descriptor. Where the platform offers ``O_PATH`` the intermediate
+components are opened for search only, so a directory that permits search
+but not listing can still be passed through.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-import hashlib
 import hmac
 import json
 import os
@@ -53,7 +54,8 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _ARTIFACT_CLASS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 # Hit names are echoed only when made of characters that every rendering
 # (str, repr, ascii, JSON) emits verbatim; anything else is redacted.
-_SAFE_HIT_NAME_RE = re.compile(r"[A-Za-z0-9._+=@,~/-]{1,4096}")
+# Printable ASCII (space included) except backslash, the escape character.
+_SAFE_HIT_NAME_RE = re.compile(r"[\x20-\x5b\x5d-\x7e]{1,4096}")
 REDACTED_RUN_ID: str = "<unverified-run-id>"
 
 
@@ -156,6 +158,32 @@ def _open_dir_nofollow(path: str, *, dir_fd: Optional[int] = None) -> int:
     return os.open(path, flags)
 
 
+def _open_search_nofollow(path: str, *, dir_fd: Optional[int] = None) -> int:
+    """Open one directory for path lookups only, never via a symlink.
+
+    Uses ``O_PATH`` where available, which needs search permission on the
+    parent but no read permission on the directory itself; elsewhere falls
+    back to a read-only open (which then fails closed on unlistable steps).
+    """
+    o_path = getattr(os, "O_PATH", 0)
+    if not o_path:
+        return _open_dir_nofollow(path, dir_fd=dir_fd)
+    flags = o_path
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    flags = _cloexec(flags)
+    fd = os.open(path, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(20, "Not a directory")
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _split_path_parts(raw: str) -> Tuple[bool, List[str], bool]:
     """Split a path into ``(is_abs, components, had_dir_suffix)``.
 
@@ -229,7 +257,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
     parts = [part for part in raw_parts if part != "."]
 
     try:
-        base_fd = _open_dir_nofollow(os.sep if is_abs else ".")
+        base_fd = _open_search_nofollow(os.sep if is_abs else ".")
     except (OSError, ValueError):
         return None, "walk_error"
 
@@ -253,7 +281,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
                     os.close(stack.pop()[0])
                 else:
                     try:
-                        up_fd = _open_dir_nofollow("..", dir_fd=top_fd)
+                        up_fd = _open_search_nofollow("..", dir_fd=top_fd)
                     except (OSError, ValueError):
                         return None, "walk_error"
                     stack.append((up_fd, ""))
@@ -271,7 +299,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
                 # Intermediate component: it must be a real directory. The
                 # no-follow open is atomic, so a symlink is never traversed.
                 try:
-                    child_fd = _open_dir_nofollow(part, dir_fd=top_fd)
+                    child_fd = _open_search_nofollow(part, dir_fd=top_fd)
                 except (OSError, ValueError):
                     try:
                         part_st = os.stat(part, dir_fd=top_fd, follow_symlinks=False)
@@ -311,10 +339,19 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
             parent_fd, _ = stack.pop()
             return _Resolved(_KIND_LEAF, parent_fd, part, leaf_st, had_dir_suffix), None
 
-        dir_fd, dir_name = stack.pop()
+        # The final directory is walked, so it must be open for reading: reopen
+        # it through its own entry "." and check it is the same directory.
+        top_fd, dir_name = stack[-1]
+        try:
+            dir_fd = _open_dir_nofollow(".", dir_fd=top_fd)
+        except (OSError, ValueError):
+            return None, "walk_error"
         try:
             dir_st = os.fstat(dir_fd)
+            same = os.path.samestat(dir_st, os.fstat(top_fd))
         except OSError:
+            same = False
+        if not same:
             os.close(dir_fd)
             return None, "walk_error"
         return _Resolved(_KIND_DIR, dir_fd, dir_name, dir_st, had_dir_suffix), None
@@ -402,7 +439,14 @@ def _name_contains_key(name: str, key_bytes: bytes) -> bool:
 def _rendered_forms(text: str) -> Tuple[bytes, ...]:
     """Every byte form in which ``text`` can surface from a result object."""
     forms = []
-    for rendered in (text, repr(text), ascii(text)):
+    renderings = (
+        text,
+        repr(text),
+        ascii(text),
+        json.dumps(text),
+        json.dumps(text, ensure_ascii=False),
+    )
+    for rendered in renderings:
         forms.append(rendered.encode("utf-8", "surrogateescape"))
         forms.append(rendered.encode("utf-8", "backslashreplace"))
     return tuple(forms)
@@ -415,9 +459,10 @@ def _renders_key(text: str, key_bytes: bytes) -> bool:
 def _format_hit_name(rel_path: str, key_bytes: bytes) -> str:
     """Return ``rel_path`` only if no rendering of it can carry key bytes.
 
-    Names outside a plain printable ASCII set are replaced by the placeholder:
-    escaping in ``repr``, ``ascii`` or JSON would otherwise turn a control or
-    undecodable byte into text that can complete the key.
+    Names outside printable ASCII (or holding a backslash) are replaced by the
+    placeholder: escaping in ``repr``, ``ascii`` or JSON would otherwise turn
+    a control, non-ASCII or undecodable character into text that can complete
+    the key. Every remaining rendering is also checked for the key.
     """
     if not _SAFE_HIT_NAME_RE.fullmatch(rel_path):
         return REDACTED_PATH_PLACEHOLDER
@@ -750,7 +795,8 @@ def format_zero_hit_record(
     ``result`` status. Never includes key bytes, hit paths, or artifact
     contents. A run id is echoed only when the result carries the scan's key
     fingerprint and the id is proven not to contain the key; otherwise the
-    line names the run by its SHA-256 digest and accepts only the default
+    line holds a fixed placeholder and nothing derived from the run id (any
+    digest of it could itself equal the key), and accepts only the default
     artifact class names.
     """
     if not isinstance(result, KeyScanResult):
@@ -801,14 +847,13 @@ def format_zero_hit_record(
     else:
         # No key was loaded for this result (key file error, or a result not
         # produced by scan_for_key), so the run id cannot be proven key-free.
-        # Name the run by digest only; the line then holds nothing but fixed
-        # text, the default class names, a count and a hex digest.
+        # The line then holds nothing but fixed text, the default class
+        # names and a count: no value computed from the run id at all.
         record = {
             "artifact_classes": validated_classes,
             "file_count": result.file_count,
             "result": result.status,
             "run_id": REDACTED_RUN_ID,
-            "run_id_sha256": hashlib.sha256(run_id.encode("utf-8")).hexdigest(),
         }
     line = json.dumps(record, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
     if fingerprint is not None and fingerprint.matches_bytes(line.encode("utf-8")):
