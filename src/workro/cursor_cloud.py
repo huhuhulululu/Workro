@@ -30,6 +30,15 @@ _EXIT_REASONS: Mapping[int, str] = {2: "cursor_cloud_env", 3: "cursor_cloud_quot
 _RETRYABLE_CODES, _SYS_SYMLINKS = frozenset({8}), frozenset({"/tmp", "/var", "/etc"})
 # Claude CLI uses USER to locate the subscription login in the macOS Keychain.
 _ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "TMPDIR", "WORKRO_CONFIG_DIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
+_CURSOR_CFG_ENV_MAP: Tuple[Tuple[str, str], ...] = (
+    ("key_file", "WORKRO_CURSOR_API_KEY_FILE"),
+    ("repo_policy", "WORKRO_REPO_POLICY"),
+    ("cloud_lane_file", "WORKRO_CLOUD_LANE_FILE"),
+    ("policy_required", "WORKRO_POLICY_REQUIRED"),
+)
+_POLICY_REQUIRED_TOKEN_RE = re.compile(
+    r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)?|/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)$"
+)
 _valid_poll_s, _valid_sha = (lambda v: type(v) in (int, float) and math.isfinite(v) and 0 < v <= 3600.0), (lambda raw: s if (s := accept._normalize_git_sha(raw)) and s.strip("0") else None)
 _valid_agent_id = lambda v: type(v) is str and ".." not in v and bool(_AGENT_ID_RE.fullmatch(v)) and not exec_local._contains_sensitive_ledger_value(v)
 _valid_cursor_model = lambda m: exec_local._is_canonical_str(m) and m.lower().startswith(("composer", "grok")) and "fast" not in m.lower()
@@ -66,6 +75,23 @@ def _child_env(base=None, *, scrub_anthropic: bool = False, config_dir=None, sta
         # Explicit assignment: WORKRO_STATE_DIR is not allowlisted, so a parent value cannot redirect the receipt.
         env["WORKRO_STATE_DIR"] = os.path.abspath(os.path.expanduser(raw_sd))
     return env
+def _cursor_child_env(cfg: Mapping[str, Any], base=None) -> Dict[str, str]:
+    """Allowlisted child env for cursor_cloud plus the four explicitly configured variables only."""
+    env = _clean_env(base)
+    for cfg_key, env_key in _CURSOR_CFG_ENV_MAP:
+        val = cfg.get(cfg_key)
+        if type(val) is str and val and "\x00" not in val:
+            env[env_key] = val
+    return env
+def _cursor_redact_literals(cfg: Mapping[str, Any], *extra: Optional[str]) -> Tuple[str, ...]:
+    out: List[str] = []
+    for item in (*extra, cfg.get("key_file"), cfg.get("repo_policy"), cfg.get("cloud_lane_file")):
+        if isinstance(item, str) and item:
+            out.append(item)
+            rp = os.path.realpath(item)
+            if rp and rp != item:
+                out.append(rp)
+    return tuple(dict.fromkeys(out))
 _git_env = lambda home, ceiling: {**_clean_env(), **accept._GIT_ISOLATION_ENV, "GIT_NO_LAZY_FETCH": "1", "HOME": home, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": ceiling}
 _wrap_git_runner = lambda fn: None if fn is None else (lambda argv, **kw: (r.returncode, r.stdout, r.stderr) if isinstance((r := fn(argv, **kw)), exec_local.CommandResult) else r)
 _CRED_REFUSE_ERRORS = frozenset({"tmpdir_inside_repo", "invalid_push_credential", "push_credential_host_mismatch"})
@@ -93,6 +119,67 @@ def _valid_script(raw: Any, check_exec: bool, *, tag: str = "cursor") -> Tuple[O
 def _in_repo(path: str, roots: Sequence[str] = ()) -> bool:
     p = os.path.realpath(os.path.abspath(path))
     return _ledger._is_inside_git_work_tree(p) or any(p == (rr := os.path.realpath(os.path.abspath(r))) or p.startswith(rr + os.sep) for r in roots if r) or any(os.path.isfile(d / "HEAD") and os.path.isdir(d / "objects") for d in (pathlib.Path(p), *pathlib.Path(p).parents))
+def _path_within_roots(path: str, roots: Sequence[str]) -> bool:
+    p = os.path.realpath(os.path.abspath(path))
+    return any(p == (rr := os.path.realpath(os.path.abspath(r))) or p.startswith(rr + os.sep) for r in roots if r)
+def _state_dir_roots(state_dir=None) -> Tuple[str, ...]:
+    roots: List[str] = []
+    if state_dir is not None and isinstance(state_dir, (str, os.PathLike)):
+        raw = os.fspath(state_dir)
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if raw and "\x00" not in raw:
+                roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(raw))))
+    env_sd = (os.environ.get("WORKRO_STATE_DIR") or "").strip()
+    if env_sd and "\x00" not in env_sd:
+        roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(env_sd))))
+    roots.append(os.path.realpath(os.path.abspath(os.path.join(os.path.expanduser("~"), ".local", "state", "workro"))))
+    return tuple(dict.fromkeys(roots))
+def _valid_cursor_path(raw: Any, *, field: str, require_private: bool, repo_roots: Sequence[str], state_roots: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Validate a cursor_cloud path from config without opening the file."""
+    prefix = f"cursor_{field}"
+    bad = f"invalid_{prefix}"
+    if type(raw) is not str or not raw or raw != raw.strip() or "\x00" in raw or "\\" in raw or _ledger.has_disallowed_control_or_format_char(raw) or any(ch.isspace() and ch != " " for ch in raw):
+        return None, bad
+    if not os.path.isabs(raw):
+        return None, f"{prefix}_not_absolute"
+    if raw.endswith("/") or any(s in (".", "..") for s in raw.split("/")) or exec_local._contains_secret_shape(raw):
+        return None, bad
+    syms = accept._symlink_ancestors(raw)
+    if syms is None:
+        return None, bad
+    if os.path.islink(raw) or any(s not in _SYS_SYMLINKS or os.path.realpath(s) != f"/private{s}" for s in syms):
+        return None, f"{prefix}_symlink"
+    try:
+        st = os.lstat(raw)
+    except FileNotFoundError:
+        return None, f"{prefix}_missing"
+    except OSError:
+        return None, f"{prefix}_unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, f"{prefix}_symlink"
+    if stat.S_ISDIR(st.st_mode):
+        return None, f"{prefix}_is_dir"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{prefix}_not_regular"
+    if _path_within_roots(raw, state_roots):
+        return None, f"{prefix}_in_state_dir"
+    if _in_repo(raw, repo_roots):
+        return None, f"{prefix}_in_repo"
+    if require_private:
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None, f"{prefix}_wrong_owner"
+        if stat.S_IMODE(st.st_mode) not in (0o400, 0o600):
+            return None, f"{prefix}_permissions"
+    return raw, None
+def _valid_policy_required(raw: Any) -> Optional[str]:
+    """Validate space-separated repo-policy.json entry names without control chars or shell globs."""
+    if type(raw) is not str or not raw or len(raw) > 4096 or raw != raw.strip() or "\x00" in raw or _ledger.has_disallowed_control_or_format_char(raw) or any(ch.isspace() and ch != " " for ch in raw) or exec_local._contains_secret_shape(raw):
+        return None
+    tokens = raw.split(" ")
+    if not tokens or any(not tok or len(tok) > 256 or ".." in tok or any(s in (".", "..") for s in tok.split("/")) or not _POLICY_REQUIRED_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        return None
+    return raw
 _unsafe_tmpdir = lambda roots=(): any(_in_repo(c, roots) for c in (tempfile.gettempdir(), os.environ.get("TMPDIR"), os.environ.get("TEMP"), os.environ.get("TMP")) if c)
 def _unlink_quiet(*paths: Optional[str]) -> None:
     for p in paths:
@@ -124,12 +211,14 @@ def _meta_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> s
     p = os.path.join(state_dir, "cursor_meta", exec_local._safe_segment(task_id), exec_local._safe_segment(node_id), f"attempt-{attempt_id}.json")
     if not exec_local._is_within_dir(p, state_dir): raise exec_local.ExecLocalError("cursor meta escapes state_dir", code="path_escapes_state_dir")
     return p
-def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, check_exec: bool = False, config_key: str = "cursor_cloud") -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, check_exec: bool = False, config_key: str = "cursor_cloud", state_dir=None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Load cursor_cloud or claude_cloud settings strictly from WORKRO_CONFIG_DIR/local-exec.json."""
     tag = "claude" if config_key == "claude_cloud" else "cursor"
     try: doc = exec_local._read_regular_json(policy.resolve_config_dir(config_dir) / "local-exec.json", missing_code="missing_exec_config", invalid_code="invalid_exec_config")
     except exec_local.ExecLocalError as exc: return None, exc.code
     cc, cfg = doc.get(config_key), {"dispatch_script": None, "base": None, "wait_timeout_s": DEFAULT_WAIT_TIMEOUT_S, "poll_s": DEFAULT_POLL_S}
+    if config_key == "cursor_cloud":
+        cfg.update({"key_file": None, "repo_policy": None, "cloud_lane_file": None, "policy_required": None})
     if cc is None: return (None, f"missing_{tag}_cloud_config") if require_script else (cfg, None)
     if type(cc) is not dict: return None, "invalid_exec_config"
     if (raw_s := cc.get("dispatch_script")) not in (None, ""):
@@ -140,6 +229,21 @@ def load_cursor_cloud_config(config_dir=None, *, require_script: bool = True, ch
         if (raw := cc.get(key)) is not None:
             if (val := fn(raw)) is None: return None, ec
             cfg[key] = val
+    if config_key == "cursor_cloud":
+        raw_repos = doc.get("repos")
+        if raw_repos is not None and (type(raw_repos) is not dict or any(type(v) is not str or "\x00" in v for v in raw_repos.values())):
+            return None, "invalid_exec_config"
+        repo_roots = tuple(v for v in (raw_repos or {}).values() if v)
+        state_roots = _state_dir_roots(state_dir)
+        for field, priv in (("key_file", True), ("repo_policy", False), ("cloud_lane_file", False)):
+            if (raw_p := cc.get(field)) is not None:
+                val_p, perr = _valid_cursor_path(raw_p, field=field, require_private=priv, repo_roots=repo_roots, state_roots=state_roots)
+                if perr: return None, perr
+                cfg[field] = val_p
+        if (raw_req := cc.get("policy_required")) is not None:
+            if (val_req := _valid_policy_required(raw_req)) is None:
+                return None, "invalid_cursor_policy_required"
+            cfg["policy_required"] = val_req
     if config_key == "claude_cloud":
         cleanup_sig = cc["cleanup_signal"] if "cleanup_signal" in cc else CLAUDE_CLOUD_CLEANUP_SIGNAL
         deadline_s = cc["deadline_s"] if "deadline_s" in cc else cfg["wait_timeout_s"]
@@ -736,7 +840,7 @@ def _check_claude_attempt_fenced(state_dir: str, execution: exec_local.Execution
     return bool(doc.get("fenced"))
 def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float], poll_s: Optional[float], placement: Optional[str], config_dir, now, branch_override: Optional[str] = None, aid_override: Optional[str] = None, status_ok: Optional[bool] = None, require_submit: bool = False):
     aid, tid, br = (execution.dispatch_id if aid_override is None else aid_override), execution.task_id, (execution.branch if branch_override is None else branch_override)
-    cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False, config_key=("claude_cloud" if placement == "claude_cloud" else "cursor_cloud"))
+    cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False, config_key=("claude_cloud" if placement == "claude_cloud" else "cursor_cloud"), state_dir=(ledger.state_dir if placement != "claude_cloud" else None))
     try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
     except exec_local.ExecLocalError as exc: lcfg, lcfg_err = None, exc.code
     br_ok = bool(br and (br.startswith("workro/") or (placement == "claude_cloud" and br.startswith("claude/"))) and accept._is_valid_branch_name(br) and not exec_local._contains_sensitive_ledger_value(br))
@@ -818,7 +922,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
     reason_prefix = "claude_cloud" if claude else "cursor_cloud"
     parse_out = _parse_claude_stdout if claude else _parse_dispatch_stdout
     with ledger.exclusive_lock():
-        cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=True, check_exec=(runner is None), config_key=("claude_cloud" if claude else "cursor_cloud"))
+        cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=True, check_exec=(runner is None), config_key=("claude_cloud" if claude else "cursor_cloud"), state_dir=(ledger.state_dir if not claude else None))
         try: lcfg, lcfg_err = exec_local.load_local_exec_config(config_dir=config_dir), None
         except exec_local.ExecLocalError as exc: lcfg, lcfg_err = None, exc.code
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
@@ -916,11 +1020,12 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             _unlink_quiet(spec_file); is_cl = not isinstance(exc, (exec_local.ExecLocalError, _ledger.LedgerError)) and isinstance(exc, (FileExistsError, ValueError))
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=is_cl, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("prior_attempt_pending_claim" if is_cl else "spec_setup_failed")))), out_info
         ev_disp = dataclasses.replace(dispatch, branch=expected_br, **({"tip_sha": review_spec["receipt_sha"]} if claude else {})) if review_spec is not None else dispatch
-        claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), (cfg["dispatch_script"], spec_file)
+        claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), _cursor_redact_literals(cfg, cfg["dispatch_script"], spec_file)
         argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p])
         before_load = load_telemetry.sample_local_load()
         run_timeout = min(float(eff_t), eff_deadline_s) if claude else float(eff_t)
-        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=(state_dir if claude else None)) if claude else None, sigterm_cleanup=claude)
+        child_env = _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=state_dir) if claude else _cursor_child_env(cfg)
+        rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, child_env, sigterm_cleanup=claude)
         is_claude_pre = claude and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]
         if run_err == "entry_exec_failed" or is_claude_pre or (run_err is None and rc in _RETRYABLE_CODES and not parse_out(stdout, expected_br)[0]):
             if run_err == "entry_exec_failed":
