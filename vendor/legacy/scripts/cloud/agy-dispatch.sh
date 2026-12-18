@@ -2063,6 +2063,35 @@ out.write(b"ask-end\n")
 PY
   }
 
+  # 退出 20 前若无头结果 JSON 提供了 response，把已脱敏且有界的正文按 response-begin / response| / response-end 写到 stdout。
+  emit_headless_response() {
+    local rf="${TMP_W}/headless-response.txt"
+    [ -f "${rf}" ] && [ ! -L "${rf}" ] && [ -s "${rf}" ] || return 0
+    "${C_PY}" -I -B - "${rf}" <<'PY'
+import sys
+try:
+    lines = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().splitlines()
+except OSError:
+    raise SystemExit(0)
+if not lines or not any(ln.strip() for ln in lines):
+    raise SystemExit(0)
+trunc = 1 if len(lines) > 20 else 0
+out = sys.stdout.buffer
+out.write(("response-begin lines=%d truncated=%d\n" % (len(lines), trunc)).encode("ascii"))
+for ln in lines[:20]:
+    kept = []
+    nbytes = 0
+    for ch in ln:
+        enc = ch.encode("utf-8")
+        if nbytes + len(enc) > 400:
+            break
+        kept.append(ch)
+        nbytes += len(enc)
+    out.write(("response| " + "".join(kept) + "\n").encode("utf-8"))
+out.write(b"response-end\n")
+PY
+  }
+
   local CLOSE_OK=0 CLOSED_ALREADY=0
   close_and_cleanup() {
     local bounded="${1:-0}" close_rc=0
@@ -2770,14 +2799,15 @@ sys.stdout.write(out)
     return 0
   }
 
-  # 本机执行模式判完成后：先确认工作区干净，再核对改动只落在允许写入清单内（越界不推，20），推送任务分支并核对 ls-remote（失败 23）。
-  local_ship() {
-    local bad lsr
-    if ! check_local_clean 0; then
-      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}"
-    fi
+  # 本机执行模式核对任务分支祖先关系与允许写入清单（越界/非基线后代均不推，20，保留克隆）。
+  # $1=1 时允许 CUR_SHA == BASE_SHA（提交未提交 CLOUD_ASK.md 前的预检）。
+  local_check_ancestry_and_allowed() {
+    local allow_same="${1:-0}" bad=""
     if ! "${C_GIT}" -C "${CLONE_DIR}" merge-base --is-ancestor "${BASE_SHA}" "${CUR_SHA}" 2>/dev/null; then
       leave_for_human 20 "需要人工介入" "任务分支不是从派发时的基线长出来的，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+    fi
+    if [ "${allow_same}" = 1 ] && [ "${CUR_SHA}" = "${BASE_SHA}" ]; then
+      return 0
     fi
     bad=$("${C_PY}" -I -B -c '
 import fnmatch, json, subprocess, sys
@@ -2821,6 +2851,88 @@ for raw_path in p.stdout.split(b"\x00"):
     if [ -n "${bad}" ]; then
       leave_for_human 20 "需要人工介入" "改动越界，未推送：允许写入清单之外的文件 $(printf '%s' "${bad}" | tr '\n' ' ')；终端与克隆目录 ${CLONE_DIR} 保留"
     fi
+  }
+
+  # 本机无头模式：若工作区仅有未提交常规文件 CLOUD_ASK.md 且 HEAD 位于任务分支，先过守卫再单独提交并刷新 CUR_SHA。
+  local_commit_uncommitted_ask() {
+    local ask_st=""
+    ask_st=$("${C_PY}" -I -B - "${C_GIT}" "${CLONE_DIR}" "${C_ASK_FILE}" "${BRANCH}" <<'PY'
+import os, subprocess, sys
+git_cmd, clone_dir, ask_file, branch = sys.argv[1:5]
+p = subprocess.run(
+    [git_cmd, "-C", clone_dir, "-c", "core.quotePath=false", "status", "--porcelain", "-uall", "-z"],
+    capture_output=True,
+)
+if p.returncode != 0:
+    print("dirty")
+    sys.exit(0)
+raw = p.stdout
+if not raw:
+    print("clean")
+    sys.exit(0)
+tokens = raw.split(b"\x00")
+i = 0
+only_ask = False
+while i < len(tokens):
+    rec = tokens[i]
+    i += 1
+    if not rec:
+        continue
+    if len(rec) < 4 or rec[2:3] != b" ":
+        print("dirty")
+        sys.exit(0)
+    xy = rec[:2].decode("ascii", errors="replace")
+    path = rec[3:].decode("utf-8", errors="surrogateescape")
+    if "R" in xy or "C" in xy:
+        i += 1
+        print("dirty")
+        sys.exit(0)
+    if path != ask_file or "D" in xy:
+        print("dirty")
+        sys.exit(0)
+    only_ask = True
+if not only_ask:
+    print("clean")
+    sys.exit(0)
+ask_path = os.path.join(clone_dir, ask_file)
+if os.path.islink(ask_path) or not os.path.isfile(ask_path):
+    print("dirty")
+    sys.exit(0)
+head = subprocess.run([git_cmd, "-C", clone_dir, "symbolic-ref", "-q", "HEAD"], capture_output=True, text=True)
+if head.returncode != 0 or head.stdout.strip() != "refs/heads/" + branch:
+    print("dirty")
+    sys.exit(0)
+print("commit")
+PY
+) || ask_st="dirty"
+    if [ "${ask_st}" = "commit" ]; then
+      local_check_ancestry_and_allowed 1
+      local c_name="" c_email=""
+      c_name=$("${C_GIT}" -C "${CLONE_DIR}" config --get user.name 2>/dev/null || true)
+      c_email=$("${C_GIT}" -C "${CLONE_DIR}" config --get user.email 2>/dev/null || true)
+      if "${C_GIT}" -C "${CLONE_DIR}" add -- "${C_ASK_FILE}" >/dev/null 2>&1; then
+        if [ -n "${c_name}" ] && [ -n "${c_email}" ]; then
+          "${C_GIT}" -C "${CLONE_DIR}" commit -q -m "add ${C_ASK_FILE}" -- "${C_ASK_FILE}" >/dev/null 2>&1 || true
+        else
+          "${C_GIT}" -C "${CLONE_DIR}" -c "user.name=Workro" -c "user.email=noreply@${C_GIT_NOREPLY_DOMAIN}" \
+            commit -q -m "add ${C_ASK_FILE}" -- "${C_ASK_FILE}" >/dev/null 2>&1 || true
+        fi
+      fi
+      query_branch_sha
+      if [ -n "${CUR_SHA}" ] && [ "${CUR_SHA}" != "${BEFORE_SHA}" ]; then
+        NEW_COMMIT=1
+        SHORT_SHA="${CUR_SHA:0:7}"
+      fi
+    fi
+  }
+
+  # 本机执行模式判完成后：先确认工作区干净，再核对改动只落在允许写入清单内（越界不推，20），推送任务分支并核对 ls-remote（失败 23）。
+  local_ship() {
+    local lsr
+    if ! check_local_clean 0; then
+      leave_for_human 20 "需要人工介入" "克隆目录 ${CLONE_DIR} 工作区不干净（仍有未提交或未跟踪内容），未推送，克隆目录保留；剩余内容：${LOCAL_DIRTY}"
+    fi
+    local_check_ancestry_and_allowed 0
     if ! local_git push -q origin "${CUR_SHA}:refs/heads/${BRANCH}" >/dev/null 2>&1; then
       leave_for_human 23 "推送失败" "推送 ${BRANCH} 失败；终端与克隆目录 ${CLONE_DIR} 保留"
     fi
@@ -2829,6 +2941,19 @@ for raw_path in p.stdout.split(b"\x00"):
       "${CUR_SHA}"*) printf 'ls-remote: %s\n' "${lsr}" ;;
       *) leave_for_human 23 "推送失败" "推送后 ls-remote 读到「${lsr}」，与本地 ${CUR_SHA} 不符；终端与克隆目录 ${CLONE_DIR} 保留" ;;
     esac
+  }
+
+  # 本机无头模式提问收尾：未提交 CLOUD_ASK.md 先提交，经既有守卫推送任务分支，打印提问与无头回复，保留克隆并以 20 退出。
+  local_ship_ask() {
+    local why_extra="${1:-}"
+    local_commit_uncommitted_ask
+    local_ship
+    emit_ask_file
+    emit_headless_response
+    if [ -n "${why_extra}" ]; then
+      leave_for_human 20 "需要人工介入" "代理在提问，等待回答：已将分支 ${BRANCH} 最新提交 ${SHORT_SHA} 推送至远端（树里有 ${C_ASK_FILE}；${why_extra}）；终端与克隆目录 ${CLONE_DIR} 保留待人处理"
+    fi
+    leave_for_human 20 "需要人工介入" "代理在提问，等待回答：已将分支 ${BRANCH} 最新提交 ${SHORT_SHA} 推送至远端（树里有 ${C_ASK_FILE}）；终端与克隆目录 ${CLONE_DIR} 保留待人处理"
   }
 
   # 只删状态目录 agy-work 下、确有 .git 且确认干净的克隆目录。
@@ -2865,7 +2990,7 @@ for raw_path in p.stdout.split(b"\x00"):
   local FRAME="-" LAST_FRAME="" FRAME_SINCE=""
   local SCREEN_FILE="${TMP_W}/last.txt"
   # 本机无头派发的任务目录里有 run-headless.py：只认结构化状态摘要；没有它的本机任务目录照旧读终端画面（含提问文件判定）。
-  local HL_LOCAL=0 HL_FAIL_RC="" HL_FAIL_LABEL="" HL_FAIL_WHY=""
+  local HL_LOCAL=0 HL_FAIL_RC="" HL_FAIL_LABEL="" HL_FAIL_WHY="" HL_NO_MARKER=0
   if [ "${WHERE}" = "local" ] && [ -n "${TASK_DIR}" ] && [ -f "${TASK_DIR}/run-headless.py" ]; then
     HL_LOCAL=1
   fi
@@ -3032,10 +3157,11 @@ EOF_T
     #     结果 JSON 的 denied_actions 为非空列表时（即使 SUCCESS 且退出 0）按 DENIED 立即失败（退出码 22），不推送、不转人工。
     #     先读摘要再取分支尖（摘要出现时 agy 已退出），收尾只推这一个已核对的提交；结果 JSON 的 result 字段作为 --out 回复。
     if [ "${WHERE}" = "local" ] && [ -n "${TASK_DIR}" ] && [ -f "${TASK_DIR}/headless-status.json" ] && [ ! -L "${TASK_DIR}/headless-status.json" ]; then
-      local hl_status="" hl_rc="" hl_denied=""
-      read -r hl_status hl_rc hl_denied <<EOF_HL
+      local hl_status="" hl_rc="" hl_denied="" hl_res_valid="0" hl_has_marker="0"
+      HL_NO_MARKER=0
+      read -r hl_status hl_rc hl_denied hl_res_valid hl_has_marker <<EOF_HL
 $(_AW_SECRET_RE="${WAIT_SECRET_RE}" "${C_PY}" -I -B -c '
-import json, os, re, sys
+import json, os, re, sys, unicodedata
 def denied_names(v):
     # 结果 JSON 的 denied_actions：非空列表即视为被拒；名称只取安全字符，最多 16 个。
     if not isinstance(v, list) or not v:
@@ -3058,22 +3184,70 @@ try:
     den = denied_names(d.get("denied_actions"))
 except Exception:
     st, rc = "UNREADABLE", -1
+res_valid = 0
+has_marker = 0
+res = None
+raw_resp = None
+raw_res = None
+rpath, last_path, py_wait, resp_path, done_marker, branch = sys.argv[2:8]
+if os.path.lexists(resp_path):
+    try:
+        os.unlink(resp_path)
+    except OSError:
+        pass
 try:
-    rdoc = json.load(open(sys.argv[2], encoding="utf-8"))
-    res = rdoc.get("result")
-    den = den or denied_names(rdoc.get("denied_actions"))
+    if os.path.isfile(rpath) and not os.path.islink(rpath):
+        with open(rpath, "rb") as rf:
+            raw_bytes = rf.read(1048577)
+        if len(raw_bytes) <= 1048576:
+            rdoc = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(rdoc, dict):
+                res_valid = 1
+                raw_resp = rdoc.get("response")
+                raw_res = rdoc.get("result")
+                if isinstance(raw_resp, str) and raw_resp:
+                    res = raw_resp
+                elif isinstance(raw_res, str):
+                    res = raw_res
+                elif isinstance(raw_resp, str):
+                    res = raw_resp
+                den = den or denied_names(rdoc.get("denied_actions"))
 except Exception:
     res = None
 if den:
     st = "DENIED"
+ns = None
+def get_ns():
+    global ns
+    if ns is None:
+        ns = {}
+        exec(py_wait, ns)
+    return ns
+if res_valid:
+    def _done_hit(txt):
+        if not isinstance(txt, str):
+            return False
+        lns = get_ns()["ANSI"].sub("", txt).rstrip().splitlines()
+        return bool(lns and lns[-1].strip() in (done_marker, done_marker + " " + branch))
+    if _done_hit(raw_resp) or _done_hit(raw_res):
+        has_marker = 1
+if isinstance(raw_resp, str) and raw_resp.strip():
+    n = get_ns()
+    clean_r = re.sub("\r\n|[\r\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", n["ANSI"].sub("", raw_resp))
+    clean_r = "".join(ch for ch in clean_r if ch in "\t\n" or unicodedata.category(ch) not in ("Cc", "Cf"))
+    clean_r = n["scrub_cloud_secrets"](unicodedata.normalize("NFKC", clean_r))
+    r_parts = clean_r[:-1].split("\n") if clean_r.endswith("\n") else ([] if not clean_r else clean_r.split("\n"))
+    if any(p.strip() for p in r_parts):
+        os.umask(0o077)
+        with open(resp_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(r_parts[:100]) + "\n")
 if isinstance(res, str):
-    ns = {}
-    exec(sys.argv[4], ns)
+    n = get_ns()
     os.umask(0o077)
-    with open(sys.argv[3], "w", encoding="utf-8") as f:
-        f.write(ns["scrub_cloud_secrets"](ns["ANSI"].sub("", res)).rstrip("\n") + "\n")
-print(st, rc, ",".join(den) or "-")
-' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" 2>/dev/null)
+    with open(last_path, "w", encoding="utf-8") as f:
+        f.write(n["scrub_cloud_secrets"](n["ANSI"].sub("", res)).rstrip("\n") + "\n")
+print(st, rc, ",".join(den) or "-", res_valid, has_marker)
+' "${TASK_DIR}/headless-status.json" "${TASK_DIR}/headless-result.json" "${TMP_W}/last.txt" "${PY_WAIT}" "${TMP_W}/headless-response.txt" "${DONE_MARKER}" "${BRANCH}" 2>/dev/null)
 EOF_HL
       SCREEN_FILE="${TMP_W}/last.txt"
       [ -n "${hl_denied}" ] || hl_denied="-"
@@ -3085,7 +3259,12 @@ EOF_HL
       case "${hl_status}:${hl_rc}" in
         DENIED:*) HL_FAIL_RC=22; HL_FAIL_LABEL="DENIED"
           HL_FAIL_WHY="Agy 无头模式被拒绝的动作 denied_actions=${hl_denied}（exit=${hl_rc:--1}；无头模式无法授权自定义权限，本轮已中止），未推送；克隆目录 ${CLONE_DIR} 保留" ;;
-        SUCCESS:0) READ_STATE="done" ;;
+        SUCCESS:0)
+          READ_STATE="done"
+          if [ "${HL_LOCAL}" = 1 ] && [ "${hl_res_valid}" = 1 ] && [ "${hl_has_marker}" = 0 ]; then
+            HL_NO_MARKER=1
+          fi
+          ;;
         WAITING:*) HL_FAIL_RC=20; HL_FAIL_LABEL="需要人工介入"
           HL_FAIL_WHY="Agy 无头模式停在 status=WAITING（exit=${hl_rc}），代理在等待确认或输入，未推送；克隆目录 ${CLONE_DIR} 保留" ;;
         *) HL_FAIL_RC=22; HL_FAIL_LABEL="致命报错"
@@ -3115,6 +3294,9 @@ EOF_HL
       fi
       check_ask
       if [ "${ASK}" = "yes" ]; then
+        if [ "${HL_LOCAL}" = 1 ]; then
+          local_ship_ask "${HL_FAIL_WHY}"
+        fi
         emit_ask_file
         leave_for_human 20 "需要人工介入" "代理在提问，等待回答：克隆目录 ${CLONE_DIR} 里有 ${C_ASK_FILE}（${HL_FAIL_WHY}）"
       fi
@@ -3169,6 +3351,9 @@ EOF_HL
     if [ "${READ_STATE}" = "done" ] && { [ "${NEW_COMMIT}" = 1 ] || [ "${WHERE}" = "local" ]; }; then
       check_ask
       if [ "${ASK}" = "yes" ]; then
+        if [ "${HL_LOCAL}" = 1 ]; then
+          local_ship_ask
+        fi
         emit_ask_file
         if [ "${WHERE}" = "local" ] && [ -e "${CLONE_DIR}/${C_ASK_FILE}" -o -L "${CLONE_DIR}/${C_ASK_FILE}" ]; then
           leave_for_human 20 "需要人工介入" "代理在提问，等待回答：克隆目录 ${CLONE_DIR} 里有未提交的 ${C_ASK_FILE}；终端与克隆目录保留待人处理（回答后请代理删掉该文件再提交）"
@@ -3187,6 +3372,15 @@ EOF_HL
     if [ "${READ_STATE}" = "done" ]; then
       if [ "${STATE}" = "running" ]; then
         if [ "${WHERE}" = "local" ]; then
+          if [ "${HL_NO_MARKER}" = 1 ]; then
+            if [ "${NEW_COMMIT}" = 1 ]; then
+              local_ship
+              emit_headless_response
+              leave_for_human 20 "需要人工介入" "代理已退出且未输出完成标记，已将分支 ${BRANCH} 提交 ${SHORT_SHA} 推送至远端；终端与克隆目录 ${CLONE_DIR} 保留待人处理"
+            fi
+            emit_headless_response
+            leave_for_human 20 "需要人工介入" "代理已退出且未输出完成标记，克隆里的任务分支相对基线没有新提交，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
+          fi
           [ "${NEW_COMMIT}" = 1 ] \
             || leave_for_human 20 "需要人工介入" "收尾标记已出现，但克隆里的任务分支相对基线没有新提交，未推送；终端与克隆目录 ${CLONE_DIR} 保留"
           local_ship

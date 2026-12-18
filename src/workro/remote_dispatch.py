@@ -24,6 +24,8 @@ REMOTE_STALL_REASON = "remote_stall_no_progress"
 # (--dangerously-skip-permissions); the local mode can stop at an interactive permission prompt.
 AGY_CLOUD_PREAPPROVED_WHERE = "cloud"
 AGY_CLOUD_LANE = "agy-cloud"
+CLOUD_ASK_FILE = "CLOUD_ASK.md"
+_RESPONSE_MAX_LINES = 20
 _IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", "remote-a"})
 def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
     try:
@@ -120,26 +122,51 @@ def _parse_dispatch_stdout(stdout: str) -> Tuple[Optional[str], Optional[str], O
                 return None, None, f"invalid_remote_{k}"
     return ((None, None, "missing_remote_terminal" if not t else "invalid_remote_terminal") if (not (t := kv.get("terminal")) or ".." in t or not remote_adapter._TOKEN_RE.fullmatch(t) or exec_local._contains_sensitive_ledger_value(t))
             else (t, None, "missing_remote_branch" if not b else "invalid_remote_branch") if (not (b := kv.get("branch")) or not accept._is_valid_branch_name(b) or exec_local._contains_sensitive_ledger_value(b)) else (t, b, None))
-def _split_wait_stdout(stdout: str) -> Tuple[List[str], Optional[List[str]]]:
+def _parse_wait_frames(stdout: str) -> Tuple[List[str], Optional[List[str]], Optional[str], Optional[List[str]]]:
+    """Split wait stdout into (outside, ask_lines, ask_file, response_lines), suppressing framed blocks from outside."""
     outside: List[str] = []
     ask: Optional[List[str]] = None
-    cur: Optional[List[str]] = None
+    ask_file: Optional[str] = None
+    response: Optional[List[str]] = None
+    cur_kind: Optional[str] = None
+    cur_lines: Optional[List[str]] = None
+    cur_ask_file: Optional[str] = None
     for raw in stdout.replace("\r\n", "\n").split("\n"):
-        if cur is not None:
+        if cur_kind == "ask":
             if raw == "ask-end":
                 if ask is None:
-                    ask = cur
-                cur = None
-            elif raw.startswith("ask| "):
-                cur.append(raw[5:])
+                    ask = cur_lines
+                    ask_file = cur_ask_file
+                cur_kind, cur_lines, cur_ask_file = None, None, None
+            elif raw.startswith("ask| ") and cur_lines is not None:
+                cur_lines.append(raw[5:])
+        elif cur_kind == "response":
+            if raw == "response-end":
+                if response is None:
+                    response = cur_lines
+                cur_kind, cur_lines = None, None
+            elif raw.startswith("response| ") and cur_lines is not None:
+                cur_lines.append(raw[10:])
         elif raw == "ask-begin" or raw.startswith("ask-begin "):
-            cur = []
+            cur_kind, cur_lines = "ask", []
+            toks = raw.split()[1:]
+            kv = dict(t.split("=", 1) for t in toks if "=" in t)
+            cur_ask_file = CLOUD_ASK_FILE if (kv.get("file") == CLOUD_ASK_FILE and kv.get("unreadable") != "1") else None
+        elif raw == "response-begin" or raw.startswith("response-begin "):
+            cur_kind, cur_lines = "response", []
         else:
             outside.append(raw)
+    return outside, ask, ask_file, response
+
+
+def _split_wait_stdout(stdout: str) -> Tuple[List[str], Optional[List[str]]]:
+    outside, ask, _, _ = _parse_wait_frames(stdout)
     return outside, ask
+
+
 def _parse_wait_commit(stdout: str, branch: str) -> Tuple[Optional[str], bool]:
     ref, found = f"refs/heads/{branch}", set()
-    for parts in ((s[10:].strip() if s.startswith("ls-remote:") else s).split() for raw in _split_wait_stdout(stdout)[0] if (s := raw.strip()) and not s.startswith(("dispatch-record", "{", "ask| "))):
+    for parts in ((s[10:].strip() if s.startswith("ls-remote:") else s).split() for raw in _split_wait_stdout(stdout)[0] if (s := raw.strip()) and not s.startswith(("dispatch-record", "{", "ask| ", "response| "))):
         if any(t.startswith("branch=") and t[7:] != branch for t in parts):
             continue
         found.update(sha for c in (([parts[0]] if len(parts) == 2 and parts[1] == ref else []) + [t.split("=", 1)[1] for t in parts if t.startswith(("commit=", "sha="))]) if (sha := accept._normalize_git_sha(c)))
@@ -358,6 +385,46 @@ def scrub_ask_text(raw: bytes | str) -> Optional[List[str]]:
     text = _ASK_LINE_SEP_RE.sub("\n", text)
     lines = text[:-1].split("\n") if text.endswith("\n") else ([] if not text else text.split("\n"))
     return _scrub_ask_lines(lines)
+
+
+def _agy_ask_pointer(branch: str, commit_sha: str, *, ask_file: Optional[str] = None) -> str:
+    """Fixed pointer line matching PR 327's claude_cloud format, validated against ledger ask_lines schema."""
+    if ask_file:
+        line = f"question in {ask_file} on branch {branch} at {commit_sha}"
+        fallback = f"question in {ask_file} at {commit_sha}; branch name too long or fails ledger validation, not recorded"
+    else:
+        line = f"unpushed commits pushed on branch {branch} at {commit_sha}"
+        fallback = f"unpushed commits pushed at {commit_sha}; branch name too long or fails ledger validation, not recorded"
+    try:
+        _ledger._validate_dict_against_schema({"ask_lines": [line]}, _ledger._FIELD_SCHEMAS)
+    except _ledger.LedgerError:
+        return fallback
+    return line
+
+
+def _build_exit20_ask_lines(
+    branch: str,
+    commit_sha: Optional[str],
+    ask_file: Optional[str],
+    raw_ask: Optional[Sequence[str]],
+    raw_response: Optional[Sequence[str]],
+) -> Optional[List[str]]:
+    if commit_sha is None:
+        if raw_ask:
+            return _scrub_ask_lines(raw_ask)
+        if raw_response:
+            return _scrub_ask_lines(list(raw_response)[:_RESPONSE_MAX_LINES])
+        return None
+    pointer = _agy_ask_pointer(branch, commit_sha, ask_file=ask_file)
+    scrubbed_ask = _scrub_ask_lines(raw_ask) or []
+    scrubbed_resp = (_scrub_ask_lines(list(raw_response)[:_RESPONSE_MAX_LINES]) or []) if raw_response else []
+    resp_block = (
+        ["headless response:"] + scrubbed_resp[:_RESPONSE_MAX_LINES]
+        if (scrubbed_resp and any(ln.strip() for ln in scrubbed_resp))
+        else []
+    )
+    ask_budget = max(0, _ledger.ASK_MAX_LINES - 1 - len(resp_block))
+    return [pointer] + scrubbed_ask[:ask_budget] + resp_block
 
 
 def is_valid_task_branch(branch: Any) -> bool:
@@ -729,19 +796,28 @@ def _host_binding(host: Optional[str]) -> str:
 
 
 def _decode_wait_stdout(raw: bytes) -> str:
-    """Decode stdout strictly as UTF-8 outside ask blocks, replacing invalid bytes only inside them."""
+    """Decode stdout strictly as UTF-8 outside framed ask/response blocks, replacing invalid bytes only inside them."""
     out: List[str] = []
-    in_ask = False
+    frame: Optional[str] = None
     for raw_line in raw.split(b"\n"):
         stripped = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
-        if in_ask:
+        if frame == "ask":
             if stripped == b"ask-end":
-                in_ask = False
+                frame = None
+                out.append(raw_line.decode("utf-8"))
+            else:
+                out.append(raw_line.decode("utf-8", errors="replace"))
+        elif frame == "response":
+            if stripped == b"response-end":
+                frame = None
                 out.append(raw_line.decode("utf-8"))
             else:
                 out.append(raw_line.decode("utf-8", errors="replace"))
         elif stripped == b"ask-begin" or stripped.startswith(b"ask-begin "):
-            in_ask = True
+            frame = "ask"
+            out.append(raw_line.decode("utf-8"))
+        elif stripped == b"response-begin" or stripped.startswith(b"response-begin "):
+            frame = "response"
             out.append(raw_line.decode("utf-8"))
         else:
             out.append(raw_line.decode("utf-8"))
@@ -2920,8 +2996,13 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
         rc, stdout, stderr, run_err = _run_wait(argv, float(eff_t), runner, stall_s=eff_stall)
     rec_ts = ts if now is not None else time.time()
     load_delta = load_telemetry.delta_from_before(before_load)
-    sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc == 0) else (None, False)
-    commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if (sha or run_err is not None or rc != 0) else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
+    sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc in (0, 20)) else (None, False)
+    if run_err is None and rc == 0:
+        commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if sha else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
+    elif run_err is None and rc == 20 and not agy_review and not bad and sha:
+        commit_sha, commit_err = sha, None
+    else:
+        commit_sha, commit_err = None, None
     resolved_commit_sha = commit_sha if (not agy_review and run_err is None and rc == 0 and commit_err is None and commit_sha) else None
     verdict_raw = None
     report_path = None
@@ -2945,8 +3026,8 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                 )
                 if v_err or not verdict_raw:
                     commit_err, verdict_raw = (v_err or "invalid_review_verdict"), None
-    raw_ask = _split_wait_stdout(stdout)[1] if (run_err is None and rc == 20) else None
-    if (run_err is not None or rc != 0 or commit_err is not None) and raw_ask is None:
+    _, raw_ask, ask_file, raw_response = _parse_wait_frames(stdout) if (run_err is None and rc == 20) else ([], None, None, None)
+    if (run_err is not None or rc != 0 or commit_err is not None) and raw_ask is None and not (rc == 20 and commit_sha is not None):
         _print_cloud_ask(wt_path)
     if run_err == "stall":
         with ledger.exclusive_lock():
@@ -2999,7 +3080,13 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             # Exit 24 remains collectable on the original terminal.
             retry_wait = rc == 24
             usage = exec_local._build_usage(_parse_wait_usage(stdout), duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
-            ask_lines = _scrub_ask_lines(raw_ask) if rc == 20 else None
+            if rc == 20 and not agy_review and commit_sha is not None and ask_file == CLOUD_ASK_FILE:
+                report_path = CLOUD_ASK_FILE
+            ask_lines = (
+                _build_exit20_ask_lines(br, commit_sha, ask_file, raw_ask, raw_response)
+                if (rc == 20 and not agy_review)
+                else (_scrub_ask_lines(raw_ask) if rc == 20 else None)
+            )
             ledger.append(_event(execution, eff_placement, rec_ts, "receipt",
                                  state="retryable_failed" if retry_wait else ("writer_unconfirmed" if rc else st),
                                  status="backpressure" if retry_wait else st,
