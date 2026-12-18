@@ -290,18 +290,23 @@ trap 'exit 143' TERM
 mkdir -p -- "$scan_dir"
 git -C "$scan_dir" init --quiet --template=
 if [[ -n "$bundle_path" ]]; then
-  git -C "$scan_dir" fetch --quiet --no-tags "$bundle_path" refs/merge-gate/tree
+  target_commit="$(git -C "$scan_dir" bundle unbundle "$bundle_path" | awk '$2 == "refs/merge-gate/tree" { print $1; exit }')"
+  if [[ ! "$target_commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    printf 'merge-gate-record: bundle missing refs/merge-gate/tree\n' >&2
+    exit 1
+  fi
 else
   git -C "$scan_dir" fetch --quiet --no-tags "$tree_dir" HEAD
+  target_commit="FETCH_HEAD"
 fi
 
-fetched_tree="$(git -C "$scan_dir" rev-parse 'FETCH_HEAD^{tree}' | tr '[:upper:]' '[:lower:]')"
+fetched_tree="$(git -C "$scan_dir" rev-parse "${target_commit}^{tree}" | tr '[:upper:]' '[:lower:]')"
 if [[ "$fetched_tree" != "$expected_tree" ]]; then
   printf 'merge-gate-record: merged tree %s does not match expected %s\n' "$fetched_tree" "$expected_tree" >&2
   exit 1
 fi
 
-git -C "$scan_dir" -c core.hooksPath=/dev/null read-tree FETCH_HEAD
+git -C "$scan_dir" -c core.hooksPath=/dev/null read-tree "$target_commit"
 git -C "$scan_dir" -c core.hooksPath=/dev/null checkout-index -a
 index_tree="$(git -C "$scan_dir" write-tree | tr '[:upper:]' '[:lower:]')"
 if [[ "$index_tree" != "$expected_tree" ]]; then

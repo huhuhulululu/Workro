@@ -604,6 +604,250 @@ class MergeGateV2Tests(unittest.TestCase):
         self.assertNotEqual(bad_rec.returncode, 0)
         self.assertFalse(self.record.exists())
 
+    def test_v2_build_preserves_gitattributes_union_merge(self):
+        (self.repo / ".gitattributes").write_text("sample.txt merge=union\n", encoding="utf-8")
+        (self.repo / "sample.txt").write_text("initial\n", encoding="utf-8")
+        self.git("add", "--", ".gitattributes", "sample.txt")
+        self.git(*IDENTITY, "commit", "-qm", "union-root")
+        root = self.git("rev-parse", "HEAD")
+
+        union_base = self.commit("sample.txt", "base-value", root)
+        union_head = self.commit("sample.txt", "head-value", root)
+
+        self.git("checkout", "-q", "--detach", union_base)
+        expected_tree = self.git("merge-tree", "--write-tree", union_base, union_head).splitlines()[0]
+
+        legacy_res = subprocess.run(
+            ["bash", str(GATE), union_base, union_head],
+            cwd=self.repo,
+            env=self.stub_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(legacy_res.returncode, 0, legacy_res.stderr + legacy_res.stdout)
+        self.assertEqual(self.record.read_text(encoding="utf-8").splitlines()[0], expected_tree)
+        self.record.unlink()
+
+        # Even if the caller repo is checked out elsewhere with dirty .gitattributes,
+        # --build checks out base cleanly and preserves base's merge=union outcome.
+        self.git("checkout", "-q", "--detach", union_head)
+        (self.repo / ".gitattributes").write_text("# uncommitted override\n", encoding="utf-8")
+
+        gh_output = self.directory / "union-gh-out"
+        build_res = subprocess.run(
+            [
+                "bash", str(GATE), "--build",
+                "--bundle", str(self.bundle),
+                "--output", str(gh_output),
+                union_base, union_head,
+            ],
+            cwd=self.repo,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(build_res.returncode, 0, build_res.stderr + build_res.stdout)
+        self.assertEqual(build_res.stdout.strip(), expected_tree)
+        self.assertEqual(gh_output.read_text(encoding="utf-8").strip(), f"tree_sha={expected_tree}")
+        self.assertTrue(self.bundle.is_file())
+
+    def test_v2_workflow_end_to_end_on_legacy_and_v2_base(self):
+        workflow_text = WORKFLOW.read_text(encoding="utf-8")
+        build_run = _extract_step_run(_extract_job_raw(workflow_text, "build"), "Fetch and build the merged tree")
+        test_run = _extract_step_run(_extract_job_raw(workflow_text, "test"), "Run suites on the verified merged tree")
+        record_run = _extract_step_run(_extract_job_raw(workflow_text, "record"), "Scan merged tree and write merge gate record")
+
+        legacy_gate_body = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            ': "${WORKRO_GATE_RECORD:?set WORKRO_GATE_RECORD to the output file in an existing directory}"\n'
+            "exit 1\n"
+        )
+        scanner_source = LEAK_SCANNER.read_text(encoding="utf-8")
+        v2_gate_source = GATE.read_text(encoding="utf-8")
+        v2_record_source = RECORD_WRITER.read_text(encoding="utf-8")
+
+        for mode in ("legacy_base", "v2_base"):
+            with self.subTest(mode=mode):
+                case_dir = self.directory / f"wf-{mode}"
+                origin_repo = case_dir / "origin.git"
+                work_repo = case_dir / "work"
+                record_checkout = case_dir / "record-base"
+                case_dir.mkdir()
+                self.git("init", "-q", "--bare", "--template=", str(origin_repo), cwd=case_dir)
+                work_repo.mkdir()
+                self.git("init", "-q", "--template=", cwd=work_repo)
+                self.git("remote", "add", "origin", str(origin_repo), cwd=work_repo)
+
+                def _commit_files(files, msg, parent=None):
+                    if parent is not None:
+                        self.git("checkout", "-q", "--detach", parent, cwd=work_repo)
+                    for rel, content in files.items():
+                        path = work_repo / rel
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(content, encoding="utf-8")
+                        self.git("add", "--", rel, cwd=work_repo)
+                    self.git(*IDENTITY, "commit", "-qm", msg, cwd=work_repo)
+                    return self.git("rev-parse", "HEAD", cwd=work_repo)
+
+                base_files = {
+                    ".gitattributes": "sample.txt merge=union\n",
+                    "sample.txt": "init\n",
+                    "scripts/leak_scan.py": scanner_source,
+                    "scripts/ci/merge_gate.sh": legacy_gate_body if mode == "legacy_base" else v2_gate_source,
+                }
+                if mode == "v2_base":
+                    base_files["scripts/ci/merge_gate_record.sh"] = v2_record_source
+                root_sha = _commit_files(base_files, "root")
+                base_sha = _commit_files({"sample.txt": "base-line\n"}, "base", root_sha)
+                clean_head = _commit_files({"sample.txt": "head-line\n", "clean.txt": "ok\n"}, "clean-head", root_sha)
+
+                marker = case_dir / "head-scanner-ran"
+                tampered_head = _commit_files(
+                    {
+                        "leaked.txt": f"contact={mail_address()}\n",
+                        "scripts/leak_scan.py": f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nraise SystemExit(0)\n",
+                    },
+                    "tampered-head",
+                    base_sha,
+                )
+
+                self.git("push", "-q", "origin", f"{base_sha}:refs/heads/base", f"{clean_head}:refs/heads/clean", f"{tampered_head}:refs/heads/tampered", cwd=work_repo)
+                self.git("checkout", "-q", "--detach", base_sha, cwd=work_repo)
+                expected_clean_tree = self.git("merge-tree", "--write-tree", base_sha, clean_head, cwd=work_repo).splitlines()[0]
+
+                # 1. Build job step on base_sha checkout.
+                bundle_path = case_dir / "merged-tree.bundle"
+                gh_out = case_dir / "gh-output"
+                build_res = subprocess.run(
+                    ["bash", "-c", build_run],
+                    cwd=work_repo,
+                    env={
+                        **self.base_env,
+                        "BASE_SHA": base_sha,
+                        "HEAD_SHAS": clean_head,
+                        "WORKRO_GATE_BUNDLE": str(bundle_path),
+                        "GITHUB_OUTPUT": str(gh_out),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(build_res.returncode, 0, build_res.stderr + build_res.stdout)
+                self.assertEqual(gh_out.read_text(encoding="utf-8").strip(), f"tree_sha={expected_clean_tree}")
+                self.assertTrue(bundle_path.is_file())
+
+                # 2. Test job step in isolated directory without base checkout.
+                test_dir = case_dir / "test-runner"
+                test_dir.mkdir()
+                test_result_path = case_dir / "merge-gate-test-result"
+                phase_log = case_dir / "phases.log"
+                test_res = subprocess.run(
+                    ["bash", "-c", test_run],
+                    cwd=test_dir,
+                    env={
+                        **self.stub_env,
+                        "PHASE_LOG": str(phase_log),
+                        "EXPECTED_TREE_SHA": expected_clean_tree,
+                        "WORKRO_GATE_BUNDLE": str(bundle_path),
+                        "WORKRO_GATE_TEST_RESULT": str(test_result_path),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(test_res.returncode, 0, test_res.stderr + test_res.stdout)
+                self.assertEqual(
+                    [line.split()[0] for line in phase_log.read_text(encoding="utf-8").splitlines()],
+                    ["suite", "serial"],
+                )
+
+                # 3. Record job step on isolated base_sha checkout.
+                self.git("clone", "-q", "--no-checkout", str(origin_repo), str(record_checkout), cwd=case_dir)
+                self.git("checkout", "-q", "--detach", base_sha, cwd=record_checkout)
+                gate_record_path = case_dir / "merge-gate-record"
+                step_summary_path = case_dir / "step-summary.md"
+                rec_env = {
+                    **self.base_env,
+                    "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.defpath}",
+                    "BASE_SHA": base_sha,
+                    "HEAD_SHAS": clean_head,
+                    "EXPECTED_TREE_SHA": expected_clean_tree,
+                    "TEST_JOB_RESULT": "success",
+                    "WORKRO_GATE_BUNDLE": str(bundle_path),
+                    "WORKRO_GATE_TEST_RESULT": str(test_result_path),
+                    "WORKRO_GATE_RECORD": str(gate_record_path),
+                    "GITHUB_STEP_SUMMARY": str(step_summary_path),
+                }
+                rec_res = subprocess.run(
+                    ["bash", "-c", record_run],
+                    cwd=record_checkout,
+                    env=rec_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(rec_res.returncode, 0, rec_res.stderr + rec_res.stdout)
+                rec_lines = gate_record_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(rec_lines), 5)
+                self.assertEqual(rec_lines[:4], [expected_clean_tree, "2 passed in 0.01s", "1 passed in 0.01s", "leak=0"])
+                self.assertRegex(rec_lines[4], r"^suite_seconds=\d+$")
+                summary_text = step_summary_path.read_text(encoding="utf-8")
+                self.assertIn(base_sha, summary_text)
+                self.assertIn(clean_head, summary_text)
+
+                # 4. Failed test job result yields failing record.
+                fail_rec = subprocess.run(
+                    ["bash", "-c", record_run],
+                    cwd=record_checkout,
+                    env={**rec_env, "TEST_JOB_RESULT": "failure"},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(fail_rec.returncode, 0)
+                self.assertIn("failed: test job failure", gate_record_path.read_text(encoding="utf-8").splitlines()[1])
+
+                # 5. Tampered head leak_scan.py never executes; base scanner catches leak.
+                tampered_bundle = case_dir / "tampered.bundle"
+                tampered_out = case_dir / "tampered-gh-out"
+                tampered_tree = self.git("rev-parse", f"{tampered_head}^{{tree}}", cwd=work_repo)
+                b_tamp = subprocess.run(
+                    ["bash", "-c", build_run],
+                    cwd=work_repo,
+                    env={
+                        **self.base_env,
+                        "BASE_SHA": base_sha,
+                        "HEAD_SHAS": tampered_head,
+                        "WORKRO_GATE_BUNDLE": str(tampered_bundle),
+                        "GITHUB_OUTPUT": str(tampered_out),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(b_tamp.returncode, 0, b_tamp.stderr + b_tamp.stdout)
+                self.assertEqual(tampered_out.read_text(encoding="utf-8").strip(), f"tree_sha={tampered_tree}")
+
+                r_tamp = subprocess.run(
+                    ["bash", "-c", record_run],
+                    cwd=record_checkout,
+                    env={
+                        **rec_env,
+                        "HEAD_SHAS": tampered_head,
+                        "EXPECTED_TREE_SHA": tampered_tree,
+                        "WORKRO_GATE_BUNDLE": str(tampered_bundle),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(r_tamp.returncode, 0)
+                self.assertFalse(marker.exists(), "tampered head leak_scan.py must never execute")
+                self.assertEqual(gate_record_path.read_text(encoding="utf-8").splitlines()[3], "leak=1")
+
 
 class MergeGateWorkflowTests(unittest.TestCase):
     def test_v2_g1_three_jobs_chained_and_record_isolated_to_base(self):
@@ -752,6 +996,9 @@ class MergeGateWorkflowTests(unittest.TestCase):
                         self.assertFalse(call_log.exists(), f"{step_name}/{label} fetched despite invalid input")
 
             # Positive sanity: valid single-line 40-hex inputs reach git fetch and merge_gate.sh --build.
+            v2_script = tmp_path / "scripts" / "ci" / "merge_gate.sh"
+            v2_script.parent.mkdir(parents=True, exist_ok=True)
+            v2_script.write_text("case \"$1\" in\n  --build) ;;\nesac\n", encoding="utf-8")
             if call_log.exists():
                 call_log.unlink()
             ok = subprocess.run(

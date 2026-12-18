@@ -141,13 +141,15 @@ run_build_mode() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  local stage="$scratch/stage.git"
-  git init --quiet --bare --template= "$stage"
-  printf '%s/objects\n' "$git_common_dir" > "$stage/objects/info/alternates"
+  local stage="$scratch/stage"
+  mkdir -p -- "$stage"
+  git -C "$stage" init --quiet --template=
+  printf '%s/objects\n' "$git_common_dir" > "$stage/.git/objects/info/alternates"
+  git -C "$stage" -c core.hooksPath=/dev/null checkout --quiet --detach "$base"
 
   local current="$base" head merge_out tree=""
   for head in "$@"; do
-    if ! merge_out="$(git --git-dir="$stage" merge-tree --write-tree "$current" "$head")"; then
+    if ! merge_out="$(git -C "$stage" merge-tree --write-tree "$current" "$head")"; then
       printf 'merge-gate: merge failed for head %s\n' "$head" >&2
       exit 1
     fi
@@ -156,18 +158,18 @@ run_build_mode() {
       printf 'merge-gate: merge failed for head %s\n' "$head" >&2
       exit 1
     fi
-    current="$(git --git-dir="$stage" -c user.name=Workro -c user.email=workro \
+    current="$(git -C "$stage" -c user.name=Workro -c user.email=workro \
       commit-tree "$tree" -p "$current" -p "$head" -m "merge-gate")"
   done
   tree="$(printf '%s' "$tree" | tr '[:upper:]' '[:lower:]')"
 
   if [[ -n "$bundle_path" ]]; then
     local snap
-    snap="$(git --git-dir="$stage" -c user.name=Workro -c user.email=workro \
+    snap="$(git -C "$stage" -c user.name=Workro -c user.email=workro \
       commit-tree "$tree" -m "merge-gate-tree")"
-    git --git-dir="$stage" update-ref refs/merge-gate/tree "$snap"
+    git -C "$stage" update-ref refs/merge-gate/tree "$snap"
     bundle_tmp="$(mktemp "${bundle_path}.XXXXXX")"
-    git --git-dir="$stage" bundle create --quiet "$bundle_tmp" refs/merge-gate/tree
+    git -C "$stage" bundle create --quiet "$bundle_tmp" refs/merge-gate/tree
     mv -- "$bundle_tmp" "$bundle_path"
     bundle_tmp=""
   fi
@@ -243,14 +245,18 @@ run_test_mode() {
 
   mkdir -p -- "$worktree"
   git -C "$worktree" init --quiet --template=
-  git -C "$worktree" fetch --quiet --no-tags "$bundle_path" refs/merge-gate/tree
-  local fetched_tree head_tree index_tree
-  fetched_tree="$(git -C "$worktree" rev-parse 'FETCH_HEAD^{tree}' | tr '[:upper:]' '[:lower:]')"
+  local target_commit fetched_tree head_tree index_tree
+  target_commit="$(git -C "$worktree" bundle unbundle "$bundle_path" | awk '$2 == "refs/merge-gate/tree" { print $1; exit }')"
+  if [[ ! "$target_commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    printf 'merge-gate: bundle missing refs/merge-gate/tree\n' >&2
+    exit 1
+  fi
+  fetched_tree="$(git -C "$worktree" rev-parse "${target_commit}^{tree}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$fetched_tree" != "$expected_tree" ]]; then
     printf 'merge-gate: bundle tree %s does not match expected %s\n' "$fetched_tree" "$expected_tree" >&2
     exit 1
   fi
-  git -C "$worktree" -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+  git -C "$worktree" -c core.hooksPath=/dev/null checkout --quiet --detach "$target_commit"
   head_tree="$(git -C "$worktree" rev-parse 'HEAD^{tree}' | tr '[:upper:]' '[:lower:]')"
   index_tree="$(git -C "$worktree" write-tree | tr '[:upper:]' '[:lower:]')"
   if [[ "$head_tree" != "$expected_tree" || "$index_tree" != "$expected_tree" ]]; then
