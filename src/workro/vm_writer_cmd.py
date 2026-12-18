@@ -17,12 +17,28 @@ import tarfile
 import tempfile
 import threading
 import time
+from types import MappingProxyType
 from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 PathLikeStr = Union[str, os.PathLike]
 
 DEFAULT_TARBALL_TIMEOUT_S: float = 60.0
 MAX_TARBALL_TIMEOUT_S: float = 300.0
+WRITER_PROMPT_TAR_MEMBER: str = ".workro-writer-prompt.md"
+WRITER_PROMPT_REL_PATH: str = "../prompt.md"
+VM_WRITER_DEFAULT_MODEL: str = "codex/gpt-6.3-astra"
+VM_WRITER_DEFAULT_EFFORT: str = "high"
+VM_WRITER_ALLOWED_MODELS = frozenset({
+    "codex/gpt-6.3-astra",
+    "codex/gpt-6.2-sol",
+})
+VM_WRITER_CANONICAL_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+_VM_WRITER_MODEL_ALIASES = MappingProxyType({
+    "gpt-6.3-astra": "codex/gpt-6.3-astra",
+    "codex/gpt-6.3-astra": "codex/gpt-6.3-astra",
+    "gpt-6.2-sol": "codex/gpt-6.2-sol",
+    "codex/gpt-6.2-sol": "codex/gpt-6.2-sol",
+})
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _MAX_SYMLINK_TARGET_BYTES = 65536
@@ -49,6 +65,34 @@ _GIT_ISOLATION_ENV: Dict[str, str] = {
     "LANG": "C",
     "LC_ALL": "C",
 }
+
+
+def resolve_vm_writer_model_effort(
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Validate and canonicalize the VM writer model and thinking effort.
+
+    Only ``codex/gpt-6.3-astra`` (default, effort ``high``) and
+    ``codex/gpt-6.2-sol`` are allowed, paired with a canonical effort in
+    ``{"low", "medium", "high", "xhigh"}``. Any other model or effort raises
+    ``ValueError`` with a machine-readable reason code.
+    """
+    if model is None:
+        resolved_model = VM_WRITER_DEFAULT_MODEL
+    elif type(model) is str and model in _VM_WRITER_MODEL_ALIASES:
+        resolved_model = _VM_WRITER_MODEL_ALIASES[model]
+    else:
+        raise ValueError("unsupported_vm_writer_model")
+
+    if effort is None:
+        resolved_effort = VM_WRITER_DEFAULT_EFFORT
+    elif type(effort) is str and effort in VM_WRITER_CANONICAL_EFFORTS:
+        resolved_effort = effort
+    else:
+        raise ValueError("invalid_vm_writer_effort")
+
+    return resolved_model, resolved_effort
 
 
 def _heredoc_delim(index: int, cmd: str) -> str:
@@ -416,6 +460,8 @@ def _write_tarball_from_tree(
     tmp_path: str,
     git_env: Dict[str, str],
     deadline: float,
+    *,
+    prompt_bytes: Optional[bytes] = None,
 ) -> bool:
     """Stream raw git blobs via ``git cat-file --batch`` into a PAX gzip tarball."""
     rem = _remaining_timeout(deadline)
@@ -522,6 +568,19 @@ def _write_tarball_from_tree(
                                     return False
                                 if _read_exact(proc.stdout, 1) != b"\n":
                                     return False
+                        if prompt_bytes is not None:
+                            if timed_out.is_set() or _remaining_timeout(deadline) is None:
+                                return False
+                            pti = tarfile.TarInfo(name=WRITER_PROMPT_TAR_MEMBER)
+                            pti.type = tarfile.REGTYPE
+                            pti.mode = 0o600
+                            pti.mtime = commit_mtime
+                            pti.uid = 0
+                            pti.gid = 0
+                            pti.uname = "root"
+                            pti.gname = "root"
+                            pti.size = len(prompt_bytes)
+                            tf.addfile(pti, io.BytesIO(prompt_bytes))
 
         if proc is not None:
             assert proc.stdout is not None
@@ -562,6 +621,7 @@ def build_vm_writer_tarball(
     dest_tarball: PathLikeStr,
     *,
     timeout_s: float = DEFAULT_TARBALL_TIMEOUT_S,
+    prompt_text: Optional[str] = None,
 ) -> bool:
     """Archive ``pinned_base`` from ``base_repo`` into a gzip tarball at ``dest_tarball``.
 
@@ -578,6 +638,15 @@ def build_vm_writer_tarball(
     """
     if not _valid_timeout_s(timeout_s) or not _valid_pinned_base(pinned_base):
         return False
+
+    prompt_bytes: Optional[bytes] = None
+    if prompt_text is not None:
+        if type(prompt_text) is not str or not prompt_text.strip() or "\x00" in prompt_text:
+            return False
+        try:
+            prompt_bytes = prompt_text.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
 
     repo_raw = _coerce_path_str(base_repo)
     dest_raw = _coerce_path_str(dest_tarball)
@@ -640,6 +709,10 @@ def build_vm_writer_tarball(
     )
     if entries is None:
         return False
+    if prompt_bytes is not None and any(
+        entry.path == WRITER_PROMPT_TAR_MEMBER for entry in entries
+    ):
+        return False
 
     tmp_path: Optional[str] = None
     try:
@@ -656,6 +729,7 @@ def build_vm_writer_tarball(
             tmp_path,
             git_env,
             deadline,
+            prompt_bytes=prompt_bytes,
         ):
             return False
         if not os.path.isfile(tmp_path):

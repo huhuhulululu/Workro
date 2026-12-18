@@ -44,6 +44,7 @@ from workro.vm_adapter import (
     MAX_ACQUIRE_TIMEOUT_S,
     MAX_OUTPUT_LIMIT,
     MAX_SUITE_TIMEOUT_S,
+    MAX_TIMEOUT_S,
     MAX_VM_TASK_ID_LEN,
     MIN_SUITE_TIMEOUT_S,
     QUIET_HTTP_CODES,
@@ -270,6 +271,20 @@ _REMOTE_WRITER_SETUP_PY = (
     "            total += m.size\n"
     "            if total > 1073741824:\n"
     "                sys.stderr.write('tar size limit exceeded\\n'); sys.exit(125)\n"
+    "            if m.name == '.workro-writer-prompt.md':\n"
+    "                if not m.isreg():\n"
+    "                    unsafe_member()\n"
+    "                try:\n"
+    "                    src = tf.extractfile(m)\n"
+    "                    if src is None:\n"
+    "                        unsafe_member()\n"
+    "                    pfd = os.open(os.path.join(root, 'prompt.md'), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+    "                    with os.fdopen(pfd, 'wb') as pout, src:\n"
+    "                        shutil.copyfileobj(src, pout)\n"
+    "                        os.fchmod(pout.fileno(), 0o600)\n"
+    "                except OSError:\n"
+    "                    sys.stderr.write('tar extraction failed\\n'); sys.exit(125)\n"
+    "                continue\n"
     "            if use_data_filter:\n"
     "                tf.extract(m, path=work, filter='data')\n"
     "            else:\n"
@@ -2006,14 +2021,15 @@ def _run_writer_mode(
         rem = work_deadline - time.monotonic()
         if rem <= 0:
             return _finish_timeout("budget exhausted before setup\n")
-        setup_t = max(1, min(suite_timeout, int(math.ceil(rem))))
+        setup_t = max(1, min(MAX_SUITE_TIMEOUT_S, suite_timeout, int(math.ceil(rem))))
         setup_cmd = (
             f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_SETUP_PY)} "
             f"{shlex.quote(remote_tar)}"
         )
         s_rc, s_out, s_fail = _run_provider(
             [provider_cmd, pid, "exec-json", vm_id, str(setup_t), setup_cmd],
-            deadline=work_deadline, max_stdout_bytes=MAX_OUTPUT_LIMIT,
+            deadline=work_deadline, cap_s=float(setup_t) + EXEC_OVERHEAD_S,
+            max_stdout_bytes=MAX_OUTPUT_LIMIT,
         )
         s_doc = _decode_json_object(s_out)
         s_http, s_ra = _http_and_retry(s_doc)
@@ -2143,7 +2159,7 @@ def _run_writer_mode(
         rem = work_deadline - time.monotonic()
         if rem <= 0:
             return _finish_timeout("budget exhausted before suite\n")
-        finish_t = max(1, min(suite_timeout, int(math.ceil(rem))))
+        finish_t = max(1, min(MAX_SUITE_TIMEOUT_S, suite_timeout, int(math.ceil(rem))))
         allow_suite = "1" if wait_rc == 0 else "0"
         finish_cmd = (
             f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_FINISH_PY)} "
@@ -2151,7 +2167,8 @@ def _run_writer_mode(
         )
         f_rc, f_out, f_fail = _run_provider(
             [provider_cmd, pid, "exec-json", vm_id, str(finish_t), finish_cmd],
-            deadline=work_deadline, max_stdout_bytes=MAX_OUTPUT_LIMIT,
+            deadline=work_deadline, cap_s=float(finish_t) + EXEC_OVERHEAD_S,
+            max_stdout_bytes=MAX_OUTPUT_LIMIT,
         )
         f_doc = _decode_json_object(f_out)
         f_http, f_ra = _http_and_retry(f_doc)
@@ -2620,7 +2637,8 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
     if verb == "run":
         if not _HANDLE_RE.fullmatch(parsed.handle):
             return None, None, _emit_run_err("invalid_handle", 2)
-        suite_t = _parse_int_range(parsed.timeout, -1, MIN_SUITE_TIMEOUT_S, MAX_SUITE_TIMEOUT_S)
+        max_run_t = int(MAX_TIMEOUT_S) if getattr(parsed, "writer_cmd", None) is not None else MAX_SUITE_TIMEOUT_S
+        suite_t = _parse_int_range(parsed.timeout, -1, MIN_SUITE_TIMEOUT_S, max_run_t)
         if suite_t is None:
             return None, None, _emit_run_err("invalid_timeout", 2)
         if not parsed.vm_accept and (not parsed.suite_cmd or "\x00" in parsed.suite_cmd):

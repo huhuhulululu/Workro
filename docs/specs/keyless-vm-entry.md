@@ -32,6 +32,17 @@ For `workro-run --task-spec`, set `"type": "vm_accept"` with an `id` and a `veri
 
 The terminal receipt records the pinned `sha`, a pass or fail status, total duration and `verification_results` in command order. Each result has an exit code, duration in milliseconds and a redacted output tail capped at 1,024 bytes. A checkout failure or suite timeout yields an empty result list. Unconfirmed lease cleanup retains the lane reservation for reconciliation.
 
+## Writer entry
+
+For implement dispatches on the free-VM writer lane, `keyless_entry.py run` accepts `--writer-cmd` alongside `--tarball`, `--suite-cmd`, and `--timeout`:
+
+1. **Prompt file delivery (never in argv):** The task prompt is packaged as a regular `0600` file (`.workro-writer-prompt.md`) inside the pinned base tarball and extracted by the remote setup wrapper outside the repository work tree at `../prompt.md` (inside the run's `0700` temporary root, removed on cleanup). Neither the provider argv nor `--writer-cmd` carries prompt text or key material.
+2. **Model and effort allowlist:** The writer entry allows only `codex/gpt-6.3-astra` (default, effort `high`) or `codex/gpt-6.2-sol`, paired with a canonical effort (`low`, `medium`, `high`, `xhigh`). Any other model ID or non-canonical effort is refused before `acquire` with no lease. Note: the old repo vm-key-setup.sh models path always sets group/cc-work plus its members from the old roles file, so it must not be run against the legion-vm key; it would undo the two-id allowlist (codex/gpt-6.3-astra, codex/gpt-6.2-sol).
+3. **Timeout separation:** Plain `exec-json` runs (without `--writer-cmd`) remain strictly bounded to 1–600 seconds (`MAX_SUITE_TIMEOUT_S`). Writer runs (`--writer-cmd`) accept `--timeout` up to the dispatch ceiling (1–3600 seconds, `MAX_TIMEOUT_S`): Phase 2 runs the writer under `job-start` and chunked `job-wait` (with process-group kill on timeout) up to the dispatch timeout, while Phase 1 setup and Phase 3 verify/export keep their own bounded `exec-json` timeout (capped at 600 seconds).
+4. **Output separation:** During Phase 2 and Phase 3, writer logs and verify suite stdout/stderr are directed to `stderr`; the run's `stdout` is exactly one JSON object carrying the base64-encoded binary git diff (`{"patch_b64": "..."}`).
+5. **VM image validation:** The VM image comes from lane configuration and is validated with `valid_vm_image` before `acquire`.
+6. **No key handling:** This writer entry layer does not read, write, or forward gateway or provider API keys.
+
 ## Historical design proposal
 
 The original proposal below records the earlier JSON contract, filesystem design and unimplemented Mode B. The implemented Instabox contract above supersedes those assumptions.

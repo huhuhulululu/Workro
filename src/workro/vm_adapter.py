@@ -182,6 +182,40 @@ def _valid_suite_timeout(v):
     return type(v) is int and MIN_SUITE_TIMEOUT_S <= v <= MAX_SUITE_TIMEOUT_S
 
 
+_RUN_VALUE_FLAGS = frozenset({"--tarball", "--suite-cmd", "--writer-cmd", "--timeout", "--task-id", "--max-turns"})
+
+
+def _has_writer_cmd(args):
+    if not isinstance(args, (list, tuple)):
+        return False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if type(tok) is not str:
+            return False
+        if tok == "--":
+            break
+        if tok == "--writer-cmd":
+            return (
+                idx + 1 < len(args)
+                and type(args[idx + 1]) is str
+                and bool(args[idx + 1].strip())
+                and "\x00" not in args[idx + 1]
+            )
+        if tok.startswith("--writer-cmd="):
+            val = tok[len("--writer-cmd="):]
+            return bool(val.strip()) and "\x00" not in val
+        if tok in _RUN_VALUE_FLAGS:
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
+def _valid_writer_timeout(v):
+    return type(v) is int and MIN_SUITE_TIMEOUT_S <= v <= int(MAX_TIMEOUT_S)
+
+
 def _valid_run_overhead(v):
     if type(v) not in (int, float):
         return False
@@ -641,8 +675,10 @@ class VMLeaseAdapter:
             raise ValueError("run requires a LeaseResult")
         if self._has_legacy_ssh_key():
             return RunResult(status="error", error="legacy_ssh_key_forbidden")
-        if not _valid_suite_timeout(suite_timeout):
-            raise ValueError("suite_timeout must be an int in [1, 600]")
+        has_writer = _has_writer_cmd(args)
+        if not (_valid_writer_timeout(suite_timeout) if has_writer else _valid_suite_timeout(suite_timeout)):
+            cap = int(MAX_TIMEOUT_S) if has_writer else MAX_SUITE_TIMEOUT_S
+            raise ValueError(f"suite_timeout must be an int in [1, {cap}]")
         if not _valid_run_overhead(run_overhead_s):
             raise ValueError("run_overhead_s must be a finite number in [0, 3600]")
         if type(max_output_bytes) is not int or not (1 <= max_output_bytes <= MAX_OUTPUT_LIMIT):
@@ -1979,7 +2015,8 @@ class VMWriterAdapter:
                 _release_lease_bounded()
                 return _make_res("rejected", reason)
 
-            eff_suite_timeout = min(MAX_SUITE_TIMEOUT_S, int(math.floor(rem)))
+            max_run_timeout = int(MAX_TIMEOUT_S) if _has_writer_cmd(extra_run_args) else MAX_SUITE_TIMEOUT_S
+            eff_suite_timeout = min(max_run_timeout, int(math.floor(rem)))
             eff_overhead = max(0.0, min(DEFAULT_RUN_OVERHEAD_S, rem - float(eff_suite_timeout)))
             run_res = self.lease_adapter.run(
                 lease_res, list(common_args) + list(extra_run_args),
