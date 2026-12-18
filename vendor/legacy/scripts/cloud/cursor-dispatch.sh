@@ -51,6 +51,7 @@ _C_SECRET_LB='(^|[^[:alnum:]_-])'
 _C_SECRET_RE="${_C_SECRET_LB}sk-[A-Za-z0-9_-]{20,}|${_C_SECRET_LB}ibk_[A-Za-z0-9_-]{16,}|${_C_SECRET_LB}gh[pousr]_[A-Za-z0-9]{30,}|${_C_SECRET_LB}github_pat_[A-Za-z0-9_]{20,}|${_C_SECRET_LB}AKIA[0-9A-Z]{16}|${_C_SECRET_LB}xox[baprs]-[A-Za-z0-9-]{10,}|${_C_SECRET_LB}sk_(live|test)_[A-Za-z0-9]{10,}|${_C_SECRET_LB}AIza[0-9A-Za-z_-]{35}|${_C_SECRET_LB}eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|${_C_SECRET_LB}_authToken[[:space:]]*=|${_C_SECRET_LB}[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*=[[:space:]]*[^[:space:]]|${_C_SECRET_LB}-----BEGIN [A-Z ]*PRIVATE KEY-----"
 C_REMOTE_PREFIX="https://github.com/"
 C_KEY_FILE="${WORKRO_CURSOR_API_KEY_FILE:-}"
+unset WORKRO_CURSOR_API_KEY_FILE
 C_CONSOLE_STATE="${WORKRO_CONSOLE_STATE_DIR:-}"
 C_EGRESS_GATE="${HERE}/../lib/egress-gate.sh"
 C_REPO_POLICY="${WORKRO_REPO_POLICY:-}"
