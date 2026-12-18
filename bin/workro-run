@@ -33,8 +33,8 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     p = sh(cmd, env, cwd=cwd, timeout=timeout)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
-def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None) -> dict:
-    deadline, started = time.monotonic() + capacity_wait, False
+def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None, pool_wait=None) -> dict:
+    deadline, started, pool_deadline = time.monotonic() + capacity_wait, False, (time.monotonic() + pool_wait if pool_wait else None)
     cap = lambda r: isinstance(r, str) and r in ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap")
     while True:
         if started and time.monotonic() >= deadline: break
@@ -44,7 +44,7 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         if review and p.returncode and isinstance(reason, str):
             if reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{step}: {reason}")
             if reason == "report_artifact_empty": return doc
-        if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc
+        if allow_reroute and p.returncode and (accept.wait_for_pool_slot(doc, pool_deadline, review_time_left, wait_lock) or doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc  # pool cap: wait, then route again
         ex = [i.get("reason") if isinstance(i, dict) else None for i in (doc.get("excluded") or ())]
         neutral = any(cap(r) for r in ex)
         waitable = (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
@@ -267,7 +267,7 @@ def _run_task(a, raw_argv, batch):
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if feedback and nid == impl_id else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
-            lock, deadline = (_batch_route_lock if batch_writer else None), (time.monotonic() + a.timeout if batch_writer else None)
+            lock, deadline = (_batch_route_lock if batch_writer else None), (time.monotonic() + a.timeout if batch_writer else None); pool_end = deadline or time.monotonic() + a.timeout
             capacity_left = lambda: max(0, deadline - time.monotonic()) if deadline is not None else (a.timeout if is_review else 0)
             while True:
                 if lock is not None: lock.acquire()
@@ -283,12 +283,12 @@ def _run_task(a, raw_argv, batch):
                         accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred, review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     reworking = bool(feedback and nid == impl_id)
-                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock)
+                    disp = run_json([*base, "dispatch", nid, "--spec-file", str(sf), *overrides, *(["--agent", "codex", "--model", decision["model"]] if rewrite else [])], pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd, capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer, review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock, pool_wait=max(0, pool_end - time.monotonic()))
                 finally:
                     if lock is not None: lock.release()
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
                 reason = disp.get("reason")
-                pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
+                pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure" or accept.is_pool_cap_refusal(disp)
                 if not (pre_submit_failure or (batch_writer and reason == "workro_inflight_cap")): break
                 decision = {}
         if disp.get("status") == "completed": return placement

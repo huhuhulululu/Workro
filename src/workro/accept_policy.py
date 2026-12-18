@@ -217,6 +217,31 @@ def review_time_remaining(deadline):
         raise ReviewNeedsHuman(reason)
     return remaining
 
+POOL_CAP_REASON = "pool_cap_reached"
+POOL_CAP_POLL_S = 0.25
+
+def is_pool_cap_refusal(doc: Any) -> bool:
+    """A dispatch exec_local refused before the submit point because the host reservation pool is full."""
+    if not isinstance(doc, Mapping) or doc.get("reason") != POOL_CAP_REASON: return False
+    if doc.get("submitted") is True or doc.get("dispatched") is True or doc.get("dispatch_id"): return False
+    if doc.get("failure_class") == "submission_unknown" or doc.get("terminal_reason") == "submission_unknown": return False
+    receipt = doc.get("receipt")
+    if not isinstance(receipt, Mapping) or receipt.get("kind") != "before_submit_point": return False
+    return receipt.get("reached_submit_point") is not True and receipt.get("submitted") is not True and receipt.get("reason") == POOL_CAP_REASON
+
+def wait_for_pool_slot(doc: Any, deadline: Optional[float], time_left: Callable[[], Optional[float]], lock: Any = None) -> bool:
+    """Sleep one poll for a local slot; True when the refused dispatch should route and submit again before deadline.
+
+    False leaves the refusal to fail as today: not a pool-cap refusal, no deadline, or the deadline already spent."""
+    if deadline is None or not is_pool_cap_refusal(doc): return False
+    remaining, review_left = deadline - time.monotonic(), time_left()
+    if remaining <= 0 or (review_left is not None and review_left <= 0): return False
+    if lock is not None: lock.release()
+    try: time.sleep(min(POOL_CAP_POLL_S, remaining, review_left if review_left is not None else POOL_CAP_POLL_S))
+    finally:
+        if lock is not None: lock.acquire()
+    return time.monotonic() < deadline
+
 
 def review_budget_text(cfg_dir: str, placement: str, default: float, *, cap: float | None = None) -> str:
     from . import policy
