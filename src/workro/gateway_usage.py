@@ -14,15 +14,19 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timezone
+import fcntl
+import hashlib
 import io
+import json
 import math
 import os
 from pathlib import Path
 import re
 import selectors
 import subprocess
+import threading
 import time
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from . import keyallow, ledger as _ledger
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
@@ -48,6 +52,8 @@ _ISO_TS_RE = re.compile(
 )
 _MAX_SERVED_MODELS = 256
 _MAX_STATUSES_PER_MODEL = 64
+_IN_FLIGHT_GUARD = threading.Lock()
+_IN_FLIGHT_SEATS: Set[Tuple[str, str, Optional[int], Optional[int]]] = set()
 
 RunnerFn = Callable[
     [Sequence[str], Optional[float], Optional[Mapping[str, str]]],
@@ -79,7 +85,10 @@ def _is_safe_field_token(value: Any) -> bool:
 def parse_timestamp(value: Any) -> Optional[float]:
     """Parse a finite epoch number or strict ISO-8601 UTC/offset string into epoch seconds."""
     if not isinstance(value, bool) and isinstance(value, (int, float)):
-        val = float(value)
+        try:
+            val = float(value)
+        except (ValueError, OverflowError):
+            return None
         return val if (math.isfinite(val) and val >= 0.0) else None
     if type(value) is not str:
         return None
@@ -94,13 +103,14 @@ def parse_timestamp(value: Any) -> Optional[float]:
         tz = "+00:00" if tz == "Z" else (tz if ":" in tz else f"{tz[:3]}:{tz[3:]}")
         try:
             dt = datetime.fromisoformat(f"{date_part}T{time_part}{frac}{tz}").astimezone(timezone.utc)
-        except ValueError:
+            ts = dt.timestamp()
+        except (ValueError, OverflowError, OSError):
             return None
-        return dt.timestamp() if dt.year >= 2000 else None
+        return ts if (dt.year >= 2000 and math.isfinite(ts) and ts >= 0.0) else None
     if _NUMERIC_TS_RE.fullmatch(text):
         try:
             val = float(text)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
         return val if (math.isfinite(val) and val >= _MIN_EPOCH_S) else None
     return None
@@ -111,13 +121,8 @@ def _matches_requested_model(
     requested_model: str,
     launch_model: Optional[str] = None,
 ) -> bool:
-    if row_requested == requested_model:
-        return True
-    if launch_model and row_requested == launch_model:
-        return True
-    if "/" in row_requested and row_requested.rsplit("/", 1)[1] == requested_model:
-        return True
-    return False
+    target = launch_model if launch_model else requested_model
+    return row_requested == target
 
 
 def _default_run_cmd(
@@ -336,7 +341,7 @@ def _load_usage_config(
                 pass
         return "invalid", None, None, "invalid_config"
 
-    if "gateway_cmd" not in cfg_doc or cfg_doc["gateway_cmd"] is None:
+    if "gateway_cmd" not in cfg_doc:
         return "disabled", None, None, None
     gateway_cmd = cfg_doc["gateway_cmd"]
     if not keyallow._is_strict_command(gateway_cmd):
@@ -355,9 +360,6 @@ def _load_usage_config(
         if lane_map is None:
             return "invalid", gateway_cmd, None, "invalid_keyallow_map"
 
-    if isinstance(lane, str) and lane in lane_map:
-        return "ok", gateway_cmd, lane_map[lane], None
-
     lanes_rows = None
     try:
         lanes_doc = read_config_object(root / "lanes.json")
@@ -370,13 +372,23 @@ def _load_usage_config(
             return "invalid", gateway_cmd, None, "invalid_lanes_config"
 
     if lanes_rows is not None and isinstance(lane, str):
-        for entry, (_status, _entry_agent, acct_lane) in lanes_rows:
-            if entry.get("id") == lane:
-                if acct_lane in lane_map:
-                    return "ok", gateway_cmd, lane_map[acct_lane], None
-                break
+        matched_acct_lanes = [
+            acct_lane
+            for entry, (_status, _entry_agent, acct_lane) in lanes_rows
+            if entry.get("id") == lane
+        ]
+        if matched_acct_lanes:
+            if len(set(matched_acct_lanes)) != 1:
+                return "invalid", gateway_cmd, None, "invalid_lanes_config"
+            acct_lane = matched_acct_lanes[0]
+            if acct_lane in lane_map:
+                return "ok", gateway_cmd, lane_map[acct_lane], None
+            return "invalid", gateway_cmd, None, "missing_lane_provider"
 
-    if isinstance(agent, str) and agent in lane_map:
+    if isinstance(lane, str) and lane in lane_map:
+        return "ok", gateway_cmd, lane_map[lane], None
+
+    if lanes_rows is None and isinstance(agent, str) and agent in lane_map:
         return "ok", gateway_cmd, lane_map[agent], None
     return "invalid", gateway_cmd, None, "missing_lane_provider"
 
@@ -400,9 +412,33 @@ def _already_recorded(
     )
 
 
-def _window_duration_arg(window_start: float, window_end: float) -> str:
-    span_s = max(0.0, window_end - window_start)
-    secs = max(60, math.ceil(span_s) + 60)
+def _window_duration_arg(
+    window_start: float,
+    window_end: float,
+    *,
+    query_ts: Optional[float] = None,
+    timeout: Optional[float] = None,
+) -> str:
+    anchor = window_end
+    for candidate in (time.time(), query_ts):
+        if not isinstance(candidate, bool) and isinstance(candidate, (int, float)):
+            try:
+                val = float(candidate)
+            except (ValueError, OverflowError):
+                continue
+            if math.isfinite(val):
+                anchor = max(anchor, val)
+    span_s = max(0.0, anchor - window_start)
+    eff_timeout = DEFAULT_TIMEOUT_S if timeout is None else timeout
+    buffer_s = 60
+    if not isinstance(eff_timeout, bool) and isinstance(eff_timeout, (int, float)):
+        try:
+            tf = float(eff_timeout)
+        except (ValueError, OverflowError):
+            tf = 0.0
+        if math.isfinite(tf) and tf > 0.0:
+            buffer_s = max(60, math.ceil(tf) + 30)
+    secs = max(60, math.ceil(span_s) + buffer_s)
     return f"{secs}s"
 
 
@@ -418,6 +454,7 @@ def record_seat_usage(
     launch_model: Optional[str] = None,
     submit_ts: Any = None,
     receipt_ts: Any = None,
+    query_ts: Optional[float] = None,
     config_dir: Optional[Union[str, Path]] = None,
     env: Optional[Mapping[str, str]] = None,
     runner: Optional[RunnerFn] = None,
@@ -441,73 +478,126 @@ def record_seat_usage(
 
         eff_attempt = attempt if _is_strict_pos_int(attempt) else None
         eff_fence = fence if _is_strict_pos_int(fence) else None
-        if _already_recorded(ledger, node_id, eff_attempt, eff_fence):
-            return None
+        state_real = os.path.realpath(ledger.state_dir)
+        seat_key = (state_real, node_id, eff_attempt, eff_fence)
+        with _IN_FLIGHT_GUARD:
+            if seat_key in _IN_FLIGHT_SEATS:
+                return None
+            _IN_FLIGHT_SEATS.add(seat_key)
+        lock_fd: Optional[int] = None
+        lock_path: Optional[str] = None
+        lock_acquired = False
+        try:
+            seat_hash = hashlib.sha256(
+                json.dumps([node_id, eff_attempt, eff_fence], separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:24]
+            candidate_lock = os.path.join(state_real, f".gateway-usage-{seat_hash}.lock")
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                lock_fd = os.open(candidate_lock, open_flags, 0o600)
+                lock_path = candidate_lock
+            except OSError:
+                lock_fd = None
+                lock_path = None
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_acquired = True
+                except OSError:
+                    return None
 
-        start_ts = parse_timestamp(submit_ts)
-        end_ts = parse_timestamp(receipt_ts)
-        event_ts = end_ts if end_ts is not None else time.time()
+            if _already_recorded(ledger, node_id, eff_attempt, eff_fence):
+                return None
 
-        base: Dict[str, Any] = {
-            "type": "gateway_usage",
-            "node": node_id,
-            "timestamp": event_ts,
-            "gateway_wide_scope": GATEWAY_WIDE_SCOPE,
-        }
-        if eff_attempt is not None:
-            base["attempt"] = eff_attempt
-        if eff_fence is not None:
-            base["fence"] = eff_fence
-        if _is_safe_field_token(lane):
-            base["lane"] = lane
-        if _is_safe_field_token(model):
-            base["model"] = model
-        if start_ts is not None and end_ts is not None and 0.0 <= start_ts <= end_ts:
-            base["gateway_wide_window"] = {"start": start_ts, "end": end_ts}
+            start_ts = parse_timestamp(submit_ts)
+            end_ts = parse_timestamp(receipt_ts)
+            event_ts = end_ts if end_ts is not None else time.time()
 
-        def _append_unavailable(reason: str) -> Dict[str, Any]:
-            ev = {**base, "status": USAGE_UNAVAILABLE_STATUS, "reason": reason}
-            ledger.append(ev)
-            return ev
+            base: Dict[str, Any] = {
+                "type": "gateway_usage",
+                "node": node_id,
+                "timestamp": event_ts,
+                "gateway_wide_scope": GATEWAY_WIDE_SCOPE,
+            }
+            if eff_attempt is not None:
+                base["attempt"] = eff_attempt
+            if eff_fence is not None:
+                base["fence"] = eff_fence
+            if _is_safe_field_token(lane):
+                base["lane"] = lane
+            if _is_safe_field_token(model):
+                base["model"] = model
+            if start_ts is not None and end_ts is not None and 0.0 <= start_ts <= end_ts:
+                base["gateway_wide_window"] = {"start": start_ts, "end": end_ts}
 
-        if state != "ok" or gateway_cmd is None or own_provider is None:
-            return _append_unavailable(cfg_err or "invalid_config")
-        if not _is_safe_field_token(model):
-            return _append_unavailable("missing_model")
-        if start_ts is None or end_ts is None or start_ts < 0.0 or end_ts < start_ts:
-            return _append_unavailable("invalid_window")
+            def _append_once(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                with ledger.exclusive_lock():
+                    if _already_recorded(ledger, node_id, eff_attempt, eff_fence):
+                        return None
+                    ledger.append(ev)
+                    return ev
 
-        duration = _window_duration_arg(start_ts, end_ts)
-        csv_text, fetch_err = fetch_gateway_usage_csv(
-            gateway_cmd,
-            duration,
-            runner=runner,
-            timeout=timeout,
-            env=dict(env) if env is not None else None,
-        )
-        if fetch_err is not None or csv_text is None:
-            return _append_unavailable(fetch_err or "fetch_failed")
+            def _append_unavailable(reason: str) -> Optional[Dict[str, Any]]:
+                return _append_once({**base, "status": USAGE_UNAVAILABLE_STATUS, "reason": reason})
 
-        counts, derived_line, parse_err = parse_usage_csv(
-            csv_text,
-            requested_model=model,
-            own_provider=own_provider,
-            window_start=start_ts,
-            window_end=end_ts,
-            launch_model=launch_model if isinstance(launch_model, str) else None,
-        )
-        if parse_err is not None or counts is None:
-            return _append_unavailable(parse_err or "malformed_csv")
+            if state != "ok" or gateway_cmd is None or own_provider is None:
+                return _append_unavailable(cfg_err or "invalid_config")
+            if not _is_safe_field_token(model):
+                return _append_unavailable("missing_model")
+            eff_launch = launch_model if isinstance(launch_model, str) and launch_model else None
+            if eff_launch is not None and not _is_safe_field_token(eff_launch):
+                return _append_unavailable("invalid_launch_model")
+            if start_ts is None or end_ts is None or start_ts < 0.0 or end_ts < start_ts:
+                return _append_unavailable("invalid_window")
 
-        ev: Dict[str, Any] = {
-            **base,
-            "status": "ok",
-            "gateway_wide_counts": counts,
-        }
-        if derived_line is not None:
-            ev["gateway_usage_line"] = derived_line
-        ledger.append(ev)
-        return ev
+            duration = _window_duration_arg(start_ts, end_ts, query_ts=query_ts, timeout=timeout)
+            csv_text, fetch_err = fetch_gateway_usage_csv(
+                gateway_cmd,
+                duration,
+                runner=runner,
+                timeout=timeout,
+                env=dict(env) if env is not None else None,
+            )
+            if fetch_err is not None or csv_text is None:
+                return _append_unavailable(fetch_err or "fetch_failed")
+
+            counts, derived_line, parse_err = parse_usage_csv(
+                csv_text,
+                requested_model=model,
+                own_provider=own_provider,
+                window_start=start_ts,
+                window_end=end_ts,
+                launch_model=eff_launch,
+            )
+            if parse_err is not None or counts is None:
+                return _append_unavailable(parse_err or "malformed_csv")
+
+            ev: Dict[str, Any] = {
+                **base,
+                "status": "ok",
+                "gateway_wide_counts": counts,
+            }
+            if derived_line is not None:
+                ev["gateway_usage_line"] = derived_line
+            return _append_once(ev)
+        finally:
+            if lock_fd is not None:
+                if lock_acquired:
+                    try:
+                        if lock_path is not None:
+                            try:
+                                os.unlink(lock_path)
+                            except OSError:
+                                pass
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+            with _IN_FLIGHT_GUARD:
+                _IN_FLIGHT_SEATS.discard(seat_key)
     except Exception:
         return None
 

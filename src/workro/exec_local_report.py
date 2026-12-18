@@ -344,6 +344,7 @@ def record_worker_report(
     # Release the Orca worker after reporting (both completed and failed); on any release failure
     # (nonzero, timeout, or error) invoke worker-stop then retry release. If stop fails or release
     # still fails after stop, append unknown_submitted so the node stays occupied and is never re-dispatched.
+    cleanup_t0 = time.monotonic()
     release_argv = orca_probe.build_worker_release_argv(orca_cmd, execution.dispatch_id)
     release_rc, rel_err = _invoke_cleanup_cmd(active_runner, release_argv)
     if rel_err is None:
@@ -395,6 +396,7 @@ def record_worker_report(
     else:
         ledger.append_many(following)
 
+    cleanup_elapsed = max(0.0, time.monotonic() - cleanup_t0)
     gateway_usage.record_seat_usage(
         ledger,
         node_id=execution.node_id,
@@ -406,6 +408,7 @@ def record_worker_report(
         launch_model=(sub_ev.get("launch_model") if isinstance(sub_ev, Mapping) and sub_ev.get("launch_model") else execution.launch_model),
         submit_ts=sub_ev.get("timestamp") if isinstance(sub_ev, Mapping) else None,
         receipt_ts=ts,
+        query_ts=max(time.time(), ts + cleanup_elapsed),
         config_dir=config_dir,
         runner=gateway_runner,
     )

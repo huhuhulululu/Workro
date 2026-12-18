@@ -2499,6 +2499,7 @@ def _record_remote_gateway_usage(
     *,
     config_dir: Any = None,
     gateway_runner: Optional[gateway_usage.RunnerFn] = None,
+    query_ts: Optional[float] = None,
 ) -> None:
     gateway_usage.record_seat_usage(
         ledger,
@@ -2511,6 +2512,7 @@ def _record_remote_gateway_usage(
         launch_model=(sub_ev.get("launch_model") if isinstance(sub_ev, Mapping) and sub_ev.get("launch_model") else execution.launch_model),
         submit_ts=sub_ev.get("timestamp") if isinstance(sub_ev, Mapping) else None,
         receipt_ts=rec_ts,
+        query_ts=query_ts,
         config_dir=config_dir,
         runner=gateway_runner,
     )
@@ -2585,14 +2587,23 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         failed_rec, rel_ev_prev = unsettled_released
         fail_reason = str((failed_rec.get("reason") if failed_rec else None) or rel_ev_prev.get("reason") or "orca_worker_failed")
         reconcile_released_orca_failures(ledger, node_id=execution.node_id, now=rec_ts)
+        eff_rec_ts = failed_rec.get("timestamp") if isinstance(failed_rec, Mapping) and failed_rec.get("timestamp") is not None else rec_ts
+        _record_remote_gateway_usage(ledger, execution, sub_ev, eff_rec_ts, config_dir=config_dir, gateway_runner=gateway_runner, query_ts=max(time.time(), rec_ts))
         return CollectResult("failed", did, tid, br, 1, fail_reason)
     # A verified failed receipt whose worker-release stayed release_pending: retry release and free the slot once confirmed.
     if pending_failed_rec is not None:
         rec_ts = ts if now is not None else time.time()
         fail_reason = str(pending_failed_rec.get("reason") or "orca_worker_failed")
+        rel_t0 = mono()
         rel_ev = _release(rec_ts, fail_reason)
+        rel_elapsed = max(0.0, mono() - rel_t0)
         if rel_ev.get("status") == "refused":
             return refuse(str(rel_ev.get("reason") or "remote_a_orca_unconfigured"))
+        eff_rec_ts = pending_failed_rec.get("timestamp") if pending_failed_rec.get("timestamp") is not None else rec_ts
+        _record_remote_gateway_usage(
+            ledger, execution, sub_ev, eff_rec_ts, config_dir=config_dir, gateway_runner=gateway_runner,
+            query_ts=max(time.time(), rec_ts + rel_elapsed),
+        )
         if rel_ev.get("status") == "released":
             return CollectResult("failed", did, tid, br, 1, fail_reason)
         return CollectResult("failed", did, tid, br, 1, str(rel_ev.get("reason") or "orca_worker_release_failed"))
@@ -2707,8 +2718,13 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "completed", "pushed", exit_code=0, commit=commit_sha, **common, **report)])
             result, should_release = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha), True
     if should_release:
+        rel_t0 = mono()
         _release(rec_ts, release_claim_reason)
-        _record_remote_gateway_usage(ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner)
+        rel_elapsed = max(0.0, mono() - rel_t0)
+        _record_remote_gateway_usage(
+            ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner,
+            query_ts=max(time.time(), rec_ts + rel_elapsed),
+        )
     return result
 
 
@@ -2983,10 +2999,15 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                                           rules_digest=eff_rules_digest, load_delta=load_delta)
         # Reap as the other terminal failed paths do once the remote close is confirmed; an
         # unconfirmed close keeps the slot (and the worktree) like the review stop-unconfirmed path.
+        reap_t0 = time.monotonic()
         if result.reason == REMOTE_STALL_REASON:
             _reap_tracked_remote_worktree(ledger.state_dir, execution, cfg["host"], expected_commit=None,
                                           timeout=float(eff_t), runner=runner)
-        _record_remote_gateway_usage(ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner)
+        reap_elapsed = max(0.0, time.monotonic() - reap_t0)
+        _record_remote_gateway_usage(
+            ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner,
+            query_ts=max(time.time(), rec_ts + reap_elapsed),
+        )
         return result
     with ledger.exclusive_lock():
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
@@ -3033,14 +3054,19 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                                  reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines,
                                  rules_digest=eff_rules_digest, local_load_delta=load_delta, report_path=report_path))
             result = CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
+    reap_t0 = time.monotonic()
     if result.outcome in ("pushed", "failed") and result.exit_code != 24:
         _reap_tracked_remote_worktree(
             ledger.state_dir, execution, cfg["host"],
             expected_commit=(result.commit if result.outcome == "pushed" else resolved_commit_sha),
             timeout=float(eff_t), runner=runner,
         )
+    reap_elapsed = max(0.0, time.monotonic() - reap_t0)
     if result.exit_code != 24:
-        _record_remote_gateway_usage(ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner)
+        _record_remote_gateway_usage(
+            ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner,
+            query_ts=max(time.time(), rec_ts + reap_elapsed),
+        )
     return result
 
 

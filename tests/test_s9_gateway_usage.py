@@ -11,6 +11,8 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -731,7 +733,7 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
                 [
                     "extra_col,status,served_model,provider,requested_model,time,cost_usd",
                     f"ignored,503,model-a,provider-a,model-a,{_iso(SUBMIT_TS + 2)},0.0",
-                    f"ignored,200,model-b,provider-b,provider-a/model-a,{_iso(SUBMIT_TS + 3)},0.01",
+                    f"ignored,200,model-b,provider-b,model-a,{_iso(SUBMIT_TS + 3)},0.01",
                 ]
             ) + "\n"
 
@@ -800,6 +802,447 @@ class GatewayUsageAcceptanceTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(LedgerError):
                     validate_event(bad)
+
+    def test_relative_last_duration_reaches_submit_after_worker_release_delay(self) -> None:
+        """--last must reach submit time relative to query time even after a 90s worker-release delay."""
+        for mode in ("wall_clock", "monotonic_clock"):
+            with self.subTest(mode=mode), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg_dir, ledger, execution, base_remote_runner, git_runner = self._setup_remote_orca_codex_seat(
+                    root, node_id=f"n-delay-{mode}"
+                )
+                _write_json(cfg_dir / "config.json", {"gateway_cmd": "/opt/workro-example/bin/gw"})
+                _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+
+                wall_clock = [RECEIPT_TS]
+                mono_clock = [1000.0]
+                row_ts = SUBMIT_TS + 5.0
+                seen_last: list[str] = []
+
+                def delayed_remote_runner(argv, **kwargs):
+                    if "worker-release" in argv:
+                        if mode == "wall_clock":
+                            wall_clock[0] += 90.0
+                        else:
+                            mono_clock[0] += 90.0
+                    return base_remote_runner(argv, **kwargs)
+
+                def relative_gateway_runner(argv, timeout=None, env=None):
+                    last_arg = argv[argv.index("--last") + 1]
+                    seen_last.append(last_arg)
+                    assert last_arg.endswith("s")
+                    last_s = int(last_arg[:-1])
+                    query_now = wall_clock[0] if mode == "wall_clock" else (RECEIPT_TS + (mono_clock[0] - 1000.0))
+                    rows = ["time,requested_model,provider,served_model,status"]
+                    if row_ts >= query_now - last_s:
+                        rows.append(f"{_iso(row_ts)},model-a,provider-b,model-b,200")
+                    return 0, "\n".join(rows) + "\n"
+
+                with patch("time.time", side_effect=lambda: wall_clock[0]):
+                    cres = remote_dispatch.collect_remote(
+                        execution,
+                        ledger=ledger,
+                        placement="remote-a",
+                        config_dir=cfg_dir,
+                        runner=delayed_remote_runner,
+                        git_runner=git_runner,
+                        now=RECEIPT_TS,
+                        monotonic=lambda: mono_clock[0],
+                        gateway_runner=relative_gateway_runner,
+                    )
+                self.assertEqual(cres.outcome, "pushed")
+                self.assertEqual(len(seen_last), 1)
+                self.assertGreaterEqual(int(seen_last[0][:-1]), 190)
+                gw_events = [e for e in ledger.read_events() if e.get("type") == "gateway_usage"]
+                self.assertEqual(len(gw_events), 1)
+                self.assertEqual(gw_events[0]["status"], "ok")
+                self.assertEqual(gw_events[0]["gateway_wide_counts"], {"fallback": {"model-b": {"200": 1}}})
+                self.assertEqual(gw_events[0]["gateway_usage_line"], "served by fallback as model-b")
+
+    def test_u4_excludes_group_prefixed_model_when_no_group_launch(self) -> None:
+        """U4: a bare model-a seat must not count requested_model=group/model-a; group launches match strictly."""
+        from workro import gateway_usage
+
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir, ledger, execution = self._setup_local_codex_seat(root, node_id="n-u4-group")
+            csv_text = "\n".join(
+                [
+                    "time,requested_model,provider,served_model,status",
+                    f"{_iso(SUBMIT_TS + 10)},group/model-a,provider-b,model-c,200",
+                    f"{_iso(SUBMIT_TS + 15)},provider-b/model-a,provider-b,model-c,200",
+                ]
+            ) + "\n"
+            gw = _write_fake_gateway(root, csv_text=csv_text)
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": str(gw)})
+            _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+
+            res = exec_local_report.record_worker_report(
+                execution,
+                {"dispatch_id": execution.dispatch_id, "exit_code": 0},
+                ledger=ledger,
+                runner=_ok_orca_local_runner,
+                config_dir=cfg_dir,
+                now=RECEIPT_TS,
+            )
+            self.assertEqual(res.status, "completed")
+            gw_events = [e for e in ledger.read_events() if e.get("type") == "gateway_usage"]
+            self.assertEqual(len(gw_events), 1)
+            self.assertEqual(gw_events[0]["status"], "ok")
+            self.assertEqual(gw_events[0]["gateway_wide_counts"], {})
+            self.assertNotIn("gateway_usage_line", gw_events[0])
+
+            # Conversely, a seat that explicitly launched group/model-a matches only group/model-a.
+            counts, derived, err = gateway_usage.parse_usage_csv(
+                "\n".join(
+                    [
+                        "time,requested_model,provider,served_model,status",
+                        f"{_iso(SUBMIT_TS + 10)},group/model-a,provider-b,model-c,200",
+                        f"{_iso(SUBMIT_TS + 12)},model-a,provider-a,model-a,200",
+                    ]
+                )
+                + "\n",
+                requested_model="model-c",
+                launch_model="group/model-a",
+                own_provider="provider-a",
+                window_start=SUBMIT_TS,
+                window_end=RECEIPT_TS,
+            )
+            self.assertIsNone(err)
+            self.assertEqual(counts, {"fallback": {"model-c": {"200": 1}}})
+            self.assertEqual(derived, "served by fallback as model-c")
+
+    def test_provider_class_resolves_account_lane_before_lane_id(self) -> None:
+        """Lane id lookup in lanes.json resolves account_lane before consulting keyallow-map.json."""
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir, ledger, execution = self._setup_local_codex_seat(root, node_id="n-acct-lane", lane="codex-local")
+            _write_json(
+                cfg_dir / "lanes.json",
+                {
+                    "stages": [{"name": "build", "placement_constraint": "any"}],
+                    "lanes": [
+                        {
+                            "id": "codex-local",
+                            "agent": "codex",
+                            "account_lane": "lane-a",
+                            "placement": "local",
+                            "priority": 1,
+                            "key": "gateway",
+                            "status": "live",
+                        },
+                        {
+                            "id": "codex-secondary",
+                            "agent": "codex",
+                            "account_lane": "codex-local",
+                            "placement": "local",
+                            "priority": 2,
+                            "key": "gateway",
+                            "status": "live",
+                        },
+                    ],
+                },
+            )
+            csv_text = "\n".join(
+                [
+                    "time,requested_model,provider,served_model,status",
+                    f"{_iso(SUBMIT_TS + 10)},model-a,provider-a,model-a,200",
+                ]
+            ) + "\n"
+            gw = _write_fake_gateway(root, csv_text=csv_text)
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": str(gw)})
+            _write_json(
+                cfg_dir / "keyallow-map.json",
+                {"lanes": {"lane-a": "provider-a", "codex-local": "provider-b"}},
+            )
+
+            res = exec_local_report.record_worker_report(
+                execution,
+                {"dispatch_id": execution.dispatch_id, "exit_code": 0},
+                ledger=ledger,
+                runner=_ok_orca_local_runner,
+                config_dir=cfg_dir,
+                now=RECEIPT_TS,
+            )
+            self.assertEqual(res.status, "completed")
+            gw_events = [e for e in ledger.read_events() if e.get("type") == "gateway_usage"]
+            self.assertEqual(len(gw_events), 1)
+            self.assertEqual(gw_events[0]["status"], "ok")
+            self.assertEqual(gw_events[0]["gateway_wide_counts"], {"own": {"model-a": {"200": 1}}})
+            self.assertNotIn("gateway_usage_line", gw_events[0])
+
+    def test_unmapped_account_lane_in_lanes_json_records_unavailable(self) -> None:
+        """When lanes.json binds a lane to an unmapped account_lane, do not borrow agent's mapping."""
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir, ledger, execution = self._setup_local_codex_seat(root, node_id="n-unmapped", lane="codex-local")
+            _write_json(
+                cfg_dir / "lanes.json",
+                {
+                    "stages": [{"name": "build", "placement_constraint": "any"}],
+                    "lanes": [
+                        {
+                            "id": "codex-local",
+                            "agent": "codex",
+                            "account_lane": "lane-unmapped",
+                            "placement": "local",
+                            "priority": 1,
+                            "key": "gateway",
+                            "status": "live",
+                        }
+                    ],
+                },
+            )
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": "/opt/workro-example/bin/gw"})
+            _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-b"}})
+            res = exec_local_report.record_worker_report(
+                execution,
+                {"dispatch_id": execution.dispatch_id, "exit_code": 0},
+                ledger=ledger,
+                runner=_ok_orca_local_runner,
+                config_dir=cfg_dir,
+                now=RECEIPT_TS,
+            )
+            self.assertEqual(res.status, "completed")
+            gw_events = [e for e in ledger.read_events() if e.get("type") == "gateway_usage"]
+            self.assertEqual(len(gw_events), 1)
+            self.assertEqual(gw_events[0]["status"], "usage_unavailable")
+            self.assertEqual(gw_events[0]["reason"], "missing_lane_provider")
+
+    def test_remote_orca_crash_recovery_records_gateway_usage(self) -> None:
+        """Crash-recovery branch after durable worker_release appends failed receipt, release, and one gateway_usage."""
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir, ledger, execution, remote_runner, git_runner = self._setup_remote_orca_codex_seat(
+                root, node_id="n-rem-crash"
+            )
+            # Seed durable confirmed worker_release with no receipt or attempt_failed release.
+            ledger.append(
+                {
+                    "type": "worker_release",
+                    "node": execution.node_id,
+                    "graph": execution.task_id,
+                    "feature": execution.task_id,
+                    "node_type": "implement",
+                    "placement": "remote-a",
+                    "lane": execution.lane,
+                    "agent": "codex",
+                    "model": execution.model,
+                    "effort": "high",
+                    "account": "acct-a1",
+                    "family": "openai",
+                    "attempt": execution.attempt_id,
+                    "fence": execution.fence,
+                    "sample_ref": execution.dispatch_id,
+                    "branch": execution.branch,
+                    "repo": SYNTH_REPO,
+                    "sha": SYNTH_BASE_SHA,
+                    "state": "released",
+                    "status": "released",
+                    "reason": "orca_worker_failed",
+                    "timestamp": SUBMIT_TS + 50.0,
+                }
+            )
+            csv_text = "\n".join(
+                [
+                    "time,requested_model,provider,served_model,status",
+                    f"{_iso(SUBMIT_TS + 10)},model-a,provider-a,model-a,500",
+                    f"{_iso(SUBMIT_TS + 20)},model-a,provider-b,model-b,200",
+                ]
+            ) + "\n"
+            calls = []
+
+            def gw_runner(argv, timeout=None, env=None):
+                calls.append(list(argv))
+                return 0, csv_text
+
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": "/opt/workro-example/bin/gw"})
+            _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+
+            cres = remote_dispatch.collect_remote(
+                execution,
+                ledger=ledger,
+                placement="remote-a",
+                config_dir=cfg_dir,
+                runner=remote_runner,
+                git_runner=git_runner,
+                now=RECEIPT_TS,
+                gateway_runner=gw_runner,
+            )
+            self.assertEqual(cres.outcome, "failed")
+            self.assertEqual(len(calls), 1)
+            events = ledger.read_events()
+            receipts = [e for e in events if e.get("type") == "receipt"]
+            releases = [e for e in events if e.get("type") == "release" and e.get("status") == "attempt_failed"]
+            gw_events = [e for e in events if e.get("type") == "gateway_usage"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(len(releases), 1)
+            self.assertEqual(len(gw_events), 1)
+            self.assertEqual(gw_events[0]["status"], "ok")
+            self.assertEqual(gw_events[0]["gateway_usage_line"], "served by fallback as model-b")
+
+    def test_concurrent_failed_review_collection_reads_and_records_once(self) -> None:
+        """Concurrent failed review collection for one Codex dispatch reads the gateway and appends usage once."""
+        for mode in ("threaded", "reentrant"):
+            with self.subTest(mode=mode), config_test_dir() as tmp:
+                root = Path(tmp)
+                cfg_dir = root / "config"
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                ledger = Ledger(str(root / "state"))
+                submit_ev = {
+                    "type": "submit",
+                    "node": f"rev-conc-{mode}",
+                    "graph": "t-rev-conc",
+                    "feature": "t-rev-conc",
+                    "node_type": "review",
+                    "placement": "local",
+                    "lane": "codex-local",
+                    "agent": "codex",
+                    "model": "model-a",
+                    "effort": "high",
+                    "account": "acct-a1",
+                    "family": "openai",
+                    "attempt": 1,
+                    "fence": 1,
+                    "sample_ref": "ctx_rev_conc",
+                    "state": "submitted",
+                    "status": "submitted",
+                    "timestamp": SUBMIT_TS,
+                }
+                ledger.append_many(
+                    [
+                        {
+                            "type": "claim",
+                            "node": submit_ev["node"],
+                            "node_type": "review",
+                            "agent": "codex",
+                            "attempt": 1,
+                            "fence": 1,
+                            "timestamp": SUBMIT_TS - 2.0,
+                        },
+                        submit_ev,
+                    ]
+                )
+                _write_json(cfg_dir / "config.json", {"gateway_cmd": "/opt/workro-example/bin/gw"})
+                _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+                csv_text = "\n".join(
+                    [
+                        "time,requested_model,provider,served_model,status",
+                        f"{_iso(SUBMIT_TS + 5)},model-a,provider-b,model-b,200",
+                    ]
+                ) + "\n"
+
+                def _make_leg():
+                    return accept_policy.ReviewLegCollection(
+                        ledger,
+                        submit_ev["node"],
+                        1,
+                        cfg_dir=str(cfg_dir),
+                        placement="local",
+                        did="ctx_rev_conc",
+                        is_review=True,
+                        pending_submit=submit_ev,
+                        timeout_s=60.0,
+                        run_deadline=None,
+                        clock=lambda: 0.0,
+                    )
+
+                entered = threading.Event()
+                release = threading.Event()
+                read_count = 0
+                count_lock = threading.Lock()
+                leg1, leg2 = _make_leg(), _make_leg()
+
+                def controlled_run_cmd(argv, timeout=None, env=None):
+                    nonlocal read_count
+                    with count_lock:
+                        read_count += 1
+                    if mode == "threaded":
+                        entered.set()
+                        release.wait(timeout=5.0)
+                    else:
+                        leg2._record_failure("review_leg_timeout", "ctx_rev_conc")
+                    return 0, csv_text
+
+                with patch("workro.gateway_usage._default_run_cmd", side_effect=controlled_run_cmd):
+                    if mode == "threaded":
+                        results: list[bool] = []
+                        t1 = threading.Thread(target=lambda: results.append(leg1._record_failure("review_leg_timeout", "ctx_rev_conc")))
+                        t1.start()
+                        self.assertTrue(entered.wait(timeout=5.0), "first collector never entered gateway runner")
+                        self.assertTrue(leg2._record_failure("review_leg_timeout", "ctx_rev_conc"))
+                        release.set()
+                        t1.join(timeout=5.0)
+                        self.assertFalse(t1.is_alive())
+                        self.assertEqual(results, [True])
+                    else:
+                        self.assertTrue(leg1._record_failure("review_leg_timeout", "ctx_rev_conc"))
+
+                events = ledger.read_events()
+                receipts = [e for e in events if e.get("type") == "receipt"]
+                gw_events = [e for e in events if e.get("type") == "gateway_usage"]
+                self.assertEqual(len(receipts), 1)
+                self.assertEqual(read_count, 1)
+                self.assertEqual(len(gw_events), 1)
+                self.assertEqual(gw_events[0]["gateway_usage_line"], "served by fallback as model-b")
+
+    def test_timestamp_utc_overflow_records_usage_unavailable(self) -> None:
+        """An overflowing ISO timestamp in CSV records usage_unavailable instead of silently dropping the event."""
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir, ledger, execution = self._setup_local_codex_seat(root, node_id="n-ts-overflow")
+            csv_text = "\n".join(
+                [
+                    "time,requested_model,provider,served_model,status",
+                    "9999-12-31T23:59:59-01:00,model-a,provider-a,model-a,200",
+                ]
+            ) + "\n"
+            gw = _write_fake_gateway(root, csv_text=csv_text)
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": str(gw)})
+            _write_json(cfg_dir / "keyallow-map.json", {"lanes": {"codex": "provider-a"}})
+
+            res = exec_local_report.record_worker_report(
+                execution,
+                {"dispatch_id": execution.dispatch_id, "exit_code": 0},
+                ledger=ledger,
+                runner=_ok_orca_local_runner,
+                config_dir=cfg_dir,
+                now=RECEIPT_TS,
+            )
+            self.assertEqual((res.status, res.exit_code), ("completed", 0))
+            events = ledger.read_events()
+            receipts = [e for e in events if e.get("type") == "receipt"]
+            gw_events = [e for e in events if e.get("type") == "gateway_usage"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["status"], "completed")
+            self.assertEqual(len(gw_events), 1)
+            self.assertEqual(gw_events[0]["status"], "usage_unavailable")
+            self.assertEqual(gw_events[0]["reason"], "malformed_csv")
+            self.assertNotIn("gateway_wide_counts", gw_events[0])
+
+    def test_null_gateway_cmd_records_usage_unavailable(self) -> None:
+        """config.json with {'gateway_cmd': null} is invalid config and records usage_unavailable."""
+        with config_test_dir() as tmp:
+            root = Path(tmp)
+            cfg_dir, ledger, execution = self._setup_local_codex_seat(root, node_id="n-null-cmd")
+            _write_json(cfg_dir / "config.json", {"gateway_cmd": None})
+            res = exec_local_report.record_worker_report(
+                execution,
+                {"dispatch_id": execution.dispatch_id, "exit_code": 0},
+                ledger=ledger,
+                runner=_ok_orca_local_runner,
+                config_dir=cfg_dir,
+                now=RECEIPT_TS,
+            )
+            self.assertEqual(res.status, "completed")
+            events = ledger.read_events()
+            receipts = [e for e in events if e.get("type") == "receipt"]
+            gw_events = [e for e in events if e.get("type") == "gateway_usage"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(len(gw_events), 1)
+            self.assertEqual(gw_events[0]["status"], "usage_unavailable")
+            self.assertEqual(gw_events[0]["reason"], "invalid_gateway_cmd")
+            self.assertNotIn("gateway_wide_counts", gw_events[0])
 
 
 if __name__ == "__main__":
