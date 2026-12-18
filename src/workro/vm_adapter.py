@@ -66,6 +66,7 @@ INSTABOX_TTL_MARGIN_S = 15 * 60
 VM_LEASE_RUNTIME_EXCEEDED_REASON = "vm_lease_runtime_exceeds_max"
 DEFAULT_MAX_OUTPUT_BYTES = 65536
 MAX_OUTPUT_LIMIT = 1048576
+VM_PATCH_MAX_BYTES = 512 * 1024
 QUIET_HTTP_CODES = frozenset({401, 403, 429})
 DENY_HTTP_CODES = frozenset({400, 404, 422})
 KEYLESS_ENV_ALLOWLIST = (
@@ -1516,6 +1517,13 @@ def decode_patch_b64(value: Any) -> Optional[bytes]:
     return decoded
 
 
+def _patch_over_limit(*, patch_text=None, patch_b64=None) -> bool:
+    if type(patch_b64) is str:
+        padding = 2 if patch_b64.endswith("==") else int(patch_b64.endswith("="))
+        return len(patch_b64) * 3 // 4 - padding > VM_PATCH_MAX_BYTES
+    return type(patch_text) is str and len(patch_text.encode("utf-8", "surrogatepass")) > VM_PATCH_MAX_BYTES
+
+
 def _apply_patch_to_stage(
     stage: str, tmp: str, patch: Union[str, bytes], commit_message: str,
     home: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str,
@@ -1656,6 +1664,8 @@ def export_and_push_vm_commit(
     base_path = os.fspath(base_repo)
     if not os.path.isdir(base_path):
         return VMDeliveryResult(False, branch_out, reason="invalid_base_repo")
+    if _patch_over_limit(patch_text=patch_text, patch_b64=patch_b64):
+        return VMDeliveryResult(False, branch_out, reason="patch_too_large")
     if patch_b64 is None:
         if (bundle_path is None) == (patch_text is None):
             return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
@@ -2095,6 +2105,12 @@ class VMWriterAdapter:
             if on_submit is not None and out_bundle is not None:
                 _release_lease_bounded()
                 return _make_res("failed", "vm_bundle_path_forbidden")
+            if (run_res.vm_deleted and (out_patch is not None or out_patch_b64 is not None)
+                    and (bundle_path is not None or patch_text is not None)):
+                candidate = decode_patch_b64(out_patch_b64) if out_patch_b64 is not None else out_patch.encode("utf-8")
+                if bundle_path is not None or patch_text.encode("utf-8") != candidate:
+                    return _make_res("failed", "verified_patch_mismatch")
+                patch_text = None
             rem = attempt.deadline - float(now_fn())
             if rem <= 0:
                 _release_lease_bounded()

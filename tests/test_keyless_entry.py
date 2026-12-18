@@ -264,7 +264,7 @@ if act == "exec-json":
             sys.exit(after_action.get("rc", 0))
     if e.get("run_wrapper_locally") and len(rest) >= 3:
         wrapper = rest[2]
-        if e.get("kill_finish_without_running") and "writer.status.json" in wrapper:
+        if e.get("kill_finish_without_running") and "writer_exit = sys.argv" in wrapper:
             sys.stdout.write(json.dumps({{
                 "status": "killed",
                 "signal": int(e["kill_finish_without_running"]),
@@ -401,15 +401,15 @@ if act == "job-wait":
             except ProcessLookupError:
                 if done_path.exists():
                     break
-                sys.stdout.write(json.dumps({{"status": "killed"}}) + "\\n")
+                sys.stdout.write(json.dumps({{"status": "killed", "job_id": job_id}}) + "\\n")
                 sys.exit(0)
             except PermissionError:
                 pass
             time.sleep(0.01)
         done = json.loads(done_path.read_text(encoding="utf-8"))
         rc_val = int(done["rc"])
-        sys.stdout.write(json.dumps({{"status": "exited", "exit_code": rc_val}}) + "\\n")
-        if jw.get("propagate_rc"):
+        sys.stdout.write(json.dumps({{"status": "exited", "exit_code": rc_val, "job_id": job_id}}) + "\\n")
+        if jw.get("propagate_rc") and rc_val != 124:
             sys.exit(rc_val if rc_val >= 0 else 128 + (-rc_val))
         sys.exit(0)
     sys.exit(jw.get("rc", 2))
@@ -3380,7 +3380,7 @@ class WriterModeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             proc = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", mod._REMOTE_WRITER_FINISH_PY, str(run_root), "true", "1"],
+                [sys.executable, "-I", "-B", "-c", mod._REMOTE_WRITER_FINISH_PY, str(run_root), "true", str(-signal.SIGTERM)],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -4088,7 +4088,7 @@ class WriterJobProofTests(unittest.TestCase):
         self.assertIn(doc["error"], ("job_wait_failed", "writer_status_unproven"), doc)
         self.assertTrue(doc["ambiguous"], doc)
         self.assertEqual(doc.get("raw_rc"), 1, doc)
-        self.assertNotIn("job-kill", self._provider_actions())
+        self.assertIn("job-kill", self._provider_actions())
         self.assertEqual(self._claims(), [])
         self.assertEqual(self._provider_actions()[-1], "delete")
         self._assert_second_run_refused(handle, tarball, "unknown_handle", 2)

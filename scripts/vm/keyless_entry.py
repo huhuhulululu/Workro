@@ -49,12 +49,14 @@ from workro.vm_adapter import (
     MIN_SUITE_TIMEOUT_S,
     QUIET_HTTP_CODES,
     VM_WRITER_TURN_BUDGETS,
+    VM_PATCH_MAX_BYTES,
     WRITER_RUN_ENV,
     WRITER_TEARDOWN_S,
     WRITER_DELETE_TIMEOUT_S,
     _SAFE_TASK_ID_RE,
     _decode_json_object,
     _kill_process_group,
+    _patch_over_limit,
     _run_proc_capped,
     _validate_run_output,
     decode_patch_b64,
@@ -144,8 +146,97 @@ _SCHEMA_STMTS = (
     )""",
 )
 
-_REMOTE_EXTRACT_AND_RUN_PY = (
-    "import os, shutil, signal, subprocess, sys, tarfile, tempfile\n"
+_REMOTE_PATCH_PY = f"PATCH_LIMIT = {VM_PATCH_MAX_BYTES}\n" + r"""
+import os, subprocess
+
+class PatchError(Exception):
+    pass
+
+def git_environment(root):
+    return dict(PATH='/usr/local/bin:/usr/bin:/bin', LANG='C', LC_ALL='C',
+                HOME=os.path.join(root, 'home'), TMPDIR=os.path.join(root, 'tmp'),
+                GIT_DIR=os.path.join(root, 'base.git'),
+                GIT_WORK_TREE=os.path.join(root, 'work'), GIT_CONFIG_NOSYSTEM='1',
+                GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null',
+                GIT_TERMINAL_PROMPT='0', GIT_AUTHOR_NAME='workro', GIT_AUTHOR_EMAIL='workro.invalid',
+                GIT_COMMITTER_NAME='workro', GIT_COMMITTER_EMAIL='workro.invalid')
+
+def git(work, env, *args, capture=False):
+    command = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.autocrlf=false',
+               '-c', 'core.quotepath=off', '-c', 'diff.noprefix=false',
+               '-c', 'diff.mnemonicPrefix=false', *args]
+    with subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as proc:
+        output = proc.stdout.read(PATCH_LIMIT + 1) if capture else b''
+        if len(output) > PATCH_LIMIT:
+            proc.kill()
+            raise PatchError('patch_too_large')
+        if proc.wait():
+            raise PatchError('patch_capture_failed')
+        return output
+
+def record_base(work, env):
+    git(work, env, 'init', '--quiet')
+    info = os.path.join(env['GIT_DIR'], 'info')
+    os.makedirs(info, exist_ok=True)
+    with open(os.path.join(info, 'attributes'), 'w', encoding='ascii') as stream:
+        stream.write('* !diff !text !eol !crlf !ident !filter !working-tree-encoding\n')
+    git(work, env, 'add', '-A', '-f')
+    git(work, env, 'commit', '--quiet', '--allow-empty', '-m', 'base')
+
+def tree_patch(work, env):
+    git(work, env, 'read-tree', 'HEAD')
+    git(work, env, 'add', '-A')
+    return git(work, env, 'diff', '--cached', '--binary', '--full-index', '-M',
+               '--no-color', '--no-ext-diff', '--no-textconv', 'HEAD', '--', capture=True)
+"""
+
+_REMOTE_CAPTURE_PY = r"""
+import os, selectors, subprocess
+
+def capture(proc, limit, *, tail=False, cancel_path=None):
+    # Drain while the command runs. A descendant retaining the pipe cannot delay return.
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    data = b''
+    over = False
+    with proc.stdout, selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            if cancel_path is not None and os.path.exists(cancel_path):
+                return 124, data, over
+            rc = proc.poll()
+            if not selector.select(0.1 if rc is None else 0):
+                if rc is not None:
+                    return rc, data, over
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if chunk:
+                over = over or (not tail and len(data) + len(chunk) > limit)
+                data = (data + chunk)[-limit:] if tail else (data + chunk)[:limit]
+            else:
+                selector.unregister(fd)
+            if rc is not None:
+                # Drain up to the pipe buffer after the child exits. The loop stays
+                # bounded even if a descendant continues writing.
+                for _ in range(64):
+                    try: chunk = os.read(fd, 4096)
+                    except BlockingIOError: break
+                    if not chunk:
+                        break
+                    over = over or (not tail and len(data) + len(chunk) > limit)
+                    data = (data + chunk)[-limit:] if tail else (data + chunk)[:limit]
+                return rc, data, over
+"""
+
+# The comparison detects a patch that diverged from the captured tree and can be
+# defeated by a writer that controls the VM. Host-side checks remain the delivery gate.
+_REMOTE_EXTRACT_AND_RUN_PY = _REMOTE_PATCH_PY + _REMOTE_CAPTURE_PY + (
+    "import base64, json, os, shutil, signal, subprocess, sys, tarfile, tempfile\n"
     "tar_path, suite_cmd = sys.argv[1], sys.argv[2]\n"
     "cancel_path = sys.argv[3] if len(sys.argv) > 3 else None\n"
     "use_data_filter = hasattr(tarfile, 'data_filter')\n"
@@ -211,20 +302,38 @@ _REMOTE_EXTRACT_AND_RUN_PY = (
     "    if cancel_path is None:\n"
     "        rc = subprocess.run(command, cwd=work).returncode\n"
     "    else:\n"
-    "        proc = subprocess.Popen(command, cwd=work, start_new_session=True)\n"
+    "        env = git_environment(root)\n"
+    "        os.mkdir(env['GIT_DIR'], 0o700)\n"
+    "        record_base(work, env)\n"
+    "        proc = subprocess.Popen(command, cwd=work, start_new_session=True, stdout=subprocess.PIPE)\n"
     "        try:\n"
-    "            while not os.path.exists(cancel_path):\n"
-    "                try:\n"
-    "                    rc = proc.wait(timeout=0.25)\n"
-    "                    break\n"
-    "                except subprocess.TimeoutExpired:\n"
-    "                    pass\n"
-    "            else:\n"
-    "                rc = 124\n"
+    "            rc, stdout, over = capture(proc, PATCH_LIMIT * 4 // 3 + 1024, cancel_path=cancel_path)\n"
     "        finally:\n"
     "            try: os.killpg(proc.pid, signal.SIGKILL)\n"
     "            except ProcessLookupError: pass\n"
     "            proc.wait()\n"
+    "        if rc == 0:\n"
+    "            if over:\n"
+    "                raise PatchError('patch_too_large')\n"
+    "            actual = tree_patch(work, env)\n"
+    "            try: doc = json.loads(stdout)\n"
+    "            except (ValueError, RecursionError): doc = None\n"
+    "            if isinstance(doc, dict) and ('patch_b64' in doc or 'patch' in doc):\n"
+    "                if 'patch_b64' in doc and 'patch' in doc:\n"
+    "                    raise PatchError('malformed_patch_output')\n"
+    "                try:\n"
+    "                    claimed = (doc['patch'].encode('utf-8') if 'patch' in doc else\n"
+    "                               base64.b64decode(doc['patch_b64'], validate=True))\n"
+    "                except (AttributeError, TypeError, ValueError):\n"
+    "                    raise PatchError('malformed_patch_output')\n"
+    "                if len(claimed) > PATCH_LIMIT:\n"
+    "                    raise PatchError('patch_too_large')\n"
+    "                if actual != claimed:\n"
+    "                    raise PatchError('verified_patch_mismatch')\n"
+    "            sys.stdout.buffer.write(stdout)\n"
+    "except PatchError as exc:\n"
+    "    print(json.dumps({'error': str(exc)}))\n"
+    "    rc = 125\n"
     "finally:\n"
     "    shutil.rmtree(root, ignore_errors=True)\n"
     "    try: os.unlink(tar_path)\n"
@@ -374,8 +483,8 @@ _REMOTE_WRITER_WATCH_PY = (
 )
 
 
-_REMOTE_WRITER_RUN_PY = (
-    "import json, os, signal, subprocess, sys, threading, time\n"
+_REMOTE_WRITER_RUN_PY = _REMOTE_CAPTURE_PY + (
+    "import json, os, signal, subprocess, sys\n"
     "root, writer_cmd = sys.argv[1], sys.argv[2]\n"
     + "watch_py = " + repr(_REMOTE_WRITER_WATCH_PY) + "\n"
     + "work = os.path.join(root, 'work')\n"
@@ -383,11 +492,7 @@ _REMOTE_WRITER_RUN_PY = (
     "vm_tmp = os.path.join(root, 'tmp')\n"
     "log_path = os.path.join(root, 'writer.log')\n"
     "status_path = os.path.join(root, 'writer.status.json')\n"
-    # The exit sentinel (writer.status.json) is the proof that the writer ended: it is written
-    # only after the writer exited AND its process group is proven empty (os.killpg(pgid, 0)
-    # raises ProcessLookupError). The writer runs in its own process group, so the writer and
-    # every descendant that stays in that group end with one os.killpg, on Linux and macOS
-    # alike, with no /proc or prctl. Anything not proven empty is ambiguous: no sentinel.
+    # The status file is diagnostic. The wrapper returns after the foreground command.
     "def _group_kw(pgid):\n"
     "    if sys.version_info >= (3, 11):\n"
     "        return {'process_group': pgid}\n"
@@ -400,28 +505,6 @@ _REMOTE_WRITER_RUN_PY = (
     "        return\n"
     "    try: os.killpg(pgid, signal.SIGKILL)\n"
     "    except OSError: pass\n"
-    "def _end_group(limit_s=10.0):\n"
-    # True only once the group is proven empty; False if it is still not empty at the bound;
-    # None if the probe cannot tell. Only True lets the sentinel be written.
-    "    if pgid is None:\n"
-    "        return None\n"
-    "    end = time.monotonic() + limit_s\n"
-    "    while True:\n"
-    "        _kill_group()\n"
-    "        for child in children:\n"
-    "            try: child.poll()\n"
-    "            except OSError: pass\n"
-    "        try:\n"
-    "            os.killpg(pgid, 0)\n"
-    "        except ProcessLookupError:\n"
-    "            return True\n"
-    "        except PermissionError:\n"
-    "            pass\n"
-    "        except OSError:\n"
-    "            return None\n"
-    "        if time.monotonic() >= end:\n"
-    "            return False\n"
-    "        time.sleep(0.01)\n"
     "def _on_term(sig, _frame):\n"
     "    terminated.append(sig)\n"
     "    _kill_group()\n"
@@ -452,35 +535,22 @@ _REMOTE_WRITER_RUN_PY = (
     "        start_err = exc\n"
     "    if terminated:\n"
     "        _kill_group()\n"
-    "tail = [b'']\n"
-    "def _read_out():\n"
-    "    while True:\n"
-    "        try:\n"
-    "            chunk = proc.stdout.read(4096)\n"
-    "        except (OSError, ValueError):\n"
-    "            return\n"
-    "        if not chunk:\n"
-    "            return\n"
-    "        tail[0] = (tail[0] + chunk)[-8192:]\n"
-    "reader = None\n"
-    "if proc is not None:\n"
-    "    reader = threading.Thread(target=_read_out, daemon=True)\n"
-    "    reader.start()\n"
-    "    rc = proc.wait()\n"
-    "else:\n"
-    "    rc = None\n"
-    # Every member of the writer's group (descendants included) is ended here, then the group
-    # must be proven empty before anything below can claim that the writer ended.
-    "group_gone = _end_group()\n"
-    "if reader is not None:\n"
-    "    reader.join(1.0)\n"
-    "fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
-    "with os.fdopen(fd, 'wb') as lfh:\n"
-    "    lfh.write(tail[0])\n"
-    "    if start_err is not None:\n"
-    "        lfh.write(('writer start failed: %s\\n' % type(start_err).__name__).encode('ascii'))\n"
-    "if group_gone is not True:\n"
-    "    sys.exit(125)\n"
+    "rc, tail = None, b''\n"
+    "try:\n"
+    "    if proc is not None:\n"
+    "        rc, tail, _ = capture(proc, 8192, tail=True)\n"
+    "finally:\n"
+    "    _kill_group()\n"
+    "    watcher.wait()\n"
+    "    os.close(wfd)\n"
+    "try:\n"
+    "    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)\n"
+    "    with os.fdopen(fd, 'wb') as lfh:\n"
+    "        lfh.write(tail)\n"
+    "        if start_err is not None:\n"
+    "            lfh.write(b'writer start failed\\n')\n"
+    "except OSError:\n"
+    "    pass\n"
     "if terminated:\n"
     "    st = {'status': 'killed', 'signal': terminated[0]}\n"
     "elif rc is None:\n"
@@ -490,170 +560,70 @@ _REMOTE_WRITER_RUN_PY = (
     "else:\n"
     "    st = {'status': 'exited', 'exit_code': rc}\n"
     "tmp_status = status_path + '.tmp'\n"
-    "sfd = os.open(tmp_status, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
-    "with os.fdopen(sfd, 'w', encoding='utf-8') as sfh:\n"
-    "    json.dump(st, sfh)\n"
-    "os.replace(tmp_status, status_path)\n"
+    "try:\n"
+    "    sfd = os.open(tmp_status, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)\n"
+    "    with os.fdopen(sfd, 'w', encoding='utf-8') as sfh:\n"
+    "        json.dump(st, sfh)\n"
+    "    os.replace(tmp_status, status_path)\n"
+    "except OSError:\n"
+    "    pass\n"
     "if terminated:\n"
     "    sys.exit(128 + terminated[0])\n"
     "sys.exit(128 + (-rc) if rc < 0 else rc)\n"
 )
 
 
-_REMOTE_WRITER_FINISH_PY = (
-    "import base64, json, os, shutil, signal, subprocess, sys\n"
-    "root, suite_cmd, allow_suite = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "work = os.path.join(root, 'work')\n"
-    "empty_home = os.path.join(root, 'home')\n"
-    "vm_tmp = os.path.join(root, 'tmp')\n"
-    "base_git = os.path.join(root, 'base.git')\n"
-    "log_path = os.path.join(root, 'writer.log')\n"
-    "status_path = os.path.join(root, 'writer.status.json')\n"
-    "def read_tail(path, limit=8192):\n"
-    "    try:\n"
-    "        with open(path, 'rb') as fh:\n"
-    "            fh.seek(0, os.SEEK_END)\n"
-    "            size = fh.tell()\n"
-    "            fh.seek(max(0, size - limit))\n"
-    "            return fh.read(limit).decode('utf-8', 'replace')\n"
-    "    except OSError:\n"
-    "        return ''\n"
-    "def write_err(text):\n"
-    "    if text:\n"
-    "        sys.stderr.write(text)\n"
-    "        if not text.endswith('\\n'):\n"
-    "            sys.stderr.write('\\n')\n"
-    "status_read = []\n"
-    "def run():\n"
-    "    writer_tail = read_tail(log_path)\n"
-    "    try:\n"
-    "        with open(status_path, 'r', encoding='utf-8') as fh:\n"
-    "            wstat = json.load(fh)\n"
-    "    except (OSError, ValueError):\n"
-    "        write_err(writer_tail)\n"
-    "        sys.stderr.write('writer status missing\\n')\n"
-    "        return (126, None)\n"
-    "    if not isinstance(wstat, dict):\n"
-    "        write_err(writer_tail)\n"
-    "        sys.stderr.write('writer status malformed\\n')\n"
-    "        return (126, None)\n"
-    "    if wstat.get('status') == 'killed':\n"
-    "        write_err(writer_tail)\n"
-    "        sig = wstat.get('signal')\n"
-    "        if type(sig) is int and sig > 0:\n"
-    "            status_read.append(True)\n"
-    "            return (None, sig)\n"
-    "        return (126, None)\n"
-    "    w_rc = wstat.get('exit_code')\n"
-    "    if wstat.get('status') != 'exited' or type(w_rc) is not int:\n"
-    "        write_err(writer_tail)\n"
-    "        sys.stderr.write('writer status malformed\\n')\n"
-    "        return (126, None)\n"
-    "    status_read.append(True)\n"
-    "    if w_rc != 0:\n"
-    "        write_err(writer_tail)\n"
-    "        return (w_rc, None)\n"
-    "    if allow_suite != '1':\n"
-    "        write_err(writer_tail)\n"
-    "        sys.stderr.write('workro: job-wait failed\\n')\n"
-    "        return (126, None)\n"
-    "    git_env = {\n"
-    "        'PATH': os.environ.get('PATH') or '/usr/local/bin:/usr/bin:/bin',\n"
-    "        'HOME': empty_home,\n"
-    "        'TMPDIR': vm_tmp,\n"
-    "        'LANG': 'C',\n"
-    "        'LC_ALL': 'C',\n"
-    "        'GIT_DIR': base_git,\n"
-    "        'GIT_WORK_TREE': work,\n"
-    "        'GIT_CONFIG_NOSYSTEM': '1',\n"
-    "        'GIT_CONFIG_GLOBAL': '/dev/null',\n"
-    "        'GIT_CONFIG_SYSTEM': '/dev/null',\n"
-    "        'GIT_TERMINAL_PROMPT': '0',\n"
-    "    }\n"
-    "    add_res = subprocess.run(\n"
-    "        ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.autocrlf=false', 'add', '-A'],\n"
-    "        env=git_env, cwd=work, stdin=subprocess.DEVNULL,\n"
-    "        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,\n"
-    "    )\n"
-    "    if add_res.returncode != 0:\n"
-    "        write_err(writer_tail)\n"
-    "        write_err(add_res.stderr.decode('utf-8', 'replace'))\n"
-    "        return (1, None)\n"
-    "    suite_tail = b''\n"
-    "    with subprocess.Popen(\n"
-    "        ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
-    "         'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', suite_cmd],\n"
-    "        cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n"
-    "    ) as proc:\n"
-    "        while True:\n"
-    "            chunk = proc.stdout.read(4096)\n"
-    "            if not chunk:\n"
-    "                break\n"
-    "            suite_tail = (suite_tail + chunk)[-8192:]\n"
-    "        s_rc = proc.wait()\n"
-    "    write_err(writer_tail)\n"
-    "    if suite_tail:\n"
-    "        write_err(suite_tail.decode('utf-8', 'replace'))\n"
-    "    if s_rc < 0:\n"
-    "        return (None, -s_rc)\n"
-    "    if s_rc != 0:\n"
-    "        return (s_rc, None)\n"
-    # The index holds the writer's work tree (git add -A above, before the suite ran);
-    # git diffs it against the recorded base commit and its exact bytes travel base64-encoded.
-    "    diff_res = subprocess.run(\n"
-    "        ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.quotepath=off',\n"
-    "         '-c', 'core.autocrlf=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',\n"
-    "         'diff', '--cached', '--binary', '--full-index', '-M',\n"
-    "         '--no-color', '--no-ext-diff', '--no-textconv', 'HEAD', '--'],\n"
-    "        env=git_env, cwd=work, stdin=subprocess.DEVNULL,\n"
-    "        stdout=subprocess.PIPE, stderr=subprocess.PIPE,\n"
-    "    )\n"
-    "    if diff_res.returncode != 0:\n"
-    "        write_err(diff_res.stderr.decode('utf-8', 'replace'))\n"
-    "        return (1, None)\n"
-    "    patch_b64 = base64.b64encode(diff_res.stdout).decode('ascii')\n"
-    "    sys.stdout.write(json.dumps({'patch_b64': patch_b64}) + '\\n')\n"
-    "    sys.stdout.flush()\n"
-    "    return (0, None)\n"
-    "rc, kill_sig = 1, None\n"
-    "try:\n"
-    "    rc, kill_sig = run()\n"
-    "finally:\n"
-    "    shutil.rmtree(root, ignore_errors=True)\n"
-    "if status_read and (rc != 0 or kill_sig is not None):\n"
-    "    sys.stdout.write(json.dumps({'writer_status_read': True}) + '\\n')\n"
-    "    sys.stdout.flush()\n"
-    "if kill_sig is not None:\n"
-    "    sys.stderr.flush()\n"
-    "    try: signal.signal(kill_sig, signal.SIG_DFL)\n"
-    "    except (OSError, ValueError): pass\n"
-    "    try: os.kill(os.getpid(), kill_sig)\n"
-    "    except (OSError, ValueError): pass\n"
-    "    sys.exit(128 + kill_sig)\n"
-    "sys.exit(rc)\n"
-)
+_REMOTE_WRITER_FINISH_PY = _REMOTE_PATCH_PY + _REMOTE_CAPTURE_PY + r"""
+import base64, json, os, shutil, signal, subprocess, sys
+root, suite_cmd, writer_exit = sys.argv[1:4]
+work, home, tmp = (os.path.join(root, d) for d in ('work', 'home', 'tmp'))
+
+def run():
+    log_path = os.path.join(root, 'writer.log')
+    try:
+        with os.fdopen(os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as log:
+            sys.stderr.write(log.read(8192).decode('utf-8', 'replace'))
+    except OSError:
+        pass
+    if writer_exit != '0':
+        return int(writer_exit)
+    env = git_environment(root)
+    before = tree_patch(work, env)
+    command = ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + home,
+               'LANG=C', 'TMPDIR=' + tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', suite_cmd]
+    proc = subprocess.Popen(command, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    rc, tail, _ = capture(proc, 8192, tail=True)
+    try: os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    sys.stderr.write(tail.decode('utf-8', 'replace'))
+    if rc:
+        return rc
+    if tree_patch(work, env) != before:
+        raise PatchError('verified_patch_mismatch')
+    print(json.dumps({'patch_b64': base64.b64encode(before).decode('ascii')}))
+    return 0
+
+try:
+    rc = run()
+except PatchError as exc:
+    print(json.dumps({'error': str(exc)}))
+    rc = 125
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+if rc < 0:
+    os.kill(os.getpid(), -rc)
+sys.exit(rc)
+"""
 
 
-_REMOTE_WRITER_CLEANUP_PY = (
-    "import json, os, shutil, sys\n"
-    "root, tar_path = sys.argv[1], sys.argv[2]\n"
-    "if root:\n"
-    "    try:\n"
-    # The sentinel name is split so this cleanup command never looks like the finish command.
-    "        with open(os.path.join(root, 'writer.status' + '.json'), 'r', encoding='utf-8') as fh:\n"
-    "            st = json.load(fh)\n"
-    "    except (OSError, ValueError):\n"
-    "        st = None\n"
-    "    if isinstance(st, dict) and (\n"
-    "        (st.get('status') == 'exited' and type(st.get('exit_code')) is int)\n"
-    "        or (st.get('status') == 'killed' and type(st.get('signal')) is int and st.get('signal') > 0)\n"
-    "    ):\n"
-    "        sys.stdout.write(json.dumps({'writer_status_read': True}) + '\\n')\n"
-    "    shutil.rmtree(root, ignore_errors=True)\n"
-    "if tar_path:\n"
-    "    try: os.unlink(tar_path)\n"
-    "    except OSError: pass\n"
-)
+_REMOTE_WRITER_CLEANUP_PY = r"""
+import os, shutil, sys
+root, tar_path = sys.argv[1:3]
+shutil.rmtree(root, ignore_errors=True)
+try: os.unlink(tar_path)
+except OSError: pass
+"""
 
 
 _REMOTE_VM_ACCEPT_SUITE = """\
@@ -1827,45 +1797,33 @@ def _emit_run_result(
 
 
 def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job_id: str) -> str:
-    """Classify one job-wait answer as "ended", "running", "denied" or "error".
-
-    A writer job counts as ended only on positive proof: job-wait answered for THIS job id
-    with a settled status (exited with a matching rc, or killed). rc 124 or a running/timeout
-    status means still running; anything else is a query error, never death. This is the
-    rule of scripts/legion/vmrun.sh run_writer/collect in the old repo and of the engine's
-    orca-remote poll (src/workro/orca_remote.py poll, remote_dispatch._release_orca_worker
-    release_pending): what is not proven settled stays unknown and the claim is kept.
-    """
-    is_doc = isinstance(w_doc, dict)
-    status = w_doc.get("status") if is_doc else None
-    explicit_err = is_doc and (
-        status == "error" or w_doc.get("ambiguous") is True or bool(w_doc.get("error"))
-    )
-    timed_out = is_doc and not explicit_err and (
-        w_doc.get("timed_out") is True or status in ("timeout", "running")
-    )
-    same_job = is_doc and w_doc.get("job_id") in (None, job_id) and w_doc.get("jobId") in (None, job_id)
-    ec = w_doc.get("exit_code") if is_doc else None
-    expected_rc = (ec if ec >= 0 else 128 + (-ec)) if type(ec) is int else None
-    completed = (
-        is_doc
-        and same_job
-        and not explicit_err
-        and not timed_out
-        and w_doc.get("egress_denied") is not True
-        and w_rc is not None
-        and (
-            (status == "exited" and expected_rc is not None and w_rc in (0, expected_rc))
-            or (status == "killed" and (w_rc == 0 or w_rc >= 128))
-        )
-    )
-    if completed:
-        return "ended"
-    if w_rc == 2:
-        return "denied"
-    if timed_out or (not explicit_err and w_rc == 124):
+    """A completed query must identify the job it observed."""
+    if w_rc == 124:
         return "running"
-    return "error"
+    doc = w_doc or {}
+    if (doc.get("error") or doc.get("ambiguous") is True or doc.get("egress_denied") is True
+            or doc.get("status") == "error"):
+        return "error"
+    if doc.get("timed_out") is True or doc.get("status") in ("timeout", "running"):
+        return "running"
+    ids = [doc[key] for key in ("job_id", "jobId") if key in doc]
+    if ids and all(value == job_id for value in ids):
+        code = doc.get("exit_code")
+        if (doc.get("status") == "exited" and type(code) is int and -255 <= code <= 255
+                and w_rc in (0, code if code >= 0 else 128 - code)):
+            return "ended"
+        if doc.get("status") == "killed" and w_rc == 0:
+            return "ended"
+    return "denied" if w_rc == 2 else "error"
+
+
+def _remote_patch_error(stdout: Any) -> Optional[str]:
+    doc = _decode_json_object(stdout.encode("utf-8")) if type(stdout) is str else None
+    if doc and doc.get("error") in (
+        "patch_too_large", "verified_patch_mismatch", "malformed_patch_output", "patch_capture_failed",
+    ):
+        return doc["error"]
+    return None
 
 
 def _run_writer_mode(
@@ -1884,26 +1842,8 @@ def _run_writer_mode(
     # While it holds, the run claim is kept and the outcome is reported ambiguous.
     job_unsettled = False
     kill_acked = False
-    # Proof that the writer ended, after the rule of scripts/legion/vmrun.sh in the old repo
-    # (run_writer: job-wait rc 0 for that job id; collect: the exit sentinel must be read) and
-    # of the engine's orca-remote poll (src/workro/orca_remote.py poll; remote_dispatch
-    # _release_orca_worker release_pending). When job-wait alone proved the end
-    # (ended_by_wait), the run claim is released only once the writer's exit sentinel
-    # (writer.status.json) was also read on the VM (status_read). A kill path instead needs
-    # job-wait to confirm the kill. Every other path keeps the claim for reconcile.
-    ended_by_wait = False
-    status_read = False
-
     def _elapsed_ms() -> int:
         return max(0, int((time.monotonic() - run_start) * 1000))
-
-    def _job_settled() -> bool:
-        return not job_unsettled and (status_read or not ended_by_wait)
-
-    def _note_status_read(stdout_text: Any) -> None:
-        nonlocal status_read
-        if type(stdout_text) is str and _decode_json_object(stdout_text.encode("utf-8")) == {"writer_status_read": True}:
-            status_read = True
 
     def _quiet_stop(code: int, ra: Optional[int], reason: str, *, emit: bool = True) -> int:
         # This provider cooldown applies to deletion as well as job calls.
@@ -1980,7 +1920,6 @@ def _run_writer_mode(
             return _quiet_stop(c_http, c_ra, "cleanup_cooldown", emit=emit_cooldown)
         if c_rc == 0 and isinstance(c_doc, dict) and c_doc.get("status") == "exited" and c_doc.get("exit_code") == 0:
             remote_cleaned = True
-            _note_status_read(c_doc.get("stdout"))
         return None
 
     def _finish_timeout(stderr_msg: str = "writer timed out\n") -> int:
@@ -2001,8 +1940,6 @@ def _run_writer_mode(
         cd_rc = _cleanup_remote()
         if cd_rc is not None:
             return cd_rc
-        if not _job_settled():
-            return run_error("writer_status_unproven", 4, timed_out=True, ambiguous=True)
         return run_result(
             status="timeout", timed_out=True, stdout="", stderr=stderr_msg,
             duration_ms=_elapsed_ms(),
@@ -2140,7 +2077,6 @@ def _run_writer_mode(
             return run_error("job_start_failed", 4, raw_rc=js_rc, http_status=js_http, ambiguous=True)
         active_job_id = job_id
 
-        wait_rc: Optional[int] = None
         wait_failures = 0
         while True:
             rem = work_deadline - time.monotonic()
@@ -2175,21 +2111,27 @@ def _run_writer_mode(
                     "job_wait_failed", 4, truncated=(w_fail == "output_overflow"),
                     raw_rc=w_rc, http_status=w_http,
                 )
-            wait_rc = w_rc
             active_job_id = None
             job_unsettled = False
-            ended_by_wait = True
             break
 
-        # Phase 3: Check writer status, run suite if writer exited 0, export the binary git diff, clean up root.
+        # Phase 3 uses the transport's exit observation for failure diagnostics. A
+        # successful implementation still requires verification and a host-checked patch.
+        writer_exit = w_doc.get("exit_code")
+        if w_doc.get("status") == "killed":
+            writer_exit = 128 + signal.SIGTERM
+        if writer_exit == -signal.SIGKILL:
+            _cleanup_remote()
+            return run_error("writer_status_unproven", 4, ambiguous=True)
+        if writer_exit in (128 + signal.SIGTERM, 128 + signal.SIGINT, 128 + signal.SIGHUP):
+            writer_exit = 128 - writer_exit
         rem = work_deadline - time.monotonic()
         if rem <= 0:
             return _finish_timeout("budget exhausted before suite\n")
         finish_t = max(1, min(suite_timeout, int(math.ceil(rem))))
-        allow_suite = "1" if wait_rc == 0 else "0"
         finish_cmd = (
             f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_FINISH_PY)} "
-            f"{shlex.quote(remote_root)} {shlex.quote(args.suite_cmd)} {allow_suite}"
+            f"{shlex.quote(remote_root)} {shlex.quote(args.suite_cmd)} {writer_exit}"
         )
         f_rc, f_out, f_fail = _run_provider(
             [provider_cmd, pid, "exec-json", vm_id, str(finish_t), finish_cmd],
@@ -2210,10 +2152,8 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-            released = _job_settled()
             return run_error(
                 "egress_denied" if (isinstance(f_doc, dict) and f_doc.get("egress_denied") is True) else "exec_denied", 2,
-                ambiguous=not released,
             )
         if f_rc != 0:
             cd_rc = _cleanup_remote()
@@ -2235,23 +2175,19 @@ def _run_writer_mode(
         if f_st == "timeout" or f_parsed.get("timed_out") is True:
             return _finish_timeout(f_parsed.get("stderr") or "suite timed out\n")
 
-        # The finish wrapper reports on stdout that it read the writer's exit sentinel.
-        _note_status_read(f_parsed.get("stdout"))
-        # Phase 3 only guarantees its own finally block ran on normal exit; clean up defensively on signal/OOM termination.
         if f_st == "exited":
             remote_cleaned = True
         else:
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-        if (f_st == "exited" and f_parsed.get("exit_code") == 126 and allow_suite == "0"
-                and (f_parsed.get("stderr") or "").endswith("workro: job-wait failed\n")):
-            # job-wait and the exit sentinel disagree: nothing is proven, the claim stays.
-            return run_error("job_wait_failed", 4, raw_rc=wait_rc, ambiguous=True)
+        if f_st == "exited" and f_parsed.get("exit_code") == 125:
+            error = _remote_patch_error(f_parsed.get("stdout"))
+            if error:
+                return run_error(error, 4)
+        if writer_exit and f_st == "exited" and f_parsed.get("exit_code") != writer_exit:
+            return run_error("job_wait_failed", 4, raw_rc=w_rc, ambiguous=True)
         if f_st != "exited" or f_parsed.get("exit_code") != 0:
-            if not _job_settled():
-                # No exit sentinel was read (e.g. "writer status missing"): the writer may still run.
-                return run_error("writer_status_unproven", 4, raw_rc=wait_rc, ambiguous=True)
             return run_result(
                 status=f_st, exit_code=f_parsed.get("exit_code"), signal_val=f_parsed.get("signal"),
                 oom_killed=bool(f_parsed.get("oom_killed", False)),
@@ -2264,11 +2200,11 @@ def _run_writer_mode(
         raw_patch_stdout = f_parsed.get("stdout") or ""
         patch_doc = _decode_json_object(raw_patch_stdout.encode("utf-8"))
         # The patch stays base64 end to end: validate it strictly, never decode it as text.
+        if patch_doc and _patch_over_limit(patch_b64=patch_doc.get("patch_b64")):
+            return run_error("patch_too_large", 4)
         if (patch_doc is None or set(patch_doc.keys()) != {"patch_b64"}
                 or decode_patch_b64(patch_doc["patch_b64"]) is None):
             return run_error("malformed_patch_output", 4, ambiguous=True)
-        # A patch is exported only after the finish wrapper read exit_code 0 from the sentinel.
-        status_read = True
         return run_result(
             status="exited", exit_code=0,
             oom_killed=bool(f_parsed.get("oom_killed", False)),
@@ -2424,6 +2360,10 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             if st == "error" or parsed.get("ambiguous") is True:
                 return run_error("exec_provider_error", 4, http_status=top_http, ambiguous=True)
             suite_in_flight = managed and (st == "timeout" or parsed.get("timed_out") is True)
+            if managed and st == "exited" and parsed.get("exit_code") == 125:
+                error = _remote_patch_error(parsed.get("stdout"))
+                if error:
+                    return run_error(error, 4)
             return emit({
                 "status": st, "exit_code": parsed.get("exit_code"), "signal": parsed.get("signal"),
                 "timed_out": bool(parsed.get("timed_out", st == "timeout")), "oom_killed": bool(parsed.get("oom_killed", False)),

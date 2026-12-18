@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -119,7 +120,7 @@ class FakeProvider:
                 return _exited()
             if code == self.entry._REMOTE_WRITER_SETUP_PY:
                 self._record("setup")
-                if self.mode in ("verify_mutates", "exact_bytes"):
+                if self.mode in ("verify_mutates", "exact_bytes", "oversize", "suite_child", "setsid_child"):
                     result = self._local(code, str(self.remote_tar))
                     self.remote_root = Path(json.loads(json.loads(result[1])["stdout"])["root"])
                     return result
@@ -127,16 +128,20 @@ class FakeProvider:
             if code == self.entry._REMOTE_WRITER_CLEANUP_PY:
                 self._record("cleanup")
                 return _exited(stdout='{"writer_status_read": true}')
+            if self.mode in ("status_hint", "exit_124", "writer_failure"):
+                expected = {"status_hint": 7, "exit_124": 124, "writer_failure": 7}[self.mode]
+                if tokens[-1] == str(expected):
+                    return _exited(expected)
             self.verified = True
             self._record("verify")
-            if self.mode in ("verify_mutates", "exact_bytes"):
+            if self.mode in ("verify_mutates", "exact_bytes", "oversize", "suite_child", "setsid_child"):
                 return self._local(code, *tokens[6:])
             if self.mode in ("verify_failure", "writer_failure"):
                 return _exited(3 if self.mode == "verify_failure" else 7, '{"writer_status_read": true}')
             return _exited(stdout=json.dumps({"patch_b64": base64.b64encode(PATCH).decode()}))
         if action == "job-start":
             self._record(action)
-            if self.mode in ("verify_mutates", "exact_bytes", "child"):
+            if self.mode in ("verify_mutates", "exact_bytes", "oversize", "child", "suite_child", "setsid_child"):
                 code, *params = shlex.split(args[-1])[5:]
                 result = self._child_wrapper(code, *params) if self.mode == "child" else self._local(code, *params)
                 self.writer_exit = json.loads(result[1])["exit_code"]
@@ -159,11 +164,17 @@ class FakeProvider:
                 return 5, _json({"status": "error", "error": "synthetic provider detail"}), None
             if self.mode == "writer_failure":
                 return 7, _json({"status": "exited", "job_id": JOB, "exit_code": 7}), None
+            if self.mode in ("exit_124", "transport_124"):
+                return (124 if self.mode == "transport_124" else 0), _json(
+                    {"status": "exited", "job_id": JOB, "exit_code": 124},
+                ), None
+            if self.mode == "missing_job_id":
+                return 0, _json({"status": "exited", "exit_code": 0}), None
             if self.mode == "status_hint":
                 # The provider finished the job with an exit failure while the writer-side
                 # result suggests success. CLI exit zero only means the query succeeded.
                 return 0, _json({"status": "exited", "job_id": JOB, "exit_code": 7}), None
-            code = self.writer_exit if self.mode == "child" else 0
+            code = getattr(self, "writer_exit", 0)
             return 0, _json({"status": "exited", "job_id": JOB, "exit_code": code}), None
         if action == "delete":
             self._record("delete_with_claim" if self.claims() else "delete_after_clear")
@@ -171,6 +182,7 @@ class FakeProvider:
             if self.mode == "timeout" and cap_s:
                 self.clock += cap_s
             if rc == 0 and not raw:
+                self.end_local_child()
                 self.child_running = False
             return rc, raw, failure
         if action == "list":
@@ -188,7 +200,19 @@ class FakeProvider:
             [sys.executable, "-I", "-B", "-c", code, *args], capture_output=True, timeout=5,
             env={"PATH": os.defpath, "TMPDIR": str(self.root)},
         )
+        if result.returncode < 0:
+            return 0, _json({"status": "killed", "signal": -result.returncode}), None
         return _exited(result.returncode, result.stdout.decode(), stderr=result.stderr.decode())
+
+    def end_local_child(self):
+        marker = self.root / "remaining-child"
+        if marker.exists():
+            pid = int(marker.read_text())
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            marker.unlink()
 
     def _child_wrapper(self, code, *args):
         # Model a successful writer with a remaining process in its process group.
@@ -196,17 +220,25 @@ class FakeProvider:
         for name in ("work", "home", "tmp"):
             (self.remote_root / name).mkdir(parents=True, exist_ok=True)
         self.child_running = True
-        processes = [SimpleNamespace(pid=4231, poll=lambda: 0),
-                     SimpleNamespace(stdout=io.BytesIO(), wait=lambda: 0, poll=lambda: 0)]
-        clock = iter(range(10000))
-        with patch.object(sys, "argv", ["wrapper", *args]), \
-                patch.object(subprocess, "Popen", side_effect=processes), \
-                patch.object(os, "killpg"), patch.object(signal, "signal"), \
-                patch("time.monotonic", side_effect=lambda: next(clock)), patch("time.sleep"):
-            try:
-                exec(compile(code, "<VM writer wrapper>", "exec"), {})
-            except SystemExit as done:
-                return _exited(done.code)
+        read_fd, child_stdout = os.pipe()
+        try:
+            with os.fdopen(read_fd, 'rb') as stream:
+                processes = [SimpleNamespace(pid=4231, poll=lambda: 0, wait=lambda: 0),
+                             SimpleNamespace(stdout=stream, wait=lambda: 0, poll=lambda: 0)]
+                if not hasattr(self.entry, "_REMOTE_CAPTURE_PY"):
+                    processes[1].stdout = io.BytesIO()
+                clock = iter(range(10000))
+                with patch.object(sys, "argv", ["wrapper", *args]), \
+                        patch.object(subprocess, "Popen", side_effect=processes), \
+                        patch.object(threading, "Thread", return_value=SimpleNamespace(start=lambda: None, join=lambda _: None)), \
+                        patch.object(os, "killpg"), patch.object(signal, "signal"), \
+                        patch("time.monotonic", side_effect=lambda: next(clock)), patch("time.sleep"):
+                    try:
+                        exec(compile(code, "<VM writer wrapper>", "exec"), {})
+                    except SystemExit as done:
+                        return _exited(done.code)
+        finally:
+            os.close(child_stdout)
         raise AssertionError("writer wrapper did not return a status")
 
     def cli(self, *argv, real_signals=False, managed=False):
@@ -325,6 +357,147 @@ class LifecycleTests(unittest.TestCase):
                 self.assertLess(events.index(cancel), events.index("delete_with_claim"))
                 self.assertEqual(_db_query(root / "state", "SELECT * FROM run_claim"), [])
 
+    def test_l3_verification_that_changes_candidate_is_refused(self):
+        provider = self.fake("changed", mode="verify_mutates")
+        _, doc = provider.run(writer="printf 'candidate\\n' > value.txt",
+                              suite="grep -qx candidate value.txt && printf 'other\\n' > value.txt")
+        self.assertEqual(doc.get("error"), "verified_patch_mismatch", doc)
+        self.assertFalse(doc.get("stdout"))
+
+    def test_l3_suite_stdout_must_match_its_tree_change(self):
+        expected = self.expected_patch()
+        for label, output in (("exact", expected), ("different", PATCH)):
+            with self.subTest(output=label):
+                provider = self.fake(label, mode="exact_bytes")
+                payload = shlex.quote(json.dumps({"patch_b64": base64.b64encode(output).decode()}))
+                _, doc = provider.run(writer=None, suite=f"printf 'candidate\\n' > value.txt; printf '%s\\n' {payload}")
+                if label == "different":
+                    self.assertEqual(doc.get("error"), "verified_patch_mismatch", doc)
+                    self.assertFalse(doc.get("stdout"))
+                else:
+                    received = base64.b64decode(json.loads(doc["stdout"])["patch_b64"], validate=True)
+                    self.assertEqual(received, expected)
+                    self.assertEqual(hashlib.sha256(received).digest(), hashlib.sha256(expected).digest())
+
+    @staticmethod
+    def expected_patch():
+        before = hashlib.sha1(b"blob 5\0base\n").hexdigest()
+        after = hashlib.sha1(b"blob 10\0candidate\n").hexdigest()
+        return PATCH.replace(b"--- a/value.txt", f"index {before}..{after} 100644\n--- a/value.txt".encode())
+
+    def test_l3_exact_patch_bytes_and_digest(self):
+        provider = self.fake("exact", mode="exact_bytes")
+        _, doc = provider.run(writer="printf 'candidate\\n' > value.txt", suite="grep -qx candidate value.txt")
+        self.assertEqual((doc["status"], doc["exit_code"]), ("exited", 0), doc)
+        exported = base64.b64decode(json.loads(doc["stdout"])["patch_b64"], validate=True)
+        # The file hashes in the index header are part of the exact binary diff.
+        expected = self.expected_patch()
+        self.assertEqual(exported, expected)
+        self.assertEqual(hashlib.sha256(exported).digest(), hashlib.sha256(expected).digest())
+
+    def test_l4_patch_size_cap_refuses_before_any_apply(self):
+        patch_b64 = base64.b64encode(PATCH + b"x" * (512 * 1024)).decode()
+        bare, base, sha = _init_test_git_repos(self.root)
+        with patch.object(vm_adapter, "_apply_patch_to_stage", wraps=vm_adapter._apply_patch_to_stage) as apply_patch:
+            result = vm_adapter.export_and_push_vm_commit(
+                base_repo=base, base_sha=sha, branch_out="workro/lifecycle",
+                push_url=str(bare), patch_b64=patch_b64,
+            )
+        self.assertEqual(result.reason, "patch_too_large")
+        apply_patch.assert_not_called()
+
+    def test_l4_oversize_tree_diff_is_refused_on_both_paths(self):
+        mutate = "python3 -c \"open('value.txt', 'w').write('x' * 530000 + '\\n')\""
+        for path, writer, _ in PATHS:
+            with self.subTest(path=path):
+                provider = self.fake(path, mode="oversize")
+                _, doc = provider.run(writer=mutate if writer else None, suite="true" if writer else mutate)
+                self.assertEqual(doc.get("error"), "patch_too_large", doc)
+                self.assertFalse(doc.get("stdout"))
+
+    def test_l5_missing_or_empty_writer_patch_cannot_succeed(self):
+        bare, base, sha = _init_test_git_repos(self.root)
+        for label, stdout, path in (("absent", "", "suite"), ("empty", '{"patch_b64":""}', "job"),
+                                    ("empty-text", '{"patch":""}', "suite")):
+            with self.subTest(patch=label, path=path):
+                root = self.root / label
+                root.mkdir(mode=0o700)
+                cfg, _, _ = _write_fake_entry(root, [
+                    (0, json.dumps({"status": "leased", "handle": HANDLE})),
+                    (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": stdout})),
+                    (0, json.dumps({"status": "released"})),
+                ])
+                writer = vm_adapter.VMWriterAdapter(lease_adapter=vm_adapter.VMLeaseAdapter(config_dir=cfg))
+                result = writer.execute(
+                    vm_adapter.Attempt("instabox-vm", "job", 1, sha, 200, 100), task={"task_text": "Edit value"},
+                    branch_out="workro/lifecycle", base_repo=base, push_url=str(bare), now_fn=lambda: 110,
+                    extra_run_args=["--suite-cmd", "true"] + (["--writer-cmd", "true"] if path == "job" else []),
+                )
+                self.assertEqual(result.status, "failed")
+                self.assertTrue(result.released)
+
+    def test_l6_provider_job_exit_wins_over_writer_status_hint(self):
+        provider = self.fake("hint", mode="status_hint")
+        _, doc = provider.run()
+        self.assertEqual((doc["status"], doc.get("exit_code")), ("exited", 7), doc)
+        self.assertFalse(provider.verified)
+        self.assertFalse(doc.get("stdout"))
+
+    def test_l6_transport_timeout_and_missing_job_id_never_complete(self):
+        for mode, error in (("transport_124", None), ("missing_job_id", "job_wait_failed")):
+            with self.subTest(mode=mode):
+                provider = self.fake(mode, mode=mode)
+                _, doc = provider.run()
+                self.assertFalse(provider.verified)
+                self.assertIn("job-kill", provider.events)
+                self.assertEqual(doc.get("error") or None, error)
+                self.assert_deleted_before_clear(provider)
+
+    def test_l6_reported_exit_124_is_distinct_from_transport_timeout(self):
+        provider = self.fake("exit", mode="exit_124")
+        _, doc = provider.run()
+        self.assertEqual((doc["status"], doc.get("exit_code"), doc.get("timed_out")), ("exited", 124, False))
+        self.assertFalse(provider.verified)
+        self.assertNotIn("job-kill", provider.events)
+
+    def test_l7_remaining_child_does_not_hold_the_result_or_slot(self):
+        provider = self.fake("child", mode="child")
+        _, doc = provider.run()
+        self.assertEqual((doc["status"], doc.get("exit_code")), ("exited", 0), doc)
+        self.assertTrue(doc.get("stdout"))
+        self.assert_deleted_before_clear(provider)
+        self.assertFalse(provider.child_running)
+
+    def test_l7_setsid_writer_child_and_suite_child_cannot_hold_output_open(self):
+        child_code = """
+import os, signal, sys
+read_fd, ready_fd = os.pipe()
+if os.fork() == 0:
+    os.close(read_fd)
+    os.setsid()
+    with open(sys.argv[1], 'w') as fp:
+        fp.write(str(os.getpid()))
+    os.write(ready_fd, b'1')
+    signal.pause()
+    os._exit(0)
+os.close(ready_fd)
+assert os.read(read_fd, 1) == b'1'
+"""
+        for mode in ("setsid_child", "suite_child"):
+            with self.subTest(mode=mode):
+                provider = self.fake(mode, mode=mode)
+                marker = provider.root / "remaining-child"
+                self.addCleanup(provider.end_local_child)
+                fork = f"python3 -c {shlex.quote(child_code)} {shlex.quote(str(marker))}"
+                writer = "printf 'candidate\\n' > value.txt"
+                if mode == "setsid_child":
+                    writer += f"; {fork}"
+                _, doc = provider.run(writer=writer, suite=fork if mode == "suite_child" else "true")
+                self.assertEqual((doc["status"], doc.get("exit_code")), ("exited", 0), doc)
+                self.assertTrue(doc.get("stdout"))
+                self.assert_deleted_before_clear(provider)
+                self.assertFalse(marker.exists())
+
     def test_l8_wait_error_retries_and_exhaustion_tears_down(self):
         for mode, count, exit_code in (("transient", 2, 0), ("retry", 3, None)):
             with self.subTest(mode=mode):
@@ -372,5 +545,6 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(provider.suite_calls, attempts)
                 self.assertEqual(doc.get("error"), error)
                 if mode == "lost_response":
+                    self.assertIn("suite-cancel", provider.events)
                     self.assertLess(provider.events.index("suite-cancel"), provider.events.index("delete_with_claim"))
                 self.assert_deleted_before_clear(provider)
