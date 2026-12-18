@@ -44,8 +44,13 @@ _LANE_EXCLUSION_REASONS = (
 # Review workers that died without a verdict. Other orca_worker_* reasons stay terminal.
 _REVIEW_DEAD_REASONS = frozenset({
     "orca_worker_dead", "orca_worker_errored", "orca_worker_stopped",
-    "review_verdict_missing", "review_verdict_late",
+    "review_verdict_missing", "review_verdict_late", "review_leg_timeout",
 })
+_REVIEW_LEG_FAILURE_COPY_FIELDS: Tuple[str, ...] = (
+    "node", "graph", "feature", "node_type", "placement", "lane", "agent", "model",
+    "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref",
+    "branch", "repo", "sha", "rules_digest",
+)
 _FAILURE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "unknown_placement_constraint",
     "ambiguous_placement_constraint", "invalid_placement_constraint",
@@ -1469,6 +1474,117 @@ def latest_node(events: list[dict], nid: str) -> tuple[dict, dict, bool]:
     bad = any(e.get("node") == nid and (e.get("type") == "unknown_submitted" or (e.get("type") == "reject" and i > si)) for i, e in enumerate(events))
     rec = next((e for e in reversed(events[si + 1:] if si >= 0 else events) if e.get("node") == nid and e.get("type") == "receipt" and (e.get("status") not in ("before_submit_point", "backpressure") or _scheduler.is_needs_human_receipt(e))), {})
     return (events[si] if si >= 0 else {}), rec, bad
+
+
+def record_review_leg_failure(
+    history: Ledger,
+    node_id: str,
+    *,
+    reason: str,
+    attempt: Optional[int] = None,
+    dispatch_id: Optional[str] = None,
+    now: Optional[float] = None,
+    worker_released: bool = False,
+) -> Dict[str, Any]:
+    """Append a bound failed receipt for a dead/timed-out review leg if not already receipted."""
+    if reason not in _REVIEW_DEAD_REASONS:
+        raise ValueError(f"unexpected review leg failure reason: {reason!r}")
+    ts = exec_local._resolve_now(now)
+    with history.exclusive_lock():
+        events = history.read_events()
+        ci = latest_scheduler_claim_index(events, node_id)
+        tail = events[ci + 1:] if ci >= 0 else events
+        match_sub = lambda ev: (
+            ev.get("node") == node_id
+            and _is_open_submit(ev)
+            and (dispatch_id is None or ev.get("sample_ref") in (None, dispatch_id))
+        )
+        si = _rfind(tail, match_sub)
+        if si >= 0:
+            sub_ev = tail[si]
+            post_sub = [ev for ev in tail[si + 1:] if ev.get("node") == node_id]
+        else:
+            gi = _rfind(events, match_sub)
+            sub_ev = events[gi] if gi >= 0 else {}
+            post_sub = [ev for ev in events[gi + 1:] if ev.get("node") == node_id] if gi >= 0 else []
+        existing = next(
+            (
+                ev for ev in reversed(post_sub)
+                if ev.get("type") == "receipt"
+                and (not is_before_submit_receipt(ev) or _scheduler.is_needs_human_receipt(ev))
+            ),
+            None,
+        )
+        if existing is not None:
+            return dict(existing)
+        rt_ev = next((ev for ev in reversed(tail) if ev.get("node") == node_id and ev.get("type") == "route"), {})
+        if not rt_ev:
+            _, rt_found = latest_route_event(events, node_id)
+            rt_ev = dict(rt_found) if rt_found else {}
+        receipt: Dict[str, Any] = {
+            key: sub_ev[key]
+            for key in _REVIEW_LEG_FAILURE_COPY_FIELDS
+            if key in sub_ev and sub_ev[key] is not None
+        }
+        receipt["type"] = "receipt"
+        receipt["node"] = node_id
+        receipt.setdefault("node_type", "review")
+        eff_attempt = receipt.get("attempt")
+        if not exec_local._is_strict_int(eff_attempt) or eff_attempt < 1:
+            claim_att = events[ci].get("attempt") if ci >= 0 else None
+            if exec_local._is_strict_int(claim_att) and claim_att >= 1:
+                eff_attempt = claim_att
+            elif exec_local._is_strict_int(attempt) and attempt >= 1:
+                eff_attempt = attempt
+            else:
+                eff_attempt = 1
+        receipt["attempt"] = eff_attempt
+        if "fence" not in receipt and ci >= 0:
+            claim_fence = events[ci].get("fence")
+            if exec_local._is_strict_int(claim_fence) and claim_fence >= 1:
+                receipt["fence"] = claim_fence
+        if "sample_ref" not in receipt and isinstance(dispatch_id, str) and dispatch_id.strip():
+            receipt["sample_ref"] = dispatch_id.strip()
+        if "lane" not in receipt:
+            lane_val = rt_ev.get("lane")
+            if isinstance(lane_val, str) and lane_val.strip():
+                receipt["lane"] = lane_val.strip()
+        if "placement" not in receipt:
+            pl_val = rt_ev.get("placement")
+            if isinstance(pl_val, str) and pl_val.strip():
+                receipt["placement"] = pl_val.strip()
+        receipt["state"] = "failed"
+        receipt["status"] = "failed"
+        receipt["reason"] = reason
+        receipt["exit_code"] = 1
+        receipt["timestamp"] = ts
+        if worker_released:
+            base_fields = {
+                k: v for k, v in receipt.items()
+                if k not in ("type", "state", "status", "reason", "exit_code", "timestamp")
+            }
+            history.append_many([
+                receipt,
+                {
+                    **base_fields,
+                    "type": "worker_release",
+                    "state": "stopped_and_released",
+                    "status": "stopped_and_released",
+                    "reason": reason,
+                    "exit_code": 0,
+                    "timestamp": ts,
+                },
+                {
+                    **base_fields,
+                    "type": "release",
+                    "status": "attempt_failed",
+                    "reason": reason,
+                    "timestamp": ts,
+                },
+            ])
+        else:
+            history.append(receipt)
+        return receipt
 
 
 def collect_driver_review(history, review, latest_node, repo, base, tip, passing, rejected):
