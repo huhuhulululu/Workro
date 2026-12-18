@@ -20,32 +20,53 @@ env:
   GIT_CONFIG_NOSYSTEM: "1"
 
 jobs:
-  merge-gate:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
+    outputs:
+      tree_sha: ${{ steps.build.outputs.tree_sha }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          set-safe-directory: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install test dependencies
-        run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
-
-      - name: Fetch and test the merged tree
+      - name: Validate inputs
         shell: bash
         env:
           BASE_SHA: ${{ inputs.base_sha }}
           HEAD_SHAS: ${{ inputs.head_shas }}
-          WORKRO_GATE_RECORD: ${{ runner.temp }}/merge-gate-record
         run: |
           set -euo pipefail
-          if [[ "$HEAD_SHAS" == *$'\n'* ]]; then
+          if [[ "$HEAD_SHAS" == *$'\n'* || "$HEAD_SHAS" == *$'\r'* ]]; then
+            echo 'Expected a single space-separated list of head SHAs.' >&2
+            exit 2
+          fi
+          read -r -a heads <<< "$HEAD_SHAS"
+          if (( ${#heads[@]} == 0 )); then
+            echo 'Expected at least one head SHA.' >&2
+            exit 2
+          fi
+          for sha in "$BASE_SHA" "${heads[@]}"; do
+            if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo 'Expected only 40-hex SHAs.' >&2
+              exit 2
+            fi
+          done
+
+      - name: Checkout base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          set-safe-directory: false
+
+      - name: Fetch and build the merged tree
+        id: build
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEAD_SHAS: ${{ inputs.head_shas }}
+          WORKRO_GATE_BUNDLE: ${{ runner.temp }}/merged-tree.bundle
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_SHAS" == *$'\n'* || "$HEAD_SHAS" == *$'\r'* ]]; then
             echo 'Expected a single space-separated list of head SHAs.' >&2
             exit 2
           fi
@@ -61,7 +82,142 @@ jobs:
             fi
           done
           git fetch --no-tags origin "$BASE_SHA" "${heads[@]}"
-          bash scripts/ci/merge_gate.sh "$BASE_SHA" "${heads[@]}"
+          bash scripts/ci/merge_gate.sh --build \
+            --bundle "$WORKRO_GATE_BUNDLE" \
+            --output "$GITHUB_OUTPUT" \
+            "$BASE_SHA" "${heads[@]}"
+
+      - name: Upload merged tree
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: merge-gate-tree
+          path: ${{ runner.temp }}/merged-tree.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout base harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.base_sha }}
+          path: base-harness
+          fetch-depth: 1
+          persist-credentials: false
+          set-safe-directory: false
+
+      - name: Download merged tree
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: merge-gate-tree
+          path: ${{ runner.temp }}/downloaded-tree
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
+
+      - name: Run suites on the verified merged tree
+        shell: bash
+        env:
+          EXPECTED_TREE_SHA: ${{ needs.build.outputs.tree_sha }}
+          WORKRO_GATE_BUNDLE: ${{ runner.temp }}/downloaded-tree/merged-tree.bundle
+          WORKRO_GATE_TEST_RESULT: ${{ runner.temp }}/merge-gate-test-result
+        run: |
+          set -euo pipefail
+          bash base-harness/scripts/ci/merge_gate.sh --test \
+            --bundle "$WORKRO_GATE_BUNDLE" \
+            --tree-sha "$EXPECTED_TREE_SHA" \
+            --result-file "$WORKRO_GATE_TEST_RESULT"
+
+      - name: Record test failure before results exist
+        if: ${{ failure() }}
+        shell: bash
+        env:
+          WORKRO_GATE_TEST_RESULT: ${{ runner.temp }}/merge-gate-test-result
+        run: |
+          if [[ ! -s "$WORKRO_GATE_TEST_RESULT" ]]; then
+            printf 'suite_rc=1\nserial_rc=1\nsuite_seconds=0\nsuite_summary=suite failed (test job failed before producing results)\nserial_summary=serial failed (test job failed before producing results)\n' > "$WORKRO_GATE_TEST_RESULT"
+          fi
+
+      - name: Upload test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: merge-gate-test-result
+          path: ${{ runner.temp }}/merge-gate-test-result
+          if-no-files-found: error
+          retention-days: 1
+
+  record:
+    needs: [build, test]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout base
+        if: ${{ needs.build.result == 'success' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.base_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          set-safe-directory: false
+
+      - name: Setup Python
+        if: ${{ needs.build.result == 'success' }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Download merged tree
+        if: ${{ needs.build.result == 'success' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: merge-gate-tree
+          path: ${{ runner.temp }}/downloaded-tree
+
+      - name: Download test results
+        if: ${{ needs.build.result == 'success' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: merge-gate-test-result
+          path: ${{ runner.temp }}/downloaded-test-result
+
+      - name: Scan merged tree and write merge gate record
+        if: ${{ needs.build.result == 'success' }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEAD_SHAS: ${{ inputs.head_shas }}
+          EXPECTED_TREE_SHA: ${{ needs.build.outputs.tree_sha }}
+          TEST_JOB_RESULT: ${{ needs.test.result }}
+          WORKRO_GATE_BUNDLE: ${{ runner.temp }}/downloaded-tree/merged-tree.bundle
+          WORKRO_GATE_TEST_RESULT: ${{ runner.temp }}/downloaded-test-result/merge-gate-test-result
+          WORKRO_GATE_RECORD: ${{ runner.temp }}/merge-gate-record
+        run: |
+          set -euo pipefail
+          bash scripts/ci/merge_gate_record.sh \
+            --tree-sha "$EXPECTED_TREE_SHA" \
+            --bundle "$WORKRO_GATE_BUNDLE" \
+            --test-result "$WORKRO_GATE_TEST_RESULT" \
+            --test-job-result "$TEST_JOB_RESULT" \
+            --base-sha "$BASE_SHA" \
+            --head-shas "$HEAD_SHAS"
+
+      - name: Record build failure
+        if: ${{ needs.build.result != 'success' }}
+        shell: bash
+        env:
+          WORKRO_GATE_RECORD: ${{ runner.temp }}/merge-gate-record
+        run: |
+          printf 'merge-gate failed before producing a tree record\n' > "$WORKRO_GATE_RECORD"
+          exit 1
 
       - name: Record failures before a gate record exists
         if: ${{ failure() }}
@@ -75,7 +231,7 @@ jobs:
 
       - name: Upload merge gate record
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: merge-gate-record
           path: ${{ runner.temp }}/merge-gate-record
