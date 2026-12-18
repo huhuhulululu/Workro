@@ -228,6 +228,20 @@ class LastResortReviewTests(unittest.TestCase):
         RouteBoundaryTest("test_high_risk_s1_per_chain_single_legal_candidate").run(outcome)
         self.assertEqual((outcome.errors, outcome.failures, outcome.testsRun), ([], [], 1))
 
+    def test_t9_writer_in_last_resort_family_returns_r0(self):
+        cfg, snap = t1_env()
+        next(ln for ln in cfg["lanes"]["lanes"] if ln["id"] == "agy-local")["status"] = "stopped"
+        node = t1_node()
+        node["writer"] = verified_writer("anthropic")
+        base = r0(node, cfg, snap)
+        self.assertEqual(base["reason"], "two_reviewer_families_unavailable")
+        res = route(node, cfg, snap, ROUTE_NOW)
+        self.assertEqual(res["reason"], "two_reviewer_families_unavailable")
+        self.assertIsNone(res.get("placement"))
+        self.assertEqual(seats(res), (None, None))
+        self.assertIsNone(res.get("second_reviewer"))
+        self.assertEqual(res, base)
+
 
 if __name__ == "__main__":
     unittest.main()
