@@ -2347,7 +2347,11 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
     leased, vm_uncertain = lease.vm_state(res)
     if submitted is None:
         vm_uncertain = True
-    code = _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
+    code = (
+        res.reason
+        if (res.status == "refused" and res.reason == vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON)
+        else _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
+    )
     detail = _vm_provider_text(res.reason, res.detail)
     common = dict(spec_file=spec_file, submit_point=VM_WRITER_SUBMIT_POINT)
     rec = sub if submitted is not False else dispatch
