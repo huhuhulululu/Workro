@@ -1978,12 +1978,15 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 if route_input is None: return _route_excluded("invalid_node")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
-                    if args.codex_rewrite:
-                        route_input["excluded_writer_families"] = sorted(VALID_FAMILIES - {"openai"})
+                codex_rewrite = route_input.get("type") == "implement" and args.codex_rewrite
+                if codex_rewrite:
+                    route_input["excluded_writer_families"] = sorted(VALID_FAMILIES - {"openai"})
                 if args.exclude_writer_family:
                     route_input["excluded_writer_families"] = sorted(
                         set(route_input.get("excluded_writer_families", ())) | set(args.exclude_writer_family)
                     )
+                round_one_writer = (node["type"] == "implement"
+                                    and workro_dispatch.last_rework(events, args.node_id) is None)
                 snapshot = {}
                 if not model_free:
                     gateway_exec = gateway_runner if gateway_runner is not None else runner
@@ -2000,6 +2003,21 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 instant = datetime.now(timezone.utc)
                 now = instant.isoformat()
                 config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
+                if codex_rewrite and isinstance(config["routing"].get("ratings"), list):
+                    # The router pairs each rating only with lanes of the same agent.
+                    routing = config["routing"]
+                    ratings = [rating for rating in routing["ratings"]
+                               if isinstance(rating, dict) and rating.get("agent") == "codex"]
+                    config = {**config, "routing": {**routing, "ratings": ratings}}
+                if round_one_writer:
+                    min_tier = workro_route.classify_complexity(route_input, config)
+                elif codex_rewrite or args.exclude_writer_family:
+                    original_tier = rework_writer.round_one_min_tier(events, args.node_id)
+                    if original_tier is not None:
+                        current_tier = workro_route.classify_complexity(route_input, config)
+                        order = workro_route.COMPLEXITY_ORDER
+                        if order[original_tier] > order[current_tier]:
+                            route_input["min_tier"] = original_tier
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
                 router_fn = route_node
                 if allow_single_seat_last_resort:
@@ -2036,6 +2054,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     "type": "route", "node": args.node_id, "timestamp": instant.timestamp(),
                     **{key: result[key] for key in fields}, "reason": "routed",
                 }
+                if round_one_writer:
+                    event.update(rework_writer.round_one_route_fields(min_tier))
                 if "launch_model" in result: event["launch_model"] = result["launch_model"]
                 # Dispatch authorizes a paid lane launch model only from these explicit route fields.
                 if not model_free:

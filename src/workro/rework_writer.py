@@ -12,6 +12,7 @@ _PLACEMENT_AT_STOP = "stronger_writer_placement"
 _REROUTE_REASON = "implement_placement_changed"
 EXCLUDE_WRITER_FAMILY = "--exclude-writer-family"
 _WRITER_FIELDS = ("family", "model", "effort")
+_WRITER_MIN_TIER_PREFIX = "writer_min_tier:"
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
@@ -133,6 +134,28 @@ def peer_route_fields(events, node, result, exclusions):
             "chosen_writer": {field: result[field] for field in _WRITER_FIELDS}}
 
 
+def round_one_route_fields(min_tier):
+    # The existing route state field records the floor, independently of the chosen model's tier.
+    return {"state": _WRITER_MIN_TIER_PREFIX + min_tier}
+
+
+def round_one_min_tier(events, node):
+    """Keep the strictest minimum recorded on a successful route in round one."""
+    tiers = []
+    for event in events:
+        if event.get("node") != node:
+            continue
+        if event.get("type") == "reject" and event.get("reason") == "review_rework":
+            break
+        if event.get("type") == "route" and event.get("reason") == "routed":
+            state = event.get("state")
+            if isinstance(state, str) and state.startswith(_WRITER_MIN_TIER_PREFIX):
+                tier = state[len(_WRITER_MIN_TIER_PREFIX):]
+                if tier in route.COMPLEXITY_ORDER:
+                    tiers.append(tier)
+    return max(tiers, key=route.COMPLEXITY_ORDER.__getitem__, default=None)
+
+
 def review_route_step(events, writer, node):
     route_index, selection = dispatch.latest_route_event(events, writer)
     submitted, _, _ = dispatch.latest_node(events, writer)
@@ -159,6 +182,10 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
         return decision if decision.get("placement") else request()
     if decision.get("placement") and decision.get("step") == "peer":
         return decision
+    rejected = _last_rejected_writer(events, node)
+    if rejected is not None and rejected["family"] == "openai":
+        # A codex rewrite would route the rejected family again, so go straight to a peer.
+        return _peer_decision(request, events, node, rejected, placement, None)
     try:
         if not decision.get("placement"):
             decision = request("--codex-rewrite")
@@ -166,16 +193,62 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
             return decision
         raise _unavailable(placement, config_dir)
     except StrongerWriterUnavailable as stronger:
-        try:
-            rejected = _last_rejected_writer(events, node)
-            if rejected is None:
-                raise _PeerRouteRefused("no peer writer available: rejected writer identity unavailable")
-            decision = request(EXCLUDE_WRITER_FAMILY, rejected["family"])
-            if not decision.get("placement") or decision.get("family") == rejected["family"]:
+        return _peer_decision(request, events, node, rejected, placement, stronger)
+
+
+def _review_round(events, node):
+    return 1 + sum(event.get("node") == node and event.get("type") == "reject"
+                   and event.get("reason") == "review_rework" for event in events)
+
+
+def _rejected_families(events, node):
+    """Families of this node's writers already rejected for rework, oldest first."""
+    submitted = {event.get("fence"): event.get("family") for event in events
+                 if event.get("node") == node and event.get("type") == "submit"}
+    families = (accept_policy.normalize_family(submitted.get(event.get("fence"))) for event in events
+                if event.get("node") == node and event.get("type") == "reject"
+                and event.get("reason") == "review_rework")
+    return list(dict.fromkeys(family for family in families if family))
+
+
+def _peer_exclusions(events, node, rejected):
+    excluded = [rejected["family"]]
+    if rejected["family"] == "openai":
+        # Prefer a family no earlier round used, then any family other than the rejected one.
+        prior = [family for family in _rejected_families(events, node) if family != "openai"]
+        if prior:
+            return [[*prior, "openai"], excluded]
+    return [excluded]
+
+
+def _peer_decision(request, events, node, rejected, placement, stronger):
+    round_number = _review_round(events, node)
+    excluded = [rejected["family"]] if rejected is not None else []
+    try:
+        if rejected is None:
+            raise _PeerRouteRefused("no peer writer available: rejected writer identity unavailable")
+        options = _peer_exclusions(events, node, rejected)
+        for index, excluded in enumerate(options):
+            flags = [flag for family in excluded for flag in (EXCLUDE_WRITER_FAMILY, family)]
+            last = index + 1 == len(options)
+            try:
+                # Each choice waits for capacity that can clear, so a transient cap on the preferred
+                # family never hands the round to a fallback; only a route without a legal writer
+                # in that choice falls through.
+                decision = request(*flags)
+            except _PeerRouteRefused:
+                if last:
+                    raise
+                continue
+            if not decision.get("placement") or decision.get("family") in excluded:
                 raise _PeerRouteRefused("no peer writer available: invalid peer route")
             return decision
-        except _PeerRouteRefused as peer:
-            raise StrongerWriterUnavailable(f"{stronger}. {peer}", placement) from peer
+        raise _PeerRouteRefused("no peer writer available")
+    except _PeerRouteRefused as peer:
+        scope = (f"round {round_number} rewrite excluding writer family "
+                 f"{', '.join(excluded) if excluded else '(unknown)'}")
+        reason = f"{peer} ({scope})" if stronger is None else f"{stronger}. {peer} ({scope})"
+        raise StrongerWriterUnavailable(reason, placement) from peer
 
 
 def stop_review(path, state, error, status_cmd, fail):
