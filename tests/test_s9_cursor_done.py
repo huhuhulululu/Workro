@@ -367,6 +367,39 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         self.assertEqual((cres.outcome, cres.reason), ("timeout", "cursor_cloud_collect_timeout"))
         self.assertEqual([rec["status"] for rec in receipts], ["backpressure"])
 
+    def test_real_git_off_base_without_matching_marker_times_out_and_is_recollectable(self) -> None:
+        parent_sha = self.base_sha
+        self.git(self.repo_dir, "commit", "--allow-empty", "-m", "advance base")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        self.git(self.repo_dir, "push", str(self.bare_remote), "HEAD:refs/heads/main")
+
+        for task, message in (
+            ("off-base-unmarked", "intermediate work"),
+            ("off-base-other-marker", "Cursor-Task: other-task done"),
+        ):
+            with self.subTest(task=task):
+                ledger, ex = self._dispatch_cursor(task, wait_timeout_s=15.0)
+                self.git(self.repo_dir, "checkout", "--detach", parent_sha)
+                (self.repo_dir / "src/app.py").write_text("VALUE = 42\n", encoding="utf-8")
+                self.git(self.repo_dir, "add", "src/app.py")
+                self.git(self.repo_dir, "commit", "-m", message)
+                self.git(self.repo_dir, "push", str(self.bare_remote), f"HEAD:refs/heads/{ex.branch}")
+
+                cres, receipts, clock = self._collect(ledger, ex, None)
+                self.assertEqual(
+                    (cres.outcome, cres.reason, cres.exit_code, cres.commit),
+                    ("timeout", "cursor_cloud_collect_timeout", 124, None),
+                )
+                self.assertEqual(clock["sleeps"], [5.0, 5.0, 5.0])
+                self.assertEqual([rec["status"] for rec in receipts], ["backpressure"])
+
+                self.git(self.repo_dir, "merge", "--no-ff", "-m", f"Cursor-Task: {task} done", self.base_sha)
+                sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+                self.git(self.repo_dir, "push", str(self.bare_remote), f"HEAD:refs/heads/{ex.branch}")
+                cres, receipts, _ = self._collect(ledger, ex, None, now=1700000060.0)
+                self.assertEqual((cres.outcome, cres.reason, cres.commit), ("pushed", "pushed", sha))
+                self.assertEqual([rec["status"] for rec in receipts], ["backpressure", "completed"])
+
     def test_t1_poll_and_fetch_timeouts_and_receipt_time_match_base(self) -> None:
         # At base, a stable final observation enters verification even at the deadline.
         # Receipt timing is independent of the marker-dependent outcome.

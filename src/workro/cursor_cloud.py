@@ -635,10 +635,11 @@ def _verify_cursor_branch(
         msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
         marker = _cursor_task_marker(msg, expected_task)
         ancestor, ancestor_err = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
-        if ancestor_err or ancestor is None or ancestor.returncode != 0:
-            if marker is None and ancestor is not None and ancestor.returncode == 1:
-                return "pending", None
+        if ancestor_err or ancestor is None:
             return "failed", "cursor_head_not_descendant"
+        if ancestor.returncode != 0:
+            # Fetching only the task ref can leave an off-base tip without the base object.
+            return ("pending", None) if marker is None else ("failed", "cursor_head_not_descendant")
         if marker == "ask":
             return "needs_human", None
         if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")):
