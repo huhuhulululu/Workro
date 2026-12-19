@@ -2922,6 +2922,8 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
                 ("submit", "submitted"),
                 ("receipt", "completed"),
                 ("worker_release", "released"),
+                # G1 records small-tier review evidence at PR open.
+                ("accept", "accepted"),
             ],
         )
         self.assertEqual((rev_events[1]["writer_node_id"], rev_events[1]["family"]), ("e7-impl", "openai"))
