@@ -471,6 +471,20 @@ def _resolve_inflight_entries(
         for idx, sub in enumerate(inflight):
             if sub["node"] == node and (sub["fence"] is None or ev.get("fence") == sub["fence"]): yield idx, sub
 
+    # An unknown row that names its dispatch clears once a verified release writes both the
+    # operator_stopped receipt and the stopped_and_released worker_release bound to that dispatch.
+    unknown_ids: Dict[str, Optional[Dict[str, Any]]] = {}
+
+    def _settle_unknown(node: str, ev: Mapping[str, Any], flag: str) -> None:
+        held = unknown_ids.get(node)
+        if held is None or node not in unknown_nodes: return
+        if ev.get("fence") != held["fence"] or ev.get("sample_ref") != held["sample_ref"]: return
+        if held["attempt"] is not None and ev.get("attempt") != held["attempt"]: return
+        held[flag] = True
+        if held["failed"] and held["released"]:
+            unknown_nodes.pop(node, None)
+            unknown_ids.pop(node, None)
+
     for ev in events:
         node = ev.get("node")
         if not isinstance(node, str) or not node: continue
@@ -496,6 +510,11 @@ def _resolve_inflight_entries(
                 matched_pl or rpl or _normalize_event_placement(ev.get("placement")) or prev_pl,
                 matched_lane or rlane or _strip_token(ev.get("lane")) or _strip_token(ev.get("placement")) or prev_lane,
             )
+            ref = ev.get("sample_ref")
+            unknown_ids[node] = (
+                {"attempt": ev.get("attempt"), "fence": fence, "sample_ref": ref, "failed": False, "released": False}
+                if isinstance(ref, str) and ref.strip() and fence is not None else None
+            )
             continue
         if _is_open_submit(ev, etype):
             rpl, rlane = _route_info(node, fence)
@@ -507,6 +526,7 @@ def _resolve_inflight_entries(
             })
             continue
         if etype == "receipt":
+            if ev.get("status") == "failed" and ev.get("reason") == "operator_stopped": _settle_unknown(node, ev, "failed")
             for idx, sub in _bound(node, ev):
                 if classify_bound_receipt(ev, sub) is not None:
                     inflight.pop(idx)
@@ -517,6 +537,7 @@ def _resolve_inflight_entries(
                     break
             continue
         if etype == "worker_release" and ev.get("status") in ("released", "stopped_and_released", "operator_override"):
+            if ev.get("status") == "stopped_and_released": _settle_unknown(node, ev, "released")
             for idx, sub in _bound(node, ev):
                 if sub["attempt"] is not None and ev.get("attempt") is not None and ev.get("attempt") != sub["attempt"]: continue
                 if sub["sample_ref"] is not None and ev.get("sample_ref") != sub["sample_ref"]: continue

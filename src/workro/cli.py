@@ -893,7 +893,7 @@ def _stopped_base_fields(sub_ev, node, entry, task_id):
     return base_fields
 
 
-def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None, proof_detail=None):
+def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None, proof_detail=None, agy_terminal=False, written=()):
     """Release an operator-stopped attempt only after a confirmed stop.
 
     The stop path supplies ``stop_detail`` to end the Orca task and collect the unconfirmed reason and
@@ -923,8 +923,8 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
         return 1, {"released": False, "reason": "submission_live"}
     placement = entry.get("resolved_placement")
     command_runner = workro_dispatch.adapt_command_runner(runner)
-    if placement == "agy_cloud" or sub_ev.get("placement") == "agy_cloud":
-        if placement != "agy_cloud" or sub_ev.get("placement") != placement or sub_ev.get("agent") != "agy":
+    if agy_terminal or placement == "agy_cloud" or sub_ev.get("placement") == "agy_cloud":
+        if not agy_terminal and (placement != "agy_cloud" or sub_ev.get("placement") != placement or sub_ev.get("agent") != "agy"):
             return 1, {"released": False, "reason": "invalid_remote_submit"}
         stopped, proof = workro_dispatch.exec_local.verify_agy_cloud_terminal_stopped(
             sub_ev, state_dir=ledger.state_dir, task_id=task_id, runner=command_runner, config_dir=config_dir,
@@ -950,19 +950,35 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
         return 2, {"released": False, "reason": "release_reason_required"}
     ts = datetime.now(timezone.utc).timestamp()
     base_fields = _stopped_base_fields(sub_ev, node, entry, task_id)
-    ledger.append_many([
+    rows = [
         {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
         {**base_fields, "type": "worker_release", "state": "stopped_and_released", "status": "stopped_and_released", "reason": reason_text, "command": f"proof:{proof}", "timestamp": ts},
         {**base_fields, "type": "release", "status": "attempt_failed", "reason": reason_text, "timestamp": ts},
-    ])
+    ]
+    ledger.append_many([row for row in rows if row["type"] not in written])
     return 0, {"released": True, "node": node_id, "dispatch_id": sub_ev["sample_ref"], "reason": "operator_stopped"}
+
+
+def _unknown_release_rows(events, start, bound):
+    """Map each verified-release row type already written after ``start`` for this dispatch."""
+    found = {}
+    for ev in events[start:]:
+        if (ev.get("node"), ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")) != bound:
+            continue
+        kind, status = ev.get("type"), ev.get("status")
+        if ((kind == "receipt" and status == "failed" and ev.get("reason") == "operator_stopped")
+                or (kind == "worker_release" and status == "stopped_and_released")
+                or (kind == "release" and status == "attempt_failed")):
+            found.setdefault(kind, ev)
+    return found
 
 
 def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, runner=None, config_dir=None):
     """Release an unknown_submitted attempt that names its dispatch, once the confirmed-stop proof holds.
 
     Only the node's current attempt and fence are eligible, and only while its latest unknown row
-    carries the dispatch id of the open submit. Without a dispatch id the row stays refused.
+    carries the dispatch id of the open submit. Without a dispatch id the row stays refused. A retry
+    after an interrupted write completes the receipt, worker_release and release rows.
     """
     refused = (1, {"released": False, "reason": "unknown_submitted"})
     _, node, scheduler = _find_release_node_context(fresh, ledger, node_id)
@@ -985,22 +1001,45 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
         or unknown_ev.get("graph", task_id) != task_id
     ):
         return refused
+    released = {"released": True, "node": node_id, "dispatch_id": dispatch_id, "reason": "operator_stopped"}
+    written = _unknown_release_rows(fresh, unknown_idx + 1, (node_id, attempt, fence, dispatch_id))
+    if len(written) == 3:
+        return 0, released
+    if "worker_release" in written:
+        # The proof held when worker_release was written; finish the interrupted triplet.
+        if not reason_text:
+            return 2, {"released": False, "reason": "release_reason_required"}
+        prior = written["worker_release"]
+        base_fields = {k: prior[k] for k in _STOPPED_RELEASE_FIELDS if k in prior and prior[k] is not None}
+        ts = datetime.now(timezone.utc).timestamp()
+        missing = [
+            {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
+            {**base_fields, "type": "release", "status": "attempt_failed", "reason": prior.get("reason") or reason_text, "timestamp": ts},
+        ]
+        ledger.append_many([row for row in missing if row["type"] not in written])
+        return 0, released
     _, unknown = workro_dispatch._resolve_inflight_entries(fresh)
     if node_id not in unknown:
         return refused
-    bound = (node_id, attempt, fence, dispatch_id)
-    if any(
-        ev.get("type") == "worker_release" and ev.get("status") == "stopped_and_released"
-        and (ev.get("node"), ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")) == bound
-        for ev in fresh[unknown_idx + 1:]
-    ):
-        return 0, {"released": True, "node": node_id, "dispatch_id": dispatch_id, "reason": "operator_stopped"}
+    sub_ev = next(
+        (
+            ev for ev in reversed(fresh[:unknown_idx])
+            if workro_dispatch._is_open_submit(ev) and ev.get("node") == node_id
+            and ev.get("attempt") == attempt and ev.get("fence") == fence and ev.get("sample_ref") == dispatch_id
+        ),
+        None,
+    )
+    # An Agy writer outside the Orca path is proven stopped by its bound terminal.
+    agy_terminal = (
+        sub_ev is not None and sub_ev.get("agent") == "agy" and not orca_remote.is_orca_submit_event(sub_ev)
+    )
     entry = {"node": node_id, "attempt": attempt, "fence": fence, "sample_ref": dispatch_id,
              "resolved_placement": unknown[node_id][0]}
     ctx = {"state": state, "node": node, "task_id": task_id}
     detail = {}
     code, payload = _release_verified_stopped(
         ledger, fresh, ctx, [entry], reason_text, runner=runner, config_dir=config_dir, proof_detail=detail,
+        agy_terminal=agy_terminal, written=tuple(written),
     )
     if code != 0 and detail:
         payload = {"released": False, "reason": detail["reason"], "proof": detail["proof"], "dispatch_id": dispatch_id}
