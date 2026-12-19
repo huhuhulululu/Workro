@@ -335,6 +335,173 @@ class StopEndedRowIdentityTests(unittest.TestCase):
                 code, rows, _ = self._stop(orca)
                 self._assert_unconfirmed(code, rows, expected_reason)
 
+    # ---- T5 ----
+
+    def test_t5_ended_same_task_successor_with_active_terminal_blocks_stop(self) -> None:
+        orca = self._open_remote()
+        orca.others.append({
+            "dispatchId": "ctx_synth_d2_active",
+            "taskId": orca.task,
+            "runId": stop_successor.DEST_RUN,
+            "workerState": "succeeded",
+            "dispatchStatus": "completed",
+            "terminalState": "active",
+            "agentTerminalHandle": "term_synth_d2_active",
+            "resource": {"worktreeId": "wt_synth_d2_active"},
+        })
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+
+    def test_t5_ended_same_task_successor_with_active_terminal_blocks_release_verify_stopped(self) -> None:
+        orca = self._open_remote()
+        orca.state = "stopped"
+        orca.process = "released"
+        orca.tasks[orca.task] = "failed"
+        orca.others.append({
+            "dispatchId": "ctx_synth_d2_active",
+            "taskId": orca.task,
+            "runId": stop_successor.DEST_RUN,
+            "workerState": "succeeded",
+            "dispatchStatus": "completed",
+            "terminalState": "active",
+            "agentTerminalHandle": "term_synth_d2_active",
+            "resource": {"worktreeId": "wt_synth_d2_active"},
+        })
+        before = self._ledger_bytes()
+        code, rows, _ = self._release(orca)
+        self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+        self.assertEqual(self._ledger_bytes(), before)
+        self.assertEqual(self._seats(), 1)
+
+    # ---- R1 matching-row terminal-liveness boundaries ----
+
+    def test_ended_matching_row_by_dest_task_handle_or_worktree_with_active_terminal_blocks(self) -> None:
+        for match_by in ("dest_task", "handle", "worktree"):
+            self.tearDown()
+            self.setUp()
+            with self.subTest(match_by=match_by):
+                orca = self._open_remote()
+                dest_task = "task_synth_dest_only"
+                row = {
+                    "dispatchId": f"ctx_synth_match_{match_by}",
+                    "taskId": dest_task if match_by == "dest_task" else f"task_synth_other_{match_by}",
+                    "runId": stop_successor.DEST_RUN,
+                    "workerState": "failed" if match_by == "worktree" else "succeeded",
+                    "dispatchStatus": "failed" if match_by == "worktree" else "completed",
+                    "terminalState": "active",
+                    "agentTerminalHandle": orca.handle if match_by == "handle" else f"term_synth_other_{match_by}",
+                    "resource": {"worktreeId": orca.worktree if match_by == "worktree" else f"wt_synth_other_{match_by}"},
+                }
+                orca.others.append(row)
+                if match_by == "dest_task":
+                    def _with_dest_task(argv, _orca=orca, _dt=dest_task, **kwargs):
+                        res = _orca(argv, **kwargs)
+                        if stop_successor._verb(argv) == "worker-show" and "--full" in argv:
+                            doc = json.loads(res.stdout)
+                            doc["result"]["taskId"] = _dt
+                            return stop_successor._ok(doc["result"])
+                        return res
+                    code, rows, _ = self._invoke("stop", self.NODE, "--reason", "operator stop synth", runner=_with_dest_task)
+                else:
+                    code, rows, _ = self._stop(orca)
+                self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+
+    def test_ended_same_task_row_with_unreleased_or_live_terminal_variants_blocks(self) -> None:
+        cases = (
+            (
+                "retained_with_terminal",
+                {
+                    "terminalState": "retained",
+                    "agentTerminalHandle": "term_synth_retained",
+                    "resource": {"worktreeId": "wt_synth_retained"},
+                },
+            ),
+            (
+                "null_state_with_handle",
+                {
+                    "terminalState": None,
+                    "agentTerminalHandle": "term_synth_only_handle",
+                    "resource": {},
+                },
+            ),
+            (
+                "null_state_with_worktree",
+                {
+                    "terminalState": None,
+                    "resource": {"worktreeId": "wt_synth_only_wt"},
+                },
+            ),
+            (
+                "active_without_identity",
+                {
+                    "terminalState": "active",
+                    "resource": {},
+                },
+            ),
+            (
+                "live_liveness_without_identity",
+                {
+                    "terminalState": None,
+                    "liveness": "live",
+                    "resource": {},
+                },
+            ),
+            (
+                "waiting_on_human",
+                {
+                    "terminalState": "reclaimable",
+                    "waitingOnHuman": True,
+                    "agentTerminalHandle": "term_synth_woh",
+                    "resource": {"worktreeId": "wt_synth_woh"},
+                },
+            ),
+        )
+        for label, extra in cases:
+            self.tearDown()
+            self.setUp()
+            with self.subTest(case=label):
+                orca = self._open_remote()
+                orca.others.append({
+                    "dispatchId": f"ctx_synth_var_{label}",
+                    "taskId": orca.task,
+                    "runId": stop_successor.DEST_RUN,
+                    "workerState": "succeeded",
+                    "dispatchStatus": "completed",
+                    **extra,
+                })
+                code, rows, _ = self._stop(orca)
+                self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+
+    def test_ended_same_task_row_with_no_live_terminal_skips(self) -> None:
+        cases = (
+            ("reclaimable", {"terminalState": "reclaimable"}),
+            ("closed", {"terminalState": "closed"}),
+            ("exited_liveness", {"terminalState": "retained", "liveness": "exited"}),
+        )
+        for label, extra in cases:
+            self.tearDown()
+            self.setUp()
+            with self.subTest(case=label):
+                orca = self._open_remote()
+                orca.others.append({
+                    "dispatchId": f"ctx_synth_nolive_{label}",
+                    "taskId": orca.task,
+                    "runId": stop_successor.DEST_RUN,
+                    "workerState": "succeeded",
+                    "dispatchStatus": "completed",
+                    "agentTerminalHandle": f"term_synth_nolive_{label}",
+                    "resource": {"worktreeId": f"wt_synth_nolive_{label}"},
+                    **extra,
+                })
+                code, rows, err = self._stop(orca)
+                self.assertEqual(
+                    (code, rows[0]),
+                    (0, {"stopped": True, "released": True, "node": self.NODE,
+                         "dispatch_id": self.REMOTE_DID, "reason": "operator_stopped"}),
+                    err,
+                )
+                self._assert_confirmed_release()
+
 
 if __name__ == "__main__":
     unittest.main()

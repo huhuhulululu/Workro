@@ -951,6 +951,7 @@ def _read_orca_worker_stopped(
 _TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
 _TERMINAL_WORKER_ROW_STATES: FrozenSet[str] = frozenset({"succeeded", "failed", "stopped"})
 _TERMINAL_DISPATCH_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "stopped"})
+_NO_LIVE_TERMINAL_STATES: FrozenSet[str] = frozenset({"released", "reclaimable", "closed"})
 _RELEASED_TERMINAL_STATE = "released"
 _WORKER_LIST_READS = 2
 
@@ -1026,6 +1027,27 @@ def _is_ended_worker_row(row: Mapping[str, Any]) -> bool:
         and _is_canonical_str(dispatch_status)
         and dispatch_status.lower() in _TERMINAL_DISPATCH_STATUSES
     )
+
+
+def _row_has_no_live_terminal(
+    row: Mapping[str, Any],
+    handles: Sequence[str],
+    worktree: Optional[str],
+) -> bool:
+    """Return True when an ended matching worker-list row has no live terminal attached."""
+    if row.get("waitingOnHuman") is True:
+        return False
+    terminal_state = row.get("terminalState")
+    norm_terminal = terminal_state.lower() if _is_canonical_str(terminal_state) else None
+    if norm_terminal in _NO_LIVE_TERMINAL_STATES:
+        return True
+    liveness = row.get("liveness")
+    norm_liveness = liveness.lower() if _is_canonical_str(liveness) else None
+    if norm_liveness == "exited":
+        return True
+    if terminal_state is not None or liveness is not None:
+        return False
+    return not handles and worktree is None
 
 
 def _task_rows(result: Any) -> Optional[List[Any]]:
@@ -1242,8 +1264,9 @@ def confirm_orca_operator_stop(
     ``(STOP_UNCONFIRMED, reason)`` when that worker-show cannot be read, ending its Orca task (G1) fails or a
     later check fails (the reason names the failed read or check), and
     ``(STOP_CONFIRMED, state)`` only when (a) the dispatch is stopped, (b) its origin task reads terminal,
-    (c) no other non-ended unreleased dispatch shares its task, terminal handle or worktree in two complete
-    worker-list reads, and (d) for remote placements its own resource is released.
+    (c) no other unreleased dispatch with a live terminal (or non-ended state) shares its task, terminal
+    handle or worktree in two complete worker-list reads, and (d) for remote placements its own resource
+    is released.
 
     Only the stop command sets ``end_task`` to end the origin task before reading its status.
     """
@@ -1359,17 +1382,18 @@ def confirm_orca_operator_stop(
     for rows in reads:
         for row in rows:
             other_dispatch = row.get("dispatchId")
-            if (
-                other_dispatch == dispatch_id
-                or row.get("terminalState") == _RELEASED_TERMINAL_STATE
-                or _is_ended_worker_row(row)
-            ):
+            if other_dispatch == dispatch_id or row.get("terminalState") == _RELEASED_TERMINAL_STATE:
                 continue
             other_task = _canon(row.get("taskId"))
             other_handles = _row_handles(row)
             other_worktree = _row_worktree_id(row)
+            ended = _is_ended_worker_row(row)
             if other_task in task_ids or handles.intersection(other_handles) or other_worktree in worktrees:
+                if ended and _row_has_no_live_terminal(row, other_handles, other_worktree):
+                    continue
                 return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
+            if ended:
+                continue
             if _canon(other_dispatch) is None or other_task is None or not other_handles or other_worktree is None:
                 return STOP_UNCONFIRMED, "orca_worker_list_identity_missing"
     if remote:
