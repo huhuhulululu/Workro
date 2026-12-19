@@ -369,6 +369,7 @@ stage="$(mktemp -d "$dest_root/.stage.XXXXXXXX")" || exit 2
 release="$dest_root/release"
 published=0
 complete=0
+previous_pointer=""
 cleanup() {
   if [ "$complete" = 0 ]; then
     if [ "$published" = 1 ]; then
@@ -377,6 +378,9 @@ cleanup() {
     if [ -d "$stage/previous" ]; then
       mv "$stage/previous" "$release" || exit 2
     fi
+  fi
+  if [ -n "$previous_pointer" ]; then
+    rm -f "$previous_pointer" 2>/dev/null
   fi
   rm -rf "$stage"
   rmdir "$dest_root/.deploy-lock"
@@ -398,16 +402,27 @@ rc=$?
 echo "deploy-main: drift rc=${rc}"
 if [ "$rc" -eq 0 ]; then
   pointer="$dest_root/state/deploy-main/last-deployed"
-  if [ -f "$pointer" ]; then
-    cp -p "$pointer" "$stage/previous-pointer" || exit 2
+  had_pointer=0
+  if [ -f "$pointer" ] && [ ! -L "$pointer" ] && [ -O "$pointer" ]; then
+    had_pointer=1
+    # 同目录硬链接保留旧游标的内容和权限，无需读取文件。
+    # 备份不可用也继续记录游标，以保留原有的部署结果。
+    backup="${pointer%/*}/${stage##*/}.previous-pointer"
+    if ln "$pointer" "$backup" 2>/dev/null; then
+      previous_pointer="$backup"
+    fi
   fi
   deploy_gate_record_last_deployed "$dest_root" "$head" || exit 2
   if ! record_deploy_root; then
-    # EXIT 清理会恢复上一版 release，同步回退游标。
-    if [ -f "$stage/previous-pointer" ]; then
-      mv -f "$stage/previous-pointer" "$pointer" || exit 2
+    # 游标回退成功后由 EXIT 恢复上一版 release。无法回退时保留配套的新版本。
+    if [ -n "$previous_pointer" ]; then
+      # 回退失败时保留备份供操作员恢复。
+      previous_pointer=""
+      mv -f "$backup" "$pointer" 2>/dev/null || complete=1
+    elif [ "$had_pointer" = 1 ]; then
+      complete=1
     else
-      rm -f "$pointer" || exit 2
+      rm -f "$pointer" 2>/dev/null || complete=1
     fi
     exit 2
   fi

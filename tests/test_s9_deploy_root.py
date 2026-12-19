@@ -212,6 +212,53 @@ class DeployRootScriptTests(unittest.TestCase):
         self.assertEqual(gate.cursor.read_bytes(), previous)
         self.assertEqual((gate.dest / "release/bin/sample").read_text(), "one")
 
+    def test_deploy_replaces_pointer_that_became_unreadable_after_gate(self):
+        gate = self.gate
+        gate.deploy()
+        (gate.src / "bin/sample").write_text("two")
+        gate.commit()
+        checker = gate.dest / "scripts/drift-check.sh"
+        checker.write_text(
+            'if [ "$#" = 0 ]; then chmod 000 "$DEST_ROOT/state/deploy-main/last-deployed" || exit 2; fi\n'
+            + checker.read_text()
+        )
+
+        result = gate.deploy()
+
+        drift = f"drift=0 {gate.env['TARGET']}\n"
+        self.assertEqual(result.stdout, f"{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(gate.cursor.read_text(), f"{gate.env['TARGET']}\n")
+        self.assertEqual(stat.S_IMODE(gate.cursor.stat().st_mode), 0o600)
+        self.assertEqual((gate.dest / "release/bin/sample").read_text(), "two")
+        self.assertEqual(self.marker.read_text(), f"{gate.dest}\n")
+
+    def test_unavailable_pointer_backup_preserves_deploy_result(self):
+        gate = self.gate
+        gate.deploy()
+        link = gate.root / "ln"
+        link.write_text("#!/bin/sh\nexit 1\n")
+        link.chmod(0o700)
+        source_sample = gate.src / "bin/sample"
+        release_sample = gate.dest / "release/bin/sample"
+        source_sample.write_text("two")
+        gate.commit()
+
+        self.assertEqual(gate.deploy().stderr, "")
+        self.assertEqual(gate.cursor.read_text(), f"{gate.env['TARGET']}\n")
+        self.assertEqual(release_sample.read_text(), "two")
+
+        self.marker.unlink()
+        self.marker.mkdir()
+        source_sample.write_text("three")
+        gate.commit()
+
+        result = gate.deploy(expected=2)
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertIn("deploy-root", result.stderr)
+        self.assertEqual(gate.cursor.read_text(), f"{gate.env['TARGET']}\n")
+        self.assertEqual(release_sample.read_text(), "three")
+
     def test_failed_marker_write_discards_a_stale_root(self):
         old = self.gate.root / "previous"
         test_engine_pin_start._write_pointer(old, "b" * 40)
