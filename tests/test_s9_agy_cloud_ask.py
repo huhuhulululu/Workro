@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import unittest
@@ -65,6 +66,9 @@ _SAFE_TOOLS = (
     "uname",
     "wc",
 )
+
+# Run argv[1] with /bin/bash as the leader of a new session (portable setsid; macOS has no setsid(1)).
+_DETACH_PY = "import os, sys; os.setsid(); os.execv('/bin/bash', ['/bin/bash', '-c', sys.argv[1]])"
 
 _SYNTH_SK = "sk" + "-synthsecret1234567890abcd"
 _SYNTH_GH = "gh" + "p_" + ("a" * 30)
@@ -140,6 +144,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         agents_text = " ".join(sorted(orca_probe.VALID_ORCA_AGENTS))
         child_wt_base = self.root_real / "child_wts"
         child_wt_base.mkdir()
+        self.launched_sessions = self.root_real / "launched_sessions.txt"
         fake_orca = self.fake_bin / "orca"
         fake_orca.write_text(
             "#!/bin/sh\n"
@@ -171,7 +176,14 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             '        *) shift ;;\n'
             "      esac\n"
             "    done\n"
-            '    /bin/bash -c "$cmd" </dev/null >/dev/null 2>&1 &\n'
+            # Real Orca runs the terminal inside its own server process, so the launched
+            # agy outlives the dispatch call. The dispatch subprocess is spawned with
+            # start_new_session=True and its whole process group is reaped when it returns
+            # (remote_dispatch._run_wait), so a plain `&` child here would be killed with it
+            # whenever the fake agy has not finished yet (slow or loaded runner). Start the
+            # launch command in its own session, and record its id for tearDown.
+            f'    "{sys.executable}" -I -B -c "{_DETACH_PY}" "$cmd" </dev/null >/dev/null 2>&1 &\n'
+            f'    printf \'%s\\n\' "$!" >> "{self.launched_sessions}"\n'
             '    printf \'{"terminal":"term-s9-1"}\\n\'\n'
             "    exit 0 ;;\n"
             '  "terminal close")\n'
@@ -216,6 +228,20 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             encoding="utf-8",
         )
         self.cap_script.chmod(0o755)
+
+    def tearDown(self) -> None:
+        # Stop any fake-terminal session still running (normally all have exited by now).
+        try:
+            ids = self.launched_sessions.read_text(encoding="utf-8").split()
+        except OSError:
+            ids = []
+        for raw in ids:
+            if raw.isdigit() and int(raw) > 1:
+                try:
+                    os.killpg(int(raw), signal.SIGKILL)
+                except OSError:
+                    pass
+        super().tearDown()
 
     def _write_fake_agy(self, body: str) -> None:
         fake_agy = self.fake_bin / "agy"
