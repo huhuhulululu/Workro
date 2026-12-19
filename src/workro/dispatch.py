@@ -1312,8 +1312,13 @@ def dispatch_node(
                               kind=kind, driver_slot=driver_slot):
                 extra["slot_holder"] = "dispatch"
 
+        cursor_config = None
+        if target_placement == cursor_cloud.PLACEMENT:
+            cursor_config = cursor_cloud._load_cursor_dispatch_config(
+                check_exec=cmd_runner is None, state_dir=ledger.state_dir,
+            )
         try:
-            if target_placement != "local" or driver_slot is not None:
+            if (target_placement != "local" or driver_slot is not None) and not (cursor_config and cursor_config.preflight_error):
                 launch_slot()
             if target_placement == "local":
                 result = exec_local.execute_local(validated, launch_slot=launch_slot, **exec_kwargs)
@@ -1349,7 +1354,7 @@ def dispatch_node(
                     if val is not None:
                         extra[key] = val
         elif target_placement != "local":
-            result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock)
+            result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
         if result.status in ("before_submit_point", "unknown_submitted"):
             diagnostic: Dict[str, Any] = {
                 "node": node_id, "lane": exec_lane, "attempt": initial_attempt, "fence": initial_fence,

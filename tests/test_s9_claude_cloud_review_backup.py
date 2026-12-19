@@ -735,6 +735,11 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 },
             ],
         }
+        key, repo_policy, cloud_lane = (self.root / name for name in ("cursor.key", "cursor-policy.json", "cursor-lanes.md"))
+        key.write_bytes(b"dummy012")
+        key.chmod(0o600)
+        repo_policy.write_text("{}\n", encoding="utf-8")
+        cloud_lane.write_text("fixture\n", encoding="utf-8")
         local_exec = {
             "repos": {self.REPO: str(self.repo_dir)},
             "repo_push_urls": {self.REPO: self.bare_remote.as_uri()},
@@ -751,6 +756,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 "base": "main",
                 "wait_timeout_s": wait_timeout_s,
                 "poll_s": poll_s,
+                "key_file": str(key), "repo_policy": str(repo_policy), "cloud_lane_file": str(cloud_lane),
             },
         }
         self.write_operator_configs(routing=routing, lanes=lanes, local_exec=local_exec)
