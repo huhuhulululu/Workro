@@ -14,6 +14,13 @@ from workro import dispatch, exec_local, host_reservations, ledger, orca_remote
 
 
 ORIGIN_RUN = "run_synth_origin"
+DEST_RUN = "run_synth_destination"
+LOCAL_ENV = "local"
+
+
+def list_run(environment: str) -> str:
+    """The run a dispatch's worker-list reads: the destination run for remote, the origin run for local."""
+    return ORIGIN_RUN if environment == LOCAL_ENV else DEST_RUN
 
 
 def synth_handle(dispatch_id: str) -> str:
@@ -49,18 +56,33 @@ class CleanOrcaStop:
                 self.dispatch_ids.append(did)
             return _ok({"dispatchId": did, "taskId": synth_task(did), "runId": ORIGIN_RUN,
                         "state": "stopped", "terminal": synth_handle(did)})
+        if verb == "worker-show" and "--full" in argv:
+            did = argv[argv.index("--dispatch") + 1]
+            return _ok(clean_destination_show(did, argv[argv.index("--environment") + 1]))
         if verb == "task-update":
             return _ok({"id": argv[argv.index("--id") + 1], "status": argv[argv.index("--status") + 1]})
         if verb == "task-list":
             return _ok([{"id": synth_task(did), "status": "failed"} for did in self.dispatch_ids])
         if verb == "worker-list":
-            return _ok({"workers": [clean_worker_row(did) for did in self.dispatch_ids]})
+            run = argv[argv.index("--run") + 1]
+            return _ok({"workers": [clean_worker_row(did, run) for did in self.dispatch_ids]})
         return None
 
 
-def clean_worker_row(dispatch_id: str) -> dict:
+def clean_destination_show(dispatch_id: str, environment: str) -> dict:
+    """The full worker-show of a stopped dispatch on the side that ran it."""
+    worktree = f"wt_synth_{dispatch_id}"
     return {
-        "dispatchId": dispatch_id, "taskId": synth_task(dispatch_id), "runId": ORIGIN_RUN,
+        "dispatchId": dispatch_id, "taskId": synth_task(dispatch_id), "runId": list_run(environment),
+        "state": "stopped", "terminal": synth_handle(dispatch_id),
+        "projection": {"resource": {"terminalState": "released", "worktreeId": worktree}},
+        "terminalResource": {"worktreeId": worktree, "releaseState": "released"},
+    }
+
+
+def clean_worker_row(dispatch_id: str, run_id: str = ORIGIN_RUN) -> dict:
+    return {
+        "dispatchId": dispatch_id, "taskId": synth_task(dispatch_id), "runId": run_id,
         "workerState": "stopped", "dispatchStatus": "failed",
         "agentTerminalHandle": synth_handle(dispatch_id), "terminalState": "released",
         "resource": {"worktreeId": f"wt_synth_{dispatch_id}"},
@@ -83,11 +105,16 @@ def clean_stop_calls(command: str, dispatch_id: str, environment: str) -> list:
     """The Orca calls the confirmed-stop check makes after the dispatch's own worker-show."""
     task = synth_task(dispatch_id)
     worker_list = [command, "orchestration", "worker-list", "--environment", environment,
-                   "--run", ORIGIN_RUN, "--json", "--full"]
+                   "--run", list_run(environment), "--json", "--full"]
+    destination_show = [] if environment == LOCAL_ENV else [
+        [command, "orchestration", "worker-show", "--environment", environment, "--dispatch", dispatch_id,
+         "--json", "--full"],
+    ]
     return [
         [command, "orchestration", "worker-show", "--dispatch", dispatch_id, "--json"],
         [command, "orchestration", "task-update", "--id", task, "--status", "failed", "--run", ORIGIN_RUN, "--json"],
         [command, "orchestration", "task-list", "--run", ORIGIN_RUN, "--json"],
+        *destination_show,
         worker_list,
         list(worker_list),
     ]
@@ -96,7 +123,7 @@ def clean_stop_calls(command: str, dispatch_id: str, environment: str) -> list:
 class ScenarioOrca:
     """A small stateful Orca: one stopped writer plus optional other dispatches, paged worker-list reads."""
 
-    def __init__(self, dispatch_id: str, *, page_size: int | None = None) -> None:
+    def __init__(self, dispatch_id: str, *, page_size: int | None = None, full_pages: bool = False) -> None:
         self.did = dispatch_id
         self.task = synth_task(dispatch_id)
         self.handle = synth_handle(dispatch_id)
@@ -111,6 +138,12 @@ class ScenarioOrca:
         self.row_handle = True
         self.others: list[dict] = []
         self.page_size = page_size
+        self.full_pages = full_pages
+        self.drop_cursor = False
+        self.row_worktree = True
+        self.show_worktree = True
+        self.show_fails = False
+        self.dest_run = DEST_RUN
         self.snapshots: dict[int, list] = {}
         self.read_index = 0
         self.calls: list[list[str]] = []
@@ -120,9 +153,9 @@ class ScenarioOrca:
 
     def own_row(self) -> dict:
         row = {
-            "dispatchId": self.did, "taskId": self.task, "runId": ORIGIN_RUN,
+            "dispatchId": self.did, "taskId": self.task, "runId": self.dest_run,
             "workerState": self.state, "dispatchStatus": "failed" if self.state == "stopped" else "dispatched",
-            "terminalState": self.process, "resource": {"worktreeId": self.worktree},
+            "terminalState": self.process, "resource": {"worktreeId": self.worktree} if self.row_worktree else {},
         }
         if self.row_handle:
             row["agentTerminalHandle"] = self.handle
@@ -131,7 +164,7 @@ class ScenarioOrca:
     def add_successor(self, *, dispatch_id: str = "ctx_synthsucc1", task_id: str = "task_synth_reply",
                       handle: str | None = None, worktree: str | None = None) -> None:
         self.others.append({
-            "dispatchId": dispatch_id, "taskId": task_id, "runId": ORIGIN_RUN,
+            "dispatchId": dispatch_id, "taskId": task_id, "runId": self.dest_run,
             "workerState": "ready", "dispatchStatus": "dispatched", "terminalState": "active",
             "agentTerminalHandle": handle if handle is not None else self.handle,
             "resource": {"worktreeId": worktree if worktree is not None else self.worktree},
@@ -148,10 +181,21 @@ class ScenarioOrca:
                 self.process = "released"
             return _ok({"dispatchId": self.did, "stopped": True})
         if verb == "worker-show":
-            result = {"dispatchId": self.did, "taskId": self.task, "runId": ORIGIN_RUN, "state": self.state}
+            if self.show_fails and "--environment" in argv:
+                return exec_local.CommandResult(1, "", "show unavailable")
+            on_destination = "--environment" in argv
+            result = {"dispatchId": self.did, "taskId": self.task,
+                      "runId": self.dest_run if on_destination else ORIGIN_RUN, "state": self.state}
             if self.show_terminal:
                 result["terminal"] = self.handle
-            if "--environment" in argv:
+            if "--full" in argv:
+                resource = {"terminalState": self.process}
+                if self.show_worktree:
+                    resource["worktreeId"] = self.worktree
+                    result["terminalResource"] = {"worktreeId": self.worktree}
+                result["projection"] = {"resource": resource}
+                return _ok(result)
+            if on_destination:
                 if self.state == "stopped":
                     result.update(stage="process_stopped", liveness="exited", waitingOnHuman="unknown")
                 else:
@@ -169,6 +213,8 @@ class ScenarioOrca:
         if verb == "task-list":
             return _ok([{"id": tid, "status": status} for tid, status in self.tasks.items()])
         if verb == "worker-list":
+            if argv[argv.index("--run") + 1] != self.dest_run:
+                return exec_local.CommandResult(1, json.dumps({"ok": False, "error": {"code": "run_not_found"}}), "")
             cursor = argv[argv.index("--cursor") + 1] if "--cursor" in argv else None
             if cursor is None:
                 self.read_index += 1
@@ -181,8 +227,13 @@ class ScenarioOrca:
             size = self.page_size or len(rows) or 1
             page = rows[offset:offset + size]
             result = {"workers": page}
-            if offset + size < len(rows):
-                result["nextCursor"] = f"cur_{read}_{offset + size}"
+            more = offset + size < len(rows)
+            nxt = f"cur_{read}_{offset + size}" if more and not self.drop_cursor else None
+            if self.full_pages:
+                # The --full shape: the cursor sits in result.page, next to hasMore.
+                result["page"] = {"hasMore": more, "nextCursor": nxt}
+            elif nxt is not None:
+                result["nextCursor"] = nxt
             if self.on_list_page is not None:
                 self.on_list_page(self, read, offset)
             return _ok(result)
@@ -389,6 +440,92 @@ class StopSuccessorTests(unittest.TestCase):
 
         code, rows, _ = self._invoke("stop", self.NODE, "--reason", "operator stop synth", runner=_broken_second_page)
         self._assert_unconfirmed(code, rows, "orca_worker_list_failed")
+
+    # ---- Review findings of the earlier attempt ----
+
+    def _add_paged_successor(self, orca: ScenarioOrca) -> None:
+        # Page 1 holds only the stopped writer; the next page holds a live dispatch of another task that
+        # shares its terminal handle and worktree.
+        orca.page_size = 1
+        orca.add_successor(dispatch_id="ctx_synthpaged1", task_id="task_synth_paged")
+
+    def test_full_page_shape_cursor_is_followed(self) -> None:
+        orca = self._open_remote()
+        orca.full_pages = True
+        self._add_paged_successor(orca)
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+        cursors = [argv[-1] for argv in orca.calls if _verb(argv) == "worker-list" and "--cursor" in argv]
+        self.assertEqual(cursors[:1], ["cur_1_1"])
+
+    def test_full_page_shape_verify_stopped_keeps_seat(self) -> None:
+        orca = self._open_remote()
+        orca.full_pages = True
+        orca.state = "stopped"
+        orca.process = "released"
+        orca.tasks[orca.task] = "failed"
+        self._add_paged_successor(orca)
+        before = self._ledger_bytes()
+        code, rows, _ = self._release(orca)
+        self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+        self.assertEqual(self._ledger_bytes(), before)
+        self.assertEqual(self._seats(), 1)
+
+    def test_has_more_without_cursor_is_a_failed_read(self) -> None:
+        orca = self._open_remote()
+        orca.full_pages = True
+        orca.drop_cursor = True
+        self._add_paged_successor(orca)
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_failed")
+
+    def test_remote_lists_the_destination_run(self) -> None:
+        orca = self._open_remote()
+        self.assertNotEqual(orca.dest_run, ORIGIN_RUN)
+        code, rows, err = self._stop(orca)
+        self.assertEqual(code, 0, (rows, err))
+        self._assert_confirmed_release()
+        runs = {argv[argv.index("--run") + 1] for argv in orca.calls if _verb(argv) == "worker-list"}
+        self.assertEqual(runs, {DEST_RUN})
+        task_runs = {argv[argv.index("--run") + 1] for argv in orca.calls if _verb(argv) in ("task-update", "task-list")}
+        self.assertEqual(task_runs, {ORIGIN_RUN})
+
+    def test_missing_destination_run_keeps_writer_unconfirmed(self) -> None:
+        orca = self._open_remote()
+        real_call = orca.__call__
+
+        def _no_run(argv, **kwargs):
+            res = real_call(argv, **kwargs)
+            if _verb(argv) == "worker-show" and "--full" in argv:
+                doc = json.loads(res.stdout)
+                doc["result"].pop("runId")
+                return exec_local.CommandResult(0, json.dumps(doc), "")
+            return res
+
+        code, rows, _ = self._invoke("stop", self.NODE, "--reason", "operator stop synth", runner=_no_run)
+        self._assert_unconfirmed(code, rows, "orca_destination_run_id_missing")
+        self.assertFalse(any(_verb(argv) == "worker-list" for argv in orca.calls))
+
+    def test_missing_worktree_keeps_writer_unconfirmed(self) -> None:
+        orca = self._open_remote()
+        orca.row_worktree = False
+        orca.show_worktree = False
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worktree_id_missing")
+
+    def test_worktree_from_show_blocks_other_dispatch_in_same_worktree(self) -> None:
+        orca = self._open_remote()
+        orca.row_worktree = False
+        orca.add_successor(dispatch_id="ctx_synthwt1", task_id="task_synth_wt", handle="term_synth_wt")
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+
+    def test_unreadable_worker_show_after_stop_writes_named_reason(self) -> None:
+        orca = self._open_remote()
+        orca.show_fails = True
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_show_failed")
+        self.assertFalse(any(_verb(argv) in ("task-update", "worker-list") for argv in orca.calls))
 
 
 if __name__ == "__main__":

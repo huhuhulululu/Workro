@@ -1069,7 +1069,8 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
             ledger, fresh, ctx, node_inflight, reason_text, runner=runner, config_dir=config_dir, stop_detail=stop_detail,
         )
         if rel_code != 0 and stop_detail.get("reason"):
-            # The dispatch shows stopped but the stop is not confirmed: keep the writer and its seat held.
+            # worker-stop ran but the stop is not confirmed (a read failed or a check did not pass):
+            # record writer_unconfirmed with the named reason and keep the writer and its seat held.
             ledger.append({
                 **stop_detail["fields"], "type": "receipt", "state": "writer_unconfirmed", "status": "failed",
                 "reason": stop_detail["reason"], "exit_code": 1, "timestamp": datetime.now(timezone.utc).timestamp(),
