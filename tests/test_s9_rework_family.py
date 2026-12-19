@@ -40,16 +40,35 @@ class ReworkFamilyTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.cli_log = self.tmp / "route-calls.jsonl"
         self.peer_patch = self.tmp / "peer-rating-patch.json"
         self.peer_caps = self.tmp / "peer-lane-caps.json"
+        self.rewrite_tier_config = self.tmp / "rewrite-tier-config.json"
         _write_exec(self.driver.with_name("workro"), f'''#!{sys.executable}
 import json, subprocess, sys
 from pathlib import Path
+from workro import ledger
 
 args = sys.argv[1:]
 patch_path = Path({str(self.peer_patch)!r})
 caps_path = Path({str(self.peer_caps)!r})
 routing = Path({str(self.cfg_dir / "routing.json")!r})
 limits = Path({str(self.cfg_dir / "limits.json")!r})
+rewrite_tier = Path({str(self.rewrite_tier_config)!r})
 peer_route = {EXCLUDE!r} in args and len(args) > 2 and args[2] == "route"
+if args[2:4] == ["route", "r-impl"] and (peer_route or "--codex-rewrite" in args) and rewrite_tier.exists():
+    change = json.loads(rewrite_tier.read_text())
+    doc = json.loads(routing.read_text())
+    doc.pop("state_machine_paths", None)
+    if change["paths"]:
+        doc["state_machine_paths"] = change["paths"]
+    routing.write_text(json.dumps(doc))
+    if change["legacy"]:
+        history = ledger.Ledger(args[1])
+        with history.exclusive_lock():
+            events = history.read_events()
+            for event in events:
+                if event["type"] == "route" and event["node"] == "r-impl":
+                    event.pop("state", None)
+            Path(history.path).write_text("".join(json.dumps(event) + "\\n" for event in events))
+    rewrite_tier.unlink()
 patched = {EXCLUDE!r} in args and patch_path.exists()
 capped = None
 if peer_route and caps_path.exists():
@@ -88,7 +107,7 @@ raise SystemExit(process.returncode)
     def patch_peer_ratings(self, updates):
         write_json(self.peer_patch, updates)
 
-    def configure_family(self, *, writer="anthropic", codex=False, google=True, xai_below=False,
+    def configure_family(self, *, writer="anthropic", codex=False, google=True, xai_below=False, xai_weekly=85,
                          decisions=("block", "approve")):
         """Synthetic writers: the round-1 writer, optional codex, google peer and below-tier xai lanes."""
         self._configure_rework(blocks=1)
@@ -117,7 +136,7 @@ raise SystemExit(process.returncode)
             routing["groups"]["xai"], routing["group_members"]["xai"] = ["xai"], ["acct-b1"]
             lanes["lanes"].append(dict(audit, id="grok-writer", agent="grok", account_lane="grok", priority=0))
             with self.cap_script.open("a") as capacity:
-                capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
+                capacity.write(f"printf 'grok     acct-b1   7 days {xai_weekly}%%                 可用     -                 实测/grok\\n'\n")
         routing["ratings"] = ratings
         write_json(routing_path, routing)
         write_json(lanes_path, lanes)
@@ -174,6 +193,44 @@ raise SystemExit(process.returncode)
         peer_route = self._writer_events("route")[-1]
         self.assertEqual((peer_route["step"], peer_route["family"]), ("peer", "google"))
         self.assertNotIn("xai", [family for _, family, _ in self.writers()])
+
+    def test_b2_rewrite_enforces_the_higher_of_original_and_current_tier(self):
+        cases = (
+            ("recorded L, current S", ["note.txt"], [], False, 20),
+            ("no record, current S", ["note.txt"], [], True, 0),
+            ("no record, current L", [], ["note.txt"], True, 20),
+            ("recorded S, current L", [], ["note.txt"], False, 20),
+        )
+        for index, (name, original_paths, rewrite_paths, legacy, expected_rc) in enumerate(cases):
+            with self.subTest(name=name):
+                if index:
+                    self.setUp()
+                self.configure_family(google=False, xai_below=True, xai_weekly=15)
+                routing_path, lanes_path = self.cfg_dir / "routing.json", self.cfg_dir / "lanes.json"
+                routing, lanes = read_json(routing_path), read_json(lanes_path)
+                if original_paths:
+                    routing["state_machine_paths"] = original_paths
+                # The lower-tier writer uses the remote dispatch stub if the current tier permits it.
+                writer_lane = next(lane for lane in lanes["lanes"] if lane["id"] == "rejected-writer")
+                grok_index = next(i for i, lane in enumerate(lanes["lanes"]) if lane["id"] == "grok-writer")
+                lanes["lanes"][grok_index] = dict(writer_lane, id="grok-writer", agent="grok", account_lane="grok")
+                write_json(routing_path, routing)
+                write_json(lanes_path, lanes)
+                write_json(self.rewrite_tier_config, {"paths": rewrite_paths, "legacy": legacy})
+
+                proc = self._run_rework(None, "--est-lines", "42")
+                self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+                original_route = self._writer_events("route")[0]
+                expected_state = None if legacy else f"writer_min_tier:{'L' if original_paths else 'S'}"
+                self.assertEqual(original_route.get("state"), expected_state)
+                if expected_rc == 0:
+                    self.assertEqual(self.submits(), [(1, "anthropic"), (2, "xai")])
+                else:
+                    self.assertEqual(self.submits(), [(1, "anthropic")])
+                    self.assertIn("needs_human", proc.stderr)
+                    self.assertIn("round 2 rewrite excluding writer family anthropic", proc.stderr)
+                    refusals = json.loads(self.route_calls("r-impl")[-1]["body"])["excluded"]
+                    self.assertIn({"cand": f"grok-writer/{GROK}", "reason": "below_min_tier"}, refusals)
 
     def test_w3_openai_writer_goes_straight_to_peer(self):
         self.configure_family(writer="openai")

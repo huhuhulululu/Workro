@@ -12,6 +12,7 @@ _PLACEMENT_AT_STOP = "stronger_writer_placement"
 _REROUTE_REASON = "implement_placement_changed"
 EXCLUDE_WRITER_FAMILY = "--exclude-writer-family"
 _WRITER_FIELDS = ("family", "model", "effort")
+_WRITER_MIN_TIER_PREFIX = "writer_min_tier:"
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
@@ -131,6 +132,28 @@ def peer_route_fields(events, node, result, exclusions):
         return {}
     return {"step": "peer", "rejected_writer": rejected,
             "chosen_writer": {field: result[field] for field in _WRITER_FIELDS}}
+
+
+def round_one_route_fields(min_tier):
+    # The existing route state field records the floor, independently of the chosen model's tier.
+    return {"state": _WRITER_MIN_TIER_PREFIX + min_tier}
+
+
+def round_one_min_tier(events, node):
+    """Keep the strictest minimum recorded on a successful route in round one."""
+    tiers = []
+    for event in events:
+        if event.get("node") != node:
+            continue
+        if event.get("type") == "reject" and event.get("reason") == "review_rework":
+            break
+        if event.get("type") == "route" and event.get("reason") == "routed":
+            state = event.get("state")
+            if isinstance(state, str) and state.startswith(_WRITER_MIN_TIER_PREFIX):
+                tier = state[len(_WRITER_MIN_TIER_PREFIX):]
+                if tier in route.COMPLEXITY_ORDER:
+                    tiers.append(tier)
+    return max(tiers, key=route.COMPLEXITY_ORDER.__getitem__, default=None)
 
 
 def review_route_step(events, writer, node):
