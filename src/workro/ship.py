@@ -53,6 +53,13 @@ class Refused(Exception):
         self.detail = detail
 
 
+class GateFailed(Refused):
+    """The hosted gate run completed without success (red or cancelled)."""
+
+    def __init__(self):
+        super().__init__("gate_failed")
+
+
 class CommandFailed(Refused):
     """The subprocess returned a nonzero exit status."""
 
@@ -430,7 +437,8 @@ class Hosted:
         if run["status"] != "completed":
             require(run["status"] in ("queued", "in_progress", "waiting", "pending", "requested"), "gate_failed")
             return False
-        require(run["conclusion"] == "success", "gate_failed")
+        if run["conclusion"] != "success":
+            raise GateFailed()
         return True
 
     def check_tree(self, run_id, expected):
@@ -565,6 +573,7 @@ class Journal:
         self.task = task
         self.hosted = hosted
         self.record = read_json(self.path, "invalid_ship_state") if os.path.lexists(self.path) else None
+        self.rebound = False
 
     def save(self, **values):
         next_record = {**(self.record or {}), **values}
@@ -572,10 +581,34 @@ class Journal:
         self.record = next_record
 
     def pin(self, binding):
+        if self.rebound:
+            # Persist the fresh record only once the retry passes its prechecks.
+            fresh, self.record, self.rebound = self.record, None, False
+            self.save(**fresh)
+            return
         if self.record is None:
             self.save(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
             return
         self.match(binding)
+
+    def stale(self, main):
+        """Whether a retry must discard this attempt's gate and bind to the current main.
+
+        Only attempts whose outcome is known qualify: the binding names another main
+        (its gate can never be used), or its gate run completed red or cancelled. An
+        ambiguous dispatch and the merging and complete phases keep their recorded main.
+        """
+        if self.phase() not in ("new", "gating", "commenting", "commented"):
+            return False
+        return GateBinding.parse(self.record).main != main or self.record.get("outcome") == "gate_failed"
+
+    def rebind(self, binding):
+        previous = GateBinding.parse(self.record)
+        require((previous.repo, previous.pr) == (binding.repo, binding.pr), "pr_mismatch")
+        require(previous.heads == binding.heads, "heads_mismatch")
+        # A new dispatch ID gives the new gate its own run claim and comment marker.
+        self.record = dict(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
+        self.rebound = True
 
     def match(self, binding):
         previous = GateBinding.parse(self.record)
@@ -712,14 +745,18 @@ def prepare(hosted, journal, engine, scratch, main, tasks):
     phase = journal.phase()
     recovering = phase in ("merging", "complete")
     basis = GateBinding.parse(journal.record).main if recovering else main
+    stale = False
     if not recovering:
         if journal.record:
-            require(GateBinding.parse(journal.record).main == main, "main_moved")
+            stale = journal.stale(main)
+            require(stale or GateBinding.parse(journal.record).main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks)
     lines = validate_tasks(hosted.repo, snapshot, tasks)
     binding = binding_for(hosted, snapshot, basis, tasks, lines)
-    if journal.record:
+    if stale:
+        journal.rebind(binding)
+    elif journal.record:
         journal.match(binding)
     if not recovering:
         require(hosted.main_sha() == main, "main_moved")
@@ -784,7 +821,13 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     merge_precheck(hosted, snapshot, binding, task)
     journal.pin(binding)
     run_id = journal.ensure_run(binding)
-    check_gate(hosted, binding, run_id, deadline, interval)
+    try:
+        check_gate(hosted, binding, run_id, deadline, interval)
+    except GateFailed:
+        # Record the known outcome so a retry dispatches a new gate instead of
+        # rereading this run (a hosted rerun has run_attempt 2 and is never accepted).
+        journal.save(outcome="gate_failed")
+        raise
     durations = wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if journal.record["phase"] != "commented":
         journal.comment(decision)
