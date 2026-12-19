@@ -2932,7 +2932,8 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:remote_dispatch_exec_failed"))
             return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason="remote_dispatch_exec_failed")
         term, br, parse_err = _parse_dispatch_stdout(stdout)
-        if br and br != expected_branch:
+        branch_mismatch = br is not None and br != expected_branch
+        if branch_mismatch:
             parse_err = "invalid_remote_branch"
         unk = (
             f"remote_dispatch_{run_err or 'error'}" if rc is None
@@ -2956,7 +2957,13 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 unk = f"{unk}:{ref_error or 'remote_ref_exists'}"
         if unk or not term or not br:
             uncertain = dataclasses.replace(dispatch, branch=expected_branch)
-            ledger.append_many([_event(uncertain, placement, ts, "submit", state="submitted", status="submitted", sample_ref=term), _event(uncertain, placement, ts, "unknown_submitted", state="unknown_submitted", status="needs_you", reason=unk, sample_ref=term, exit_code=rc)])
+            # SSH can drop after the terminal is printed but before the branch arrives.
+            ledger.append_many([
+                _event(uncertain, placement, ts, "submit", state="submitted", status="submitted",
+                       sample_ref=term, reason=binding if term and not branch_mismatch else None),
+                _event(uncertain, placement, ts, "unknown_submitted", state="unknown_submitted",
+                       status="needs_you", reason=unk, sample_ref=term, exit_code=rc),
+            ])
             return exec_local._result_from_dispatch(uncertain, status="unknown_submitted", submitted=None, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
         ledger.append(_event(sub := dataclasses.replace(dispatch, branch=br), placement, ts, "submit", state="submitted", status="submitted", sample_ref=term, branch=br, exit_code=0, reason=binding, local_load_before=before_load))
         return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=term, spec_file=spec_file, submit_point=SUBMIT_POINT, exit_code=0)
