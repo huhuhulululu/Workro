@@ -3804,7 +3804,7 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(
                     show_calls,
                     [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", did1, "--json"],
-                     *clean_stop_calls("orca", did1, "local")],
+                     *clean_stop_calls("orca", did1, "local", end_task=False)],
                 )
 
                 events = Ledger(self.state).read_events()
@@ -3950,7 +3950,7 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
         code, rows, err = self.invoke("release", "remote-1", "--reason", "stopped remote", "--verify-stopped", runner=remote_runner)
         self.assertEqual(code, 0, (rows, err))
         self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", did, "--json"],
-                                      *clean_stop_calls("orca", did, "remote-a-env")])
+                                      *clean_stop_calls("orca", did, "remote-a-env", end_task=False)])
         events = Ledger(self.state).read_events()
         sub_ev = next(ev for ev in events if ev.get("type") == "submit" and ev.get("node") == "remote-1")
         post_sub = [ev for ev in events[events.index(sub_ev) + 1:] if ev.get("node") == "remote-1"]

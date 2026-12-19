@@ -950,7 +950,6 @@ def _read_orca_worker_stopped(
 
 _TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
 _RELEASED_TERMINAL_STATE = "released"
-_MAX_WORKER_LIST_PAGES = 64
 _WORKER_LIST_READS = 2
 
 STOP_CONFIRMED = "confirmed"
@@ -1145,7 +1144,7 @@ def _read_worker_list(
     rows: List[Mapping[str, Any]] = []
     cursor: Optional[str] = None
     seen_cursors: set = set()
-    for _ in range(_MAX_WORKER_LIST_PAGES):
+    while True:
         try:
             argv = _stop_check_worker_list_argv(command, environment, run_id, cursor=cursor)
         except ValueError:
@@ -1167,12 +1166,12 @@ def _read_worker_list(
             return None
         seen_cursors.add(nxt)
         cursor = nxt
-    return None
 
 
-_UNREADABLE_SHOW_DETAILS: Dict[str, str] = {
+_UNCONFIRMED_SHOW_REASONS: Dict[str, str] = {
     "worker_status_unreadable": "orca_worker_show_failed",
     "worker_status_dispatch_id_mismatch": "orca_worker_show_dispatch_mismatch",
+    "worker_status_unverified": "orca_worker_show_unverified",
 }
 
 
@@ -1218,6 +1217,7 @@ def _shown_resource_states(result: Mapping[str, Any]) -> List[Any]:
 def confirm_orca_operator_stop(
     submit_event: Mapping[str, Any],
     *,
+    end_task: bool = False,
     resolved_placement: Optional[str] = None,
     runner: Optional[RunnerFn] = None,
     config_dir: Optional[Union[str, Path]] = None,
@@ -1230,15 +1230,16 @@ def confirm_orca_operator_stop(
     ``(STOP_CONFIRMED, state)`` only when (a) the dispatch is stopped, (b) its origin task reads terminal,
     (c) no other unreleased dispatch shares its task, terminal handle or worktree in two complete
     worker-list reads, and (d) for remote placements its own resource is released.
+
+    Only the stop command sets ``end_task`` to end the origin task before reading its status.
     """
     active_runner = runner or default_runner
     stopped, detail, shown = _read_orca_worker_stopped(
         submit_event, resolved_placement=resolved_placement, runner=active_runner, config_dir=config_dir,
     )
     if not stopped:
-        if detail in _UNREADABLE_SHOW_DETAILS:
-            # worker-show itself could not be read: the stop is unconfirmed, and says which read failed.
-            return STOP_UNCONFIRMED, _UNREADABLE_SHOW_DETAILS[detail]
+        if detail in _UNCONFIRMED_SHOW_REASONS:
+            return STOP_UNCONFIRMED, _UNCONFIRMED_SHOW_REASONS[detail]
         return STOP_WORKER_LIVE, detail
     dispatch_id = submit_event.get("sample_ref")
     command, environment, remote, timeout_s = _orca_stop_target(
@@ -1247,8 +1248,11 @@ def confirm_orca_operator_stop(
     if command is None or environment is None or not isinstance(dispatch_id, str):
         return STOP_UNCONFIRMED, "orca_stop_target_unresolved"
 
-    # G1: end the dispatch's Orca task on the originating side, with the caller's environment unchanged.
+    # These calls target the originating runtime. Keep the caller's session identity and remove
+    # the paired-runtime selectors that Orca uses when argv omits --environment.
     caller_env = dict(os.environ)
+    caller_env.pop("ORCA_ENVIRONMENT", None)
+    caller_env.pop("ORCA_PAIRING_CODE", None)
     try:
         show_argv = _stop_check_origin_worker_show_argv(command, dispatch_id)
     except ValueError:
@@ -1264,10 +1268,18 @@ def confirm_orca_operator_stop(
         return STOP_UNCONFIRMED, "orca_origin_task_id_missing"
     if not _is_valid_orca_id(run_id):
         return STOP_UNCONFIRMED, "orca_origin_run_id_missing"
-    update_argv = _stop_check_task_update_argv(command, task_id, run_id, status="failed")
-    if _orca_json_call(active_runner, update_argv, env=caller_env, timeout_s=timeout_s) is None:
-        return STOP_UNCONFIRMED, "orca_task_update_failed"
-    list_doc = _orca_json_call(active_runner, _stop_check_task_list_argv(command, run_id), env=caller_env, timeout_s=timeout_s)
+    if end_task:
+        try:
+            update_argv = _stop_check_task_update_argv(command, task_id, run_id, status="failed")
+        except ValueError:
+            return STOP_UNCONFIRMED, "orca_task_update_failed"
+        if _orca_json_call(active_runner, update_argv, env=caller_env, timeout_s=timeout_s) is None:
+            return STOP_UNCONFIRMED, "orca_task_update_failed"
+    try:
+        list_argv = _stop_check_task_list_argv(command, run_id)
+    except ValueError:
+        return STOP_UNCONFIRMED, "orca_task_list_failed"
+    list_doc = _orca_json_call(active_runner, list_argv, env=caller_env, timeout_s=timeout_s)
     task_rows = _task_rows(list_doc.get("result")) if list_doc is not None else None
     if task_rows is None:
         return STOP_UNCONFIRMED, "orca_task_list_failed"
@@ -1331,14 +1343,16 @@ def confirm_orca_operator_stop(
         return STOP_UNCONFIRMED, "orca_worktree_id_missing"
     for rows in reads:
         for row in rows:
-            if row.get("dispatchId") == dispatch_id or row.get("terminalState") == _RELEASED_TERMINAL_STATE:
+            other_dispatch = row.get("dispatchId")
+            if other_dispatch == dispatch_id or row.get("terminalState") == _RELEASED_TERMINAL_STATE:
                 continue
-            if (
-                row.get("taskId") in task_ids
-                or any(h in handles for h in _row_handles(row))
-                or (_row_worktree_id(row) is not None and _row_worktree_id(row) in worktrees)
-            ):
+            other_task = _canon(row.get("taskId"))
+            other_handles = _row_handles(row)
+            other_worktree = _row_worktree_id(row)
+            if other_task in task_ids or handles.intersection(other_handles) or other_worktree in worktrees:
                 return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
+            if _canon(other_dispatch) is None or other_task is None or not other_handles or other_worktree is None:
+                return STOP_UNCONFIRMED, "orca_worker_list_identity_missing"
     if remote:
         if not process_states:
             return STOP_UNCONFIRMED, "orca_remote_process_state_missing"

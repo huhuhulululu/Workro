@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from tests import test_s9_stop_verb as stop_verb
 from workro import dispatch, exec_local, host_reservations, ledger, orca_remote
@@ -90,18 +91,17 @@ def clean_worker_row(dispatch_id: str, run_id: str = ORIGIN_RUN) -> dict:
 
 
 def clean_stop_responses(dispatch_id: str) -> list:
-    """The clean replies, in call order, for fakes that answer from a fixed list."""
+    """The clean local release verification replies, in call order."""
     return [
         (0, {"ok": True, "result": {"dispatchId": dispatch_id, "taskId": synth_task(dispatch_id), "runId": ORIGIN_RUN,
                                     "state": "stopped", "terminal": synth_handle(dispatch_id)}}),
-        (0, {"ok": True, "result": {"id": synth_task(dispatch_id), "status": "failed"}}),
         (0, {"ok": True, "result": [{"id": synth_task(dispatch_id), "status": "failed"}]}),
         (0, {"ok": True, "result": {"workers": [clean_worker_row(dispatch_id)]}}),
         (0, {"ok": True, "result": {"workers": [clean_worker_row(dispatch_id)]}}),
     ]
 
 
-def clean_stop_calls(command: str, dispatch_id: str, environment: str) -> list:
+def clean_stop_calls(command: str, dispatch_id: str, environment: str, *, end_task: bool = True) -> list:
     """The Orca calls the confirmed-stop check makes after the dispatch's own worker-show."""
     task = synth_task(dispatch_id)
     worker_list = [command, "orchestration", "worker-list", "--environment", environment,
@@ -110,9 +110,11 @@ def clean_stop_calls(command: str, dispatch_id: str, environment: str) -> list:
         [command, "orchestration", "worker-show", "--environment", environment, "--dispatch", dispatch_id,
          "--json", "--full"],
     ]
+    task_update = [[command, "orchestration", "task-update", "--id", task,
+                    "--status", "failed", "--run", ORIGIN_RUN, "--json"]] if end_task else []
     return [
         [command, "orchestration", "worker-show", "--dispatch", dispatch_id, "--json"],
-        [command, "orchestration", "task-update", "--id", task, "--status", "failed", "--run", ORIGIN_RUN, "--json"],
+        *task_update,
         [command, "orchestration", "task-list", "--run", ORIGIN_RUN, "--json"],
         *destination_show,
         worker_list,
@@ -256,6 +258,7 @@ class StopSuccessorTests(unittest.TestCase):
     _invoke = stop_verb.StopVerbTests._invoke
     _ledger_bytes = stop_verb.StopVerbTests._ledger_bytes
     _intake_plan_claim = stop_verb.StopVerbTests._intake_plan_claim
+    _setup_open_local_submit = stop_verb.StopVerbTests._setup_open_local_submit
     _setup_open_remote_a_submit = stop_verb.StopVerbTests._setup_open_remote_a_submit
 
     def _open_remote(self) -> ScenarioOrca:
@@ -526,6 +529,91 @@ class StopSuccessorTests(unittest.TestCase):
         code, rows, _ = self._stop(orca)
         self._assert_unconfirmed(code, rows, "orca_worker_show_failed")
         self.assertFalse(any(_verb(argv) in ("task-update", "worker-list") for argv in orca.calls))
+
+    def test_unreleased_row_with_incomplete_identity_keeps_seat(self) -> None:
+        for field, value in (("resource", {}), ("taskId", None), ("agentTerminalHandle", None), ("dispatchId", None)):
+            self.tearDown()
+            self.setUp()
+            with self.subTest(field=field):
+                orca = self._open_remote()
+                orca.add_successor(task_id="task_synth_other", handle="term_synth_other", worktree="wt_synth_other")
+                orca.others[0][field] = value
+                code, rows, _ = self._stop(orca)
+                self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
+
+    def test_local_stop_origin_calls_ignore_paired_selector_and_keep_session(self) -> None:
+        node, did = stop_verb.StopVerbTests.NODE_ID, stop_verb.StopVerbTests.LOCAL_DID
+        self._setup_open_local_submit(node_id=node, dispatch_id=did)
+        orca = ScenarioOrca(did)
+        orca.dest_run = ORIGIN_RUN
+
+        def _route(argv, **kwargs):
+            env = kwargs["env"]
+            if "--environment" in argv:
+                target = argv[argv.index("--environment") + 1]
+            else:
+                self.assertEqual(env.get("ORCA_SYNTH_CALLER_SESSION"), "session-synth")
+                target = env.get("ORCA_ENVIRONMENT") or env.get("ORCA_PAIRING_CODE") or LOCAL_ENV
+            if target != LOCAL_ENV:
+                return exec_local.CommandResult(1, "", "dispatch unavailable on selected runtime")
+            return orca(argv, **kwargs)
+
+        selectors = {"ORCA_ENVIRONMENT": "paired-synth-env", "ORCA_PAIRING_CODE": "paired-synth-code"}
+        with patch.dict(os.environ, {**selectors, "ORCA_SYNTH_CALLER_SESSION": "session-synth"}):
+            code, rows, err = self._invoke("stop", node, "--reason", "operator stop synth", runner=_route)
+            self.assertEqual({name: os.environ.get(name) for name in selectors}, selectors)
+        self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"), err)
+        self.assertEqual(orca.tasks[orca.task], "failed")
+
+    def test_release_with_blocked_origin_task_is_read_only(self) -> None:
+        orca = self._open_remote()
+        orca.state = "stopped"
+        orca.process = "released"
+        before = self._ledger_bytes()
+
+        for reason in ("operator checked", "   "):
+            with self.subTest(reason=reason):
+                orca.tasks[orca.task] = "blocked"
+                code, rows, _ = self._invoke("release", self.NODE, "--reason", reason, "--verify-stopped", runner=orca)
+                self.assertEqual(orca.tasks[orca.task], "blocked")
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(self._ledger_bytes(), before)
+                self.assertEqual(self._seats(), 1)
+
+        orca.tasks[orca.task] = "failed"
+        code, rows, err = self._release(orca)
+        self.assertEqual((code, rows[0]["released"]), (0, True), err)
+        self._assert_confirmed_release()
+        self.assertNotIn("task-update", [_verb(argv) for argv in orca.calls])
+
+    def test_server_record_after_stop_writes_named_reason(self) -> None:
+        orca = self._open_remote()
+
+        def _server_record(argv, **kwargs):
+            res = orca(argv, **kwargs)
+            if _verb(argv) == "worker-show" and "--environment" in argv:
+                result = json.loads(res.stdout)["result"]
+                result["stage"] = "server_record"
+                return _ok(result)
+            return res
+
+        code, rows, _ = self._invoke("stop", self.NODE, "--reason", "operator stop synth", runner=_server_record)
+        self._assert_unconfirmed(code, rows, "orca_worker_show_unverified")
+        self.assertEqual([_verb(argv) for argv in orca.calls], ["worker-stop", "worker-show"])
+
+    def test_stop_follows_more_than_64_pages_in_both_reads(self) -> None:
+        orca = self._open_remote()
+        orca.full_pages = True
+        orca.page_size = 100
+        for index in range(6400):
+            orca.others.append({"dispatchId": f"ctx_synth_row_{index}", "terminalState": "released"})
+        code, rows, err = self._stop(orca)
+        self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"), err)
+        self._assert_confirmed_release()
+        pages = [argv for argv in orca.calls if _verb(argv) == "worker-list"]
+        self.assertEqual(len(pages), 130)
+        self.assertEqual(pages[64][-2:], ["--cursor", "cur_1_6400"])
+        self.assertEqual(pages[129][-2:], ["--cursor", "cur_2_6400"])
 
 
 if __name__ == "__main__":

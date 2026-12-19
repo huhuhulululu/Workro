@@ -231,7 +231,7 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         self._assert_released(result, "orca_worker_show")
         self.assertEqual(calls, [["orca", "orchestration", "worker-show", "--environment", "local",
                                   "--dispatch", self.DISPATCH_ID, "--json"],
-                                 *clean_stop_calls("orca", self.DISPATCH_ID, "local")])
+                                 *clean_stop_calls("orca", self.DISPATCH_ID, "local", end_task=False)])
 
 
 class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):

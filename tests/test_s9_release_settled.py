@@ -244,7 +244,7 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
                 self.assertEqual(
                     calls,
                     [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.DISPATCH_ID, "--json"],
-                     *clean_stop_calls("orca", self.DISPATCH_ID, "local")],
+                     *clean_stop_calls("orca", self.DISPATCH_ID, "local", end_task=False)],
                 )
                 self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
                 reg = json.loads(host_reservations.registry_path(self.config_dir).read_text(encoding="utf-8"))

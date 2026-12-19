@@ -896,8 +896,8 @@ def _stopped_base_fields(sub_ev, node, entry, task_id):
 def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None):
     """Release an operator-stopped attempt only after a confirmed stop.
 
-    ``stop_detail`` (stop path only) receives the unconfirmed reason and the receipt fields; the release
-    output itself keeps its fixed ``submission_live`` refusal.
+    The stop path supplies ``stop_detail`` to end the Orca task and collect the unconfirmed reason and
+    receipt fields. The release path checks the existing task status and returns ``submission_live`` on refusal.
     """
     state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
     node_id = node["id"]
@@ -933,7 +933,8 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
             return 1, {"released": False, "reason": proof}
     else:
         stop_state, stop_reason = workro_dispatch.exec_local.confirm_orca_operator_stop(
-            sub_ev, resolved_placement=placement, runner=command_runner, config_dir=config_dir,
+            sub_ev, end_task=stop_detail is not None, resolved_placement=placement, runner=command_runner,
+            config_dir=config_dir,
         )
         if stop_state != workro_dispatch.exec_local.STOP_CONFIRMED:
             if stop_detail is not None and stop_state == workro_dispatch.exec_local.STOP_UNCONFIRMED:
