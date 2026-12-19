@@ -152,6 +152,7 @@ class ScenarioOrca:
         self.envs: list[dict] = []
         self.on_task_update = None
         self.on_list_page = None
+        self.on_other_show = None
 
     def own_row(self) -> dict:
         row = {
@@ -183,6 +184,9 @@ class ScenarioOrca:
                 self.process = "released"
             return _ok({"dispatchId": self.did, "stopped": True})
         if verb == "worker-show":
+            did = argv[argv.index("--dispatch") + 1]
+            if did != self.did and self.on_other_show is not None:
+                return self.on_other_show(did, kwargs["timeout"])
             if self.show_fails and "--environment" in argv:
                 return exec_local.CommandResult(1, "", "show unavailable")
             on_destination = "--environment" in argv
@@ -242,7 +246,7 @@ class ScenarioOrca:
         raise AssertionError(f"unexpected Orca call: {argv}")
 
 
-class StopSuccessorTests(unittest.TestCase):
+class _StopSuccessorCase(unittest.TestCase):
     REPO = stop_verb.StopVerbTests.REPO
     PLAN_SHA = stop_verb.StopVerbTests.PLAN_SHA
     BASE_SHA = stop_verb.StopVerbTests.BASE_SHA
@@ -305,6 +309,8 @@ class StopSuccessorTests(unittest.TestCase):
         self.assertEqual(self._seats(), 0)
         self.assertEqual(dispatch.count_inflight_dispatches(ledger.Ledger(str(self.state_dir)).read_events()), 0)
 
+
+class StopSuccessorTests(_StopSuccessorCase):
     def test_x1_successor_under_new_task_keeps_writer_unconfirmed(self) -> None:
         orca = self._open_remote()
         orca.on_task_update = lambda o: o.add_successor()
