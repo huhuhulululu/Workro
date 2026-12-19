@@ -593,8 +593,12 @@ def _route_is_last_resort(ev):
 
 def replay_lineage(events, upstreams=None):
     """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts."""
+    from .host_reservations import replay_activity
+
+    if iter(events) is events:
+        events = list(events)
     claims, live = {}, {}
-    for ev in events:
+    for _, ev in replay_activity(events):
         nid, kind = ev.get("node"), ev.get("type")
         if kind == "claim" and not ({ev.get("state"), ev.get("status")} & {"heartbeat", "write_ahead"}):
             claims[nid] = (ev.get("attempt"), ev.get("fence"))

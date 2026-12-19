@@ -219,7 +219,7 @@ def find_bound_submit_and_receipt(
     if (require_write_ahead or sub_ev.get("node_type") == "implement" or sub_ev["placement"] == exec_local.LANE_IMPLEMENT) and not exec_local._is_valid_dispatch_id(sub_ev.get("sample_ref")): return None, None, "missing_submit"
     pending = _rename(sub_ev, node="node", attempt="attempt", lane="placement", dispatch_id="sample_ref", node_type="node_type", fence="fence", repo="repo", sha="sha")
     latest_rec = None
-    for ev in events[sub_idx + 1:]:
+    for _, ev in host_reservations.replay_activity(events, start=sub_idx + 1):
         if ev.get("node") != node_id: continue
         if ev.get("type") == "unknown_submitted" and ev.get("fence") == fence: return sub_ev, None, "unknown_submitted"
         if exec_local._is_bound_terminal_receipt(ev, pending, task_id): latest_rec = ev
@@ -1589,7 +1589,10 @@ def driver_review(state_dir, review_id, receipt, bad, repo, base, tip, *, diff_s
 
 def latest_node(events: list[dict], nid: str) -> tuple[dict, dict, bool]:
     si = _rfind(events, lambda ev: ev.get("node") == nid and ev.get("type") == "submit" and ev.get("status") == "submitted")
-    bad = any(e.get("node") == nid and (e.get("type") == "unknown_submitted" or (e.get("type") == "reject" and i > si)) for i, e in enumerate(events))
+    bad = any(
+        e.get("node") == nid and (e.get("type") == "unknown_submitted" or (e.get("type") == "reject" and i > si))
+        for i, e in host_reservations.replay_activity(events)
+    )
     rec = next((e for e in reversed(events[si + 1:] if si >= 0 else events) if e.get("node") == nid and e.get("type") == "receipt" and (e.get("status") not in ("before_submit_point", "backpressure") or _scheduler.is_needs_human_receipt(e))), {})
     return (events[si] if si >= 0 else {}), rec, bad
 

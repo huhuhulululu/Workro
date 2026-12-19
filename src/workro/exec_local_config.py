@@ -1,5 +1,6 @@
 from __future__ import annotations
 from workro.exec_local_validate import *
+from workro import host_reservations
 
 # ---------- Config Loading (WORKRO_CONFIG_DIR) ----------
 
@@ -467,11 +468,11 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
     except (LedgerError, OSError):
         return "ledger_unreadable"
 
+    if not all(isinstance(ev, Mapping) for ev in events):
+        return "ledger_unreadable"
     pending_claims: List[Dict[str, Any]] = []
     pending_submits: List[Dict[str, Any]] = []
-    for ev in events:
-        if not isinstance(ev, Mapping):
-            return "ledger_unreadable"
+    for _, ev in host_reservations.replay_activity(events):
         ev_type = ev.get("type")
         if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
             return "ledger_unreadable"

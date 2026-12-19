@@ -11,6 +11,7 @@ from threading import Event, Lock, Thread
 
 from . import slots
 from .accept_policy import parse_driver_response
+from .host_reservations import unknown_submitted_nodes
 from .ledger import LedgerError
 from .scheduler_graph import is_needs_human_receipt
 from .slots import slot_key as slot_key
@@ -294,7 +295,9 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         remote_dispatch.reconcile_released_orca_failures(history)
         evs = history.read_events()
         if any(e.get("node") == nid and e.get("type") == "release" and e.get("status") == "released" for e in evs): fail(f"{nid} was released", fmt_cmd(st_cmd, cfg_dir))
-        for bad_t in ("unknown_submitted", "dispatch_unknown", "graph_rejected"):
+        if nid in unknown_submitted_nodes(evs):
+            fail(f"{nid} is unknown_submitted in ledger", fmt_cmd(st_cmd, cfg_dir))
+        for bad_t in ("dispatch_unknown", "graph_rejected"):
             if any(e.get("node") == nid and e.get("type") == bad_t for e in evs): fail(f"{nid} is {bad_t} in ledger", fmt_cmd(st_cmd, cfg_dir))
         if remote_dispatch.has_pending_orca_release(evs, nid):
             rel_p = sh([*base, "collect", nid], env); evs = history.read_events()
