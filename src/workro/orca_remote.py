@@ -682,6 +682,58 @@ def build_worker_stop_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]
     return _dispatch_verb_argv(cfg, dispatch_id, "worker-stop", ())
 
 
+_ORCA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def is_valid_orca_id(raw: Any) -> bool:
+    """Validate an Orca task or run id read back from Orca before it goes on an argv."""
+    return isinstance(raw, str) and bool(_ORCA_ID_RE.fullmatch(raw)) and ".." not in raw
+
+
+def _require_orca_ids(**ids: Any) -> None:
+    for name, val in ids.items():
+        if not is_valid_orca_id(val):
+            raise ValueError(f"invalid {name}")
+
+
+def build_origin_worker_show_argv(command: str, dispatch_id: str) -> List[str]:
+    """``worker-show`` on the caller's side (no ``--environment``): reads the origin taskId and runId."""
+    if not _is_valid_token(dispatch_id):
+        raise ValueError("invalid dispatch_id")
+    return _assert_safe_argv([command, "orchestration", "worker-show", "--dispatch", dispatch_id, "--json"])
+
+
+def build_task_update_argv(command: str, task_id: str, run_id: str, *, status: str = "failed") -> List[str]:
+    """``task-update`` on the caller's side (no ``--environment``)."""
+    _require_orca_ids(task_id=task_id, run_id=run_id, status=status)
+    return _assert_safe_argv([
+        command, "orchestration", "task-update", "--id", task_id, "--status", status, "--run", run_id, "--json",
+    ])
+
+
+def build_task_list_argv(command: str, run_id: str) -> List[str]:
+    """``task-list`` on the caller's side (no ``--environment``)."""
+    _require_orca_ids(run_id=run_id)
+    return _assert_safe_argv([command, "orchestration", "task-list", "--run", run_id, "--json"])
+
+
+def build_worker_list_argv(command: str, environment: str, run_id: str, *, cursor: Optional[str] = None) -> List[str]:
+    """``worker-list --full`` for one run in the dispatch's environment, one page at a time."""
+    if environment == orca_probe.LOCAL_ENVIRONMENT:
+        env_val, env_err = environment, None
+    else:
+        env_val, env_err = validate_environment(environment)
+    if env_err or env_val is None:
+        raise ValueError(env_err or "invalid_orca_environment")
+    _require_orca_ids(run_id=run_id)
+    argv = [command, "orchestration", "worker-list", "--environment", env_val, "--run", run_id, "--json", "--full"]
+    if cursor is not None:
+        if not _is_valid_token(cursor):
+            raise ValueError("invalid cursor")
+        argv.extend(("--cursor", cursor))
+    return _assert_safe_argv(argv)
+
+
 def _parse_bounded_json_obj(stdout: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(stdout, str):
         return None, "invalid_orca_json"

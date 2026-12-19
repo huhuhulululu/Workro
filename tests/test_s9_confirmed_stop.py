@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
+from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
 from workro import accept, cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
 from workro.ledger import Ledger
 
@@ -226,10 +227,11 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         self._open_submit("local")
         result, calls = self._verify((0, {"ok": True, "result": {
             "dispatchId": self.DISPATCH_ID, "state": "stopped", "liveness": "exited",
-        }}))
+        }}), *clean_stop_responses(self.DISPATCH_ID))
         self._assert_released(result, "orca_worker_show")
         self.assertEqual(calls, [["orca", "orchestration", "worker-show", "--environment", "local",
-                                  "--dispatch", self.DISPATCH_ID, "--json"]])
+                                  "--dispatch", self.DISPATCH_ID, "--json"],
+                                 *clean_stop_calls("orca", self.DISPATCH_ID, "local")])
 
 
 class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):

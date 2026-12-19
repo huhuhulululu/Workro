@@ -15,6 +15,7 @@ from workro import exec_local
 from workro import exec_local_support
 from workro import host_reservations
 from workro.ledger import Ledger
+from tests.test_s9_stop_successor import CleanOrcaStop, clean_stop_calls
 
 
 class ReleaseSettledWorkerTests(unittest.TestCase):
@@ -178,10 +179,11 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
 
     def _make_worker_show_runner(self, payload: dict):
         calls = []
+        clean = CleanOrcaStop()
 
         def _runner(argv, **kwargs):
             calls.append(list(argv))
-            return exec_local.CommandResult(0, json.dumps(payload), "")
+            return clean.reply(argv) or exec_local.CommandResult(0, json.dumps(payload), "")
 
         return _runner, calls
 
@@ -241,7 +243,8 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     calls,
-                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.DISPATCH_ID, "--json"]],
+                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.DISPATCH_ID, "--json"],
+                     *clean_stop_calls("orca", self.DISPATCH_ID, "local")],
                 )
                 self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
                 reg = json.loads(host_reservations.registry_path(self.config_dir).read_text(encoding="utf-8"))

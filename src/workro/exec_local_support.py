@@ -871,35 +871,50 @@ def verify_orca_worker_stopped(
     timeout_s: float = 15.0,
 ) -> Tuple[bool, str]:
     """Return ``(True, state)`` only when Orca positively confirms the worker is stopped, dead, or settled."""
+    stopped, detail, _ = _read_orca_worker_stopped(
+        submit_event, resolved_placement=resolved_placement, runner=runner, config_dir=config_dir, timeout_s=timeout_s,
+    )
+    return stopped, detail
+
+
+def _read_orca_worker_stopped(
+    submit_event: Mapping[str, Any],
+    *,
+    resolved_placement: Optional[str] = None,
+    runner: Optional[RunnerFn] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+    timeout_s: float = 15.0,
+) -> Tuple[bool, str, Optional[Mapping[str, Any]]]:
+    """Run check (a): the dispatch's own ``worker-show``. Also return its result for the later checks."""
     dispatch_id = submit_event.get("sample_ref")
     argv = _resolve_orca_worker_show_argv(submit_event, resolved_placement=resolved_placement, config_dir=config_dir)
     if argv is None or not isinstance(dispatch_id, str):
-        return False, "worker_status_unreadable"
+        return False, "worker_status_unreadable", None
     active_runner = runner or default_runner
     try:
         res = _invoke_runner(active_runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
     except Exception:
-        return False, "worker_status_unreadable"
+        return False, "worker_status_unreadable", None
     if res.returncode != 0:
-        return False, "worker_status_unreadable"
+        return False, "worker_status_unreadable", None
     doc = _try_parse_json_obj(res.stdout)
     if doc is None or doc.get("ok") is not True:
-        return False, "worker_status_unreadable"
+        return False, "worker_status_unreadable", None
     result = doc.get("result")
     if not isinstance(result, dict):
-        return False, "worker_status_unreadable"
+        return False, "worker_status_unreadable", None
     raw_did = result.get("dispatchId")
     if raw_did is None and isinstance(result.get("dispatch"), Mapping):
         raw_did = result["dispatch"].get("id")
     if raw_did is None and isinstance(result.get("worker"), Mapping):
         raw_did = result["worker"].get("dispatchId")
     if raw_did != dispatch_id:
-        return False, "worker_status_dispatch_id_mismatch"
+        return False, "worker_status_dispatch_id_mismatch", result
     stage = result.get("stage")
     if isinstance(stage, str) and stage.strip().lower() == "server_record":
-        return False, "worker_status_unverified"
+        return False, "worker_status_unverified", result
     if result.get("waitingOnHuman") is True:
-        return False, "worker_still_live"
+        return False, "worker_still_live", result
     worker = result.get("worker") if isinstance(result.get("worker"), Mapping) else None
     raw_liveness = result.get("liveness")
     if raw_liveness is None and worker is not None:
@@ -907,7 +922,7 @@ def verify_orca_worker_stopped(
     liveness: Optional[str] = None
     if raw_liveness is not None:
         if not _is_canonical_str(raw_liveness):
-            return False, "worker_status_unreadable"
+            return False, "worker_status_unreadable", result
         liveness = raw_liveness.lower()
     raw_state = result.get("state")
     if raw_state is None and worker is not None:
@@ -916,20 +931,231 @@ def verify_orca_worker_stopped(
         if _is_canonical_str(raw_state):
             norm_state = raw_state.lower()
             if _is_settled_terminal_worker(result, worker, norm_state, liveness):
-                return True, norm_state
-        return False, "worker_still_live"
+                return True, norm_state, result
+        return False, "worker_still_live", result
     if raw_state is not None:
         if not _is_canonical_str(raw_state):
-            return False, "worker_status_unreadable"
+            return False, "worker_status_unreadable", result
         norm_state = raw_state.lower()
         if norm_state in _STOPPED_WORKER_STATES:
-            return True, norm_state
+            return True, norm_state, result
         if _is_settled_terminal_worker(result, worker, norm_state, liveness):
-            return True, norm_state
-        return False, "worker_still_live"
+            return True, norm_state, result
+        return False, "worker_still_live", result
     if liveness is not None:
-        return True, liveness
-    return False, "worker_status_unreadable"
+        return True, liveness, result
+    return False, "worker_status_unreadable", result
+
+# ---------- Confirmed operator stop (workro stop, release --verify-stopped) ----------
+
+_TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
+_RELEASED_TERMINAL_STATE = "released"
+_MAX_WORKER_LIST_PAGES = 64
+_WORKER_LIST_READS = 2
+
+STOP_CONFIRMED = "confirmed"
+STOP_WORKER_LIVE = "worker_live"
+STOP_UNCONFIRMED = "unconfirmed"
+
+
+def _orca_stop_target(
+    submit_event: Mapping[str, Any],
+    *,
+    resolved_placement: Optional[str],
+    config_dir: Optional[Union[str, Path]],
+) -> Tuple[Optional[str], Optional[str], bool, float]:
+    """Return ``(command, environment, remote, timeout_s)`` for the dispatch's Orca, or ``(None, None, ...)``."""
+    from workro import orca_remote
+
+    if orca_remote.is_orca_submit_event(submit_event):
+        orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
+        if orca_err or orca_cfg is None or not orca_cfg.enabled:
+            return None, None, True, 15.0
+        recorded_env, _ = orca_remote.parse_environment_binding(submit_event.get("reason"))
+        return orca_cfg.command, recorded_env or orca_cfg.environment, True, float(orca_cfg.timeouts.release_s)
+    if submit_event.get("placement") == "local_non_repo" or resolved_placement not in (None, "local"):
+        return None, None, False, 15.0
+    try:
+        orca_cmd = load_local_exec_config(config_dir=config_dir).orca_cmd
+    except ExecLocalError:
+        orca_cmd = (os.environ.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+    return orca_cmd, orca_probe.LOCAL_ENVIRONMENT, False, 15.0
+
+
+def _orca_json_call(runner: RunnerFn, argv: Sequence[str], *, env: Mapping[str, str], timeout_s: float) -> Optional[Dict[str, Any]]:
+    """Run one Orca call; return its parsed document only on exit 0 with ``ok`` true."""
+    try:
+        res = _invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout_s)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    doc = _try_parse_json_obj(res.stdout)
+    if doc is None or doc.get("ok") is not True:
+        return None
+    return doc
+
+
+def _canon(raw: Any) -> Optional[str]:
+    return raw if _is_canonical_str(raw) else None
+
+
+def _terminal_handle(raw: Any) -> Optional[str]:
+    if isinstance(raw, Mapping):
+        raw = raw.get("handle")
+    return _canon(raw)
+
+
+def _row_worktree_id(row: Mapping[str, Any]) -> Optional[str]:
+    resource = row.get("resource")
+    return _canon(resource.get("worktreeId")) if isinstance(resource, Mapping) else None
+
+
+def _row_handles(row: Mapping[str, Any]) -> List[str]:
+    return [h for h in (_canon(row.get("agentTerminalHandle")), _terminal_handle(row.get("terminal"))) if h is not None]
+
+
+def _task_rows(result: Any) -> Optional[List[Any]]:
+    if isinstance(result, list):
+        return result
+    if isinstance(result, Mapping) and isinstance(result.get("tasks"), list):
+        return result["tasks"]
+    return None
+
+
+def _read_worker_list(
+    runner: RunnerFn, command: str, environment: str, run_id: str, *, timeout_s: float,
+) -> Optional[List[Mapping[str, Any]]]:
+    """One complete ``worker-list`` read: every page until no next cursor, else None."""
+    from workro import orca_remote
+
+    rows: List[Mapping[str, Any]] = []
+    cursor: Optional[str] = None
+    seen_cursors: set = set()
+    for _ in range(_MAX_WORKER_LIST_PAGES):
+        try:
+            argv = orca_remote.build_worker_list_argv(command, environment, run_id, cursor=cursor)
+        except ValueError:
+            return None
+        doc = _orca_json_call(runner, argv, env=_scrubbed_worker_env(), timeout_s=timeout_s)
+        result = doc.get("result") if doc is not None else None
+        if not isinstance(result, Mapping) or not isinstance(result.get("workers"), list):
+            return None
+        if not all(isinstance(row, Mapping) for row in result["workers"]):
+            return None
+        rows.extend(result["workers"])
+        nxt = result.get("nextCursor")
+        if nxt is None or nxt == "":
+            return rows
+        if not _is_canonical_str(nxt) or nxt in seen_cursors:
+            return None
+        seen_cursors.add(nxt)
+        cursor = nxt
+    return None
+
+
+def confirm_orca_operator_stop(
+    submit_event: Mapping[str, Any],
+    *,
+    resolved_placement: Optional[str] = None,
+    runner: Optional[RunnerFn] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[str, str]:
+    """Check that an operator-stopped Orca writer is really gone.
+
+    Returns ``(STOP_WORKER_LIVE, detail)`` when the dispatch's own worker-show does not show it stopped (a),
+    ``(STOP_UNCONFIRMED, reason)`` when ending its Orca task (G1) or a later check fails, and
+    ``(STOP_CONFIRMED, state)`` only when (a) the dispatch is stopped, (b) its origin task reads terminal,
+    (c) no other unreleased dispatch shares its task, terminal handle or worktree in two complete
+    worker-list reads, and (d) for remote placements its own resource is released.
+    """
+    from workro import orca_remote
+
+    active_runner = runner or default_runner
+    stopped, detail, shown = _read_orca_worker_stopped(
+        submit_event, resolved_placement=resolved_placement, runner=active_runner, config_dir=config_dir,
+    )
+    if not stopped:
+        return STOP_WORKER_LIVE, detail
+    dispatch_id = submit_event.get("sample_ref")
+    command, environment, remote, timeout_s = _orca_stop_target(
+        submit_event, resolved_placement=resolved_placement, config_dir=config_dir,
+    )
+    if command is None or environment is None or not isinstance(dispatch_id, str):
+        return STOP_UNCONFIRMED, "orca_stop_target_unresolved"
+
+    # G1: end the dispatch's Orca task on the originating side, with the caller's environment unchanged.
+    caller_env = dict(os.environ)
+    try:
+        show_argv = orca_remote.build_origin_worker_show_argv(command, dispatch_id)
+    except ValueError:
+        return STOP_UNCONFIRMED, "orca_origin_worker_show_failed"
+    origin_doc = _orca_json_call(active_runner, show_argv, env=caller_env, timeout_s=timeout_s)
+    origin = origin_doc.get("result") if origin_doc is not None else None
+    if not isinstance(origin, Mapping):
+        return STOP_UNCONFIRMED, "orca_origin_worker_show_failed"
+    if origin.get("dispatchId") not in (None, dispatch_id):
+        return STOP_UNCONFIRMED, "orca_origin_worker_show_failed"
+    task_id, run_id = origin.get("taskId"), origin.get("runId")
+    if not orca_remote.is_valid_orca_id(task_id):
+        return STOP_UNCONFIRMED, "orca_origin_task_id_missing"
+    if not orca_remote.is_valid_orca_id(run_id):
+        return STOP_UNCONFIRMED, "orca_origin_run_id_missing"
+    update_argv = orca_remote.build_task_update_argv(command, task_id, run_id, status="failed")
+    if _orca_json_call(active_runner, update_argv, env=caller_env, timeout_s=timeout_s) is None:
+        return STOP_UNCONFIRMED, "orca_task_update_failed"
+    list_doc = _orca_json_call(active_runner, orca_remote.build_task_list_argv(command, run_id), env=caller_env, timeout_s=timeout_s)
+    task_rows = _task_rows(list_doc.get("result")) if list_doc is not None else None
+    if task_rows is None:
+        return STOP_UNCONFIRMED, "orca_task_list_failed"
+    own_tasks = [row for row in task_rows if isinstance(row, Mapping) and row.get("id") == task_id]
+    if not own_tasks:
+        return STOP_UNCONFIRMED, "orca_task_list_missing_task"
+    for row in own_tasks:
+        status = row.get("status")
+        if not (_is_canonical_str(status) and status.lower() in _TERMINAL_TASK_STATUSES):
+            return STOP_UNCONFIRMED, "orca_task_not_terminal"
+
+    # (c) and (d): two complete worker-list reads, the second started after the first finished.
+    reads: List[List[Mapping[str, Any]]] = []
+    for _ in range(_WORKER_LIST_READS):
+        rows = _read_worker_list(active_runner, command, environment, run_id, timeout_s=timeout_s)
+        if rows is None:
+            return STOP_UNCONFIRMED, "orca_worker_list_failed"
+        reads.append(rows)
+    own_rows = [row for rows in reads for row in rows if row.get("dispatchId") == dispatch_id]
+    if len(own_rows) != len(reads) or any(sum(row.get("dispatchId") == dispatch_id for row in rows) != 1 for rows in reads):
+        return STOP_UNCONFIRMED, "orca_worker_list_missing_dispatch"
+    handles = {h for h in (_terminal_handle((shown or {}).get("terminal")), _terminal_handle(origin.get("terminal"))) if h}
+    worktrees = set()
+    for row in own_rows:
+        handles.update(_row_handles(row))
+        wt = _row_worktree_id(row)
+        if wt is not None:
+            worktrees.add(wt)
+    if not handles:
+        return STOP_UNCONFIRMED, "orca_terminal_handle_missing"
+    for rows in reads:
+        for row in rows:
+            if row.get("dispatchId") == dispatch_id or row.get("terminalState") == _RELEASED_TERMINAL_STATE:
+                continue
+            if (
+                row.get("taskId") == task_id
+                or any(h in handles for h in _row_handles(row))
+                or (_row_worktree_id(row) is not None and _row_worktree_id(row) in worktrees)
+            ):
+                return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
+    if remote:
+        states = [row.get("terminalState") for row in own_rows if row.get("terminalState") is not None]
+        projection = (shown or {}).get("projection")
+        resource = projection.get("resource") if isinstance(projection, Mapping) else None
+        if isinstance(resource, Mapping) and resource.get("terminalState") is not None:
+            states.append(resource.get("terminalState"))
+        if not states:
+            return STOP_UNCONFIRMED, "orca_remote_process_state_missing"
+        if any(state != _RELEASED_TERMINAL_STATE for state in states):
+            return STOP_UNCONFIRMED, "orca_remote_process_present"
+    return STOP_CONFIRMED, detail
 
 
 __all__ = [n for n in globals() if not n.startswith("__")]
