@@ -986,11 +986,24 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
     ):
         return refused
     bound = (node_id, attempt, fence, dispatch_id)
-    if any(
-        ev.get("type") == "worker_release" and ev.get("status") == "stopped_and_released"
-        and (ev.get("node"), ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")) == bound
+    after = [
+        ev
         for ev in fresh[unknown_idx + 1:]
-    ):
+        if (ev.get("node"), ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")) == bound
+        and ev.get("graph", task_id) == task_id
+    ]
+    worker_release = next(
+        (ev for ev in reversed(after) if ev.get("type") == "worker_release" and ev.get("status") == "stopped_and_released"),
+        None,
+    )
+    if worker_release is not None:
+        if not any(ev.get("type") == "release" and ev.get("status") == "attempt_failed" for ev in after):
+            base_fields = _stopped_base_fields(worker_release, node, state, task_id)
+            try:
+                ledger.append({**base_fields, "type": "release", "status": "attempt_failed",
+                               "reason": worker_release["reason"], "timestamp": worker_release["timestamp"]})
+            except (OSError, LedgerError):
+                return 1, {"released": False, "reason": "attempt_release_write_failed", "dispatch_id": dispatch_id}
         return 0, {"released": True, "node": node_id, "dispatch_id": dispatch_id, "reason": "operator_stopped"}
     _, unknown = workro_dispatch._resolve_inflight_entries(fresh)
     if node_id not in unknown:

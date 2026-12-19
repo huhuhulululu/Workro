@@ -1,6 +1,7 @@
 """An unknown_submitted row with a dispatch id clears its host seat after a confirmed stop."""
 from __future__ import annotations
 
+import errno
 import json
 import unittest
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from tests.test_s9_seat_hold import SeatHoldTests
 from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show
 from workro import exec_local, host_reservations, orca_remote
+from workro.ledger import Ledger
 
 _IDENTITY = (
     "node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model",
@@ -160,6 +162,39 @@ class UnknownSeatTests(SeatHoldTests):
         self.assertEqual(self.route_node(next_node)[0], 0)
         code, rows, err = self.invoke(*dispatch_next, runner=next_runner)
         self.assertEqual(code, 0, (rows, err))
+
+    def test_f3_retry_completes_interrupted_verified_release(self):
+        self._unknown_row("collect_timeout")
+        self._stop_writer()
+        start = len(self.history.read_events())
+        append_many = Ledger.append_many
+
+        def interrupt(ledger, events):
+            self.assertEqual([ev["type"] for ev in events], ["receipt", "worker_release", "release"])
+            append_many(ledger, events[:2])
+            raise OSError(errno.EFBIG, "fixture write limit")
+
+        with patch.object(Ledger, "append_many", interrupt):
+            code, rows, err = self._verify_stopped()
+        self.assertNotEqual(code, 0, (rows, err))
+        self.assertEqual([ev["type"] for ev in self._released_rows(start)], ["receipt", "worker_release"])
+
+        def no_runner(argv, **kwargs):
+            self.fail("Retry should use the durable stop proof")
+
+        retry = ("release", self.node, "--verify-stopped", "--reason", "fixture retry")
+        code, rows, err = self.invoke(*retry, runner=no_runner)
+        self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"), err)
+        written = self._released_rows(start)
+        self.assertEqual([ev["type"] for ev in written], ["receipt", "worker_release", "release"])
+        self.assertEqual(written[-1]["status"], "attempt_failed")
+        self.assertEqual(written[-1]["reason"], written[-2]["reason"])
+        for field in ("attempt", "fence", "sample_ref"):
+            self.assertEqual(written[-1][field], self.submit[field])
+        self.assertEqual(self._usage()["total"], 0)
+        before = self.ledger_bytes()
+        self.assertEqual(self.invoke(*retry, runner=no_runner)[0], 0)
+        self.assertEqual(self.ledger_bytes(), before)
 
 
 def load_tests(loader, tests, pattern):
