@@ -10,6 +10,7 @@ acquiring or releasing capacity.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -954,6 +955,65 @@ def _same_attempt(first: Mapping[str, Any], second: Mapping[str, Any], *, observ
     return task is None or other_task is None or task == other_task
 
 
+@dataclass
+class CompletedCleanup:
+    submit_index: int
+    receipt: Mapping[str, Any]
+    released: bool = False
+
+
+def completed_worker_cleanups(events: Sequence[Mapping[str, Any]]) -> Dict[int, CompletedCleanup]:
+    """Index failed cleanups by their unknown row, keeping the original completed receipt.
+
+    A verified stop after this sequence settles only the cleanup. Ordinary unknown attempts
+    still require their own terminal receipt and attempt release.
+    """
+    if not any(ev.get("type") == "worker_release" and ev.get("status") == "release_failed" for ev in events):
+        return {}
+    cleanups = {}
+    submits = {}
+    completed = {}
+    failed = set()
+    pending = {}
+    for index, ev in enumerate(events):
+        kind, status = ev.get("type"), ev.get("status")
+        if kind not in ("submit", "receipt", "worker_release", "unknown_submitted"):
+            continue
+        node, graph, dispatch_id = ev.get("node"), ev.get("graph"), ev.get("sample_ref")
+        attempt, fence = ev.get("attempt"), ev.get("fence")
+        if not (_is_canonical_token(node) and _is_canonical_token(graph) and is_valid_dispatch_id(dispatch_id)
+                and _is_strict_int(attempt) and attempt > 0 and _is_strict_int(fence) and fence > 0):
+            continue
+        key = (node, graph, attempt, fence, dispatch_id)
+        if kind == "submit" and status == "submitted" and ev.get("state") in (None, "submitted"):
+            submits[key] = index
+            completed.pop(key, None)
+            failed.discard(key)
+            pending.pop(key, None)
+        elif kind == "receipt" and key in submits:
+            if classify_bound_receipt(ev, events[submits[key]]) == "done":
+                completed[key] = ev
+                failed.discard(key)
+        elif kind == "worker_release" and status == "release_failed" and key in completed:
+            failed.add(key)
+        elif kind == "unknown_submitted" and key in failed:
+            cleanup = CompletedCleanup(submits[key], completed[key])
+            cleanups[index] = pending[key] = cleanup
+            failed.remove(key)
+        elif kind == "worker_release" and status == "stopped_and_released" and key in pending:
+            if ev.get("command") == "proof:orca_worker_show":
+                pending.pop(key).released = True
+    return cleanups
+
+
+def replay_activity(events: Sequence[Mapping[str, Any]]) -> Iterator[Tuple[int, Mapping[str, Any]]]:
+    """Omit only verified cleanup markers, preserving ledger offsets and completion metadata."""
+    cleanups = completed_worker_cleanups(events)
+    for index, ev in enumerate(events):
+        if index not in cleanups or not cleanups[index].released:
+            yield index, ev
+
+
 def _activity_state(ev: Mapping[str, Any]) -> Optional[str]:
     kind = ev.get("type")
     if kind == "submit" and ev.get("status") in (None, "submitted") and ev.get("state") in (None, "submitted"):
@@ -1068,7 +1128,7 @@ def _extract_unsettled_ledger_attempts(
     routes: Dict[Tuple[str, Optional[int]], str] = {}
     latest_routes: Dict[str, Tuple[Optional[int], str]] = {}
     active: List[Dict[str, Any]] = []
-    for index, ev in enumerate(events):
+    for index, ev in replay_activity(events):
         kind, node, fence = ev.get("type"), ev.get("node"), ev.get("fence")
         if kind == "route":
             placement = ev.get("placement")

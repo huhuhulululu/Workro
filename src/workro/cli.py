@@ -893,20 +893,27 @@ def _stopped_base_fields(sub_ev, node, entry, task_id):
     return base_fields
 
 
-def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None, proof_detail=None):
+def _release_completed_cleanup(ledger, fresh, ctx, reason_text, *, runner=None, config_dir=None):
+    cleanup = workro_dispatch.completed_local_cleanup(fresh, ctx)
+    if cleanup is None:
+        return 1, {"released": False, "reason": "node_already_done"}
+    submit = fresh[cleanup.submit_index]
+    if cleanup.released:
+        return 0, {"released": True, "node": submit["node"], "dispatch_id": submit["sample_ref"], "reason": "operator_stopped"}
+    return _confirm_and_release_worker(ledger, fresh, ctx, submit, "local", reason_text, runner=runner, config_dir=config_dir)
+
+
+def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None):
     """Release an operator-stopped attempt only after a confirmed stop.
 
     The stop path supplies ``stop_detail`` to end the Orca task and collect the unconfirmed reason and
     receipt fields. The release path checks the existing task status and returns ``submission_live`` on refusal.
     """
-    state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
-    node_id = node["id"]
+    state, node_id = ctx["state"], ctx["node"]["id"]
     if len(node_inflight) != 1 or not state["active"] or state["fence"] < 1 or state["attempt"] < 1:
         return 1, {"released": False, "reason": "submission_live"}
     entry = node_inflight[0]
     if entry.get("attempt") != state["attempt"] or entry.get("fence") != state["fence"]:
-        return 1, {"released": False, "reason": "submission_live"}
-    if workro_dispatch.unresolved_write_ahead(fresh, node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, task_id, node_id):
         return 1, {"released": False, "reason": "submission_live"}
     sub_ev = next(
         (
@@ -921,7 +928,17 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     )
     if sub_ev is None:
         return 1, {"released": False, "reason": "submission_live"}
-    placement = entry.get("resolved_placement")
+    return _confirm_and_release_worker(
+        ledger, fresh, ctx, sub_ev, entry.get("resolved_placement"), reason_text,
+        runner=runner, config_dir=config_dir, stop_detail=stop_detail,
+    )
+
+
+def _confirm_and_release_worker(ledger, fresh, ctx, sub_ev, placement, reason_text, *, runner, config_dir, stop_detail=None):
+    state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
+    node_id = node["id"]
+    if workro_dispatch.unresolved_write_ahead(fresh, node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, task_id, node_id):
+        return 1, {"released": False, "reason": "node_already_done" if state["done"] else "submission_live"}
     submit_placement = sub_ev.get("placement")
     agy_remote_unknown = (
         state["unknown_submitted"] and sub_ev.get("agent") == "agy"
@@ -935,8 +952,8 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
             sub_ev, state_dir=ledger.state_dir, task_id=task_id, runner=command_runner, config_dir=config_dir,
         )
         if not stopped:
-            if proof_detail is not None:
-                proof_detail.update(proof="agy_terminal_show", reason=proof)
+            if state["unknown_submitted"]:
+                return 1, {"released": False, "reason": proof, "proof": "agy_terminal_show", "dispatch_id": sub_ev["sample_ref"]}
             return 1, {"released": False, "reason": proof}
     else:
         stop_state, stop_reason = workro_dispatch.exec_local.confirm_orca_operator_stop(
@@ -945,21 +962,27 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
         )
         if stop_state != workro_dispatch.exec_local.STOP_CONFIRMED:
             if stop_detail is not None and stop_state == workro_dispatch.exec_local.STOP_UNCONFIRMED:
-                stop_detail.update(reason=stop_reason, fields=_stopped_base_fields(sub_ev, node, entry, task_id))
-            if proof_detail is not None:
+                stop_detail.update(reason=stop_reason, fields=_stopped_base_fields(sub_ev, node, state, task_id))
+            if state["unknown_submitted"] or state["done"]:
                 live = stop_state == workro_dispatch.exec_local.STOP_WORKER_LIVE
-                proof_detail.update(proof="orca_worker_show", reason="orca_worker_show_live" if live else stop_reason)
+                return 1, {"released": False, "reason": "orca_worker_show_live" if live else stop_reason,
+                           "proof": "orca_worker_show", "dispatch_id": sub_ev["sample_ref"]}
             return 1, {"released": False, "reason": "submission_live"}
         proof = "orca_worker_show"
     if not reason_text:
         return 2, {"released": False, "reason": "release_reason_required"}
     ts = datetime.now(timezone.utc).timestamp()
-    base_fields = _stopped_base_fields(sub_ev, node, entry, task_id)
-    ledger.append_many([
-        {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
-        {**base_fields, "type": "worker_release", "state": "stopped_and_released", "status": "stopped_and_released", "reason": reason_text, "command": f"proof:{proof}", "timestamp": ts},
-        {**base_fields, "type": "release", "status": "attempt_failed", "reason": reason_text, "timestamp": ts},
-    ])
+    base_fields = _stopped_base_fields(sub_ev, node, state, task_id)
+    worker_release = {**base_fields, "type": "worker_release", "state": "stopped_and_released",
+                      "status": "stopped_and_released", "reason": reason_text, "command": f"proof:{proof}", "timestamp": ts}
+    if state["done"]:
+        ledger.append(worker_release)
+    else:
+        ledger.append_many([
+            {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
+            worker_release,
+            {**base_fields, "type": "release", "status": "attempt_failed", "reason": reason_text, "timestamp": ts},
+        ])
     return 0, {"released": True, "node": node_id, "dispatch_id": sub_ev["sample_ref"], "reason": "operator_stopped"}
 
 
@@ -1016,13 +1039,9 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
     entry = {"node": node_id, "attempt": attempt, "fence": fence, "sample_ref": dispatch_id,
              "resolved_placement": unknown[node_id][0]}
     ctx = {"state": state, "node": node, "task_id": task_id}
-    detail = {}
-    code, payload = _release_verified_stopped(
-        ledger, fresh, ctx, [entry], reason_text, runner=runner, config_dir=config_dir, proof_detail=detail,
+    return _release_verified_stopped(
+        ledger, fresh, ctx, [entry], reason_text, runner=runner, config_dir=config_dir,
     )
-    if code != 0 and detail:
-        payload = {"released": False, "reason": detail["reason"], "proof": detail["proof"], "dispatch_id": dispatch_id}
-    return code, payload
 
 
 def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None):
@@ -1959,7 +1978,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "release":
             with ledger.exclusive_lock():
                 fresh = ledger.read_events()
-                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_release_node_context, reject_done=True)
+                ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_release_node_context, reject_done=not args.verify_stopped)
                 if reason == "unknown_submitted":
                     timed_out = _timed_out_local_worker(fresh, ledger, args.node_id, _find_release_node_context)
                     if timed_out is not None:
@@ -1970,6 +1989,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     if args.verify_stopped:
                         return _emit_result(*_release_unknown_verified_stopped(ledger, fresh, args.node_id, args.reason.strip(), runner=runner))
                 if ctx is None: return _emit_result(1, {"released": False, "reason": reason})
+                if ctx["state"]["done"]:
+                    return _emit_result(*_release_completed_cleanup(ledger, fresh, ctx, args.reason.strip(), runner=runner))
                 inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
                 node_inflight = [entry for entry in inflight if entry["node"] == args.node_id]
                 if args.node_id in unknown:
