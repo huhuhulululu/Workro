@@ -1,0 +1,201 @@
+"""Round-two rework moves to a writer of another family after the first evidence-backed rejection."""
+import json
+import sys
+import unittest
+
+from tests import test_s9_peer_writer as peer
+from tests import test_s9_rework_writer_fallback as prior_rework
+from tests.test_workro_run import _WorkroRunRealEndToEndBase, _write_exec
+from workro import ledger
+
+CLAUDE = peer.CLAUDE
+GEMINI = peer.GEMINI
+GROK = "grok-4.7"
+EXCLUDE = "--exclude-writer-family"
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def write_json(path, doc):
+    path.write_text(json.dumps(doc))
+
+
+class ReworkFamilyTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
+    WRITER = prior_rework.ReworkWriterFallbackTests.WRITER
+    REWRITE = prior_rework.ReworkWriterFallbackTests.REWRITE
+    _configure_rework = prior_rework.ReworkWriterFallbackTests._configure_rework
+    _run_rework = prior_rework.ReworkWriterFallbackTests._run_rework
+    _writer_events = prior_rework.ReworkWriterFallbackTests._writer_events
+    route_calls = peer.PeerReworkTests.route_calls
+
+    def setUp(self):
+        super().setUp()
+        self.install_route_logger()
+
+    def install_route_logger(self):
+        """Log every route call; peer routes may see a synthetic routing patch (see patch_peer_ratings)."""
+        self.cli_log = self.tmp / "route-calls.jsonl"
+        self.peer_patch = self.tmp / "peer-rating-patch.json"
+        _write_exec(self.driver.with_name("workro"), f'''#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+patch_path = Path({str(self.peer_patch)!r})
+routing = Path({str(self.cfg_dir / "routing.json")!r})
+patched = {EXCLUDE!r} in args and patch_path.exists()
+if patched:
+    original = routing.read_text()
+    doc = json.loads(original)
+    updates = json.loads(patch_path.read_text())
+    for rating in doc["ratings"]:
+        rating.update(updates.get(rating.get("id"), {{}}))
+    routing.write_text(json.dumps(doc))
+try:
+    process = subprocess.run([sys.executable, "-B", "-m", "workro", *args], capture_output=True)
+finally:
+    if patched:
+        routing.write_text(original)
+if args[2] == "route":
+    with Path({str(self.cli_log)!r}).open("a") as log:
+        log.write(json.dumps({{"args": args[2:], "body": process.stdout.decode()}}) + "\\n")
+sys.stdout.buffer.write(process.stdout)
+sys.stderr.buffer.write(process.stderr)
+raise SystemExit(process.returncode)
+''')
+
+    def patch_peer_ratings(self, updates):
+        write_json(self.peer_patch, updates)
+
+    def configure_family(self, *, writer="anthropic", codex=False, google=True, xai_below=False,
+                         decisions=("block", "approve")):
+        """Synthetic writers: the round-1 writer, optional codex, google peer and below-tier xai lanes."""
+        self._configure_rework(blocks=1)
+        routing_path, lanes_path = self.cfg_dir / "routing.json", self.cfg_dir / "lanes.json"
+        routing, lanes = read_json(routing_path), read_json(lanes_path)
+        codex_rating, google_rating, claude_review = routing["ratings"]
+        codex_lane = next(lane for lane in lanes["lanes"] if lane["id"] == self.REWRITE.split(":")[1])
+        audit = next(lane for lane in lanes["lanes"] if lane["agent"] == "claude" and lane["status"] == "live")
+        ratings = [claude_review, dict(google_rating, task_type="review", id="rev-google", priority=0)]
+        lanes["lanes"].append(dict(audit, id="local-google", agent="agy", orca_agent="antigravity",
+                                   account_lane="agy", priority=2))
+        if writer == "anthropic":
+            ratings.append(dict(claude_review, id="impl-anthropic", task_type="implement", agent="agy", priority=0,
+                                effort="xhigh", source=f"catalog/model-info.json#{CLAUDE}/xhigh"))
+            lanes["lanes"].append(dict(codex_lane, id="rejected-writer", agent="agy", account_lane="claude"))
+        if writer == "openai" or codex:
+            ratings.append(dict(codex_rating, priority=0 if writer == "openai" else 2))
+        else:
+            lanes["lanes"].remove(codex_lane)
+        if google:
+            ratings.append(google_rating)
+        if xai_below:
+            # Preferred by priority, but its catalog tier is below the implement tier this task requires.
+            ratings.append(dict(google_rating, id="impl-xai", agent="grok", group="xai", family="xai", model=GROK,
+                                source=f"catalog/model-info.json#{GROK}/high", priority=0))
+            routing["groups"]["xai"], routing["group_members"]["xai"] = ["xai"], ["acct-b1"]
+            lanes["lanes"].append(dict(audit, id="grok-writer", agent="grok", account_lane="grok", priority=0))
+            with self.cap_script.open("a") as capacity:
+                capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
+        routing["ratings"] = ratings
+        write_json(routing_path, routing)
+        write_json(lanes_path, lanes)
+        block = read_json(self.orca_state)["decisions"][0]
+        doc = read_json(self.orca_state)
+        doc.update(decisions=[block if item == "block" else item for item in decisions])
+        write_json(self.orca_state, doc)
+
+    def writers(self):
+        return [(row["attempt"], row["family"], row.get("agent")) for row in self._writer_events("route")
+                if row.get("reason") != "implement_placement_changed"]
+
+    def submits(self):
+        return [(row["attempt"], row["family"]) for row in self._writer_events("submit")]
+
+    def route_args(self):
+        return [call["args"][2:] for call in self.route_calls("r-impl")]
+
+    def test_w1_first_block_takes_codex_rewrite_in_round_two(self):
+        self.configure_family(codex=True, google=False)
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.route_args()[1], ["--codex-rewrite"])
+        self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex")])
+        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "openai")])
+
+    def test_w2_peer_route_keeps_the_required_tier(self):
+        self.configure_family(xai_below=True)
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], [EXCLUDE, "anthropic"]])
+        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "google")])
+        routes = [row for row in self._writer_events("route") if row.get("excluded") is not None]
+        self.assertEqual([row["attempt"] for row in routes], [1, 2])
+        for row in routes:
+            self.assertIn({"cand": f"grok-writer/{GROK}", "reason": "below_min_tier"}, row["excluded"])
+        peer_route = self._writer_events("route")[-1]
+        self.assertEqual((peer_route["step"], peer_route["family"]), ("peer", "google"))
+        self.assertNotIn("xai", [family for _, family, _ in self.writers()])
+
+    def test_w3_openai_writer_goes_straight_to_peer(self):
+        self.configure_family(writer="openai")
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(["--codex-rewrite"], self.route_args())
+        self.assertEqual(self.route_args(), [[], [EXCLUDE, "openai"]])
+        self.assertEqual(self.writers(), [(1, "openai", "codex"), (2, "google", "agy")])
+
+    def test_w4_no_other_family_stops_before_round_two(self):
+        self.configure_family(google=False)
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("needs_human", proc.stderr)
+        self.assertIn("round 2 rewrite excluding writer family anthropic", proc.stderr)
+        self.assertEqual(self.submits(), [(1, "anthropic")])
+        self.assertEqual(self.writers(), [(1, "anthropic", "agy")])
+        state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
+        self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
+
+    def test_w5_unbacked_rejection_keeps_the_same_writer(self):
+        self.configure_family(codex=True, decisions=("reject: preserve whitespace in note.txt", "approve"))
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.route_args(), [[], []])
+        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "anthropic")])
+
+    def test_w7_round_three_after_openai_prefers_an_unused_family(self):
+        self.configure_family(codex=True, decisions=("block", "block", "approve"))
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], [EXCLUDE, "anthropic", EXCLUDE, "openai"]])
+        self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex"), (3, "google", "agy")])
+        self.assertEqual(self._writer_events("route")[-1]["step"], "peer")
+
+    def test_w7_round_three_falls_back_to_a_used_non_openai_family(self):
+        self.configure_family(codex=True, google=False, decisions=("block", "block", "approve"))
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], [EXCLUDE, "anthropic", EXCLUDE, "openai"],
+                                             [EXCLUDE, "openai"]])
+        self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex"), (3, "anthropic", "agy")])
+
+    def test_w7_round_three_without_non_openai_writer_at_tier_stops(self):
+        self.configure_family(codex=True, google=False, decisions=("block", "block", "approve"))
+        # Synthetic: by round three the only non-openai writer reads below the required tier.
+        self.patch_peer_ratings({"impl-anthropic": {"tier": "S"}})
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("round 3 rewrite excluding writer family openai", proc.stderr)
+        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "openai")])
+        self.assertEqual(self.route_args()[2:], [[EXCLUDE, "anthropic", EXCLUDE, "openai"], [EXCLUDE, "openai"]])
+        state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
+        self.assertEqual(state["status"], "needs_human")
+        history = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertFalse(any(event["type"] == "submit" and event["node"] == "r-impl" and event.get("attempt") == 3
+                             for event in history))
+
+
+if __name__ == "__main__":
+    unittest.main()
