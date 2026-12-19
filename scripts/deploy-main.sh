@@ -315,7 +315,7 @@ def discard_stale_marker():
         marker.unlink(missing_ok=True)
     except PermissionError:
         # 仅为清理旧标记临时恢复本人目录的写入和进入权限，随后还原。
-        info = marker.parent.lstat()
+        info = marker.parent.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise
         mode = stat.S_IMODE(info.st_mode)
