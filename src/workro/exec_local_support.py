@@ -1314,7 +1314,6 @@ def confirm_orca_operator_stop(
         dest_task = _shown_field(dest, "taskId")
         if _canon(dest_task) is not None:
             task_ids.add(dest_task)
-        handles.update(h for h in (_terminal_handle(dest.get("terminal")), _canon(_shown_field(dest, "agentTerminalHandle"))) if h)
         worktrees.update(_shown_worktree_ids(dest))
         process_states.extend(_shown_resource_states(dest))
     process_states.extend(_shown_resource_states(shown or {}))
@@ -1330,7 +1329,9 @@ def confirm_orca_operator_stop(
     if len(own_rows) != len(reads) or any(sum(row.get("dispatchId") == dispatch_id for row in rows) != 1 for rows in reads):
         return STOP_UNCONFIRMED, "orca_worker_list_missing_dispatch"
     for row in own_rows:
-        handles.update(_row_handles(row))
+        handle = _canon(row.get("agentTerminalHandle"))
+        if handle is not None:
+            handles.add(handle)
         wt = _row_worktree_id(row)
         if wt is not None:
             worktrees.add(wt)

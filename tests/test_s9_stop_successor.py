@@ -427,6 +427,37 @@ class StopSuccessorTests(unittest.TestCase):
                                               "reason": "operator_stopped"}), err)
         self._assert_confirmed_release()
 
+    def _assert_x11_missing_handle(self, verb: str, field: str) -> None:
+        orca = self._open_remote()
+        orca.show_terminal = False
+        orca.row_handle = False
+        orca.add_successor(dispatch_id="ctx_synthlive11", task_id="task_synth_unrelated", worktree="wt_synth_unrelated")
+
+        def _misleading_handle(argv, **kwargs):
+            res = orca(argv, **kwargs)
+            if _verb(argv) != verb or "--full" not in argv:
+                return res
+            result = json.loads(res.stdout)["result"]
+            if verb == "worker-show":
+                result[field] = "term_synth_different"
+            else:
+                for row in result["workers"]:
+                    if row["dispatchId"] == orca.did:
+                        row[field] = "term_synth_different"
+            return _ok(result)
+
+        code, rows, _ = self._invoke("stop", self.NODE, "--reason", "operator stop synth", runner=_misleading_handle)
+        self._assert_unconfirmed(code, rows, "orca_terminal_handle_missing")
+
+    def test_x11_full_show_agent_handle_keeps_writer_unconfirmed(self) -> None:
+        self._assert_x11_missing_handle("worker-show", "agentTerminalHandle")
+
+    def test_x11_full_show_terminal_keeps_writer_unconfirmed(self) -> None:
+        self._assert_x11_missing_handle("worker-show", "terminal")
+
+    def test_x11_worker_row_terminal_keeps_writer_unconfirmed(self) -> None:
+        self._assert_x11_missing_handle("worker-list", "terminal")
+
     def test_incomplete_paged_read_keeps_writer_unconfirmed(self) -> None:
         orca = self._open_remote()
         orca.page_size = 1
