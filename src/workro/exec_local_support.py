@@ -951,7 +951,7 @@ def _read_orca_worker_stopped(
 _TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
 _RELEASED_TERMINAL_STATE = "released"
 _WORKER_LIST_READS = 2
-_IDENTITY_LOOKUP_LIMIT = 60
+_IDENTITY_LOOKUP_LIMIT = 400
 _IDENTITY_LOOKUP_SECONDS = 90.0
 _IDENTITY_BUDGET_EXCEEDED = "orca_worker_list_identity_lookup_budget_exceeded"
 _IDENTITY_MISSING = "orca_worker_list_identity_missing"
@@ -1218,27 +1218,73 @@ def _shown_resource_states(result: Mapping[str, Any]) -> List[Any]:
     return []
 
 
-def _unverified_identity_source(block: Mapping[str, Any]) -> bool:
-    if any(block.get(key) for key in ("cached", "isCached", "fromCache", "cacheHit")):
-        return True
-    for key in ("stage", "source"):
-        marker = block.get(key)
-        if isinstance(marker, str) and marker.strip().lower() in ("server_record", "cached", "cache"):
-            return True
-    return False
+def _identity_marker(block: Mapping[str, Any], *markers: str) -> bool:
+    return any(isinstance(value, str) and value.strip().lower() in markers
+               for value in (block.get("stage"), block.get("source"), block.get("status")))
 
 
-def _shown_identity(doc: Mapping[str, Any], dispatch_id: str) -> Optional[Tuple[str, str, str]]:
-    """Extract only a verified dispatch's immutable task, terminal handle and worktree."""
+def _identity_result(doc: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """Reject partial or cached observations even if a nested block contains a complete identity."""
     result = doc.get("result")
-    if not isinstance(result, Mapping) or _shown_dispatch_id(result) != dispatch_id:
+    if not isinstance(result, Mapping):
+        return None
+    # Include the terminal and resource blocks from which _shown_identity takes evidence.
+    blocks = [doc, doc.get("meta"), result.get("meta"), result.get("server"), result.get("observation")]
+    for parent in (result, result.get("dispatch"), result.get("worker")):
+        if not isinstance(parent, Mapping):
+            continue
+        blocks.extend((parent, parent.get("terminal"), parent.get("terminalResource"), parent.get("resource")))
+        projection = parent.get("projection")
+        if isinstance(projection, Mapping):
+            blocks.extend((projection, projection.get("resource")))
+
+    flags = ("cached", "isCached", "fromCache", "cacheHit", "partial", "isPartial")
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            continue
+        if any(block.get(key) for key in flags) or _identity_marker(block, "cached", "cache", "partial"):
+            return None
+        if _identity_marker(block, "server_record") and block is not result and block is not result.get("worker"):
+            return None
+    return result
+
+
+def _server_record(result: Mapping[str, Any]) -> bool:
+    worker = result.get("worker")
+    return _identity_marker(result, "server_record") or (
+        isinstance(worker, Mapping) and _identity_marker(worker, "server_record")
+    )
+
+
+def _dispatch_field(result: Mapping[str, Any], name: str) -> Optional[str]:
+    """Require the full dispatch and concise forms to agree when both are present."""
+    dispatch = result.get("dispatch")
+    nested = "id" if name == "dispatchId" else name
+    value = result.get(name)
+    if isinstance(dispatch, Mapping) and nested in dispatch:
+        if name in result and value != dispatch[nested]:
+            return None
+        value = dispatch[nested]
+    worker = result.get("worker")
+    if name != "runId" and isinstance(worker, Mapping) and worker.get(name) not in (None, value):
+        return None
+    return _canon(value)
+
+
+_StopIdentity = Tuple[str, str, str]
+# Direct identities are triples. A routed entry keeps its origin binding even after verification.
+_StopCacheEntry = Union[_StopIdentity, Dict[str, str]]
+_StopIdentityCache = Dict[str, Dict[str, _StopCacheEntry]]
+
+
+def _shown_identity(result: Mapping[str, Any], dispatch_id: str) -> Optional[_StopIdentity]:
+    """Extract only a verified dispatch's immutable task, terminal handle and worktree."""
+    if _server_record(result) or _shown_dispatch_id(result) != dispatch_id:
         return None
     blocks = [result]
     for key in ("dispatch", "worker"):
         if isinstance(result.get(key), Mapping):
             blocks.append(result[key])
-    if any(_unverified_identity_source(block) for block in (doc, *blocks)):
-        return None
     if any(block.get("dispatchId") not in (None, dispatch_id) for block in blocks):
         return None
     dispatch = result.get("dispatch")
@@ -1247,12 +1293,30 @@ def _shown_identity(doc: Mapping[str, Any], dispatch_id: str) -> Optional[Tuple[
     tasks = {block["taskId"] for block in blocks if _canon(block.get("taskId")) is not None}
     handles = {handle for block in blocks for handle in _row_handles(block)}
     worktrees = {wt for block in blocks for wt in _shown_worktree_ids(block)}
+    worktrees.update(block["worktreeId"] for block in blocks if _canon(block.get("worktreeId")) is not None)
     if len(tasks) != 1 or len(handles) != 1 or len(worktrees) != 1:
         return None
     return tasks.pop(), handles.pop(), worktrees.pop()
 
 
-def _load_stop_identities(path: Optional[Path]) -> Dict[str, Tuple[str, str, str]]:
+def _origin_entry(result: Mapping[str, Any], dispatch_id: str, environment: str) -> Optional[_StopCacheEntry]:
+    """A server record can bind a dispatch to another environment, but cannot prove its resources."""
+    from workro import orca_remote
+
+    if not _server_record(result):
+        return _shown_identity(result, dispatch_id)
+    server = result.get("server")
+    if not isinstance(server, Mapping) or _dispatch_field(result, "dispatchId") != dispatch_id:
+        return None
+    destination, _ = orca_remote.validate_environment(server.get("environmentId"))
+    task_id = _dispatch_field(result, "taskId")
+    run_id = _dispatch_field(result, "runId")
+    if destination is None or destination == environment or task_id is None or run_id is None:
+        return None
+    return {"taskId": task_id, "runId": run_id, "environmentId": destination}
+
+
+def _load_stop_identities(path: Optional[Path]) -> _StopIdentityCache:
     """Take malformed cache entries as misses so they require a fresh worker-show."""
     from workro import orca_remote
 
@@ -1264,58 +1328,135 @@ def _load_stop_identities(path: Optional[Path]) -> Dict[str, Tuple[str, str, str
         return {}
     if not isinstance(cached, dict):
         return {}
-    return {
-        did: (values[0], values[1], values[2]) for did, values in cached.items()
-        if orca_remote.is_valid_dispatch_id(did) and isinstance(values, list) and len(values) == 3
-        and all(_is_canonical_str(value) for value in values)
-    }
+    identities: _StopIdentityCache = {}
+    binding_fields = {"environmentId", "runId", "taskId"}
+    identity_fields = binding_fields | {"handle", "worktreeId"}
+    for environment, entries in cached.items():
+        # The old dispatch-only file has lists here, with no evidence of a source environment.
+        if not isinstance(entries, dict):
+            continue
+        for did, entry in entries.items():
+            if not orca_remote.is_valid_dispatch_id(did):
+                continue
+            if isinstance(entry, list) and len(entry) == 3 and all(_is_canonical_str(v) for v in entry):
+                identities.setdefault(environment, {})[did] = (entry[0], entry[1], entry[2])
+            elif isinstance(entry, dict) and set(entry) in (binding_fields, identity_fields):
+                destination, _ = orca_remote.validate_environment(entry["environmentId"])
+                if destination and destination != environment and all(_is_canonical_str(v) for v in entry.values()):
+                    identities.setdefault(environment, {})[did] = entry
+    return identities
 
 
 class _StopIdentityLookups:
     """One lookup budget across all list reads. Both CLI callers hold the run's ledger lock."""
 
-    def __init__(self, runner: RunnerFn, command: str, environment: str, timeout_s: float,
+    def __init__(self, runner: RunnerFn, command: str, environment: str, run_id: str, timeout_s: float,
                  state_dir: Optional[Union[str, Path]]) -> None:
         self.runner = runner
         self.command = command
         self.environment = environment
+        self.run_id = run_id
+        # Local is a reserved selector. A saved remote selector can be a name or an id.
+        self.environment_id = environment if environment == orca_probe.LOCAL_ENVIRONMENT else None
         self.timeout_s = timeout_s
         self.path = Path(state_dir) / "orca-stop-identities.json" if state_dir is not None else None
-        self.identities: Optional[Dict[str, Tuple[str, str, str]]] = None
+        self.identities: Optional[_StopIdentityCache] = None
         self.count = 0
         self.deadline: Optional[float] = None
 
-    def resolve(self, dispatch_id: str, *, final_read: bool) -> Tuple[Optional[Tuple[str, str, str]], str]:
-        if self.identities is None:
-            self.identities = _load_stop_identities(self.path)
-        if dispatch_id in self.identities:
-            return self.identities[dispatch_id], ""
-        if final_read or self.count >= _IDENTITY_LOOKUP_LIMIT:
+    def _remember(self, dispatch_id: str, entry: _StopCacheEntry) -> None:
+        assert self.identities is not None
+        self.identities.setdefault(self.environment, {})[dispatch_id] = entry
+        if self.path is not None:
+            try:
+                _atomic_write_bytes(str(self.path), json.dumps(self.identities).encode("utf-8"))
+            except OSError:
+                # Persistence only saves work on retry. Later snapshots still use the in-memory entry.
+                pass
+
+    def expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def _call(self, argv: List[str]) -> Tuple[Optional[Mapping[str, Any]], str]:
+        if self.count >= _IDENTITY_LOOKUP_LIMIT:
             return None, _IDENTITY_BUDGET_EXCEEDED
-        try:
-            argv = _stop_check_destination_worker_show_argv(self.command, self.environment, dispatch_id)
-        except ValueError:
-            return None, _IDENTITY_MISSING
         now = time.monotonic()
         if self.deadline is None:
             self.deadline = now + _IDENTITY_LOOKUP_SECONDS
         remaining = self.deadline - now
         if remaining <= 0:
             return None, _IDENTITY_BUDGET_EXCEEDED
-        self.count += 1
+        if argv[1:3] == ["orchestration", "worker-show"]:
+            self.count += 1
         doc = _orca_json_call(self.runner, argv, env=_scrubbed_worker_env(), timeout_s=min(self.timeout_s, remaining))
-        if time.monotonic() >= self.deadline:
+        if self.expired():
             return None, _IDENTITY_BUDGET_EXCEEDED
-        identity = _shown_identity(doc, dispatch_id) if doc is not None else None
+        result = _identity_result(doc) if doc is not None else None
+        return (result, "") if result is not None else (None, _IDENTITY_MISSING)
+
+    def _show(self, environment: str, dispatch_id: str) -> Tuple[Optional[Mapping[str, Any]], str]:
+        try:
+            argv = _stop_check_destination_worker_show_argv(self.command, environment, dispatch_id)
+        except ValueError:
+            return None, _IDENTITY_MISSING
+        return self._call(argv)
+
+    def _destination_identity(self, dispatch_id: str, binding: Dict[str, str]) -> Tuple[Optional[_StopIdentity], str]:
+        from workro import orca_remote
+
+        if self.environment_id is None:
+            argv = [self.command, "environment", "show", "--environment", self.environment, "--json"]
+            result, reason = self._call(argv)
+            if result is None:
+                return None, reason
+            saved = result.get("environment")
+            if not isinstance(saved, Mapping):
+                return None, _IDENTITY_MISSING
+            self.environment_id, _ = orca_remote.validate_environment(saved.get("id"))
+        destination = binding["environmentId"]
+        if self.environment_id is None or destination == self.environment_id:
+            return None, _IDENTITY_MISSING
+        result, reason = self._show(destination, dispatch_id)
+        if result is None:
+            return None, reason
+        if (_dispatch_field(result, "dispatchId") != dispatch_id
+                or _dispatch_field(result, "taskId") != binding["taskId"]):
+            return None, _IDENTITY_MISSING
+        identity = _shown_identity(result, dispatch_id)
         if identity is None:
             return None, _IDENTITY_MISSING
-        self.identities[dispatch_id] = identity
-        if self.path is not None:
-            try:
-                _atomic_write_bytes(str(self.path), json.dumps(self.identities).encode("utf-8"))
-            except OSError:
-                return None, "orca_worker_list_identity_cache_failed"
+        self._remember(dispatch_id, dict(binding, handle=identity[1], worktreeId=identity[2]))
         return identity, ""
+
+    def resolve(self, row: Mapping[str, Any], *, final_read: bool) -> Tuple[Optional[_StopIdentity], str]:
+        dispatch_id = row["dispatchId"]
+        if self.identities is None:
+            self.identities = _load_stop_identities(self.path)
+        cached = self.identities.get(self.environment, {}).get(dispatch_id)
+        entry = cached
+        if entry is None:
+            if final_read:
+                return None, _IDENTITY_BUDGET_EXCEEDED
+            result, reason = self._show(self.environment, dispatch_id)
+            if result is None:
+                return None, reason
+            entry = _origin_entry(result, dispatch_id, self.environment)
+            if entry is None:
+                return None, _IDENTITY_MISSING
+
+        # Recheck the binding on every snapshot, including cache hits and retries.
+        if isinstance(entry, dict) and (entry["runId"] != self.run_id or row.get("runId") not in (None, self.run_id)
+                                       or row.get("taskId") not in (None, entry["taskId"])):
+            return None, _IDENTITY_MISSING
+        if cached is None:
+            self._remember(dispatch_id, entry)
+        if isinstance(entry, tuple):
+            return entry, ""
+        if "handle" in entry:
+            return (entry["taskId"], entry["handle"], entry["worktreeId"]), ""
+        if final_read:
+            return None, _IDENTITY_BUDGET_EXCEEDED
+        return self._destination_identity(dispatch_id, entry)
 
 
 def confirm_orca_operator_stop(
@@ -1424,7 +1565,7 @@ def confirm_orca_operator_stop(
     process_states.extend(_shown_resource_states(shown or {}))
 
     # Resolve sparse rows between complete reads. A new lookup after read two requires a final snapshot.
-    lookups = _StopIdentityLookups(active_runner, command, environment, timeout_s, state_dir)
+    lookups = _StopIdentityLookups(active_runner, command, environment, list_run_id, timeout_s, state_dir)
     other_rows: List[Mapping[str, Any]] = []
     for read_number in range(1, _WORKER_LIST_READS + 2):
         rows = _read_worker_list(active_runner, command, environment, list_run_id, timeout_s=timeout_s)
@@ -1463,12 +1604,14 @@ def confirm_orca_operator_stop(
             if other_dispatch is None:
                 return STOP_UNCONFIRMED, _IDENTITY_MISSING
             if other_task is None or not other_handles or other_worktree is None:
-                identity, reason = lookups.resolve(other_dispatch, final_read=read_number > _WORKER_LIST_READS)
+                identity, reason = lookups.resolve(row, final_read=read_number > _WORKER_LIST_READS)
                 if identity is None:
                     return STOP_UNCONFIRMED, reason
                 task, handle, worktree = identity
                 if task in task_ids or handle in handles or worktree in worktrees:
                     return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
+        if lookups.expired():
+            return STOP_UNCONFIRMED, _IDENTITY_BUDGET_EXCEEDED
         if read_number >= _WORKER_LIST_READS and lookups.count == before:
             break
     if remote:
