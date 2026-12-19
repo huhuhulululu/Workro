@@ -1,0 +1,18 @@
+VERDICT: APPROVE
+NONCE: 52d6c8c75fea8d1eba421163
+SHA: b5467eaa6e954a06b07936e86ee1c1b28a4645f9
+Scope: e345a8cc..b5467eaa (src/workro/exec_local_support.py, tests/test_s9_stop_identity.py).
+Checks: tests/test_s9_stop_identity.py 30 passed (49 subtests). Stop/orca-filtered suite: 128 passed, 1 failed
+(test_run_full_suite phase-failure test, rc 127); it fails identically at base e345a8cc, so it is environmental and not caused by this change.
+Findings (non-blocking):
+- Cross-environment resolution fails closed: server records yield only a run/task binding, the destination must differ
+  from the list environment (by selector and by resolved id), and resources are accepted only from a verified
+  non-cached, non-partial destination worker-show whose dispatch/task match the binding. Run/task binding is rechecked on cache hits.
+- Cache is now keyed by source environment; legacy dispatch-only files are treated as misses. Malformed entries are dropped.
+- _IDENTITY_LOOKUP_LIMIT goes from 60 to 400 without mention in the commit message; still bounded by the 90s shared deadline.
+- environment show calls are not counted against the lookup limit (only worker-show is). They are bounded by the deadline,
+  and repeat only if the saved environment id fails validation.
+- A self-environment binding is cached before _destination_identity rejects it. Harmless (always a miss) but it persists a useless entry.
+- New lookups.expired() check after each list read can return unconfirmed once 90s have passed since the first lookup,
+  even when that read needed no new lookups. This is conservative (fail-closed) but may lower liveness on slow list reads.
+- Cache write failure is now swallowed instead of returning orca_worker_list_identity_cache_failed; intended and covered by test t9.
