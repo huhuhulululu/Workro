@@ -12,8 +12,10 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -66,6 +68,9 @@ _SAFE_TOOLS = (
     "wc",
 )
 
+# Run argv[1] with /bin/bash as the leader of a new session (portable setsid; macOS has no setsid(1)).
+_DETACH_PY = "import os, sys; os.setsid(); os.execv('/bin/bash', ['/bin/bash', '-c', sys.argv[1]])"
+
 _SYNTH_SK = "sk" + "-synthsecret1234567890abcd"
 _SYNTH_GH = "gh" + "p_" + ("a" * 30)
 _SYNTH_BEARER = "Ab3Cd6Ef9Gh2Ij5Kl8Mn1Op4"
@@ -79,6 +84,13 @@ def _signed_policy(repos: dict, legacy: dict) -> dict:
     doc = {"version": 1, "repos": repos, "legacy_policy": legacy}
     doc["sha256"] = policy_digest(doc)
     return doc
+
+
+def _process_is_running(pid: int) -> bool:
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
 
 class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
@@ -140,6 +152,7 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         agents_text = " ".join(sorted(orca_probe.VALID_ORCA_AGENTS))
         child_wt_base = self.root_real / "child_wts"
         child_wt_base.mkdir()
+        self.launched_sessions = self.root_real / "launched_sessions.txt"
         fake_orca = self.fake_bin / "orca"
         fake_orca.write_text(
             "#!/bin/sh\n"
@@ -171,7 +184,14 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             '        *) shift ;;\n'
             "      esac\n"
             "    done\n"
-            '    /bin/bash -c "$cmd" </dev/null >/dev/null 2>&1 &\n'
+            # Real Orca runs the terminal inside its own server process, so the launched
+            # agy outlives the dispatch call. The dispatch subprocess is spawned with
+            # start_new_session=True and its whole process group is reaped when it returns
+            # (remote_dispatch._run_wait), so a plain `&` child here would be killed with it
+            # whenever the fake agy has not finished yet (slow or loaded runner). Start the
+            # launch command in its own session, and record its id for tearDown.
+            f'    "{sys.executable}" -I -B -c "{_DETACH_PY}" "$cmd" </dev/null >/dev/null 2>&1 &\n'
+            f'    printf \'%s\\n\' "$!" >> "{self.launched_sessions}"\n'
             '    printf \'{"terminal":"term-s9-1"}\\n\'\n'
             "    exit 0 ;;\n"
             '  "terminal close")\n'
@@ -216,6 +236,34 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             encoding="utf-8",
         )
         self.cap_script.chmod(0o755)
+
+    def tearDown(self) -> None:
+        try:
+            self._stop_fake_terminals()
+        finally:
+            super().tearDown()
+
+    def _stop_fake_terminals(self) -> None:
+        if not self.launched_sessions.exists():
+            return
+        stopping = []
+        for raw in self.launched_sessions.read_text(encoding="utf-8").split():
+            if raw.isdigit() and int(raw) > 1:
+                pid = int(raw)
+                try:
+                    # The headless runner forwards TERM to agy's own process group
+                    # and reaps it before exiting. SIGKILL would strand the writer.
+                    os.killpg(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    continue
+                stopping.append(pid)
+        deadline = time.monotonic() + 8  # The runner allows 5 s before escalating to SIGKILL.
+        while stopping:
+            stopping = [pid for pid in stopping if _process_is_running(pid)]
+            if not stopping:
+                break
+            self.assertLess(time.monotonic(), deadline, "fake Orca terminal did not exit after SIGTERM")
+            time.sleep(0.02)
 
     def _write_fake_agy(self, body: str) -> None:
         fake_agy = self.fake_bin / "agy"
@@ -1026,22 +1074,42 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
                 self.assertNotIn("Q" * 401, ask)
 
     def test_exit_20_status_commit_without_origin_ref_is_not_recorded(self) -> None:
-        self._write_fake_agy('printf \'{"status":"WAITING"}\\n\'\nexit 0\n')
+        writer_pid_file = self.root_real / "writer.pid"
+        quoted_pid_file = shlex.quote(str(writer_pid_file))
+        self._write_fake_agy(f'printf \'%s\\n\' "$$" > {quoted_pid_file}\nexec sleep 45\n')
         branch = "workro/impl-local-tip"
         wrapper = self._write_dispatch_wrapper(
             "dispatch_local_tip.sh",
             before_wait_hook=(
+                "_i=0\n"
+                f"while [ ! -s {quoted_pid_file} ]; do\n"
+                '  [ "$_i" -lt 100 ] || exit 3\n'
+                "  sleep 0.1\n"
+                "  _i=$((_i + 1))\n"
+                "done\n"
                 "printf '%s\\n' 'ask-begin' 'ask| Question: confirm scope.' 'ask-end' "
                 f"'status=needs_human branch={branch} commit={self.base_sha}'\n"
                 "exit 20"
             ),
         )
         result, receipt, _ = self._dispatch_and_collect("impl-local-tip", wrapper)
+        pid = int(writer_pid_file.read_text(encoding="utf-8"))
+        self.addCleanup(self._assert_writer_stopped, pid)
+        self.assertTrue(_process_is_running(pid), "fake agy writer exited before tearDown")
         self.assertEqual(self._origin_ref_sha(branch), "")
         self.assertEqual((result.outcome, result.exit_code), ("needs_human", 20))
         self.assertIsNone(result.commit, "status commit is not a verified remote tip")
         self.assertNotIn("commit", receipt)
         self.assertEqual(receipt["ask_lines"], ["Question: confirm scope."])
+
+    def _assert_writer_stopped(self, pid: int) -> None:
+        if _process_is_running(pid):
+            # Leave no writer behind even if the teardown regression returns.
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.fail("fake agy writer still running after tearDown")
 
     def test_r4_2_response_only_handoff_surfaces_bounded_scrubbed_response(self) -> None:
         """Headless handoff with nonempty string response surfaces it even when status/result metadata is absent or invalid."""
