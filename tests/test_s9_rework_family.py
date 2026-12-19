@@ -12,6 +12,7 @@ CLAUDE = peer.CLAUDE
 GEMINI = peer.GEMINI
 GROK = "grok-4.7"
 EXCLUDE = "--exclude-writer-family"
+LANE_CAP_KEY = "max_inflight_dispatches_by_lane"
 
 
 def read_json(path):
@@ -38,14 +39,28 @@ class ReworkFamilyTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         """Log every route call; peer routes may see a synthetic routing patch (see patch_peer_ratings)."""
         self.cli_log = self.tmp / "route-calls.jsonl"
         self.peer_patch = self.tmp / "peer-rating-patch.json"
+        self.peer_caps = self.tmp / "peer-lane-caps.json"
         _write_exec(self.driver.with_name("workro"), f'''#!{sys.executable}
 import json, subprocess, sys
 from pathlib import Path
 
 args = sys.argv[1:]
 patch_path = Path({str(self.peer_patch)!r})
+caps_path = Path({str(self.peer_caps)!r})
 routing = Path({str(self.cfg_dir / "routing.json")!r})
+limits = Path({str(self.cfg_dir / "limits.json")!r})
+peer_route = {EXCLUDE!r} in args and len(args) > 2 and args[2] == "route"
 patched = {EXCLUDE!r} in args and patch_path.exists()
+capped = None
+if peer_route and caps_path.exists():
+    caps = json.loads(caps_path.read_text())
+    if caps["remaining"] > 0:
+        caps["remaining"] -= 1
+        caps_path.write_text(json.dumps(caps))
+        capped = limits.read_text() if limits.exists() else ""
+        doc = json.loads(capped) if capped else {{}}
+        doc[{LANE_CAP_KEY!r}] = {{"value": {{lane: 0 for lane in caps["lanes"]}}}}
+        limits.write_text(json.dumps(doc))
 if patched:
     original = routing.read_text()
     doc = json.loads(original)
@@ -58,6 +73,10 @@ try:
 finally:
     if patched:
         routing.write_text(original)
+    if capped:
+        limits.write_text(capped)
+    elif capped is not None:
+        limits.unlink()
 if args[2] == "route":
     with Path({str(self.cli_log)!r}).open("a") as log:
         log.write(json.dumps({{"args": args[2:], "body": process.stdout.decode()}}) + "\\n")
@@ -172,6 +191,21 @@ raise SystemExit(process.returncode)
         self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], [EXCLUDE, "anthropic", EXCLUDE, "openai"]])
         self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex"), (3, "google", "agy")])
         self.assertEqual(self._writer_events("route")[-1]["step"], "peer")
+
+    def test_w7_transient_cap_on_preferred_family_does_not_fall_back(self):
+        self.configure_family(codex=True, decisions=("block", "block", "approve"))
+        # Synthetic: the first two round-3 peer routes see both non-openai writer lanes capped.
+        write_json(self.peer_caps, {"remaining": 2, "lanes": ["rejected-writer", "fixture-writer", "local-google"]})
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        preferred = [EXCLUDE, "anthropic", EXCLUDE, "openai"]
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], preferred, preferred, preferred])
+        capped = [json.loads(call["body"]) for call in self.route_calls("r-impl")[2:4]]
+        for doc in capped:
+            self.assertEqual(doc["reason"], "no_legal_candidate")
+            self.assertIn("lane_inflight_cap", [row.get("reason") for row in doc["excluded"]])
+        self.assertEqual(read_json(self.peer_caps)["remaining"], 0)
+        self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex"), (3, "google", "agy")])
 
     def test_w7_round_three_falls_back_to_a_used_non_openai_family(self):
         self.configure_family(codex=True, google=False, decisions=("block", "block", "approve"))

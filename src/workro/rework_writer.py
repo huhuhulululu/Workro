@@ -150,9 +150,9 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
     if placement is not None:
         cmd.extend(("--placement", placement))
 
-    def request(*flags, wait=True):
+    def request(*flags):
         response = run_json([*cmd, *flags], env, config_dir, step, status_cmd,
-                            capacity_wait=capacity_wait() if wait else 0, wait_lock=wait_lock)
+                            capacity_wait=capacity_wait(), wait_lock=wait_lock)
         return response.get("decision") or {}
 
     if not rewrite:
@@ -209,8 +209,10 @@ def _peer_decision(request, events, node, rejected, placement, stronger):
             flags = [flag for family in excluded for flag in (EXCLUDE_WRITER_FAMILY, family)]
             last = index + 1 == len(options)
             try:
-                # Only the final choice waits for capacity; a busy preferred family falls back.
-                decision = request(*flags, wait=last)
+                # Each choice waits for capacity that can clear, so a transient cap on the preferred
+                # family never hands the round to a fallback; only a route without a legal writer
+                # in that choice falls through.
+                decision = request(*flags)
             except _PeerRouteRefused:
                 if last:
                     raise
