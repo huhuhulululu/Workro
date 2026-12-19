@@ -607,7 +607,8 @@ def _cursor_task_marker(commit_msg: str, expected_task: str) -> Optional[str]:
     """Return 'done' or 'ask' when the commit message ends with the exact Cursor-Task line for expected_task."""
     if not isinstance(commit_msg, str) or not expected_task:
         return None
-    text = commit_msg.replace("\r\n", "\n").rstrip("\n")
+    # Drop the final line terminator while preserving any stored blank line.
+    text = commit_msg.replace("\r\n", "\n").removesuffix("\n")
     if not text:
         return None
     last_line = text.rsplit("\n", 1)[-1]
@@ -633,8 +634,13 @@ def _verify_cursor_branch(
             return "failed", "cursor_fetch_failed"
         msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
         marker = _cursor_task_marker(msg, expected_task)
-        if not ok(run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)):
+        ancestor, ancestor_err = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
+        if ancestor_err or ancestor is None or ancestor.returncode != 0:
+            if marker is None and ancestor is not None and ancestor.returncode == 1:
+                return "pending", None
             return "failed", "cursor_head_not_descendant"
+        if marker == "ask":
+            return "needs_human", None
         if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")):
             return "failed", "cursor_out_of_scope"
         out = dif[0].stdout
@@ -643,15 +649,13 @@ def _verify_cursor_branch(
         rows, perr = accept._parse_git_diff_raw_z(out)
         if perr:
             return "failed", "cursor_out_of_scope"
-        has_link = any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows)
-        adds_ask = any(row in _CLOUD_ASK_ADD_ROWS for row in rows)
-        if marker == "ask" or adds_ask:
-            return ("failed", "cursor_link_entry") if has_link else ("needs_human", None)
+        if any(row in _CLOUD_ASK_ADD_ROWS for row in rows):
+            return "needs_human", None
         if marker != "done":
             return "pending", None
         if not rows:
             return ("failed", "cursor_empty_change") if require_changes else ("pushed", None)
-        if has_link:
+        if any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows):
             return "failed", "cursor_link_entry"
         if any(accept._is_forbidden_git_config_path(p) or not _path_owned(p, owned_files) for _, _, _, p in rows):
             return "failed", "cursor_out_of_scope"
@@ -744,7 +748,8 @@ def _poll_cursor_branch(
         sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential)
         if poll_err: return "refused", None, poll_err
         if sha is not None and sha == prev_sha:
-            if sha in stale_set:
+            # Publishing the base can be the first step of a new dispatch.
+            if sha in stale_set and sha != base_sha:
                 return "failed", sha, "cursor_stale_head"
             if sha not in pending_shas:
                 verdict, fail_reason = _verify_cursor_branch(
@@ -752,9 +757,14 @@ def _poll_cursor_branch(
                     state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
                     push_credential=push_credential, require_changes=require_changes,
                 )
-                if verdict == "pending":
+                if fail_reason == "cursor_stale_head":
+                    # The fetch observed a different tip, so stability must be established anew.
+                    sha = None
+                elif verdict == "pending":
                     pending_shas.add(sha)
                 else:
+                    if sha in stale_set and verdict != "refused":
+                        return "failed", sha, "cursor_stale_head"
                     return verdict, sha, fail_reason
         if (rem := deadline - mono()) <= 0:
             return "timeout", None, None
