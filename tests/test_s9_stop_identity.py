@@ -37,6 +37,54 @@ def _stopped(orca) -> None:
     orca.tasks[orca.task] = "failed"
 
 
+DESTINATION = "env_synth_destination"
+
+
+def _server_record(did: str, run: str = successor.ORIGIN_RUN) -> dict:
+    return {
+        "dispatch": {"id": did, "taskId": successor.synth_task(did), "runId": run},
+        "worker": {"stage": "server_record", "agentTerminalHandle": None, "worktreeId": None},
+        "server": {"environmentId": DESTINATION}, "observation": {"status": "unverifiable"},
+    }
+
+
+def _full_identity(did: str) -> dict:
+    return {
+        "dispatch": {"id": did, "taskId": successor.synth_task(did), "runId": successor.DEST_RUN},
+        "worker": {"stage": "settled", "agentTerminalHandle": successor.synth_handle(did),
+                   "worktreeId": f"wt_synth_{did}"},
+        "projection": {"liveness": {"verdict": "exited"}, "resource": {"terminalState": "released"}},
+    }
+
+
+class _OriginOrca(successor.ScenarioOrca):
+    def __init__(self, did: str, local_rows: int, remote_rows: int) -> None:
+        super().__init__(did, page_size=100, full_pages=True)
+        self.dest_run = successor.ORIGIN_RUN
+        self.origins = {}
+        self.destinations = {}
+        for index in range(local_rows + remote_rows):
+            row = _sparse_row(index)
+            other = row["dispatchId"]
+            row.update(runId=self.dest_run, resource=None, projection=None)
+            if index < local_rows:
+                row["projection"] = {"host": {"kind": "local"}}
+                self.origins[other] = _identity(other)
+            else:
+                self.origins[other] = _server_record(other)
+                self.destinations[other] = _full_identity(other)
+            self.others.append(row)
+        self.on_other_show = self.show_other
+
+    def show_other(self, did, timeout):
+        environment = self.calls[-1][4]
+        if environment == successor.LOCAL_ENV:
+            return successor._ok(self.origins[did])
+        if environment == DESTINATION:
+            return successor._ok(self.destinations[did])
+        raise AssertionError("unexpected lookup environment")
+
+
 class StopIdentityTests(successor._StopSuccessorCase):
     def _seats(self) -> int:
         if self.ENV == successor.LOCAL_ENV:
@@ -49,6 +97,13 @@ class StopIdentityTests(successor._StopSuccessorCase):
         orca.others.extend(_sparse_row(index) for index in range(count))
         orca.on_other_show = lambda did, timeout: successor._ok(_identity(did))
         return orca
+
+    def _open_origin(self, *, local_rows: int = 0, remote_rows: int = 1) -> _OriginOrca:
+        self.ENV = successor.LOCAL_ENV
+        self.REMOTE_DID = "ctx_local1"
+        self._setup_open_local_submit(node_id=self.NODE, dispatch_id=self.REMOTE_DID)
+        self.assertEqual(self._seats(), 1)
+        return _OriginOrca(self.REMOTE_DID, local_rows, remote_rows)
 
     def _assert_released(self, result) -> None:
         code, rows, err = result
@@ -105,6 +160,269 @@ class StopIdentityTests(successor._StopSuccessorCase):
     def test_t1b_local_verify_after_successor_released(self) -> None:
         self._assert_paged_confirmation(local=True, verify=True)
 
+    def _assert_mixed_origin_release(self, *, verify: bool) -> None:
+        orca = self._open_origin(local_rows=147, remote_rows=100)
+        orca.page_size = 110
+        # Encounter a server record on the first page, before even the previous lookup cap.
+        orca.others.insert(1, orca.others.pop())
+        sparse_ids = [row["dispatchId"] for row in orca.others]
+        for index, state in enumerate(("retained", "reclaimable")):
+            row = successor.clean_worker_row(f"ctx_other{index}")
+            row["terminalState"] = state
+            orca.others.append(row)
+        orca.others.extend({"dispatchId": f"ctx_released{i}", "terminalState": "released"} for i in range(872))
+        for index, result in enumerate(orca.destinations.values()):
+            result["worker"].update(
+                stage="process_stopped" if index < 8 else "settled",
+                agentTerminalHandle=f"term_shared{index // 2}", worktreeId=f"wt_shared{index // 2}",
+            )
+        if verify:
+            _stopped(orca)
+            self._assert_released(self._release(orca))
+        else:
+            self._assert_released(self._stop(orca))
+        self.assertEqual(orca.read_index, 2)
+        self.assertEqual(sum(successor._verb(argv) == "worker-list" for argv in orca.calls), 22)
+        self.assertEqual([argv[3:] for argv in _lookups(orca)], [
+            ["--environment", env, "--dispatch", did, "--json", "--full"]
+            for did in sparse_ids
+            for env in ([self.ENV, DESTINATION] if did in orca.destinations else [self.ENV])
+        ])
+
+    def test_origin_t1_stop_releases_local_seat_across_mixed_pages(self) -> None:
+        self._assert_mixed_origin_release(verify=False)
+
+    def test_origin_t1_verify_releases_local_seat_across_mixed_pages(self) -> None:
+        self._assert_mixed_origin_release(verify=True)
+
+    def test_origin_t2_matching_identity_blocks_even_with_destination_released(self) -> None:
+        for field in ("taskId", "agentTerminalHandle", "worktreeId"):
+            with self.subTest(field=field):
+                self.tearDown()
+                self.setUp()
+                orca = self._open_origin(local_rows=2, remote_rows=2)
+                orca.page_size = 2
+                did = orca.others[-1]["dispatchId"]
+                if field == "taskId":
+                    orca.others[-1].pop("taskId")
+                    orca.origins[did]["dispatch"][field] = orca.task
+                    orca.destinations[did]["dispatch"][field] = orca.task
+                else:
+                    value = orca.handle if field == "agentTerminalHandle" else orca.worktree
+                    orca.destinations[did]["worker"][field] = value
+                code, rows, _ = self._stop(orca)
+                self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+                self.assertEqual(_lookups(orca)[-1][4:7], [DESTINATION, "--dispatch", did])
+
+    def test_origin_t3_destination_failure_retries_only_the_incomplete_identity(self) -> None:
+        for failure in ("error", "timeout", "server_record"):
+            with self.subTest(failure=failure):
+                self.tearDown()
+                self.setUp()
+                orca = self._open_origin(local_rows=1, remote_rows=2)
+                last = orca.others[-1]["dispatchId"]
+
+                def fail_last(did, timeout):
+                    if did != last or orca.calls[-1][4] != DESTINATION:
+                        return orca.show_other(did, timeout)
+                    if failure == "timeout":
+                        raise subprocess.TimeoutExpired("worker-show", timeout)
+                    if failure == "server_record":
+                        result = _full_identity(did)
+                        result["worker"]["stage"] = "server_record"
+                        result["server"] = {"environmentId": "env_synth_next"}
+                        return successor._ok(result)
+                    return exec_local.CommandResult(1, "", "unavailable")
+
+                orca.on_other_show = fail_last
+                code, rows, _ = self._stop(orca)
+                self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
+                self.assertEqual(len(_lookups(orca)), 5)
+                orca.on_other_show = orca.show_other
+                self._assert_released(self._stop(orca))
+                self.assertEqual([argv[4:7] for argv in _lookups(orca)[5:]], [[DESTINATION, "--dispatch", last]])
+
+    def test_origin_t4_server_record_without_destination_blocks(self) -> None:
+        orca = self._open_origin()
+        orca.origins["ctx_sparse0"]["server"].pop("environmentId")
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
+        self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV])
+
+    def test_origin_t5_legacy_and_other_environment_entries_are_misses(self) -> None:
+        remote = self._open_sparse()
+        did = remote.others[0]["dispatchId"]
+        path = self.state_dir / "orca-stop-identities.json"
+        path.write_text(json.dumps({did: [remote.task, remote.handle, remote.worktree]}), encoding="utf-8")
+        self._assert_released(self._stop(remote))
+        self.assertEqual([argv[4] for argv in _lookups(remote)], [self.ENV])
+        remote_cache = path.read_bytes()
+
+        self.tearDown()
+        self.setUp()
+        local = self._open_origin()
+        (self.state_dir / path.name).write_bytes(remote_cache)
+        local.destinations[did]["worker"]["agentTerminalHandle"] = local.handle
+        code, rows, _ = self._stop(local)
+        self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+        self.assertEqual([argv[4] for argv in _lookups(local)], [self.ENV, DESTINATION])
+
+    def test_origin_t6_shared_budget_resumes_between_origin_and_destination(self) -> None:
+        orca = self._open_origin(local_rows=1, remote_rows=200)
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_lookup_budget_exceeded")
+        self.assertEqual(len(_lookups(orca)), 400)
+        self.assertEqual(_lookups(orca)[-1][4:7], [self.ENV, "--dispatch", "ctx_sparse200"])
+        self._assert_released(self._stop(orca))
+        self.assertEqual([argv[4:7] for argv in _lookups(orca)[400:]], [[DESTINATION, "--dispatch", "ctx_sparse200"]])
+
+    def test_origin_t7_nested_and_concise_dispatch_fields_must_agree(self) -> None:
+        orca = self._open_origin(remote_rows=3)
+        _stopped(orca)
+        did = "ctx_sparse0"
+        invalid = [
+            {"dispatchId": "ctx_other"}, {"taskId": "task_other"}, {"runId": "run_other"},
+            {"dispatchId": None}, {"taskId": None}, {"cached": True}, {"partial": True},
+            {"worker": {"stage": "server_record", "dispatchId": "ctx_other"}},
+            {"worker": {"stage": "server_record", "taskId": "task_other"}},
+            {"dispatch": {"id": "ctx_other"}}, {"dispatch": {"taskId": "task_other"}},
+            {"dispatch": {"runId": "run_other"}}, {"server": {"environmentId": self.ENV}},
+            {"server": {"environmentId": "--invalid"}},
+        ]
+        for index, fields in enumerate(invalid, 1):
+            with self.subTest(fields=fields):
+                record = _server_record(did)
+                if "dispatch" in fields:
+                    record["dispatch"].update(fields["dispatch"])
+                else:
+                    record.update(fields)
+                orca.origins[did] = record
+                code, rows, _ = self._release(orca)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV] * index)
+                self.assertEqual(self._seats(), 1)
+
+        orca.origins[did] = _server_record(did)
+        for records in (orca.origins, orca.destinations):
+            for other in ("ctx_sparse1", "ctx_sparse2"):
+                record = records[other]
+                record.update(dispatchId=other, taskId=successor.synth_task(other), runId=record["dispatch"]["runId"])
+                if other == "ctx_sparse1":
+                    record.pop("dispatch")
+        self._assert_released(self._stop(orca))
+        self.assertEqual([argv[4] for argv in _lookups(orca)[len(invalid):]], [self.ENV, DESTINATION] * 3)
+
+    def test_origin_t8_binding_only_resumes_at_destination(self) -> None:
+        orca = self._open_origin()
+        did = "ctx_sparse0"
+        orca.destinations[did]["worker"].pop("worktreeId")
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
+        orca.destinations[did] = _full_identity(did)
+        self._assert_released(self._stop(orca))
+        self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV, DESTINATION, DESTINATION])
+
+    def test_origin_t9_unwritable_cache_still_serves_later_snapshots(self) -> None:
+        orca = self._open_origin(local_rows=1)
+        (self.state_dir / "orca-stop-identities.json").mkdir()
+        self._assert_released(self._stop(orca))
+        self.assertEqual(orca.read_index, 2)
+        self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV, self.ENV, DESTINATION])
+
+    def test_destination_must_be_distinct_from_resolved_list_environment(self) -> None:
+        orca = self._open_sparse(2)
+        _stopped(orca)
+        resolutions = []
+
+        def show(did, timeout):
+            if orca.calls[-1][4] == self.ENV:
+                return successor._ok(_server_record(did, orca.dest_run))
+            return successor._ok(_full_identity(did))
+
+        def runner(argv, **kwargs):
+            if argv[1:3] == ["environment", "show"]:
+                resolutions.append(argv[3:])
+                return successor._ok({"environment": {"id": resolved_id}})
+            return orca(argv, **kwargs)
+
+        orca.on_other_show = show
+        for resolved_id in (None, DESTINATION):
+            with self.subTest(resolved_id=resolved_id):
+                code, rows, _ = self._release(runner)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV])
+                self.assertEqual(self._seats(), 1)
+        resolved_id = "env_synth_origin"
+        self._assert_released(self._stop(runner))
+        self.assertEqual(resolutions, [["--environment", self.ENV, "--json"]] * 3)
+        self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV, DESTINATION] * 2)
+
+    def test_destination_rejects_unverified_mismatched_and_ambiguous_answers(self) -> None:
+        orca = self._open_origin()
+        _stopped(orca)
+        did = "ctx_sparse0"
+        invalid = [
+            {"dispatchId": "ctx_other"}, {"taskId": "task_other"}, {"dispatchId": None}, {"taskId": None},
+            {"dispatch": {"id": "ctx_other", "taskId": successor.synth_task(did)}},
+            {"dispatch": {"id": did, "taskId": "task_other"}}, {"dispatch": {}},
+            {"partial": True}, {"observation": {"status": "partial"}}, {"source": "cache"},
+            {"stage": "cached"}, {"stage": "server_record"},
+            {"worker": {**_full_identity(did)["worker"], "cached": True}},
+            {"projection": {"resource": {"source": "cache", "worktreeId": f"wt_synth_{did}"}}},
+            {"terminal": {"partial": True, "handle": successor.synth_handle(did)}},
+            {"terminal": {"handle": "term_other"}}, {"resource": {"worktreeId": "wt_other"}},
+        ]
+        for index, fields in enumerate(invalid, 1):
+            with self.subTest(fields=fields):
+                orca.destinations[did] = {**_full_identity(did), **fields}
+                code, rows, _ = self._release(orca)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV] + [DESTINATION] * index)
+                self.assertEqual(self._seats(), 1)
+        orca.destinations[did] = _full_identity(did)
+        self._assert_released(self._release(orca))
+
+    def test_destination_shares_origin_deadline_and_resumes_after_timeout(self) -> None:
+        orca = self._open_origin(remote_rows=4)
+        timeouts = []
+        with patch.object(exec_local_support, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+
+            def slow_show(did, timeout):
+                timeouts.append(timeout)
+                clock.monotonic.return_value += min(12, timeout)
+                if timeout < 12:
+                    raise subprocess.TimeoutExpired("worker-show", timeout)
+                return orca.show_other(did, timeout)
+
+            orca.on_other_show = slow_show
+            code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_lookup_budget_exceeded")
+        self.assertEqual(timeouts, [15] * 7 + [6])
+        orca.on_other_show = orca.show_other
+        self._assert_released(self._stop(orca))
+        self.assertEqual([argv[4:7] for argv in _lookups(orca)[8:]], [[DESTINATION, "--dispatch", "ctx_sparse3"]])
+
+    def test_completed_identity_survives_deadline_and_must_match_the_next_row(self) -> None:
+        orca = self._open_origin()
+        with patch.object(exec_local_support, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+
+            def advance_on_reread(o, read, offset):
+                if read == 2:
+                    clock.monotonic.return_value = 190.0
+
+            orca.on_list_page = advance_on_reread
+            code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_lookup_budget_exceeded")
+        orca.on_list_page = None
+        with patch.dict(orca.others[0], taskId="task_other"):
+            code, rows, _ = self._release(orca)
+            self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+            self.assertEqual(self._seats(), 1)
+        self._assert_released(self._stop(orca))
+        self.assertEqual([argv[4] for argv in _lookups(orca)], [self.ENV, DESTINATION])
+
     def test_t7_live_worktree_match_blocks_stop_and_verify(self) -> None:
         orca = self._open_sparse()
 
@@ -135,12 +453,13 @@ class StopIdentityTests(successor._StopSuccessorCase):
         orca.on_other_show = show
         code, rows, _ = self._stop(orca)
         self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
-        cached = json.loads((self.state_dir / "orca-stop-identities.json").read_text(encoding="utf-8"))
+        cached = json.loads((self.state_dir / "orca-stop-identities.json").read_text(encoding="utf-8"))[self.ENV]
         self.assertEqual(cached, {"ctx_sparse0": [successor.synth_task("ctx_sparse0"),
                                                   successor.synth_handle("ctx_sparse0"), "wt_synth_ctx_sparse0"]})
         self._assert_released(self._stop(orca))
         self.assertEqual([argv[6] for argv in _lookups(orca)], ["ctx_sparse0", "ctx_sparse1", "ctx_sparse1"])
 
+    @patch.object(exec_local_support, "_IDENTITY_LOOKUP_LIMIT", 60)
     def test_t9_lookup_budget_resumes_from_cache(self) -> None:
         orca = self._open_sparse(61)
         code, rows, _ = self._stop(orca)
@@ -149,6 +468,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
         self._assert_released(self._stop(orca))
         self.assertEqual([argv[6] for argv in _lookups(orca)], [f"ctx_sparse{i}" for i in range(61)])
 
+    @patch.object(exec_local_support, "_IDENTITY_LOOKUP_LIMIT", 60)
     def test_verify_budget_progress_is_available_to_stop(self) -> None:
         orca = self._open_sparse(61)
         _stopped(orca)
