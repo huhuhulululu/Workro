@@ -1022,24 +1022,31 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
 
     def test_failed_remote_rework_writer_and_stale_paused_state_resume_coordination_clock(self):
         # 1. Remote rework attempt 2 exits with a confirmed terminal failure (collect fail() at line 312).
+        env = self._git_env()
+        subprocess.run(["git", "clone", "-q", (self.tmp / "remote.git").as_uri(), str(self.writer_wt)],
+                       env=env, check=True)
+        (self.writer_wt / "note.txt").write_text("round one\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-qam", "synthetic round one"], cwd=self.writer_wt, env=env, check=True)
+        round_one_tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.writer_wt,
+                                                env=env, text=True).strip()
         review_state = self.state_dir / "runs" / "t1" / "review-state.json"
         history = ledger.Ledger(str(self.state_dir))
         verdict_rel = "reports/t1-rev/attempt-1.json"
         verdict_abs = self.state_dir / verdict_rel
         verdict_abs.parent.mkdir(parents=True, exist_ok=True)
         verdict_abs.write_text(json.dumps({
-            "repo": REPO_KEY, "base": self.base_sha, "tip": TIP_SHA, "diff_sha256": "c" * 64, "verdict": "reject: fix note.txt",
+            "repo": REPO_KEY, "base": self.base_sha, "tip": round_one_tip, "diff_sha256": "c" * 64, "verdict": "reject: fix note.txt",
         }), encoding="utf-8")
         history.append_many([
             {"type": "claim", "node": "t1-impl", "attempt": 1, "fence": 1, "status": "claimed"},
             {"type": "submit", "node": "t1-impl", "node_type": "implement", "attempt": 1, "fence": 1,
              "status": "submitted", "placement": "local", "worktree_path": str(self.writer_wt),
-             "sha": self.base_sha, "family": "fam-a", "risk": "small", "sample_ref": "ctx_1"},
+             "branch": "workro/t1-impl", "sha": self.base_sha, "family": "fam-a", "risk": "small", "sample_ref": "ctx_1"},
             {"type": "receipt", "node": "t1-impl", "node_type": "implement", "attempt": 1, "fence": 1,
-             "status": "completed", "commit": TIP_SHA, "sha": self.base_sha, "family": "fam-a", "exit_code": 0,
+             "status": "completed", "commit": round_one_tip, "sha": self.base_sha, "family": "fam-a", "exit_code": 0,
              "sample_ref": "ctx_1"},
             {"type": "reject", "node": "t1-impl", "attempt": 1, "fence": 1, "reason": "review_rework",
-             "commit": TIP_SHA, "sample_ref": "t1-rev", "report_path": verdict_rel},
+             "commit": round_one_tip, "sample_ref": "t1-rev", "report_path": verdict_rel},
         ])
         review_state.parent.mkdir(parents=True, exist_ok=True)
         review_state.write_text(json.dumps({"writer_attempt": 1, "started": time.time() - 5.0}), encoding="utf-8")
