@@ -881,7 +881,24 @@ def _already_operator_stopped(events, node_id, state):
     return _latest_operator_stopped_receipt(events, node_id, state) is not None
 
 
-def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None):
+def _stopped_base_fields(sub_ev, node, entry, task_id):
+    base_fields = {k: sub_ev[k] for k in _STOPPED_RELEASE_FIELDS if k in sub_ev and sub_ev[k] is not None}
+    base_fields.setdefault("node", node["id"])
+    base_fields.setdefault("node_type", node["type"])
+    base_fields.setdefault("graph", task_id)
+    base_fields.setdefault("feature", task_id)
+    base_fields["attempt"] = entry["attempt"]
+    base_fields["fence"] = entry["fence"]
+    base_fields["sample_ref"] = sub_ev["sample_ref"]
+    return base_fields
+
+
+def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None):
+    """Release an operator-stopped attempt only after a confirmed stop.
+
+    The stop path supplies ``stop_detail`` to end the Orca task and collect the unconfirmed reason and
+    receipt fields. The release path checks the existing task status and returns ``submission_live`` on refusal.
+    """
     state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
     node_id = node["id"]
     if len(node_inflight) != 1 or not state["active"] or state["fence"] < 1 or state["attempt"] < 1:
@@ -915,23 +932,19 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
         if not stopped:
             return 1, {"released": False, "reason": proof}
     else:
-        stopped, _ = workro_dispatch.exec_local.verify_orca_worker_stopped(
-            sub_ev, resolved_placement=placement, runner=command_runner, config_dir=config_dir,
+        stop_state, stop_reason = workro_dispatch.exec_local.confirm_orca_operator_stop(
+            sub_ev, end_task=stop_detail is not None, resolved_placement=placement, runner=command_runner,
+            config_dir=config_dir,
         )
-        if not stopped:
+        if stop_state != workro_dispatch.exec_local.STOP_CONFIRMED:
+            if stop_detail is not None and stop_state == workro_dispatch.exec_local.STOP_UNCONFIRMED:
+                stop_detail.update(reason=stop_reason, fields=_stopped_base_fields(sub_ev, node, entry, task_id))
             return 1, {"released": False, "reason": "submission_live"}
         proof = "orca_worker_show"
     if not reason_text:
         return 2, {"released": False, "reason": "release_reason_required"}
     ts = datetime.now(timezone.utc).timestamp()
-    base_fields = {k: sub_ev[k] for k in _STOPPED_RELEASE_FIELDS if k in sub_ev and sub_ev[k] is not None}
-    base_fields.setdefault("node", node_id)
-    base_fields.setdefault("node_type", node["type"])
-    base_fields.setdefault("graph", task_id)
-    base_fields.setdefault("feature", task_id)
-    base_fields["attempt"] = entry["attempt"]
-    base_fields["fence"] = entry["fence"]
-    base_fields["sample_ref"] = sub_ev["sample_ref"]
+    base_fields = _stopped_base_fields(sub_ev, node, entry, task_id)
     ledger.append_many([
         {**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": "operator_stopped", "exit_code": 1, "timestamp": ts},
         {**base_fields, "type": "worker_release", "state": "stopped_and_released", "status": "stopped_and_released", "reason": reason_text, "command": f"proof:{proof}", "timestamp": ts},
@@ -1052,9 +1065,18 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
         stop_doc = workro_dispatch.exec_local._try_parse_json_obj(stop_res.stdout)
         if stop_res.returncode != 0 or (stop_doc is not None and stop_doc.get("ok") is False):
             return 1, {"stopped": False, "node": node_id, "dispatch_id": dispatch_id, "reason": "worker_stop_failed"}
+        stop_detail = {}
         rel_code, rel_payload = _release_verified_stopped(
-            ledger, fresh, ctx, node_inflight, reason_text, runner=runner, config_dir=config_dir,
+            ledger, fresh, ctx, node_inflight, reason_text, runner=runner, config_dir=config_dir, stop_detail=stop_detail,
         )
+        if rel_code != 0 and stop_detail.get("reason"):
+            # worker-stop ran but the stop is not confirmed (a read failed or a check did not pass):
+            # record writer_unconfirmed with the named reason and keep the writer and its seat held.
+            ledger.append({
+                **stop_detail["fields"], "type": "receipt", "state": "writer_unconfirmed", "status": "failed",
+                "reason": stop_detail["reason"], "exit_code": 1, "timestamp": datetime.now(timezone.utc).timestamp(),
+            })
+            return 1, {"stopped": False, "node": node_id, "dispatch_id": dispatch_id, "reason": stop_detail["reason"]}
         if rel_code != 0:
             fail_reason = "stop_not_verified" if rel_payload.get("reason") == "submission_live" else (rel_payload.get("reason") or "stop_not_verified")
             return rel_code, {"stopped": False, "node": node_id, "dispatch_id": dispatch_id, "reason": fail_reason}
