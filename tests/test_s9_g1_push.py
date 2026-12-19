@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import unittest
@@ -672,6 +673,39 @@ raise SystemExit(proc.returncode)
             pre_dispatches = self._read_jsonl(self.remote_pre_dispatch_log)
             self.assertEqual([entry["task"] for entry in pre_dispatches], ["r-impl", "r-impl-attempt-2"])
             self.assertIsNotNone(pre_dispatches[1]["origin_round1"])
+
+    def test_resume_with_read_only_publish_lock_stops_until_writable(self) -> None:
+        extra_env = self._setup_stack(kill_mode="after_reject")
+        killed = self._run_driver_small(extra_env)
+        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+        round1_tip = self._round1_local_tip()
+
+        locks = list((self.state_dir / "clean-repos").glob("*.lock"))
+        self.assertEqual(len(locks), 1, locks)
+        lock = locks[0]
+        original_mode = stat.S_IMODE(lock.stat().st_mode)
+        lock.chmod(0o400)
+        try:
+            stopped = self._run_driver_small(extra_env)
+            self.assertEqual(stopped.returncode, 1, stopped.stderr)
+            self.assertIn("workro-run: rework local writer publish failed:", stopped.stderr)
+            self.assertNotIn("Traceback", stopped.stderr)
+            self.assertEqual(len(self._read_jsonl(self.workro_dispatch_log)), 1)
+            self.assertEqual(self._read_jsonl(self.remote_pre_dispatch_log), [])
+            self.assertEqual(self._read_jsonl(self.git_push_log), [])
+            self.assertIsNone(self._remote_ref("refs/heads/workro/r-impl"))
+        finally:
+            lock.chmod(original_mode)
+
+        resumed = self._run_driver_small(extra_env)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        pre_dispatches = self._read_jsonl(self.remote_pre_dispatch_log)
+        self.assertEqual([entry["task"] for entry in pre_dispatches], ["r-impl-attempt-2"])
+        self.assertEqual(pre_dispatches[0]["origin_round1"], round1_tip)
+        self.assertEqual(self._remote_ref("refs/heads/workro/r-impl"), round1_tip)
+        pushes = self._read_jsonl(self.git_push_log)
+        self.assertEqual([entry["returncode"] for entry in pushes], [0])
+        self._assert_no_force_push(pushes)
 
 
 if __name__ == "__main__":

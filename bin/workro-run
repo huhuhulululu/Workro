@@ -223,6 +223,8 @@ def _run_task(a, raw_argv, batch):
                                              base_branch=a.base_branch)
         except accept.ReviewRejected as exc:
             raise accept.ReviewRejected(f"rework local writer publish failed: {exc}") from exc
+        except OSError as exc:
+            raise accept.ReviewRejected(f"rework local writer publish failed: {exc.strerror or type(exc).__name__}") from exc
     drive = slot_hold.node_driver(
         a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
         impl_id, node_ref, review_state, review_state_path, REVIEW_BUDGET_S, _task, upstream_tip, batch,
