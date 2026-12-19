@@ -153,6 +153,19 @@ class DeployRootStartTests(test_engine_pin_start._TreeBase, unittest.TestCase):
         (self.config / "deploy.json").write_text(json.dumps({"deploy_root": str(self.deploy_root)}))
         self.assertEqual(self.start()["source"], "last_deployed")
 
+    def test_p8_driver_fixtures_ignore_parent_home_marker(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
+        self.write_marker(self.deploy_root)
+        root = test_deploy_gate.ROOT
+        env = dict(self.environ, PATH=os.environ["PATH"], PYTHONPATH=str(root / "src"),
+                   GIT_CONFIG_NOSYSTEM="1")
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest",
+             "tests.test_workro_run_guardrails", "tests.test_lane_caps", "tests.test_m1_cli_sibling_pin"],
+            cwd=root, env=env, text=True, capture_output=True, timeout=110,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 class DeployRootScriptTests(unittest.TestCase):
     def setUp(self):

@@ -458,6 +458,8 @@ def _run_cap_wave(mode: str, *, interleave: bool):
     driver = runpy.run_path(str(_DRIVER))["main"].__globals__
     tmp = tempfile.TemporaryDirectory(prefix="workro-cap-wave-")
     root = Path(tmp.name)
+    home = root / "home"
+    home.mkdir()
     state = root / "state"
     state.mkdir()
     (root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}), encoding="utf-8")
@@ -547,7 +549,7 @@ def _run_cap_wave(mode: str, *, interleave: bool):
     preflight = Mock(return_value=("orca", "git", str(root), "https://example.invalid/repo.git", ["true"], None, None))
     err = io.StringIO()
     try:
-        with patch.dict(driver, {"sh": fake_sh, "preflight": preflight}):
+        with patch.dict(driver, {"sh": fake_sh, "preflight": preflight}), patch.dict(os.environ, {"HOME": str(home)}):
             with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                 try:
                     driver["main"](args)

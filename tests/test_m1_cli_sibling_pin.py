@@ -44,6 +44,7 @@ class SiblingWorkroPinTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
         # The decoy sits ahead of everything else on PATH, including the checkout's own bin directory.
         env["PATH"] = f"{self.decoy_dir}{os.pathsep}{fx.stub_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["HOME"] = str(fx.home_dir)
         env["WORKRO_CONFIG_DIR"] = str(fx.cfg_dir)
         cmd = [sys.executable, "-B", str(fx.driver), "--task-file", str(fx.task_file), "--repo", REPO_KEY,
                "--allowed-file", "note.txt", "--verify", "true", "--data-level", "normal",
