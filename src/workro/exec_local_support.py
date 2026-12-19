@@ -949,6 +949,8 @@ def _read_orca_worker_stopped(
 # ---------- Confirmed operator stop (workro stop, release --verify-stopped) ----------
 
 _TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
+_TERMINAL_WORKER_ROW_STATES: FrozenSet[str] = frozenset({"succeeded", "failed", "stopped"})
+_TERMINAL_DISPATCH_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "stopped"})
 _RELEASED_TERMINAL_STATE = "released"
 _WORKER_LIST_READS = 2
 
@@ -1012,6 +1014,18 @@ def _row_worktree_id(row: Mapping[str, Any]) -> Optional[str]:
 
 def _row_handles(row: Mapping[str, Any]) -> List[str]:
     return [h for h in (_canon(row.get("agentTerminalHandle")), _terminal_handle(row.get("terminal"))) if h is not None]
+
+
+def _is_ended_worker_row(row: Mapping[str, Any]) -> bool:
+    """Return True when a worker-list row carries both a terminal workerState and terminal dispatchStatus."""
+    worker_state = row.get("workerState")
+    dispatch_status = row.get("dispatchStatus")
+    return (
+        _is_canonical_str(worker_state)
+        and worker_state.lower() in _TERMINAL_WORKER_ROW_STATES
+        and _is_canonical_str(dispatch_status)
+        and dispatch_status.lower() in _TERMINAL_DISPATCH_STATUSES
+    )
 
 
 def _task_rows(result: Any) -> Optional[List[Any]]:
@@ -1228,7 +1242,7 @@ def confirm_orca_operator_stop(
     ``(STOP_UNCONFIRMED, reason)`` when that worker-show cannot be read, ending its Orca task (G1) fails or a
     later check fails (the reason names the failed read or check), and
     ``(STOP_CONFIRMED, state)`` only when (a) the dispatch is stopped, (b) its origin task reads terminal,
-    (c) no other unreleased dispatch shares its task, terminal handle or worktree in two complete
+    (c) no other non-ended unreleased dispatch shares its task, terminal handle or worktree in two complete
     worker-list reads, and (d) for remote placements its own resource is released.
 
     Only the stop command sets ``end_task`` to end the origin task before reading its status.
@@ -1345,7 +1359,11 @@ def confirm_orca_operator_stop(
     for rows in reads:
         for row in rows:
             other_dispatch = row.get("dispatchId")
-            if other_dispatch == dispatch_id or row.get("terminalState") == _RELEASED_TERMINAL_STATE:
+            if (
+                other_dispatch == dispatch_id
+                or row.get("terminalState") == _RELEASED_TERMINAL_STATE
+                or _is_ended_worker_row(row)
+            ):
                 continue
             other_task = _canon(row.get("taskId"))
             other_handles = _row_handles(row)
