@@ -4,9 +4,7 @@ from __future__ import annotations
 import atexit
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-import hashlib
 import json
-import os
 import subprocess
 import sys
 from threading import Event, Lock, Thread
@@ -14,15 +12,11 @@ from threading import Event, Lock, Thread
 from . import slots
 from .accept_policy import parse_driver_response
 from .ledger import LedgerError
-from .scheduler import is_needs_human_receipt
+from .scheduler_graph import is_needs_human_receipt
+from .slots import slot_key as slot_key
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
 NONLOCAL_DISPATCH = "nonlocal"
-
-
-def slot_key(state_dir, task, node, attempt, fence):
-    fields = [os.path.realpath(state_dir), task, node, attempt, fence]
-    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -40,14 +34,22 @@ class Attempt:
         return None
 
     def receipted(self, events, *, before_submit=False):
+        submitted = False
         for event in events:
-            if event.get("type") != "receipt" or event.get("node") != self.node:
+            if event.get("node") != self.node:
                 continue
-            if event.get("attempt") != self.number or (event.get("graph") or self.task) != self.task:
+            if event.get("attempt") != self.number or (event.get("graph") or event.get("feature") or self.task) != self.task:
                 continue
+            kind, state = event.get("type"), event.get("state")
             status, fence = event.get("status"), event.get("fence")
-            if event.get("state") == "before_submit_point":
-                if before_submit and fence in (None, self.fence) and status in (
+            if kind in ("submit", "unknown_submitted", "dispatch_unknown") and fence == self.fence:
+                submitted = True
+            if kind == "worker_release" and fence == self.fence and status in ("stopped_and_released", "operator_override"):
+                return True
+            if kind != "receipt" or state == "writer_unconfirmed":
+                continue
+            if state == "before_submit_point":
+                if before_submit and not submitted and fence in (None, self.fence) and status in (
                     "before_submit_point", "submit_not_started", "backpressure",
                 ):
                     return True
@@ -64,9 +66,10 @@ class _DriverSlots:
         self._lock = Lock()
         self._exit_registered = False
 
-    def _take(self, attempt, lane, kind="heavy", placement="local"):
+    def _take(self, attempt, lane, kind="heavy", placement="local", *, resuming=False):
         return slots.take(slot_key(self.history.state_dir, attempt.task, attempt.node, attempt.number, attempt.fence),
-                          placement=placement, lane=lane, kind=kind, config_dir=self.config_dir)
+                          placement=placement, lane=lane, kind=kind, config_dir=self.config_dir,
+                          driver=True, resuming=resuming)
 
     def _remember(self, attempt, slot, since):
         # Called with _lock held. Keep even a failed batch task's unsettled slots until process exit.
@@ -170,7 +173,7 @@ class _DriverSlots:
                     return
             while not finished.is_set():
                 try:
-                    slot = self._take(attempt, lane, kind, placement)
+                    slot = self._take(attempt, lane, kind, placement, resuming=True)
                 except slots.SlotError:
                     finished.wait(0.25)
                     continue

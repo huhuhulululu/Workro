@@ -613,10 +613,13 @@ def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
 def _dispatch_seat(locks, ledger, key, *, placement, lane, kind, driver_slot):
     """Acquire or verify a seat and make a non-local dispatch visible to host counts."""
     local = placement == "local"
-    needs_seat = local or slots.placement_has_host(placement)
+    mapped = slots.placement_has_host(placement)
+    needs_seat = local or mapped
     if needs_seat:
         if driver_slot is None:
             locks.enter_context(slots.take(key, placement=placement, lane=lane, kind=kind))
+        elif mapped:
+            locks.enter_context(slots.share_driver_slot(key, placement=placement, lane=lane, kind=kind))
         elif not slots.is_held(key, placement=placement, lane=lane, kind=kind):
             raise slots.SlotError("the matching driver slot is absent", code="driver_slot_not_held")
     if not local:
@@ -1321,7 +1324,9 @@ def dispatch_node(
             if (target_placement != "local" or driver_slot is not None) and not (cursor_config and cursor_config.preflight_error):
                 launch_slot()
             if target_placement == "local":
-                result = exec_local.execute_local(validated, launch_slot=launch_slot, **exec_kwargs)
+                result = exec_local.execute_local(
+                    validated, launch_slot=launch_slot if driver_slot is None else None, **exec_kwargs,
+                )
         except (slots.SlotError, host_reservations.HostReservationError) as exc:
             return _refuse_dispatch_seat(exc)
         if claude_cloud_review:

@@ -380,16 +380,20 @@ class SlotHoldTests(TestCase):
     def test_h2_timeout_without_dispatch_id(self):
         self._assert_ambiguous_exit("timeout-without-id", None)
 
-    def test_h3_sigkill_releases_while_dispatch_is_still_alive(self):
+    def test_h3_sigkill_keeps_seat_while_dispatch_is_still_alive(self):
+        self._set_limits(hosts={"fixture": {"placements": ["local"], "max_total": 1, "max_heavy": 1}})
         with self._start_driver("kill") as (proc, _):
             launched = self._keys("at-launch")
             proc.send_signal(signal.SIGKILL)
             self.assertEqual(proc.wait(timeout=10), -signal.SIGKILL)
             after_kill = self._snapshot()
+            occupied = slots.occupancy(config_dir=self.fixture.config_dir)["hosts"]["fixture"]
             self.assertFalse((self.root / "dispatch-exited").exists())
         _wait_for_file(self.root / "dispatch-exited")
         self.assertEqual(launched, {self._claim_key()})
-        self.assertEqual(after_kill, set())
+        self.assertEqual(after_kill, launched)
+        self.assertEqual(occupied["total"], 1)
+        self.assertEqual(slots.occupancy(config_dir=self.fixture.config_dir)["hosts"]["fixture"]["total"], 1)
 
     def _hold_only_slot(self):
         limits = self.fixture.config_dir / "limits.json"

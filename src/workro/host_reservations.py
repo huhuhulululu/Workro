@@ -536,11 +536,12 @@ def _validate_entry_dict(token_key: Any, raw: Any) -> Dict[str, Any]:
     return entry
 
 
-def _read_registry_locked(cfg_dir: Path) -> Dict[str, Any]:
-    rpath = cfg_dir / REGISTRY_FILENAME
+def _read_registry_locked(cfg_dir: Union[Path, int]) -> Dict[str, Any]:
+    dir_fd = cfg_dir if isinstance(cfg_dir, int) else None
+    rpath = REGISTRY_FILENAME if dir_fd is not None else cfg_dir / REGISTRY_FILENAME
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(rpath, flags)
+        fd = os.open(rpath, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         return {"version": REGISTRY_VERSION, "entries": {}, "state_dirs": [], "released": []}
     except OSError as exc:
@@ -973,17 +974,19 @@ def _record_activity(activity: Dict[str, Any], ev: Mapping[str, Any], state: str
         activity.update(state=state, failed=False, worker_released=False)
 
 
-def _settles(activity: Dict[str, Any], ev: Mapping[str, Any]) -> bool:
-    kind = ev.get("type")
-    if kind == "worker_release" and ev.get("status") in _CONFIRMED_RELEASES:
-        if ev.get("status") == "operator_override":
+def _settles(activity: Dict[str, Any], ev: Mapping[str, Any], *, host_seat: bool = False) -> bool:
+    kind, status = ev.get("type"), ev.get("status")
+    if kind == "worker_release" and status in _CONFIRMED_RELEASES:
+        if status == "operator_override" or (host_seat and status == "stopped_and_released"):
             return True
         activity["worker_released"] = True
     elif kind == "receipt":
         basis = activity["event"]
+        if host_seat and ev.get("state") != "writer_unconfirmed" and is_needs_human_receipt(ev):
+            return True
         if _is_explicit_terminal_receipt(ev, basis if basis.get("node") is not None else None):
             return True
-        if ev.get("status") == "failed" or is_needs_human_receipt(ev):
+        if status == "failed" or is_needs_human_receipt(ev):
             activity["failed"] = True
     return activity.get("failed", False) and activity.get("worker_released", False)
 
@@ -1058,7 +1061,9 @@ def _evaluate_entry_against_events(
     return dict(entry, state=state), False
 
 
-def _extract_unsettled_ledger_attempts(events: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def _extract_unsettled_ledger_attempts(
+    events: Sequence[Mapping[str, Any]], *, host_seats: bool = False,
+) -> List[Dict[str, Any]]:
     """Project submit and unknown observations into active attempts, in ledger order."""
     routes: Dict[Tuple[str, Optional[int]], str] = {}
     latest_routes: Dict[str, Tuple[Optional[int], str]] = {}
@@ -1085,13 +1090,14 @@ def _extract_unsettled_ledger_attempts(events: Sequence[Mapping[str, Any]]) -> L
                     if route is None and (last_fence is None or fence is None):
                         route = last_placement
                 host, pool = _ledger_event_host_pool(ev, route)
-                active.append({"state": state, "event": ev, "host": host, "pool": pool, "index": index})
+                active.append({"state": state, "event": ev, "host": host, "pool": pool,
+                               "placement": route or host, "index": index})
             continue
 
         if kind not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
             continue
         matches = [item for item in active if _same_attempt(item["event"], ev)]
-        if len(matches) == 1 and _settles(matches[0], ev):
+        if len(matches) == 1 and _settles(matches[0], ev, host_seat=host_seats):
             active.remove(matches[0])
     return active
 
@@ -1100,6 +1106,21 @@ def count_local_attempts(events: Sequence[Mapping[str, Any]]) -> int:
     if any(not isinstance(ev.get("type"), str) or ev["type"] not in EVENT_TYPES for ev in events):
         raise HostReservationError("unknown ledger event type", code="ledger_unreadable")
     return sum(item["pool"] == "local" and item["host"] == "local" for item in _extract_unsettled_ledger_attempts(events))
+
+
+def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mapping[str, Any]]]:
+    """Yield state directory, resolved placement and submission under the caller's host lock.
+
+    Pool reconciliation can close a terminal and mark its reservation released.
+    Only matching ledger events can settle the submission for host occupancy.
+    """
+    doc = _read_registry_locked(cfg_fd)
+    directories = set(doc["state_dirs"])
+    directories.update(entry["state_dir"] for entry in doc["entries"].values())
+    for state_dir in sorted(directories):
+        events = _read_ledger_events_readonly(state_dir)
+        for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
+            yield state_dir, attempt["placement"], attempt["event"]
 
 
 def _reconcile_registry(
