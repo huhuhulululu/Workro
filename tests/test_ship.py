@@ -508,9 +508,24 @@ class ShipTest(unittest.TestCase):
 
     def test_s2_recorded_main(self):
         self.interrupt_at("gate")
-        self.main = OTHER
-        self.refuse("main_moved")
-        self.assertEqual(len(self.dispatches), 1)
+        self.main = self.parent = OTHER
+        self.merge_bases[OTHER, HEAD] = BASE
+        gh, second = self.gh, RUN + 1
+
+        def rebound_gate(args, payload):
+            if args[:3] == ["run", "download", str(second)]:
+                return gh([*args[:2], str(RUN), *args[3:]], payload)
+            if args[0] == "api" and args[1] == f"repos/{REPO}/actions/workflows/merge-gate.yml/dispatches":
+                gh(args, payload)
+                return {"workflow_run_id": second}
+            if args[0] == "api" and args[1] == f"repos/{REPO}/actions/runs/{second}":
+                return dict(self.run, id=second, head_sha=OTHER)
+            return gh(args, payload)
+
+        self.gh = rebound_gate
+        self.success()
+        self.assertEqual(self.dispatches, [{"base_sha": base, "head_shas": HEAD} for base in (MAIN, OTHER)])
+        self.assertEqual(self.merges, [["7", HEAD, "--run", str(second)]])
 
     def test_s2_recorded_heads(self):
         self.interrupt_at("gate")
