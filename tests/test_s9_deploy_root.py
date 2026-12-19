@@ -1,0 +1,189 @@
+"""Deploy discovery through the real start check, doctor CLI and installed deploy gate."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from tests import test_deploy_gate, test_engine_pin_start
+from tests.test_doctor import _clean_limits
+from workro.engine_pin import EngineStartRefused, check_start
+
+
+class DeployRootStartTests(test_engine_pin_start._TreeBase, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        home = self.tmp / "home"
+        home.mkdir()
+        self.config = self.tmp / "cfg"
+        self.config.mkdir()
+        self.marker = home / ".local/state/workro/deploy-root"
+        self.environ = {"HOME": str(home)}
+
+    def write_marker(self, root):
+        self.marker.parent.mkdir(parents=True, exist_ok=True)
+        self.marker.write_text(f"{root}\n", encoding="utf-8")
+
+    def test_p1_marker_enforces_deployed_commit(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, "a" * 40)
+        self.write_marker(self.deploy_root)
+        with self.assertRaisesRegex(EngineStartRefused, "^engine_commit_not_deployed:"):
+            self.start()
+        self.assertFalse((self.run_dir / "engine.json").exists())
+        self.assertEqual(self.start(pin=self.commit)["source"], "explicit_pin")
+
+    def test_p2_fresh_home_is_unenforced(self):
+        self.assertEqual(self.start()["source"], "unenforced")
+        self.assertFalse(self.marker.parent.exists())
+
+    def test_p3_doctor_reports_only_enforcement_and_source(self):
+        for name, doc in (("routing", {}), ("lanes", {"lanes": []}), ("limits", _clean_limits())):
+            (self.config / f"{name}.json").write_text(json.dumps(doc), encoding="utf-8")
+        env = dict(self.environ, PATH=os.environ["PATH"], WORKRO_CONFIG_DIR=str(self.config),
+                   WORKRO_CAPACITY_SCRIPT=sys.executable, PYTHONPATH=str(test_deploy_gate.ROOT / "src"))
+
+        def doctor(*args):
+            return subprocess.run([sys.executable, "-B", "-m", "workro", "doctor", *args],
+                                  env=env, capture_output=True, timeout=15)
+
+        def assert_status(source):
+            status = doctor("--start-check")
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(status.stderr, b"")
+            self.assertEqual(len(status.stdout.splitlines()), 1)
+            self.assertEqual(json.loads(status.stdout), {"enforced": source != "unset", "source": source})
+            self.assertNotIn(b"/", status.stdout)
+
+        plain = doctor()
+        self.assertEqual((plain.returncode, plain.stdout, plain.stderr), (0, b'{"ok":true,"findings":[]}\n', b""))
+        assert_status("unset")
+        test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
+        self.write_marker(self.deploy_root)
+        assert_status("marker")
+        (self.config / "deploy.json").write_text(json.dumps({"deploy_root": str(self.deploy_root)}))
+        assert_status("deploy.json")
+        env["WORKRO_DEPLOY_ROOT"] = str(self.deploy_root)
+        assert_status("env")
+        self.assertEqual(doctor().stdout, plain.stdout)
+
+    def test_p4_explicit_root_wins_over_other_marker(self):
+        other = self.tmp / "other"
+        test_engine_pin_start._write_pointer(other, self.commit)
+        self.write_marker(other)
+        test_engine_pin_start._write_pointer(self.deploy_root, "b" * 40)
+        self.environ["WORKRO_DEPLOY_ROOT"] = str(self.deploy_root)
+        self.assertRefused("engine_commit_not_deployed")
+        test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
+        self.assertEqual(self.start()["source"], "last_deployed")
+
+    def test_p5_marker_without_pointer_refuses_start(self):
+        self.write_marker(self.deploy_root)
+        with self.assertRaisesRegex(EngineStartRefused, "^engine_deploy_root_unset:") as caught:
+            self.start()
+        self.assertIn("WORKRO_DEPLOY_ROOT", caught.exception.detail)
+        self.assertIn("deploy_root", caught.exception.detail)
+        self.assertEqual(len(caught.exception.detail.splitlines()), 1)
+        self.assertFalse((self.run_dir / "engine.json").exists())
+        self.assertEqual(self.start(pin=self.commit)["source"], "explicit_pin")
+
+    def test_missing_home_does_not_consult_process_home(self):
+        self.write_marker(self.deploy_root)
+        with patch.dict(os.environ, self.environ):
+            self.assertEqual(self.start(environ={})["source"], "unenforced")
+
+    def test_invalid_markers_fail_closed_unless_config_overrides_them(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
+        self.write_marker(self.deploy_root)
+        (self.config / "deploy.json").write_text("{}")
+        for content in (b"", b"relative", b"/bad\0path", b"\xff", b"/one\n/two\n"):
+            with self.subTest(content=content):
+                self.marker.write_bytes(content)
+                self.assertRefused("engine_deploy_root_unset")
+        self.write_marker(self.deploy_root)
+        self.marker.chmod(0)
+        self.assertRefused("engine_deploy_root_unset")
+        self.marker.unlink()
+        self.marker.mkdir()
+        self.assertRefused("engine_deploy_root_unset")
+        self.marker.rmdir()
+        self.marker.symlink_to(self.config / "deploy.json")
+        self.assertRefused("engine_deploy_root_unset")
+        (self.config / "deploy.json").write_text(json.dumps({"deploy_root": str(self.deploy_root)}))
+        self.assertEqual(self.start()["source"], "last_deployed")
+
+
+class DeployRootScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.gate = test_deploy_gate.DeployGateTest()
+        self.addCleanup(self.gate.doCleanups)
+        self.gate.setUp()
+        self.home = self.gate.root / "home"
+        self.home.mkdir()
+        self.gate.env["HOME"] = str(self.home)
+        self.marker = self.home / ".local/state/workro/deploy-root"
+        self.gate.install()
+
+    def test_p6_deploy_output_permissions_and_failures(self):
+        gate = self.gate
+        self.assertFalse(self.marker.exists())
+        gate.env["STATE"] = "failure"
+        gate.deploy(expected=3)
+        self.assertFalse(self.marker.exists())
+        del gate.env["STATE"]
+        result = gate.deploy()
+        drift = f"drift=0 {gate.env['TARGET']}\n"
+        self.assertEqual(result.stdout, f"{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(self.marker.is_file())
+        self.assertEqual(self.marker.read_text(), f"{gate.dest}\n")
+        self.assertEqual(stat.S_IMODE(self.marker.lstat().st_mode), 0o600)
+
+        previous = gate.cursor.read_bytes()
+        before = self.marker.stat()
+        (gate.src / "bin/sample").write_text("dirty")
+        self.assertIn("工作树不干净", gate.deploy(expected=3).stderr)
+        self.assertEqual(self.marker.read_text(), f"{gate.dest}\n")
+        self.assertEqual(self.marker.stat().st_mtime_ns, before.st_mtime_ns)
+        gate.commit()
+        self.marker.unlink()
+        self.marker.mkdir()
+        failed = gate.deploy(expected=2)
+        self.assertEqual(len(failed.stderr.splitlines()), 1)
+        self.assertIn("deploy-root", failed.stderr)
+        self.assertEqual(list(self.marker.parent.iterdir()), [self.marker])
+        self.assertEqual(gate.cursor.read_bytes(), previous)
+        self.assertEqual((gate.dest / "release/bin/sample").read_text(), "one")
+
+    def test_failed_marker_write_discards_a_stale_root(self):
+        old = self.gate.root / "previous"
+        test_engine_pin_start._write_pointer(old, "b" * 40)
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text(f"{old}\n")
+        self.addCleanup(self.marker.parent.chmod, 0o700)
+        self.marker.parent.chmod(0o100)
+        result = self.gate.deploy(expected=2)
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertIn("deploy-root", result.stderr)
+        self.assertEqual(stat.S_IMODE(self.marker.parent.stat().st_mode), 0o100)
+        self.marker.parent.chmod(0o700)
+        self.assertEqual(list(self.marker.parent.iterdir()), [])
+        self.assertFalse(self.gate.cursor.exists())
+        self.assertFalse((self.gate.dest / "release").exists())
+
+    def test_p7_deploy_and_start_share_home_even_with_xdg_set(self):
+        gate = self.gate
+        other_state = gate.root / "other-state"
+        other_state.mkdir()
+        gate.env["XDG_STATE_HOME"] = str(other_state)
+        gate.deploy()
+        self.assertEqual(list(other_state.iterdir()), [])
+        self.assertTrue(self.marker.is_file())
+        self.assertEqual(self.marker.read_text(), f"{gate.dest}\n")
+        record = check_start(gate.src, gate.root / "run", gate.root, environ=gate.env)
+        self.assertEqual(record["source"], "last_deployed")
+        self.assertEqual(record["commit"], gate.env["TARGET"])

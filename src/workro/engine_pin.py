@@ -4,6 +4,7 @@ bin/workro-run calls :func:`check_start` once per run, before any dispatch.
 It refuses, each with its own named reason, to start from:
 
 * ``engine_deploy_root_unavailable`` a configured deploy root that cannot be read or traversed;
+* ``engine_deploy_root_unset`` a deployment marker that cannot identify a deployed root;
 * ``engine_release_directory``  the deploy release directory (mutable; a later deploy swaps it mid-run);
 * ``engine_not_git_checkout``   a tree that is not the top of a git checkout;
 * ``engine_checkout_dirty``     a checkout with modified or untracked files;
@@ -16,9 +17,9 @@ On the first start it writes ``engine.json`` (``commit``, ``root``, ``recorded_a
 state directory; on resume it refuses with ``engine_resume_commit_changed`` when the tree's commit
 differs from the recorded one.
 
-The deploy root comes from ``WORKRO_DEPLOY_ROOT`` or the ``deploy_root`` key of
-``$WORKRO_CONFIG_DIR/deploy.json``. Only an explicit root or pin enables checkout enforcement.
-Development and test copies without either record ``source=unenforced`` (commit ``null`` outside a
+The deploy root comes from ``WORKRO_DEPLOY_ROOT``, the ``deploy_root`` key of
+``$WORKRO_CONFIG_DIR/deploy.json`` or, for unpinned starts, the last deployment's per-user marker.
+Development and test copies without a root or pin record ``source=unenforced`` (commit ``null`` outside a
 checkout). Release directory detection and resume commit comparisons always apply.
 """
 from __future__ import annotations
@@ -75,27 +76,10 @@ def _read_regular(path: Path, label: str, reason: str, max_bytes: int = _MAX_SMA
         _refuse(reason, f"{label} is not UTF-8")
 
 
-def deploy_root(config_dir: str | os.PathLike | None, environ) -> Path | None:
-    if DEPLOY_ROOT_ENV in environ:
-        value = environ[DEPLOY_ROOT_ENV]
-    elif config_dir is not None:
-        text = _read_regular(Path(config_dir, "deploy.json"), "deploy.json", "engine_deploy_config_invalid")
-        if text is None:
-            return None
-        try:
-            doc = json.loads(text)
-        except ValueError:
-            _refuse("engine_deploy_config_invalid", "deploy.json is not valid JSON")
-        if not isinstance(doc, dict):
-            _refuse("engine_deploy_config_invalid", "deploy.json is not a JSON object")
-        if "deploy_root" not in doc:
-            return None
-        value = doc["deploy_root"]
-    else:
-        return None
+def _validated_root(value, *, strip=True) -> Path:
     if not isinstance(value, str):
         _refuse("engine_deploy_config_invalid", "deploy_root must be a string")
-    raw = value.strip()
+    raw = value.strip() if strip else value
     if not os.path.isabs(raw) or "\0" in raw:
         _refuse("engine_deploy_config_invalid", "deploy root must be an absolute path")
     try:
@@ -106,6 +90,57 @@ def deploy_root(config_dir: str | os.PathLike | None, environ) -> Path | None:
             or not os.access(raw, os.R_OK | os.X_OK)):
         _refuse("engine_deploy_root_unavailable", "部署根目录必须是可读取、可进入的目录")
     return Path(os.path.realpath(raw))
+
+
+def _marker_root(home: str) -> Path | None:
+    marker = Path(home, ".local/state/workro/deploy-root")
+    reason = "engine_deploy_root_unset"
+    detail = "部署标记无效或缺少 last-deployed，请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root"
+    try:
+        mode = marker.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    except OSError:
+        _refuse(reason, detail)
+    # Reject FIFOs before opening them, and unreadable files even when running as root.
+    if not stat.S_ISREG(mode) or not mode & 0o444:
+        _refuse(reason, detail)
+    try:
+        text = _read_regular(marker, "deploy-root", reason)
+        raw = (text or "").removesuffix("\n")
+        root = _validated_root(raw, strip=False)
+        if "\n" in raw or "\r" in raw or not root.joinpath(*POINTER_PARTS).is_file():
+            _refuse(reason, detail)
+        return root
+    except (EngineStartRefused, OSError, ValueError):
+        _refuse(reason, detail)
+
+
+def resolve_deploy_root(config_dir, environ, *, use_marker=True) -> tuple[Path | None, str]:
+    """Identify the effective root and its source for the driver and doctor."""
+    if DEPLOY_ROOT_ENV in environ:
+        return _validated_root(environ[DEPLOY_ROOT_ENV]), "env"
+    if config_dir is not None:
+        text = _read_regular(Path(config_dir, "deploy.json"), "deploy.json", "engine_deploy_config_invalid")
+        if text is not None:
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                _refuse("engine_deploy_config_invalid", "deploy.json is not valid JSON")
+            if not isinstance(doc, dict):
+                _refuse("engine_deploy_config_invalid", "deploy.json is not a JSON object")
+            if "deploy_root" in doc:
+                return _validated_root(doc["deploy_root"]), "deploy.json"
+    home = environ.get("HOME")
+    if use_marker and home and os.path.isabs(home):
+        root = _marker_root(home)
+        if root is not None:
+            return root, "marker"
+    return None, "unset"
+
+
+def deploy_root(config_dir: str | os.PathLike | None, environ, *, use_marker=True) -> Path | None:
+    return resolve_deploy_root(config_dir, environ, use_marker=use_marker)[0]
 
 
 def _within(path: Path, parent: Path) -> bool:
@@ -225,7 +260,7 @@ def _check_start(root: Path, run_dir: Path, config_dir, pin, environ, now) -> di
         pin = pin.strip().lower()
         if not _SHA_RE.fullmatch(pin):
             _refuse("engine_pin_invalid", "--engine-pin must name a full commit sha")
-    droot = deploy_root(config_dir, environ)
+    droot = deploy_root(config_dir, environ, use_marker=pin is None)
     if is_release_tree(root, droot):
         _refuse("engine_release_directory", "refusing to run from the deploy release directory; "
                 "start from a detached git checkout of the last-deployed commit")
