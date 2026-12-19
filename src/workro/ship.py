@@ -582,9 +582,10 @@ class Journal:
 
     def pin(self, binding):
         if self.rebound:
-            # Persist the fresh record only once the retry passes its prechecks.
-            fresh, self.record, self.rebound = self.record, None, False
-            self.save(**fresh)
+            # Persist the fresh record only once the retry passes its prechecks. The
+            # in-memory record stays set if the write fails, so a failure status follows.
+            self.save()
+            self.rebound = False
             return
         if self.record is None:
             self.save(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
@@ -741,14 +742,16 @@ def binding_for(hosted, snapshot, main, tasks, lines):
     return GateBinding(hosted.repo.lower(), target.pr, main, heads, tree, first, evidence)
 
 
-def prepare(hosted, journal, engine, scratch, main, tasks):
+def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
+    """Bind this invocation to main. Only a real run (retry) re-binds a stale record;
+    the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
     recovering = phase in ("merging", "complete")
     basis = GateBinding.parse(journal.record).main if recovering else main
     stale = False
     if not recovering:
         if journal.record:
-            stale = journal.stale(main)
+            stale = retry and journal.stale(main)
             require(stale or GateBinding.parse(journal.record).main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks)
@@ -942,7 +945,8 @@ def main(argv=None):
             try:
                 deadline = time.monotonic() + args.timeout
                 with tempfile.TemporaryDirectory() as scratch:
-                    snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
+                    snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
+                                                       retry=not args.check_only)
                     if args.check_only:
                         mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
                     else:

@@ -1,9 +1,11 @@
 """A retry after a known failed attempt re-binds to the current main and dispatches a new gate."""
 
 import json
+import os
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
 
 from tests import test_s9_ship_fix
 from tests.test_ship import BASE, CHANGE, HEAD, MAIN, OTHER, REPO, RUN, SQUASH
@@ -181,6 +183,51 @@ class ShipMainMoved(unittest.TestCase):
         self.runs[RUN].update(run_attempt=2, conclusion="success")
         self.cli.refuse("run_binding_mismatch")
         self.assertEqual((len(self.cli.dispatches), self.cli.merges), (1, []))
+
+    def state_files(self):
+        return {path: path.read_bytes() for path in self.cli.state.rglob("*") if path.is_file()}
+
+    def test_check_only_refuses_recorded_red_gate(self):
+        # The read-only preflight reads the recorded gate; only a real retry re-binds.
+        self.red_gate_then_retry("failure")
+        before = self.state_files()
+        statuses = len(self.cli.statuses)
+        result = self.cli.invoke(check_only=True)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("gate_failed", result.stderr)
+        self.move_main(OTHER)
+        result = self.cli.invoke(check_only=True)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("main_moved", result.stderr)
+        self.assertEqual(self.state_files(), before)
+        self.assertEqual((len(self.cli.dispatches), len(self.cli.statuses)), (1, statuses))
+        mail = self.cli.success()
+        self.assertEqual([item["base_sha"] for item in self.cli.dispatches], [MAIN, OTHER])
+        self.assert_completed(OTHER, RUN + 1, mail)
+
+    def test_failed_rebind_write_reports_failure_status(self):
+        self.cli.interrupt_at("gate")
+        self.move_main(OTHER)
+        journal, = self.cli.state.rglob(f"ship-{HEAD}.json")
+        before = journal.read_bytes()
+        replace = os.replace
+
+        def refuse_journal(source, target, *args, **kwargs):
+            if Path(target).name == f"ship-{HEAD}.json":
+                raise PermissionError("synthetic read-only journal directory")
+            return replace(source, target, *args, **kwargs)
+
+        with patch.object(os, "replace", refuse_journal):
+            result = self.cli.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ship_unverified", result.stderr)
+        self.assertEqual((self.cli.statuses[-1]["state"], self.cli.statuses[-1]["description"]),
+                         ("failure", "ship_unverified"))
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(len(self.cli.dispatches), 1)
+        mail = self.cli.success()
+        self.assertEqual([item["base_sha"] for item in self.cli.dispatches], [MAIN, OTHER])
+        self.assert_completed(OTHER, RUN + 1, mail)
 
     def test_g3_refusals_survive_a_stale_record(self):
         for case, reason in (("threads", "unresolved_threads"), ("scope", "out_of_scope_file"),
