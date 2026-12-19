@@ -1,10 +1,14 @@
 """An unknown_submitted row with a dispatch id clears its host seat after a confirmed stop."""
 from __future__ import annotations
 
+import json
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from tests.test_s9_seat_hold import SeatHoldTests
+from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show
+from workro import exec_local, host_reservations, orca_remote
 
 _IDENTITY = (
     "node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model",
@@ -94,6 +98,68 @@ class UnknownSeatTests(SeatHoldTests):
         self.assertEqual((code, rows[0]["reason"]), (1, "unknown_submitted"))
         self.assertEqual(self.ledger_bytes(), before)
         self.assertEqual(self._usage()["total"], 1)
+
+    def test_f1_confirmed_release_frees_remote_inflight_capacity(self):
+        limits_path = self.config_dir / "limits.json"
+        limits = json.loads(limits_path.read_text())
+        limits["max_inflight_dispatches"] = 1
+        limits["hosts"]["fixture"]["placements"].append("remote-a")
+        limits_path.write_text(json.dumps(limits))
+        did, environment = "ctx_fixture1", "fixture-env"
+        remote_route = dict(self.route, placement="remote-a", lane="codex-remote")
+        remote_attempt = {key: remote_route[key] for key in _IDENTITY if key in remote_route}
+        self.history.append_many([
+            remote_route,
+            dict(remote_attempt, type="submit", state="submitted", status="submitted", sample_ref=did,
+                 reason=orca_remote.format_environment_binding(environment, attempt_id=self.claim["attempt"])),
+            dict(remote_attempt, type="unknown_submitted", state="unknown_submitted", status="needs_you",
+                 sample_ref=did, reason="collect_timeout"),
+        ])
+        host_reservations.register_state_dir(self.history.state_dir, config_dir=self.config_dir)
+
+        next_claim = self.intake_plan_claim(item_ref="impl-next", owned_files=["src/other.py"])
+        next_node = next_claim["node"]
+        self.assertEqual(next_node, "impl-next")
+        self.assertEqual(self.route_node(next_node)[0], 0)
+        next_runner, _ = self.make_runner()
+        dispatch_next = ("dispatch", next_node, "--spec-file", str(self.spec_file))
+        code, rows, _ = self.invoke(*dispatch_next, runner=next_runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "workro_inflight_cap"))
+        self.assertEqual(self._usage()["total"], 1)
+        code, rows, err = self.invoke("status", "--planes")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["planes"]["remote"], 1)
+        self.assertTrue(rows[0]["nodes"][self.node]["unknown_submitted"])
+
+        stop_proof = CleanOrcaStop()
+
+        def runner(argv, **kwargs):
+            reply = stop_proof.reply(argv)
+            if reply is not None:
+                return reply
+            self.assertEqual(argv[1:3], ["orchestration", "worker-show"])
+            self.assertIn(did, argv)
+            result = clean_destination_show(did, environment)
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": result}), "")
+
+        cfg = orca_remote.OrcaRemoteConfig(
+            command="orca", environment=environment, enabled=True, agents=frozenset({"codex"}),
+            repo_selector=None, repo_selectors={}, worker_identity=None,
+        )
+        with patch.object(orca_remote, "load_orca_remote_config", return_value=(cfg, None)):
+            code, rows, err = self.invoke("release", self.node, "--verify-stopped", "--reason", "fixture stop",
+                                          runner=runner)
+        self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"), err)
+        self.assertEqual(self._usage()["total"], 0)
+
+        code, rows, err = self.invoke("status", "--planes")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["planes"]["remote"], 0)
+        self.assertEqual(rows[0]["nodes"][self.node]["state"], "released")
+        self.assertFalse(rows[0]["nodes"][self.node]["unknown_submitted"])
+        self.assertEqual(self.route_node(next_node)[0], 0)
+        code, rows, err = self.invoke(*dispatch_next, runner=next_runner)
+        self.assertEqual(code, 0, (rows, err))
 
 
 def load_tests(loader, tests, pattern):

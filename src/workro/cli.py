@@ -985,9 +985,6 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
         or unknown_ev.get("graph", task_id) != task_id
     ):
         return refused
-    _, unknown = workro_dispatch._resolve_inflight_entries(fresh)
-    if node_id not in unknown:
-        return refused
     bound = (node_id, attempt, fence, dispatch_id)
     if any(
         ev.get("type") == "worker_release" and ev.get("status") == "stopped_and_released"
@@ -995,6 +992,9 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
         for ev in fresh[unknown_idx + 1:]
     ):
         return 0, {"released": True, "node": node_id, "dispatch_id": dispatch_id, "reason": "operator_stopped"}
+    _, unknown = workro_dispatch._resolve_inflight_entries(fresh)
+    if node_id not in unknown:
+        return refused
     entry = {"node": node_id, "attempt": attempt, "fence": fence, "sample_ref": dispatch_id,
              "resolved_placement": unknown[node_id][0]}
     ctx = {"state": state, "node": node, "task_id": task_id}

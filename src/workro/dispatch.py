@@ -344,9 +344,22 @@ def _load_max_inflight_dispatches() -> Tuple[Optional[int], Optional[str]]:
     return total_cap, err
 
 
+def _releases_unknown_attempt(ev: Mapping[str, Any], unknown: Mapping[str, Any]) -> bool:
+    dispatch_id = unknown.get("sample_ref")
+    attempt, fence = ev.get("attempt"), ev.get("fence")
+    return (
+        ev.get("type") == "release" and ev.get("status") == "attempt_failed"
+        and _strip_token(dispatch_id) is not None and ev.get("sample_ref") == dispatch_id
+        and attempt is not None and attempt == unknown.get("attempt", attempt)
+        and fence is not None and fence == unknown.get("fence")
+        and ev.get("graph") == unknown.get("graph", ev.get("graph"))
+    )
+
+
 def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Single-pass ledger node replay shared by status and writer-receipt lookup."""
     nodes: Dict[str, Dict[str, Any]] = {}
+    unknown_attempts: Dict[str, Mapping[str, Any]] = {}
     for ev in events:
         node_id = ev.get("node")
         if not isinstance(node_id, str) or not node_id: continue
@@ -356,9 +369,14 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
         })
         etype = ev.get("type")
         if etype == "unknown_submitted":
+            unknown_attempts[node_id] = ev
             st.update({"state": "unknown_submitted", "unknown_submitted": True, **_ROUTE_BLANK})
             continue
-        if st["unknown_submitted"]: continue
+        if st["unknown_submitted"]:
+            if _releases_unknown_attempt(ev, unknown_attempts[node_id]):
+                del unknown_attempts[node_id]
+                st.update(state="released", unknown_submitted=False, lease_holder=None, lease_until=None)
+            continue
         if etype == "claim":
             write_ahead = ev.get("status") == "write_ahead" or ev.get("state") == "write_ahead"
             holder = ev.get("agent", (st["lease_holder"] or node_id) if write_ahead else node_id)
@@ -458,7 +476,7 @@ def _resolve_inflight_entries(
     events: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[Optional[str], Optional[str]]]]:
     inflight: List[Dict[str, Any]] = []
-    unknown_nodes: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    unknown_nodes: Dict[str, Tuple[Optional[str], Optional[str], Mapping[str, Any]]] = {}
     routes_by_fence: Dict[Tuple[str, Any], Tuple[Optional[str], Optional[str]]] = {}
     latest_route_by_node: Dict[str, Tuple[Any, Optional[str], Optional[str]]] = {}
 
@@ -491,11 +509,15 @@ def _resolve_inflight_entries(
                 else: kept.append(sub)
             inflight = kept
             rpl, rlane = _route_info(node, fence)
-            prev_pl, prev_lane = unknown_nodes.get(node, (None, None))
+            prev_pl, prev_lane = unknown_nodes[node][:2] if node in unknown_nodes else (None, None)
             unknown_nodes[node] = (
                 matched_pl or rpl or _normalize_event_placement(ev.get("placement")) or prev_pl,
                 matched_lane or rlane or _strip_token(ev.get("lane")) or _strip_token(ev.get("placement")) or prev_lane,
+                ev,
             )
+            continue
+        if etype == "release" and node in unknown_nodes and _releases_unknown_attempt(ev, unknown_nodes[node][2]):
+            del unknown_nodes[node]
             continue
         if _is_open_submit(ev, etype):
             rpl, rlane = _route_info(node, fence)
@@ -523,7 +545,7 @@ def _resolve_inflight_entries(
                 sub["worker_release_seen"] = True
                 if sub.get("failed_receipt_seen"): inflight.pop(idx)
                 break
-    return inflight, unknown_nodes
+    return inflight, {node: (pl, lane) for node, (pl, lane, _) in unknown_nodes.items()}
 
 
 def _inflight_totals(events: Sequence[Mapping[str, Any]]) -> Tuple[int, Dict[str, int], Dict[str, int]]:
