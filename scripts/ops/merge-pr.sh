@@ -3,6 +3,8 @@
 #   Required env:
 #     WORKRO_OPS_REPO    GitHub repository slug owner/name (no default).
 #     WORKRO_OPS_ENGINE  Local engine git checkout used for fetch and merge-tree (no default).
+#   With --pre-check-only <base-sha>, check the PR, review threads and denylist against
+#   the first merge tree using local Git objects only. Skip gate records and merging.
 #   With --run <run-id> (positive decimal GitHub Actions workflow run id), first refuses
 #   (exit 9) before any gh call if any given head (PR head or trailing batch head) is a
 #   duplicate or is already contained in origin/main. Then reads the run on github.com and
@@ -59,7 +61,15 @@ if [ -z "$N" ] || [ -z "$H" ]; then
   echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]" >&2
   exit 2
 fi
-if [ "$G" = "--run" ]; then
+if [ "$G" = "--pre-check-only" ]; then
+  GATE_MODE="pre-check"
+  GATE_ARG="${4:-}"
+  if [ "$#" -ne 4 ]; then
+    echo "merge-pr: --pre-check-only requires one base SHA" >&2
+    exit 9
+  fi
+  shift 4
+elif [ "$G" = "--run" ]; then
   GATE_MODE="run"
   GATE_ARG="${4:-}"
   if [ "$#" -ge 4 ]; then
@@ -85,7 +95,7 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
 fi
 
 PYTHON=(python3)
-if [ "$GATE_MODE" = "run" ]; then
+if [ "$GATE_MODE" != "file" ]; then
   PYTHON=(exec python3)
 fi
 GH_HOST="$VERIFIED_GH_HOST" "${PYTHON[@]}" -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
@@ -136,6 +146,9 @@ if not deploy_gate.SHA_RE.fullmatch(head):
     sys.exit(9)
 if gate_mode == "run" and not re.fullmatch(r"[1-9][0-9]*", gate_arg):
     print(f"merge-pr: invalid run id: {gate_arg}")
+    sys.exit(9)
+if gate_mode == "pre-check" and not deploy_gate.SHA_RE.fullmatch(gate_arg):
+    print("merge-pr: invalid pre-check base SHA")
     sys.exit(9)
 batch_desc = " ".join(batch_heads)
 for other in batch_heads:
@@ -264,15 +277,14 @@ def _git_tree_bytes(*args: str) -> bytes:
     return cp.stdout
 
 
-def _tree_file_hits(tree_sha: str, patterns: list) -> int:
+def _tree_hit_paths(tree_sha: str, patterns: list):
     if not patterns:
-        return 0
+        return
     ls_raw = _git_tree_bytes("ls-tree", "-r", "-z", tree_sha)
-    file_hits = 0
     for entry in ls_raw.split(b"\0"):
         if not entry:
             continue
-        meta, tab, _ = entry.partition(b"\t")
+        meta, tab, path = entry.partition(b"\t")
         parts = meta.split()
         if not tab or len(parts) != 3 or parts[1] not in (b"blob", b"tree", b"commit"):
             print("merge-pr: cannot scan merge tree for denylist")
@@ -299,8 +311,7 @@ def _tree_file_hits(tree_sha: str, patterns: list) -> int:
         if b"\x00" in payload:
             continue
         if _denylist_text_hits(payload.decode("utf-8", errors="replace"), patterns) > 0:
-            file_hits += 1
-    return file_hits
+            yield path
 
 
 def _pr_commit_messages_for_denylist() -> list:
@@ -330,7 +341,7 @@ def _pr_commit_messages_for_denylist() -> list:
     return messages
 
 
-def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
+def _check_denylist_before_merge(tree_sha: str) -> None:
     denylist_path = os.path.join(_workro_config_dir(), "denylist.txt")
     patterns = _load_denylist_patterns(denylist_path)
 
@@ -344,13 +355,25 @@ def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
         if _denylist_text_hits(message, patterns) > 0:
             commit_hits += 1
 
-    tree_hits = _tree_file_hits(tree_sha, patterns)
-    if title_hits or body_hits or commit_hits or tree_hits:
+    tree_hits = 0
+    safe_paths = []
+    for raw_path in _tree_hit_paths(tree_sha, patterns):
+        tree_hits += 1
+        if gate_mode == "pre-check":
+            path = os.fsdecode(raw_path)
+            display = path if path.isprintable() else ascii(path)
+            if not _denylist_field_hit(path, patterns) and not _denylist_field_hit(display, patterns):
+                safe_paths.append(display)
+    if not (title_hits or body_hits or commit_hits or tree_hits):
+        return
+    if gate_mode == "pre-check":
+        print("denylist_hit", *safe_paths)
+    else:
         print(
             "merge-pr: denylist refused: "
             f"pr_title={title_hits} pr_body={body_hits} commits={commit_hits} tree_files={tree_hits}"
         )
-        sys.exit(9)
+    sys.exit(9)
 
 
 def _remove_tree(path: str) -> None:
@@ -681,6 +704,8 @@ if gate_mode == "run":
         print(f"merge-pr: fetched origin/main {merge_base} != GitHub main {github_main}, refusing")
         sys.exit(9)
     _check_heads_not_in_main(merge_base)
+elif gate_mode == "pre-check":
+    merge_base = gate_arg
 else:
     try:
         fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
@@ -731,40 +756,41 @@ if batch_heads:
         if idx + 1 < len(batch_heads):
             cur_commit = _batch_commit(want, cur_commit, other)
 
-if gate_mode != "run":
-    try:
-        with open(gate_arg, encoding="utf-8") as fh:
-            raw_lines = [line.rstrip("\r\n") for line in fh.readlines()]
-    except (OSError, UnicodeDecodeError):
-        print("merge-pr: gate record missing")
-        sys.exit(9)
+if gate_mode != "pre-check":
+    if gate_mode == "file":
+        try:
+            with open(gate_arg, encoding="utf-8") as fh:
+                raw_lines = [line.rstrip("\r\n") for line in fh.readlines()]
+        except (OSError, UnicodeDecodeError):
+            print("merge-pr: gate record missing")
+            sys.exit(9)
 
-bad = []
-first_line = raw_lines[0] if raw_lines else None
-if first_line != want:
+    bad = []
+    first_line = raw_lines[0] if raw_lines else None
+    if first_line != want:
+        if batch_heads:
+            bad.append(f"tree {first_line!r} != batch merge result {want} (batch: {batch_desc})")
+        else:
+            bad.append(f"tree {first_line!r} != merge result {want}")
+    stripped = [line.strip() for line in raw_lines]
+    passed = [line for line in raw_lines if re.search(r"\b\d+ passed\b", line)]
+    if len(passed) < 2:
+        bad.append("missing full-suite or test_workro_run line")
+    if any(re.search(r"\b(failed|errors?|conflicts?)\b", line, re.IGNORECASE) for line in raw_lines):
+        bad.append("failure line present")
+    if "leak=0" not in stripped or any(re.fullmatch(r"leak=.*", line) and line != "leak=0" for line in stripped):
+        bad.append("leak=0 missing")
+    if not any(re.fullmatch(r"suite_seconds=\d+", line) for line in stripped):
+        bad.append("suite_seconds missing")
+    if bad:
+        print("merge-pr: gate record refused: " + "; ".join(bad))
+        sys.exit(9)
+    if gate_mode == "run":
+        _check_hosted_record_strict(raw_lines)
     if batch_heads:
-        bad.append(f"tree {first_line!r} != batch merge result {want} (batch: {batch_desc})")
+        print(f"merge-pr: gate record ok for batch tree {want} (batch: {batch_desc})")
     else:
-        bad.append(f"tree {first_line!r} != merge result {want}")
-stripped = [line.strip() for line in raw_lines]
-passed = [line for line in raw_lines if re.search(r"\b\d+ passed\b", line)]
-if len(passed) < 2:
-    bad.append("missing full-suite or test_workro_run line")
-if any(re.search(r"\b(failed|errors?|conflicts?)\b", line, re.IGNORECASE) for line in raw_lines):
-    bad.append("failure line present")
-if "leak=0" not in stripped or any(re.fullmatch(r"leak=.*", line) and line != "leak=0" for line in stripped):
-    bad.append("leak=0 missing")
-if not any(re.fullmatch(r"suite_seconds=\d+", line) for line in stripped):
-    bad.append("suite_seconds missing")
-if bad:
-    print("merge-pr: gate record refused: " + "; ".join(bad))
-    sys.exit(9)
-if gate_mode == "run":
-    _check_hosted_record_strict(raw_lines)
-if batch_heads:
-    print(f"merge-pr: gate record ok for batch tree {want} (batch: {batch_desc})")
-else:
-    print(f"merge-pr: gate record ok for tree {want}")
+        print(f"merge-pr: gate record ok for tree {want}")
 
 if gh_bin is None:
     gh_bin = shutil.which("gh")
@@ -853,12 +879,18 @@ if len(nodes) < total:
 
 unresolved = sum(1 for node in nodes if not (isinstance(node, dict) and node.get("isResolved") is True))
 if unresolved != 0:
-    print(f"merge-pr: {unresolved} unresolved review thread(s) on PR {pr_num}, refusing")
+    if gate_mode == "pre-check":
+        print("unresolved_threads")
+    else:
+        print(f"merge-pr: {unresolved} unresolved review thread(s) on PR {pr_num}, refusing")
     sys.exit(9)
 
-print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
+if gate_mode != "pre-check":
+    print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
 
-_check_denylist_before_merge(gh_bin, first_tree)
+_check_denylist_before_merge(first_tree)
+if gate_mode == "pre-check":
+    sys.exit(0)
 
 
 def _read_squash_commit():
