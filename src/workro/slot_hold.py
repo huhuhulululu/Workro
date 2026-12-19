@@ -212,10 +212,68 @@ def _refusal(cmd, reason, slot_reason=None):
 
 
 
+def local_rework_publication(events, node):
+    """Return (submit, tip, base, worktree) for a rejected local writer, or None if the previous writer was remote."""
+    from . import accept, dispatch
+
+    rejection = dispatch.last_rework(events, node)
+    if rejection is None:
+        raise accept.ReviewRejected(f"missing review_rework rejection before remote rework of {node}")
+    rej_idx = next((i for i in range(len(events) - 1, -1, -1) if events[i] is rejection), -1)
+    prior = events[:rej_idx] if rej_idx >= 0 else events
+    rej_attempt, rej_fence = rejection.get("attempt"), rejection.get("fence")
+    sub_idx = next(
+        (
+            i for i in range(len(prior) - 1, -1, -1)
+            if prior[i].get("node") == node
+            and prior[i].get("type") == "submit"
+            and prior[i].get("status") == "submitted"
+            and (rej_fence is None or prior[i].get("fence") == rej_fence)
+            and (rej_attempt is None or prior[i].get("attempt") == rej_attempt)
+        ),
+        -1,
+    )
+    if sub_idx < 0:
+        raise accept.ReviewRejected(f"missing previous writer submit before remote rework of {node}")
+    prev_sub = prior[sub_idx]
+    prev_rt = next(
+        (
+            e for e in reversed(prior[:sub_idx])
+            if e.get("node") == node
+            and e.get("type") == "route"
+            and isinstance(e.get("placement"), str) and e.get("placement").strip()
+            and (prev_sub.get("fence") is None or e.get("fence") in (None, prev_sub.get("fence")))
+            and (prev_sub.get("attempt") is None or e.get("attempt") in (None, prev_sub.get("attempt")))
+        ),
+        {},
+    )
+    if dispatch.placement_of(prev_rt, prev_sub) != "local":
+        return None
+    prev_rec = next(
+        (
+            e for e in reversed(prior[sub_idx + 1:])
+            if e.get("node") == node
+            and e.get("type") == "receipt"
+            and not dispatch.is_before_submit_receipt(e)
+            and (prev_sub.get("fence") is None or e.get("fence") in (None, prev_sub.get("fence")))
+            and (prev_sub.get("attempt") is None or e.get("attempt") in (None, prev_sub.get("attempt")))
+        ),
+        {},
+    )
+    tip = rejection.get("commit")
+    if prev_rec and prev_rec.get("commit") not in (None, tip):
+        raise accept.ReviewRejected(f"rejected rework commit disagrees with local writer receipt for {node}")
+    base = prev_rec.get("sha") or prev_sub.get("sha")
+    wt = prev_sub.get("worktree_path")
+    if not isinstance(tip, str) or not tip or not isinstance(base, str) or not base or not isinstance(wt, str) or not wt:
+        raise accept.ReviewRejected(f"incomplete local writer metadata before remote rework of {node}")
+    return prev_sub, tip, base, wt
+
+
 def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
                 impl_id, node_ref, review_state, review_state_path, review_budget_s, task, upstream_tip, batch,
                 *, batch_route_lock, review_time_left, fmt_cmd, fail, run_json, sh, run_ok, collect_local,
-                pinned_env, publish_review, writer_revision, clock):
+                pinned_env, publish_review, publish_rework=None, writer_revision, clock):
     """Bind the driver’s route, dispatch, and collection sequence to one slot owner."""
     from . import accept, cli, dispatch, exec_local, remote_dispatch, rework_writer, scheduler
     from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, write_json
@@ -307,6 +365,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     if on_routed: on_routed()
                     if is_review and placement != "local":
                         publish_review()
+                    elif reworking and placement != "local" and publish_rework is not None:
+                        publish_rework()
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     disp = run_json(
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
