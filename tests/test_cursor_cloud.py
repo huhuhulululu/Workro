@@ -346,7 +346,12 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             )
             blob_sha = proc.stdout.decode("utf-8").strip()
             self.git(clone, "update-index", "--add", "--cacheinfo", f"100644,{blob_sha},{rel}")
-        commit_args = ["commit", "-qm", f"commit {tag}"]
+        commit_msg = (
+            f"commit {tag}\n\nCursor-Task: {branch[len('workro/'):]} done"
+            if branch.startswith("workro/")
+            else f"commit {tag}"
+        )
+        commit_args = ["commit", "-qm", commit_msg]
         if empty:
             commit_args.insert(1, "--allow-empty")
         self.git(clone, *commit_args)
@@ -364,15 +369,30 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         is_ancestor: bool = True,
         recorded: Optional[List[Tuple[List[str], Optional[str], Optional[Dict[str, str]]]]] = None,
     ):
+        fetched_branch = {"name": ""}
+
         def _runner(cmd, cwd=None, env=None, timeout=None):
             if recorded is not None:
                 recorded.append((list(cmd), cwd, dict(env) if env else None))
             if "ls-remote" in cmd:
                 return ls_remote_fn(cmd, cwd=cwd, env=env, timeout=timeout)
-            if "init" in cmd or "fetch" in cmd:
+            if "init" in cmd:
+                return exec_local.CommandResult(0, "", "")
+            if "fetch" in cmd:
+                spec = cmd[-1] if cmd else ""
+                if isinstance(spec, str) and spec.startswith("+refs/heads/") and ":" in spec:
+                    fetched_branch["name"] = spec[len("+refs/heads/"):].split(":", 1)[0]
                 return exec_local.CommandResult(0, "", "")
             if "rev-parse" in cmd:
                 return exec_local.CommandResult(0, f"{commit_sha}\n", "")
+            if "cat-file" in cmd:
+                br_name = fetched_branch["name"]
+                msg = (
+                    f"commit work\n\nCursor-Task: {br_name[len('workro/'):]} done\n"
+                    if br_name.startswith("workro/")
+                    else "commit work\n"
+                )
+                return exec_local.CommandResult(0, f"tree {'0' * 40}\nparent {'0' * 40}\n\n{msg}", "")
             if "merge-base" in cmd:
                 return exec_local.CommandResult(0 if is_ancestor else 1, "", "")
             if "diff" in cmd:
