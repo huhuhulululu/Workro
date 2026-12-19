@@ -27,3 +27,4 @@ SRC_ROOT="$source_tree" bash "$DEST_ROOT/scripts/drift-check.sh"
 发布要求干净 HEAD 等于刚抓取的 origin/main。首次验证目标提交，此后验证自 `state/deploy-main/last-deployed` 以来的每个第一父链提交、对应合并 PR、合并者与审阅状态。只从 Git 提交提取 `bin catalog config scripts skills src vendor` 的普通文件。发布到 `DEST_ROOT/release`，切换目录期间可能短暂不可用。独立漂移检查以源仓库 HEAD 为准。只有输出 `drift=0` 且检查成功才记录游标；检查或记录失败会尝试恢复上一版。意外中断后先核实进程已退出，核对 `.stage.*` 中的 `previous`、当前版本和游标，再清理遗留的 `.deploy-lock`。退出码 1 表示漂移，2 表示环境或写入错误，3 表示门禁拒绝。
 
 PR 在两种 Ubuntu Python 环境并行运行门禁、仓库边界、路由、策略及 CLI 等快速测试，单项作业上限 5 分钟。纯文档 PR 沿用泄露扫描。主干推送和手动触发继续在 Linux 和 macOS 矩阵运行全套测试，包括独立串行的驱动测试。
+After each deploy, run workro doctor --start-check on that host; it must report the start check as enforced.
