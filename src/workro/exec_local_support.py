@@ -951,6 +951,10 @@ def _read_orca_worker_stopped(
 _TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
 _RELEASED_TERMINAL_STATE = "released"
 _WORKER_LIST_READS = 2
+_IDENTITY_LOOKUP_LIMIT = 60
+_IDENTITY_LOOKUP_SECONDS = 90.0
+_IDENTITY_BUDGET_EXCEEDED = "orca_worker_list_identity_lookup_budget_exceeded"
+_IDENTITY_MISSING = "orca_worker_list_identity_missing"
 
 STOP_CONFIRMED = "confirmed"
 STOP_WORKER_LIVE = "worker_live"
@@ -1214,6 +1218,106 @@ def _shown_resource_states(result: Mapping[str, Any]) -> List[Any]:
     return []
 
 
+def _unverified_identity_source(block: Mapping[str, Any]) -> bool:
+    if any(block.get(key) for key in ("cached", "isCached", "fromCache", "cacheHit")):
+        return True
+    for key in ("stage", "source"):
+        marker = block.get(key)
+        if isinstance(marker, str) and marker.strip().lower() in ("server_record", "cached", "cache"):
+            return True
+    return False
+
+
+def _shown_identity(doc: Mapping[str, Any], dispatch_id: str) -> Optional[Tuple[str, str, str]]:
+    """Extract only a verified dispatch's immutable task, terminal handle and worktree."""
+    result = doc.get("result")
+    if not isinstance(result, Mapping) or _shown_dispatch_id(result) != dispatch_id:
+        return None
+    blocks = [result]
+    for key in ("dispatch", "worker"):
+        if isinstance(result.get(key), Mapping):
+            blocks.append(result[key])
+    if any(_unverified_identity_source(block) for block in (doc, *blocks)):
+        return None
+    if any(block.get("dispatchId") not in (None, dispatch_id) for block in blocks):
+        return None
+    dispatch = result.get("dispatch")
+    if isinstance(dispatch, Mapping) and dispatch.get("id") not in (None, dispatch_id):
+        return None
+    tasks = {block["taskId"] for block in blocks if _canon(block.get("taskId")) is not None}
+    handles = {handle for block in blocks for handle in _row_handles(block)}
+    worktrees = {wt for block in blocks for wt in _shown_worktree_ids(block)}
+    if len(tasks) != 1 or len(handles) != 1 or len(worktrees) != 1:
+        return None
+    return tasks.pop(), handles.pop(), worktrees.pop()
+
+
+def _load_stop_identities(path: Optional[Path]) -> Dict[str, Tuple[str, str, str]]:
+    """Take malformed cache entries as misses so they require a fresh worker-show."""
+    from workro import orca_remote
+
+    try:
+        if path is None or not stat.S_ISREG(path.lstat().st_mode):
+            return {}
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(cached, dict):
+        return {}
+    return {
+        did: (values[0], values[1], values[2]) for did, values in cached.items()
+        if orca_remote.is_valid_dispatch_id(did) and isinstance(values, list) and len(values) == 3
+        and all(_is_canonical_str(value) for value in values)
+    }
+
+
+class _StopIdentityLookups:
+    """One lookup budget across all list reads. Both CLI callers hold the run's ledger lock."""
+
+    def __init__(self, runner: RunnerFn, command: str, environment: str, timeout_s: float,
+                 state_dir: Optional[Union[str, Path]]) -> None:
+        self.runner = runner
+        self.command = command
+        self.environment = environment
+        self.timeout_s = timeout_s
+        self.path = Path(state_dir) / "orca-stop-identities.json" if state_dir is not None else None
+        self.identities: Optional[Dict[str, Tuple[str, str, str]]] = None
+        self.count = 0
+        self.deadline: Optional[float] = None
+
+    def resolve(self, dispatch_id: str, *, final_read: bool) -> Tuple[Optional[Tuple[str, str, str]], str]:
+        if self.identities is None:
+            self.identities = _load_stop_identities(self.path)
+        if dispatch_id in self.identities:
+            return self.identities[dispatch_id], ""
+        if final_read or self.count >= _IDENTITY_LOOKUP_LIMIT:
+            return None, _IDENTITY_BUDGET_EXCEEDED
+        try:
+            argv = _stop_check_destination_worker_show_argv(self.command, self.environment, dispatch_id)
+        except ValueError:
+            return None, _IDENTITY_MISSING
+        now = time.monotonic()
+        if self.deadline is None:
+            self.deadline = now + _IDENTITY_LOOKUP_SECONDS
+        remaining = self.deadline - now
+        if remaining <= 0:
+            return None, _IDENTITY_BUDGET_EXCEEDED
+        self.count += 1
+        doc = _orca_json_call(self.runner, argv, env=_scrubbed_worker_env(), timeout_s=min(self.timeout_s, remaining))
+        if time.monotonic() >= self.deadline:
+            return None, _IDENTITY_BUDGET_EXCEEDED
+        identity = _shown_identity(doc, dispatch_id) if doc is not None else None
+        if identity is None:
+            return None, _IDENTITY_MISSING
+        self.identities[dispatch_id] = identity
+        if self.path is not None:
+            try:
+                _atomic_write_bytes(str(self.path), json.dumps(self.identities).encode("utf-8"))
+            except OSError:
+                return None, "orca_worker_list_identity_cache_failed"
+        return identity, ""
+
+
 def confirm_orca_operator_stop(
     submit_event: Mapping[str, Any],
     *,
@@ -1221,6 +1325,7 @@ def confirm_orca_operator_stop(
     resolved_placement: Optional[str] = None,
     runner: Optional[RunnerFn] = None,
     config_dir: Optional[Union[str, Path]] = None,
+    state_dir: Optional[Union[str, Path]] = None,
 ) -> Tuple[str, str]:
     """Check that an operator-stopped Orca writer is really gone.
 
@@ -1228,7 +1333,7 @@ def confirm_orca_operator_stop(
     ``(STOP_UNCONFIRMED, reason)`` when that worker-show cannot be read, ending its Orca task (G1) fails or a
     later check fails (the reason names the failed read or check), and
     ``(STOP_CONFIRMED, state)`` only when (a) the dispatch is stopped, (b) its origin task reads terminal,
-    (c) no other unreleased dispatch shares its task, terminal handle or worktree in two complete
+    (c) no other unreleased dispatch shares its task, terminal handle or worktree in at least two complete
     worker-list reads, and (d) for remote placements its own resource is released.
 
     Only the stop command sets ``end_task`` to end the origin task before reading its status.
@@ -1318,17 +1423,17 @@ def confirm_orca_operator_stop(
         process_states.extend(_shown_resource_states(dest))
     process_states.extend(_shown_resource_states(shown or {}))
 
-    # (c) and (d): two complete worker-list reads, the second started after the first finished.
-    reads: List[List[Mapping[str, Any]]] = []
-    for _ in range(_WORKER_LIST_READS):
+    # Resolve sparse rows between complete reads. A new lookup after read two requires a final snapshot.
+    lookups = _StopIdentityLookups(active_runner, command, environment, timeout_s, state_dir)
+    other_rows: List[Mapping[str, Any]] = []
+    for read_number in range(1, _WORKER_LIST_READS + 2):
         rows = _read_worker_list(active_runner, command, environment, list_run_id, timeout_s=timeout_s)
         if rows is None:
             return STOP_UNCONFIRMED, "orca_worker_list_failed"
-        reads.append(rows)
-    own_rows = [row for rows in reads for row in rows if row.get("dispatchId") == dispatch_id]
-    if len(own_rows) != len(reads) or any(sum(row.get("dispatchId") == dispatch_id for row in rows) != 1 for rows in reads):
-        return STOP_UNCONFIRMED, "orca_worker_list_missing_dispatch"
-    for row in own_rows:
+        own_rows = [row for row in rows if row.get("dispatchId") == dispatch_id]
+        if len(own_rows) != 1:
+            return STOP_UNCONFIRMED, "orca_worker_list_missing_dispatch"
+        row = own_rows[0]
         handle = _canon(row.get("agentTerminalHandle"))
         if handle is not None:
             handles.add(handle)
@@ -1337,23 +1442,35 @@ def confirm_orca_operator_stop(
             worktrees.add(wt)
         if row.get("terminalState") is not None:
             process_states.append(row.get("terminalState"))
-    if not handles:
-        return STOP_UNCONFIRMED, "orca_terminal_handle_missing"
-    if not worktrees:
-        # Without the stopped dispatch's worktree a successor in that workspace cannot be told apart.
-        return STOP_UNCONFIRMED, "orca_worktree_id_missing"
-    for rows in reads:
-        for row in rows:
-            other_dispatch = row.get("dispatchId")
-            if other_dispatch == dispatch_id or row.get("terminalState") == _RELEASED_TERMINAL_STATE:
-                continue
+        if read_number >= _WORKER_LIST_READS:
+            if not handles:
+                return STOP_UNCONFIRMED, "orca_terminal_handle_missing"
+            if not worktrees:
+                return STOP_UNCONFIRMED, "orca_worktree_id_missing"
+
+        # A later snapshot can reveal another handle or worktree for the stopped writer. Compare it
+        # with every earlier unreleased row, including identities already resolved by worker-show.
+        other_rows.extend(row for row in rows if row.get("dispatchId") != dispatch_id
+                          and row.get("terminalState") != _RELEASED_TERMINAL_STATE)
+        before = lookups.count
+        for row in other_rows:
+            other_dispatch = _canon(row.get("dispatchId"))
             other_task = _canon(row.get("taskId"))
             other_handles = _row_handles(row)
             other_worktree = _row_worktree_id(row)
             if other_task in task_ids or handles.intersection(other_handles) or other_worktree in worktrees:
                 return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
-            if _canon(other_dispatch) is None or other_task is None or not other_handles or other_worktree is None:
-                return STOP_UNCONFIRMED, "orca_worker_list_identity_missing"
+            if other_dispatch is None:
+                return STOP_UNCONFIRMED, _IDENTITY_MISSING
+            if other_task is None or not other_handles or other_worktree is None:
+                identity, reason = lookups.resolve(other_dispatch, final_read=read_number > _WORKER_LIST_READS)
+                if identity is None:
+                    return STOP_UNCONFIRMED, reason
+                task, handle, worktree = identity
+                if task in task_ids or handle in handles or worktree in worktrees:
+                    return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
+        if read_number >= _WORKER_LIST_READS and lookups.count == before:
+            break
     if remote:
         if not process_states:
             return STOP_UNCONFIRMED, "orca_remote_process_state_missing"

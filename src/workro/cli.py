@@ -941,7 +941,7 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     else:
         stop_state, stop_reason = workro_dispatch.exec_local.confirm_orca_operator_stop(
             sub_ev, end_task=stop_detail is not None, resolved_placement=placement, runner=command_runner,
-            config_dir=config_dir,
+            config_dir=config_dir, state_dir=ledger.state_dir,
         )
         if stop_state != workro_dispatch.exec_local.STOP_CONFIRMED:
             if stop_detail is not None and stop_state == workro_dispatch.exec_local.STOP_UNCONFIRMED:
