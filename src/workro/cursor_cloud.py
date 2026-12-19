@@ -710,6 +710,8 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
     A running session receipt blocks the lock so a later push in the same session is not review_tip_mismatch.
     Once the receipt is ended, two consecutive identical observations are still required while remaining budget > poll_s;
     when remaining budget <= poll_s, a single observation is adopted so a push seen near expiry is not lost.
+    The local CLI can exit before the cloud writer pushes. An absent or stale branch only qualifies for
+    no_delivery at the end of the polling budget.
     No receipt keeps the two consecutive observations.
     """
     deadline, prev_matched = mono() + timeout_s, None
@@ -756,7 +758,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
         else:
             prev_matched = None
             rem = deadline - mono()
-        if len(matched) == 0 and phase == "ended" and not pending_inspection:
+        if rem <= 0 and not matched and phase == "ended" and not pending_inspection:
             if sha is not None and sha in stale_set:
                 return br, sha, "claude_cloud_no_delivery"
             if sha is None and (clean_stop_absent or had_pre_head):

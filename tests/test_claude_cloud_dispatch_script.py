@@ -1,6 +1,8 @@
+import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
@@ -90,9 +92,30 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
 
     def dispatch(self, **env):
         self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
-        return subprocess.run([str(SCRIPT), "--spec-file", str(self.spec_path), "--lane", "claude-cloud"],
-                              cwd=self.spec_path.parent, env={**self.env, **env},
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+        wait_fds = ()
+        if "WORKRO_STATE_DIR" in env:
+            self.watcher_wait_fd, write_fd = os.pipe()
+            wait_fds = (write_fd,)
+            self.addCleanup(self._wait_for_dispatch_watcher, self.watcher_wait_fd)
+            self.addCleanup(self._stop_recorded_cli)
+            env["WORKRO_CLAUDE_WATCHER_FD"] = str(write_fd)
+        try:
+            return subprocess.run([str(SCRIPT), "--spec-file", str(self.spec_path), "--lane", "claude-cloud"],
+                                  cwd=self.spec_path.parent, env={**self.env, **env}, pass_fds=wait_fds,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+        finally:
+            for fd in wait_fds:
+                os.close(fd)
+
+    @staticmethod
+    def _watcher_exited(fd, timeout):
+        return bool(select.select([fd], [], [], timeout)[0]) and os.read(fd, 1) == b""
+
+    def _wait_for_dispatch_watcher(self, fd):
+        try:
+            self.assertTrue(self._watcher_exited(fd, 8), "watcher did not exit during teardown")
+        finally:
+            os.close(fd)
 
     def test_paused_by_environment_or_pause_file(self):
         result = self.dispatch(DISPATCH_CLAUDE_PAUSED="")
@@ -406,13 +429,6 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         record = json.loads(self.record.read_text(encoding="utf-8"))
         receipt = state / "claude_sessions" / "session-fixture.json"
 
-        def stop_cli():
-            try:
-                os.kill(record["pid"], signal.SIGKILL)
-            except OSError:
-                pass
-
-        self.addCleanup(stop_cli)
         os.kill(record["pid"], 0)
         doc = json.loads(receipt.read_text(encoding="utf-8"))
         self.assertEqual(doc["status"], "running")
@@ -458,12 +474,76 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
             encoding="utf-8",
         )
         shim.chmod(0o700)
-        self.addCleanup(self._stop_recorded_cli)
         result = self.dispatch(
             PATH=os.pathsep.join((str(shim_bin), self.env["PATH"])),
             FAKE_MODE="ignore-hup-hang", WORKRO_STATE_DIR=str(state),
         )
         return result, state / "claude_sessions/session-fixture.json"
+
+    def test_e5_empty_ps_start_time_keeps_live_cli_running(self):
+        marker = self.spec_path.parent / "retried-ps"
+        result, receipt = self._dispatch_with_watcher_fixture(fr'''
+            import subprocess
+            real_run = subprocess.run
+            ps_calls = 0
+            def empty_start_time(argv, *args, **kwargs):
+                global ps_calls
+                if Path(argv[0]).name == 'ps':
+                    ps_calls += 1
+                    if ps_calls == 2:
+                        return subprocess.CompletedProcess(argv, 0, stdout=b'S \n', stderr=b'')
+                    if ps_calls == 3:
+                        Path({str(marker)!r}).touch()
+                return real_run(argv, *args, **kwargs)
+            subprocess.run = empty_start_time
+        ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pid = json.loads(self.record.read_text(encoding="utf-8"))["pid"]
+        deadline = time.monotonic() + 5
+        while True:
+            os.kill(pid, 0)
+            status = json.loads(receipt.read_text(encoding="utf-8"))["status"]
+            self.assertEqual(status, "running", "a blank ps start time marked a live CLI as ended")
+            if marker.exists():
+                break
+            self.assertLess(time.monotonic(), deadline, "watcher did not retry after a blank start time")
+            time.sleep(0.05)
+
+    def test_e6_wait_for_watcher_ends_after_its_final_receipt(self):
+        root = self.spec_path.parent
+        marker = root / "final-receipt-writer"
+        exit_gate = root / "watcher-exit-gate"
+        with exit_gate.open("w") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            result, receipt = self._dispatch_with_watcher_fixture(f'''
+                import fcntl, json
+                real_replace = os.replace
+                def record_final_write(src, dst):
+                    final = json.loads(Path(src).read_text(encoding='utf-8'))['status'] == 'ended'
+                    real_replace(src, dst)
+                    if final:
+                        note = Path({str(marker)!r})
+                        tmp = note.with_suffix('.tmp')
+                        tmp.write_text(str(os.getpid()), encoding='utf-8')
+                        real_replace(tmp, note)
+                        with open({str(exit_gate)!r}) as exit_gate:
+                            fcntl.flock(exit_gate, fcntl.LOCK_EX)
+                os.replace = record_final_write
+            ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self._stop_recorded_cli()
+            deadline = time.monotonic() + 5
+            while not marker.exists():
+                self.assertLess(time.monotonic(), deadline, "watcher did not write its final receipt")
+                time.sleep(0.05)
+            self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["status"], "ended")
+            pid = int(marker.read_text(encoding="utf-8"))
+            # An early EOF is a failure if the receipt writer is still blocked on our lock.
+            if not self._watcher_exited(self.watcher_wait_fd, 0):
+                fcntl.flock(gate, fcntl.LOCK_UN)
+                self.assertTrue(self._watcher_exited(self.watcher_wait_fd, 8), "watcher wait did not finish")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
     def test_receipt_arm_failure_after_unique_id_leaves_cli_running_and_submit_ambiguous(self):
         result, receipt = self._dispatch_with_watcher_fixture('''
@@ -556,7 +636,6 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         state = self.spec_path.parent / "state"
         state.mkdir()
         sid = "AbC123.session-Id"
-        self.addCleanup(self._stop_recorded_cli)
         result = self.dispatch(FAKE_MODE="hang", FAKE_SID=sid, WORKRO_STATE_DIR=str(state))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
@@ -577,7 +656,6 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         state = self.spec_path.parent / "state"
         state.mkdir()
         marker = self.spec_path.parent / "flood-ok"
-        self.addCleanup(self._stop_recorded_cli)
         start = time.monotonic()
         result = self.dispatch(
             FAKE_MODE="flood", WORKRO_STATE_DIR=str(state), FAKE_FLOOD_MARKER=str(marker),
@@ -652,7 +730,6 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
             encoding="utf-8",
         )
         shim_py.chmod(0o700)
-        self.addCleanup(self._stop_recorded_cli)
         shim_path = os.pathsep.join((str(shim_bin), self.env["PATH"]))
         result = self.dispatch(PATH=shim_path, FAKE_MODE="hang", WORKRO_STATE_DIR=str(state))
         self.assertEqual(result.returncode, 0, result.stderr)
