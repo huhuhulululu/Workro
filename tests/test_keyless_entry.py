@@ -136,7 +136,14 @@ pid, act, rest = argv[0], argv[1], argv[2:]
 
 def _spawn_grandchild(marker_name):
     gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    (STATE / marker_name).write_text(json.dumps({{"provider_pid": os.getpid(), "grandchild_pid": gc.pid}}), encoding="utf-8")
+    marker = STATE / marker_name
+    temporary = marker.with_name(f".{{marker_name}}.{{os.getpid()}}.tmp")
+    pids = {{"provider_pid": os.getpid(), "grandchild_pid": gc.pid}}
+    try:
+        temporary.write_text(json.dumps(pids), encoding="utf-8")
+        os.replace(temporary, marker)
+    finally:
+        temporary.unlink(missing_ok=True)
     return gc
 
 def _wait_to_finish(cfg, action):
@@ -1019,6 +1026,45 @@ class KeylessEntryTests(unittest.TestCase):
             self.assertEqual(_db_query(vm_state, "SELECT * FROM slot"), [])
             del_calls = [c["argv"] for c in _read_provider_calls(p_state) if len(c["argv"]) >= 2 and c["argv"][1] == "delete"]
             self.assertEqual(del_calls, [["fakeprov", "delete", "vm-orphan-7", "acct-1"]])
+
+    def test_fake_provider_publishes_pid_markers_atomically(self):
+        import runpy
+        from unittest.mock import patch
+
+        for action, marker_name in (
+            ("create", "create_pids.json"),
+            ("exec-json", "exec_pids.json"),
+            ("delete", "delete_pids.json"),
+        ):
+            with self.subTest(action=action), config_test_dir() as tmp:
+                root = Path(os.path.realpath(tmp))
+                cfg = {action.replace("-", "_"): {"spawn_grandchild_and_hang": True}}
+                provider, _, state = _write_fake_provider(root, cfg)
+                marker = state / marker_name
+
+                def write_in_halves(path, data, encoding):
+                    midpoint = len(data) // 2
+                    with path.open("w", encoding=encoding) as stream:
+                        stream.write(data[:midpoint])
+                        stream.flush()
+                        visible = marker.read_text(encoding=encoding) if marker.exists() else None
+                        self.assertIn(visible, (None, data))
+                        stream.write(data[midpoint:])
+                    return len(data)
+
+                with patch.dict(os.environ, clear=True), \
+                        patch.object(sys, "argv", [str(provider), "fakeprov", action]), \
+                        patch.object(os, "getpid", return_value=101), \
+                        patch.object(subprocess, "Popen") as spawn, \
+                        patch.object(time, "sleep"), \
+                        patch.object(Path, "write_text", autospec=True, side_effect=write_in_halves) as write, \
+                        self.assertRaises(SystemExit) as exit_status:
+                    spawn.return_value.pid = 202
+                    runpy.run_path(str(provider))
+                self.assertEqual(exit_status.exception.code, 0)
+                write.assert_called_once()
+                self.assertEqual(json.loads(marker.read_text(encoding="utf-8")),
+                                 {"provider_pid": 101, "grandchild_pid": 202})
 
     def test_provider_group_kill_and_adapter_nested_cancellation(self):
         # Surviving-revert #1 + Finding 5: BOTH shim timeout AND adapter outer timeout kill provider + grandchild!
