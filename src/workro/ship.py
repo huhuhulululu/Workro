@@ -426,14 +426,27 @@ class Hosted:
         require(type(run_id) is int and run_id > 0, "dispatch_unconfirmed")
         return run_id
 
-    def gate_green(self, run_id, main):
-        run = self.api(f"actions/runs/{run_id}", reason="run_binding_mismatch")
+    def gate_run(self, endpoint, run_id, main):
+        run = self.api(endpoint, reason="run_binding_mismatch")
         require(type(run["id"]) is int and run["id"] == run_id and run["head_sha"] == main
                 and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
                 and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
                 and run["repository"]["full_name"].lower() == self.repo.lower()
                 and run["head_repository"]["full_name"].lower() == self.repo.lower()
-                and run["run_attempt"] == 1, "run_binding_mismatch")
+                and type(run["run_attempt"]) is int, "run_binding_mismatch")
+        return run
+
+    def gate_green(self, run_id, main, *, inspect_rerun=False):
+        endpoint = f"actions/runs/{run_id}"
+        run = self.gate_run(endpoint, run_id, main)
+        if inspect_rerun and run["run_attempt"] > 1:
+            # A legacy journal may lack an outcome. The original attempt can prove
+            # failure and trigger a new dispatch. Only the latest attempt can pass below.
+            first = self.gate_run(f"{endpoint}/attempts/1", run_id, main)
+            require(first["run_attempt"] == 1, "run_binding_mismatch")
+            if first["status"] == "completed" and first["conclusion"] != "success":
+                raise GateFailed()
+        require(run["run_attempt"] == 1, "run_binding_mismatch")
         if run["status"] != "completed":
             require(run["status"] in ("queued", "in_progress", "waiting", "pending", "requested"), "gate_failed")
             return False
@@ -592,31 +605,27 @@ class Journal:
             return
         self.match(binding)
 
-    def stale(self, main):
-        """Whether a retry must discard this attempt's gate and bind to the current main.
-
-        Only attempts whose outcome is known qualify: the binding names another main
-        (its gate can never be used), or its gate run completed red or cancelled. An
-        ambiguous dispatch and the merging and complete phases keep their recorded main.
-        """
-        if self.phase() not in ("new", "gating", "commenting", "commented"):
+    def stale(self, previous, main, phase):
+        """Allow a fresh gate on a main move or a recorded terminal gate failure."""
+        if phase == "dispatching":
+            return previous.main != main and self.find_dispatched_run(previous, required=False) is not None
+        if phase not in ("new", "gating", "commenting", "commented"):
             return False
-        return GateBinding.parse(self.record).main != main or self.record.get("outcome") == "gate_failed"
+        return previous.main != main or self.record.get("outcome") == "gate_failed"
 
     def rebind(self, binding):
-        previous = GateBinding.parse(self.record)
-        require((previous.repo, previous.pr) == (binding.repo, binding.pr), "pr_mismatch")
-        require(previous.heads == binding.heads, "heads_mismatch")
         # A new dispatch ID gives the new gate its own run claim and comment marker.
         self.record = dict(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
         self.rebound = True
 
-    def match(self, binding):
+    def match(self, binding, *, allow_main_change=False):
         previous = GateBinding.parse(self.record)
+        same_main = previous.main == binding.main
         require((previous.repo, previous.pr) == (binding.repo, binding.pr), "pr_mismatch")
-        require(previous.main == binding.main, "main_moved")
+        require(same_main or allow_main_change, "main_moved")
         require(previous.heads == binding.heads, "heads_mismatch")
-        require((previous.tree, previous.squash_tree) == (binding.tree, binding.squash_tree), "tree_mismatch")
+        if same_main:
+            require((previous.tree, previous.squash_tree) == (binding.tree, binding.squash_tree), "tree_mismatch")
         require(previous.evidence == binding.evidence, "evidence_mismatch")
 
     def phase(self):
@@ -658,7 +667,7 @@ class Journal:
         require(read_json(path, reason) == self.run_record(run_id, binding), reason)
         return run_id
 
-    def find_dispatched_run(self, binding):
+    def find_dispatched_run(self, binding, *, required=True):
         """Recover a received ID if interrupted between the two durable writes."""
         matches = []
         for path in self.directory.glob("run-*.json"):
@@ -667,8 +676,10 @@ class Journal:
                 run_id = int(match[1])
                 if read_json(path, "invalid_ship_state") == self.run_record(run_id, binding):
                     matches.append(run_id)
-        require(len(matches) == 1, "dispatch_unconfirmed")
-        return matches[0]
+        if len(matches) == 1:
+            return matches[0]
+        require(not required, "dispatch_unconfirmed")
+        return None
 
     def comment_body(self, lines):
         marker = f"<!-- workro/ship {self.record['dispatch']} -->"
@@ -729,45 +740,57 @@ def carried_ranges(lines):
     return [line for evidence in lines for line in evidence if line.startswith("carried_verdict_range=")]
 
 
+def evidence_digest(tasks, lines):
+    return accept_core._canonical_sha256([
+        dict(pr=task.pr, head=task.head, base=task.base_sha, risk=task.risk,
+             covered=scope, allowed_files=sorted(set(task.allowed_files))) for task, scope in zip(tasks, lines)
+    ])
+
+
 def binding_for(hosted, snapshot, main, tasks, lines):
     target = tasks[-1]
     heads = [task.head for task in tasks]
     first, script_tree = snapshot.trees(main, [target.head, *heads[:-1]])
     tree = snapshot.trees(main, heads)[1] if len(heads) > 1 else first
     require(tree == script_tree, "batch_order_tree_mismatch")
-    evidence = accept_core._canonical_sha256([
-        dict(pr=task.pr, head=task.head, base=task.base_sha, risk=task.risk,
-             covered=scope, allowed_files=sorted(set(task.allowed_files))) for task, scope in zip(tasks, lines)
-    ])
-    return GateBinding(hosted.repo.lower(), target.pr, main, heads, tree, first, evidence)
+    return GateBinding(hosted.repo.lower(), target.pr, main, heads, tree, first, evidence_digest(tasks, lines))
 
 
 def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
     """Bind this invocation to main. Only a real run (retry) re-binds a stale record;
     the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
+    previous = GateBinding.parse(journal.record) if journal.record is not None else None
     recovering = phase in ("merging", "complete")
-    basis = GateBinding.parse(journal.record).main if recovering else main
+    basis = previous.main if recovering else main
     stale = False
     if not recovering:
-        if journal.record:
-            stale = retry and journal.stale(main)
-            require(stale or GateBinding.parse(journal.record).main == main, "main_moved")
+        if previous is not None:
+            stale = retry and journal.stale(previous, main, phase)
+            require(stale or previous.main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks)
     lines = validate_tasks(hosted.repo, snapshot, tasks)
     binding = binding_for(hosted, snapshot, basis, tasks, lines)
-    if stale:
-        journal.rebind(binding)
-    elif journal.record:
-        journal.match(binding)
+    if previous is not None:
+        comparison = binding
+        if stale and previous.main != main and previous.evidence != binding.evidence:
+            # A new merge base can change the carried range in the evidence digest.
+            # Revalidate against the old main to distinguish that from changed evidence or risk.
+            previous_snapshot = Snapshot(engine, scratch, previous.main, tasks)
+            previous_lines = validate_tasks(hosted.repo, previous_snapshot, tasks)
+            comparison = replace(binding, evidence=evidence_digest(tasks, previous_lines))
+        journal.match(comparison, allow_main_change=stale)
+        if stale:
+            journal.rebind(binding)
     if not recovering:
         require(hosted.main_sha() == main, "main_moved")
     return snapshot, binding, lines
 
 
-def check_gate(hosted, binding, run_id, deadline, interval):
-    wait_for(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
+def check_gate(hosted, binding, run_id, deadline, interval, *, ready=False):
+    if not ready:
+        wait_for(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
     hosted.check_tree(run_id, binding.tree)
 
 
@@ -824,8 +847,17 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     merge_precheck(hosted, snapshot, binding, task)
     journal.pin(binding)
     run_id = journal.ensure_run(binding)
+    gate_ready = False
+    if phase != "new":
+        try:
+            gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
+        except GateFailed:
+            # A journal written before gate outcomes were recorded can still have a known failure.
+            journal.rebind(binding)
+            journal.pin(binding)
+            run_id = journal.ensure_run(binding)
     try:
-        check_gate(hosted, binding, run_id, deadline, interval)
+        check_gate(hosted, binding, run_id, deadline, interval, ready=gate_ready)
     except GateFailed:
         # Record the known outcome so a retry dispatches a new gate instead of
         # rereading this run (a hosted rerun has run_attempt 2 and is never accepted).
