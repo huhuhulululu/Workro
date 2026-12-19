@@ -215,6 +215,26 @@ class DeployRootScriptTests(unittest.TestCase):
         self.assertFalse(self.gate.cursor.exists())
         self.assertFalse((self.gate.dest / "release").exists())
 
+    def test_failed_marker_write_discards_a_stale_root_in_relocated_state(self):
+        old = self.gate.root / "previous"
+        test_engine_pin_start._write_pointer(old, "b" * 40)
+        relocated = self.gate.root / "relocated-state"
+        relocated.mkdir()
+        self.marker.parent.parent.mkdir(parents=True)
+        self.marker.parent.symlink_to(relocated, target_is_directory=True)
+        self.marker.write_text(f"{old}\n")
+        self.addCleanup(relocated.chmod, 0o700)
+        relocated.chmod(0o500)
+
+        result = self.gate.deploy(expected=2)
+
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertIn("deploy-root", result.stderr)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(stat.S_IMODE(relocated.stat().st_mode), 0o500)
+        self.assertFalse(self.gate.cursor.exists())
+        self.assertFalse((self.gate.dest / "release").exists())
+
     def test_p7_deploy_and_start_share_home_even_with_xdg_set(self):
         gate = self.gate
         other_state = gate.root / "other-state"
