@@ -893,7 +893,7 @@ def _stopped_base_fields(sub_ev, node, entry, task_id):
     return base_fields
 
 
-def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None):
+def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *, runner=None, config_dir=None, stop_detail=None, proof_detail=None):
     """Release an operator-stopped attempt only after a confirmed stop.
 
     The stop path supplies ``stop_detail`` to end the Orca task and collect the unconfirmed reason and
@@ -930,6 +930,8 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
             sub_ev, state_dir=ledger.state_dir, task_id=task_id, runner=command_runner, config_dir=config_dir,
         )
         if not stopped:
+            if proof_detail is not None:
+                proof_detail.update(proof="agy_terminal_show", reason=proof)
             return 1, {"released": False, "reason": proof}
     else:
         stop_state, stop_reason = workro_dispatch.exec_local.confirm_orca_operator_stop(
@@ -939,6 +941,9 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
         if stop_state != workro_dispatch.exec_local.STOP_CONFIRMED:
             if stop_detail is not None and stop_state == workro_dispatch.exec_local.STOP_UNCONFIRMED:
                 stop_detail.update(reason=stop_reason, fields=_stopped_base_fields(sub_ev, node, entry, task_id))
+            if proof_detail is not None:
+                live = stop_state == workro_dispatch.exec_local.STOP_WORKER_LIVE
+                proof_detail.update(proof="orca_worker_show", reason="orca_worker_show_live" if live else stop_reason)
             return 1, {"released": False, "reason": "submission_live"}
         proof = "orca_worker_show"
     if not reason_text:
@@ -951,6 +956,55 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
         {**base_fields, "type": "release", "status": "attempt_failed", "reason": reason_text, "timestamp": ts},
     ])
     return 0, {"released": True, "node": node_id, "dispatch_id": sub_ev["sample_ref"], "reason": "operator_stopped"}
+
+
+def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, runner=None, config_dir=None):
+    """Release an unknown_submitted attempt that names its dispatch, once the confirmed-stop proof holds.
+
+    Only the node's current attempt and fence are eligible, and only while its latest unknown row
+    carries the dispatch id of the open submit. Without a dispatch id the row stays refused.
+    """
+    refused = (1, {"released": False, "reason": "unknown_submitted"})
+    _, node, scheduler = _find_release_node_context(fresh, ledger, node_id)
+    if node is None:
+        return 1, {"released": False, "reason": "unknown_node"}
+    state = scheduler._replay_locked()["states"][node_id]
+    if not state["unknown_submitted"] or state["done"] or state["attempt"] < 1 or state["fence"] < 1:
+        return refused
+    attempt, fence, task_id = state["attempt"], state["fence"], workro_dispatch.node_task_id(node)
+    unknown_idx = workro_dispatch._rfind(
+        fresh, lambda ev: ev.get("type") == "unknown_submitted" and ev.get("node") == node_id and ev.get("fence") == fence,
+    )
+    if unknown_idx < 0:
+        return refused
+    unknown_ev = fresh[unknown_idx]
+    dispatch_id = unknown_ev.get("sample_ref")
+    if (
+        not isinstance(dispatch_id, str) or not dispatch_id.strip()
+        or unknown_ev.get("attempt", attempt) != attempt
+        or unknown_ev.get("graph", task_id) != task_id
+    ):
+        return refused
+    _, unknown = workro_dispatch._resolve_inflight_entries(fresh)
+    if node_id not in unknown:
+        return refused
+    bound = (node_id, attempt, fence, dispatch_id)
+    if any(
+        ev.get("type") == "worker_release" and ev.get("status") == "stopped_and_released"
+        and (ev.get("node"), ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")) == bound
+        for ev in fresh[unknown_idx + 1:]
+    ):
+        return 0, {"released": True, "node": node_id, "dispatch_id": dispatch_id, "reason": "operator_stopped"}
+    entry = {"node": node_id, "attempt": attempt, "fence": fence, "sample_ref": dispatch_id,
+             "resolved_placement": unknown[node_id][0]}
+    ctx = {"state": state, "node": node, "task_id": task_id}
+    detail = {}
+    code, payload = _release_verified_stopped(
+        ledger, fresh, ctx, [entry], reason_text, runner=runner, config_dir=config_dir, proof_detail=detail,
+    )
+    if code != 0 and detail:
+        payload = {"released": False, "reason": detail["reason"], "proof": detail["proof"], "dispatch_id": dispatch_id}
+    return code, payload
 
 
 def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None):
@@ -1895,6 +1949,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                             return _emit_result(2, {"released": False, "reason": "release_reason_required"})
                         workro_dispatch.exec_local.release_timed_out_worker_start(ledger, timed_out[1], args.reason.strip())
                         return _emit_result(0, {"released": True, "node": args.node_id, "slot_released": True})
+                    if args.verify_stopped:
+                        return _emit_result(*_release_unknown_verified_stopped(ledger, fresh, args.node_id, args.reason.strip(), runner=runner))
                 if ctx is None: return _emit_result(1, {"released": False, "reason": reason})
                 inflight, unknown = workro_dispatch._resolve_inflight_entries(fresh)
                 node_inflight = [entry for entry in inflight if entry["node"] == args.node_id]
