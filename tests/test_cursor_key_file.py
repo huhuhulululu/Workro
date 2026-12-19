@@ -844,7 +844,7 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         (work_clone / "src").mkdir(exist_ok=True)
         (work_clone / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
         self.git(work_clone, "add", "src/app.py")
-        self.git(work_clone, "commit", "-q", "-m", "synthetic change")
+        self.git(work_clone, "commit", "-q", "-m", "synthetic change\n\nCursor-Task: impl-k4-ok done")
         self.git(work_clone, "push", "-q", "origin", "workro/impl-k4-ok")
         cres = cursor_cloud.collect_cursor_cloud(
             ex_ok,
