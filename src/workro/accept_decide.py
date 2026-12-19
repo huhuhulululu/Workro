@@ -673,6 +673,35 @@ def _report_remote_review_evidence_skip(node, reason):
     print(f"workro: remote review {node!r} evidence skipped ({reason})", file=sys.stderr)
 
 
+def _normal_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
+    """Collect passing reviews for the normal writer after the remote guard checked the diff."""
+    from . import dispatch
+    from .scheduler import replay_lineage
+
+    scheduler, error = _remote_review_scheduler(ledger, events)
+    if error or not scheduler or scheduler.nodes.get(node, {}).get("risk", "normal") != "normal":
+        return {}, error
+    lineage = replay_lineage(events, scheduler.review_upstreams)
+    writer = lineage.get(node, {})
+    if not writer.get("family") or not writer.get("receipt") or writer["submit"].get("repo") != repo:
+        return {}, None
+    reviews = {}
+    for review, upstreams in scheduler.review_upstreams.items():
+        if node not in upstreams:
+            continue
+        state = lineage.get(review, {})
+        receipt, family = state.get("receipt"), state.get("family")
+        if not receipt or not family or family == writer["family"] or state["submit"].get("repo") != repo:
+            continue
+        try:
+            verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip, diff_sha256=diff)
+        except (OSError, ValueError):
+            continue
+        if verdict["verdict"].lower() in PASSING_VERDICTS:
+            reviews.setdefault(family, _RemoteReview(review, verdict, state["submit"], receipt, state.get("route_model")))
+    return reviews, None
+
+
 def _remote_review_evidence_sources(reviews):
     from .delivery import _first_canonical_str
 
@@ -691,7 +720,7 @@ def _remote_review_evidence_sources(reviews):
     return sources
 
 
-def _stage_remote_reviews(ledger, events, sources, *, bare, runner, timestamp):
+def _stage_remote_reviews(ledger, events, sources, *, risk, bare, runner, timestamp):
     """Store the proving reviews under the PR lock and return their pending ledger events."""
     if any(_has_symlink_component(Path(ledger.state_dir) / "evidence" / name) for name in ("audits", "accepted_reviews")):
         return [], "store_write_failed"
@@ -706,7 +735,7 @@ def _stage_remote_reviews(ledger, events, sources, *, bare, runner, timestamp):
         binding = dict(**revision, verdict_sha256=_canonical_sha256(verdict), served_family=family, served_model=receipt_model)
         # Record the model source on the intake event alongside the shared review record.
         event = _review_accept_event(
-            **binding, node=node, timestamp=timestamp, risk="high", graph=receipt.get("graph"), feature=receipt.get("feature"),
+            **binding, node=node, timestamp=timestamp, risk=risk, graph=receipt.get("graph"), feature=receipt.get("feature"),
             attempt=submit["attempt"], fence=submit.get("fence"), routing=receipt, reason="receipt_reported_model",
             rules_digest=_normalize_sha256(receipt.get("rules_digest") or submit.get("rules_digest")),
         )
@@ -792,7 +821,12 @@ def _open_remote_pr_locked(
         return OpenPRResult(ok=False, reason="missing_accept_record", detail="no remote guard accept bound to this node, repo and tip")
     acc_idx = max(i for i, e in enumerate(events) if e is acc)
     diff = acc.get("diff_sha256")
-    reviews, review_error = _proving_remote_reviews(ledger, events, node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
+    revision = dict(node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
+    reviews, review_error = _proving_remote_reviews(ledger, events, **revision)
+    # The guard returns proof nodes only for high risk. Normal reviews have no blind-role requirement.
+    review_risk = "high" if reviews else "normal"
+    if not review_error and not reviews:
+        reviews, review_error = _normal_remote_reviews(ledger, events, **revision)
     if review_error:
         return OpenPRResult(ok=False, reason=review_error, detail="missing distinct passing high-risk reviews")
     prior_pr = find_remote_pr_opened(events, after=acc_idx, node=node, repo=repo, tip_sha=norm_tip)
@@ -871,7 +905,8 @@ def _open_remote_pr_locked(
                     if fetch_error:
                         return _fail("review_fetch_failed", "failed to fetch the accepted review revision", void_accept=False)
                     pending, error = _stage_remote_reviews(
-                        ledger, events, sources, bare=bare, runner=lambda argv, **_: run(*argv[1:])[0], timestamp=ts,
+                        ledger, events, sources, risk=review_risk, bare=bare,
+                        runner=lambda argv, **_: run(*argv[1:])[0], timestamp=ts,
                     )
                     if error:
                         return _fail(error, "failed to store accepted review evidence", void_accept=False)
