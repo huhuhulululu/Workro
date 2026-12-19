@@ -182,7 +182,8 @@ def load_node_state(
     events = ledger.read_events()
     handover, node, scheduler = find_node_context(events, ledger, node_id)
     if node is None: return None, "unknown_node"
-    state = scheduler._replay_locked()["states"][node_id]
+    replay = scheduler._replay_locked()
+    state = replay["states"][node_id]
     if state["unknown_submitted"]: return None, "unknown_submitted"
     if reject_done and state["done"]: return None, "node_already_done"
     claim_idx = -1
@@ -193,6 +194,7 @@ def load_node_state(
     return {
         "events": events, "handover": handover, "node": node, "scheduler": scheduler,
         "state": state, "claim_idx": claim_idx, "task_id": node_task_id(node),
+        "completed_receipt": replay["completed_receipts"][node_id],
     }, None
 
 
@@ -357,10 +359,10 @@ def _releases_unknown_attempt(ev: Mapping[str, Any], unknown: Mapping[str, Any])
 
 
 def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Single-pass ledger node replay shared by status and writer-receipt lookup."""
+    """Ledger node replay shared by status and writer-receipt lookup."""
     nodes: Dict[str, Dict[str, Any]] = {}
     unknown_attempts: Dict[str, Mapping[str, Any]] = {}
-    for ev in events:
+    for _, ev in host_reservations.replay_activity(events):
         node_id = ev.get("node")
         if not isinstance(node_id, str) or not node_id: continue
         st = nodes.setdefault(node_id, {
@@ -472,6 +474,40 @@ def _normalize_event_placement(raw: Any) -> Optional[str]:
     return None if val is None else ("local" if (val == "local" or val in exec_local.LOCAL_LANES) else val)
 
 
+def completed_local_cleanup(events: Sequence[Mapping[str, Any]], ctx: Mapping[str, Any]) -> Optional[host_reservations.CompletedCleanup]:
+    """Find the current completion's cleanup and resolve placement at submit time."""
+    state, node = ctx["state"], ctx["node"]["id"]
+    unknown_index = _rfind(events, lambda ev: ev.get("node") == node and ev.get("type") == "unknown_submitted")
+    if unknown_index < 0:
+        return None
+    cleanup = host_reservations.completed_worker_cleanups(events).get(unknown_index)
+    if cleanup is None or cleanup.receipt != ctx["completed_receipt"]:
+        return None
+    submit = events[cleanup.submit_index]
+    if (not _bound_ids(submit, node, state["attempt"], state["fence"]) or submit.get("graph") != ctx["task_id"]
+            or not exec_local._is_valid_dispatch_id(submit.get("sample_ref"))
+            or remote_dispatch.orca_remote.is_orca_submit_event(submit)):
+        return None
+    placement = submit.get("placement")
+    if (not exec_local._is_canonical_str(placement) or placement in exec_local._KNOWN_REMOTE_PLACEMENTS
+            or placement == exec_local.LANE_NON_REPO or submit.get("lane") == exec_local.LANE_NON_REPO
+            or submit.get("node_type", ctx["node"]["type"]) not in ("implement", "review")):
+        return None
+    route_event = next((
+        ev for ev in reversed(events[:cleanup.submit_index])
+        if ev.get("type") == "route" and ev.get("node") == node and ev.get("fence") in (None, state["fence"])
+    ), None)
+    if route_event and (route_event.get("placement") != "local" or route_event.get("lane") == exec_local.LANE_NON_REPO):
+        return None
+    # Local workers record their lane id in placement, including operator-defined lanes.
+    if _normalize_event_placement(placement) != "local" and not (
+        route_event and route_event.get("lane") == placement and route_event.get("graph", ctx["task_id"]) == ctx["task_id"]
+        and _bound_ids(route_event, node, state["attempt"], state["fence"])
+    ):
+        return None
+    return cleanup
+
+
 def _resolve_inflight_entries(
     events: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[Optional[str], Optional[str]]]]:
@@ -489,7 +525,7 @@ def _resolve_inflight_entries(
         for idx, sub in enumerate(inflight):
             if sub["node"] == node and (sub["fence"] is None or ev.get("fence") == sub["fence"]): yield idx, sub
 
-    for ev in events:
+    for _, ev in host_reservations.replay_activity(events):
         node = ev.get("node")
         if not isinstance(node, str) or not node: continue
         etype, fence = ev.get("type"), ev.get("fence")
