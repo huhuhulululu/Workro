@@ -2744,7 +2744,7 @@ raise SystemExit(cli.main(args))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertEqual([row["family"] for row in events if row["type"] == "route" and row["node"] == "r-impl"],
-                         ["google", "google", "openai"])
+                         ["google", "openai", "google"])
         self.assertEqual([row["node"] for row in events if row["type"] == "handover" and row["node_type"] == "review"],
                          ["r-rev", "r-rev-attempt-2", "r-rev-attempt-3"])
         self.assertEqual(json.loads((self.state_dir / "runs/r/review-state.json").read_text())["escalation"], "escalated")
@@ -2801,6 +2801,19 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         next_branch = "workro/high-impl-attempt-2"
         wrapper = self.tmp / "dispatch.sh"
         tip = self._setup_high_risk_stack(branch, wrapper)
+        # The round-1 openai writer is rejected with evidence, so round 2 needs a writer of another family.
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["ratings"].append({"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1})
+        routing["groups"]["Gemini Models"] = ["google"]
+        routing["group_members"]["Gemini Models"] = ["acct-g1"]
+        routing_path.write_text(json.dumps(routing))
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][0], id="agy-remote", agent="agy", account_lane="agy", placement="remote-a", priority=2))
+        lanes_path.write_text(json.dumps(lanes))
+        with self.cap_script.open("a") as capacity:
+            capacity.write("printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n")
         next_tip = self._push_child(tip, next_branch)
         _write_exec(wrapper, "#!/bin/sh\ncase \"$*\" in\n" +
                     f"*attempt-2*) export FAKE_WAIT_COMMIT={next_tip} FAKE_BRANCH={next_branch} ;;\n" +

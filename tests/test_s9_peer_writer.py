@@ -172,7 +172,7 @@ raise SystemExit(process.returncode)
                 if (call := json.loads(line))["args"][1] == node]
 
     def configure_peer(self, *, same_lane=False, high_risk=False, reviewer_shortage=False):
-        self._configure_rework()
+        self._configure_rework(blocks=1)
         routing_path = self.cfg_dir / "routing.json"
         routing = read_json(routing_path)
         codex, google, claude = routing["ratings"]
@@ -206,25 +206,25 @@ raise SystemExit(process.returncode)
         if high_risk:
             doc = read_json(self.orca_state)
             reject = doc["decisions"][0]
-            doc.update(decisions=[reject] * 4 + ["approve", "approve"])
+            doc.update(decisions=[reject] * 2 + ["approve", "approve"])
             write_json(self.orca_state, doc)
 
     def test_p3_peer_dispatched_and_recorded(self):
         self.configure_peer()
         proc = self._run_rework()
-        self.assertEqual([row["family"] for row in self._writer_events("submit")[:2]], ["anthropic", "anthropic"])
+        self.assertEqual([row["family"] for row in self._writer_events("submit")[:2]], ["anthropic", "google"])
         submit = self._writer_events("submit")[-1]
-        self.assertEqual((submit["attempt"], submit["family"], submit["model"]), (3, "google", GEMINI), proc.stderr)
+        self.assertEqual((submit["attempt"], submit["family"], submit["model"]), (2, "google", GEMINI), proc.stderr)
         row = self._writer_events("route")[-1]
         self.assertEqual((row["step"], row["rejected_writer"], row["chosen_writer"]), ("peer", REJECTED, PEER))
-        self.assertNotEqual(row["lane"], self._writer_events("route")[1]["lane"])
+        self.assertNotEqual(row["lane"], self._writer_events("route")[0]["lane"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_p4_same_lane_other_family(self):
         self.configure_peer(same_lane=True)
         proc = self._run_rework(self.WRITER)
         rows = self._writer_events("submit")
-        self.assertEqual([row["family"] for row in rows], ["anthropic", "anthropic", "google"], proc.stderr)
+        self.assertEqual([row["family"] for row in rows], ["anthropic", "google"], proc.stderr)
         self.assertEqual({row["lane"] for row in rows}, {self.WRITER.split(":")[1]})
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -239,7 +239,7 @@ raise SystemExit(process.returncode)
         self.assertEqual(first["reason"], "no_legal_candidate")
         self.assertIn("lane_inflight_cap", {item["reason"] for item in first["excluded"]})
         self.assertEqual(second["decision"]["family"], "google")
-        self.assertEqual([row["family"] for row in self._writer_events("submit")], ["anthropic", "anthropic", "google"])
+        self.assertEqual([row["family"] for row in self._writer_events("submit")], ["anthropic", "google"])
 
     def test_p5_both_writer_refusals_are_reported(self):
         self._configure_rework()
@@ -247,16 +247,16 @@ raise SystemExit(process.returncode)
         self.assertEqual(proc.returncode, 20, proc.stderr)
         self.assertIn(f"--implement-placement {self.WRITER!r} conflicts with the stronger rewrite", proc.stderr)
         self.assertIn("no peer writer available: no_legal_candidate", proc.stderr)
-        self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1, 2])
+        self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1])
 
     def test_p6_routable_codex_keeps_existing_rewrite(self):
-        self._configure_rework()
+        self._configure_rework(blocks=1)
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         routes = self._writer_events("route")
         self.assertEqual([(row["attempt"], row["agent"], row["family"]) for row in routes],
-                         [(1, "agy", "google"), (2, "agy", "google"), (3, "codex", "openai")])
-        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], [], ["--codex-rewrite"]])
+                         [(1, "agy", "google"), (2, "codex", "openai")])
+        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], ["--codex-rewrite"]])
         self.assertFalse(any(row.get("step") == "peer" for row in routes))
 
     def test_p7_blind_review_seats_exclude_peer_writer_family(self):
@@ -264,7 +264,7 @@ raise SystemExit(process.returncode)
         proc = self._run_rework(None, "--risk", "high")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         history = ledger.Ledger(str(self.state_dir)).read_events()
-        third = [event for event in history if event["node"].startswith("r-rev-attempt-3-")]
+        third = [event for event in history if event["node"].startswith("r-rev-attempt-2-")]
         self.assertEqual({event["family"] for event in third if event["type"] == "graph_accepted"}, {"google"})
         self.assertEqual({event["family"] for event in third if event["type"] == "submit"}, {"anthropic", "openai"})
         for row in (event for event in third if event["type"] == "route"):
@@ -276,24 +276,24 @@ raise SystemExit(process.returncode)
     def test_p7_peer_round_refuses_review_when_writer_family_is_needed(self):
         self.configure_peer(high_risk=True, reviewer_shortage=True)
         proc = self._run_rework(None, "--risk", "high")
-        self.assertEqual([row["family"] for row in self._writer_events("submit")], ["anthropic", "anthropic", "google"], proc.stderr)
+        self.assertEqual([row["family"] for row in self._writer_events("submit")], ["anthropic", "google"], proc.stderr)
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("peer round 3", proc.stderr)
+        self.assertIn("peer round 2", proc.stderr)
         self.assertIn("two_reviewer_families_unavailable", proc.stderr)
         state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
         self.assertNotEqual(state.get("status"), "needs_human")
         history = ledger.Ledger(str(self.state_dir)).read_events()
-        self.assertFalse(any(event["type"] == "submit" and event["node"].startswith("r-rev-attempt-3-")
+        self.assertFalse(any(event["type"] == "submit" and event["node"].startswith("r-rev-attempt-2-")
                              for event in history))
 
     def test_p9_removing_pin_resumes_same_round(self):
-        self._configure_rework()
+        self._configure_rework(blocks=1)
         stopped = self._run_rework(self.WRITER)
         self.assertEqual(stopped.returncode, 20, stopped.stderr)
         resumed = self._run_rework()
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
-        self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1, 2, 3])
+        self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1, 2])
         self.assertEqual(self._writer_events("route")[-1]["agent"], "codex")
         reroute = next(row for row in self._writer_events("route") if row["reason"] == "implement_placement_changed")
         self.assertEqual((reroute["review_round"], reroute["previous_placement"], reroute["new_placement"]),
-                         (3, self.WRITER, "(unset)"))
+                         (2, self.WRITER, "(unset)"))
