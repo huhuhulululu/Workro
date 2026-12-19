@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tests.test_s9_seat_hold import SeatHoldTests
 from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show
-from workro import exec_local, host_reservations, orca_remote, remote_dispatch
+from workro import exec_local, host_reservations, orca_remote, remote_dispatch, rule_bundle
 from workro.ledger import Ledger
 
 _IDENTITY = (
@@ -105,7 +105,77 @@ class UnknownSeatTests(SeatHoldTests):
         self._assert_origin_released("collect_remote_commit_not_found")
 
     def test_u4_agy_collect_error_releases_after_confirmed_stop(self):
-        self._assert_origin_released("collect_error")
+        self._configure_agy_remote()
+        path = self.config_dir / "routing.json"
+        routing = json.loads(path.read_text())
+        model = "gemini-2.5-pro"
+        routing["ratings"].append(dict(routing["ratings"][0], id="impl-agy", agent="agy", family="google",
+                                       group="google", model=model))
+        routing["groups"]["google"] = ["google"]
+        routing["group_members"]["google"] = [self.route["account"]]
+        path.write_text(json.dumps(routing))
+        path = self.config_dir / "lanes.json"
+        lanes = json.loads(path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][0], id="agy-remote", agent="agy", account_lane="agy",
+                                  placement="remote-a", entry="scripts/cloud/agy-dispatch.sh",
+                                  submit_point=remote_dispatch.SUBMIT_POINT))
+        path.write_text(json.dumps(lanes))
+        self.history.append(dict(self.route, placement="remote-a", lane="agy-remote", agent="agy",
+                                 model=model, family="google", group="google"))
+
+        branch = f"workro/{self.node}"
+        agy_script = str(self.root / "agy-dispatch.sh")
+        checkout = f"{self.REPO_PROJECT_ID}::{self.root / 'child'}"
+        digest = rule_bundle.rules_digest(self.repo_dir)
+
+        def dispatch_runner(argv, **kwargs):
+            if argv[0] == "ssh" and argv[-2] == self.AGY_TARGET:
+                if "orca worktree create" in argv[-1]:
+                    result = {"ok": True, "result": {"worktree": {"id": checkout}}}
+                    return exec_local.CommandResult(0, json.dumps(result), "")
+                if "rules_digest=" in argv[-1]:
+                    return exec_local.CommandResult(0, f"rules_digest={digest}\n", "")
+            self.assertEqual(argv[0], agy_script)
+            self.assertEqual(argv[argv.index("--host") + 1], self.AGY_TARGET)
+            self.assertEqual(argv[argv.index("--worktree") + 1], f"id:{checkout}")
+            self.assertEqual(argv[argv.index("--task") + 1], self.node)
+            return exec_local.CommandResult(0, f"terminal={self.AGY_TERMINAL} branch={branch}\n", "")
+
+        code, rows, err = self.invoke("dispatch", self.node, "--spec-file", str(self.spec_file), runner=dispatch_runner)
+        self.assertEqual(code, 0, (rows, err))
+        submit = next(ev for ev in self.history.read_events() if ev["type"] == "submit")
+        self.assertEqual((submit["agent"], submit["placement"], submit["lane"], submit["sample_ref"]),
+                         ("agy", "remote-a", "agy-remote", self.AGY_TERMINAL))
+
+        def collect_runner(argv, **kwargs):
+            if argv[0] == "git" and "ls-remote" in argv:
+                return exec_local.CommandResult(128, "", "fixture remote read failed")
+            self.assertEqual(argv[:2], [agy_script, "wait"])
+            self.assertEqual(argv[argv.index("--host") + 1], self.AGY_TARGET)
+            self.assertEqual(argv[argv.index("--terminal") + 1], self.AGY_TERMINAL)
+            return exec_local.CommandResult(0, "status=done commit=abcdef1\n", "")
+
+        code, rows, err = self.invoke("collect", self.node, runner=collect_runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "collect_ls_remote_failed"), err)
+        events = self.history.read_events()
+        unknown = events[-1]
+        self.assertEqual((unknown["type"], unknown["sample_ref"]), ("unknown_submitted", self.AGY_TERMINAL))
+        self.assertEqual(self._usage()["total"], 1)
+        terminal = {"handle": self.AGY_TERMINAL, "connected": False, "writable": False,
+                    "exitCause": {"kind": "signaled"}}
+        response = exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"terminal": terminal}}), "")
+        code, rows, err, calls = self._agy_stop_result(response)
+        self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"), err)
+        self.assertEqual(rows[0]["dispatch_id"], self.AGY_TERMINAL)
+        self._assert_agy_stop_call(calls, code, rows, err)
+        written = self._released_rows(len(events))
+        self.assertEqual([ev["type"] for ev in written], ["receipt", "worker_release", "release"])
+        self.assertEqual(written[1]["status"], "stopped_and_released")
+        self.assertEqual(written[1]["command"], "proof:remote_terminal_closed")
+        expected = (submit["attempt"], submit["fence"], self.AGY_TERMINAL)
+        for ev in written:
+            self.assertEqual((ev["attempt"], ev["fence"], ev["sample_ref"]), expected)
+        self.assertEqual(self._usage()["total"], 0)
 
     def test_u5_running_dispatch_keeps_seat_and_writes_nothing(self):
         self._unknown_row("collect_timeout")
