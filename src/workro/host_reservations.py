@@ -1111,22 +1111,16 @@ def count_local_attempts(events: Sequence[Mapping[str, Any]]) -> int:
 def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mapping[str, Any]]]:
     """Yield state directory, resolved placement and submission under the caller's host lock.
 
-    Host seats need the fenced identities even for submissions with pool reservations.
-    Read only the ledgers here. Pool reconciliation can also probe and close terminals.
+    Pool reconciliation can close a terminal and mark its reservation released.
+    Only matching ledger events can settle the submission for host occupancy.
     """
     doc = _read_registry_locked(cfg_fd)
     directories = set(doc["state_dirs"])
     directories.update(entry["state_dir"] for entry in doc["entries"].values())
-    released_by_dir: Dict[str, List[Dict[str, Any]]] = {}
-    for marker in doc["released"]:
-        released_by_dir.setdefault(marker["state_dir"], []).append(marker)
     for state_dir in sorted(directories):
         events = _read_ledger_events_readonly(state_dir)
         for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
-            event = attempt["event"]
-            if not any(_entry_matches_event(marker, event, require_fence=True, observation=False)
-                       for marker in released_by_dir.get(state_dir, ())):
-                yield state_dir, attempt["placement"], event
+            yield state_dir, attempt["placement"], attempt["event"]
 
 
 def _reconcile_registry(

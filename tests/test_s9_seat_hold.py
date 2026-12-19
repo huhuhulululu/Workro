@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
@@ -156,23 +157,77 @@ class SeatHoldTests(CliFlowMixin, unittest.TestCase):
     def test_h6_verify_stopped_clears_seat_after_driver_death(self):
         self._kill_driver()
 
-        def worker_show(argv, **kwargs):
-            self.assertEqual(argv[1:3], ["orchestration", "worker-show"])
-            self.assertIn(self.DISPATCH_ID, argv)
-            stopped = self.writer.poll() is not None
-            reply = {"dispatchId": self.DISPATCH_ID, "state": "stopped" if stopped else "running",
-                     "liveness": "exited" if stopped else "alive"}
-            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": reply}), "")
-
-        args = ["release", self.node, "--verify-stopped", "--reason", "fixture stop"]
-        code, rows, _ = self.invoke(*args, runner=worker_show)
+        code, rows, _ = self._verify_stopped()
         self.assertEqual((code, rows[0]["reason"]), (1, "submission_live"))
         self.assertEqual(self._usage()["total"], 1)
         self.writer.communicate(timeout=10)
         self.assertEqual(self._usage()["total"], 1)
-        code, rows, _ = self.invoke(*args, runner=worker_show)
+        code, rows, _ = self._verify_stopped()
         self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"))
         self.assertEqual(self._usage()["total"], 0)
+
+    def _worker_show(self, argv, *, terminal=None, **kwargs):
+        self.assertEqual(argv[1:3], ["orchestration", "worker-show"])
+        self.assertIn(self.DISPATCH_ID, argv)
+        stopped = self.writer.poll() is not None
+        reply = {"dispatchId": self.DISPATCH_ID, "state": "stopped" if stopped else "running",
+                 "liveness": "exited" if stopped else "alive", "terminal": terminal}
+        return exec_local.CommandResult(0, json.dumps({"ok": True, "result": reply}), "")
+
+    def _verify_stopped(self):
+        return self.invoke("release", self.node, "--verify-stopped", "--reason", "fixture stop",
+                           runner=self._worker_show)
+
+    def _assert_pool_cleanup_keeps_host_seat(self, *, writer_exited):
+        self._dispatch({}, self._start_writer)
+        self.assertEqual(slots.snapshot(config_dir=self.config_dir).total, 0)
+        before = self._usage()["total"]
+        self.assertEqual(before, 1)
+        if writer_exited:
+            self.writer.communicate(timeout=10)
+        registry = host_reservations.registry_path(self.config_dir)
+        [(token, entry)] = json.loads(registry.read_text())["entries"].items()
+        terminal = entry["terminal_handle"]
+        deadline = datetime.fromisoformat(entry["deadline_utc"].replace("Z", "+00:00")).timestamp()
+        now = deadline - 1 if writer_exited else deadline + 1
+        original_ledger = self.ledger_bytes()
+
+        def runner(argv, **kwargs):
+            if argv[1:3] == ["orchestration", "worker-show"]:
+                return self._worker_show(argv, terminal=terminal)
+            self.assertEqual(argv[1:3], ["terminal", "close"])
+            self.assertIn(terminal, argv)
+            reply = {"ok": True, "result": {"close": {"handle": terminal, "ptyKilled": True}}}
+            return exec_local.CommandResult(0, json.dumps(reply), "")
+
+        self.assertEqual(host_reservations.reserve(
+            "local", "local", "fixture-next", 1, self.state, cap=1, config_dir=self.config_dir,
+            now=now, runner=runner,
+        ), (True, None))
+        reconciled = json.loads(registry.read_text())
+        self.assertNotIn(token, reconciled["entries"])
+        self.assertTrue(any(marker["attempt_token"] == token for marker in reconciled["released"]))
+        self.assertEqual(self.ledger_bytes(), original_ledger)
+        self.assertEqual(self._usage()["total"], before)
+        with self.assertRaises(slots.SlotRefused) as refused:
+            with slots.take("fixture-next", placement="local", lane="other", config_dir=self.config_dir):
+                pass
+        self.assertEqual(refused.exception.code, "host_heavy_full")
+        if not writer_exited:
+            self.assertIsNone(self.writer.poll())
+            code, rows, _ = self._verify_stopped()
+            self.assertEqual((code, rows[0]["reason"]), (1, "submission_live"))
+            self.assertEqual(self._usage()["total"], before)
+            self.writer.communicate(timeout=10)
+        code, rows, _ = self._verify_stopped()
+        self.assertEqual((code, rows[0]["reason"]), (0, "operator_stopped"))
+        self.assertEqual(self._usage()["total"], 0)
+
+    def test_pool_deadline_cleanup_keeps_host_seat_while_writer_alive(self):
+        self._assert_pool_cleanup_keeps_host_seat(writer_exited=False)
+
+    def test_pool_exited_worker_cleanup_keeps_host_seat_until_verified(self):
+        self._assert_pool_cleanup_keeps_host_seat(writer_exited=True)
 
     def test_ledger_needs_human_requires_a_confirmed_state(self):
         self._kill_driver()
