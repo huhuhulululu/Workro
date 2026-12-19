@@ -18,7 +18,8 @@ state directory; on resume it refuses with ``engine_resume_commit_changed`` when
 differs from the recorded one.
 
 The deploy root comes from ``WORKRO_DEPLOY_ROOT``, the ``deploy_root`` key of
-``$WORKRO_CONFIG_DIR/deploy.json`` or, for unpinned starts, the last deployment's per-user marker.
+``$WORKRO_CONFIG_DIR/deploy.json`` or, for unpinned starts, the last deployment's marker at
+``$HOME/.local/state/workro/deploy-root``.
 Development and test copies without a root or pin record ``source=unenforced`` (commit ``null`` outside a
 checkout). Release directory detection and resume commit comparisons always apply.
 """
@@ -48,6 +49,7 @@ class EngineStartRefused(Exception):
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
         self.reason, self.detail = reason, detail
+        self.source: str | None = None
 
 
 def _refuse(reason: str, detail: str):
@@ -108,12 +110,21 @@ def _marker_root(home: str) -> Path | None:
     try:
         text = _read_regular(marker, "deploy-root", reason)
         raw = (text or "").removesuffix("\n")
-        root = _validated_root(raw, strip=False)
-        if "\n" in raw or "\r" in raw or not root.joinpath(*POINTER_PARTS).is_file():
+        if not os.path.isabs(raw) or any(c in raw for c in "\0\n\r"):
             _refuse(reason, detail)
-        return root
+        pointer = Path(raw).joinpath(*POINTER_PARTS)
+        mode = pointer.lstat().st_mode
+        if not stat.S_ISREG(mode) or not mode & 0o444:
+            _refuse(reason, detail)
+        # An execute-only root can still hold a readable pointer.
+        fd = os.open(pointer, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.read(fd, 1)
+        finally:
+            os.close(fd)
     except (EngineStartRefused, OSError, ValueError):
         _refuse(reason, detail)
+    return _validated_root(raw, strip=False)
 
 
 def resolve_deploy_root(config_dir, environ, *, use_marker=True) -> tuple[Path | None, str]:
@@ -133,7 +144,11 @@ def resolve_deploy_root(config_dir, environ, *, use_marker=True) -> tuple[Path |
                 return _validated_root(doc["deploy_root"]), "deploy.json"
     home = environ.get("HOME")
     if use_marker and home and os.path.isabs(home):
-        root = _marker_root(home)
+        try:
+            root = _marker_root(home)
+        except EngineStartRefused as exc:
+            exc.source = "marker"
+            raise
         if root is not None:
             return root, "marker"
     return None, "unset"
