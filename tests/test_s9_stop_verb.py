@@ -21,6 +21,12 @@ from tests.test_workro_run import PROJ_ID, REPO_KEY, TIP_SHA, _WorkroRunDriverBa
 from workro import accept_policy, cli, dispatch, exec_local, host_reservations, ledger, orca_probe, orca_remote, remote_dispatch
 
 
+def clean_stop_calls(*args):
+    # Imported here: tests.test_s9_stop_successor imports this module.
+    from tests.test_s9_stop_successor import clean_stop_calls as _calls
+    return _calls(*args)
+
+
 FAKE_ORCA_STOP_TEMPLATE = '''#!{python}
 # Synthetic orca_probe test stub for Issue 329 part 2.
 import fcntl, json, os, subprocess, sys
@@ -75,6 +81,35 @@ if args[:2] == ["repo", "list"]:
         "ok": True,
         "result": {{"repos": [{{"id": cfg["proj_id"], "path": cfg["orca_repo_path"]}}], "repoIconIds": {{}}}},
     }}))
+    raise SystemExit(0)
+
+if args[:2] == ["orchestration", "worker-show"] and "--environment" not in args:
+    did = args[args.index("--dispatch") + 1]
+    print(json.dumps({{"ok": True, "result": {{
+        "dispatchId": did, "taskId": "task_synth_" + did, "runId": "run_synth_origin",
+        "state": "stopped", "terminal": "term_synth_" + did,
+    }}}}))
+    raise SystemExit(0)
+
+if args[:2] == ["orchestration", "task-update"]:
+    print(json.dumps({{"ok": True, "result": {{"id": args[args.index("--id") + 1], "status": "failed"}}}}))
+    raise SystemExit(0)
+
+if args[:2] == ["orchestration", "task-list"]:
+    cfg = _read_cfg()
+    rows = [{{"id": "task_synth_" + did, "status": "failed"}} for did in cfg.get("worker_modes", {{}})]
+    print(json.dumps({{"ok": True, "result": rows}}))
+    raise SystemExit(0)
+
+if args[:2] == ["orchestration", "worker-list"]:
+    cfg = _read_cfg()
+    rows = [
+        {{"dispatchId": did, "taskId": "task_synth_" + did, "runId": "run_synth_origin",
+          "agentTerminalHandle": "term_synth_" + did, "terminalState": "released",
+          "resource": {{"worktreeId": "wt_synth_" + did}}}}
+        for did, mode in cfg.get("worker_modes", {{}}).items() if mode == "stopped"
+    ]
+    print(json.dumps({{"ok": True, "result": {{"workers": rows}}}}))
     raise SystemExit(0)
 
 if args[:2] == ["orchestration", "worker-show"]:
@@ -678,11 +713,17 @@ class StopVerbTests(unittest.TestCase):
         return attempt, fence
 
     def _make_stop_and_show_runner(self, dispatch_id: str, *, stop_rc: int = 0, post_stop_state: str = "stopped"):
+        from tests.test_s9_stop_successor import CleanOrcaStop
+
         calls: list[list[str]] = []
         state = {"current": "running"}
+        clean = CleanOrcaStop()
 
         def _runner(argv, **kwargs):
             calls.append(list(argv))
+            clean_reply = clean.reply(argv)
+            if clean_reply is not None:
+                return clean_reply
             if len(argv) >= 3 and argv[1] == "orchestration" and argv[2] == "worker-stop":
                 if stop_rc != 0:
                     return exec_local.CommandResult(stop_rc, "", "stop rejected")
@@ -731,6 +772,7 @@ class StopVerbTests(unittest.TestCase):
             [
                 ["orca", "orchestration", "worker-stop", "--environment", "local", "--dispatch", self.LOCAL_DID],
                 ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.LOCAL_DID, "--json"],
+                *clean_stop_calls("orca", self.LOCAL_DID, "local"),
             ],
         )
 
@@ -763,7 +805,15 @@ class StopVerbTests(unittest.TestCase):
             "paired-synth-env": {},
         }
 
+        from tests.test_s9_stop_successor import CleanOrcaStop
+
+        clean = CleanOrcaStop()
+
         def _env_aware_runner(argv, **kwargs):
+            clean_reply = clean.reply(argv)
+            if clean_reply is not None:
+                observed.append((argv[2], "caller"))
+                return clean_reply
             env_map = kwargs.get("env") or os.environ
             if "--environment" in argv:
                 target_env = argv[argv.index("--environment") + 1]
@@ -790,7 +840,9 @@ class StopVerbTests(unittest.TestCase):
         self.assertEqual(code, 0, (rows, err))
         self.assertEqual(rows[0]["stopped"], True)
         self.assertEqual(rows[0]["reason"], "operator_stopped")
-        self.assertEqual(observed, [("worker-stop", "local"), ("worker-show", "local")])
+        self.assertEqual(observed, [("worker-stop", "local"), ("worker-show", "local"),
+                                    ("worker-show", "caller"), ("task-update", "caller"), ("task-list", "caller"),
+                                    ("worker-list", "caller"), ("worker-list", "caller")])
         self.assertEqual(workers_by_env["local"][self.LOCAL_DID], "stopped")
 
     def test_s2_remote_a_stop_uses_orca_remote_and_writes_same_receipt(self) -> None:
@@ -830,7 +882,8 @@ class StopVerbTests(unittest.TestCase):
                 "reason": "operator_stopped",
             },
         )
-        self.assertEqual(calls, [expected_stop_argv, expected_show_argv])
+        self.assertEqual(calls, [expected_stop_argv, expected_show_argv,
+                                 *clean_stop_calls("orca-rem", self.REMOTE_DID, "remote-a-env")])
 
         events = ledger.Ledger(str(self.state_dir)).read_events()
         receipts = [ev for ev in events if ev.get("node") == "remote-1" and ev.get("type") == "receipt"]
@@ -858,6 +911,7 @@ class StopVerbTests(unittest.TestCase):
             [
                 ["orca-rem", "orchestration", "worker-stop", "--environment", "remote-a-old", "--dispatch", "ctx_remprev02"],
                 ["orca-rem", "orchestration", "worker-show", "--environment", "remote-a-old", "--dispatch", "ctx_remprev02", "--json"],
+                *clean_stop_calls("orca-rem", "ctx_remprev02", "remote-a-old"),
             ],
         )
 

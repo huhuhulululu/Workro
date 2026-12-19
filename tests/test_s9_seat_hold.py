@@ -12,6 +12,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
+from tests.test_s9_stop_successor import CleanOrcaStop
 from workro import exec_local, host_reservations, slot_hold, slots
 from workro.ledger import Ledger
 
@@ -175,8 +176,9 @@ class SeatHoldTests(CliFlowMixin, unittest.TestCase):
         return exec_local.CommandResult(0, json.dumps({"ok": True, "result": reply}), "")
 
     def _verify_stopped(self):
+        clean = CleanOrcaStop()
         return self.invoke("release", self.node, "--verify-stopped", "--reason", "fixture stop",
-                           runner=self._worker_show)
+                           runner=lambda argv, **kwargs: clean.reply(argv) or self._worker_show(argv, **kwargs))
 
     def _assert_pool_cleanup_keeps_host_seat(self, *, writer_exited):
         self._dispatch({}, self._start_writer)
