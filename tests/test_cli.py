@@ -19,6 +19,7 @@ from tests._helpers_cli_run import (
     write_config_fragments,
 )
 from tests.cli_harness import CliFlowMixin
+from tests.test_s9_stop_successor import CleanOrcaStop, clean_stop_calls
 
 from workro import accept as workro_accept
 from workro import cli
@@ -3787,10 +3788,11 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(counts("local", config_dir=self.config_dir), {"local": {"local": 2}})
 
                 show_calls = []
+                clean = CleanOrcaStop()
 
                 def show_runner(argv, **kwargs):
                     show_calls.append(list(argv))
-                    return exec_local.CommandResult(0, json.dumps(show_doc), "")
+                    return clean.reply(argv) or exec_local.CommandResult(0, json.dumps(show_doc), "")
 
                 code, rows, err = self.invoke(
                     "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=show_runner,
@@ -3801,7 +3803,8 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(rows[0]["reason"], "operator_stopped")
                 self.assertEqual(
                     show_calls,
-                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", did1, "--json"]],
+                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", did1, "--json"],
+                     *clean_stop_calls("orca", did1, "local", end_task=False)],
                 )
 
                 events = Ledger(self.state).read_events()
@@ -3936,16 +3939,18 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
             "reason": "orca_env:remote-a-env", "timestamp": 1700000000.0,
         })
         show_calls = []
+        clean = CleanOrcaStop()
 
         def remote_runner(argv, **kw):
             show_calls.append(list(argv))
-            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {
+            return clean.reply(argv) or exec_local.CommandResult(0, json.dumps({"ok": True, "result": {
                 "dispatchId": did, "state": "stopped", "liveness": "exited", "waitingOnHuman": "unknown",
             }}), "")
 
         code, rows, err = self.invoke("release", "remote-1", "--reason", "stopped remote", "--verify-stopped", runner=remote_runner)
         self.assertEqual(code, 0, (rows, err))
-        self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", did, "--json"]])
+        self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", did, "--json"],
+                                      *clean_stop_calls("orca", did, "remote-a-env", end_task=False)])
         events = Ledger(self.state).read_events()
         sub_ev = next(ev for ev in events if ev.get("type") == "submit" and ev.get("node") == "remote-1")
         post_sub = [ev for ev in events[events.index(sub_ev) + 1:] if ev.get("node") == "remote-1"]
