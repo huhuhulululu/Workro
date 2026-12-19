@@ -144,6 +144,23 @@ raise SystemExit(process.returncode)
         self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex")])
         self.assertEqual(self.submits(), [(1, "anthropic"), (2, "openai")])
 
+    def test_b1_codex_rewrite_excludes_non_codex_openai_writers(self):
+        self.configure_family(codex=True, google=False)
+        routing_path, lanes_path = self.cfg_dir / "routing.json", self.cfg_dir / "lanes.json"
+        routing, lanes = read_json(routing_path), read_json(lanes_path)
+        codex_rating = next(rating for rating in routing["ratings"] if rating["id"] == "impl-codex")
+        codex_lane = next(lane for lane in lanes["lanes"] if lane["agent"] == "codex")
+        routing["ratings"].append(dict(codex_rating, id="impl-non-codex-openai", agent="agy", priority=1))
+        lanes["lanes"].append(dict(codex_lane, id="non-codex-openai", agent="agy"))
+        write_json(routing_path, routing)
+        write_json(lanes_path, lanes)
+
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([(row["attempt"], row["family"], row["agent"]) for row in self._writer_events("submit")],
+                         [(1, "anthropic", "agy"), (2, "openai", "codex")])
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"]])
+
     def test_w2_peer_route_keeps_the_required_tier(self):
         self.configure_family(xai_below=True)
         proc = self._run_rework()
