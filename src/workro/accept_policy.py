@@ -1302,11 +1302,13 @@ def writer_escalation(families, rejected):
             finding, error = _loads_json_strict(text[len("reject: "):].splitlines()[0])
             if not error and isinstance(finding, dict) and all(_is_verdict_text(finding.get(key)) for key in ("location", "invariant", "reproducer")):
                 blocked = True
-    if len(families) >= 2 and blocked:
-        if not families[-1] or families[-1] == "openai":
-            return "needs_human"
-        return "escalated"
-    return "same_writer"
+    if not blocked:
+        return "same_writer"
+    # The first evidence-backed rejection already moves the rework to another family. An openai
+    # writer rejected again after an earlier openai round has no stronger rewrite left.
+    if not families or not families[-1] or (families[-1] == "openai" and "openai" in families[:-1]):
+        return "needs_human"
+    return "escalated"
 
 
 def rework_revision(history, writer, submit, tip, branch, rejected, no_rework, *, state, state_path, family):
