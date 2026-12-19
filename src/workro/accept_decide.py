@@ -673,18 +673,21 @@ def _report_remote_review_evidence_skip(node, reason):
     print(f"workro: remote review {node!r} evidence skipped ({reason})", file=sys.stderr)
 
 
-def _normal_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
-    """Collect passing reviews for the normal writer after the remote guard checked the diff."""
+def _non_high_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
+    """Collect passing reviews for small and normal writers after the remote diff guard."""
     from . import dispatch
     from .scheduler import replay_lineage
 
     scheduler, error = _remote_review_scheduler(ledger, events)
-    if error or not scheduler or scheduler.nodes.get(node, {}).get("risk", "normal") != "normal":
-        return {}, error
+    if error or not scheduler:
+        return {}, "normal", error
+    risk = scheduler.nodes.get(node, {}).get("risk", "normal")
+    if risk not in ("small", "normal"):
+        return {}, risk, None
     lineage = replay_lineage(events, scheduler.review_upstreams)
     writer = lineage.get(node, {})
     if not writer.get("family") or not writer.get("receipt") or writer["submit"].get("repo") != repo:
-        return {}, None
+        return {}, risk, None
     reviews = {}
     for review, upstreams in scheduler.review_upstreams.items():
         if node not in upstreams:
@@ -699,7 +702,7 @@ def _normal_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
             continue
         if verdict["verdict"].lower() in PASSING_VERDICTS:
             reviews.setdefault(family, _RemoteReview(review, verdict, state["submit"], receipt, state.get("route_model")))
-    return reviews, None
+    return reviews, risk, None
 
 
 def _remote_review_evidence_sources(reviews):
@@ -823,10 +826,10 @@ def _open_remote_pr_locked(
     diff = acc.get("diff_sha256")
     revision = dict(node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
     reviews, review_error = _proving_remote_reviews(ledger, events, **revision)
-    # The guard returns proof nodes only for high risk. Normal reviews have no blind-role requirement.
+    # The guard returns proof nodes only for high risk. Small and normal reviews have no blind-role requirement.
     review_risk = "high" if reviews else "normal"
     if not review_error and not reviews:
-        reviews, review_error = _normal_remote_reviews(ledger, events, **revision)
+        reviews, review_risk, review_error = _non_high_remote_reviews(ledger, events, **revision)
     if review_error:
         return OpenPRResult(ok=False, reason=review_error, detail="missing distinct passing high-risk reviews")
     prior_pr = find_remote_pr_opened(events, after=acc_idx, node=node, repo=repo, tip_sha=norm_tip)

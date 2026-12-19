@@ -36,6 +36,8 @@
 #   from scripts/lib/deploy_gate.py.
 #   Every gh call targets the verified host github.com: GH_HOST is pinned for the checks and the
 #   merge, the API calls pass --hostname github.com, and run download / pr merge name -R github.com/<owner/name>.
+#   With --pre-check-only <main-sha> <first-tree-sha>, check the PR, threads and local denylist
+#   using the caller's already prepared Git objects. This mode does not fetch or merge.
 set -u
 
 VERIFIED_GH_HOST=github.com
@@ -59,7 +61,15 @@ if [ -z "$N" ] || [ -z "$H" ]; then
   echo "merge-pr: usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> <gate-record> [<other-batch-head>...]" >&2
   exit 2
 fi
-if [ "$G" = "--run" ]; then
+if [ "$G" = "--pre-check-only" ]; then
+  if [ "$#" -ne 5 ]; then
+    echo "merge-pr: --pre-check-only requires a main SHA and first tree SHA" >&2
+    exit 9
+  fi
+  GATE_MODE="pre-check"
+  GATE_ARG="$4"
+  shift 4
+elif [ "$G" = "--run" ]; then
   GATE_MODE="run"
   GATE_ARG="${4:-}"
   if [ "$#" -ge 4 ]; then
@@ -85,7 +95,7 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
 fi
 
 PYTHON=(python3)
-if [ "$GATE_MODE" = "run" ]; then
+if [ "$GATE_MODE" != "file" ]; then
   PYTHON=(exec python3)
 fi
 GH_HOST="$VERIFIED_GH_HOST" "${PYTHON[@]}" -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
@@ -116,7 +126,8 @@ HOSTED_LEAK_RE = re.compile(r"leak=0")
 HOSTED_SUITE_SECONDS_RE = re.compile(r"suite_seconds=(?:0|[1-9][0-9]*)")
 
 deploy_gate_py, repo, engine, pr_num, head, gate_mode, gate_arg = sys.argv[1:8]
-batch_heads = sys.argv[8:]
+pre_check = gate_mode == "pre-check"
+batch_heads = [] if pre_check else sys.argv[8:]
 
 spec = importlib.util.spec_from_file_location("deploy_gate", deploy_gate_py)
 if spec is None or spec.loader is None:
@@ -264,15 +275,15 @@ def _git_tree_bytes(*args: str) -> bytes:
     return cp.stdout
 
 
-def _tree_file_hits(tree_sha: str, patterns: list) -> int:
+def _tree_file_hits(tree_sha: str, patterns: list) -> list[bytes]:
     if not patterns:
-        return 0
+        return []
     ls_raw = _git_tree_bytes("ls-tree", "-r", "-z", tree_sha)
-    file_hits = 0
+    file_hits = []
     for entry in ls_raw.split(b"\0"):
         if not entry:
             continue
-        meta, tab, _ = entry.partition(b"\t")
+        meta, tab, path = entry.partition(b"\t")
         parts = meta.split()
         if not tab or len(parts) != 3 or parts[1] not in (b"blob", b"tree", b"commit"):
             print("merge-pr: cannot scan merge tree for denylist")
@@ -299,11 +310,11 @@ def _tree_file_hits(tree_sha: str, patterns: list) -> int:
         if b"\x00" in payload:
             continue
         if _denylist_text_hits(payload.decode("utf-8", errors="replace"), patterns) > 0:
-            file_hits += 1
+            file_hits.append(path)
     return file_hits
 
 
-def _pr_commit_messages_for_denylist() -> list:
+def _pr_commit_messages_for_denylist(merge_base: str) -> list:
     try:
         rev_cp = deploy_gate.run_git(engine, "rev-list", "--reverse", f"{merge_base}..{head}")
     except SystemExit:
@@ -330,7 +341,7 @@ def _pr_commit_messages_for_denylist() -> list:
     return messages
 
 
-def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
+def _check_denylist_before_merge(pr: dict, merge_base: str, tree_sha: str) -> None:
     denylist_path = os.path.join(_workro_config_dir(), "denylist.txt")
     patterns = _load_denylist_patterns(denylist_path)
 
@@ -340,15 +351,21 @@ def _check_denylist_before_merge(gh_bin: str, tree_sha: str) -> None:
     body_hits = _denylist_text_hits(pr_body, patterns)
 
     commit_hits = 0
-    for message in _pr_commit_messages_for_denylist():
+    for message in _pr_commit_messages_for_denylist(merge_base):
         if _denylist_text_hits(message, patterns) > 0:
             commit_hits += 1
 
     tree_hits = _tree_file_hits(tree_sha, patterns)
     if title_hits or body_hits or commit_hits or tree_hits:
+        if pre_check:
+            # Omit paths that themselves match the denylist.
+            paths = [os.fsdecode(path) for path in tree_hits]
+            print(json.dumps(dict(reason="denylist_hit",
+                                  paths=[path for path in paths if not _denylist_text_hits(path, patterns)])))
+            sys.exit(9)
         print(
             "merge-pr: denylist refused: "
-            f"pr_title={title_hits} pr_body={body_hits} commits={commit_hits} tree_files={tree_hits}"
+            f"pr_title={title_hits} pr_body={body_hits} commits={commit_hits} tree_files={len(tree_hits)}"
         )
         sys.exit(9)
 
@@ -666,6 +683,115 @@ def _github_main_sha(gh_bin: str) -> str:
     sys.exit(9)
 
 
+deploy_gate.REPO = repo
+pr_endpoint = f"repos/{repo}/pulls/{pr_num}"
+
+
+def _check_pr_before_merge(gh_bin, merge_base, first_tree):
+    try:
+        pr = deploy_gate.gh_api_json(gh_bin, pr_endpoint, head, f"PR #{pr_num}")
+    except SystemExit:
+        print(f"merge-pr: cannot read PR {pr_num}")
+        sys.exit(9)
+    if not isinstance(pr, dict):
+        print(f"merge-pr: cannot read PR {pr_num}")
+        sys.exit(9)
+
+    head_obj = pr.get("head")
+    cur = head_obj.get("sha").strip() if isinstance(head_obj, dict) and isinstance(head_obj.get("sha"), str) else ""
+    if cur.lower() != head.lower():
+        print(f"merge-pr: head is {cur}, expected {head}")
+        sys.exit(9)
+    if not deploy_gate.valid_pr_base(pr) or pr.get("state") != "open" or pr.get("merged") is not False:
+        print(f"merge-pr: PR {pr_num} base or state invalid")
+        sys.exit(9)
+
+    owner, name = repo.split("/", 1)
+    query = (
+        "query($owner:String!,$name:String!,$n:Int!){"
+        "repository(owner:$owner,name:$name){"
+        "pullRequest(number:$n){"
+        "reviewThreads(first:100){totalCount nodes{isResolved}}"
+        "}}}"
+    )
+    try:
+        gql = subprocess.run(
+            [
+                gh_bin,
+                "api",
+                "graphql",
+                "--hostname",
+                VERIFIED_GH_HOST,
+                "-f",
+                f"query={query}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"name={name}",
+                "-F",
+                f"n={pr_num}",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=deploy_gate.GH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+    if gql.returncode != 0:
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+
+    try:
+        payload = json.loads(gql.stdout)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ValueError("graphql error")
+        threads = payload["data"]["repository"]["pullRequest"]["reviewThreads"]
+        total = threads["totalCount"]
+        nodes = threads["nodes"]
+    except (ValueError, KeyError, TypeError):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+
+    if not isinstance(total, int) or isinstance(total, bool) or not isinstance(nodes, list):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+    if total > 100:
+        print("merge-pr: more than 100 threads, refusing")
+        sys.exit(9)
+    if len(nodes) < total:
+        print("merge-pr: incomplete review threads, refusing")
+        sys.exit(9)
+
+    unresolved = sum(1 for node in nodes if not (isinstance(node, dict) and node.get("isResolved") is True))
+    if unresolved != 0:
+        if pre_check:
+            print(json.dumps(dict(reason="unresolved_threads")))
+            sys.exit(9)
+        print(f"merge-pr: {unresolved} unresolved review thread(s) on PR {pr_num}, refusing")
+        sys.exit(9)
+
+    if not pre_check:
+        print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
+
+    _check_denylist_before_merge(pr, merge_base, first_tree)
+
+
+if pre_check:
+    merge_base, first_tree = gate_arg, sys.argv[8]
+    if not all(deploy_gate.SHA_RE.fullmatch(value) for value in (merge_base, first_tree)):
+        print("merge-pr: invalid pre-check SHA")
+        sys.exit(9)
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        print("merge-pr: gh not found")
+        sys.exit(9)
+    _check_pr_before_merge(gh_bin, merge_base, first_tree)
+    sys.exit(0)
+
+
 gh_bin = None
 merge_base = "origin/main"
 if gate_mode == "run":
@@ -772,93 +898,7 @@ if gh_bin is None:
         print("merge-pr: gh not found")
         sys.exit(9)
 
-deploy_gate.REPO = repo
-pr_endpoint = f"repos/{repo}/pulls/{pr_num}"
-try:
-    pr = deploy_gate.gh_api_json(gh_bin, pr_endpoint, head, f"PR #{pr_num}")
-except SystemExit:
-    print(f"merge-pr: cannot read PR {pr_num}")
-    sys.exit(9)
-if not isinstance(pr, dict):
-    print(f"merge-pr: cannot read PR {pr_num}")
-    sys.exit(9)
-
-head_obj = pr.get("head")
-cur = head_obj.get("sha").strip() if isinstance(head_obj, dict) and isinstance(head_obj.get("sha"), str) else ""
-if cur.lower() != head.lower():
-    print(f"merge-pr: head is {cur}, expected {head}")
-    sys.exit(9)
-if not deploy_gate.valid_pr_base(pr) or pr.get("state") != "open" or pr.get("merged") is not False:
-    print(f"merge-pr: PR {pr_num} base or state invalid")
-    sys.exit(9)
-
-owner, name = repo.split("/", 1)
-query = (
-    "query($owner:String!,$name:String!,$n:Int!){"
-    "repository(owner:$owner,name:$name){"
-    "pullRequest(number:$n){"
-    "reviewThreads(first:100){totalCount nodes{isResolved}}"
-    "}}}"
-)
-try:
-    gql = subprocess.run(
-        [
-            gh_bin,
-            "api",
-            "graphql",
-            "--hostname",
-            "github.com",
-            "-f",
-            f"query={query}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"name={name}",
-            "-F",
-            f"n={pr_num}",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=deploy_gate.GH_TIMEOUT_SECONDS,
-    )
-except (OSError, subprocess.TimeoutExpired):
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-if gql.returncode != 0:
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-
-try:
-    payload = json.loads(gql.stdout)
-    if not isinstance(payload, dict) or payload.get("errors"):
-        raise ValueError("graphql error")
-    threads = payload["data"]["repository"]["pullRequest"]["reviewThreads"]
-    total = threads["totalCount"]
-    nodes = threads["nodes"]
-except (ValueError, KeyError, TypeError):
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-
-if not isinstance(total, int) or isinstance(total, bool) or not isinstance(nodes, list):
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-if total > 100:
-    print("merge-pr: more than 100 threads, refusing")
-    sys.exit(9)
-if len(nodes) < total:
-    print("merge-pr: incomplete review threads, refusing")
-    sys.exit(9)
-
-unresolved = sum(1 for node in nodes if not (isinstance(node, dict) and node.get("isResolved") is True))
-if unresolved != 0:
-    print(f"merge-pr: {unresolved} unresolved review thread(s) on PR {pr_num}, refusing")
-    sys.exit(9)
-
-print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
-
-_check_denylist_before_merge(gh_bin, first_tree)
+_check_pr_before_merge(gh_bin, merge_base, first_tree)
 
 
 def _read_squash_commit():

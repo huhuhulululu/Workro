@@ -34,6 +34,7 @@ from .model_lineage import infer_family_from_model
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MERGE_PR = ROOT / "scripts/ops/merge-pr.sh"
 WORKFLOW = ".github/workflows/merge-gate.yml"
 CONTEXT = "workro/ship"
 BASE_NOT_IN_MAIN = "task_base_not_in_main"
@@ -46,6 +47,10 @@ GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|war
 
 class Refused(Exception):
     """A public, fixed reason suitable for a commit status."""
+
+    def __init__(self, reason, *, paths=()):
+        super().__init__(reason)
+        self.paths = paths
 
 
 def require(condition, reason):
@@ -201,13 +206,24 @@ def coverage(repo, task, diff):
         return sorted(lines.values())
 
 
-def command(argv, reason, *, env, data=None, timeout=90, pass_fds=()):
+def run_command(argv, reason, *, env, data=None, timeout=90, pass_fds=()):
     try:
-        result = subprocess.run(argv, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                                capture_output=True, timeout=timeout, pass_fds=pass_fds)
-        require(result.returncode == 0, reason)
+        return subprocess.run(argv, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                              capture_output=True, timeout=timeout, pass_fds=pass_fds)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refused(reason) from None
+
+
+def command(argv, reason, **kwargs):
+    result = run_command(argv, reason, **kwargs)
+    require(result.returncode == 0, reason)
+    return command_stdout(result, reason)
+
+
+def command_stdout(result, reason):
+    try:
         return result.stdout.decode("utf-8")
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+    except UnicodeError:
         raise Refused(reason) from None
 
 
@@ -717,7 +733,35 @@ def check_gate(hosted, binding, run_id, deadline, interval):
     hosted.check_tree(run_id, binding.tree)
 
 
-def check_only(journal, binding, hosted, tasks, lines, deadline, interval):
+def merge_env(hosted, snapshot):
+    return dict(hosted.env, WORKRO_OPS_ENGINE=snapshot.engine, WORKRO_OPS_REPO=hosted.repo)
+
+
+def check_merge_pr(hosted, snapshot, binding, task):
+    env = merge_env(hosted, snapshot)
+    for name in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        env[name] = snapshot.env[name]
+    reason = "merge_precheck_failed"
+    result = run_command([str(MERGE_PR), str(task.pr), task.head,
+                          "--pre-check-only", binding.main, binding.squash_tree],
+                         reason, env=env, timeout=600)
+    if result.returncode == 0:
+        return
+    require(result.returncode == 9, reason)
+    try:
+        report = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        raise Refused(reason) from None
+    require(isinstance(report, dict), reason)
+    if report == {"reason": "unresolved_threads"}:
+        raise Refused("unresolved_threads")
+    paths = report.get("paths")
+    if report.get("reason") == "denylist_hit" and isinstance(paths, list) and all(isinstance(path, str) for path in paths):
+        raise Refused("denylist_hit", paths=paths)
+    raise Refused(reason)
+
+
+def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, interval):
     task = tasks[-1]
     phase = journal.phase()
     if phase in ("merging", "complete"):
@@ -733,24 +777,30 @@ def check_only(journal, binding, hosted, tasks, lines, deadline, interval):
     if phase == "commenting":
         journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
     hosted.check_open(tasks)
+    check_merge_pr(hosted, snapshot, binding, task)
     require(hosted.main_sha() == binding.main, "main_moved")
     return "\n".join(["would_merge", *carried_ranges(lines), ""])
 
 
-def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, interval, lock_fds):
+def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, lock_fds):
     task = tasks[-1]
     decision = lines[-1] + carried_ranges(lines[:-1])
-    journal.pin(binding)
-    phase = journal.record["phase"]
+    phase = journal.phase()
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
             require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         return journal.complete(binding, run_id, decision, journal.record["durations"])
 
+    check_merge_pr(hosted, snapshot, binding, task)
+    require(hosted.main_sha() == binding.main, "main_moved")
+    journal.pin(binding)
     run_id = journal.ensure_run(binding)
     check_gate(hosted, binding, run_id, deadline, interval)
     durations = wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
+    if journal.record["phase"] == "gating":
+        # The gate may take long enough for a new thread or a denylist update.
+        check_merge_pr(hosted, snapshot, binding, task)
     if journal.record["phase"] != "commented":
         journal.comment(decision)
     # Review decisions and queued heads can change while the gate is running.
@@ -762,9 +812,18 @@ def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, 
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
     journal.save(phase="merging", durations=durations)
-    env = dict(hosted.env, WORKRO_OPS_ENGINE=engine, WORKRO_OPS_REPO=hosted.repo)
-    command([str(ROOT / "scripts/ops/merge-pr.sh"), str(task.pr), task.head, "--run", str(run_id),
-             *binding.heads[:-1]], "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
+    result = run_command([str(MERGE_PR), str(task.pr), task.head, "--run", str(run_id), *binding.heads[:-1]],
+                         "merge_failed", env=merge_env(hosted, snapshot), timeout=600, pass_fds=lock_fds)
+    if result.returncode != 0:
+        # A nonzero exit can also follow a successful merge. Only retry a verified open head.
+        try:
+            hosted.pull(task)
+        except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            pass
+        else:
+            journal.save(phase="commented")
+        raise Refused("merge_failed")
+    command_stdout(result, "merge_failed")
     return journal.complete(binding, run_id, decision, durations)
 
 
@@ -854,9 +913,9 @@ def main(argv=None):
                 with tempfile.TemporaryDirectory() as scratch:
                     snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
                     if args.check_only:
-                        mail = check_only(journal, binding, hosted, tasks, lines, deadline, args.poll_interval)
+                        mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
                     else:
-                        mail = operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline,
+                        mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
                                        args.poll_interval, lock_fds)
             except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
                 reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
@@ -870,7 +929,7 @@ def main(argv=None):
         print(mail, end="")
         return 0
     except Refused as exc:
-        print(f"workro-ship: {exc}", file=sys.stderr)
+        print(f"workro-ship: {exc}", *(json.dumps(path)[1:-1] for path in exc.paths), file=sys.stderr)
     except KeyboardInterrupt:
         print("workro-ship: ship_interrupted", file=sys.stderr)
         return 130
