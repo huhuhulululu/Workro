@@ -22,7 +22,13 @@ class BatchGuardrailTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(os.path.realpath(temp.name))
+        self.home = self.root / "home"
+        self.home.mkdir()
         self.args = ["--repo", "fixture", "--data-level", "normal", "--config-dir", str(self.root)]
+
+    def run_driver(self, args):
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            return self.driver["main"](args)
 
     def run_batch(self, changes, expected):
         args = list(self.args)
@@ -32,7 +38,7 @@ class BatchGuardrailTests(unittest.TestCase):
             args.extend(("--task-spec", str(spec)))
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
-            self.driver["main"](args)
+            self.run_driver(args)
         self.assertEqual(caught.exception.code, expected, errors.getvalue())
         return errors.getvalue()
 
@@ -123,7 +129,7 @@ class BatchGuardrailTests(unittest.TestCase):
         errors = io.StringIO()
         with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
             with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
-                self.driver["main"](args)
+                self.run_driver(args)
             self.assertEqual(caught.exception.code, 0, errors.getvalue())
             self.assertEqual(namespace["run_task"].call_count, 2)
 
@@ -528,7 +534,7 @@ class BatchGuardrailTests(unittest.TestCase):
             with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}):
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
                     try:
-                        self.driver["main"](args)
+                        self.run_driver(args)
                         code = 0
                     except SystemExit as exc:
                         code = exc.code
@@ -650,7 +656,7 @@ class BatchGuardrailTests(unittest.TestCase):
             with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight, "collect_local": Mock()}), patch.object(self.driver["accept"], "publish_writer_for_review") as publish:
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     try:
-                        self.driver["main"](args)
+                        self.run_driver(args)
                         code = 0
                     except SystemExit as exc:
                         code = exc.code

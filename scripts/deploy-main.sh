@@ -294,12 +294,82 @@ head_after="$(printf '%s' "$head_after" | tr '[:upper:]' '[:lower:]')"
 dirty_after="$(g status --porcelain --untracked-files=all)" || refuse "门禁校验后 git status 失败"
 [ -z "$dirty_after" ] || refuse "门禁校验后工作树不再干净，中止部署"
 
+record_deploy_root() {
+  python3 -I -B - "$dest_root" <<'PY'
+import fcntl
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+home = os.environ.get("HOME", "")
+if not os.path.isabs(home):
+    sys.exit("ERROR: deploy-main 写入 deploy-root 失败，请将 HOME 设为绝对路径")
+root = sys.argv[1]
+marker = Path(home, ".local/state/workro/deploy-root")
+
+
+def discard_stale_marker():
+    try:
+        marker.unlink(missing_ok=True)
+    except PermissionError:
+        # 仅为清理旧标记临时恢复本人目录的写入和进入权限，随后还原。
+        info = marker.parent.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise
+        mode = stat.S_IMODE(info.st_mode)
+        marker.parent.chmod(mode | 0o300)
+        try:
+            marker.unlink(missing_ok=True)
+        finally:
+            marker.parent.chmod(mode)
+
+
+def publish_marker():
+    if "\n" in root or "\r" in root or not marker.parent.stat().st_mode & 0o222:
+        raise ValueError
+    fd, temporary = tempfile.mkstemp(prefix=".deploy-root-", dir=marker.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(root + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, marker)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+try:
+    marker.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # 各部署根目录的锁彼此独立，在发布和清理同一用户标记时串行执行。
+    try:
+        directory = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except PermissionError:
+        # 目录可能可进入但不可读，仍须清理可被启动检查读取的旧标记。
+        discard_stale_marker()
+        raise
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            publish_marker()
+        except (OSError, ValueError):
+            discard_stale_marker()
+            raise
+    finally:
+        os.close(directory)
+except (OSError, ValueError):
+    sys.exit("ERROR: deploy-main 写入 deploy-root 失败，请检查用户状态目录")
+PY
+}
+
 checker="$installed_scripts_dir/drift-check.sh"
 [ -f "$checker" ] && [ ! -L "$checker" ] || refuse "已安装漂移检查异常"
 stage="$(mktemp -d "$dest_root/.stage.XXXXXXXX")" || exit 2
 release="$dest_root/release"
 published=0
 complete=0
+previous_pointer=""
 cleanup() {
   if [ "$complete" = 0 ]; then
     if [ "$published" = 1 ]; then
@@ -308,6 +378,9 @@ cleanup() {
     if [ -d "$stage/previous" ]; then
       mv "$stage/previous" "$release" || exit 2
     fi
+  fi
+  if [ -n "$previous_pointer" ]; then
+    rm -f "$previous_pointer" 2>/dev/null
   fi
   rm -rf "$stage"
   rmdir "$dest_root/.deploy-lock"
@@ -328,7 +401,31 @@ bash "$checker"
 rc=$?
 echo "deploy-main: drift rc=${rc}"
 if [ "$rc" -eq 0 ]; then
+  pointer="$dest_root/state/deploy-main/last-deployed"
+  had_pointer=0
+  if [ -f "$pointer" ] && [ ! -L "$pointer" ] && [ -O "$pointer" ]; then
+    had_pointer=1
+    # 同目录硬链接保留旧游标的内容和权限，无需读取文件。
+    # 备份不可用也继续记录游标，以保留原有的部署结果。
+    backup="${pointer%/*}/${stage##*/}.previous-pointer"
+    if ln "$pointer" "$backup" 2>/dev/null; then
+      previous_pointer="$backup"
+    fi
+  fi
   deploy_gate_record_last_deployed "$dest_root" "$head" || exit 2
+  if ! record_deploy_root; then
+    # 游标回退成功后由 EXIT 恢复上一版 release。无法回退时保留配套的新版本。
+    if [ -n "$previous_pointer" ]; then
+      # 回退失败时保留备份供操作员恢复。
+      previous_pointer=""
+      mv -f "$backup" "$pointer" 2>/dev/null || complete=1
+    elif [ "$had_pointer" = 1 ]; then
+      complete=1
+    else
+      rm -f "$pointer" 2>/dev/null || complete=1
+    fi
+    exit 2
+  fi
   complete=1
 fi
 exit "$rc"

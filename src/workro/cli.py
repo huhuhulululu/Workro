@@ -781,6 +781,7 @@ def _build_parser():
     sub.add_parser("reconcile")
     _add_args(sub.add_parser("init"), ("--config-dir",))
     _add_args(sub.add_parser("doctor"), (
+        (("--start-check",), {"action": "store_true"}),
         (("--gateway",), {"action": "store_true", "default": False}),
         (("--probe",), {"action": "store_true", "default": False}),
     ))
@@ -1697,6 +1698,10 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 return 2
             return _emit_report(workro_doctor.run_doctor(config_dir=dest))
         if args.command == "doctor":
+            if args.start_check:
+                report = workro_doctor.start_check_report()
+                _emit(report)
+                return 1 if "reason" in report else 0
             return _emit_report(workro_doctor.run_doctor(
                 check_gateway=args.gateway,
                 gateway_runner=gateway_runner if gateway_runner is not None else runner,

@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from . import engine_pin
 from . import keyallow
 from . import lane_probe
 from . import orca_remote
@@ -580,6 +581,17 @@ def _check_paid_config(
                 f"readings-map provider {name} lane does not match any account_lane in lanes.json",
             ))
     return findings
+
+
+def start_check_report() -> Dict[str, Any]:
+    """Report the unpinned start policy without exposing local paths."""
+    try:
+        root, source = engine_pin.resolve_deploy_root(resolve_config_dir(), os.environ)
+    except engine_pin.EngineStartRefused as exc:
+        # Invalid settings block startup. Only a missing setting is unenforced.
+        source = exc.source or ("env" if engine_pin.DEPLOY_ROOT_ENV in os.environ else "deploy.json")
+        return {"enforced": True, "source": source, "reason": exc.reason}
+    return {"enforced": root is not None, "source": source}
 
 
 def run_doctor(
