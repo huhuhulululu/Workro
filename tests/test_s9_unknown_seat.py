@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import errno
 import json
+import shlex
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
 from tests.test_s9_seat_hold import SeatHoldTests
 from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show
-from workro import exec_local, host_reservations, orca_remote
+from workro import exec_local, host_reservations, orca_remote, remote_dispatch
 from workro.ledger import Ledger
 
 _IDENTITY = (
@@ -20,6 +21,43 @@ _IDENTITY = (
 
 class UnknownSeatTests(SeatHoldTests):
     """Reuses the seat-hold harness: local dispatch, fake Orca runner and a live writer process."""
+
+    AGY_TERMINAL = "term_fixture"
+    AGY_TARGET = "fixture"
+
+    def _configure_agy_remote(self):
+        path = self.config_dir / "local-exec.json"
+        config = json.loads(path.read_text())
+        config["remote_dispatch_by_lane"] = {"agy-remote": {
+            "script": str(self.root / "agy-dispatch.sh"),
+            "host": self.AGY_TARGET,
+            "worktree": f"id:{self.REPO_PROJECT_ID}::{self.repo_dir}",
+            "where": "local",
+        }}
+        config["repo_push_urls"][self.REPO] = self.repo_dir.as_uri()
+        path.write_text(json.dumps(config))
+        path = self.config_dir / "limits.json"
+        limits = json.loads(path.read_text())
+        limits["hosts"]["fixture"]["placements"].append("remote-a")
+        path.write_text(json.dumps(limits))
+
+    def _agy_stop_result(self, response):
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append(list(argv))
+            return response
+
+        code, rows, err = self.invoke("release", self.node, "--verify-stopped", "--reason", "fixture stop",
+                                      runner=runner)
+        return code, rows, err, calls
+
+    def _assert_agy_stop_call(self, calls, code, rows, err):
+        self.assertEqual(len(calls), 1, (code, rows, err))
+        self.assertEqual(calls[0][0], "ssh")
+        self.assertEqual(calls[0][-2], self.AGY_TARGET)
+        self.assertEqual(shlex.split(calls[0][-1])[1:],
+                         ["orca", "terminal", "show", "--terminal", self.AGY_TERMINAL, "--json"])
 
     def _unknown_row(self, reason, *, with_dispatch_id=True):
         self._dispatch({}, self._start_writer)
@@ -162,6 +200,34 @@ class UnknownSeatTests(SeatHoldTests):
         self.assertEqual(self.route_node(next_node)[0], 0)
         code, rows, err = self.invoke(*dispatch_next, runner=next_runner)
         self.assertEqual(code, 0, (rows, err))
+
+    def test_f2_agy_live_or_unreadable_terminal_keeps_unknown_seat(self):
+        self._configure_agy_remote()
+        identity = dict(node=self.node, graph=self.node, node_type="implement", placement="remote-a",
+                        lane="agy-remote", agent="agy", attempt=self.claim["attempt"], fence=self.claim["fence"])
+        self.history.append_many([
+            dict(identity, type="route"),
+            dict(identity, type="submit", status="submitted", sample_ref=self.AGY_TERMINAL, repo=self.REPO,
+                 reason=remote_dispatch._host_binding(self.AGY_TARGET)),
+            dict(identity, type="unknown_submitted", status="needs_you", sample_ref=self.AGY_TERMINAL,
+                 reason="collect_ls_remote_failed"),
+        ])
+        host_reservations.register_state_dir(self.history.state_dir, config_dir=self.config_dir)
+        before = self.ledger_bytes()
+        live = {"handle": self.AGY_TERMINAL, "connected": True, "writable": True}
+        for response, reason in (
+            (exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"terminal": live}}), ""),
+             "remote_terminal_live"),
+            (exec_local.CommandResult(1, "", "fixture read failed"), "remote_terminal_status_unreadable"),
+        ):
+            with self.subTest(reason=reason):
+                code, rows, err, calls = self._agy_stop_result(response)
+                self._assert_agy_stop_call(calls, code, rows, err)
+                row = rows[0]
+                self.assertEqual((code, row["released"], row["reason"], row["proof"]),
+                                 (1, False, reason, "agy_terminal_show"))
+                self.assertEqual(self.ledger_bytes(), before)
+                self.assertEqual(self._usage()["total"], 1)
 
     def test_f3_retry_completes_interrupted_verified_release(self):
         self._unknown_row("collect_timeout")

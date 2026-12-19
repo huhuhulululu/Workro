@@ -922,9 +922,14 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     if sub_ev is None:
         return 1, {"released": False, "reason": "submission_live"}
     placement = entry.get("resolved_placement")
+    submit_placement = sub_ev.get("placement")
+    agy_remote_unknown = (
+        state["unknown_submitted"] and sub_ev.get("agent") == "agy"
+        and "remote-a" in (placement, submit_placement)
+    )
     command_runner = workro_dispatch.adapt_command_runner(runner)
-    if placement == "agy_cloud" or sub_ev.get("placement") == "agy_cloud":
-        if placement != "agy_cloud" or sub_ev.get("placement") != placement or sub_ev.get("agent") != "agy":
+    if "agy_cloud" in (placement, submit_placement) or agy_remote_unknown:
+        if submit_placement != placement or sub_ev.get("agent") != "agy":
             return 1, {"released": False, "reason": "invalid_remote_submit"}
         stopped, proof = workro_dispatch.exec_local.verify_agy_cloud_terminal_stopped(
             sub_ev, state_dir=ledger.state_dir, task_id=task_id, runner=command_runner, config_dir=config_dir,
