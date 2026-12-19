@@ -27,7 +27,8 @@ class TestReviewVerdict(unittest.TestCase):
         finding = {"location": "app.py:1", "invariant": "must preserve data", "reproducer": "save twice"}
         decision, _, _ = accept._validate_strict_verdict(verdict(json.dumps({"findings": [finding]})))
         rejection = [("rev", "report", decision["verdict"])]
-        self.assertEqual(accept.writer_escalation(["google"], rejection), "same_writer")
+        self.assertEqual(accept.writer_escalation(["google"], rejection), "escalated")
+        self.assertEqual(accept.writer_escalation(["openai"], rejection), "escalated")
         self.assertEqual(accept.writer_escalation(["google", "google"], rejection), "escalated")
         self.assertEqual(accept.writer_escalation(["google", "google", "openai"], rejection), "needs_human")
         self.assertEqual(accept.writer_escalation(["google", "google", "openai", "openai"], rejection), "needs_human")
