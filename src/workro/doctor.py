@@ -589,9 +589,7 @@ def start_check_report() -> Dict[str, Any]:
         root, source = engine_pin.resolve_deploy_root(resolve_config_dir(), os.environ)
     except engine_pin.EngineStartRefused as exc:
         # Invalid settings block startup. Only a missing setting is unenforced.
-        source = "env" if engine_pin.DEPLOY_ROOT_ENV in os.environ else "deploy.json"
-        if exc.reason == "engine_deploy_root_unset":
-            source = "marker"
+        source = exc.source or ("env" if engine_pin.DEPLOY_ROOT_ENV in os.environ else "deploy.json")
         return {"enforced": True, "source": source, "reason": exc.reason}
     return {"enforced": root is not None, "source": source}
 

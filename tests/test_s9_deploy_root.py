@@ -20,10 +20,12 @@ class DeployRootStartTests(test_engine_pin_start._TreeBase, unittest.TestCase):
         super().setUp()
         home = self.tmp / "home"
         home.mkdir()
+        xdg_state = self.tmp / "xdg-state"
+        xdg_state.mkdir()
         self.config = self.tmp / "cfg"
         self.config.mkdir()
         self.marker = home / ".local/state/workro/deploy-root"
-        self.environ = {"HOME": str(home)}
+        self.environ = {"HOME": str(home), "XDG_STATE_HOME": str(xdg_state)}
 
     def write_marker(self, root):
         self.marker.parent.mkdir(parents=True, exist_ok=True)
@@ -91,10 +93,45 @@ class DeployRootStartTests(test_engine_pin_start._TreeBase, unittest.TestCase):
         self.assertFalse((self.run_dir / "engine.json").exists())
         self.assertEqual(self.start(pin=self.commit)["source"], "explicit_pin")
 
+    def test_marker_with_unreadable_pointer_refuses_start(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
+        self.write_marker(self.deploy_root)
+        pointer = self.deploy_root / "state/deploy-main/last-deployed"
+        pointer.chmod(0)
+        self.assertRefused("engine_deploy_root_unset")
+        self.assertEqual(self.start(pin=self.commit)["source"], "explicit_pin")
+
+    def test_marker_with_readable_pointer_enforces_root_permissions(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
+        self.write_marker(self.deploy_root)
+        self.addCleanup(self.deploy_root.chmod, 0o700)
+        self.deploy_root.chmod(0o111)
+        self.assertRefused("engine_deploy_root_unavailable")
+        env = dict(self.environ, WORKRO_CONFIG_DIR=str(self.config),
+                   PYTHONPATH=str(test_deploy_gate.ROOT / "src"))
+        result = subprocess.run([sys.executable, "-B", "-m", "workro", "doctor", "--start-check"],
+                                env=env, capture_output=True, timeout=15)
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
+        self.assertEqual(json.loads(result.stdout), {
+            "enforced": True, "source": "marker", "reason": "engine_deploy_root_unavailable",
+        })
+
+    def test_marker_with_readable_malformed_pointer_uses_pointer_validation(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, "invalid")
+        self.write_marker(self.deploy_root)
+        self.assertRefused("engine_pointer_invalid")
+
     def test_missing_home_does_not_consult_process_home(self):
         self.write_marker(self.deploy_root)
         with patch.dict(os.environ, self.environ):
             self.assertEqual(self.start(environ={})["source"], "unenforced")
+
+    def test_xdg_marker_does_not_enforce_without_home_marker(self):
+        test_engine_pin_start._write_pointer(self.deploy_root, "a" * 40)
+        marker = Path(self.environ["XDG_STATE_HOME"], "workro/deploy-root")
+        marker.parent.mkdir()
+        marker.write_text(f"{self.deploy_root}\n", encoding="utf-8")
+        self.assertEqual(self.start()["source"], "unenforced")
 
     def test_invalid_markers_fail_closed_unless_config_overrides_them(self):
         test_engine_pin_start._write_pointer(self.deploy_root, self.commit)
@@ -125,6 +162,9 @@ class DeployRootScriptTests(unittest.TestCase):
         self.home = self.gate.root / "home"
         self.home.mkdir()
         self.gate.env["HOME"] = str(self.home)
+        xdg_state = self.gate.root / "xdg-state"
+        xdg_state.mkdir()
+        self.gate.env["XDG_STATE_HOME"] = str(xdg_state)
         self.marker = self.home / ".local/state/workro/deploy-root"
         self.gate.install()
 
