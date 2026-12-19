@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
-from workro import cursor_cloud, exec_local
+from workro import cursor_cloud, dispatch, exec_local
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -217,8 +217,85 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         base.update(overrides)
         return exec_local.DispatchRecord(**base)
 
+    def _prepare_preflight_dispatch(self, *, unset=None, key_size=8):
+        payload = b"dummy012"[:key_size]
+        self.dummy_key.write_bytes(payload)
+        paths = {
+            "key_file": str(self.dummy_key),
+            "repo_policy": str(self.dummy_policy),
+            "cloud_lane_file": str(self.dummy_lane),
+        }
+        if unset is not None:
+            del paths[unset]
+        self._write_configs(cursor_cloud_extra=paths)
+        claim = self.intake_plan_claim()
+        record = self._make_record()
+        Ledger(self.state).append({
+            "type": "route", "node": claim["node"], "attempt": claim["attempt"],
+            "fence": claim["fence"], "placement": "cursor_cloud", "lane": record.lane,
+            "agent": record.agent, "model": record.model, "family": record.family,
+            "effort": record.effort, "account": record.account_handle,
+        })
+        return payload
+
+    def _invoke_preflight_dispatch(self):
+        return self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+
+    def _assert_preflight_refusal(self, reason):
+        before = self.ledger_bytes()
+        with patch.object(dispatch, "_dispatch_seat", wraps=dispatch._dispatch_seat) as take_seat:
+            code, rows, stderr = self._invoke_preflight_dispatch()
+        self.assertEqual((code, rows[0]["reason"]), (1, reason), rows)
+        self.assertEqual((rows[0]["status"], rows[0]["submitted"], rows[0]["slot_kept"]),
+                         ("rejected", False, False))
+        take_seat.assert_not_called()
+        self.assertFalse(self.call_marker.exists())
+        self.assertEqual(self.ledger_bytes(), before)
+        return rows, stderr
+
+    def test_dispatch_refuses_unset_key_file_before_seat(self) -> None:
+        self._prepare_preflight_dispatch(unset="key_file")
+        self._assert_preflight_refusal("cursor_key_file_not_configured")
+
+    def test_dispatch_refuses_unset_repo_policy_before_seat(self) -> None:
+        self._prepare_preflight_dispatch(unset="repo_policy")
+        self._assert_preflight_refusal("cursor_repo_policy_not_configured")
+
+    def test_dispatch_refuses_unset_cloud_lane_file_before_seat(self) -> None:
+        self._prepare_preflight_dispatch(unset="cloud_lane_file")
+        self._assert_preflight_refusal("cursor_cloud_lane_file_not_configured")
+
+    def test_dispatch_refuses_seven_byte_key_before_seat(self) -> None:
+        self._prepare_preflight_dispatch(key_size=7)
+        self._assert_preflight_refusal("cursor_key_file_too_short")
+
+    def test_dispatch_accepts_eight_byte_key(self) -> None:
+        self._prepare_preflight_dispatch()
+        code, rows, stderr = self._invoke_preflight_dispatch()
+        self.assertEqual((code, rows[0]["status"]), (0, "submitted"), stderr)
+        self.assertTrue(self.call_marker.exists())
+
+    def test_short_key_bytes_are_absent_from_refusal_output_and_ledger(self) -> None:
+        payload = self._prepare_preflight_dispatch(key_size=7)
+        rows, stderr = self._assert_preflight_refusal("cursor_key_file_too_short")
+        self.assertNotIn(payload, json.dumps(rows).encode())
+        self.assertNotIn(payload, stderr.encode())
+        self.assertNotIn(payload, self.ledger_bytes())
+
+    def test_claude_dispatch_accepts_unset_cursor_fields(self) -> None:
+        self._write_configs(claude_cloud_block={"dispatch_script": str(self.fake_script)})
+        record = self._make_record(lane="claude-cloud", agent="claude", model="sonnet", family="anthropic")
+        with patch.object(cursor_cloud, "_claude_plane_refusal", return_value=None):
+            result = cursor_cloud.execute_cursor_cloud(
+                record, placement="claude_cloud", ledger=Ledger(self.state), config_dir=self.config_dir,
+                now=1700000000.0, runner=lambda *a, **kw: exec_local.CommandResult(
+                    0, json.dumps({"dispatch_id": "fixture-dispatch", "branch": record.branch}) + "\n"
+                ),
+            )
+        self.assertEqual((result.status, result.submitted), ("submitted", True), result.reason)
+
     # ------------------------------------------------------------------
-    # K1 (pin, green at base): inherited four vars dropped; fails closed
+    # K1: inherited four vars dropped; missing config stops before launch
     # ------------------------------------------------------------------
     def test_k1_parent_env_vars_dropped_and_dispatch_fails_closed(self) -> None:
         fail_script = self._write_fake_python_script("fake_k1_failclosed.py", fail_when_missing_key=True)
@@ -229,9 +306,12 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
             "WORKRO_CLOUD_LANE_FILE": str(self.dummy_lane),
             "WORKRO_POLICY_REQUIRED": self.dummy_policy_required,
         }
-        # 1. Subprocess fake script that enforces the same fail-closed contract and records child env.
+        # 1. Check the child env builder and the adapter's earlier refusal independently.
         ledger_a = Ledger(str(self.root / "state_k1_a"))
         with patch.dict(os.environ, inherited_env, clear=False):
+            cfg, err = cursor_cloud.load_cursor_cloud_config(self.config_dir)
+            self.assertIsNone(err)
+            child_env = cursor_cloud._cursor_child_env(cfg)
             ex_a = cursor_cloud.execute_cursor_cloud(
                 self._make_record("impl-k1a", "impl-k1a"),
                 placement="cursor_cloud",
@@ -240,14 +320,15 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
                 config_dir=self.config_dir,
                 now=1700000000.0,
             )
-        child_env = json.loads(self.env_dump.read_text(encoding="utf-8"))
         for var in _CURSOR_FOUR_ENV_VARS:
             self.assertNotIn(var, child_env)
         self.assertNotEqual(ex_a.status, "submitted")
         self.assertIsNot(ex_a.submitted, True)
-        self.assertTrue(ex_a.reason and ex_a.reason.startswith("cursor_cloud_egress_gate"), ex_a.reason)
+        self.assertEqual(ex_a.reason, "cursor_key_file_not_configured")
+        self.assertFalse(self.call_marker.exists())
+        self.assertFalse(self.env_dump.exists())
 
-        # 2. Direct invocation of the unmodified vendored cursor-dispatch.sh fails closed too.
+        # 2. Configuring the vendored script still refuses in the adapter.
         self._write_configs(dispatch_script=_VENDOR_CURSOR_DISPATCH)
         ledger_b = Ledger(str(self.root / "state_k1_b"))
         with patch.dict(os.environ, inherited_env, clear=False):
@@ -261,7 +342,8 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
             )
         self.assertNotEqual(ex_b.status, "submitted")
         self.assertIsNot(ex_b.submitted, True)
-        self.assertTrue(ex_b.reason and ex_b.reason.startswith("cursor_cloud_egress_gate"), ex_b.reason)
+        self.assertEqual(ex_b.reason, "cursor_key_file_not_configured")
+        self.assertIsNone(ex_b.exit_code)
 
     # ------------------------------------------------------------------
     # K2: configured four vars reach child env exactly (plus base allowlist)
@@ -350,8 +432,7 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         allowed_keys = set(cursor_cloud._ENV_ALLOW) | set(expected_four.keys()) | {"__PYVENV_LAUNCHER__", "__CF_USER_TEXT_ENCODING", "LC_CTYPE"}
         self.assertTrue(set(sub_env.keys()).issubset(allowed_keys), set(sub_env.keys()) - allowed_keys)
 
-        # 3. Partial config: egress gate vars configured, key_file absent (even if set in parent env)
-        #    -> WORKRO_CURSOR_API_KEY_FILE is NOT set and vendored cursor-dispatch.sh fails closed (exit 2).
+        # 3. With only egress vars configured, the adapter refuses even if the parent has a key path.
         self._write_configs(
             dispatch_script=_VENDOR_CURSOR_DISPATCH,
             cursor_cloud_extra={
@@ -372,7 +453,8 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
             )
         self.assertNotEqual(ex_p.status, "submitted")
         self.assertIsNot(ex_p.submitted, True)
-        self.assertTrue(ex_p.reason and ex_p.reason.startswith("cursor_cloud_env"), ex_p.reason)
+        self.assertEqual(ex_p.reason, "cursor_key_file_not_configured")
+        self.assertIsNone(ex_p.exit_code)
 
     def test_k2_loader_never_opens_key_file(self) -> None:
         self._write_configs(

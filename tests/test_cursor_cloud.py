@@ -210,7 +210,12 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         if push_credential is not None:
             local_exec["push_credential"] = push_credential
         if include_cursor_block:
-            cc: Dict[str, Any] = {}
+            key, repo_policy, cloud_lane = (self.root / name for name in ("cursor-fixture.key", "cursor-policy.json", "cursor-lanes.md"))
+            key.write_bytes(b"dummy012")
+            key.chmod(0o600)
+            repo_policy.write_text("{}\n", encoding="utf-8")
+            cloud_lane.write_text("fixture\n", encoding="utf-8")
+            cc: Dict[str, Any] = {"key_file": str(key), "repo_policy": str(repo_policy), "cloud_lane_file": str(cloud_lane)}
             scr = str(self.fake_script) if dispatch_script is None else dispatch_script
             if scr != "__OMIT__":
                 cc["dispatch_script"] = scr
@@ -695,19 +700,44 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             "GH_TOKEN": _SYNTH_GH,
             "UNLISTED_RANDOM_VAR": "must-not-pass",
         }
+        config_env = {
+            "WORKRO_CURSOR_API_KEY_FILE": str(self.root / "cursor-fixture.key"),
+            "WORKRO_REPO_POLICY": str(self.root / "cursor-policy.json"),
+            "WORKRO_CLOUD_LANE_FILE": str(self.root / "cursor-lanes.md"),
+        }
+        launched_env: Dict[str, str] = {}
+        script_output: List[str] = []
+        run_script = cursor_cloud._run_script
+
+        def capture_script(argv, timeout, runner, script_id, env, **kwargs):
+            launched_env.update(env)
+            result = run_script(argv, timeout, runner, script_id, env, **kwargs)
+            script_output.extend(result[1:3])
+            return result
+
         with patch.dict(os.environ, key_env, clear=False):
-            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+            expected_names = (os.environ.keys() & cursor_cloud._ENV_ALLOW) | config_env.keys()
+            with patch.object(cursor_cloud, "_run_script", side_effect=capture_script):
+                code, rows, cli_stderr = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
         self.assertEqual(code, 0, rows)
         child_env = self.fake_env_log.read_text(encoding="utf-8")
-        argv_joined = " ".join(_parse_call_log(self.fake_log)[0]["argv"])
+        child_vars = dict(line.split("=", 1) for line in child_env.splitlines())
+        argv = _parse_call_log(self.fake_log)[0]["argv"]
+        argv_joined = " ".join(argv)
         raw_ledger = (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8")
-        for forbidden_key in (
-            "CURSOR_API_KEY=", "CURSOR_API_KEY_FILE=", "CURSOR_KEY_FILE=", "CURSOR_KEY=",
-            "CURSORKEY=", "CURSORKEYFILE=", "SYNTHETIC_KEY=", "SYNTHETIC_KEYFILE=",
-            "CUSTOM_KEY_FILE=", "LC_API_KEY=", "LC_CURSOR_KEY_FILE=", "OPENAI_API_KEY=",
-            "GH_TOKEN=", "UNLISTED_RANDOM_VAR=",
-        ):
-            self.assertNotIn(forbidden_key, child_env)
+        self.assertEqual(launched_env.keys(), expected_names)
+        for name, path in config_env.items():
+            self.assertEqual(launched_env.get(name), path)
+            self.assertEqual(child_vars.get(name), path)
+            self.assertNotIn(path, argv_joined)
+            self.assertNotIn(path, raw_ledger)
+        forbidden_names = key_env.keys() - {"LANG", "LC_ALL", "TMPDIR"}
+        self.assertFalse(forbidden_names & child_vars.keys())
+        self.assertFalse(forbidden_names & launched_env.keys())
+        key_contents = (self.root / "cursor-fixture.key").read_text(encoding="ascii")
+        for value in (*child_vars.values(), *launched_env.values(), *argv, raw_ledger,
+                      json.dumps(rows), cli_stderr, *script_output):
+            self.assertNotIn(key_contents, value)
         for forbidden_val in (_SYNTH_SECRET, _SYNTH_GH, "cursor.key", "cursor2.key", "synthetic-cursor-value", "synthetic-value-only", "must-not-pass"):
             self.assertNotIn(forbidden_val, child_env)
             self.assertNotIn(forbidden_val, argv_joined)
@@ -729,7 +759,9 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 )[1],
             )
         self.assertEqual(r_env.status, "submitted")
-        self.assertTrue(set(captured_dispatch_env).issubset(cursor_cloud._ENV_ALLOW), set(captured_dispatch_env))
+        self.assertEqual(captured_dispatch_env.keys(), expected_names)
+        for name, path in config_env.items():
+            self.assertEqual(captured_dispatch_env.get(name), path)
         self.assertIn("PATH", captured_dispatch_env)
         self.assertIn("HOME", captured_dispatch_env)
         self.assertEqual(captured_dispatch_env.get("LANG"), "C.UTF-8")
