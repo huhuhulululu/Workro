@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from tests.cli_harness import CliFlowMixin
 from tests.test_accept_remote_guard import _ANTHROPIC, _GOOGLE, _OPENAI, _high_risk_evidence, _py, _remote_repo
 from tests.test_review_cloud_branch import _CloudReviewHarness
+from tests.test_s9_stop_successor import clean_orca_reads
 from workro import accept as workro_accept
 from workro import automerge, cli, exec_local, plan_check
 from workro.accept_decide import open_remote_pr
@@ -294,7 +295,7 @@ class BoundaryFloorHighRiskTests(_HighRiskCliCase):
                                            "liveness": "exited", "terminalState": "released", "waitingOnHuman": "unknown"}}
         code, rows, err = self.invoke(
             "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped",
-            runner=lambda argv, **kw: exec_local.CommandResult(0, json.dumps(show_doc), ""),
+            runner=clean_orca_reads(lambda argv, **kw: exec_local.CommandResult(0, json.dumps(show_doc), "")),
         )
         self.assertEqual((code, rows[0]["released"], rows[0]["reason"]), (0, True, "operator_stopped"), err)
         self.assert_gate_closed(runner, calls, accept_reason="receipt_failed", pr_reason="missing_accept",

@@ -10,6 +10,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from tests.test_s9_stop_successor import RUN_ID, clean_orca_reads
 from workro import cli
 from workro import exec_local
 from workro import exec_local_support
@@ -183,7 +184,7 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
             calls.append(list(argv))
             return exec_local.CommandResult(0, json.dumps(payload), "")
 
-        return _runner, calls
+        return clean_orca_reads(_runner, calls), calls
 
     def test_s1_settled_succeeded_records_release_and_free_reservation(self) -> None:
         """S1: replay settled live/reclaimable (record 1) and exited/released (record 2) through workro release."""
@@ -241,7 +242,9 @@ class ReleaseSettledWorkerTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     calls,
-                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.DISPATCH_ID, "--json"]],
+                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.DISPATCH_ID, "--json"],
+                     ["orca", "orchestration", "task-list", "--environment", "local", "--run", RUN_ID, "--json"],
+                     ["orca", "orchestration", "worker-list", "--environment", "local", "--run", RUN_ID, "--json", "--full"]],
                 )
                 self.assertEqual(host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0), {})
                 reg = json.loads(host_reservations.registry_path(self.config_dir).read_text(encoding="utf-8"))

@@ -19,6 +19,7 @@ from tests._helpers_cli_run import (
     write_config_fragments,
 )
 from tests.cli_harness import CliFlowMixin
+from tests.test_s9_stop_successor import RUN_ID as CLEAN_RUN_ID, clean_orca_reads
 
 from workro import accept as workro_accept
 from workro import cli
@@ -3793,7 +3794,8 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                     return exec_local.CommandResult(0, json.dumps(show_doc), "")
 
                 code, rows, err = self.invoke(
-                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=show_runner,
+                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped",
+                    runner=clean_orca_reads(show_runner, show_calls),
                 )
                 self.assertEqual(code, 0, (rows, err))
                 self.assertTrue(rows[0]["released"])
@@ -3801,7 +3803,9 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(rows[0]["reason"], "operator_stopped")
                 self.assertEqual(
                     show_calls,
-                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", did1, "--json"]],
+                    [["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", did1, "--json"],
+                     ["orca", "orchestration", "task-list", "--environment", "local", "--run", CLEAN_RUN_ID, "--json"],
+                     ["orca", "orchestration", "worker-list", "--environment", "local", "--run", CLEAN_RUN_ID, "--json", "--full"]],
                 )
 
                 events = Ledger(self.state).read_events()
@@ -3828,7 +3832,8 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                 # Idempotent re-run must not mark impl-1 permanently `status="released"`.
                 before_repeat = self.ledger_bytes()
                 rep_code, rep_rows, _ = self.invoke(
-                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped", runner=show_runner,
+                    "release", "impl-1", "--reason", "operator stopped worker", "--verify-stopped",
+                    runner=clean_orca_reads(show_runner, show_calls),
                 )
                 self.assertEqual((rep_code, rep_rows[0]["released"], self.ledger_bytes()), (0, True, before_repeat))
 
@@ -3943,9 +3948,12 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
                 "dispatchId": did, "state": "stopped", "liveness": "exited", "waitingOnHuman": "unknown",
             }}), "")
 
-        code, rows, err = self.invoke("release", "remote-1", "--reason", "stopped remote", "--verify-stopped", runner=remote_runner)
+        code, rows, err = self.invoke("release", "remote-1", "--reason", "stopped remote", "--verify-stopped",
+                                      runner=clean_orca_reads(remote_runner, show_calls))
         self.assertEqual(code, 0, (rows, err))
-        self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", did, "--json"]])
+        self.assertEqual(show_calls, [["orca", "orchestration", "worker-show", "--environment", "remote-a-env", "--dispatch", did, "--json"],
+                                      ["orca", "orchestration", "task-list", "--environment", "remote-a-env", "--run", CLEAN_RUN_ID, "--json"],
+                                      ["orca", "orchestration", "worker-list", "--environment", "remote-a-env", "--run", CLEAN_RUN_ID, "--json", "--full"]])
         events = Ledger(self.state).read_events()
         sub_ev = next(ev for ev in events if ev.get("type") == "submit" and ev.get("node") == "remote-1")
         post_sub = [ev for ev in events[events.index(sub_ev) + 1:] if ev.get("node") == "remote-1"]

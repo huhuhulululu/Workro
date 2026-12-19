@@ -682,6 +682,56 @@ def build_worker_stop_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]
     return _dispatch_verb_argv(cfg, dispatch_id, "worker-stop", ())
 
 
+ORCA_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$")
+TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
+OPERATOR_STOP_TASK_STATUS = "failed"
+_RUN_SCOPED_VERBS: FrozenSet[str] = frozenset({"task-update", "task-list", "worker-list"})
+
+
+def is_valid_orca_ref(raw: Any) -> bool:
+    """Validate an Orca task or run id taken from worker-show output before it reaches argv."""
+    return (
+        isinstance(raw, str)
+        and bool(ORCA_REF_RE.fullmatch(raw))
+        and not exec_local._contains_sensitive_ledger_value(raw)
+    )
+
+
+def build_run_scoped_argv(
+    command: str,
+    environment: str,
+    verb: str,
+    run_id: str,
+    *,
+    task_id: Optional[str] = None,
+    status: Optional[str] = None,
+) -> List[str]:
+    """Build ``orca orchestration task-update|task-list|worker-list`` argv scoped to one Orca run.
+
+    ``environment`` must already be resolved the same way as the worker-stop target
+    (``local`` for local placements, the recorded remote environment otherwise).
+    """
+    if verb not in _RUN_SCOPED_VERBS:
+        raise ValueError(f"unsupported run-scoped verb: {verb!r}")
+    if not exec_local._is_canonical_str(command):
+        raise ValueError("invalid orca command")
+    if not _is_valid_token(environment) or environment.startswith("-"):
+        raise ValueError("invalid_orca_environment")
+    if not is_valid_orca_ref(run_id):
+        raise ValueError("invalid run_id")
+    argv = [command, "orchestration", verb, "--environment", environment]
+    if verb == "task-update":
+        if not is_valid_orca_ref(task_id):
+            raise ValueError("invalid task_id")
+        if status not in TERMINAL_TASK_STATUSES:
+            raise ValueError("task-update status must be terminal")
+        argv.extend(("--id", task_id, "--status", status))
+    argv.extend(("--run", run_id, "--json"))
+    if verb == "worker-list":
+        argv.append("--full")
+    return _assert_safe_argv(argv)
+
+
 def _parse_bounded_json_obj(stdout: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(stdout, str):
         return None, "invalid_orca_json"

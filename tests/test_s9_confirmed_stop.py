@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
+from tests.test_s9_stop_successor import RUN_ID, clean_orca_reads
 from workro import accept, cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
 from workro.ledger import Ledger
 
@@ -69,7 +70,8 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
             rc, doc = responses[len(calls) - 1]
             return exec_local.CommandResult(rc, json.dumps(doc) if isinstance(doc, dict) else doc, "")
 
-        code, rows, _ = self.invoke("release", self.NODE, "--reason", self.REASON, "--verify-stopped", runner=run)
+        code, rows, _ = self.invoke("release", self.NODE, "--reason", self.REASON, "--verify-stopped",
+                                    runner=clean_orca_reads(run, calls))
         return (code, rows[0]), calls
 
     def _seats(self):
@@ -229,7 +231,11 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         }}))
         self._assert_released(result, "orca_worker_show")
         self.assertEqual(calls, [["orca", "orchestration", "worker-show", "--environment", "local",
-                                  "--dispatch", self.DISPATCH_ID, "--json"]])
+                                  "--dispatch", self.DISPATCH_ID, "--json"],
+                                 ["orca", "orchestration", "task-list", "--environment", "local",
+                                  "--run", RUN_ID, "--json"],
+                                 ["orca", "orchestration", "worker-list", "--environment", "local",
+                                  "--run", RUN_ID, "--json", "--full"]])
 
 
 class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
