@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import subprocess
 import unittest
 
 from tests import test_cursor_cloud as tc
@@ -11,9 +12,11 @@ from workro.ledger import Ledger, validate_event
 
 _SHA_A = tc._SHA_A
 _SHA_B = tc._SHA_B
+_SHA_C = "3" * 40
 _ASK_ADD_100644 = ("000000", "100644", "A", cursor_cloud.CLOUD_ASK_FILE)
 _ASK_ADD_100755 = ("000000", "100755", "A", cursor_cloud.CLOUD_ASK_FILE)
 _ASK_SYMLINK = ("000000", "120000", "A", cursor_cloud.CLOUD_ASK_FILE)
+_UNRELATED_SYMLINK = ("000000", "120000", "A", "src/alias.py")
 _SRC_MOD = ("100644", "100644", "M", "src/app.py")
 
 
@@ -324,6 +327,175 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         )
         cres2, _, _ = self._collect(ledger2, ex2, off_git)
         self.assertEqual((cres2.outcome, cres2.reason, cres2.commit), ("failed", "cursor_head_not_descendant", None))
+
+    def test_regular_cloud_ask_with_unrelated_symlink_is_needs_human(self) -> None:
+        ledger, ex = self._dispatch_cursor("ask-mixed", wait_timeout_s=20.0, poll_s=5.0)
+        calls: List[List[str]] = []
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/ask-mixed\n", ""),
+            commits={
+                _SHA_A: (
+                    "mixed ask and symlink\n\nCursor-Task: ask-mixed done\n",
+                    (_ASK_ADD_100644, _UNRELATED_SYMLINK),
+                    True,
+                ),
+            },
+            calls=calls,
+        )
+        cres, receipts, _ = self._collect(ledger, ex, fake_git)
+        pointer = f"question in {cursor_cloud.CLOUD_ASK_FILE} on branch workro/ask-mixed at {_SHA_A}"
+        self.assertEqual(
+            (cres.outcome, cres.reason, cres.exit_code, cres.branch, cres.commit),
+            ("needs_human", "needs_human", 20, "workro/ask-mixed", None),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(
+            (receipts[0]["status"], receipts[0]["reason"], receipts[0]["exit_code"], receipts[0]["ask_lines"]),
+            ("needs_human", "needs_human", 20, [pointer]),
+        )
+        self.assertNotIn("commit", receipts[0])
+        for argv in calls:
+            self.assertNotIn("show", argv)
+            self.assertFalse(any("CLOUD_ASK" in part for part in argv), argv)
+
+    def test_newly_published_branch_at_unmarked_base_head_times_out_and_recollects(self) -> None:
+        ledger, ex = self._dispatch_cursor("base-head", wait_timeout_s=20.0, poll_s=5.0)
+        base_sha = ex.base_sha
+        assert base_sha is not None
+        base_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{base_sha}\trefs/heads/workro/base-head\n", ""),
+            commits={base_sha: ("initial base commit\n", (), True)},
+        )
+        cres1, receipts1, clock1 = self._collect(ledger, ex, base_git)
+        self.assertEqual(
+            (cres1.outcome, cres1.reason, cres1.exit_code, cres1.commit),
+            ("timeout", "cursor_cloud_collect_timeout", 124, None),
+        )
+        self.assertEqual(clock1["sleeps"], [5.0, 5.0, 5.0, 5.0])
+        self.assertEqual(len(receipts1), 1)
+        self.assertEqual(
+            (receipts1[0]["state"], receipts1[0]["status"], receipts1[0]["reason"], receipts1[0]["exit_code"]),
+            ("retryable_failed", "backpressure", "cursor_cloud_collect_timeout", 124),
+        )
+        done_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/workro/base-head\n", ""),
+            commits={_SHA_B: ("finish\n\nCursor-Task: base-head done\n", (_SRC_MOD,), True)},
+        )
+        cres2, receipts2, _ = self._collect(ledger, ex, done_git, now=1700000060.0)
+        self.assertEqual((cres2.outcome, cres2.reason, cres2.exit_code, cres2.commit), ("pushed", "pushed", 0, _SHA_B))
+        self.assertEqual(receipts2[-1]["status"], "completed")
+
+    def test_branch_fast_forward_during_fetch_keeps_polling_to_done(self) -> None:
+        polls = [_SHA_A, _SHA_A, _SHA_B, _SHA_B, _SHA_C, _SHA_C]
+        commits = {
+            _SHA_A: ("wip A\n", (_SRC_MOD,), True),
+            _SHA_B: ("wip B\n", (_SRC_MOD,), True),
+            _SHA_C: ("done C\n\nCursor-Task: race-task done\n", (_SRC_MOD,), True),
+        }
+
+        def _make_ff_runner():
+            state = {"idx": 0, "rev_sha": "", "bumped": False}
+
+            def _runner(cmd, cwd=None, env=None, timeout=None):
+                argv = [str(part) for part in cmd]
+                if "ls-remote" in argv:
+                    sha = polls[min(state["idx"], len(polls) - 1)]
+                    state["idx"] += 1
+                    state["rev_sha"] = sha
+                    return exec_local.CommandResult(0, f"{sha}\trefs/heads/workro/race-task\n", "")
+                if "init" in argv:
+                    return exec_local.CommandResult(0, "", "")
+                if "fetch" in argv:
+                    if state["rev_sha"] == _SHA_B and not state["bumped"]:
+                        state["bumped"] = True
+                        state["rev_sha"] = _SHA_C
+                    return exec_local.CommandResult(0, "", "")
+                if "rev-parse" in argv:
+                    return exec_local.CommandResult(0, f"{state['rev_sha']}\n", "")
+                if "cat-file" in argv:
+                    msg, _, _ = commits[argv[-1]]
+                    return exec_local.CommandResult(0, _commit_object(msg), "")
+                if "merge-base" in argv:
+                    return exec_local.CommandResult(0 if commits[argv[-1]][2] else 1, "", "")
+                if "diff" in argv:
+                    target = argv[-1].split("..", 1)[1]
+                    return exec_local.CommandResult(0, _raw_diff(commits[target][1]), "")
+                return exec_local.CommandResult(1, "", f"unexpected git cmd: {argv}")
+
+            return _runner
+
+        # 1. Enough budget: mid-fetch fast-forward B -> C resumes polling and completes on C.
+        ledger1, ex1 = self._dispatch_cursor("race-task", wait_timeout_s=40.0, poll_s=5.0, state_tag="_same")
+        cres1, receipts1, _ = self._collect(ledger1, ex1, _make_ff_runner())
+        self.assertEqual((cres1.outcome, cres1.reason, cres1.exit_code, cres1.commit), ("pushed", "pushed", 0, _SHA_C))
+        self.assertEqual(len(receipts1), 1)
+        self.assertEqual((receipts1[0]["status"], receipts1[0]["commit"]), ("completed", _SHA_C))
+
+        # 2. Tight deadline: mid-fetch fast-forward B -> C yields retryable timeout and subsequent collect completes C.
+        ledger2, ex2 = self._dispatch_cursor("race-task", wait_timeout_s=20.0, poll_s=5.0, state_tag="_recollect")
+        cres2, receipts2, _ = self._collect(ledger2, ex2, _make_ff_runner())
+        self.assertEqual((cres2.outcome, cres2.reason, cres2.exit_code, cres2.commit), ("timeout", "cursor_cloud_collect_timeout", 124, None))
+        self.assertEqual(receipts2[0]["status"], "backpressure")
+
+        done_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_C}\trefs/heads/workro/race-task\n", ""),
+            commits={_SHA_C: commits[_SHA_C]},
+        )
+        cres3, receipts3, _ = self._collect(ledger2, ex2, done_git, now=1700000060.0)
+        self.assertEqual((cres3.outcome, cres3.reason, cres3.exit_code, cres3.commit), ("pushed", "pushed", 0, _SHA_C))
+        self.assertEqual(receipts3[-1]["status"], "completed")
+
+    def test_slow_verification_fetch_bounded_by_wait_deadline(self) -> None:
+        ledger, ex = self._dispatch_cursor("slow-fetch", wait_timeout_s=1.0, poll_s=0.2)
+        clock, mono, slp = self._fake_clock(100.0)
+        fetch_timeouts: List[Optional[float]] = []
+
+        def slow_runner(cmd, cwd=None, env=None, timeout=None):
+            argv = [str(part) for part in cmd]
+            if "ls-remote" in argv:
+                return exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/slow-fetch\n", "")
+            if "init" in argv:
+                return exec_local.CommandResult(0, "", "")
+            if "fetch" in argv:
+                fetch_timeouts.append(timeout)
+                if timeout is not None and timeout < 1.5:
+                    clock["now"] += float(timeout)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                clock["now"] += 1.5
+                return exec_local.CommandResult(0, "", "")
+            if "rev-parse" in argv:
+                return exec_local.CommandResult(0, f"{_SHA_A}\n", "")
+            if "cat-file" in argv:
+                return exec_local.CommandResult(0, _commit_object("wip slow\n"), "")
+            if "merge-base" in argv:
+                return exec_local.CommandResult(0, "", "")
+            if "diff" in argv:
+                return exec_local.CommandResult(0, _raw_diff((_SRC_MOD,)), "")
+            return exec_local.CommandResult(1, "", f"unexpected git cmd: {argv}")
+
+        cres = cursor_cloud.collect_cursor_cloud(
+            ex,
+            ledger=ledger,
+            config_dir=self.config_dir,
+            git_runner=slow_runner,
+            now=1700000030.0,
+            sleep_fn=slp,
+            monotonic_fn=mono,
+        )
+        self.assertEqual(
+            (cres.outcome, cres.reason, cres.exit_code, cres.commit),
+            ("timeout", "cursor_cloud_collect_timeout", 124, None),
+        )
+        self.assertEqual(len(fetch_timeouts), 1)
+        self.assertIsNotNone(fetch_timeouts[0])
+        self.assertLessEqual(fetch_timeouts[0], 0.8 + 1e-9)
+        self.assertAlmostEqual(clock["now"], 101.0, places=6)
+        receipts = [ev for ev in ledger.read_events() if ev["type"] == "receipt"]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(
+            (receipts[0]["state"], receipts[0]["status"], receipts[0]["reason"], receipts[0]["exit_code"]),
+            ("retryable_failed", "backpressure", "cursor_cloud_collect_timeout", 124),
+        )
 
 
 for _name in dir(tc.CursorCloudAdapterTests):

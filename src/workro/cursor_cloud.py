@@ -486,7 +486,7 @@ def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional
                 signal.signal(signal.SIGTERM, prev_handler)
     except Exception as exc:
         return None, "", "", ("invalid_utf8" if isinstance(exc, UnicodeDecodeError) else "timeout" if isinstance(exc, subprocess.TimeoutExpired) else ("entry_exec_failed" if exec_local._is_pre_exec_os_error(exc) else "exec_error") if isinstance(exc, OSError) else "runner_error")
-def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: float, repo_roots: Sequence[str] = (), *, strict: bool = False, push_credential=None) -> Tuple[Optional[str], Optional[str]]:
+def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: float, repo_roots: Sequence[str] = (), *, strict: bool = False, push_credential=None, timeout_err_code: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     if _unsafe_tmpdir(repo_roots): return None, "tmpdir_inside_repo"
     fn, full_ref = _wrap_git_runner(git_runner), f"refs/heads/{branch}"
     with tempfile.TemporaryDirectory(prefix="workro-lsr-") as tmp:
@@ -495,12 +495,20 @@ def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: fl
         cred_args, git_env, cred_err = _remote_git_opts(url, push_credential, home, os.path.dirname(home), (*repo_roots, home))
         if cred_err: return None, cred_err
         res, err = accept._invoke_runner(fn, [git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--", url, full_ref], cwd=home, env=git_env, timeout=timeout)
+    if timeout_err_code and err == accept._RUNNER_TIMEOUT_ERR: return None, timeout_err_code
     if err or not res or res.returncode != 0: return None, ("cursor_precheck_ls_remote_failed" if strict else "ls_remote_failed")
     if not (raw_lines := [ln for ln in res.stdout.splitlines() if ln.strip()]): return None, None
     sha = _valid_sha(parts[0]) if (len(raw_lines) == 1 and len(parts := raw_lines[0].split("\t")) == 2 and parts[1] == full_ref) else None
     return (sha, None) if sha is not None else (None, "cursor_precheck_invalid_ref" if strict else None)
+def _deadline_cmd_timeout(max_timeout: float, deadline: Optional[float], mono: Optional[Callable[[], float]]) -> Tuple[float, bool]:
+    if deadline is None or mono is None:
+        return max_timeout, False
+    rem = deadline - mono()
+    if rem <= 0:
+        return 0.0, True
+    return min(max_timeout, rem), (rem <= max_timeout)
 @contextlib.contextmanager
-def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = ()):
+def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = (), deadline: Optional[float] = None, mono: Optional[Callable[[], float]] = None):
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, "cursor_scratch")
     os.makedirs(parent, mode=0o700, exist_ok=True)
     if _in_repo(parent, repo_roots): yield None, None, None, None, "tmpdir_inside_repo"; return
@@ -510,11 +518,30 @@ def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_di
         if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()): yield None, None, None, None, "tmpdir_inside_repo"; return
         cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
         if cred_err: yield None, None, None, None, cred_err; return
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+        def _invoke(argv, *, env):
+            cmd_t, bounded = _deadline_cmd_timeout(timeout, deadline, mono)
+            if deadline is not None and cmd_t <= 0:
+                return None, "cursor_collect_deadline"
+            res, err = accept._invoke_runner(fn, argv, cwd=home, env=env, timeout=cmd_t)
+            if err == accept._RUNNER_TIMEOUT_ERR and deadline is not None and mono is not None and (bounded or deadline - mono() <= 0):
+                return None, "cursor_collect_deadline"
+            return res, err
+        run = lambda *a: _invoke([git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], env=_git_env(home, scratch))
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        if not ok(run("init", "--bare", "-q", bare)) or not ok(accept._invoke_runner(fn, [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched"], cwd=home, env=fetch_env, timeout=timeout)):
+        init_res = run("init", "--bare", "-q", bare)
+        if init_res[1] == "cursor_collect_deadline":
+            yield None, None, None, None, "cursor_collect_deadline"; return
+        if not ok(init_res):
             yield None, None, None, None, "cursor_fetch_failed"; return
-        if not ok(rev := run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}")):
+        fetch_res = _invoke([git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched"], env=fetch_env)
+        if fetch_res[1] == "cursor_collect_deadline":
+            yield None, None, None, None, "cursor_collect_deadline"; return
+        if not ok(fetch_res):
+            yield None, None, None, None, "cursor_fetch_failed"; return
+        rev = run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}")
+        if rev[1] == "cursor_collect_deadline":
+            yield None, None, None, None, "cursor_collect_deadline"; return
+        if not ok(rev):
             yield None, None, None, None, "cursor_head_not_descendant"; return
         if _valid_sha(rev[0].stdout.strip()) != commit_sha:
             yield None, None, None, None, "cursor_stale_head"; return
@@ -620,22 +647,37 @@ def _verify_cursor_branch(
     git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, expected_task: str,
     owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float,
     *, push_credential=None, require_changes: bool = True,
+    deadline: Optional[float] = None, mono: Optional[Callable[[], float]] = None,
 ) -> Tuple[str, Optional[str]]:
     """Inspect a stable cursor_cloud head in one blobless fetch; CLOUD_ASK.md content is never read."""
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     with _fetched_bare(
         git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout,
         push_credential=push_credential, extra_fetch_args=("--filter=blob:none",),
+        deadline=deadline, mono=mono,
     ) as (bare, _, _, run, ferr):
         if ferr:
+            if ferr == "cursor_collect_deadline":
+                return "timeout", None
+            if ferr == "cursor_stale_head":
+                return "moved", None
             return ("refused" if ferr in _CRED_REFUSE_ERRORS else "failed"), ferr
-        if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)):
+        cat = run("-C", bare, "cat-file", "-p", commit_sha)
+        if cat[1] == "cursor_collect_deadline":
+            return "timeout", None
+        if not ok(cat):
             return "failed", "cursor_fetch_failed"
         msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
         marker = _cursor_task_marker(msg, expected_task)
-        if not ok(run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)):
+        anc = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
+        if anc[1] == "cursor_collect_deadline":
+            return "timeout", None
+        if not ok(anc):
             return "failed", "cursor_head_not_descendant"
-        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")):
+        dif = run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")
+        if dif[1] == "cursor_collect_deadline":
+            return "timeout", None
+        if not ok(dif):
             return "failed", "cursor_out_of_scope"
         out = dif[0].stdout
         if out and not out.endswith("\x00"):
@@ -646,9 +688,11 @@ def _verify_cursor_branch(
         has_link = any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows)
         adds_ask = any(row in _CLOUD_ASK_ADD_ROWS for row in rows)
         if marker == "ask" or adds_ask:
-            return ("failed", "cursor_link_entry") if has_link else ("needs_human", None)
+            return "needs_human", None
         if marker != "done":
             return "pending", None
+        if commit_sha == base_sha and require_changes:
+            return "failed", "cursor_stale_head"
         if not rows:
             return ("failed", "cursor_empty_change") if require_changes else ("pushed", None)
         if has_link:
@@ -731,29 +775,46 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         if (rem := deadline - mono()) <= 0: return None, None
         prev_sha = sha; slp(min(poll_s, rem))
 def _poll_cursor_branch(
-    git_cmd: str, url: str, br: str, base_sha: str, expected_task: str, stale_shas: Sequence[str],
+    git_cmd: str, url: str, br: str, base_sha: str, expected_task: str, pre_sha: Optional[str],
     owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner,
     timeout_s: float, poll_s: float, mono: Callable[[], float], slp: Callable[[float], None],
     *, push_credential=None, require_changes: bool = True,
 ) -> Tuple[str, Optional[str], Optional[str]]:
     """Poll until a stable head carries the task's done/ask marker or adds CLOUD_ASK.md, else wait until timeout."""
     deadline, prev_sha = mono() + timeout_s, None
-    stale_set = set(stale_shas)
     pending_shas = set()
     while True:
-        sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential)
+        rem = deadline - mono()
+        if rem <= 0:
+            return "timeout", None, None
+        cmd_t = min(accept.DEFAULT_CMD_TIMEOUT_S, rem)
+        bounded = rem <= accept.DEFAULT_CMD_TIMEOUT_S
+        sha, poll_err = _poll_ls_remote(
+            git_cmd, url, br, git_runner, cmd_t, repo_roots,
+            push_credential=push_credential, timeout_err_code="cursor_collect_deadline",
+        )
+        if poll_err == "cursor_collect_deadline":
+            return ("timeout", None, None) if (bounded or deadline - mono() <= 0) else ("refused", None, "ls_remote_failed")
         if poll_err: return "refused", None, poll_err
         if sha is not None and sha == prev_sha:
-            if sha in stale_set:
+            if pre_sha is not None and sha == pre_sha:
                 return "failed", sha, "cursor_stale_head"
             if sha not in pending_shas:
                 verdict, fail_reason = _verify_cursor_branch(
                     git_cmd, url, br, sha, base_sha, expected_task, owned_files,
                     state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
                     push_credential=push_credential, require_changes=require_changes,
+                    deadline=deadline, mono=mono,
                 )
                 if verdict == "pending":
                     pending_shas.add(sha)
+                elif verdict == "moved":
+                    prev_sha = None
+                    if (rem := deadline - mono()) <= 0:
+                        return "timeout", None, None
+                    continue
+                elif verdict == "timeout":
+                    return "timeout", None, None
                 else:
                     return verdict, sha, fail_reason
         if (rem := deadline - mono()) <= 0:
@@ -1431,7 +1492,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     expected_task = br[len("workro/"):] if br.startswith("workro/") else ""
     if not expected_task: return refuse("invalid_collect_args")
     verdict, commit_sha, fail_reason = _poll_cursor_branch(
-        lcfg.git_cmd, url, br, base_sha, expected_task, tuple(stale_shas), eff_owned, state_dir, repo_roots, git_runner,
+        lcfg.git_cmd, url, br, base_sha, expected_task, pre_sha, eff_owned, state_dir, repo_roots, git_runner,
         float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s),
         float(cfg["poll_s"] if poll_s is None else poll_s),
         mono, slp, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"),
