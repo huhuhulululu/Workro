@@ -599,6 +599,68 @@ def _diff_capturing_runner(git_runner, base_sha: str, commit_sha: str):
         if list(argv[-5:]) == ["diff", "--raw", "-z", "--no-renames", rng]: seen.append(raw)
         return raw
     return run, seen
+_CLOUD_ASK_ADD_ROWS = frozenset({
+    ("000000", "100644", "A", CLOUD_ASK_FILE),
+    ("000000", "100755", "A", CLOUD_ASK_FILE),
+})
+def _cursor_task_marker(commit_msg: str, expected_task: str) -> Optional[str]:
+    """Return 'done' or 'ask' when the commit message ends with the exact Cursor-Task line for expected_task."""
+    if not isinstance(commit_msg, str) or not expected_task:
+        return None
+    # Drop the final line terminator while preserving any stored blank line.
+    text = commit_msg.replace("\r\n", "\n").removesuffix("\n")
+    if not text:
+        return None
+    last_line = text.rsplit("\n", 1)[-1]
+    if last_line == f"Cursor-Task: {expected_task} done":
+        return "done"
+    if last_line == f"Cursor-Task: {expected_task} ask":
+        return "ask"
+    return None
+def _verify_cursor_branch(
+    git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, expected_task: str,
+    owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float,
+    *, push_credential=None, require_changes: bool = True,
+) -> Tuple[str, Optional[str]]:
+    """Inspect a stable cursor_cloud head in one blobless fetch; CLOUD_ASK.md content is never read."""
+    ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+    with _fetched_bare(
+        git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout,
+        push_credential=push_credential, extra_fetch_args=("--filter=blob:none",),
+    ) as (bare, _, _, run, ferr):
+        if ferr:
+            return ("refused" if ferr in _CRED_REFUSE_ERRORS else "failed"), ferr
+        if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)):
+            return "failed", "cursor_fetch_failed"
+        msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
+        marker = _cursor_task_marker(msg, expected_task)
+        ancestor, ancestor_err = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
+        if ancestor_err or ancestor is None:
+            return "failed", "cursor_head_not_descendant"
+        if ancestor.returncode != 0:
+            # Fetching only the task ref can leave an off-base tip without the base object.
+            return ("pending", None) if marker is None else ("failed", "cursor_head_not_descendant")
+        if marker == "ask":
+            return "needs_human", None
+        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")):
+            return "failed", "cursor_out_of_scope"
+        out = dif[0].stdout
+        if out and not out.endswith("\x00"):
+            return "failed", "cursor_out_of_scope"
+        rows, perr = accept._parse_git_diff_raw_z(out)
+        if perr:
+            return "failed", "cursor_out_of_scope"
+        if any(row in _CLOUD_ASK_ADD_ROWS for row in rows):
+            return "needs_human", None
+        if marker != "done":
+            return "pending", None
+        if not rows:
+            return ("failed", "cursor_empty_change") if require_changes else ("pushed", None)
+        if any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows):
+            return "failed", "cursor_link_entry"
+        if any(accept._is_forbidden_git_config_path(p) or not _path_owned(p, owned_files) for _, _, _, p in rows):
+            return "failed", "cursor_out_of_scope"
+        return "pushed", None
 def _ask_only_diff(seen: Sequence[Any]) -> bool:
     """True when the one captured diff is exactly one added regular CLOUD_ASK.md. File content is never read."""
     if len(seen) != 1: return False
@@ -606,7 +668,7 @@ def _ask_only_diff(seen: Sequence[Any]) -> bool:
     res, err = accept._invoke_runner(lambda argv, **kw: raw, ("diff",))
     if err or res is None or res.returncode != 0 or not res.stdout.endswith("\x00"): return False
     rows, perr = accept._parse_git_diff_raw_z(res.stdout)
-    return not perr and len(rows) == 1 and rows[0] in (("000000", "100644", "A", CLOUD_ASK_FILE), ("000000", "100755", "A", CLOUD_ASK_FILE))
+    return not perr and len(rows) == 1 and rows[0] in _CLOUD_ASK_ADD_ROWS
 def _resolve_rework_base_spec(dispatch: exec_local.DispatchRecord, events: Sequence[Mapping[str, Any]], expected_br: str) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
     """Identify rework dispatches (attempt >= 2) from ledger reject/receipt only; return (is_rework, prior_branch, receipt_sha, err)."""
     if dispatch.attempt_id < 2 or not (disp_sha := _valid_sha(dispatch.base_sha)): return False, None, None, None
@@ -673,6 +735,42 @@ def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: f
         if sha is not None and sha == prev_sha: return sha, None
         if (rem := deadline - mono()) <= 0: return None, None
         prev_sha = sha; slp(min(poll_s, rem))
+def _poll_cursor_branch(
+    git_cmd: str, url: str, br: str, base_sha: str, expected_task: str, stale_shas: Sequence[str],
+    owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner,
+    timeout_s: float, poll_s: float, mono: Callable[[], float], slp: Callable[[float], None],
+    *, push_credential=None, require_changes: bool = True,
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Poll until a stable head carries the task's done/ask marker or adds CLOUD_ASK.md, else wait until timeout."""
+    deadline, prev_sha = mono() + timeout_s, None
+    stale_set = set(stale_shas)
+    pending_shas = set()
+    while True:
+        sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential)
+        if poll_err: return "refused", None, poll_err
+        if sha is not None and sha == prev_sha:
+            # Publishing the base can be the first step of a new dispatch.
+            if sha in stale_set and sha != base_sha:
+                return "failed", sha, "cursor_stale_head"
+            if sha not in pending_shas:
+                verdict, fail_reason = _verify_cursor_branch(
+                    git_cmd, url, br, sha, base_sha, expected_task, owned_files,
+                    state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
+                    push_credential=push_credential, require_changes=require_changes,
+                )
+                if fail_reason == "cursor_stale_head":
+                    # The fetch observed a different tip, so stability must be established anew.
+                    sha = None
+                elif verdict == "pending":
+                    pending_shas.add(sha)
+                else:
+                    if sha in stale_set and verdict != "refused":
+                        return "failed", sha, "cursor_stale_head"
+                    return verdict, sha, fail_reason
+        if (rem := deadline - mono()) <= 0:
+            return "timeout", None, None
+        prev_sha = sha
+        slp(min(poll_s, rem))
 _CLAUDE_SESSION_ACTIVE = frozenset({"running", "queued", "pending", "in_progress", "starting"})
 _CLAUDE_SESSION_TERMINAL = frozenset({"ended", "finished", "stopped"})
 def _claude_session_doc(state_dir: str, dispatch_id: Optional[str]) -> Optional[Mapping[str, Any]]:
@@ -1341,14 +1439,25 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             if contract_receipt is not None:
                 _save_claude_receipt(state_dir, contract_receipt, attempt_rec)
         return remote_dispatch.CollectResult(outcome, aid, tid, adopted_br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
-    commit_sha, poll_err = _poll_until_stable(lcfg.git_cmd, url, br, git_runner, float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s), float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp, push_credential=lcfg.push_credential)
-    if poll_err: return refuse(poll_err)
-    fail_reason = ("cursor_stale_head" if commit_sha in stale_shas else _verify_branch(lcfg.git_cmd, url, br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"))) if commit_sha is not None else None
-    if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
+    expected_task = br[len("workro/"):] if br.startswith("workro/") else ""
+    if not expected_task: return refuse("invalid_collect_args")
+    verdict, commit_sha, fail_reason = _poll_cursor_branch(
+        lcfg.git_cmd, url, br, base_sha, expected_task, tuple(stale_shas), eff_owned, state_dir, repo_roots, git_runner,
+        float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s),
+        float(cfg["poll_s"] if poll_s is None else poll_s),
+        mono, slp, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"),
+    )
+    if verdict == "refused": return refuse(fail_reason or "ls_remote_failed")
     rec_ts = ts if now is not None else time.time()
-    if fail_reason: outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
-    elif commit_sha: outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=br, commit=commit_sha), commit_sha
-    else: outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="cursor_cloud_collect_timeout", exit_code=124), None
+    if verdict == "needs_human" and commit_sha:
+        ask_lines, _ = _claude_ask_pointer(br, commit_sha)
+        outcome, ev_kw, out_sha = "needs_human", dict(state="writer_unconfirmed", status="needs_human", reason="needs_human", exit_code=20, branch=br, ask_lines=ask_lines), None
+    elif verdict == "failed" and fail_reason:
+        outcome, ev_kw, out_sha = "failed", dict(state="writer_unconfirmed", status="failed", reason=fail_reason, exit_code=1), None
+    elif verdict == "pushed" and commit_sha:
+        outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=br, commit=commit_sha), commit_sha
+    else:
+        outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="cursor_cloud_collect_timeout", exit_code=124), None
     if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
     return remote_dispatch.CollectResult(outcome, aid, tid, br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
 
