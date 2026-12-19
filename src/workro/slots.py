@@ -1,6 +1,6 @@
 """Host-wide, flock-backed capacity slots and shared snapshot under the config directory.
 
-Each live dispatch holds one exclusively locked slot file under
+Each live dispatch holds one locked slot file under
 ``<config_dir>/capacity/`` containing its fenced dispatch key, placement, lane,
 and plane. Liveness is defined solely by the kernel ``flock`` on the slot's
 open file description:
@@ -9,6 +9,8 @@ open file description:
 - Passing a slot descriptor via ``pass_fds`` keeps the slot held for as long as
   any inheriting process remains alive; closing the parent's FD releases only
   the parent's reference (never ``LOCK_UN``).
+- A driver and its dispatch process share a lock through launch. Exclusive
+  probes still see one occupied file if either process exits first.
 - A slot file whose lock nobody holds is ignored by :func:`snapshot` and
   removed on the next :func:`take`.
 - :func:`take` executes reading held slots, checking all caps from that same
@@ -17,7 +19,8 @@ open file description:
   before returning.
 
 Optional per-host caps (``hosts`` in ``limits.json``) bound the seats of every
-placement served from one physical host, plus manual holds recorded in
+placement served from one physical host, including unsettled submissions in
+registered ledgers after a slot's last owner exits, plus manual holds recorded in
 ``<config_dir>/capacity/host-holds.json`` for workers started outside the
 engine. Each manual hold carries an expiry; expired holds stop counting and are
 pruned under the same host lock.
@@ -49,6 +52,7 @@ from .host_reservations import (
     HostReservationError,
     _LOCK_POLL_INTERVAL_S,
     _resolve_validated_config_dir,
+    unsettled_submissions_locked,
 )
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _extract_limit_number
@@ -377,6 +381,12 @@ def _validate_kind(kind: Any) -> str:
     return kind
 
 
+def slot_key(state_dir: Union[str, Path], task: str, node: str, attempt: int, fence: int) -> str:
+    """Build the same key for a live driver slot and its ledger submission."""
+    fields = [os.path.realpath(state_dir), task, node, attempt, fence]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
 def _slot_filename(key: str) -> str:
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
     return f"{digest}{SLOT_SUFFIX}"
@@ -523,11 +533,11 @@ def _read_bounded(fd: int, limit: int = _MAX_SLOT_BYTES) -> bytes:
     return b"".join(chunks)
 
 
-def _flock_nonblocking(fd: int) -> bool:
-    """Attempt a non-blocking exclusive flock; return True if acquired, False if held."""
+def _flock_nonblocking(fd: int, mode: int = fcntl.LOCK_EX) -> bool:
+    """Attempt a non-blocking flock; return True if acquired, False if held."""
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
             return True
         except InterruptedError:
             continue
@@ -730,6 +740,7 @@ def _check_duplicate_and_caps(
     require_plane_cap: bool,
     kind: str = "heavy",
     holds: Tuple[Dict[str, Any], ...] = (),
+    ledger_seats: Tuple[Tuple[str, str], ...] = (),
 ) -> None:
     if key in snap.keys:
         raise SlotRefused(
@@ -787,8 +798,8 @@ def _check_duplicate_and_caps(
             )
     label = host_of(caps, placement)
     if label is not None:
-        usage = _host_usage(caps.hosts[label], snap, [h for h in holds if h["host"] == label])
         host = caps.hosts[label]
+        usage = _host_usage(host, snap, [h for h in holds if h["host"] == label], ledger_seats)
         if usage["total"] >= host.total:
             raise SlotRefused(
                 f"host {label!r} is full ({usage['total']}/{host.total})",
@@ -811,9 +822,39 @@ def _check_duplicate_and_caps(
             )
 
 
-def _host_usage(host: HostCap, snap: SlotSnapshot, holds: List[Dict[str, Any]]) -> Dict[str, int]:
-    engine_total = sum(snap.placement.get(p, 0) for p in host.placements)
-    engine_heavy = sum(snap.heavy_placement.get(p, 0) for p in host.placements)
+def _ledger_seats_locked(
+    cfg_fd: int, snap: SlotSnapshot, *, resuming: Optional[Tuple[str, str, str]] = None,
+) -> Tuple[Tuple[str, str], ...]:
+    """Count a fenced attempt only once across its live slot and ledger observations."""
+    seen = set(snap.keys)
+    seats = []
+    try:
+        for state_dir, placement, event in unsettled_submissions_locked(cfg_fd):
+            node = event.get("node")
+            task = event.get("graph") or event.get("feature") or node
+            kind = "light" if event.get("node_type") == "review" else "heavy"
+            number, fence = event.get("attempt"), event.get("fence")
+            if not (_is_canonical_token(task) and _is_canonical_token(node)
+                    and _is_strict_int(number) and number > 0 and _is_strict_int(fence) and fence > 0):
+                # Legacy submissions without a fenced identity cannot match a live slot.
+                seats.append((placement, kind))
+                continue
+            key = slot_key(state_dir, task, node, number, fence)
+            if key in seen or (key, placement, kind) == resuming:
+                continue
+            seen.add(key)
+            seats.append((placement, kind))
+    except HostReservationError as exc:
+        raise SlotError(str(exc), code=exc.code) from exc
+    return tuple(seats)
+
+
+def _host_usage(
+    host: HostCap, snap: SlotSnapshot, holds: List[Dict[str, Any]], ledger_seats: Tuple[Tuple[str, str], ...],
+) -> Dict[str, int]:
+    pending = [kind for placement, kind in ledger_seats if placement in host.placements]
+    engine_total = sum(snap.placement.get(p, 0) for p in host.placements) + len(pending)
+    engine_heavy = sum(snap.heavy_placement.get(p, 0) for p in host.placements) + pending.count("heavy")
     held_heavy = sum(1 for h in holds if h["kind"] == "heavy")
     return {
         "engine_total": engine_total,
@@ -829,6 +870,8 @@ def _create_and_lock_slot(
     filename: str,
     payload: bytes,
     rollback: ExitStack,
+    *,
+    share_with_dispatch: bool,
 ) -> _OwnedFD:
     """Publish a locked inode, with its FD owned by the caller's rollback stack."""
     if len(payload) > _MAX_SLOT_BYTES:
@@ -853,7 +896,7 @@ def _create_and_lock_slot(
             raise SlotError(f"cannot create slot file: {exc}", code="slot_create_failed") from exc
 
         try:
-            if not _flock_nonblocking(fd):
+            if not _flock_nonblocking(fd, fcntl.LOCK_SH if share_with_dispatch else fcntl.LOCK_EX):
                 raise SlotError("cannot lock slot file: already locked", code="slot_lock_error")
         except OSError as exc:
             raise SlotError(f"cannot lock slot file: {exc}", code="slot_lock_error") from exc
@@ -1008,6 +1051,33 @@ def is_held(
             return (meta["key"], meta["placement"], meta["lane"], meta["kind"]) == (key, placement, lane, kind)
 
 
+@contextmanager
+def share_driver_slot(
+    key: str, *, placement: str, lane: str, kind: str, config_dir: Optional[Union[str, Path]] = None,
+) -> Iterator[None]:
+    """Keep a mapped host seat locked through dispatch, even if the driver dies."""
+    filename = _slot_filename(_validate_token(key, "key"))
+    missing = SlotError("the matching driver slot is absent", code="driver_slot_not_held")
+    with ExitStack() as lease:
+        with _open_config_dir(config_dir, create=False) as cfg_fd:
+            if cfg_fd is None:
+                raise missing
+            with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S), _open_capacity_dir(cfg_fd, create=False) as cap_fd:
+                if cap_fd is None or _open_and_probe_slot(cap_fd, filename, read_meta=False, prune_stale=False) is None:
+                    raise missing
+                try:
+                    owned = lease.enter_context(_OwnedFD(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cap_fd))
+                    fd = owned.fileno()
+                    if not _flock_nonblocking(fd, fcntl.LOCK_SH):
+                        raise missing
+                    meta = _parse_slot_metadata(_read_bounded(fd))
+                except OSError as exc:
+                    raise SlotError("cannot share driver slot lock", code="slot_lock_error") from exc
+                if (meta["key"], meta["placement"], meta["lane"], meta["kind"]) != (key, placement, lane, kind):
+                    raise missing
+        yield
+
+
 def take(
     key: str,
     *,
@@ -1018,8 +1088,10 @@ def take(
     config_dir: Optional[Union[str, Path]] = None,
     limits_path: Optional[Union[str, Path]] = None,
     kind: str = "heavy",
+    driver: bool = False,
+    resuming: bool = False,
 ) -> Slot:
-    """Atomically read held slots, check all caps, and take one exclusive slot lock.
+    """Atomically read held slots, check all caps, and take a slot lock.
 
     Returns a context-managed :class:`Slot` with ``_host_lock`` already
     released. Raises :class:`SlotRefused` when the fenced dispatch key is
@@ -1030,8 +1102,8 @@ def take(
     ``kind`` is ``"heavy"`` (implement attempts, test-running gates; the
     default) or ``"light"`` (review legs); only heavy seats count toward a
     host's heavy cap. When the placement is mapped to a host, the host total
-    and heavy caps count engine seats of all its placements plus live manual
-    holds, refusing with ``host_full`` or ``host_heavy_full``.
+    and heavy caps count live slots, unsettled ledger submissions and manual
+    holds. A resuming driver can replace the seat already counted for its attempt.
     """
     validated_key = _validate_token(key, "key")
     validated_placement = _validate_token(placement, "placement")
@@ -1072,8 +1144,12 @@ def take(
                     assert cap_fd is not None
                     snap = _scan_slots_locked(cap_fd, prune_stale=True)
                     holds: Tuple[Dict[str, Any], ...] = ()
-                    if host_of(eff_caps, validated_placement) is not None:
+                    ledger_seats: Tuple[Tuple[str, str], ...] = ()
+                    mapped = host_of(eff_caps, validated_placement) is not None
+                    if mapped:
                         holds = tuple(_live_holds_locked(cap_fd, time.time(), prune=True))
+                        replacing = (validated_key, validated_placement, validated_kind) if resuming else None
+                        ledger_seats = _ledger_seats_locked(cfg_fd, snap, resuming=replacing)
                     _check_duplicate_and_caps(
                         snap,
                         key=validated_key,
@@ -1084,9 +1160,11 @@ def take(
                         require_plane_cap=from_limits,
                         kind=validated_kind,
                         holds=holds,
+                        ledger_seats=ledger_seats,
                     )
                     try:
-                        owned = _create_and_lock_slot(cap_fd, filename, payload, rollback)
+                        owned = _create_and_lock_slot(cap_fd, filename, payload, rollback,
+                                                      share_with_dispatch=mapped and driver)
                     except BaseException:
                         rollback.close()
                         raise
@@ -1182,13 +1260,13 @@ def _live_holds_locked(cap_fd: int, now: float, *, prune: bool) -> List[Dict[str
 
 
 @contextmanager
-def _locked_capacity(config_dir: Optional[Union[str, Path]], *, create: bool) -> Iterator[Tuple[SlotCaps, Optional[int]]]:
+def _locked_capacity(config_dir: Optional[Union[str, Path]], *, create: bool) -> Iterator[Tuple[SlotCaps, int, Optional[int]]]:
     with _open_config_dir(config_dir, create=False) as cfg_fd:
         caps = _load_caps(cfg_fd, None)
         assert cfg_fd is not None
         with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S):
             with _open_capacity_dir(cfg_fd, create=create) as cap_fd:
-                yield caps, cap_fd
+                yield caps, cfg_fd, cap_fd
 
 
 def _now_s(now: Optional[float]) -> int:
@@ -1198,17 +1276,18 @@ def _now_s(now: Optional[float]) -> int:
 def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[float] = None) -> Dict[str, Any]:
     """Return per-host occupancy (engine seats plus live holds) and prune expired holds."""
     at = _now_s(now)
-    with _locked_capacity(config_dir, create=False) as (caps, cap_fd):
+    with _locked_capacity(config_dir, create=False) as (caps, cfg_fd, cap_fd):
         if cap_fd is None:
             snap = SlotSnapshot(total=0, placement={}, lane={}, plane={})
             holds: List[Dict[str, Any]] = []
         else:
             snap = _scan_slots_locked(cap_fd, prune_stale=False)
             holds = _live_holds_locked(cap_fd, at, prune=True)
+        ledger_seats = _ledger_seats_locked(cfg_fd, snap) if caps.hosts else ()
     hosts: Dict[str, Any] = {}
     for label, host in sorted(caps.hosts.items()):
         mine = sorted((h for h in holds if h["host"] == label), key=lambda h: (h["expires_at"], h["id"]))
-        usage = _host_usage(host, snap, mine)
+        usage = _host_usage(host, snap, mine, ledger_seats)
         hosts[label] = {
             "placements": list(host.placements),
             "max_total": host.total,
@@ -1238,7 +1317,7 @@ def add_hold(
     if not _is_strict_int(ttl_s) or not 0 < ttl_s <= MAX_HOLD_TTL_S:
         raise SlotError(f"ttl must be between 1 and {MAX_HOLD_TTL_S} seconds", code="invalid_hold")
     at = _now_s(now)
-    with _locked_capacity(config_dir, create=True) as (caps, cap_fd):
+    with _locked_capacity(config_dir, create=True) as (caps, _cfg_fd, cap_fd):
         if label not in caps.hosts:
             raise SlotError(f"host {label!r} is not in the limits.json hosts map", code="host_unknown")
         assert cap_fd is not None
@@ -1260,7 +1339,7 @@ def release_hold(hold_id: str, *, config_dir: Optional[Union[str, Path]] = None,
     if not isinstance(hold_id, str) or not _HOLD_ID_RE.fullmatch(hold_id):
         raise SlotError("hold id must be 16 lowercase hex characters", code="invalid_hold")
     at = _now_s(now)
-    with _locked_capacity(config_dir, create=False) as (_caps, cap_fd):
+    with _locked_capacity(config_dir, create=False) as (_caps, _cfg_fd, cap_fd):
         holds = [] if cap_fd is None else _read_holds_locked(cap_fd)
         match = [h for h in holds if h["id"] == hold_id]
         if not match:
