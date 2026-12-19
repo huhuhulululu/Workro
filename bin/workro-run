@@ -212,12 +212,23 @@ def _run_task(a, raw_argv, batch):
         if not remote_writer:
             accept.publish_writer_for_review(sub, tip, wbase, wt, repo_path, sd, git_cmd, push_url, push_cred,
                                              review_time_left, repo=a.repo, data_level=a.data_level, base_branch=a.base_branch)
+    def publish_rework():
+        target = slot_hold.local_rework_publication(history.read_events(), impl_id)
+        if target is None:
+            return
+        prev_sub, prev_tip, prev_base, prev_wt = target
+        try:
+            accept.publish_writer_for_review(prev_sub, prev_tip, prev_base, prev_wt, repo_path, sd, git_cmd, push_url,
+                                             push_cred, review_time_left, repo=a.repo, data_level=a.data_level,
+                                             base_branch=a.base_branch)
+        except accept.ReviewRejected as exc:
+            raise accept.ReviewRejected(f"rework local writer publish failed: {exc}") from exc
     drive = slot_hold.node_driver(
         a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
         impl_id, node_ref, review_state, review_state_path, REVIEW_BUDGET_S, _task, upstream_tip, batch,
         batch_route_lock=_batch_route_lock, review_time_left=review_time_left, fmt_cmd=fmt_cmd, fail=fail,
         run_json=run_json, sh=sh, run_ok=run_ok, collect_local=collect_local, pinned_env=pinned_env,
-        publish_review=publish_review, writer_revision=lambda: (base_sha, feedback), clock=time.monotonic,
+        publish_review=publish_review, publish_rework=publish_rework, writer_revision=lambda: (base_sha, feedback), clock=time.monotonic,
     )
     goal, feedback = raw_task.strip(), ""
     original_base = base_sha
