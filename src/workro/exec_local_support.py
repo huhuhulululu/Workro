@@ -436,7 +436,7 @@ def _mapping_has_post_submit_effects(obj: Any) -> bool:
 
 
 def _extract_error_code(
-    output: str, stderr: str = "", *, known_codes: FrozenSet[str] = frozenset(),
+    output: str, stderr: str = "", *, known_codes: Frozenset[str] = frozenset(),
 ) -> Tuple[Optional[str], bool]:
     """Return (error_code, has_post_submit_effects) from JSON or plain-text refusal output."""
     mentions_dispatch = "dispatchId=" in (output or "") or "dispatchId=" in (stderr or "")
@@ -468,7 +468,7 @@ def _extract_error_code(
 
 
 def _is_declared_pre_submit_refusal(
-    res: CommandResult, lane_cfg: LaneConfig, *, has_artifact_or_dispatch: bool, extra_reject_codes: FrozenSet[str] = frozenset(),
+    res: CommandResult, lane_cfg: LaneConfig, *, has_artifact_or_dispatch: bool, extra_reject_codes: Frozenset[str] = frozenset(),
 ) -> bool:
     """Return True only when command output proves rejection prior to submit_point."""
     if res.returncode == 0 or has_artifact_or_dispatch or not (lane_cfg.reject_codes or extra_reject_codes):
@@ -783,16 +783,16 @@ def _remote_writer_branch(sub_ev: Optional[Mapping[str, Any]], rec_ev: Optional[
     return branch if (_is_valid_branch_name(branch) and not _contains_sensitive_ledger_value(branch)) else None
 
 
-_STOPPED_WORKER_STATES: FrozenSet[str] = frozenset({
+_STOPPED_WORKER_STATES: Frozenset[str] = frozenset({
     "stopped", "dead", "failed", "errored", "cancelled", "canceled", "abandoned", "exited", "killed", "terminated",
 })
-_SETTLED_TERMINAL_WORKER_STATES: FrozenSet[str] = frozenset({
+_SETTLED_TERMINAL_WORKER_STATES: Frozenset[str] = frozenset({
     "succeeded", "completed",
 })
-_DEAD_WORKER_LIVENESS: FrozenSet[str] = frozenset({
+_DEAD_WORKER_LIVENESS: Frozenset[str] = frozenset({
     "exited", "dead", "stopped", "terminated", "not_running",
 })
-_RECLAIMABLE_TERMINAL_STATES: FrozenSet[str] = frozenset({
+_RECLAIMABLE_TERMINAL_STATES: Frozenset[str] = frozenset({
     "reclaimable", "released",
 })
 
@@ -954,7 +954,7 @@ def _worker_show_verdict(result: Mapping[str, Any]) -> Tuple[bool, str]:
 
 # Reasons from the worker-show stop verdict (check (a)); every other refusal of
 # verify_orca_writer_stopped comes from the task, sibling-dispatch or process checks.
-WORKER_SHOW_REFUSALS: FrozenSet[str] = frozenset({
+WORKER_SHOW_REFUSALS: Frozenset[str] = frozenset({
     "worker_status_unreadable", "worker_status_dispatch_id_mismatch", "worker_status_unverified", "worker_still_live",
 })
 _RELEASED_TERMINAL_STATE = "released"
@@ -1045,8 +1045,67 @@ def _row_terminal_state(row: Mapping[str, Any]) -> Any:
     return _first_present(row, ("terminalState",), ("resource", "terminalState"), ("projection", "resource", "terminalState"))
 
 
-def _row_worktree(row: Mapping[str, Any]) -> Any:
-    return _first_present(row, ("resource", "worktreeId"), ("terminalResource", "worktreeId"), ("worktreeId",))
+_WORKTREE_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("resource", "worktreeId"), ("terminalResource", "worktreeId"), ("worktreeId",),
+    ("projection", "workspace", "id"), ("projection", "resource", "worktreeId"),
+    ("workspace", "id"), ("workspace", "worktreeId"), ("workspace",),
+)
+_HANDLE_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("agentTerminalHandle",), ("dispatch", "agentTerminalHandle"), ("worker", "agentTerminalHandle"),
+)
+_HANDED_ON_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("handedOnTo",), ("handedOnTo", "dispatchId"), ("handedOnTo", "id"),
+    ("dispatch", "handedOnTo"), ("worker", "handedOnTo"),
+)
+_MAX_LISTING_PAGES = 50
+
+
+def _str_values(doc: Mapping[str, Any], paths: Sequence[Tuple[str, ...]]) -> set[str]:
+    """Every non-empty string found at ``paths``; Orca moves a resource between fields on handoff."""
+    return {val for val in (_nested(doc, *path) for path in paths) if _is_canonical_str(val)}
+
+
+def _row_worktrees(row: Mapping[str, Any]) -> set[str]:
+    return _str_values(row, _WORKTREE_PATHS)
+
+
+def _list_all_rows(
+    build_argv: Callable[[Optional[str]], List[str]],
+    runner: RunnerFn,
+    timeout_s: float,
+    *keys: str,
+) -> Optional[List[Mapping[str, Any]]]:
+    """Read every page of an Orca listing; None when any page or cursor cannot be read."""
+    rows: List[Mapping[str, Any]] = []
+    cursor: Optional[str] = None
+    seen: set[str] = set()
+    for _page in range(_MAX_LISTING_PAGES):
+        try:
+            argv = build_argv(cursor)
+        except ValueError:
+            return None
+        rc, doc = _run_orca_json(argv, runner, timeout_s)
+        page_rows = _result_rows(doc, *keys) if rc == 0 else None
+        if page_rows is None:
+            return None
+        rows.extend(page_rows)
+        result = doc.get("result") if doc is not None else None
+        if not isinstance(result, Mapping):
+            return rows
+        page = result.get("page")
+        next_cursor = _first_present(result, ("page", "nextCursor"), ("nextCursor",))
+        has_more = page.get("hasMore") if isinstance(page, Mapping) else None
+        if has_more is None:
+            has_more = result.get("hasMore")
+        if has_more is None:
+            has_more = next_cursor is not None
+        if has_more is False:
+            return rows
+        if has_more is not True or not isinstance(next_cursor, str) or next_cursor in seen:
+            return None
+        seen.add(next_cursor)
+        cursor = next_cursor
+    return None
 
 
 def verify_orca_writer_stopped(
@@ -1099,12 +1158,10 @@ def verify_orca_writer_stopped(
     command, environment, is_remote = target
 
     # (b) the dispatch's Orca task is terminal, so nothing can resume or re-dispatch it.
-    try:
-        list_argv = orca_remote.build_run_scoped_argv(command, environment, "task-list", run_id)
-    except ValueError:
-        return False, "orca_task_list_unreadable"
-    rc, doc = _run_orca_json(list_argv, active_runner, timeout_s)
-    tasks = _result_rows(doc, "tasks", "items") if rc == 0 else None
+    tasks = _list_all_rows(
+        lambda cur: orca_remote.build_run_scoped_argv(command, environment, "task-list", run_id, cursor=cur),
+        active_runner, timeout_s, "tasks", "items",
+    )
     if tasks is None:
         return False, "orca_task_list_unreadable"
     task_rows = [row for row in tasks if row.get("id") == task_id or row.get("taskId") == task_id]
@@ -1113,32 +1170,33 @@ def verify_orca_writer_stopped(
     if any(_norm_token(row.get("status")) not in orca_remote.TERMINAL_TASK_STATUSES for row in task_rows):
         return False, "orca_task_not_terminal"
 
-    # (c) and (d) from one run-scoped worker listing.
-    try:
-        workers_argv = orca_remote.build_run_scoped_argv(command, environment, "worker-list", run_id)
-    except ValueError:
-        return False, "orca_worker_list_unreadable"
-    rc, doc = _run_orca_json(workers_argv, active_runner, timeout_s)
-    workers = _result_rows(doc, "workers") if rc == 0 else None
+    # (c) and (d) from every page of one run-scoped worker listing.
+    workers = _list_all_rows(
+        lambda cur: orca_remote.build_run_scoped_argv(command, environment, "worker-list", run_id, cursor=cur),
+        active_runner, timeout_s, "workers",
+    )
     if workers is None:
         return False, "orca_worker_list_unreadable"
     own_rows = [row for row in workers if row.get("dispatchId") == dispatch_id]
     if len(own_rows) != 1:
         return False, "orca_dispatch_not_listed"
     own = own_rows[0]
-    handle = own.get("agentTerminalHandle")
-    if not _is_canonical_str(handle):
-        handle = _first_present(result, ("agentTerminalHandle",), ("dispatch", "agentTerminalHandle"), ("worker", "agentTerminalHandle"))
-    worktree = _row_worktree(own)
-    if not _is_canonical_str(worktree):
-        worktree = _row_worktree(result)
+    # Match on every terminal handle, worktree and handoff target either read names for the
+    # stopped dispatch: a handed-on resource moves out of resource.* into workspace fields.
+    handles = _str_values(own, _HANDLE_PATHS) | _str_values(result, _HANDLE_PATHS)
+    worktrees = _row_worktrees(own) | _row_worktrees(result)
+    handed_on = (_str_values(own, _HANDED_ON_PATHS) | _str_values(result, _HANDED_ON_PATHS)) - {dispatch_id}
+    listed = {row.get("dispatchId") for row in workers}
+    if handed_on - listed:
+        return False, "orca_successor_not_listed"
     for row in workers:
         if row.get("dispatchId") == dispatch_id:
             continue
         related = (
             row.get("taskId") == task_id
-            or (_is_canonical_str(handle) and row.get("agentTerminalHandle") == handle)
-            or (_is_canonical_str(worktree) and _row_worktree(row) == worktree)
+            or row.get("dispatchId") in handed_on
+            or bool(handles & _str_values(row, _HANDLE_PATHS))
+            or bool(worktrees & _row_worktrees(row))
         )
         if related and _norm_token(_row_terminal_state(row)) != _RELEASED_TERMINAL_STATE:
             return False, "orca_other_dispatch_live"

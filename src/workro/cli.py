@@ -896,8 +896,9 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     """Confirm the writer is gone, then append the operator_stopped release rows.
 
     ``operator_stop`` is the ``workro stop`` path: it ends the dispatch's Orca task first,
-    and when only the task, sibling-dispatch or process checks fail it records a
-    ``writer_unconfirmed`` receipt so the seat stays held until a later confirmation.
+    and when the task, sibling-dispatch or process checks fail (or, for a remote placement,
+    the dispatch itself does not read stopped) it records a ``writer_unconfirmed`` receipt so
+    the seat stays held until a later confirmation.
     """
     state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
     node_id = node["id"]
@@ -936,11 +937,14 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
             sub_ev, resolved_placement=placement, runner=command_runner, config_dir=config_dir, end_task=operator_stop,
         )
         if not stopped:
-            if why in workro_dispatch.exec_local.WORKER_SHOW_REFUSALS:
+            # A local dispatch that does not read stopped is refused as before, with nothing
+            # written. A remote one was sent worker-stop and may still hold the workspace.
+            dispatch_unread = why in workro_dispatch.exec_local.WORKER_SHOW_REFUSALS
+            if dispatch_unread and not (operator_stop and orca_remote.is_orca_submit_event(sub_ev)):
                 return 1, {"released": False, "reason": "submission_live"}
             if operator_stop and reason_text:
-                # The dispatch reads stopped but its task, a sibling dispatch or the process is
-                # not proven gone: record the stop as unconfirmed and keep the seat.
+                # The dispatch, its task, a sibling dispatch or the remote process is not
+                # proven gone: record the stop as unconfirmed and keep the seat.
                 ledger.append({
                     **_stopped_release_fields(sub_ev, node, node_id, task_id, entry),
                     "type": "receipt", "state": "writer_unconfirmed", "status": "failed", "reason": why,

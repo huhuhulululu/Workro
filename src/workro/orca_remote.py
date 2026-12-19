@@ -697,6 +697,14 @@ def is_valid_orca_ref(raw: Any) -> bool:
     )
 
 
+ORCA_CURSOR_RE = re.compile(r"^[A-Za-z0-9_.:=+/-]{1,1024}$")
+
+
+def is_valid_orca_cursor(raw: Any) -> bool:
+    """Validate an opaque listing cursor from Orca output before it reaches argv."""
+    return isinstance(raw, str) and bool(ORCA_CURSOR_RE.fullmatch(raw)) and not raw.startswith("-")
+
+
 def build_run_scoped_argv(
     command: str,
     environment: str,
@@ -705,8 +713,11 @@ def build_run_scoped_argv(
     *,
     task_id: Optional[str] = None,
     status: Optional[str] = None,
+    cursor: Optional[str] = None,
 ) -> List[str]:
     """Build ``orca orchestration task-update|task-list|worker-list`` argv scoped to one Orca run.
+
+    ``cursor`` continues a listing (task-list, worker-list) from a previous page's ``nextCursor``.
 
     ``environment`` must already be resolved the same way as the worker-stop target
     (``local`` for local placements, the recorded remote environment otherwise).
@@ -729,6 +740,10 @@ def build_run_scoped_argv(
     argv.extend(("--run", run_id, "--json"))
     if verb == "worker-list":
         argv.append("--full")
+    if cursor is not None:
+        if verb == "task-update" or not is_valid_orca_cursor(cursor):
+            raise ValueError("invalid cursor")
+        argv.extend(("--cursor", cursor))
     return _assert_safe_argv(argv)
 
 

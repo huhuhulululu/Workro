@@ -317,6 +317,124 @@ class StopSuccessorTests(unittest.TestCase):
         code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
         self._assert_unconfirmed(code, rows, "orca_process_state_unreadable")
 
+    # -- review findings, attempt 2 ----------------------------------------
+
+    def test_related_dispatch_on_a_later_worker_list_page_keeps_stop_unconfirmed(self) -> None:
+        orca = self._open_remote()
+        # An older writer on the same worktree, under another task, still holds its terminal.
+        orca.workers["ctx_synthold1"] = FakeOrca._worker("ctx_synthold1", "task_synth_old1", "term_synth_old1", WORKTREE)
+        cursor = "cur_synth_page2"
+        pages: list[list[str]] = []
+
+        def runner(argv, **kwargs):
+            if _verb(argv) != "worker-list":
+                return orca(argv, **kwargs)
+            pages.append(list(argv))
+            orca.calls.append(list(argv))
+            rows = [dict(w) for w in orca.workers.values()]
+            older = [w for w in rows if w["dispatchId"] == "ctx_synthold1"]
+            first = [w for w in rows if w["dispatchId"] != "ctx_synthold1"]
+            first += [FakeOrca._worker(f"ctx_synthfill{i:02d}", f"task_synth_fill{i:02d}", f"term_synth_fill{i:02d}",
+                                       f"wt_synth_fill{i:02d}") for i in range(99)]
+            if "--cursor" not in argv:
+                return _ok({"workers": first, "page": {"hasMore": True, "nextCursor": cursor}})
+            self.assertEqual(argv[argv.index("--cursor") + 1], cursor)
+            return _ok({"workers": older, "page": {"hasMore": False, "nextCursor": None}})
+
+        code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
+        self._assert_unconfirmed(code, rows, "orca_other_dispatch_live")
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(pages[1][-2:], ["--cursor", cursor])
+
+    def test_worker_list_with_more_pages_but_no_cursor_is_unreadable(self) -> None:
+        orca = self._open_remote()
+
+        def runner(argv, **kwargs):
+            res = orca(argv, **kwargs)
+            if _verb(argv) != "worker-list":
+                return res
+            doc = json.loads(res.stdout)
+            doc["result"]["page"] = {"hasMore": True, "nextCursor": None}
+            return exec_local.CommandResult(0, json.dumps(doc), "")
+
+        code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_unreadable")
+
+    def test_local_successor_on_handed_on_worktree_keeps_stop_unconfirmed(self) -> None:
+        orca = self._open_local()
+        orca.reply_after_stop = True
+
+        def runner(argv, **kwargs):
+            res = orca(argv, **kwargs)
+            verb = _verb(argv)
+            if verb not in ("worker-show", "worker-list"):
+                return res
+            doc = json.loads(res.stdout)
+            if verb == "worker-show":
+                # The transferred resource: the stopped dispatch names its worktree and successor
+                # only through workspace and handedOnTo.
+                doc["result"].pop("agentTerminalHandle")
+                doc["result"].pop("terminalResource")
+                doc["result"]["workspace"] = WORKTREE
+                doc["result"]["handedOnTo"] = SUCCESSOR_DID
+            else:
+                for row in doc["result"]["workers"]:
+                    if row["dispatchId"] == self.did:
+                        row.update(agentTerminalHandle=None, resource=None,
+                                   projection={"workspace": {"id": WORKTREE}})
+                    elif row["dispatchId"] == SUCCESSOR_DID:
+                        # Neither the task nor the handle links the successor; only the worktree does.
+                        row["agentTerminalHandle"] = "term_synth_succ1"
+            return exec_local.CommandResult(0, json.dumps(doc), "")
+
+        code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
+        self._assert_unconfirmed(code, rows, "orca_other_dispatch_live")
+
+    def test_local_handed_on_successor_missing_from_listing_is_unconfirmed(self) -> None:
+        orca = self._open_local()
+
+        def runner(argv, **kwargs):
+            res = orca(argv, **kwargs)
+            if _verb(argv) != "worker-show":
+                return res
+            doc = json.loads(res.stdout)
+            doc["result"]["handedOnTo"] = SUCCESSOR_DID
+            return exec_local.CommandResult(0, json.dumps(doc), "")
+
+        code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
+        self._assert_unconfirmed(code, rows, "orca_successor_not_listed")
+
+    def test_remote_dispatch_still_live_after_worker_stop_is_unconfirmed(self) -> None:
+        orca = self._open_remote()
+
+        def runner(argv, **kwargs):
+            if _verb(argv) == "worker-stop":
+                # The stop reports success, but the writer keeps running.
+                orca.calls.append(list(argv))
+                return _ok({"dispatchId": self.did, "stopped": True})
+            return orca(argv, **kwargs)
+
+        code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
+        self._assert_unconfirmed(code, rows, "worker_still_live")
+        # The task is still ended so nothing can re-dispatch it.
+        self.assertEqual(orca.tasks[TASK_ID], orca_remote.OPERATOR_STOP_TASK_STATUS)
+
+        orca.workers[self.did].update(workerState="stopped", dispatchStatus="failed", terminalState="released")
+        code, rows, err = self._release(orca)
+        self.assertEqual(code, 0, (rows, err))
+        self._assert_confirmed(rows)
+
+    def test_remote_worker_show_failure_after_worker_stop_is_unconfirmed(self) -> None:
+        orca = self._open_remote()
+
+        def runner(argv, **kwargs):
+            if _verb(argv) == "worker-show":
+                return exec_local.CommandResult(1, "", "unavailable")
+            return orca(argv, **kwargs)
+
+        code, rows, _ = self._invoke("stop", self.node, "--reason", "operator stop", runner=runner)
+        self._assert_unconfirmed(code, rows, "worker_status_unreadable")
+
 
 # Reuse the stop-verb fixtures without inheriting (and re-running) its tests.
 for _name in _BORROWED:
