@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import errno
 import fcntl
@@ -222,38 +222,76 @@ class Snapshot:
         self.env.update(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
         self.git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
                  "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks))
+        self.ranges = {task.head: self.check_ancestry(main, task) for task in tasks}
 
-    def git(self, *args, reason=None):
-        return command(["git", "-C", self.engine, *args], reason or f"git_{args[0]}_failed", env=self.env)
+    def git(self, *args, reason=None, data=None):
+        return command(["git", "-C", self.engine, *args], reason or f"git_{args[0]}_failed", env=self.env, data=data)
 
-    def diff(self, task):
+    def diff(self, base, head, reason="diff_compute_failed"):
         def runner(argv, *, cwd, env, timeout):
             result = subprocess.run(argv, cwd=cwd, env=self.env, timeout=timeout,
                                     stdin=subprocess.DEVNULL, capture_output=True)
             return result.returncode, result.stdout.decode("utf-8"), ""
 
-        digest, _, error = accept_fs.compute_diff_sha256(self.engine, task.base_sha, task.head, runner=runner)
-        require(not error, "diff_compute_failed")
+        digest, patch, error = accept_fs.compute_diff_sha256(self.engine, base, head, runner=runner)
+        require(not error, reason)
+        return digest, patch
+
+    def patch_id(self, patch):
+        output = self.git("patch-id", "--verbatim", data=patch.encode("utf-8"), reason=MERGE_BASE_MISMATCH)
+        fields = output.split()
+        require(len(fields) == 2 and fields[1] == "0" * 40, MERGE_BASE_MISMATCH)
+        return sha(fields[0], MERGE_BASE_MISMATCH)
+
+    def validate_task(self, repo, task):
+        merge_base, reviewed = self.ranges[task.head]
+        digest, patch = self.diff(merge_base, task.head)
+        carried = None
+        if merge_base != task.base_sha:
+            # The original digest still binds every receipt, verdict and ledger decision.
+            digest, original = self.diff(reviewed.base_sha, reviewed.head, MERGE_BASE_MISMATCH)
+            verdict_id, head_id = self.patch_id(original), self.patch_id(patch)
+            require(verdict_id == head_id, MERGE_BASE_MISMATCH)
+            carried = (f"carried_verdict_range={reviewed.base_sha}..{reviewed.head} head_range={merge_base}..{task.head} "
+                       f"verdict_patch_id_verbatim={verdict_id} head_patch_id_verbatim={head_id}")
+
         names = self.git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
-                         f"{task.base_sha}..{task.head}")
+                         f"{merge_base}..{task.head}")
         require(names.endswith("\0"), "missing_changed_files")
         for name in names[:-1].split("\0"):
             require(accept_paths.path_within_owned_files(name, task.allowed_files), "out_of_scope_file")
-        return digest
+        lines = coverage(repo, reviewed, digest)
+        if carried:
+            lines.append(carried)
+        return lines
 
-    def check_ancestry(self, main, tasks):
-        for task in tasks:
-            require(self.is_ancestor(task.base_sha, task.head), "task_base_not_ancestor")
-            require(not self.is_ancestor(task.head, main), "head_already_in_main")
-            require(self.is_ancestor(task.base_sha, main), BASE_NOT_IN_MAIN)
-            # The reviewed range must start at the same base Git uses to merge.
-            bases = self.git("merge-base", "--all", main, task.head, reason=MERGE_BASE_MISMATCH)
-            require(bases.splitlines() == [task.base_sha], MERGE_BASE_MISMATCH)
+    def check_ancestry(self, main, task):
+        require(self.is_ancestor(task.base_sha, task.head), "task_base_not_ancestor")
+        require(not self.is_ancestor(task.head, main), "head_already_in_main")
+        bases = self.git("merge-base", "--all", main, task.head, reason=MERGE_BASE_MISMATCH).splitlines()
+        require(len(bases) == 1, MERGE_BASE_MISMATCH)
+        merge_base = sha(bases[0], MERGE_BASE_MISMATCH)
+        reviewed = task
+        if merge_base != task.base_sha:
+            # Discover a candidate tip only. coverage rechecks all reports against it under the ledger lock.
+            verdict, _, error, _ = accept_policy.read_bound_review(task.engine_state_dir, task.verdicts[0], None)
+            require(not error and verdict["base"] == task.base_sha, MERGE_BASE_MISMATCH)
+            tip = sha(verdict["tip"], MERGE_BASE_MISMATCH)
+            if tip != task.head:
+                require(self.is_ancestor(tip, task.head, MERGE_BASE_MISMATCH)
+                        and self.is_ancestor(task.base_sha, tip, MERGE_BASE_MISMATCH), MERGE_BASE_MISMATCH)
+                reviewed = replace(task, head=tip)
+        require(self.is_ancestor(task.base_sha, main),
+                BASE_NOT_IN_MAIN if reviewed.head == task.head else MERGE_BASE_MISMATCH)
+        return merge_base, reviewed
 
-    def is_ancestor(self, base, head):
-        result = subprocess.run(["git", "-C", self.engine, "merge-base", "--is-ancestor", base, head],
-                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
-        require(result.returncode in (0, 1), "ancestry_unverified")
+    def is_ancestor(self, base, head, reason="ancestry_unverified"):
+        try:
+            result = subprocess.run(["git", "-C", self.engine, "merge-base", "--is-ancestor", base, head],
+                                    env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Refused(reason) from None
+        require(result.returncode in (0, 1), reason)
         return result.returncode == 0
 
     def trees(self, base, heads):
@@ -636,7 +674,11 @@ def wait_for(probe, deadline, interval, reason):
 
 
 def validate_tasks(repo, snapshot, tasks):
-    return [coverage(repo, task, snapshot.diff(task)) for task in tasks]
+    return [snapshot.validate_task(repo, task) for task in tasks]
+
+
+def carried_ranges(lines):
+    return [line for evidence in lines for line in evidence if line.startswith("carried_verdict_range=")]
 
 
 def binding_for(hosted, snapshot, main, tasks, lines):
@@ -661,7 +703,6 @@ def prepare(hosted, journal, engine, scratch, main, tasks):
             require(GateBinding.parse(journal.record).main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks)
-    snapshot.check_ancestry(basis, tasks)
     lines = validate_tasks(hosted.repo, snapshot, tasks)
     binding = binding_for(hosted, snapshot, basis, tasks, lines)
     if journal.record:
@@ -690,27 +731,28 @@ def check_only(journal, binding, hosted, tasks, lines, deadline, interval):
         check_gate(hosted, binding, run_id, deadline, interval)
     wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if phase == "commenting":
-        journal.verify_comment(lines[-1])
+        journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
     hosted.check_open(tasks)
     require(hosted.main_sha() == binding.main, "main_moved")
-    return "would_merge\n"
+    return "\n".join(["would_merge", *carried_ranges(lines), ""])
 
 
 def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, interval, lock_fds):
     task = tasks[-1]
+    decision = lines[-1] + carried_ranges(lines[:-1])
     journal.pin(binding)
     phase = journal.record["phase"]
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
             require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
-        return journal.complete(binding, run_id, lines[-1], journal.record["durations"])
+        return journal.complete(binding, run_id, decision, journal.record["durations"])
 
     run_id = journal.ensure_run(binding)
     check_gate(hosted, binding, run_id, deadline, interval)
     durations = wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if journal.record["phase"] != "commented":
-        journal.comment(lines[-1])
+        journal.comment(decision)
     # Review decisions and queued heads can change while the gate is running.
     hosted.check_open(tasks)
     require(validate_tasks(hosted.repo, snapshot, tasks) == lines, "evidence_mismatch")
@@ -723,7 +765,7 @@ def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, 
     env = dict(hosted.env, WORKRO_OPS_ENGINE=engine, WORKRO_OPS_REPO=hosted.repo)
     command([str(ROOT / "scripts/ops/merge-pr.sh"), str(task.pr), task.head, "--run", str(run_id),
              *binding.heads[:-1]], "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
-    return journal.complete(binding, run_id, lines[-1], durations)
+    return journal.complete(binding, run_id, decision, durations)
 
 
 @contextmanager
