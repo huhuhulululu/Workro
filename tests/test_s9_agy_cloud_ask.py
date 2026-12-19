@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +70,70 @@ _SAFE_TOOLS = (
 
 # Run argv[1] with /bin/bash as the leader of a new session (portable setsid; macOS has no setsid(1)).
 _DETACH_PY = "import os, sys; os.setsid(); os.execv('/bin/bash', ['/bin/bash', '-c', sys.argv[1]])"
+
+
+def _process_table() -> dict[int, tuple[int, int, str]] | None:
+    """Return {pid: (ppid, pgid, stat)} from ps (Linux and macOS), or None when ps is unusable."""
+    ps = shutil.which("ps") or "/bin/ps"
+    try:
+        proc = subprocess.run(
+            [ps, "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    table: dict[int, tuple[int, int, str]] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and all(p.isdigit() for p in parts[:3]):
+            table[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3])
+    return table or None
+
+
+def _launched_tree(table: dict[int, tuple[int, int, str]], roots: set[int], excluded_groups: set[int]) -> set[int]:
+    """Processes in the recorded terminal sessions' groups, their descendants, and those descendants' groups."""
+    groups = set(roots) - excluded_groups
+    members = {pid for pid, (_ppid, pgid, _stat) in table.items() if pgid in groups}
+    while True:
+        grown = {pid for pid, (ppid, _pgid, _stat) in table.items() if ppid in members}
+        groups |= {table[pid][1] for pid in members | grown} - excluded_groups
+        grown |= {pid for pid, (_ppid, pgid, _stat) in table.items() if pgid in groups}
+        if grown <= members:
+            return members
+        members |= grown
+
+
+def _signal_pid(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _stop_groups_without_ps(roots: set[int]) -> None:
+    """Fallback without ps: TERM the terminal sessions (the runner forwards it to agy's group), then KILL."""
+    for sig, grace in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 0.0)):
+        live = set()
+        for root in roots:
+            try:
+                os.killpg(root, sig)
+                live.add(root)
+            except OSError:
+                pass
+        deadline = time.monotonic() + grace
+        while live and time.monotonic() < deadline:
+            for root in list(live):
+                try:
+                    os.killpg(root, 0)
+                except OSError:
+                    live.discard(root)
+            time.sleep(0.05)
 
 _SYNTH_SK = "sk" + "-synthsecret1234567890abcd"
 _SYNTH_GH = "gh" + "p_" + ("a" * 30)
@@ -230,18 +295,49 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         self.cap_script.chmod(0o755)
 
     def tearDown(self) -> None:
-        # Stop any fake-terminal session still running (normally all have exited by now).
         try:
-            ids = self.launched_sessions.read_text(encoding="utf-8").split()
+            self._stop_launched_terminals()
+        finally:
+            super().tearDown()
+
+    def _stop_launched_terminals(self) -> None:
+        """Stop every process a fake terminal started (normally all have exited by now).
+
+        The headless runner starts agy in a session of its own, so killing the terminal
+        session alone would orphan agy and leave it writing into the fixture. Freeze the
+        whole tree first (SIGSTOP, repeated until no new process appears, so nothing can
+        fork or exit-and-forward in between), then SIGKILL it and wait until it is gone.
+        """
+        try:
+            raw_ids = self.launched_sessions.read_text(encoding="utf-8").split()
         except OSError:
-            ids = []
-        for raw in ids:
-            if raw.isdigit() and int(raw) > 1:
-                try:
-                    os.killpg(int(raw), signal.SIGKILL)
-                except OSError:
-                    pass
-        super().tearDown()
+            return
+        roots = {int(r) for r in raw_ids if r.isdigit() and int(r) > 1}
+        if not roots:
+            return
+        excluded = {os.getpid(), os.getppid(), 1}
+        excluded_groups = {os.getpgrp(), 0, 1}
+        frozen: set[int] = set()
+        for _ in range(100):
+            table = _process_table()
+            if table is None:
+                _stop_groups_without_ps(roots)
+                return
+            tree = _launched_tree(table, roots, excluded_groups) - excluded
+            new = sorted(tree - frozen)
+            if not new:
+                break
+            for pid in new:
+                _signal_pid(pid, signal.SIGSTOP)
+            frozen.update(new)
+        for pid in frozen:
+            _signal_pid(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            table = _process_table()
+            if table is None or not any(pid in table and "Z" not in table[pid][2] for pid in frozen):
+                break
+            time.sleep(0.05)
 
     def _write_fake_agy(self, body: str) -> None:
         fake_agy = self.fake_bin / "agy"
