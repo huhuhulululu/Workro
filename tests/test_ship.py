@@ -143,6 +143,8 @@ class ShipTest(unittest.TestCase):
             self.assertEqual(Path(cmd), ROOT / "scripts/ops/merge-pr.sh")
             self.assertEqual(kwargs["env"]["WORKRO_OPS_REPO"], REPO)
             self.assertEqual(kwargs["env"]["WORKRO_OPS_ENGINE"], str(self.engine))
+            if args[2] == "--pre-check-only":
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
             self.merges.append(args)
             self.calls.append("merge")
             self.interrupt("merge")

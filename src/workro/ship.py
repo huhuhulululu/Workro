@@ -34,6 +34,7 @@ from .model_lineage import infer_family_from_model
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MERGE_SCRIPT = ROOT / "scripts/ops/merge-pr.sh"
 WORKFLOW = ".github/workflows/merge-gate.yml"
 CONTEXT = "workro/ship"
 BASE_NOT_IN_MAIN = "task_base_not_in_main"
@@ -45,7 +46,19 @@ GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|war
 
 
 class Refused(Exception):
-    """A public, fixed reason suitable for a commit status."""
+    """A fixed reason for commit status and optional local diagnostics."""
+
+    def __init__(self, reason, *, detail=""):
+        super().__init__(reason)
+        self.detail = detail
+
+
+class CommandFailed(Refused):
+    """The subprocess returned a nonzero exit status."""
+
+    def __init__(self, reason, result):
+        super().__init__(reason)
+        self.result = result
 
 
 def require(condition, reason):
@@ -205,7 +218,8 @@ def command(argv, reason, *, env, data=None, timeout=90, pass_fds=()):
     try:
         result = subprocess.run(argv, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
                                 capture_output=True, timeout=timeout, pass_fds=pass_fds)
-        require(result.returncode == 0, reason)
+        if result.returncode != 0:
+            raise CommandFailed(reason, result)
         return result.stdout.decode("utf-8")
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         raise Refused(reason) from None
@@ -717,7 +731,26 @@ def check_gate(hosted, binding, run_id, deadline, interval):
     hosted.check_tree(run_id, binding.tree)
 
 
-def check_only(journal, binding, hosted, tasks, lines, deadline, interval):
+def merge_precheck(hosted, snapshot, binding, task):
+    # The snapshot's commits and trees may exist only in its temporary object store.
+    env = dict(hosted.env, WORKRO_OPS_ENGINE=snapshot.engine, WORKRO_OPS_REPO=hosted.repo,
+               GIT_OBJECT_DIRECTORY=snapshot.env["GIT_OBJECT_DIRECTORY"],
+               GIT_ALTERNATE_OBJECT_DIRECTORIES=snapshot.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"])
+    try:
+        command([str(MERGE_SCRIPT), str(task.pr), task.head, "--pre-check-only", binding.main],
+                "merge_precheck_unverified", env=env, timeout=600)
+    except CommandFailed as exc:
+        if exc.result.returncode == 9:
+            output = exc.result.stdout.decode("utf-8", errors="replace").removesuffix("\n")
+            if output == "unresolved_threads":
+                raise Refused(output) from None
+            reason, _, paths = output.partition(" ")
+            if reason == "denylist_hit" and (not paths or paths.isprintable()):
+                raise Refused(reason, detail=paths) from None
+        raise
+
+
+def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, interval):
     task = tasks[-1]
     phase = journal.phase()
     if phase in ("merging", "complete"):
@@ -732,22 +765,24 @@ def check_only(journal, binding, hosted, tasks, lines, deadline, interval):
     wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if phase == "commenting":
         journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
+    merge_precheck(hosted, snapshot, binding, task)
     hosted.check_open(tasks)
     require(hosted.main_sha() == binding.main, "main_moved")
     return "\n".join(["would_merge", *carried_ranges(lines), ""])
 
 
-def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, interval, lock_fds):
+def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, lock_fds):
     task = tasks[-1]
     decision = lines[-1] + carried_ranges(lines[:-1])
-    journal.pin(binding)
-    phase = journal.record["phase"]
+    phase = journal.phase()
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
             require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         return journal.complete(binding, run_id, decision, journal.record["durations"])
 
+    merge_precheck(hosted, snapshot, binding, task)
+    journal.pin(binding)
     run_id = journal.ensure_run(binding)
     check_gate(hosted, binding, run_id, deadline, interval)
     durations = wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
@@ -762,9 +797,21 @@ def operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline, 
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
     journal.save(phase="merging", durations=durations)
-    env = dict(hosted.env, WORKRO_OPS_ENGINE=engine, WORKRO_OPS_REPO=hosted.repo)
-    command([str(ROOT / "scripts/ops/merge-pr.sh"), str(task.pr), task.head, "--run", str(run_id),
-             *binding.heads[:-1]], "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
+    env = dict(hosted.env, WORKRO_OPS_ENGINE=snapshot.engine, WORKRO_OPS_REPO=hosted.repo)
+    try:
+        command([str(MERGE_SCRIPT), str(task.pr), task.head, "--run", str(run_id), *binding.heads[:-1]],
+                "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
+    except CommandFailed as exc:
+        # A signal can leave a merge child running. Retry only after a normal exit.
+        if exc.result.returncode < 0:
+            raise
+        try:
+            hosted.pull(task)
+        except (Refused, KeyError, TypeError, AttributeError):
+            pass
+        else:
+            journal.save(phase="commented")
+        raise
     return journal.complete(binding, run_id, decision, durations)
 
 
@@ -854,9 +901,9 @@ def main(argv=None):
                 with tempfile.TemporaryDirectory() as scratch:
                     snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
                     if args.check_only:
-                        mail = check_only(journal, binding, hosted, tasks, lines, deadline, args.poll_interval)
+                        mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
                     else:
-                        mail = operate(journal, binding, hosted, snapshot, engine, tasks, lines, deadline,
+                        mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
                                        args.poll_interval, lock_fds)
             except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
                 reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
@@ -870,7 +917,8 @@ def main(argv=None):
         print(mail, end="")
         return 0
     except Refused as exc:
-        print(f"workro-ship: {exc}", file=sys.stderr)
+        detail = f" {exc.detail}" if exc.detail else ""
+        print(f"workro-ship: {exc}{detail}", file=sys.stderr)
     except KeyboardInterrupt:
         print("workro-ship: ship_interrupted", file=sys.stderr)
         return 130
