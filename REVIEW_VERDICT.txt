@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 3965205d2285002a64bc74d9
+SHA: aec1a2c5369aeeea4ee2adc355b8f06f56089e2d
+Scope: c866429..aec1a2c (2 commits; src/workro accept, accept_policy, accept_remote, scheduler_graph, scheduler_runtime, ship plus tests).
+Findings (non-blocking):
+- High-risk acceptance now requires all three roles (blind_primary, blind_secondary, security), each from its own family and none from any writer family, including families from earlier writer rounds. The rule is enforced the same way in local accept, remote proof and ship coverage. A family that cannot be verified is rejected (fails closed).
+- missing_security_review on purpose skips the ledger reject and the remote decision write, so the same writer can finish its security leg. The final ledger lock check rejects the accept if any related review or writer event appears during verification.
+- replay_lineage now drops downstream review lineage on any release or reject of a writer that produced output, not only on review_rework. It also records the families of earlier rounds. For normal-risk work, an earlier round whose family is unknown now blocks acceptance (unknown_writer_family or duplicate_reviewer_family). This is stricter than before but fails closed.
+- _security_receipted counts a security verdict bound to the current head whether or not it passed. A rejecting security verdict therefore reports insufficient_high_risk_reviews rather than missing_security_review. That is acceptable.
+Checks: PYTHONPATH=src pytest on test_s1a_review_roles, test_high_risk_gates, test_accept_remote_guard, test_ship, test_scheduler, test_accept_policy, test_accept and test_workro_run gave 373 passed, 1 failed. The failure (test_unwritable_decision_path_gives_fixed_reason_and_voids_accept) also fails on base c866429: the tests run as root, so a read-only directory does not block the write. It is not caused by this change.
+Gaps: the full test suite was not run; the other changed test_s9_* and test_cli files were not run.
