@@ -522,6 +522,7 @@ class FakeClock:
 
 
 class TestReviewCoordinationClock(unittest.TestCase):
+    REVIEWERS = {"blind_primary": "anthropic", "blind_secondary": "google", "security": "xai"}
     BUDGET = 12 * 60
 
     def setUp(self):
@@ -555,6 +556,8 @@ class TestReviewCoordinationClock(unittest.TestCase):
             if review.endswith("blind_secondary"):
                 self.assertTrue(primary_done.wait(10))
                 self.clock.now += 600  # the secondary returns ten minutes after the primary
+            if review.endswith("security"):
+                self.clock.now += 60
             path = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(verdict("approve")), encoding="utf-8")
@@ -562,7 +565,7 @@ class TestReviewCoordinationClock(unittest.TestCase):
                           {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0,
                            "report_path": os.path.relpath(path, sd)}):
                 history.append({**event, "node": review, "node_type": "review", "attempt": 1, "fence": 1,
-                                "timestamp": 1700000010.0})
+                                "timestamp": 1700000010.0, "family": self.REVIEWERS[_handover["review_role"]]})
             verdict_times[review] = self.clock.now
             if review.endswith("blind_primary"):
                 primary_done.set()
@@ -572,9 +575,10 @@ class TestReviewCoordinationClock(unittest.TestCase):
             history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
             writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
             allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s")
-        self.assertEqual((len(passed), rejected), (2, []))
-        first, joined = verdict_times["rev-blind_primary"], verdict_times["rev-blind_secondary"]
-        self.assertEqual(joined - first, 600)
+        self.assertEqual((len(passed), rejected), (3, []))
+        first, second, joined = (verdict_times[f"rev-{role}"] for role in ("blind_primary", "blind_secondary", "security"))
+        self.assertEqual(second - first, 600)
+        self.assertEqual(joined - second, 60)
         persisted = accept.load_review_state(self.state_path)
         self.assertEqual(persisted["started"], joined)
         self.assertNotIn("reviewing", persisted)
@@ -599,7 +603,7 @@ class TestReviewCoordinationClock(unittest.TestCase):
                           {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0,
                            "report_path": os.path.relpath(path, sd)}):
                 history.append({**event, "node": review, "node_type": "review", "attempt": 1, "fence": 1,
-                                "timestamp": 1700000010.0})
+                                "timestamp": 1700000010.0, "family": self.REVIEWERS[_handover["review_role"]]})
 
         state = {"reviewing": True}
         passed, rejected = accept.review_revision(
@@ -613,7 +617,7 @@ class TestReviewCoordinationClock(unittest.TestCase):
         self.assertNotIn("started", persisted)
         self.assertIsNone(accept.resume_review(persisted, self.BUDGET))
 
-        # After the malformed slot is retried and both required slots return valid verdicts, the clock starts.
+        # After the malformed slot is retried and all required slots have verdicts, the clock starts.
         self.clock.now += 600
         state["reviewing"] = True
         passed, rejected = accept.review_revision(
@@ -621,7 +625,7 @@ class TestReviewCoordinationClock(unittest.TestCase):
             writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
             allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s",
             now=1700000610.0)
-        self.assertEqual((len(passed), rejected), (2, []))
+        self.assertEqual((len(passed), rejected), (3, []))
         joined_state = accept.load_review_state(self.state_path)
         self.assertEqual(joined_state["started"], self.clock.now)
         self.assertEqual(accept.review_time_remaining(accept.resume_review(joined_state, self.BUDGET)), self.BUDGET)
