@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 2fad6c085d73f7bf78e56ab7
+SHA: d5af7b90338e2b5afbba4f4c2a71e4598e564762
+Scope: d5af7b9 vs base 95b19d3 (scripts/vm/keyless_entry.py, tests/test_s9_vm_writer_e2e.py).
+- _read_writer_key refuses keys containing '/' with vm_writer_key_has_slash, wipes the buffer before raising; the reason string does not echo key material.
+- Both callers (main acquire/run pre-check and _run_writer_mode) catch ValueError and refuse before any provider call or lease; run now pre-checks the key in main as acquire already did.
+- Non-slash invalid keys still return None -> vm_writer_key_invalid; valid >=48-byte keys still accepted. Tests cover start/middle/end slash, raw/LF, acquire/run verbs, and writer mode.
+Nit: widening except to (OSError, ValueError) also turns any ValueError from the open/read path into vm_writer_key_invalid; this fails closed, so it is acceptable.
+Nit: for run, a bad key is now reported before invalid_writer_args (ordering change); no existing test depends on the old order.
+Checks: PYTHONPATH=src pytest test_s9_vm_writer_e2e, test_keyless_entry, test_s9_vm_writer_cmd, test_s9_vm_keyscan, test_s9_vm_lease_runtime, test_vm_adapter -> 216 passed, 5 failed. The same 5 (test_f5_release_keyboard_interrupt..., 4 subtests of test_11_f1_job_wait...) also fail at base 95b19d3, so they predate this change.
