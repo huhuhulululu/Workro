@@ -43,6 +43,7 @@ from .lane_contract import (
 )
 from .policy import read_config_object, resolve_config_dir
 from .schema import unique_object
+from .vm_writer_cmd import load_vm_writer_config
 
 DEFAULT_LONG_RUNNING_RULES = MappingProxyType({
     "min_minutes": 15,
@@ -396,7 +397,7 @@ def _wait_process_group_exit(pgid, deadline, argv, timeout):
 def _run_proc_capped(
     argv, timeout, env, max_stdout_bytes, *,
     capture_stderr=False, max_stderr_bytes=65536, on_spawn=None,
-    graceful_kill_s=0.5, escalate_sig=None, cwd=None,
+    graceful_kill_s=0.5, escalate_sig=None, cwd=None, write_stdin=None,
 ):
     """Run argv in its own process group/session with monotonic timeout, capped output, and full group reap."""
     deadline = time.monotonic() + max(0.0, float(timeout))
@@ -409,7 +410,7 @@ def _run_proc_capped(
     )
     try:
         proc = subprocess.Popen(
-            list(argv), shell=False, stdin=subprocess.DEVNULL,
+            list(argv), shell=False, stdin=subprocess.PIPE if write_stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=stderr_target, env=env,
             cwd=cwd, start_new_session=use_new_session,
         )
@@ -423,6 +424,10 @@ def _run_proc_capped(
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
             active_fds = 1
+            if proc.stdin is not None:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
+                active_fds += 1
             if capture_stderr and proc.stderr is not None:
                 sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
                 active_fds += 1
@@ -435,12 +440,16 @@ def _run_proc_capped(
                     raise subprocess.TimeoutExpired(argv, timeout)
                 for key, _ in events:
                     fd = key.fileobj.fileno()
-                    if key.data == "stdout":
+                    if key.data == "stdin":
+                        if write_stdin(fd):
+                            sel.unregister(key.fileobj)
+                            key.fileobj.close()
+                            active_fds -= 1
+                    elif key.data == "stdout":
                         data = os.read(fd, min(4096, max_stdout_bytes - out_total + 1))
                         if not data:
                             active_fds -= 1
-                            if capture_stderr:
-                                sel.unregister(key.fileobj)
+                            sel.unregister(key.fileobj)
                             continue
                         out_total += len(data)
                         if out_total > max_stdout_bytes:
@@ -475,6 +484,8 @@ def _run_proc_capped(
     finally:
         if on_spawn is not None:
             on_spawn(None)
+        if proc.stdin is not None:
+            proc.stdin.close()
         proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
@@ -642,6 +653,7 @@ class VMLeaseAdapter:
         self._env_is_implicit = env is None
         src_env = os.environ if env is None else env
         self._legacy_ssh_key_present = _has_forbidden_legacy_key_env(src_env)
+        self.config_dir = resolve_config_dir(config_dir=config_dir, env=env).absolute()
         self.entry, self.provider_cmd = load_lease_config(config_dir=config_dir, env=env)
         self.timeout = 30.0 if timeout is None else float(timeout)
         self.acquire_timeout = DEFAULT_ACQUIRE_TIMEOUT_S if timeout is None else min(float(timeout), MAX_ACQUIRE_TIMEOUT_S)
@@ -661,12 +673,17 @@ class VMLeaseAdapter:
             _validate_entry(self.provider_cmd)
         return entry
 
+    def _entry_env(self, args):
+        if "--vm-writer" in args:
+            return {**self._child_env, "WORKRO_CONFIG_DIR": str(self.config_dir)}
+        return self._child_env
+
     def _exec(self, cmd, args, *, timeout=None):
         eff_timeout = self.timeout if timeout is None else float(timeout)
         if not _valid_timeout(eff_timeout):
             raise ValueError("timeout must be a finite number in (0, 3600]")
         argv = [self._validated_entry(), cmd] + _validate_args(args)
-        rc, raw = _run_capped(argv, eff_timeout, self._child_env, self.max_output_bytes)
+        rc, raw = _run_capped(argv, eff_timeout, self._entry_env(args), self.max_output_bytes)
         return rc, (None if raw is None else _parse_output(raw))
 
     def acquire(self, args=(), *, timeout=None):
@@ -701,7 +718,7 @@ class VMLeaseAdapter:
         run_args = _prepare_run_args(args, suite_timeout)
         outer_timeout = min(MAX_TIMEOUT_S, float(suite_timeout) + float(run_overhead_s))
         argv = [self._validated_entry(), "run", lease.handle] + run_args
-        rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, self._child_env, max_output_bytes)
+        rc, raw, fail_reason = _run_capped_detail(argv, outer_timeout, self._entry_env(run_args), max_output_bytes)
         doc = None if raw is None else _parse_run_output(raw)
         return _map_run_result(rc, doc, fail_reason=fail_reason)
 
@@ -1463,8 +1480,15 @@ def _precheck_commit_in_repo(
 
 
 def _stage_base_repo(
-    stage: str, home: str, base_repo: str, base_sha: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str
+    stage: str, home: str, base_repo: str, base_sha: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str,
+    *, preserve_bytes: bool = False,
 ) -> Optional[str]:
+    if preserve_bytes:
+        # Match the VM's index from the initial checkout through git apply, even
+        # if the base or the returned patch contains its own .gitattributes.
+        info = Path(stage, ".git", "info")
+        info.mkdir(parents=True)
+        (info / "attributes").write_text("* !diff !text !eol !crlf !ident !filter !working-tree-encoding\n", encoding="ascii")
     for cmd in (
         [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "-q", stage],
         [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
@@ -1600,6 +1624,18 @@ def precheck_vm_patch(
         )
 
 
+def _prepare_writer_stage(directory: str, repo: str, base: str, timeout: float, git_cmd: str) -> Optional[str]:
+    """Keep the stage alive in the parent so timeout cleanup also covers a killed entry."""
+    home = os.path.join(directory, "home")
+    stage = os.path.join(directory, "stage")
+    os.mkdir(home, 0o700)
+    os.mkdir(stage, 0o700)
+    deadline = time.monotonic() + timeout
+    error = _stage_base_repo(stage, home, repo, base, _isolated_git_env(home),
+                             lambda: max(0.05, deadline - time.monotonic()), git_cmd, preserve_bytes=True)
+    return None if error else stage
+
+
 def export_and_push_vm_commit(
     *,
     base_repo: Union[str, Path],
@@ -1615,10 +1651,12 @@ def export_and_push_vm_commit(
     push_credential=None,
     credential_repo_roots: Sequence[str] = (),
     patch_b64: Optional[str] = None,
+    scanned_tree: Optional[Tuple[str, str]] = None,
 ) -> VMDeliveryResult:
     """Export a VM commit (from git bundle or patch), run precheck, and push to branch_out.
 
-    Exactly one of bundle_path, patch_text or patch_b64 is accepted. patch_b64 is the
+    A gateway run supplies only its private stage and scanned Git tree ID. Other
+    callers supply exactly one of bundle_path, patch_text or patch_b64. patch_b64 is the
     base64 of the exact bytes git produced; it is decoded strictly (invalid base64 is a
     patch error) and the bytes are applied without any text decoding.
     """
@@ -1635,7 +1673,12 @@ def export_and_push_vm_commit(
     base_path = os.fspath(base_repo)
     if not os.path.isdir(base_path):
         return VMDeliveryResult(False, branch_out, reason="invalid_base_repo")
-    if patch_b64 is None:
+    if scanned_tree is not None:
+        if any(value is not None for value in (bundle_path, patch_text, patch_b64)):
+            return VMDeliveryResult(False, branch_out, reason="ambiguous_vm_export_artifact")
+        if not vm_accept_sha(scanned_tree[1]):
+            return VMDeliveryResult(False, branch_out, reason="vm_writer_scan_unconfirmed")
+    elif patch_b64 is None:
         if (bundle_path is None) == (patch_text is None):
             return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
         patch_in: Union[str, bytes, None] = patch_text
@@ -1657,16 +1700,17 @@ def export_and_push_vm_commit(
     try:
         with tempfile.TemporaryDirectory(prefix="workro-vm-deliver-") as tmp:
             home = os.path.join(tmp, "home")
-            stage = os.path.join(tmp, "stage")
+            stage = scanned_tree[0] if scanned_tree else os.path.join(tmp, "stage")
             os.makedirs(home, mode=0o700)
-            os.makedirs(stage, mode=0o700)
+            if scanned_tree is None:
+                os.makedirs(stage, mode=0o700)
             env = _isolated_git_env(home)
             push_env, cred_args = env, []
             if push_credential is not None:
                 from . import accept
 
                 cred, cred_err = accept.parse_push_credential(
-                    push_credential, forbidden_roots=(base_path, tmp, *credential_repo_roots), push_url=push_url,
+                    push_credential, forbidden_roots=(base_path, tmp, stage, *credential_repo_roots), push_url=push_url,
                 )
                 if cred_err or cred is None:
                     return VMDeliveryResult(False, branch_out, reason=cred_err or "invalid_push_credential")
@@ -1676,10 +1720,24 @@ def export_and_push_vm_commit(
                 push_env = {**env, **cred_env, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": tmp}
                 cred_args = ["-c", f"credential.https://{cred.host}.helper=",
                              "-c", f"credential.https://{cred.host}.helper={cred.helper}"]
-            if _stage_base_repo(stage, home, base_path, base_sha, env, _rem, git_cmd):
+            if scanned_tree is None and _stage_base_repo(stage, home, base_path, base_sha, env, _rem, git_cmd):
                 return VMDeliveryResult(False, branch_out, reason="base_fetch_failed")
 
-            if bundle_path is not None:
+            if scanned_tree is not None:
+                # Reject a stale scan result, then commit that immutable tree directly.
+                rc, tree, _, err = _run_git(
+                    [git_cmd, "-C", stage, "write-tree"], cwd=home, env=env, timeout=_rem(),
+                )
+                if err or rc != 0 or tree != (scanned_tree[1] + "\n").encode("ascii"):
+                    return VMDeliveryResult(False, branch_out, reason="vm_writer_scan_unconfirmed")
+                rc, rev, _, err = _run_git(
+                    [git_cmd, "-C", stage, "commit-tree", scanned_tree[1], "-p", base_sha, "-m", commit_message],
+                    cwd=home, env=env, timeout=_rem(),
+                )
+                head_sha = vm_accept_sha((rev or b"").decode("ascii", "replace").strip())
+                if err or rc != 0 or not head_sha:
+                    return VMDeliveryResult(False, branch_out, reason="invalid_exported_commit")
+            elif bundle_path is not None:
                 bpath = os.fspath(bundle_path)
                 try:
                     bst = os.lstat(bpath)
@@ -1915,6 +1973,7 @@ class VMWriterAdapter:
         push_url: str,
         fence: int = 1,
         extra_run_args: Sequence[str] = (),
+        writer_spec: Optional[str] = None,
         bundle_path: Optional[Union[str, Path]] = None,
         patch_text: Optional[str] = None,
         owned_files: Optional[Sequence[str]] = None,
@@ -1941,7 +2000,10 @@ class VMWriterAdapter:
 
         lease_res: Optional[LeaseResult] = None
         contract_lease: Optional[Lease] = None
+        stage_dir = None
+        stage = None
         released = False
+        kind = task.get("type") if isinstance(task, Mapping) else None
 
         def _make_res(status: str, reason: str, **kw: Any) -> VMWriterResult:
             return VMWriterResult(
@@ -2010,6 +2072,12 @@ class VMWriterAdapter:
 
             common_args = ["--task-id", vm_task_id, "--max-turns", str(self.turn_budget)]
             acquire_args = list(common_args)
+            if kind != "review":
+                try:
+                    load_vm_writer_config(self.lease_adapter.config_dir, self.lease_adapter._child_env.get("PROVIDER_REPO"))
+                except ValueError as exc:
+                    return _make_res("refused", str(exc), fallthrough=True)
+                acquire_args.append("--vm-writer")
             if max_runtime_s is not None:
                 acquire_args.extend(["--max-runtime-s", str(max_runtime_s)])
             if provider is not None:
@@ -2041,10 +2109,26 @@ class VMWriterAdapter:
                 _release_lease_bounded()
                 return _make_res("rejected", reason)
 
+            run_args = common_args + list(extra_run_args)
+            if kind == "implement":
+                if not writer_spec or bundle_path is not None or patch_text is not None:
+                    _release_lease_bounded()
+                    return _make_res("failed", "invalid_writer_args")
+                stage_dir = tempfile.TemporaryDirectory(prefix="workro-vm-writer-")
+                stage = _prepare_writer_stage(os.path.realpath(stage_dir.name), os.fspath(base_repo),
+                                              attempt.base_sha, min(60.0, rem), git_cmd)
+                if stage is None:
+                    _release_lease_bounded()
+                    return _make_res("failed", "base_fetch_failed")
+                run_args.extend(["--vm-writer", "--writer-spec", writer_spec, "--writer-stage", stage])
+                rem = attempt.deadline - float(now_fn())
+                if rem < MIN_SUITE_TIMEOUT_S:
+                    _release_lease_bounded()
+                    return _make_res("timeout", "deadline_exceeded", fallthrough=True)
             eff_suite_timeout = min(MAX_SUITE_TIMEOUT_S, int(math.floor(rem)))
             eff_overhead = max(0.0, min(DEFAULT_RUN_OVERHEAD_S, rem - float(eff_suite_timeout)))
             run_res = self.lease_adapter.run(
-                lease_res, list(common_args) + list(extra_run_args),
+                lease_res, run_args,
                 suite_timeout=eff_suite_timeout, run_overhead_s=eff_overhead,
             )
             if run_res.raw_rc == 5:
@@ -2059,17 +2143,28 @@ class VMWriterAdapter:
             if self.breaker is not None:
                 self.breaker.record_provider_rc(0, now=int(now_fn()))
 
-            if isinstance(task, Mapping) and task.get("type") == "review":
+            if kind == "review":
                 _release_lease_bounded()
                 return _make_res("reviewed", "ok", review_output=run_res.stdout)
-            out_bundle, out_patch = _extract_vm_artifact_from_stdout(run_res.stdout)
-            out_patch_b64, out_malformed = _extract_vm_patch_b64_from_stdout(run_res.stdout)
-            if out_malformed:
-                _release_lease_bounded()
-                return _make_res("failed", "malformed_run_output")
-            if on_submit is not None and out_bundle is not None:
-                _release_lease_bounded()
-                return _make_res("failed", "vm_bundle_path_forbidden")
+            scanned_tree = None
+            out_bundle = out_patch = out_patch_b64 = None
+            if kind == "implement":
+                proof = _decode_json_object(run_res.stdout.encode("utf-8"))
+                if (not proof or set(proof) != {"scanned_tree"} or not vm_accept_sha(proof["scanned_tree"])
+                        or run_res.stderr or run_res.truncated or run_res.invalid_utf8
+                        or run_res.raw_rc not in (None, 0) or run_res.signal is not None):
+                    _release_lease_bounded()
+                    return _make_res("failed", "vm_writer_scan_unconfirmed")
+                scanned_tree = (stage, proof["scanned_tree"])
+            else:
+                out_bundle, out_patch = _extract_vm_artifact_from_stdout(run_res.stdout)
+                out_patch_b64, out_malformed = _extract_vm_patch_b64_from_stdout(run_res.stdout)
+                if out_malformed:
+                    _release_lease_bounded()
+                    return _make_res("failed", "malformed_run_output")
+                if on_submit is not None and out_bundle is not None:
+                    _release_lease_bounded()
+                    return _make_res("failed", "vm_bundle_path_forbidden")
             rem = attempt.deadline - float(now_fn())
             if rem <= 0:
                 _release_lease_bounded()
@@ -2083,6 +2178,7 @@ class VMWriterAdapter:
                 push_credential=push_credential, credential_repo_roots=credential_repo_roots,
                 # Explicit caller artifacts keep precedence over the writer's stdout object.
                 patch_b64=(out_patch_b64 if bundle_path is None and patch_text is None else None),
+                scanned_tree=scanned_tree,
             )
             finished_at = float(now_fn())
             if finished_at > attempt.deadline:
@@ -2116,3 +2212,5 @@ class VMWriterAdapter:
             _release_lease_bounded()
             if install_sigterm and prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
+            if stage_dir is not None:
+                stage_dir.cleanup()

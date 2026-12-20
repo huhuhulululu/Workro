@@ -122,6 +122,25 @@ esac
                     vm_adapter.prepare_vm_accept(tmp, repo, sha, ["true"])
 
 
+def _synthetic_writer_value():
+    return bytes(65 + (i * 7) % 26 for i in range(37))
+
+
+def _write_writer_config(config_dir: Path, *, prefix="0123456789abcdef") -> Path:
+    directory = Path(os.path.realpath(config_dir)) / "private"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    key = directory / "value"
+    key.write_bytes(_synthetic_writer_value() + b"\n")
+    key.chmod(0o600)
+    model = "synthetic-model"
+    key.with_suffix(".models").write_text(model + "\n", encoding="utf-8")
+    (config_dir / "vm-writer.json").write_text(json.dumps({
+        "key_file": str(key), "gateway_base_url": "https://[::1]/test", "model": model,
+        "claude_sha256_prefix": prefix, "claude_version": "fixture version 1",
+    }), encoding="utf-8")
+    return key
+
+
 def _write_fake_entry(root: Path, responses, name: str = "fake-lease-entry", dump_env: bool = False):
     """Write a small executable POSIX sh fake lease entry and operator config."""
     state_dir = root / f"{name}-state"
@@ -1345,6 +1364,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
 
         with config_test_dir() as tmp:
             cfg_dir, _, _ = _write_fake_entry(Path(tmp), [])
+            _write_writer_config(cfg_dir)
             writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
             for image, deadline, expected_timeout in ((None, 300.0, 90.0), ("template:base", 145.0, 45.0)):
                 with self.subTest(image=image), patch.object(vm_adapter, "_run_capped", return_value=(2, b'{"status":"denied"}')) as run:
@@ -1397,6 +1417,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 (0, json.dumps({"status": "leased", "handle": "fixture"})),
                 (0, json.dumps({"status": "released"})),
             ])
+            _write_writer_config(cfg)
             writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg))
             outcome = writer.execute(vm_adapter.Attempt("grok-vm", "task", 1, "a" * 40, 200, 100),
                 task={"type": "implement"}, branch_out="workro/task", base_repo=root, push_url=str(root),
@@ -1531,6 +1552,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
             cfg_dir, _, state_dir = _write_fake_entry(root, [
                 (0, json.dumps({"status": "leased", "handle": "h-never"})),
             ])
+            _write_writer_config(cfg_dir)
             writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
             attempt = Attempt("instabox-vm", "task-heavy", 1, base_sha, 200.0, 100.0, "tok-1")
             res = writer.execute(
@@ -1585,6 +1607,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"patch": patch_text})})),
                 (0, json.dumps({"status": "released"})),
             ])
+            _write_writer_config(cfg_dir)
             writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir), tier="M")
             self.assertEqual(writer.turn_budget, 40)
             attempt = Attempt("instabox-vm", "task-m", 1, base_sha, 200.0, 100.0, "tok-m")
@@ -1671,6 +1694,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
             cfg_dir.mkdir()
             (cfg_dir / "config.json").write_text(json.dumps({"vm_lease_entry": str(entry)}), encoding="utf-8")
 
+            _write_writer_config(cfg_dir)
             writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
             task_doc = {"task_text": "Update greet", "verify_commands": []}
             a1 = Attempt("instabox-vm", "task-dup", 1, base_sha, 200.0, 100.0, "tok-1")
@@ -1716,6 +1740,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"bundle_path": str(bundle_path)})})),
                 (0, json.dumps({"status": "released"})),
             ])
+            _write_writer_config(cfg_dir)
             writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
             attempt = Attempt("instabox-vm", "task-deliv", 1, base_sha, 200.0, 100.0, "tok-deliv")
             branch_out = "workro/task-deliv-a1-f1"
@@ -1751,6 +1776,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": json.dumps({"bundle_path": str(bundle_path)})})),
                 (0, json.dumps({"status": "released"})),
             ], name="prot-entry")
+            _write_writer_config(cfg_dir2)
             writer2 = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir2))
             attempt2 = Attempt("instabox-vm", "task-prot", 1, base_sha, 200.0, 100.0, "tok-prot")
             res_prot = writer2.execute(
@@ -1866,6 +1892,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
             cfg_dir, _, state_dir = _write_fake_entry(root, [
                 (0, json.dumps({"status": "leased", "handle": "h-bad"})),
             ])
+            _write_writer_config(cfg_dir)
             writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
             bad_attempt = Attempt("instabox-vm", "task-1", 0, base_sha, 200.0, 100.0, "tok-bad")
             r_bad = writer.execute(
@@ -1944,6 +1971,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
             sender = threading.Thread(target=_send_sigterm_when_ready, daemon=True)
             sender.start()
             try:
+                _write_writer_config(sig_cfg)
                 sig_writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=sig_cfg))
                 sig_attempt = Attempt("instabox-vm", "task-sig", 1, base_sha, time.time() + 60.0, time.time(), "tok-sig")
                 r_sig = sig_writer.execute(
@@ -1981,6 +2009,7 @@ class VMWriterLaneRequirementsTests(unittest.TestCase):
                 (0, "", "hang"),
                 (0, json.dumps({"status": "released"})),
             ], name="tight-dl-entry")
+            _write_writer_config(to_cfg)
             to_writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=to_cfg))
             t0 = time.time()
             to_attempt = Attempt("instabox-vm", "task-tight", 1, base_sha, t0 + 1.6, t0, "tok-tight")
@@ -2050,6 +2079,7 @@ class VMWriterPatchB64Tests(unittest.TestCase):
             (0, json.dumps({"status": "exited", "exit_code": 0, "stdout": stdout})),
             (0, json.dumps({"status": "released"})),
         ], name=name)
+        _write_writer_config(cfg_dir)
         writer = vm_adapter.VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir))
         attempt = Attempt("instabox-vm", f"task-{name}", 1, base_sha, 200.0, 100.0, f"tok-{name}")
         res = writer.execute(

@@ -20,8 +20,8 @@ accepted key occurs in the repr, str or audit text of a result, those render
 as :data:`WITHHELD_RENDERING` instead, shorter than any accepted key.
 
 Every path (key file and targets) is resolved one component at a time from
-directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
-skipped, never traversed, and a step that cannot be checked is an error.
+directory descriptors with ``O_NOFOLLOW``. Symlinks are never traversed. The
+target bytes of a leaf symlink are checked with readlink.
 Directory trees are walked the same way, each child opened relative to its
 parent's descriptor. Where the platform offers ``O_PATH`` the intermediate
 components are opened for search only, so a directory that permits search
@@ -30,10 +30,13 @@ but not listing can still be passed through.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Iterable
 import enum
 import json
 import os
+import re
 import stat
 from typing import List, Optional, Tuple, Union
 
@@ -391,7 +394,8 @@ class _Resolved:
     """Outcome of a no-follow path resolution.
 
     ``fd`` is owned by the caller: for ``dir`` it is the directory itself, for
-    ``leaf`` it is the parent directory holding ``name``; ``symlink`` has none.
+    ``leaf`` and leaf symlinks it is the parent directory holding ``name``.
+    An intermediate symlink stops resolution and has no descriptor.
     """
 
     __slots__ = ("kind", "fd", "name", "st", "had_dir_suffix")
@@ -429,7 +433,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
     Every directory component is opened relative to its parent's descriptor
     with ``O_NOFOLLOW | O_DIRECTORY``, so no symlink anywhere in the path is
     ever traversed. A symlink component stops resolution and is reported as
-    ``symlink`` (the caller skips it). Every ``..`` step is checked against the
+    ``symlink``. Every ``..`` step is checked against the
     directory it leaves: the lookup of ``..`` must succeed there and must land
     on the parent already held open, otherwise the result is an error. Any
     component that cannot be checked is an error, never dropped.
@@ -500,10 +504,8 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
             except (OSError, ValueError):
                 return None, "walk_error"
             if stat.S_ISLNK(leaf_st.st_mode):
-                return (
-                    _Resolved(_KIND_SYMLINK, None, part, leaf_st, had_dir_suffix),
-                    None,
-                )
+                parent_fd, _ = stack.pop()
+                return _Resolved(_KIND_SYMLINK, parent_fd, part, leaf_st, had_dir_suffix), None
             if stat.S_ISDIR(leaf_st.st_mode):
                 try:
                     child_fd = _open_dir_nofollow(part, dir_fd=top_fd)
@@ -647,13 +649,316 @@ def _load_key_bytes(
     return _read_key_fd(fd)
 
 
-def _name_contains_key(name: str, key_bytes: bytearray) -> bool:
-    return key_bytes in os.fsencode(name)
+_WINDOW_BYTES: int = MIN_KEY_BYTES
+_ANCHOR_BYTES: int = _WINDOW_BYTES // 2
+_DIRECT_WINDOW_KEY_LIMIT: int = 512
+_ASCII_WS: bytes = b" \t\r\n"
+_MIN_HEX_RUN: int = _WINDOW_BYTES * 2
+_MIN_B64_RUN: int = (_WINDOW_BYTES * 4 + 2) // 3
+_HEX_RUN_RE = re.compile(rb"[0-9A-Fa-f]{48,}")
+_B64_STD_RUN_RE = re.compile(rb"[A-Za-z0-9+/]{32,}")
+_B64_URL_RUN_RE = re.compile(rb"[A-Za-z0-9\-_]{32,}")
+
+
+class _KeyStream:
+    """Chunk-streaming matcher keeping independent raw and whitespace-stripped tails."""
+
+    __slots__ = ("_matcher", "_raw_tail", "_nows_tail", "_hit")
+
+    def __init__(self, matcher: _KeyMatcher) -> None:
+        self._matcher = matcher
+        self._raw_tail: bytes = b""
+        self._nows_tail: bytes = b""
+        self._hit: bool = False
+
+    @property
+    def hit(self) -> bool:
+        return self._hit
+
+    def feed(self, chunk: bytes) -> bool:
+        if self._matcher._closed:
+            raise KeyScanError(ErrorClass.INTERNAL_ERROR)
+        if not chunk or self._hit:
+            return self._hit
+        ov = self._matcher.overlap_len
+        raw_buf = self._raw_tail + chunk
+        if self._matcher._matches_raw_only(raw_buf):
+            self._hit = True
+            self._raw_tail = b""
+            self._nows_tail = b""
+            return True
+        self._raw_tail = raw_buf[-ov:] if ov > 0 else b""
+        nows_chunk = chunk.translate(None, _ASCII_WS)
+        if nows_chunk:
+            nows_buf = self._nows_tail + nows_chunk
+            if nows_buf == raw_buf:
+                matched = self._matcher._has_decoded_run(nows_buf)
+            else:
+                matched = self._matcher._matches_raw_only(nows_buf) or self._matcher._has_decoded_run(nows_buf)
+            if matched:
+                self._hit = True
+                self._raw_tail = b""
+                self._nows_tail = b""
+                return True
+            self._nows_tail = nows_buf[-ov:] if ov > 0 else b""
+        return False
+
+
+class _KeyMatcher:
+    """Ephemeral deterministic variant matcher over raw and whitespace-stripped streams.
+
+    Matches exact bytes, any contiguous 24-byte-or-longer key window in raw,
+    reversed, hex (lower/upper, wrapped or whitespace-separated), and standard
+    or URL-safe base64 at all 3 alignments (padded, unpadded, or wrapped), plus
+    UTF-16LE / UTF-16BE encodings. Holds no persistent state, never prints,
+    logs or hashes the key or any variant, and wipes all pattern buffers on
+    close().
+    """
+
+    __slots__ = (
+        "_raw_windows",
+        "_rev_windows",
+        "_extra_patterns",
+        "_max_len",
+        "_large_key",
+        "_large_offsets",
+        "_large_rev",
+        "_large_rev_offsets",
+        "_closed",
+    )
+
+    def __init__(self, key_bytes: Union[bytes, bytearray]) -> None:
+        self._raw_windows: List[bytearray] = []
+        self._rev_windows: List[bytearray] = []
+        self._extra_patterns: List[bytearray] = []
+        self._max_len: int = 0
+        self._large_key: Optional[bytearray] = None
+        self._large_offsets: List[int] = []
+        self._large_rev: Optional[bytearray] = None
+        self._large_rev_offsets: List[int] = []
+        self._closed: bool = False
+        if not key_bytes:
+            return
+        try:
+            self._build(key_bytes)
+        except BaseException:
+            self.close()
+            raise
+
+    def _add_unique(self, target: List[bytearray], buf: bytearray) -> None:
+        if not buf:
+            return
+        for existing in target:
+            if existing == buf:
+                _wipe(buf)
+                return
+        target.append(buf)
+        if len(buf) > self._max_len:
+            self._max_len = len(buf)
+
+    def _build(self, key_bytes: Union[bytes, bytearray]) -> None:
+        n = len(key_bytes)
+        rev = bytearray(key_bytes)
+        rev.reverse()
+        try:
+            if n < _WINDOW_BYTES:
+                self._add_unique(self._raw_windows, bytearray(key_bytes))
+                self._add_unique(self._rev_windows, bytearray(rev))
+            elif n <= _DIRECT_WINDOW_KEY_LIMIT:
+                for start in range(n - _WINDOW_BYTES + 1):
+                    self._add_unique(self._raw_windows, bytearray(key_bytes[start : start + _WINDOW_BYTES]))
+                    self._add_unique(self._rev_windows, bytearray(rev[start : start + _WINDOW_BYTES]))
+            else:
+                self._large_key = bytearray(key_bytes)
+                offsets = list(range(n - _ANCHOR_BYTES + 1))
+                offsets.sort(key=lambda pos: self._large_key[pos : pos + _ANCHOR_BYTES])
+                self._large_offsets = offsets
+                self._large_rev = bytearray(rev)
+                rev_offsets = list(range(n - _ANCHOR_BYTES + 1))
+                rev_offsets.sort(key=lambda pos: self._large_rev[pos : pos + _ANCHOR_BYTES])
+                self._large_rev_offsets = rev_offsets
+                if _WINDOW_BYTES > self._max_len:
+                    self._max_len = _WINDOW_BYTES
+            try:
+                text = bytes(key_bytes).decode("utf-8")
+                utf8_valid = True
+            except UnicodeDecodeError:
+                text = bytes(key_bytes).decode("latin-1")
+                utf8_valid = False
+            if utf8_valid:
+                rev_utf8 = bytearray(text[::-1].encode("utf-8"))
+                if rev_utf8 != rev:
+                    self._add_unique(self._extra_patterns, rev_utf8)
+                else:
+                    _wipe(rev_utf8)
+            self._add_unique(self._extra_patterns, bytearray(text.encode("utf-16-le")))
+            self._add_unique(self._extra_patterns, bytearray(text.encode("utf-16-be")))
+        finally:
+            _wipe(rev)
+
+    @property
+    def max_pattern_len(self) -> int:
+        return max(self._max_len, _MIN_HEX_RUN)
+
+    @property
+    def overlap_len(self) -> int:
+        return max(self._max_len - 1, _MIN_HEX_RUN)
+
+    def stream(self) -> _KeyStream:
+        if self._closed:
+            raise KeyScanError(ErrorClass.INTERNAL_ERROR)
+        return _KeyStream(self)
+
+    @staticmethod
+    def _has_large_window(
+        data: Union[bytes, bytearray],
+        key: Optional[bytearray],
+        offsets: List[int],
+    ) -> bool:
+        if key is None or not offsets or len(data) < _WINDOW_BYTES:
+            return False
+        dlen = len(data)
+        for q in range(0, dlen - _ANCHOR_BYTES + 1, _ANCHOR_BYTES):
+            block = bytes(data[q : q + _ANCHOR_BYTES])
+            lo = 0
+            hi = len(offsets)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                pos = offsets[mid]
+                if key[pos : pos + _ANCHOR_BYTES] < block:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < len(offsets) and key[offsets[lo] : offsets[lo] + _ANCHOR_BYTES] == block:
+                p_lo = max(0, q - _ANCHOR_BYTES)
+                p_hi = min(dlen - _WINDOW_BYTES, q)
+                for p in range(p_lo, p_hi + 1):
+                    if data[p : p + _WINDOW_BYTES] in key:
+                        return True
+        return False
+
+    def _has_raw_window(self, data: Union[bytes, bytearray]) -> bool:
+        for pattern in self._raw_windows:
+            if pattern in data:
+                return True
+        return self._has_large_window(data, self._large_key, self._large_offsets)
+
+    def _has_rev_window(self, data: Union[bytes, bytearray]) -> bool:
+        for pattern in self._rev_windows:
+            if pattern in data:
+                return True
+        return self._has_large_window(data, self._large_rev, self._large_rev_offsets)
+
+    def _matches_raw_only(self, data: Union[bytes, bytearray]) -> bool:
+        if self._has_raw_window(data) or self._has_rev_window(data):
+            return True
+        for pattern in self._extra_patterns:
+            if pattern in data:
+                return True
+        return False
+
+    def _decode_b64_run(self, run: Union[bytes, bytearray], urlsafe: bool) -> bool:
+        decode_fn = base64.urlsafe_b64decode if urlsafe else base64.b64decode
+        rlen = len(run)
+        for off in (0, 1, 2, 3):
+            rem = rlen - off
+            if rem < _MIN_B64_RUN:
+                continue
+            mod = rem & 3
+            if mod == 1:
+                sub = run[off : off + rem - 1]
+                pad = b""
+            elif mod == 2:
+                sub = run[off:]
+                pad = b"=="
+            elif mod == 3:
+                sub = run[off:]
+                pad = b"="
+            else:
+                sub = run[off:]
+                pad = b""
+            if len(sub) < _MIN_B64_RUN:
+                continue
+            decoded = bytearray(decode_fn(sub + pad))
+            try:
+                if self._has_raw_window(decoded):
+                    return True
+            finally:
+                _wipe(decoded)
+        return False
+
+    def _has_decoded_run(self, nows: Union[bytes, bytearray]) -> bool:
+        if len(nows) < _MIN_B64_RUN:
+            return False
+        if len(nows) >= _MIN_HEX_RUN:
+            for match in _HEX_RUN_RE.finditer(nows):
+                run = match.group(0)
+                rlen = len(run)
+                for off in (0, 1):
+                    sub_len = (rlen - off) & ~1
+                    if sub_len < _MIN_HEX_RUN:
+                        continue
+                    decoded = bytearray(binascii.unhexlify(run[off : off + sub_len]))
+                    try:
+                        if self._has_raw_window(decoded):
+                            return True
+                    finally:
+                        _wipe(decoded)
+        for match in _B64_STD_RUN_RE.finditer(nows):
+            if self._decode_b64_run(match.group(0), False):
+                return True
+        for match in _B64_URL_RUN_RE.finditer(nows):
+            run = match.group(0)
+            if b"-" not in run and b"_" not in run:
+                continue
+            if self._decode_b64_run(run, True):
+                return True
+        return False
+
+    def matches(self, data: Union[bytes, bytearray]) -> bool:
+        if self._closed:
+            raise KeyScanError(ErrorClass.INTERNAL_ERROR)
+        if not data:
+            return False
+        if self._matches_raw_only(data):
+            return True
+        nows = data.translate(None, _ASCII_WS)
+        if not nows:
+            return False
+        if nows != data and self._matches_raw_only(nows):
+            return True
+        return self._has_decoded_run(nows)
+
+    def close(self) -> None:
+        self._closed = True
+        for bucket in (self._raw_windows, self._rev_windows, self._extra_patterns):
+            for pattern in bucket:
+                _wipe(pattern)
+            bucket.clear()
+        if self._large_key is not None:
+            _wipe(self._large_key)
+            self._large_key = None
+        self._large_offsets.clear()
+        if self._large_rev is not None:
+            _wipe(self._large_rev)
+            self._large_rev = None
+        self._large_rev_offsets.clear()
+        self._max_len = 0
+
+    def __enter__(self) -> _KeyMatcher:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _name_contains_key(name: str, matcher: _KeyMatcher) -> bool:
+    return matcher.matches(os.fsencode(name))
 
 
 def _scan_regular_file(
     path: str,
-    key_bytes: bytearray,
+    matcher: _KeyMatcher,
     *,
     dir_fd: Optional[int] = None,
     expected: Optional[os.stat_result] = None,
@@ -674,8 +979,7 @@ def _scan_regular_file(
         os.close(fd)
         return STATUS_ERROR
 
-    overlap = len(key_bytes) - 1
-    found = False
+    stream = matcher.stream()
     try:
         with fh:
             fst = os.fstat(fh.fileno())
@@ -685,15 +989,11 @@ def _scan_regular_file(
                 return STATUS_ERROR
             if (stat.S_IMODE(fst.st_mode) & 0o444) == 0:
                 return STATUS_ERROR
-            tail = b""
             while True:
                 chunk = fh.read(CHUNK_SIZE)
                 if not chunk:
-                    return STATUS_HIT if found else STATUS_CLEAN
-                buf = tail + chunk
-                if not found and key_bytes in buf:
-                    found = True
-                tail = buf[-overlap:] if overlap > 0 else b""
+                    return STATUS_HIT if stream.hit else STATUS_CLEAN
+                stream.feed(chunk)
     except OSError:
         return STATUS_ERROR
 
@@ -743,7 +1043,18 @@ class _Tally:
         return KeyScanResult(status=STATUS_CLEAN, file_count=self.file_count)
 
 
-def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally) -> None:
+def _scan_link(parent_fd: int, name: str, name_hit: bool, matcher: _KeyMatcher, tally: _Tally) -> None:
+    try:
+        target = os.readlink(os.fsencode(name), dir_fd=parent_fd)
+    except (OSError, ValueError):
+        tally.error(ErrorClass.WALK_ERROR)
+        target = b""
+    if name_hit or matcher.matches(target):
+        tally.hit()
+
+
+def _walk(root_fd: int, root_has_key: bool, matcher: _KeyMatcher, tally: _Tally,
+          *, worktree: bool = False) -> None:
     """Walk the tree under ``root_fd``; takes ownership of ``root_fd``.
 
     Each subdirectory is opened relative to its parent's descriptor with
@@ -771,9 +1082,11 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
 
         subdirs: List[Tuple[str, str, bool, os.stat_result]] = []
         for name in names:
+            if worktree and not rel_dir and name == ".git":
+                continue
             rel_path = f"{rel_dir}/{name}" if rel_dir else name
-            name_hit = _name_contains_key(name, key_bytes) or (
-                not dir_has_key and _name_contains_key(rel_path, key_bytes)
+            name_hit = _name_contains_key(name, matcher) or (
+                not dir_has_key and _name_contains_key(rel_path, matcher)
             )
             try:
                 est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -784,8 +1097,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
                 continue
 
             if stat.S_ISLNK(est.st_mode):
-                if name_hit:
-                    tally.hit()
+                _scan_link(dir_fd, name, name_hit, matcher, tally)
                 continue
 
             if stat.S_ISDIR(est.st_mode):
@@ -796,7 +1108,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
 
             if stat.S_ISREG(est.st_mode):
                 tally.file_count += 1
-                outcome = _scan_regular_file(name, key_bytes, dir_fd=dir_fd, expected=est)
+                outcome = _scan_regular_file(name, matcher, dir_fd=dir_fd, expected=est)
                 if name_hit or outcome == STATUS_HIT:
                     tally.hit()
                 if outcome == STATUS_ERROR:
@@ -841,7 +1153,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
                 pass
 
 
-def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
+def _scan_target(raw_target: str, matcher: _KeyMatcher, tally: _Tally) -> None:
     resolved, resolve_err = _resolve_nofollow(raw_target)
     if resolve_err is not None or resolved is None:
         tally.error(ErrorClass.WALK_ERROR)
@@ -851,11 +1163,13 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         st = resolved.st
         target_base = resolved.name
         base_hit = target_base not in ("", ".", "..") and _name_contains_key(
-            target_base, key_bytes
+            target_base, matcher
         )
 
         if resolved.kind == _KIND_SYMLINK:
-            if base_hit:
+            if resolved.fd is not None:
+                _scan_link(resolved.fd, target_base, base_hit, matcher, tally)
+            elif base_hit:
                 tally.hit()
             return
 
@@ -865,7 +1179,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
             root_fd = resolved.fd
             resolved.fd = None
             if root_fd is not None:
-                _walk(root_fd, base_hit, key_bytes, tally)
+                _walk(root_fd, base_hit, matcher, tally)
             return
 
         if resolved.had_dir_suffix:
@@ -877,7 +1191,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         if stat.S_ISREG(st.st_mode):
             tally.file_count += 1
             outcome = _scan_regular_file(
-                target_base, key_bytes, dir_fd=resolved.fd, expected=st
+                target_base, matcher, dir_fd=resolved.fd, expected=st
             )
             if base_hit or outcome == STATUS_HIT:
                 tally.hit()
@@ -890,6 +1204,27 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         tally.error(ErrorClass.NON_REGULAR_ENTRY)
     finally:
         resolved.close()
+
+
+def scan_worktree(root: str, key_bytes: bytearray) -> KeyScanResult:
+    """Scan a private Git worktree using the writer entry's live key buffer."""
+    try:
+        if not key_bytes:
+            return _withheld(_error_result(ErrorClass.KEY_FILE_EMPTY))
+        if len(key_bytes) < MIN_KEY_BYTES:
+            return _withheld(_error_result(ErrorClass.KEY_TOO_SHORT))
+        resolved, error = _resolve_nofollow(root)
+        if error or resolved is None:
+            return _withheld(_error_result(ErrorClass.WALK_ERROR))
+        if resolved.kind != _KIND_DIR or resolved.fd is None:
+            resolved.close()
+            return _withheld(_error_result(ErrorClass.WALK_ERROR))
+        tally = _Tally()
+        with _KeyMatcher(key_bytes) as matcher:
+            _walk(resolved.fd, False, matcher, tally, worktree=True)
+        return _withhold_if_rendered(tally.result(), key_bytes)
+    except Exception:
+        return _withheld(_error_result(ErrorClass.INTERNAL_ERROR))
 
 
 def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
@@ -911,8 +1246,9 @@ def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
             result = _error_result(ErrorClass.INVALID_PATHS)
         else:
             tally = _Tally()
-            for raw_target in target_paths:
-                _scan_target(raw_target, key_bytes, tally)
+            with _KeyMatcher(key_bytes) as matcher:
+                for raw_target in target_paths:
+                    _scan_target(raw_target, matcher, tally)
             result = tally.result()
         return _withhold_if_rendered(result, key_bytes)
     finally:
@@ -932,7 +1268,8 @@ def scan_for_key(
     component of the key file path, a target path, or a walked tree.
 
     A file, directory or symlink whose name holds the key counts as a hit, as
-    does a regular file whose contents hold it; each entry counts once.
+    does a regular file whose contents or a symlink whose target holds it.
+    Each entry counts once.
 
     A key shorter than :data:`MIN_KEY_BYTES` gives an ``error`` result with
     ``ErrorClass.KEY_TOO_SHORT`` before any target is scanned, rendered
