@@ -2481,8 +2481,9 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
     code = (
         res.reason
         if res.reason in {vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON, "vm_writer_key_hit_rotate_key",
-                          "vm_writer_config_invalid", "vm_writer_key_invalid", "vm_writer_model_not_allowed",
-                          "vm_writer_cli_unverified", "vm_writer_key_write_failed", "vm_writer_scan_unconfirmed"}
+                          "vm_writer_config_invalid", "vm_writer_key_invalid", "vm_writer_key_has_slash",
+                          "vm_writer_model_not_allowed", "vm_writer_cli_unverified",
+                          "vm_writer_key_write_failed", "vm_writer_scan_unconfirmed"}
         else _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
     )
     detail = _vm_provider_text(res.reason, res.detail)

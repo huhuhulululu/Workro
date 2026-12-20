@@ -167,7 +167,7 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
         }
         self.streams = []
 
-    def _run(self, case="clean", suite="test -f src/app.py", *, extra_owned=()):
+    def _run(self, case="clean", suite="test -f src/app.py", *, extra_owned=(), pre_submit_check=None):
         (self.bin / "case").write_text(case)
         self.provider_cfg.write_text(json.dumps(self.scenario_doc))
         real_run = vm_adapter._run_proc_capped
@@ -187,7 +187,11 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 redirect_stdout(out), redirect_stderr(err), \
                 patch.object(vm_adapter, "_run_proc_capped", side_effect=capture_entry):
             checks = [suite, 'test -z "$ANTHROPIC_API_KEY"']
-            result = self.run_lane(VM, rec, self.ledger, handover=self.handover(acceptance=checks))
+            result = self.run_lane(
+                VM, rec, self.ledger,
+                handover=self.handover(acceptance=checks),
+                pre_submit_check=pre_submit_check,
+            )
         self.streams.extend([out.getvalue().encode(), err.getvalue().encode(), repr(result).encode(),
                              json.dumps(self.ledger.read_events()).encode()])
         rows = _read_provider_calls(self.provider_state)
@@ -1008,6 +1012,53 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 self.assertEqual(cleared, [True])
                 self.assertNotIn(raw_key, out_bytes)
                 self.assertNotIn(raw_key.decode("ascii"), err_buf.getvalue())
+
+    def test_keyscan3a_engine_vm_writer_records_slash_reason(self):
+        for label, raw_key in self._slash_keys():
+            with self.subTest(case=label):
+                self.streams = []
+                self.key.chmod(0o600)
+                self.key.write_bytes(raw_key + b"\n")
+                self.key.chmod(0o600)
+                result = self._run()
+                self.assertEqual((result.status, result.reason), ("before_submit_point", "vm_writer_key_has_slash"))
+                receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
+                self.assertEqual(receipt["state"], "before_submit_point")
+                self.assertEqual(receipt["reason"], "before_submit_point:vm_writer_key_has_slash")
+                self.assertEqual(self.actions, [])
+                self._assert_no_push()
+                self._assert_clean(key_value=raw_key)
+
+        with self.subTest(case="run-after-acquire"):
+            valid_key = b"a" * 48
+            slash_key = self._slash_keys()[1][1]
+            self.streams = []
+            self.key.chmod(0o600)
+            self.key.write_bytes(valid_key + b"\n")
+            self.key.chmod(0o600)
+            checks = 0
+
+            def swap_before_run():
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    self.key.chmod(0o600)
+                    self.key.write_bytes(slash_key + b"\n")
+                    self.key.chmod(0o600)
+                return None
+
+            result = self._run(pre_submit_check=swap_before_run)
+            self.assertEqual(checks, 2)
+            self.assertEqual((result.status, result.reason), ("failed", "vm_writer_key_has_slash"))
+            receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
+            self.assertEqual(receipt["status"], "failed")
+            self.assertEqual(receipt["reason"], "vm_writer_key_has_slash")
+            self.assertEqual(self.actions[-1], "delete")
+            self.assertNotIn("push", self.actions)
+            self.assertNotIn("exec-stdin", self.actions)
+            self.assertNotIn("job-start", self.actions)
+            self._assert_no_push()
+            self._assert_clean(key_value=slash_key)
 
 
 if __name__ == "__main__":
