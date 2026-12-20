@@ -77,13 +77,29 @@ def _review_writer_families(writer, family, prior, lineage, scheduler, reviews):
     return families
 
 
-def _security_receipted(events, writer, roles):
-    for event in reversed(events):
-        if event.get("node") == writer and event.get("type") == "reject" and event.get("reason") == "review_rework":
-            break
-        if (roles.get(event.get("node")) == "security" and event.get("type") == "receipt"
-                and event.get("status") not in ("before_submit_point", "backpressure")):
-            return True
+def _security_receipted(ledger, lineage, roles, *, repo, base, tip):
+    """Return True only when a security node has a passed receipt bound to the current head."""
+    from .accept_store import _load_accepted_review_record
+
+    binding = (repo, _normalize_git_sha(base), _normalize_git_sha(tip))
+    for review, role in roles.items():
+        if role != "security":
+            continue
+        state = lineage.get(review, {})
+        submit, receipt = state.get("submit", {}), state.get("receipt")
+        if (not receipt or submit.get("repo") != repo
+                or receipt.get("fence") != submit.get("fence")):
+            continue
+        if receipt.get("report_path"):
+            verdict, _, error, _ = read_bound_review(ledger.state_dir, receipt.get("report_path"), (repo, base, tip))
+            if error is None and verdict is not None:
+                return True
+        else:
+            acc_rev, acc_err, _ = _load_accepted_review_record(ledger, review)
+            if acc_err is None and acc_rev is not None and (
+                acc_rev.get("repo"), acc_rev.get("base"), acc_rev.get("tip")
+            ) == binding:
+                return True
     return False
 
 
@@ -214,7 +230,7 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     writer_families = _review_writer_families(node, writer_family, prior_families, lineage, scheduler, reviews)
     if None in writer_families:
         return {}, "insufficient_high_risk_reviews"
-    security_receipted = _security_receipted(events, node, roles)
+    security_receipted = _security_receipted(ledger, lineage, roles, repo=repo, base=base, tip=tip)
     if error := _high_risk_review_error(passed, writer_families, security_receipted=security_receipted):
         return {}, error
     if diff_err := _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff):

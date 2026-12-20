@@ -398,9 +398,10 @@ def accept_worker_result(
             selected = [roles[node] for node in clean_rev_nodes]
             if len(selected) != len(set(selected)):
                 return _reject("duplicate_high_risk_review_role", "each high-risk role requires its own review node")
-            security_receipted = _security_receipted(ledger_events, clean_node, roles)
         lineage = replay_lineage(ledger_events, scheduler.review_upstreams if scheduler else None,
                                  prior_writer_families=prior_families)
+        if risk == "high":
+            security_receipted = _security_receipted(ledger, lineage, roles, repo=norm_repo, base=norm_base, tip=pinned_tip)
         writer_families = _review_writer_families(clean_node, eff_writer_family, prior_families, lineage,
                                                    scheduler, clean_rev_nodes)
         if None in writer_families:
