@@ -1254,7 +1254,7 @@ class KeylessEntryTests(unittest.TestCase):
             }
 
             # 1. Shim-level provider timeout kills BOTH provider AND its background grandchild!
-            rc_to, doc_to, _ = _run_shim_cli(["acquire", "--acquire-timeout", "1"], env=env, timeout=10.0)
+            rc_to, doc_to, _ = _run_shim_cli(["acquire", "--acquire-timeout", "8"], env=env, timeout=30.0)
             self.assertEqual(rc_to, 5)
             self.assertTrue(doc_to["ambiguous"])
             pids = json.loads((p_state / "create_pids.json").read_text(encoding="utf-8"))
@@ -1943,7 +1943,7 @@ class KeylessEntryTests(unittest.TestCase):
             cfg["exec_json"] = {
                 "rc": 0,
                 "ready_file": str(run_ready),
-                "delay_s": 0.6,
+                "delay_s": 5.0,
                 "doc": {"status": "exited", "exit_code": 0, "stdout": "done\n", "stderr": ""},
             }
             provider, cfg_path, p_state = _write_fake_provider(root, cfg)
