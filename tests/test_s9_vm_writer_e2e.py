@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_keyless_entry import (
-    SHIM_PATH, _default_provider_cfg, _read_provider_calls, _repo_env, _write_fake_provider,
+    SHIM_PATH, _default_provider_cfg, _make_tarball, _read_provider_calls, _repo_env, _write_fake_provider,
 )
 from tests.test_s9_vm_writer_shared import VM, VMWriterSharedTestBase
 from tests.test_vm_adapter import _synthetic_writer_value, _write_writer_config
@@ -815,6 +815,199 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 self.assertEqual((result.status, result.reason), (expected_status, "vm_writer_key_invalid"))
                 self.assertEqual(self.actions, [])
                 self._assert_no_push()
+
+    @staticmethod
+    def _slash_keys():
+        return (
+            ("slash-start", b"/" + b"a" * 47),
+            ("slash-middle", b"a" * 24 + b"/" + b"b" * 25),
+            ("slash-end", b"a" * 47 + b"/"),
+        )
+
+    def test_keyscan3a_read_writer_key_refuses_slash_and_wipes_buffer(self):
+        ke = self._load_keyless_entry()
+        cfg = ke.load_vm_writer_config(self.config_dir)
+        real_wipe = vm_keyscan._wipe
+
+        for label, raw_key in self._slash_keys():
+            for suffix_label, suffix in (("raw", b""), ("lf", b"\n")):
+                with self.subTest(case=f"{label}-{suffix_label}"):
+                    self.assertGreaterEqual(len(raw_key), vm_keyscan.MIN_KEY_BYTES)
+                    self.key.chmod(0o600)
+                    self.key.write_bytes(raw_key + suffix)
+                    self.key.chmod(0o600)
+                    wiped = []
+
+                    def spy_wipe(buf):
+                        wiped.append((bytes(buf), buf))
+                        real_wipe(buf)
+
+                    with patch.object(vm_keyscan, "_wipe", side_effect=spy_wipe):
+                        with self.assertRaises(ValueError) as ctx:
+                            ke._read_writer_key(cfg)
+                    self.assertEqual(str(ctx.exception), "vm_writer_key_has_slash")
+                    self.assertNotIn(raw_key.decode("ascii"), str(ctx.exception))
+                    self.assertTrue(any(before == raw_key and bytes(buf) == bytes(len(raw_key)) for before, buf in wiped))
+
+        # Non-slash refusals remain unchanged (return None), and >= 48-byte non-slash keys remain accepted.
+        for label, invalid_raw in (("short-47", b"a" * 47), ("space", b"a" * 24 + b" " + b"b" * 24)):
+            with self.subTest(non_slash_invalid=label):
+                self.key.write_bytes(invalid_raw + b"\n")
+                self.key.chmod(0o600)
+                self.assertIsNone(ke._read_writer_key(cfg))
+
+        for label, valid_key in (("exact-48", b"a" * 48), ("plus-50", b"a" * 24 + b"+" + b"b" * 25)):
+            with self.subTest(valid=label):
+                self.key.write_bytes(valid_key + b"\n")
+                self.key.chmod(0o600)
+                got = ke._read_writer_key(cfg)
+                self.assertIsNotNone(got)
+                assert got is not None
+                self.assertEqual(bytes(got), valid_key)
+                vm_keyscan._wipe(got)
+
+    def _run_shim_for_key(self, tag: str, raw_key: bytes, argv):
+        case_root = self.root / tag
+        case_root.mkdir(mode=0o700)
+        vm_state = case_root / "vm-state"
+        provider, _, p_state = _write_fake_provider(case_root, _default_provider_cfg())
+        self.key.chmod(0o600)
+        self.key.write_bytes(raw_key + b"\n")
+        self.key.chmod(0o600)
+        env = {
+            **self.env,
+            "PROVIDER_CMD": str(provider),
+            "VM_STATE": str(vm_state),
+            "WORKRO_CONFIG_DIR": str(self.config_dir),
+        }
+        proc = subprocess.run([str(SHIM_PATH), *argv], env=env, capture_output=True, timeout=30)
+        doc = json.loads(proc.stdout.decode("utf-8").strip())
+        return proc, doc, p_state, vm_state
+
+    def test_keyscan3a_acquire_verb_refuses_slash_key_before_provider_or_lease(self):
+        for label, raw_key in self._slash_keys():
+            with self.subTest(case=label):
+                proc, doc, p_state, vm_state = self._run_shim_for_key(
+                    f"ks3a-acq-{label}", raw_key, ["acquire", "--vm-writer"],
+                )
+                self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+                self.assertEqual(doc, {"status": "denied", "reason": "vm_writer_key_has_slash"})
+                self.assertEqual(_read_provider_calls(p_state), [])
+                self.assertFalse((vm_state / "vm-sessions" / "state.sqlite3").exists())
+                self.assertNotIn(raw_key, proc.stdout)
+                self.assertNotIn(raw_key, proc.stderr)
+
+        with self.subTest(case="non-slash-invalid"):
+            proc, doc, p_state, vm_state = self._run_shim_for_key(
+                "ks3a-acq-invalid", b"a" * 47, ["acquire", "--vm-writer"],
+            )
+            self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+            self.assertEqual(doc, {"status": "denied", "reason": "vm_writer_key_invalid"})
+            self.assertEqual(_read_provider_calls(p_state), [])
+            self.assertFalse((vm_state / "vm-sessions" / "state.sqlite3").exists())
+
+        with self.subTest(case="valid-non-slash-48"):
+            proc, doc, _, _ = self._run_shim_for_key(
+                "ks3a-acq-valid", b"a" * 48, ["acquire", "--vm-writer"],
+            )
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertEqual(doc.get("status"), "leased")
+
+    def test_keyscan3a_run_verb_refuses_slash_key_before_provider_or_lease(self):
+        tar_path = _make_tarball(self.root / "ks3a.tar", {"app.py": b"print(1)\n"})
+        spec_path = self.root / "ks3a.spec.txt"
+        spec_path.write_text("synthetic prompt\n", encoding="utf-8")
+        stage_parent = self.root / "workro-vm-writer-ks3a"
+        stage_parent.mkdir(mode=0o700)
+        stage_dir = stage_parent / "stage"
+        stage_dir.mkdir(mode=0o700)
+        (stage_dir / ".git").mkdir(mode=0o700)
+        run_argv = [
+            "run", "handle-ks3a",
+            "--tarball", str(tar_path),
+            "--suite-cmd", "true",
+            "--timeout", "60",
+            "--max-turns", "40",
+            "--vm-writer",
+            "--writer-spec", str(spec_path),
+            "--writer-stage", str(stage_dir),
+        ]
+
+        for label, raw_key in self._slash_keys():
+            with self.subTest(case=label):
+                proc, doc, p_state, vm_state = self._run_shim_for_key(f"ks3a-run-{label}", raw_key, run_argv)
+                self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+                self.assertEqual(doc, {"status": "error", "error": "vm_writer_key_has_slash"})
+                self.assertEqual(_read_provider_calls(p_state), [])
+                self.assertFalse((vm_state / "vm-sessions" / "state.sqlite3").exists())
+                self.assertNotIn(raw_key, proc.stdout)
+                self.assertNotIn(raw_key, proc.stderr)
+
+        with self.subTest(case="non-slash-invalid"):
+            proc, doc, p_state, vm_state = self._run_shim_for_key("ks3a-run-invalid", b"a" * 47, run_argv)
+            self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+            self.assertEqual(doc, {"status": "error", "error": "vm_writer_key_invalid"})
+            self.assertEqual(_read_provider_calls(p_state), [])
+            self.assertFalse((vm_state / "vm-sessions" / "state.sqlite3").exists())
+
+    def test_keyscan3a_run_writer_mode_refuses_slash_key_without_writing_key(self):
+        ke = self._load_keyless_entry()
+        cfg = ke.load_vm_writer_config(self.config_dir)
+        spec_path = self.root / "ks3a-mode.spec.txt"
+        spec_path.write_text("synthetic prompt\n", encoding="utf-8")
+
+        for label, raw_key in self._slash_keys():
+            with self.subTest(case=label):
+                self.key.chmod(0o600)
+                self.key.write_bytes(raw_key + b"\n")
+                self.key.chmod(0o600)
+                actions = []
+                cleared = []
+
+                def fake_run_provider(argv, **kwargs):
+                    action = argv[2]
+                    actions.append(action)
+                    if action == "exec-json" and len(actions) == 1:
+                        payload = {"status": "exited", "exit_code": 0, "stdout": json.dumps({"root": "/tmp/workro-run-ks3a"})}
+                        return 0, json.dumps(payload).encode("utf-8"), None
+                    if action == "exec-json" and len(actions) == 2:
+                        payload = {"status": "exited", "exit_code": 0, "stdout": json.dumps({"verified_claude": "/usr/local/bin/claude"})}
+                        return 0, json.dumps(payload).encode("utf-8"), None
+                    if action == "push":
+                        return 0, b"{}", None
+                    if action == "exec-json":
+                        return 0, json.dumps({"status": "exited", "exit_code": 0, "stdout": ""}).encode("utf-8"), None
+                    return 1, b"{}", "unexpected"
+
+                args = ke.argparse.Namespace(
+                    writer_config=cfg,
+                    writer_spec=str(spec_path),
+                    writer_stage=str(self.root),
+                    max_turns="40",
+                    suite_cmd="true",
+                )
+                out_buf = io.BytesIO()
+                err_buf = io.StringIO()
+                fake_stdout = io.TextIOWrapper(out_buf, encoding="utf-8")
+                with patch.object(ke, "_run_provider", side_effect=fake_run_provider), \
+                        patch.object(sys, "stdout", fake_stdout), \
+                        redirect_stderr(err_buf):
+                    rc = ke._run_writer_mode(
+                        args=args, writer_cmd=None, provider_cmd="/bin/true",
+                        pid="fake", vm_id="vm-1", remote_tar="/tmp/workro-h.tar",
+                        deadline=time.monotonic() + 30.0, suite_timeout=30,
+                        clear_run_claim=lambda: cleared.append(True),
+                        record_cooldown_and_clear_claim=lambda *a, **kw: 3,
+                    )
+                    out_bytes = out_buf.getvalue()
+                fake_stdout.detach()
+                self.assertEqual(rc, 2, out_bytes)
+                self.assertEqual(json.loads(out_bytes.decode("utf-8").strip()), {"status": "error", "error": "vm_writer_key_has_slash"})
+                self.assertNotIn("exec-stdin", actions)
+                self.assertNotIn("job-start", actions)
+                self.assertEqual(cleared, [True])
+                self.assertNotIn(raw_key, out_bytes)
+                self.assertNotIn(raw_key.decode("ascii"), err_buf.getvalue())
 
 
 if __name__ == "__main__":
