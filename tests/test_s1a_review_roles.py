@@ -8,7 +8,10 @@ from unittest.mock import patch
 
 from workro import accept, accept_policy, accept_remote, accept_store, cli, exec_local
 from workro.ledger import Ledger
-from workro.scheduler import GraphError, Scheduler, generate_review_nodes, validate_graph
+from workro.scheduler import (
+    DEFAULT_CANDIDATE_FAMILIES, GraphError, Scheduler, generate_review_nodes,
+    replay_lineage, resolve_review_exclusion, validate_graph,
+)
 from tests import test_accept_remote_guard, test_cli, test_high_risk_gates, test_scheduler, test_ship, test_workro_run
 
 
@@ -58,6 +61,22 @@ class ReviewRoutingTests(unittest.TestCase):
         with self.assertRaises(GraphError) as raised:
             validate_graph([n for n in nodes if n.get("review_role") != "security"])
         self.assertEqual(raised.exception.code, "incomplete_review_topology")
+
+    def test_high_risk_review_without_upstream_writer_is_refused(self):
+        writer = {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}
+        for role in (None, "blind_primary", "blind_secondary", "security"):
+            with self.subTest(role=role):
+                node = test_scheduler.make_node(
+                    "review", typ="review", risk="high", writer=writer,
+                    stages=[{"name": "review"}], hard_deps=[],
+                )
+                if role is not None:
+                    node["review_role"] = role
+                result = resolve_review_exclusion(
+                    node, {"review": node}, candidate_families=DEFAULT_CANDIDATE_FAMILIES,
+                )
+                self.assertTrue(result["blocked"], result)
+                self.assertEqual(result["reason"], "missing_upstream_writer", result)
 
     def _cli_config_with_cursor(self):
         config, readings = test_cli.load_cli_config_snapshot(stamp=True)
@@ -475,6 +494,294 @@ class InfraRetryResumeTests(unittest.TestCase):
         ))
         code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
         self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
+
+    def test_infra_retry_different_or_missing_sha_clears_lineage_back_to_writer(self):
+        for mode in ("different_sha", "missing_reject_sha", "missing_receipt_commit"):
+            with self.subTest(mode=mode):
+                case = test_high_risk_gates.LocalCliHighRiskGateTests()
+                self.addCleanup(case.doCleanups)
+                case.setUp()
+                self.addCleanup(case.tearDown)
+                wt, tip1, runner, _calls = case._ready_writer()
+                self._seed_claimed_review_with_report(
+                    case, wt, tip1, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
+                self._seed_claimed_review_with_report(
+                    case, wt, tip1, "rev-secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
+                self._seed_claimed_review_with_report(
+                    case, wt, tip1, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
+                history = Ledger(case.state)
+                if mode == "missing_receipt_commit":
+                    events = history.read_events()
+                    for ev in events:
+                        if ev.get("node") == "impl-1" and ev.get("type") == "receipt":
+                            ev.pop("commit", None)
+                    Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+                reject_ev = dict(
+                    type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
+                    reason="infra_red", status="infra_retry", attempt=1, fence=1,
+                    commit=case.base_sha, timestamp=100.0,
+                )
+                if mode == "different_sha":
+                    other_sha = ("a" if tip1[0] != "a" else "b") * 40
+                    reject_ev["sha"] = other_sha
+                elif mode == "missing_receipt_commit":
+                    reject_ev["sha"] = tip1
+                history.append(reject_ev)
+
+                events = history.read_events()
+                scheduler = cli._scheduler_for(events, history)
+                prior = {}
+                lineage = replay_lineage(events, scheduler.review_upstreams, prior_writer_families=prior)
+                self.assertEqual(lineage, {}, mode)
+                self.assertEqual(prior.get("impl-1"), {"openai"}, mode)
+                self.assertEqual([n["id"] for n in scheduler.ready(now=101)], ["impl-1"], mode)
+                st = scheduler._replay_locked()["states"]["impl-1"]
+                self.assertFalse(st["done"], st)
+                self.assertEqual(st["status"], "rejected", st)
+                # Worktree HEAD is still tip1, so refusal proves cleared review lineage (not stale_tip).
+                if mode in ("different_sha", "missing_reject_sha"):
+                    code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
+                    self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_reviewer_intake_proof"), row)
+
+
+class RealWriterCrossRoundExclusionTests(unittest.TestCase):
+    """F1: real writer submits (no commit) + unknown_submitted + late superseded receipts exclude round-1 google."""
+
+    ROLES = ("blind_primary", "blind_secondary", "security")
+    CASES = (
+        "submit_lease_expiry_release",
+        "unknown_submitted_confirmed_stop_release",
+        "reclaim_then_late_receipt",
+    )
+
+    def _seed_round1_and_round2(self, history, writer, case_name, *, repo, base, tip, placement="local",
+                                model1="gemini-3", model2="gpt-5.4", start_fence=1):
+        fence1 = start_fence
+        fence2 = start_fence + 1
+        did1 = f"ctx_{writer}_r1"
+        did2 = f"ctx_{writer}_r2"
+        first = dict(node=writer, node_type="implement", attempt=1, fence=fence1,
+                     sample_ref=did1, family="google", model=model1)
+        if repo is not None:
+            first["repo"] = repo
+        # Real writer submit shape: never carries a commit field.
+        submit1 = dict(type="submit", status="submitted", state="submitted", placement=placement, **first, timestamp=1.2)
+        if base is not None:
+            submit1["sha"] = base
+        self.assertNotIn("commit", submit1)
+
+        history.append(dict(type="claim", node=writer, node_type="implement", attempt=1, fence=fence1,
+                            status="claimed", timestamp=1.0))
+        history.append(dict(type="route", **first, timestamp=1.1))
+        history.append(submit1)
+
+        if case_name == "submit_lease_expiry_release":
+            history.append(dict(type="release", node=writer, node_type="implement", attempt=1, fence=fence1,
+                                reason="lease_expired_stopped", timestamp=1.3))
+        elif case_name == "unknown_submitted_confirmed_stop_release":
+            history.append_many([
+                dict(type="unknown_submitted", node=writer, node_type="implement", attempt=1, fence=fence1,
+                     sample_ref=did1, status="needs_you", state="unknown_submitted",
+                     reason="lease_expired_unknown", timestamp=1.3),
+                dict(type="receipt", node=writer, node_type="implement", attempt=1, fence=fence1,
+                     sample_ref=did1, status="failed", state="failed", reason="operator_stopped",
+                     exit_code=1, timestamp=1.4),
+                dict(type="worker_release", node=writer, node_type="implement", attempt=1, fence=fence1,
+                     sample_ref=did1, status="stopped_and_released", state="stopped_and_released",
+                     reason="checked stopped", command="proof:orca_worker_show", timestamp=1.45),
+                dict(type="release", node=writer, node_type="implement", attempt=1, fence=fence1,
+                     sample_ref=did1, status="attempt_failed", reason="checked stopped", timestamp=1.5),
+            ])
+        elif case_name == "reclaim_then_late_receipt":
+            pass
+        else:
+            raise AssertionError(f"unknown case {case_name}")
+
+        # Round 2 claim (re-claim directly for reclaim_then_late_receipt, then late receipt of attempt 1 arrives).
+        history.append(dict(type="claim", node=writer, node_type="implement", attempt=2, fence=fence2,
+                            status="claimed", timestamp=2.0))
+        if case_name == "reclaim_then_late_receipt":
+            history.append(dict(type="receipt", status="completed", exit_code=0, commit="d" * 40, **first, timestamp=2.05))
+        second = dict(node=writer, node_type="implement", attempt=2, fence=fence2,
+                      sample_ref=did2, family="openai", model=model2)
+        if repo is not None:
+            second["repo"] = repo
+        submit2 = dict(type="submit", status="submitted", state="submitted", placement=placement, **second, timestamp=2.2)
+        if base is not None:
+            submit2["sha"] = base
+        self.assertNotIn("commit", submit2)
+        history.append_many([
+            dict(type="route", **second, timestamp=2.1),
+            submit2,
+            dict(type="receipt", status="completed", exit_code=0, commit=tip, **second, timestamp=2.3),
+        ])
+        return fence2
+
+    def test_real_writer_round1_google_refused_at_route(self):
+        helper = ReviewRoutingTests()
+        for case_name in self.CASES:
+            with self.subTest(case=case_name):
+                harness = test_cli.CliTests()
+                self.addCleanup(harness.doCleanups)
+                harness.setUp()
+                self.addCleanup(harness.tearDown)
+                harness._plan_review_split(
+                    ["writer"],
+                    [dict(id=role, type="review", review_role=role, hard_deps=["writer"]) for role in self.ROLES],
+                    "high",
+                )
+                history = Ledger(os.path.realpath(harness.state))
+                self._seed_round1_and_round2(
+                    history, "writer", case_name, repo=None, base=None, tip="e" * 40,
+                    model1="gemini-synthetic", model2="gpt-synthetic", start_fence=1,
+                )
+                config, readings = helper._cli_config_with_cursor()
+                routed = set()
+                with patch("workro.cli.load_config", return_value=config), \
+                        patch("workro.cli.readings.snapshot", return_value=readings):
+                    for role in self.ROLES:
+                        harness._claim_split_node(role)
+                        code, rows, error = harness.invoke("route", role)
+                        self.assertEqual(code, 0, (case_name, role, rows, error))
+                        decision = rows[0]["decision"]
+                        self.assertNotIn(decision["family"], routed | {"google", "openai"})
+                        self.assertTrue(
+                            any(item["reason"] == "writer_family" and "gemini" in item["cand"]
+                                for item in decision["excluded"]),
+                            decision,
+                        )
+                        routed.add(decision["family"])
+                self.assertEqual(routed, {"anthropic", "cursor", "xai"})
+
+    def test_real_writer_round1_google_refused_at_local_accept(self):
+        for case_name in self.CASES:
+            for google_role in self.ROLES:
+                with self.subTest(case=case_name, google_role=google_role):
+                    case = test_high_risk_gates.LocalCliHighRiskGateTests()
+                    self.addCleanup(case.doCleanups)
+                    case.setUp()
+                    self.addCleanup(case.tearDown)
+                    wt, tip, _runner, _calls = case._ready_writer()
+                    history = Ledger(case.state)
+                    orig = history.read_events()
+                    claim_idx = next(i for i, e in enumerate(orig) if e.get("node") == "impl-1" and e.get("type") == "claim")
+                    tmp_dir = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp_dir.cleanup)
+                    tmp_ledger = Ledger(os.path.realpath(tmp_dir.name))
+                    self._seed_round1_and_round2(
+                        tmp_ledger, "impl-1", case_name, repo=case.REPO, base=case.base_sha, tip=tip, placement="local",
+                    )
+                    rebuilt = orig[:claim_idx] + tmp_ledger.read_events()
+                    Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in rebuilt), encoding="utf-8")
+                    others = iter([test_high_risk_gates._ANTHROPIC, test_high_risk_gates._XAI])
+                    rev_nodes = []
+                    for role in self.ROLES:
+                        nid = f"rev-{role}"
+                        pair = test_high_risk_gates._GOOGLE if role == google_role else next(others)
+                        case.seed_review(wt, tip, nid, pair, role=role)
+                        rev_nodes.append(nid)
+                    pol = json.loads((case.config_dir / "accept-policy.json").read_text(encoding="utf-8"))
+                    res = accept.accept_worker_result(
+                        ledger=history, worker_path=wt, main_repo_path=case.repo_dir, repo=case.REPO,
+                        base_sha=case.base_sha, owned_files=["src/app.py"], node="impl-1", risk="high",
+                        repo_policy=pol, review_nodes=rev_nodes, attempt=2, fence=2,
+                        writer_actual={"family": "openai", "served_model": "gpt-5.4"},
+                    )
+                    self.assertEqual((res.ok, res.reason), (False, "same_family_reviewer"), res)
+
+    def test_real_writer_round1_google_refused_at_remote_accept(self):
+        for case_name in self.CASES:
+            for google_role in self.ROLES:
+                with self.subTest(case=case_name, google_role=google_role):
+                    case = test_high_risk_gates.RemoteHighRiskGateTests()
+                    self.addCleanup(case.doCleanups)
+                    case.setUp()
+                    self.addCleanup(case.tearDown)
+                    Path(case.ledger.path).write_text("", encoding="utf-8")
+                    case.ledger.append_many([
+                        {"type": "handover", "node": case.NODE, "node_type": "implement", "repo": case.REPO, "risk": "high",
+                         "graph": json.dumps({"item_ref": case.NODE, "kind": "implement",
+                                              "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}})},
+                        {"type": "graph_accepted", "node": case.NODE},
+                    ])
+                    self._seed_round1_and_round2(
+                        case.ledger, case.NODE, case_name, repo=case.REPO,
+                        base=case.info["base"], tip=case.info["tip"], placement="agy_cloud",
+                    )
+                    # Add branch on round-2 submit to match remote accept binding.
+                    events = case.ledger.read_events()
+                    for ev in events:
+                        if ev.get("node") == case.NODE and ev.get("type") == "submit" and ev.get("attempt") == 2:
+                            ev["branch"] = case.info["branch"]
+                    Path(case.ledger.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+                    others = iter([test_accept_remote_guard._ANTHROPIC, test_accept_remote_guard._XAI])
+                    models = [test_accept_remote_guard._GOOGLE if role == google_role else next(others) for role in self.ROLES]
+                    test_accept_remote_guard._high_risk_evidence(
+                        case.ledger, case.NODE, case.info, models, start_index=1,
+                        review_roles=("unused", *self.ROLES),
+                    )
+                    res = case._accept()
+                    self.assertEqual((res.accepted, res.reason), (False, "duplicate_reviewer_family"), res.decision)
+
+    def test_real_writer_round1_google_refused_at_ship(self):
+        for case_name in self.CASES:
+            for google_role in self.ROLES:
+                with self.subTest(case=case_name, google_role=google_role):
+                    cmd = test_ship.ShipTest()
+                    self.addCleanup(cmd.doCleanups)
+                    cmd.setUp()
+                    others = iter([("anthropic", "claude-synthetic"), ("xai", "grok-synthetic")])
+                    reviewers = tuple(
+                        (role, *("google", "gemini-synthetic")) if role == google_role else (role, *next(others))
+                        for role in self.ROLES
+                    )
+                    cmd.task = cmd.evidence(9, test_ship.HEAD, "high", reviewers=reviewers)
+                    cmd.task["pr"] = 7
+                    history = Ledger(cmd.task["engine_state_dir"])
+                    orig = history.read_events()
+                    tmp_dir = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp_dir.cleanup)
+                    tmp_ledger = Ledger(os.path.realpath(tmp_dir.name))
+                    self._seed_round1_and_round2(
+                        tmp_ledger, "writer", case_name, repo=test_ship.REPO,
+                        base=test_ship.BASE, tip=test_ship.HEAD,
+                        model1="gemini-synthetic", model2="gpt-synthetic",
+                    )
+                    prefix = tmp_ledger.read_events()
+                    Path(history.path).write_text(
+                        "".join(json.dumps(e) + "\n" for e in (orig[:2] + prefix + orig[2:])),
+                        encoding="utf-8",
+                    )
+                    cmd.refuse("duplicate_reviewer_family", preflight=True)
+
+    def test_late_receipt_of_superseded_attempt_without_submit_records_family(self):
+        nodes = generate_review_nodes([test_scheduler.make_node("writer", risk="high")])
+        by_id = {n["id"]: n for n in nodes}
+        events = [
+            dict(type="claim", node="writer", node_type="implement", attempt=1, fence=1, status="claimed", timestamp=1.0),
+            dict(type="claim", node="writer", node_type="implement", attempt=2, fence=2, status="claimed", timestamp=2.0),
+            dict(type="route", node="writer", node_type="implement", attempt=2, fence=2,
+                 family="openai", model="gpt-synthetic", timestamp=2.1),
+            dict(type="submit", node="writer", node_type="implement", attempt=2, fence=2,
+                 status="submitted", state="submitted", sample_ref="ctx_r2",
+                 family="openai", model="gpt-synthetic", timestamp=2.2),
+            dict(type="receipt", node="writer", node_type="implement", attempt=2, fence=2,
+                 status="completed", exit_code=0, sample_ref="ctx_r2", commit="e" * 40,
+                 family="openai", model="gpt-synthetic", timestamp=2.3),
+            # Late receipt for superseded attempt 1 arrives even after attempt 2 completed.
+            dict(type="receipt", node="writer", node_type="implement", attempt=1, fence=1,
+                 status="completed", exit_code=0, sample_ref="ctx_r1", commit="d" * 40,
+                 family="google", model="gemini-synthetic", timestamp=2.4),
+        ]
+        prior = {}
+        lineage = replay_lineage(events, prior_writer_families=prior)
+        self.assertEqual(prior.get("writer"), {"google"})
+        self.assertEqual(lineage["writer"]["family"], "openai")
+        for node in nodes:
+            if node["type"] == "review":
+                excl = resolve_review_exclusion(node, by_id, lineage=lineage, prior_writer_families=prior)
+                self.assertFalse(excl["blocked"], (node["id"], excl))
+                self.assertEqual(excl["excluded"], {"google", "openai"}, node["id"])
 
 
 class ReviewResumeTests(test_workro_run._WorkroRunRealEndToEndBase, unittest.TestCase):
