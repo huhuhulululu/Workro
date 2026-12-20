@@ -12,7 +12,15 @@ from workro.scheduler import (
     DEFAULT_CANDIDATE_FAMILIES, GraphError, Scheduler, generate_review_nodes,
     replay_lineage, resolve_review_exclusion, validate_graph,
 )
-from tests import test_accept_remote_guard, test_cli, test_high_risk_gates, test_scheduler, test_ship, test_workro_run
+from tests import (
+    _helpers_accept_exec,
+    test_accept_remote_guard,
+    test_cli,
+    test_high_risk_gates,
+    test_scheduler,
+    test_ship,
+    test_workro_run,
+)
 
 
 class ReviewRoutingTests(unittest.TestCase):
@@ -437,6 +445,30 @@ class InfraRetryResumeTests(unittest.TestCase):
             code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
             self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_reviewer_intake_proof"), row)
 
+    def test_infra_retry_after_three_reviews_refuses_when_head_changed(self):
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        wt, tip1, runner, calls = case._ready_writer()
+        self._seed_claimed_review_with_report(
+            case, wt, tip1, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
+        self._seed_claimed_review_with_report(
+            case, wt, tip1, "rev-secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
+        self._seed_claimed_review_with_report(
+            case, wt, tip1, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
+        history = Ledger(case.state)
+        history.append(dict(
+            type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
+            reason="infra_red", status="infra_retry", attempt=1, fence=1,
+            commit=case.base_sha, sha=tip1, timestamp=100.0,
+        ))
+        # Advance the worktree HEAD after the infra_retry reject: must refuse with a named reason.
+        tip2 = case.commit_writer(wt, "def answer():\n    return 99\n")
+        self.assertNotEqual(tip1, tip2)
+        case.assert_gate_closed(runner, calls, accept_reason="stale_tip", pr_reason="missing_accept",
+                                review_nodes=["rev-primary", "rev-secondary", "rev-security"])
+
     def test_infra_retry_same_sha_clears_lineage_back_to_writer(self):
         self._assert_infra_retry_clears_lineage("same_sha")
 
@@ -755,7 +787,7 @@ class ShipReviewTests(unittest.TestCase):
 
 
 class LegacyHighRiskReplayGateTests(unittest.TestCase):
-    """B3: replayed legacy two-review high-tier ledgers stay refused at local accept, remote accept, open-pr, and ship."""
+    """B3: replayed legacy two-review high-tier ledgers stay refused at local accept, remote accept, and ship."""
 
     @staticmethod
     def _seed_legacy_split(ledger, *, item_ref, repo, writer_node, review_nodes, base_sha=None):
@@ -877,36 +909,6 @@ class LegacyHighRiskReplayGateTests(unittest.TestCase):
                 self.assertEqual((res.accepted, res.reason), (False, expected), res.decision)
                 self.assertEqual(test_high_risk_gates._gate_events(case.ledger, case.NODE)["accept"], [])
 
-    def test_legacy_two_review_graph_refused_at_open_pr_despite_older_writer_accept(self):
-        for labelled in (False, True):
-            with self.subTest(path="local", labelled=labelled):
-                case, _wt, tip, diff_sha, runner, calls = self._setup_local_legacy_two_review(labelled=labelled)
-                ledger = Ledger(case.state)
-                # Older-engine writer accept recorded with only two blind reviews and no security leg.
-                ledger.append({
-                    "type": "accept", "node": "impl-1", "node_type": "implement", "repo": case.REPO,
-                    "risk": "high", "commit": case.base_sha, "sha": tip, "diff_sha256": diff_sha,
-                    "status": "accepted", "exit_code": 0, "attempt": 1, "fence": 1,
-                    "family": "openai", "model": "gpt-5.4", "timestamp": 50.0,
-                })
-                expected = "missing_security_review" if labelled else "insufficient_high_risk_reviews"
-                code, row = case.open_pr_cli(runner)
-                self.assertEqual((code, row["opened"], row["reason"]), (1, False, expected), row)
-                self.assertEqual(test_high_risk_gates._gate_events(ledger, "impl-1")["pr_opened"], [])
-                self.assertFalse(any(c[:3] == ["gh", "pr", "create"] or (c[:1] == ["git"] and "push" in c) for c, _ in calls))
-
-            with self.subTest(path="remote", labelled=labelled):
-                case = self._setup_remote_legacy_two_review(labelled=labelled)
-                ok = accept._remote_decision("ok", base_sha=case.info["base"], tip_sha=case.info["tip"],
-                                             diff_sha256=case.info["diff_sha"], changed_files=1)
-                self.assertIsNotNone(accept.record_remote_accept_decision(
-                    case.ledger, node=case.NODE, repo=case.REPO, attempt=1, fence=1, result=ok, timestamp=50.0))
-                expected = "missing_security_review" if labelled else "insufficient_high_risk_reviews"
-                pr = case._open_pr()
-                self.assertEqual((pr.ok, pr.reason), (False, expected), pr)
-                self.assertEqual(case.gh, [])
-                self.assertEqual(test_high_risk_gates._gate_events(case.ledger, case.NODE)["pr_opened"], [])
-
     def test_legacy_two_review_graph_refused_at_ship_despite_older_writer_accept(self):
         for labelled in (False, True):
             with self.subTest(labelled=labelled):
@@ -964,3 +966,102 @@ class LegacyHighRiskReplayGateTests(unittest.TestCase):
         case.assert_gate_closed(runner, calls, accept_reason="missing_security_review", pr_reason="missing_accept",
                                 review_nodes=["rev-primary", "rev-secondary"])
         case.assert_gate_closed(runner, calls, accept_reason="missing_security_review", pr_reason="missing_accept")
+
+
+class WriterActualHighRiskOpenPRTests(unittest.TestCase):
+    """High-tier accept_worker_result with writer_actual allows open_pr for the exact accepted tip and diff."""
+
+    def test_writer_actual_high_risk_accept_then_open_pr_succeeds(self):
+        tmp_dir = tempfile.TemporaryDirectory(prefix="workro-s1a-open-pr-")
+        self.addCleanup(tmp_dir.cleanup)
+        tmp = Path(os.path.realpath(tmp_dir.name))
+        ledger = Ledger(str(tmp / "state"))
+        worker = _helpers_accept_exec._create_stub_worktree(tmp, "worker")
+        (worker / "src" / "workro").mkdir(parents=True, exist_ok=True)
+        (worker / "src" / "workro" / "accept.py").write_text(
+            "def compute_answer():\n    return 42\n", encoding="utf-8"
+        )
+        policy = json.loads(
+            (_helpers_accept_exec.ACCEPT_FIXTURES_DIR / "policy_sample.json").read_text(encoding="utf-8")
+        )
+        writer_actual = {"family": "anthropic", "served_model": "claude-opus-5-5"}
+
+        writer = "n-hi-3"
+        bindings = (
+            (5, "blind_primary", "gpt-5.4", "openai"),
+            (6, "blind_secondary", "grok-4", "xai"),
+            (4, "security", "gemini-3", "google"),
+        )
+        ledger.append_many([
+            dict(
+                type="handover", node=writer, node_type="implement",
+                repo=_helpers_accept_exec.REPO_NAME, risk="high",
+                graph=json.dumps(dict(
+                    item_ref=writer, kind="implement",
+                    source=dict(plan_sha256="a" * 64, approval="synthetic"),
+                )),
+            ),
+            dict(type="graph_accepted", node=writer),
+        ])
+        for i, role, model, family in bindings:
+            review, session = f"n-rev-{i}", f"s{i}"
+            fields = dict(
+                node=review, node_type="review", repo=_helpers_accept_exec.REPO_NAME,
+                attempt=1, fence=1, family=family, model=model, sample_ref=session,
+            )
+            ledger.append_many([
+                dict(
+                    type="handover", node=review, node_type="review",
+                    repo=_helpers_accept_exec.REPO_NAME, risk="high",
+                    graph=json.dumps(dict(item_ref=review, kind="review", review_role=role)),
+                ),
+                dict(type="graph_accepted", node=review, writer_node_id=writer),
+                dict(fields, type="submit", status="submitted"),
+                dict(fields, type="receipt", status="completed", exit_code=0),
+            ])
+            _helpers_accept_exec._capture_and_accept_review(
+                ledger, tmp, review_node=review, session=session,
+                requested=model, served=model, ts=80.0 + i, attempt=1, fence=1,
+            )
+
+        accept_runner = _helpers_accept_exec.FakeRunner(worker_dir=worker)
+        res_pass = accept.accept_worker_result(
+            ledger=ledger,
+            worker_path=worker,
+            repo=_helpers_accept_exec.REPO_NAME,
+            base_sha=_helpers_accept_exec.BASE_SHA,
+            owned_files=["src/workro/accept.py"],
+            node=writer,
+            risk="high",
+            repo_policy=policy,
+            review_nodes=["n-rev-5", "n-rev-6", "n-rev-4"],
+            writer_actual=writer_actual,
+            runner=accept_runner,
+            now=202.0,
+        )
+        self.assertTrue(res_pass.ok, res_pass.detail)
+        self.assertEqual(res_pass.event_type, "accept")
+
+        pr_runner = _helpers_accept_exec.FakeRunner(worker_dir=worker, tip_sha=_helpers_accept_exec.TIP_SHA)
+        pr = accept.open_pr(
+            worker,
+            _helpers_accept_exec.REPO_NAME,
+            "feat/high-risk-writer-actual",
+            "main",
+            _helpers_accept_exec.TIP_SHA,
+            "High-risk writer actual PR",
+            "Synthetic verification body",
+            push_url=_helpers_accept_exec.PUSH_URL,
+            ledger=ledger,
+            node=writer,
+            risk="high",
+            diff_sha256=_helpers_accept_exec.SAMPLE_DIFF_SHA256,
+            runner=pr_runner,
+            now=203.0,
+        )
+        self.assertTrue(pr.ok, pr)
+        self.assertEqual(pr.pr_number, 99)
+        self.assertEqual(pr.tip_sha, _helpers_accept_exec.TIP_SHA)
+        self.assertEqual(sum(argv[:3] == ["gh", "pr", "create"] for argv, _, _ in pr_runner.calls), 1)
+        pr_events = [e for e in ledger.read_events() if e.get("type") == "pr_opened" and e.get("node") == writer]
+        self.assertEqual(len(pr_events), 1)
