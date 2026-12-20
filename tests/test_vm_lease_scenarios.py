@@ -462,7 +462,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
         self.assertIn("no long-lived GitHub or owner credentials", gv["probe"])
 
     def test_scenario_provider_rc5_trips_vm_plane_breaker_only_other_planes_route_no_exit_23(self) -> None:
-        from tests.test_vm_adapter import _init_test_git_repos
+        from tests.test_vm_adapter import _init_test_git_repos, _write_writer_config
         from workro.lane_contract import Attempt
         from workro.vm_adapter import VM_PLANE, VMPlaneBreaker, VMWriterAdapter
 
@@ -494,6 +494,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
                     (0, json.dumps({"status": "leased", "handle": "h-should-not-run"})),
                 ],
             )
+            _write_writer_config(cfg_dir)
             writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=cfg_dir), breaker=breaker)
             a1 = Attempt("instabox-vm", "task-rc5", 1, base_sha, 1200.0, 1000.0, "tok-rc5-1")
             res1 = writer.execute(
@@ -564,6 +565,7 @@ class VmLeaseScenarioTableTests(unittest.TestCase):
                 ],
                 name="run-rc5-entry",
             )
+            _write_writer_config(run_cfg)
             run_writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(config_dir=run_cfg), breaker=breaker)
             a3 = Attempt("instabox-vm", "task-run-rc5", 1, base_sha, 1500.0, 1320.0, "tok-rc5-3")
             res3 = run_writer.execute(

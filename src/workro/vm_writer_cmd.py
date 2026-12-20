@@ -1,16 +1,16 @@
-"""Pure, stateless helpers for VM writer verify suite commands and base tarballs.
-
-Standalone stdlib-only module (Python 3.9+ compatible) with no ledger,
-spec-file, or breaker side effects.
-"""
+"""VM writer configuration, verify commands and base tarballs."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 import gzip
+from ipaddress import IPv6Address
 import io
+import json
 import math
 import os
+from pathlib import Path
+import re
 import stat
 import subprocess
 import tarfile
@@ -18,6 +18,9 @@ import tempfile
 import threading
 import time
 from typing import Dict, List, NamedTuple, Optional, Tuple, Union
+from urllib.parse import urlsplit
+
+from .policy import read_config_object
 
 PathLikeStr = Union[str, os.PathLike]
 
@@ -49,6 +52,86 @@ _GIT_ISOLATION_ENV: Dict[str, str] = {
     "LANG": "C",
     "LC_ALL": "C",
 }
+
+
+class VMWriterConfig(NamedTuple):
+    key_file: str
+    gateway_base_url: str
+    model: str
+    claude_sha256_prefix: str
+    claude_version: str
+
+
+def _valid_writer_url(value: str) -> bool:
+    url = urlsplit(value)
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.port == 0 or url.netloc.endswith(":") or re.search(r"[\s\\?#]", value)):
+        return False
+    if url.netloc.startswith("["):
+        IPv6Address(url.hostname)
+        return re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", url.netloc) is not None
+    return all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+               for label in url.hostname.split("."))
+
+
+def _model_allowed(cfg: VMWriterConfig, key_stat: os.stat_result) -> bool:
+    """Read the sibling cache as one model per line or a JSON list of names."""
+    path = cfg.key_file + ".models"
+    cache_stat = os.lstat(path)
+    if not stat.S_ISREG(cache_stat.st_mode) or os.path.samestat(cache_stat, key_stat):
+        return False
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not os.path.samestat(os.fstat(fd), cache_stat):
+            return False
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        return False
+    text = data.decode("utf-8")
+    if text.lstrip().startswith(("[", "{")):
+        models = json.loads(text)
+        return isinstance(models, list) and all(type(m) is str for m in models) and cfg.model in models
+    return cfg.model in text.splitlines()
+
+
+def load_vm_writer_config(config_dir: Path, repo: Optional[str] = None) -> VMWriterConfig:
+    """Check operator policy and file metadata without opening the credential."""
+    path = config_dir / "vm-writer.json"
+    try:
+        if repo and path.resolve().is_relative_to(Path(repo).resolve()):
+            raise ValueError
+        doc = read_config_object(path)
+        if set(doc) != set(VMWriterConfig._fields) or not all(
+            type(v) is str and v and v == v.strip() and v.isprintable() for v in doc.values()
+        ):
+            raise ValueError
+        cfg = VMWriterConfig(**doc)
+        if (not _valid_writer_url(cfg.gateway_base_url)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*", cfg.model)
+                or not re.fullmatch(r"[0-9a-fA-F]{1,64}", cfg.claude_sha256_prefix)):
+            raise ValueError
+    except (ValueError, OSError, RuntimeError):
+        raise ValueError("vm_writer_config_invalid") from None
+    try:
+        key = Path(cfg.key_file)
+        if (not key.is_absolute() or ".ssh" in key.parts or str(key.resolve(strict=True)) != cfg.key_file
+                or (repo and key.is_relative_to(Path(repo).resolve()))):
+            raise ValueError
+        st = key.lstat()
+        parent = key.parent.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or stat.S_IMODE(st.st_mode) != 0o600 or not st.st_size
+                or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                or stat.S_IMODE(parent.st_mode) != 0o700):
+            raise ValueError
+    except (ValueError, OSError, RuntimeError):
+        raise ValueError("vm_writer_key_invalid") from None
+    try:
+        if not _model_allowed(cfg, st):
+            raise ValueError
+    except (ValueError, OSError, RecursionError):
+        raise ValueError("vm_writer_model_not_allowed") from None
+    return cfg
 
 
 def _heredoc_delim(index: int, cmd: str) -> str:

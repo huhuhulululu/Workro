@@ -55,11 +55,11 @@ def _make_tarball(path: Path, files: dict[str, bytes] | None = None, *, extra_me
     return path
 
 
-def _repo_env(root: Path) -> dict:
+def _repo_env(root: Path, *, existing_repo=False) -> dict:
     repo = root / "repo"
     policy = root / "repo-policy.json"
     cloud = root / "cloud.md"
-    if not repo.exists():
+    if not repo.exists() or existing_repo:
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
                         "https://example.invalid/example/repo.git"], check=True)
@@ -108,7 +108,7 @@ def _write_fake_provider(root: Path, cfg: dict, *, name: str = "fake-provider") 
 
     script = root / name
     body = f"""#!{sys.executable}
-import json, os, shutil, signal, sqlite3, subprocess, sys, time
+import json, os, shlex, shutil, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 STATE = Path({str(state_dir)!r})
@@ -228,6 +228,11 @@ if act == "create":
 
 if act == "push":
     p = CFG.get("push", {{}})
+    if len(rest) == 3 and rest[2].endswith("/writer.prompt"):
+        dest = Path(rest[2])
+        assert dest.parent.parent == STATE / "vm-tmp"
+        shutil.copyfile(rest[1], dest)
+        sys.exit(0)
     if len(rest) >= 3:
         staged_path = Path(rest[1])
         resolved_path = staged_path.resolve()
@@ -251,6 +256,19 @@ if act == "push":
     if "doc" in p:
         sys.stdout.write(json.dumps(p["doc"]) + "\\n")
     sys.exit(p.get("rc", 0))
+
+if act == "exec-stdin" and CFG.get("exec_json", {{}}).get("run_wrapper_locally"):
+    command = rest[2]
+    root = Path(shlex.split(command)[-1])
+    assert root.parent == STATE / "vm-tmp"
+    proc = subprocess.run(["sh", "-c", command], capture_output=True, timeout=int(rest[1]))
+    if proc.returncode:
+        sys.exit(proc.returncode)
+    assert (root / "writer.key").stat().st_mode & 0o777 == 0o600
+    (STATE / "key-mode-ok").touch()
+    if not CFG.get("drop_key_sentinel"):
+        sys.stdout.buffer.write(proc.stdout)
+    sys.exit(0)
 
 if act == "exec-json":
     e = CFG.get("exec_json", {{}})
@@ -283,7 +301,8 @@ if act == "exec-json":
         obs = json.loads((STATE / "push_observed.json").read_text(encoding="utf-8"))
         tar_copy = str(STATE / "pushed.tar")
         calls = [json.loads(line) for line in (STATE / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
-        push_call = [x for x in calls if len(x["argv"]) >= 5 and x["argv"][1] == "push"][-1]
+        push_call = [x for x in calls if len(x["argv"]) >= 5 and x["argv"][1] == "push"
+                     and x["argv"][4].endswith(".tar")][-1]
         remote_tar = push_call["argv"][4]
         if remote_tar in wrapper:
             Path(tar_copy).write_bytes(bytes.fromhex(obs["pushed_bytes"]))
@@ -359,7 +378,7 @@ if act == "job-start":
             "    json.dump({{'rc': rc, 'pid': os.getpid()}}, fh)\\n"
             "os.replace(tmp, done_path)\\n"
         )
-        run_env = dict(os.environ, TMPDIR=str(vm_tmp))
+        run_env = dict(os.environ, TMPDIR=str(vm_tmp), ANTHROPIC_AUTH_TOKEN="inherited-placeholder")
         proc = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", helper_code, rest[1], str(done_path)],
             stdin=subprocess.DEVNULL,
@@ -415,7 +434,10 @@ if act == "job-wait":
             time.sleep(0.01)
         done = json.loads(done_path.read_text(encoding="utf-8"))
         rc_val = int(done["rc"])
-        sys.stdout.write(json.dumps({{"status": "exited", "exit_code": rc_val}}) + "\\n")
+        result = {{"status": "exited", "exit_code": rc_val}}
+        if jw.get("synthetic_stderr"):
+            result["stderr"] = bytes(65 + (i * 7) % 26 for i in range(37)).decode()
+        sys.stdout.write(json.dumps(result) + "\\n")
         if jw.get("propagate_rc"):
             sys.exit(rc_val if rc_val >= 0 else 128 + (-rc_val))
         sys.exit(0)
@@ -669,12 +691,13 @@ elif args[1] not in ('push', 'delete'):
         self.assertEqual((code, result["status"]), (0, "released"))
 
     def test_writer_executes_with_snapshot_metadata_and_local_delivery(self):
-        from tests.test_vm_adapter import _init_test_git_repos
+        from tests.test_vm_adapter import _init_test_git_repos, _write_writer_config
         from workro.lane_contract import Attempt
         from workro.vm_adapter import VMWriterAdapter
 
         bare, base, base_sha = _init_test_git_repos(self.root)
         cfg = _write_adapter_config(self.root, provider_cmd=self.provider)
+        _write_writer_config(cfg)
         writer = VMWriterAdapter(lease_adapter=VMLeaseAdapter(
             config_dir=cfg, env=self.env, env_allowlist=KEYLESS_ENV_ALLOWLIST))
         (self.root / "result").write_text("m_synthetic\nimage_id=snapshot_1")
