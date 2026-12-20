@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import pickle
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,10 @@ from workro.vm_keyscan import (
 )
 
 EXPECTED_FIELDS = ("status", "hit_count", "file_count", "error_class")
+# Values from the module under test; read as attributes so that the N1-N4
+# regressions still import (and fail for their own reason) on round 2.
+MIN_KEY = 24
+WITHHELD = "KeyScanResult(withheld)"
 
 
 def _synthetic_fake_key() -> str:
@@ -43,7 +48,7 @@ def _synthetic_fake_key() -> str:
 
 
 def _letters_key() -> bytes:
-    return ("synthLetters" + "OnlyKeyAbc").encode("ascii")
+    return ("synthLetters" + "OnlyKeyAbcXyzQrs").encode("ascii")
 
 
 def _hex_key() -> bytes:
@@ -54,13 +59,13 @@ def _escape_key() -> bytes:
     # Bytes that repr()/ascii()/JSON render as escapes: control characters,
     # backslash, both quotes, DEL, a tab, and non-UTF-8 high bytes. Not valid
     # UTF-8, so it cannot be a file name on macOS (APFS refuses it).
-    return b"\x01synth\x1b\\esc'\"\x7f\t\xff\x80tail"
+    return b"\x01synth\x1b\\esc'\"\x7f\t\xff\x80tail-padding"
 
 
 def _escape_name_key() -> bytes:
     # Escaped by repr() as well, but valid UTF-8 (U+0080 and U+00FF as two-byte
     # sequences), so it can be planted in file and directory names everywhere.
-    return b"\x01synth\x1b\\esc'\"\x7f\t\xc3\xbf\xc2\x80tail"
+    return b"\x01synth\x1b\\esc'\"\x7f\t\xc3\xbf\xc2\x80tail-padding"
 
 
 def _fs_accepts_name(directory: str, name: bytes) -> bool:
@@ -148,7 +153,12 @@ class _KeyscanTestBase(unittest.TestCase):
         self.addCleanup(self._restore_mode, path, 0o600)
 
     def _assert_fixed_result(self, res: KeyScanResult) -> None:
-        self.assertIs(type(res), KeyScanResult)
+        self.assertIsInstance(res, KeyScanResult)
+        renderings = {repr(res), str(res), audit_record(res)}
+        if renderings != {WITHHELD}:
+            self.assertEqual(str(res), repr(res))
+            self.assertTrue(repr(res).startswith("KeyScanResult(status="))
+            self.assertEqual(set(json.loads(audit_record(res))), set(EXPECTED_FIELDS))
         self.assertIn(res.status, (STATUS_CLEAN, STATUS_HIT, STATUS_ERROR))
         self.assertIs(type(res.hit_count), int)
         self.assertIs(type(res.file_count), int)
@@ -313,64 +323,279 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertEqual(ctx.exception.args, ("invalid_result",))
         self.assertIsNone(ctx.exception.__context__)
 
-    # M1/M3 (key inside the output vocabulary): a key that could occur in
-    # any fixed output text is refused before scanning with a returned error
-    # result; the scan never raises, even with a hit next to an unreadable
-    # file.
-    def test_m1_key_in_output_vocabulary_is_refused_without_raising(self) -> None:
-        tree = os.path.join(self.root, "m1-vocab")
-        locked = self._write_file(tree, "zz-locked", b"clean\n")
-        self._lock_file(locked)
-        for degenerate in (
-            b"o",
-            b"file",
-            b"symlink",
-            b"error",
-            b"1234",
-            b"KeyScanResult(status=",
-            b"hit_count=12, fi",
-            b'"file_count":90,"hit',
-            b"key_in_output_vocabulary",
-        ):
-            with self.subTest(key=degenerate):
-                self._write_file(tree, "a-hit.log", b"k=" + degenerate + b"\n")
-                key_path = self._write_key_file(b"vocab-key", degenerate + b"\n")
+    # Too-short keys: a key shorter than MIN_KEY_BYTES is refused before any
+    # target is read, whatever its content; the scan never raises.
+    def test_m1_too_short_key_is_refused_before_scanning(self) -> None:
+        self.assertEqual(vm_keyscan.MIN_KEY_BYTES, MIN_KEY)
+        self.assertEqual(vm_keyscan.WITHHELD_RENDERING, WITHHELD)
+        self.assertLess(len(WITHHELD), MIN_KEY)
+        self.assertFalse(hasattr(ErrorClass, "KEY_IN_OUTPUT_VOCABULARY"))
+        tree = os.path.join(self.root, "m1-short")
+        self._lock_file(self._write_file(tree, "zz-locked", b"clean\n"))
+        for short in (b"Q", b"o", b"1234", b"symlink", b"x" * (MIN_KEY - 1)):
+            with self.subTest(key=short):
+                self._write_file(tree, "a-hit.log", b"k=" + short + b"\n")
+                key_path = self._write_key_file(b"short-key", short + b"\n")
                 res = scan_for_key(key_path, [tree])
-                self.assertIs(type(res), KeyScanResult)
+                self.assertIsInstance(res, KeyScanResult)
                 self.assertEqual(res.status, STATUS_ERROR)
-                self.assertEqual(
-                    res.error_class, ErrorClass.KEY_IN_OUTPUT_VOCABULARY
-                )
+                self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT)
                 self.assertEqual((res.hit_count, res.file_count), (0, 0))
+        # Exactly MIN_KEY_BYTES is accepted.
+        exact = b"y" * MIN_KEY
+        key_path = self._write_key_file(b"exact-key", exact + b"\n")
+        hit_dir = os.path.join(self.root, "m1-exact")
+        self._write_file(hit_dir, "a.log", b"k=" + exact + b"\n")
+        res = scan_for_key(key_path, [hit_dir])
+        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
 
-        # Keys that only resemble the vocabulary are usable.
-        for usable in (b"Q", b"symlinkZ", b"hit_count=x"):
-            with self.subTest(key=usable):
-                key_path = self._write_key_file(b"usable-key", usable + b"\n")
-                hit_dir = os.path.join(self.root, "m1-usable")
-                self._write_file(hit_dir, "a.log", b"k=" + usable + b"\n")
-                res = scan_for_key(key_path, [hit_dir])
-                self.assertEqual(res.status, STATUS_HIT)
-                self._assert_no_key_anywhere(res, usable)
-                for member in ErrorClass:
-                    self._assert_no_key_anywhere(
-                        KeyScanResult(STATUS_ERROR, 12, 90, member), usable
+    # N1 (round 2 review): a key equal to an error class value, or to the
+    # fixed text around one, is scanned and never rendered.
+    def test_n1_key_equal_to_error_class_text_is_never_rendered(self) -> None:
+        tree = os.path.join(self.root, "n1")
+        fifo_dir = os.path.join(tree, "fifo")
+        os.makedirs(fifo_dir)
+        os.mkfifo(os.path.join(fifo_dir, "pipe.fifo"), 0o600)
+        keys = [b"key_in_output_vocabulary"]
+        for member in ErrorClass:
+            keys.append(("error_class='" + member.value + "')").encode("ascii"))
+            keys.append(('"error_class":"' + member.value + '"').encode("ascii"))
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertGreaterEqual(len(key), MIN_KEY)
+                key_path = self._write_key_file(b"n1-key", key + b"\n")
+                hit_dir = os.path.join(tree, "hit")
+                self._write_file(hit_dir, "a.log", b"k=" + key + b"\n")
+                self._write_file(fifo_dir, "a.log", b"k=" + key + b"\n")
+                hit = scan_for_key(key_path, [hit_dir])
+                self._assert_no_key_anywhere(hit, key)
+                self.assertEqual((hit.status, hit.hit_count), (STATUS_HIT, 1))
+                results = [
+                    hit,
+                    scan_for_key(key_path, [os.path.join(tree, "absent")]),
+                    scan_for_key(key_path, [fifo_dir]),
+                    scan_for_key(key_path, []),
+                ]
+                self.assertEqual(
+                    [r.error_class for r in results],
+                    [
+                        None,
+                        ErrorClass.WALK_ERROR,
+                        ErrorClass.NON_REGULAR_ENTRY,
+                        ErrorClass.INVALID_PATHS,
+                    ],
+                )
+                for res in results:
+                    self._assert_no_key_anywhere(res, key)
+
+    # N2 (round 2 review): a group readable key file whose key equals the
+    # KEY_FILE_PERMISSIONS value gives that class without rendering the key.
+    def test_n2_permissions_value_key_in_0640_file_is_not_rendered(self) -> None:
+        self._write_file(self.scan_root, "ok.txt", b"ok\n")
+        for key in (
+            ErrorClass.KEY_FILE_PERMISSIONS.value.encode("ascii"),
+            b"error_class='key_file_permissions')",
+        ):
+            for mode in (0o640, 0o604, 0o644):
+                with self.subTest(key=key, mode=oct(mode)):
+                    key_path = self._write_key_file(b"n2-key", key + b"\n", mode)
+                    res = scan_for_key(key_path, [self.scan_root])
+                    self.assertEqual(res.status, STATUS_ERROR)
+                    self.assertEqual(res.error_class, ErrorClass.KEY_FILE_PERMISSIONS)
+                    self.assertEqual((res.hit_count, res.file_count), (0, 0))
+                    for text in (repr(res), str(res), ascii(res), audit_record(res)):
+                        self.assertNotIn(key, text.encode("ascii"))
+                    if len(key) >= MIN_KEY:
+                        # A shorter key equals the error_class value itself,
+                        # which the field must still hold.
+                        self._assert_no_key_anywhere(res, key)
+
+    # N3 (round 2 review): a digit-only key of adequate length scans as is.
+    def test_n3_digit_only_key_scans_normally(self) -> None:
+        key = "".join(str(index % 10) for index in range(32)).encode("ascii")
+        key_path = self._write_key_file(b"n3-key", key + b"\n")
+        hit_dir = os.path.join(self.root, "n3-hit")
+        self._write_file(hit_dir, "a.log", b"k=" + key + b"\n")
+        self._write_file(hit_dir, "b.log", b"k=0\n")
+        res = scan_for_key(key_path, [hit_dir])
+        self.assertEqual(res.status, STATUS_HIT)
+        self.assertEqual((res.hit_count, res.file_count), (1, 2))
+        self.assertIsNone(res.error_class)
+        clean_dir = os.path.join(self.root, "n3-clean")
+        self._write_file(clean_dir, "a.log", b"k=" + key[:-1] + b"\n")
+        res = scan_for_key(key_path, [clean_dir])
+        self.assertEqual((res.status, res.file_count), (STATUS_CLEAN, 1))
+        self._assert_no_key_anywhere(res, key)
+
+    # N4 (round 2 review): out-of-range counts are refused in the constructor
+    # with the module's own error; rendering a valid result never raises.
+    def test_n4_out_of_range_counts_refused_by_constructor(self) -> None:
+        for label, bad in (("huge", 10**5000), ("max+1", 10**12 + 1), ("neg", -1)):
+            for field in ("hit_count", "file_count"):
+                with self.subTest(field=field, value=label):
+                    kwargs = {"status": STATUS_HIT, "hit_count": 1, field: bad}
+                    with self.assertRaises(KeyScanError) as ctx:
+                        KeyScanResult(**kwargs)
+                    self.assertEqual(ctx.exception.error_class, ErrorClass.INVALID_RESULT)
+                    self.assertEqual(ctx.exception.args, ("invalid_result",))
+                    self.assertIsNone(ctx.exception.__context__)
+        top = vm_keyscan.MAX_COUNT
+        self.assertEqual(top, 10**12)
+        res = KeyScanResult(STATUS_ERROR, top, top, ErrorClass.WALK_ERROR)
+        self.assertIn(str(top), repr(res))
+        self.assertEqual(json.loads(audit_record(res))["file_count"], top)
+
+    # Property: every fixed word of the module (identifiers, literals and the
+    # rendered text around them) used as the key - padded to MIN_KEY_BYTES,
+    # as a MIN_KEY_BYTES window of the rendering holding it, and as is when
+    # shorter - never appears in repr, str or audit output of any result.
+    def test_m1_property_module_words_as_key_never_rendered(self) -> None:
+        source = Path(vm_keyscan.__file__).read_text(encoding="utf-8")
+        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", source))
+        words.update(member.value for member in ErrorClass)
+        words.update(member.name for member in ErrorClass)
+        words.update((STATUS_CLEAN, STATUS_HIT, STATUS_ERROR, WITHHELD))
+
+        cases = self._property_cases()
+        renderings = set()
+        for _, expected, _ in cases:
+            if expected is not None:
+                renderings.update((repr(expected), audit_record(expected)))
+        renderings.add(WITHHELD)
+        for text in list(renderings):
+            words.update(re.findall(r"\w+|[^\w\s]+", text))
+
+        keys = set()
+        padded = set()
+        short_words = set()
+        for word in sorted(words):
+            raw = word.encode("ascii")
+            if len(raw) < MIN_KEY:
+                short_words.add(raw)
+                padded.add(raw + b"#" * (MIN_KEY - len(raw)))
+            else:
+                keys.add(raw)
+            for text in renderings:
+                keys.update(self._windows(text.encode("ascii"), raw))
+        windows_in_output = [k for k in keys if any(k in t.encode() for t in renderings)]
+        self.assertGreater(len(windows_in_output), 100)
+
+        # Keys that occur in some rendering, and long words, go through every
+        # case; '#'-padded short words (no rendering holds '#') go through a
+        # hit, an error and a refused key file.
+        padded -= keys
+        padded_cases = [c for c in cases if c[0] in ("hit", "walk", "loose")]
+        for key in sorted(keys):
+            self.assertGreaterEqual(len(key), MIN_KEY)
+            self._check_property_key(key, cases)
+        for key in sorted(padded):
+            self.assertEqual(len(key), MIN_KEY)
+            self._check_property_key(key, padded_cases)
+        for key in sorted(short_words):
+            key_path = self._write_key_file(b"prop-key", key + b"\n")
+            res = scan_for_key(key_path, [self._prop_hit])
+            self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT, msg=key)
+            self.assertEqual((res.hit_count, res.file_count), (0, 0))
+            normal = KeyScanResult(STATUS_ERROR, 0, 0, ErrorClass.KEY_TOO_SHORT)
+            if key in repr(normal).encode() or key in audit_record(normal).encode():
+                self.assertEqual(repr(res), WITHHELD, msg=key)
+                self.assertEqual(audit_record(res), WITHHELD, msg=key)
+            else:
+                self.assertEqual(repr(res), repr(normal), msg=key)
+            if key not in WITHHELD.encode():
+                for text in (repr(res), str(res), audit_record(res)):
+                    self.assertNotIn(key, text.encode("ascii"), msg=key)
+
+    @staticmethod
+    def _windows(text: bytes, word: bytes):
+        size = max(MIN_KEY, len(word))
+        found = set()
+        start = text.find(word)
+        while start != -1:
+            low = max(0, start + len(word) - size)
+            high = min(start, len(text) - size)
+            for begin in {low, high, (low + high) // 2}:
+                if 0 <= begin <= len(text) - size:
+                    window = text[begin:begin + size]
+                    if window == window.strip():
+                        found.add(window)
+            start = text.find(word, start + 1)
+        return found
+
+    def _property_cases(self):
+        base = os.path.join(self.root, "prop")
+        self._prop_hit = os.path.join(base, "hit")
+        self._prop_clean = os.path.join(base, "clean")
+        self._prop_locked = os.path.join(base, "locked")
+        self._prop_fifo = os.path.join(base, "fifo")
+        self._write_file(self._prop_clean, "ok.txt", b"ok\n")
+        self._lock_file(self._write_file(self._prop_locked, "zz-locked", b"x\n"))
+        os.makedirs(self._prop_fifo)
+        os.mkfifo(os.path.join(self._prop_fifo, "pipe.fifo"), 0o600)
+        err = STATUS_ERROR
+        return [
+            ("hit", KeyScanResult(STATUS_HIT, 1, 1), [self._prop_hit]),
+            ("clean", KeyScanResult(STATUS_CLEAN, 0, 1), [self._prop_clean]),
+            (
+                "walk",
+                KeyScanResult(err, 0, 0, ErrorClass.WALK_ERROR),
+                [os.path.join(base, "absent")],
+            ),
+            (
+                "unreadable",
+                KeyScanResult(err, 1, 2, ErrorClass.UNREADABLE_FILE),
+                [self._prop_locked],
+            ),
+            (
+                "fifo",
+                KeyScanResult(err, 1, 1, ErrorClass.NON_REGULAR_ENTRY),
+                [self._prop_fifo],
+            ),
+            ("paths", KeyScanResult(err, 0, 0, ErrorClass.INVALID_PATHS), []),
+            ("loose", None, [self._prop_clean]),
+            ("internal", None, [self._prop_clean]),
+            ("too-short", KeyScanResult(err, 0, 0, ErrorClass.KEY_TOO_SHORT), None),
+        ]
+
+    def _check_property_key(self, key: bytes, cases) -> None:
+        body = b"k=" + key + b"\n"
+        for directory in (self._prop_hit, self._prop_locked, self._prop_fifo):
+            self._write_file(directory, "a-hit.log", body)
+        key_path = self._write_key_file(b"prop-key", key + b"\n")
+        for label, expected, targets in cases:
+            if targets is None:
+                continue
+            if label == "loose":
+                loose = self._write_key_file(b"prop-loose", key + b"\n", 0o640)
+                res = scan_for_key(loose, targets)
+                expected_class = ErrorClass.KEY_FILE_PERMISSIONS
+            elif label == "internal":
+                with mock.patch.object(
+                    vm_keyscan, "_scan_target", side_effect=OSError(5, key)
+                ):
+                    res = scan_for_key(key_path, targets)
+                expected_class = ErrorClass.INTERNAL_ERROR
+            else:
+                res = scan_for_key(key_path, targets)
+                expected_class = None
+            if expected is None:
+                self.assertEqual(res.error_class, expected_class, msg=(label, key))
+                self.assertEqual((res.hit_count, res.file_count), (0, 0))
+                self.assertEqual(repr(res), WITHHELD)
+            else:
+                self.assertEqual(res, expected, msg=(label, key))
+                normal = (repr(expected), audit_record(expected))
+                if any(key in text.encode("ascii") for text in normal):
+                    self.assertEqual(
+                        {repr(res), str(res), audit_record(res)}, {WITHHELD}
                     )
-
-        # A symlinked key path is refused unread. Its error text may share
-        # bytes only with keys that would be refused if read directly.
-        target = self._write_key_file("symlink.key", b"symlink\n")
-        link = os.path.join(self.key_dir, "symlink-link")
-        os.symlink(target, link)
-        self.assertEqual(
-            scan_for_key(link, [self.scan_root]).error_class,
-            ErrorClass.KEY_FILE_SYMLINK,
-        )
-        self.assertEqual(
-            scan_for_key(target, [self.scan_root]).error_class,
-            ErrorClass.KEY_IN_OUTPUT_VOCABULARY,
-        )
-        self.assertFalse(hasattr(ErrorClass, "OUTPUT_COLLISION"))
+                else:
+                    self.assertEqual(
+                        (repr(res), audit_record(res)), normal, msg=(label, key)
+                    )
+            for text in (repr(res), str(res), audit_record(res)):
+                self.assertNotIn(key, text.encode("ascii"), msg=(label, key))
+            self._assert_no_key_anywhere(res, key)
 
     # M1 (internal failure): an unexpected exception inside the scan whose
     # text carries the key never escapes; the result is a fixed error.
@@ -417,6 +642,15 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
                 del res.hit_count
             self.assertEqual(copy.copy(res), res)
             self.assertEqual(pickle.loads(pickle.dumps(res)), res)
+            self.assertEqual(repr(copy.copy(res)), repr(res))
+            self.assertEqual(repr(pickle.loads(pickle.dumps(res))), repr(res))
+            if res is results[3]:
+                # Key file refused before its key was read: always withheld.
+                self.assertEqual(
+                    {repr(res), str(res), audit_record(res)}, {WITHHELD}
+                )
+                continue
+            self.assertIs(type(res), KeyScanResult)
             self.assertEqual(
                 repr(res),
                 "KeyScanResult(status={!r}, hit_count={}, file_count={}, "
@@ -448,6 +682,8 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
             dict(status=STATUS_HIT, hit_count=0),
             dict(status=STATUS_HIT, hit_count=True),
             dict(status=STATUS_CLEAN, file_count=-1),
+            dict(status=STATUS_CLEAN, file_count=10**12 + 1),
+            dict(status=STATUS_HIT, hit_count=10**5000),
             dict(status=STATUS_ERROR),
             dict(status=STATUS_CLEAN, error_class=ErrorClass.WALK_ERROR),
             dict(status=STATUS_ERROR, error_class="free text"),
@@ -795,9 +1031,16 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
                 self.assertEqual(res.hit_count, 0)
                 self.assertEqual(res.file_count, 0)
                 self._assert_no_key_anywhere(res, key)
-                self.assertEqual(
-                    json.loads(audit_record(res))["error_class"], expected.value
-                )
+                if expected == ErrorClass.KEY_FILE_EMPTY:
+                    # No key was found, so there is nothing to withhold.
+                    self.assertEqual(
+                        json.loads(audit_record(res))["error_class"], expected.value
+                    )
+                else:
+                    # Refused before the key was read: always withheld.
+                    self.assertEqual(
+                        {repr(res), str(res), audit_record(res)}, {WITHHELD}
+                    )
 
         # Open refused after the mode checks pass is also unreadable.
         real_open = os.open
@@ -880,13 +1123,16 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self.assertEqual(clean_res.hit_count, 0)
         self.assertEqual(clean_res.file_count, 1)
 
-        # Edge case: 1-byte key (overlap == 0) across > 1 MiB file.
-        one_byte_key = self._write_key_file("one.key", b"Q\n", 0o600)
-        one_dir = os.path.join(self.root, "one-byte-case")
-        self._write_file(one_dir, "after_chunk.bin", (b"x" * CHUNK_SIZE) + b"Q")
-        one_res = scan_for_key(one_byte_key, [one_dir])
-        self.assertEqual(one_res.status, STATUS_HIT)
-        self.assertEqual(one_res.hit_count, 1)
+        # Edge case: shortest accepted key split at every offset around 1 MiB.
+        min_key = b"Q" * (MIN_KEY - 1) + b"R"
+        min_key_file = self._write_key_file("min.key", min_key + b"\n", 0o600)
+        for split in range(1, MIN_KEY):
+            min_dir = os.path.join(self.root, f"min-key-{split}")
+            self._write_file(
+                min_dir, "split.bin", (b"x" * (CHUNK_SIZE - split)) + min_key + b"x"
+            )
+            min_res = scan_for_key(min_key_file, [min_dir])
+            self.assertEqual((min_res.status, min_res.hit_count), (STATUS_HIT, 1))
 
     # K3: a file or directory name holding the key is a hit, counted once per
     # entry, and the name itself is never reported.
@@ -924,10 +1170,12 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
 
         # Key containing '/' spanned across a dir/file relative path.
-        slash_key = b"synth-dir/synth-leaf"
+        slash_key = b"synth-dir-name/synth-leaf-name"
         slash_key_file = self._write_key_file("slash.key", slash_key + b"\n")
         slash_root = os.path.join(self.root, "k3-slash")
-        self._write_file(slash_root, os.path.join("synth-dir", "synth-leaf"), b"clean\n")
+        self._write_file(
+            slash_root, os.path.join("synth-dir-name", "synth-leaf-name"), b"clean\n"
+        )
         res = scan_for_key(slash_key_file, [slash_root])
         self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
         self._assert_no_key_anywhere(res, slash_key)
