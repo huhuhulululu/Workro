@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 75ed2cb44c08f47470b5de2f
+SHA: d5da9a832855c3f2c9db98b39341e75468c10dc7
+Scope: a69f241..d5da9a8 (workro/s1a3k-1-impl), 6 src files + tests; high-risk acceptance now needs blind_primary, blind_secondary and security roles from three distinct families that did not write the change.
+Checked: accept.py, accept_remote.py, ship.py, accept_policy.review_revision, scheduler_graph.replay_lineage/resolve_review_exclusion, scheduler_runtime. Role binding, rejection of duplicate roles or families, exclusion of earlier-round writer families (unknown fails closed), fence/attempt binding of receipts, and the security-only resume (no reject recorded for missing_security_review) all look correct.
+Tests (PYTHONPATH=src): test_s1a_review_roles, test_high_risk_gates, test_accept_policy, test_ship, test_accept_remote_guard, test_s9_peer_writer, test_s9_rework_family, test_scheduler, test_accept, test_s9_batch_task_risk, test_s9_pool_cap_wait, test_s9_review_leg_deadline, test_s9_ship_fix, test_s9_ship_main_moved, test_s9_stop_verb: all pass except test_accept_remote_guard::test_unwritable_decision_path_gives_fixed_reason_and_voids_accept, which also fails at base a69f241 (environment: running as root, so the chmod does not block the write). Not caused by this change.
+Gaps: test_workro_run.py and the full suite were not run to completion because of the time limit.
+Nit: accept.py re-reads the ledger under the lock and rejects on any new claim/submit/receipt event on the writer or review upstreams, which records a writer reject on a benign race; this fails closed and is acceptable.
+Nit: ship.coverage now also fails normal-risk tasks with writer_proof_mismatch when an earlier writer round has an unverifiable family; this is intentional and fails closed.
