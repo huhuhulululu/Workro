@@ -756,7 +756,7 @@ def replay_lineage(events, upstreams=None, *, prior_writer_families=None):
             continue
         if kind == "worker_release":
             if (ev.get("status") in CONFIRMED_WORKER_RELEASE_STATUSES
-                    and (state.get("unknown") or state.get("failed_receipt"))):
+                    and not state.get("receipt") and _attempt_produced_output(state)):
                 anchor = state.get("submit") or state.get("unknown_event") or {}
                 anchor_did = anchor.get("sample_ref")
                 if anchor_did is None or ev.get("sample_ref") == anchor_did:

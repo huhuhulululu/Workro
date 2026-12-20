@@ -783,6 +783,22 @@ class RealWriterCrossRoundExclusionTests(unittest.TestCase):
                 self.assertFalse(excl["blocked"], (node["id"], excl))
                 self.assertEqual(excl["excluded"], {"google", "openai"}, node["id"])
 
+    def test_submitted_writer_confirmed_stop_without_unknown_or_release_records_family(self):
+        events = [
+            dict(type="claim", node="writer", node_type="implement", attempt=1, fence=1, status="claimed", timestamp=1.0),
+            dict(type="route", node="writer", node_type="implement", attempt=1, fence=1,
+                 family="google", model="gemini-synthetic", timestamp=1.1),
+            dict(type="submit", node="writer", node_type="implement", attempt=1, fence=1,
+                 status="submitted", state="submitted", sample_ref="ctx_r1",
+                 family="google", model="gemini-synthetic", timestamp=1.2),
+            dict(type="worker_release", node="writer", node_type="implement", attempt=1, fence=1,
+                 sample_ref="ctx_r1", status="stopped_and_released", state="stopped_and_released",
+                 reason="checked stopped", command="proof:orca_worker_show", timestamp=1.3),
+        ]
+        prior = {}
+        replay_lineage(events, prior_writer_families=prior)
+        self.assertEqual(prior.get("writer"), {"google"})
+
 
 class ReviewResumeTests(test_workro_run._WorkroRunRealEndToEndBase, unittest.TestCase):
     def test_two_live_families_stop_then_only_security_runs_on_resume(self):
