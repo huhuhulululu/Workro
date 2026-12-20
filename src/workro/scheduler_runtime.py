@@ -5,10 +5,11 @@ import os
 from workro.ledger import Ledger, _is_finite_number, _is_strict_int
 from workro.redclass import VALID_RED_CLASSES, classify_failure
 from .scheduler_graph import (
-    RISK_LEVELS, GraphError, generate_review_nodes, validate_graph, _compute_ancestors,
+    RISK_LEVELS, CONFIRMED_WORKER_RELEASE_STATUSES, _ATTEMPT_RELEASE_STATUSES,
+    GraphError, generate_review_nodes, validate_graph, _compute_ancestors,
     review_upstream_map, has_valid_mainline, paths_overlap, _resolve_now, _node_feature_key,
     fill_priority, resolve_review_exclusion, classify_bound_receipt, _resolve_claimed_and_model,
-    _normalize_family, _normalize_git_sha, _is_retryable_infra_reject, replay_lineage, _validate_implement_provenance,
+    _normalize_family, _infra_retry_keeps_head, replay_lineage, _validate_implement_provenance,
 )
 
 
@@ -119,6 +120,7 @@ class Scheduler:
         actual_families, actual_errors = {}, {}
         active_submits = {nid: None for nid in self.nodes}
         active_submit_models, completed_receipts = {}, {nid: None for nid in self.nodes}
+        unknown_events, confirmed_unknown_stops = {}, {}
         needs_you, needs_you_seen = [], set()
         test_red_counts, infra_red_counts = {}, {}
         failure_samples, shelved_features = {}, {}
@@ -159,12 +161,8 @@ class Scheduler:
             st = states[nid]
             if etype == "reject":
                 if not st["unknown_submitted"] and st["fence"] >= 1 and ev.get("fence") == st["fence"]:
-                    if _is_retryable_infra_reject(ev) and st["done"]:
-                        rec = completed_receipts.get(nid) or {}
-                        rec_head = _normalize_git_sha(rec.get("commit"))
-                        ev_head = _normalize_git_sha(ev.get("sha"))
-                        if ev_head is None or rec_head is None or ev_head == rec_head:
-                            continue
+                    if st["done"] and _infra_retry_keeps_head(ev, completed_receipts.get(nid)):
+                        continue
                     settle(st, "rejected")
                     clear_work(nid, receipts=True, families=True, errors=True)
                 continue
@@ -200,8 +198,31 @@ class Scheduler:
                 else:
                     active_submit_models.pop(nid, None)
                 continue
+            if etype == "worker_release":
+                if (st["unknown_submitted"] and not st["done"]
+                        and ev.get("status") in CONFIRMED_WORKER_RELEASE_STATUSES
+                        and ev.get("fence") == st["fence"]
+                        and ev.get("attempt", st["attempt"]) == st["attempt"]):
+                    unk_did = (unknown_events.get(nid) or {}).get("sample_ref")
+                    if unk_did is None or ev.get("sample_ref") == unk_did:
+                        confirmed_unknown_stops[nid] = (st["attempt"], st["fence"], unk_did)
+                continue
             if etype == "release":
                 if ev.get("status") == "ownership_released":
+                    continue
+                if (st["unknown_submitted"] and not st["done"]
+                        and ev.get("status") in _ATTEMPT_RELEASE_STATUSES
+                        and ev.get("fence") == st["fence"]
+                        and ev.get("attempt", st["attempt"]) == st["attempt"]):
+                    stop_key = confirmed_unknown_stops.get(nid)
+                    if stop_key is not None and stop_key[:2] == (st["attempt"], st["fence"]) and (
+                        stop_key[2] is None or ev.get("sample_ref") == stop_key[2]
+                    ):
+                        st["unknown_submitted"] = False
+                        unknown_events.pop(nid, None)
+                        confirmed_unknown_stops.pop(nid, None)
+                        settle(st, "idle")
+                        clear_work(nid)
                     continue
                 if ev.get("status") == "released" and not st["unknown_submitted"] and not st["done"] and ev.get("fence", 0) == st["fence"]:
                     st.update(active=False, lease_until=None, status="released")
@@ -214,6 +235,8 @@ class Scheduler:
                 st.update(
                     active=True, unknown_submitted=True, needs_you_reported=True, status="unknown_submitted",
                 )
+                unknown_events[nid] = ev
+                confirmed_unknown_stops.pop(nid, None)
                 clear_work(nid)
                 report_key = (nid, st["attempt"], st["fence"])
                 if report_key not in needs_you_seen:
