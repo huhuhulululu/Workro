@@ -349,6 +349,106 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         res = scan_for_key(key_path, [hit_dir])
         self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
 
+    # E1: a key file holding one space followed by 23 Z bytes (no newline,
+    # mode 0600) is 24 raw bytes, accepted without stripping the space, and
+    # hits an artifact containing those exact 24 bytes.
+    def test_e1_leading_space_24_byte_key_hits(self) -> None:
+        raw_key = b" " + (b"Z" * 23)
+        self.assertEqual(len(raw_key), MIN_KEY)
+        key_path = self._write_key_file("e1-leading-space.key", raw_key, 0o600)
+        tree = os.path.join(self.root, "e1-tree")
+        self._write_file(tree, "artifact.bin", raw_key)
+        res = scan_for_key(key_path, [tree])
+        self.assertEqual(
+            (res.status, res.hit_count, res.file_count, res.error_class),
+            (STATUS_HIT, 1, 1, None),
+        )
+        self.assertFalse(hasattr(vm_keyscan, "_KEY_WHITESPACE"))
+        # Leading space is part of the key: 23 Z bytes alone must not hit.
+        no_space_tree = os.path.join(self.root, "e1-no-space")
+        self._write_file(no_space_tree, "artifact.bin", b"Z" * 23)
+        clean_res = scan_for_key(key_path, [no_space_tree])
+        self.assertEqual(
+            (clean_res.status, clean_res.hit_count, clean_res.file_count, clean_res.error_class),
+            (STATUS_CLEAN, 0, 1, None),
+        )
+        # Only a single trailing LF or CRLF is removed; trailing spaces and
+        # extra newlines stay part of the key.
+        crlf_key_path = self._write_key_file("e1-crlf.key", raw_key + b"\r\n", 0o600)
+        crlf_res = scan_for_key(crlf_key_path, [tree])
+        self.assertEqual(
+            (crlf_res.status, crlf_res.hit_count, crlf_res.file_count, crlf_res.error_class),
+            (STATUS_HIT, 1, 1, None),
+        )
+        trailing_space_key = (b"Z" * 23) + b" "
+        ts_key_path = self._write_key_file("e1-trailing-space.key", trailing_space_key, 0o600)
+        ts_tree = os.path.join(self.root, "e1-trailing-space")
+        self._write_file(ts_tree, "artifact.bin", trailing_space_key)
+        ts_res = scan_for_key(ts_key_path, [ts_tree])
+        self.assertEqual(
+            (ts_res.status, ts_res.hit_count, ts_res.file_count, ts_res.error_class),
+            (STATUS_HIT, 1, 1, None),
+        )
+        bare_cr_key = (b"Z" * 23) + b"\r"
+        cr_key_path = self._write_key_file("e1-bare-cr.key", bare_cr_key, 0o600)
+        cr_tree = os.path.join(self.root, "e1-bare-cr")
+        self._write_file(cr_tree, "artifact.bin", bare_cr_key)
+        cr_res = scan_for_key(cr_key_path, [cr_tree])
+        self.assertEqual(
+            (cr_res.status, cr_res.hit_count, cr_res.file_count, cr_res.error_class),
+            (STATUS_HIT, 1, 1, None),
+        )
+        double_nl_path = self._write_key_file("e1-double-nl.key", b"\n\n", 0o600)
+        double_nl_res = scan_for_key(double_nl_path, [tree])
+        self.assertEqual(double_nl_res.error_class, ErrorClass.KEY_TOO_SHORT)
+        crlf_empty_path = self._write_key_file("e1-crlf-empty.key", b"\r\n", 0o600)
+        crlf_empty_res = scan_for_key(crlf_empty_path, [tree])
+        self.assertEqual(crlf_empty_res.error_class, ErrorClass.KEY_FILE_EMPTY)
+
+    # E2: two different refused short keys give byte-identical repr, str and
+    # audit_record, and the KEY_TOO_SHORT path reads no key bytes into any
+    # rendering.
+    def test_e2_refused_short_keys_identical_output_without_reading_key(self) -> None:
+        self._write_file(self.scan_root, "ok.txt", b"ok\n")
+        short_keys = (
+            b"Q",
+            b"zzzzzz",
+            b"status",
+            b"error",
+            b"key_too_short",
+            b"KeyScanResult",
+            b"x" * (MIN_KEY - 1),
+        )
+        rendered = []
+        with mock.patch.object(
+            vm_keyscan,
+            "_withhold_if_rendered",
+            wraps=vm_keyscan._withhold_if_rendered,
+        ) as withhold_spy:
+            for idx, short in enumerate(short_keys):
+                key_path = self._write_key_file(f"e2-short-{idx}.key", short, 0o600)
+                res = scan_for_key(key_path, [self.scan_root])
+                self.assertEqual(res.status, STATUS_ERROR)
+                self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT)
+                self.assertEqual((res.hit_count, res.file_count), (0, 0))
+                rendered.append(
+                    (
+                        repr(res).encode("utf-8"),
+                        str(res).encode("utf-8"),
+                        audit_record(res).encode("utf-8"),
+                    )
+                )
+            withhold_spy.assert_not_called()
+        expected = KeyScanResult(STATUS_ERROR, 0, 0, ErrorClass.KEY_TOO_SHORT)
+        expected_bytes = (
+            repr(expected).encode("utf-8"),
+            str(expected).encode("utf-8"),
+            audit_record(expected).encode("utf-8"),
+        )
+        for short, output in zip(short_keys, rendered):
+            self.assertEqual(output, rendered[0], msg=short)
+            self.assertEqual(output, expected_bytes, msg=short)
+
     # N1 (round 2 review): a key equal to an error class value, or to the
     # fixed text around one, is scanned and never rendered.
     def test_n1_key_equal_to_error_class_text_is_never_rendered(self) -> None:
@@ -446,9 +546,10 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertEqual(json.loads(audit_record(res))["file_count"], top)
 
     # Property: every fixed word of the module (identifiers, literals and the
-    # rendered text around them) used as the key - padded to MIN_KEY_BYTES,
-    # as a MIN_KEY_BYTES window of the rendering holding it, and as is when
-    # shorter - never appears in repr, str or audit output of any result.
+    # rendered text around them) used as an accepted key - padded to
+    # MIN_KEY_BYTES or as a MIN_KEY_BYTES window of the rendering holding it -
+    # never appears in repr, str or audit output; shorter words are refused as
+    # KEY_TOO_SHORT with byte-identical repr, str and audit_record.
     def test_m1_property_module_words_as_key_never_rendered(self) -> None:
         source = Path(vm_keyscan.__file__).read_text(encoding="utf-8")
         words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", source))
@@ -491,20 +592,27 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         for key in sorted(padded):
             self.assertEqual(len(key), MIN_KEY)
             self._check_property_key(key, padded_cases)
+        normal = KeyScanResult(STATUS_ERROR, 0, 0, ErrorClass.KEY_TOO_SHORT)
+        expected_short_bytes = (
+            repr(normal).encode("utf-8"),
+            str(normal).encode("utf-8"),
+            audit_record(normal).encode("utf-8"),
+        )
+        first_short_bytes = None
         for key in sorted(short_words):
             key_path = self._write_key_file(b"prop-key", key + b"\n")
             res = scan_for_key(key_path, [self._prop_hit])
             self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT, msg=key)
             self.assertEqual((res.hit_count, res.file_count), (0, 0))
-            normal = KeyScanResult(STATUS_ERROR, 0, 0, ErrorClass.KEY_TOO_SHORT)
-            if key in repr(normal).encode() or key in audit_record(normal).encode():
-                self.assertEqual(repr(res), WITHHELD, msg=key)
-                self.assertEqual(audit_record(res), WITHHELD, msg=key)
-            else:
-                self.assertEqual(repr(res), repr(normal), msg=key)
-            if key not in WITHHELD.encode():
-                for text in (repr(res), str(res), audit_record(res)):
-                    self.assertNotIn(key, text.encode("ascii"), msg=key)
+            actual_bytes = (
+                repr(res).encode("utf-8"),
+                str(res).encode("utf-8"),
+                audit_record(res).encode("utf-8"),
+            )
+            if first_short_bytes is None:
+                first_short_bytes = actual_bytes
+            self.assertEqual(actual_bytes, first_short_bytes, msg=key)
+            self.assertEqual(actual_bytes, expected_short_bytes, msg=key)
 
     @staticmethod
     def _windows(text: bytes, word: bytes):
@@ -981,9 +1089,14 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         cases = [
             ("empty", self._write_key_file(b"empty-" + key, b""), ErrorClass.KEY_FILE_EMPTY),
             (
+                "newline-only",
+                self._write_key_file(b"nl-" + key, b"\n"),
+                ErrorClass.KEY_FILE_EMPTY,
+            ),
+            (
                 "whitespace",
                 self._write_key_file(b"ws-" + key, b"   \r\n\t\n"),
-                ErrorClass.KEY_FILE_EMPTY,
+                ErrorClass.KEY_TOO_SHORT,
             ),
             (
                 "unreadable-000",
@@ -1031,8 +1144,8 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
                 self.assertEqual(res.hit_count, 0)
                 self.assertEqual(res.file_count, 0)
                 self._assert_no_key_anywhere(res, key)
-                if expected == ErrorClass.KEY_FILE_EMPTY:
-                    # No key was found, so there is nothing to withhold.
+                if expected in (ErrorClass.KEY_FILE_EMPTY, ErrorClass.KEY_TOO_SHORT):
+                    # Empty or too-short key file: rendered directly without withholding.
                     self.assertEqual(
                         json.loads(audit_record(res))["error_class"], expected.value
                     )
