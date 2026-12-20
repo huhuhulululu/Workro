@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: d62b790bd27bcd9e90f431d2
+SHA: cdd99de1f95c5b7e356393151768d175d47e2194
+Scope: 95b19d3..cdd99de (scripts/vm/keyless_entry.py, src/workro/remote_dispatch.py, tests/test_s9_vm_writer_e2e.py).
+- _read_writer_key refuses keys containing '/' with ValueError("vm_writer_key_has_slash"), wiping the key buffer first; other invalid keys still return None (vm_writer_key_invalid).
+- Every caller handles the new exception: main() now checks the key for both "acquire" and "run" before any provider or lease step, and _run_writer_mode maps it to _refuse_start before any key is written.
+- remote_dispatch passes vm_writer_key_has_slash through as an explicit reason instead of the generic status fallback.
+- Nit: catching ValueError around vm_keyscan._read_key_fd is defensive only; that function does not raise ValueError today.
+- Verification: PYTHONPATH=src pytest tests/test_s9_vm_writer_e2e.py -> 24 passed, 189 subtests passed. The full suite was not run.
