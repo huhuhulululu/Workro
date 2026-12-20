@@ -127,13 +127,14 @@ class SessionBoundaryTests(unittest.TestCase):
         self.runner.show_state = "failed"
         return self._cli("collect", NODE)
 
-    def _review(self, row, *, state="running", did=DID):
+    def _review(self, row, *, state="running", did=DID, timeout_s=60, ls_remote=None):
         self.runner.show_state = state
         leg = accept_policy.ReviewLegCollection(
             self.ledger, NODE, 1, cfg_dir=str(self.config), placement=REMOTE, did=did, is_review=True,
-            pending_submit=row, timeout_s=60, run_deadline=None, clock=lambda: 0,
+            pending_submit=row, timeout_s=timeout_s, run_deadline=None, clock=lambda: 0,
         )
-        with patch.object(remote_dispatch, "_ls_remote_commit", return_value=(None, "remote_commit_not_found")):
+        with patch.object(remote_dispatch, "_ls_remote_commit", side_effect=ls_remote,
+                          return_value=(None, "remote_commit_not_found")):
             return leg.wait_remote(1, self.driver, run_ok=self.runner.run_ok, sh=self.runner,
                                    fail=self.fail, review_time_left=lambda: None)
 
@@ -307,6 +308,65 @@ class SessionBoundaryTests(unittest.TestCase):
 
     def _change_environment(self, verb):
         self.cfg = replace(self.cfg, environment="other")
+
+    def _review_at_release_deadline(self, row, *, state="exited", drift=False):
+        self.ledger.append(row)
+        budget = 5.0
+        with patch.object(accept_policy, "time") as clock:
+            clock.time.return_value = NOW + 1  # The leg deadline has elapsed at the first poll.
+            clock.monotonic.return_value = 0.0
+
+            def expire_run():
+                clock.monotonic.return_value = budget
+                if drift:
+                    self.cfg = replace(self.cfg, environment="other")
+
+            def missing_commit(*args, **kwargs):
+                expire_run()
+                return None, "remote_commit_not_found"
+
+            self.runner.after_call = lambda verb: expire_run() if verb == "worker-stop" else None
+            return self._review(row, state=state, did="ctx_fallback", timeout_s=budget, ls_remote=missing_commit)
+
+    def _assert_unbound_at_release_deadline(self, missing):
+        row = submit(node_type="review")
+        del row[missing]
+        self.assertFalse(self._review_at_release_deadline(row))
+        self.assertEqual(self.runner.verbs(), ["worker-show"])
+        self._assert_pending("dispatch_not_in_ledger", did=row.get("sample_ref"))
+        events = self.ledger.read_events()
+        self.assertEqual([ev["type"] for ev in events], ["submit", "worker_release"])
+        self.assertNotIn("ctx_fallback", str(events))
+
+    def test_t3b_fallback_at_release_deadline(self):
+        self._assert_unbound_at_release_deadline("sample_ref")
+
+    def test_t3b_missing_graph_at_release_deadline(self):
+        self._assert_unbound_at_release_deadline("graph")
+
+    def test_t3c_stop_consumes_run_budget_and_environment_changes(self):
+        row = submit(node_type="review")
+        self.assertFalse(self._review_at_release_deadline(row, state="running", drift=True))
+        self.assertEqual(self.runner.verbs(), ["worker-show", "worker-stop"])
+        self._assert_pending("orca_environment_changed")
+        self.assertEqual([ev["type"] for ev in self.ledger.read_events()], ["submit", "worker_release"])
+
+    def test_bound_review_at_release_deadline_keeps_terminal_receipt(self):
+        for state, reason, verbs in (
+            ("exited", "orca_worker_stopped", ["worker-show"]),
+            ("running", "review_leg_timeout", ["worker-show", "worker-stop"]),
+        ):
+            with self.subTest(state=state):
+                self.ledger = Ledger(str(self.root / state))
+                self.runner.calls.clear()
+                row = submit(node_type="review")
+                self.assertTrue(self._review_at_release_deadline(row, state=state))
+                self.assertEqual(self.runner.verbs(), verbs)
+                events = self.ledger.read_events()
+                self.assertEqual(events, [row, dict(row, type="receipt", state="failed", status="failed",
+                                                    reason=reason, exit_code=1, timestamp=events[-1]["timestamp"])])
+                self.assertTrue(remote_dispatch.has_pending_orca_release(events, NODE))
+                self.assertEqual(host_reservations._extract_unsettled_ledger_attempts(events, host_seats=True), [])
 
     def test_t3c_stop_succeeds_release_gate_refuses(self):
         row = submit(node_type="review")

@@ -596,11 +596,11 @@ def wait_remote_orca_review_leg(
             _call_timeouts.propagate = prior
 
     def release_remote_worker(reason) -> tuple[Optional[str], bool]:
-        rl_rel = run_left()
-        if rl_rel <= 0.0:
-            return reason, False
-
         def release(argv, child_env):
+            # A cleanup refusal must keep the seat even when the run budget is exhausted.
+            rl_rel = run_left()
+            if rl_rel <= 0.0:
+                return None
             return sh(argv, child_env, timeout=min(rl_rel, float(eff_cfg.timeouts.release_s))).returncode
 
         rc, error = cleanup("worker-release", release)
