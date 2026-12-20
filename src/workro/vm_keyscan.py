@@ -36,6 +36,7 @@ from collections.abc import Iterable
 import enum
 import json
 import os
+import re
 import stat
 from typing import List, Optional, Tuple, Union
 
@@ -651,26 +652,90 @@ def _load_key_bytes(
 _WINDOW_BYTES: int = MIN_KEY_BYTES
 _ANCHOR_BYTES: int = _WINDOW_BYTES // 2
 _DIRECT_WINDOW_KEY_LIMIT: int = 512
+_ASCII_WS: bytes = b" \t\r\n"
+_MIN_HEX_RUN: int = _WINDOW_BYTES * 2
+_MIN_B64_RUN: int = (_WINDOW_BYTES * 4 + 2) // 3
+_HEX_RUN_RE = re.compile(rb"[0-9A-Fa-f]{48,}")
+_B64_STD_RUN_RE = re.compile(rb"[A-Za-z0-9+/]{32,}")
+_B64_URL_RUN_RE = re.compile(rb"[A-Za-z0-9\-_]{32,}")
+
+
+class _KeyStream:
+    """Chunk-streaming matcher keeping independent raw and whitespace-stripped tails."""
+
+    __slots__ = ("_matcher", "_raw_tail", "_nows_tail", "_hit")
+
+    def __init__(self, matcher: _KeyMatcher) -> None:
+        self._matcher = matcher
+        self._raw_tail: bytes = b""
+        self._nows_tail: bytes = b""
+        self._hit: bool = False
+
+    @property
+    def hit(self) -> bool:
+        return self._hit
+
+    def feed(self, chunk: bytes) -> bool:
+        if self._matcher._closed:
+            raise KeyScanError(ErrorClass.INTERNAL_ERROR)
+        if not chunk or self._hit:
+            return self._hit
+        ov = self._matcher.overlap_len
+        raw_buf = self._raw_tail + chunk
+        if self._matcher._matches_raw_only(raw_buf):
+            self._hit = True
+            self._raw_tail = b""
+            self._nows_tail = b""
+            return True
+        self._raw_tail = raw_buf[-ov:] if ov > 0 else b""
+        nows_chunk = chunk.translate(None, _ASCII_WS)
+        if nows_chunk:
+            nows_buf = self._nows_tail + nows_chunk
+            if nows_buf == raw_buf:
+                matched = self._matcher._has_decoded_run(nows_buf)
+            else:
+                matched = self._matcher._matches_raw_only(nows_buf) or self._matcher._has_decoded_run(nows_buf)
+            if matched:
+                self._hit = True
+                self._raw_tail = b""
+                self._nows_tail = b""
+                return True
+            self._nows_tail = nows_buf[-ov:] if ov > 0 else b""
+        return False
 
 
 class _KeyMatcher:
-    """Ephemeral deterministic variant matcher over raw byte streams.
+    """Ephemeral deterministic variant matcher over raw and whitespace-stripped streams.
 
-    Matches exact bytes, any contiguous 24-byte-or-longer key substring
-    (sliding window), standard and URL-safe base64 at all 3 alignments
-    (padded and unpadded), lowercase and uppercase hex, reversed bytes, and
+    Matches exact bytes, any contiguous 24-byte-or-longer key window in raw,
+    reversed, hex (lower/upper, wrapped or whitespace-separated), and standard
+    or URL-safe base64 at all 3 alignments (padded, unpadded, or wrapped), plus
     UTF-16LE / UTF-16BE encodings. Holds no persistent state, never prints,
     logs or hashes the key or any variant, and wipes all pattern buffers on
     close().
     """
 
-    __slots__ = ("_patterns", "_max_len", "_large_key", "_large_offsets", "_closed")
+    __slots__ = (
+        "_raw_windows",
+        "_rev_windows",
+        "_extra_patterns",
+        "_max_len",
+        "_large_key",
+        "_large_offsets",
+        "_large_rev",
+        "_large_rev_offsets",
+        "_closed",
+    )
 
     def __init__(self, key_bytes: Union[bytes, bytearray]) -> None:
-        self._patterns: List[bytearray] = []
+        self._raw_windows: List[bytearray] = []
+        self._rev_windows: List[bytearray] = []
+        self._extra_patterns: List[bytearray] = []
         self._max_len: int = 0
         self._large_key: Optional[bytearray] = None
         self._large_offsets: List[int] = []
+        self._large_rev: Optional[bytearray] = None
+        self._large_rev_offsets: List[int] = []
         self._closed: bool = False
         if not key_bytes:
             return
@@ -680,90 +745,174 @@ class _KeyMatcher:
             self.close()
             raise
 
-    def _add(self, buf: bytearray) -> None:
+    def _add_unique(self, target: List[bytearray], buf: bytearray) -> None:
         if not buf:
             return
-        for existing in self._patterns:
+        for existing in target:
             if existing == buf:
                 _wipe(buf)
                 return
-        self._patterns.append(buf)
+        target.append(buf)
         if len(buf) > self._max_len:
             self._max_len = len(buf)
 
     def _build(self, key_bytes: Union[bytes, bytearray]) -> None:
         n = len(key_bytes)
-        self._add(bytearray(key_bytes))
         rev = bytearray(key_bytes)
         rev.reverse()
-        self._add(rev)
         try:
-            text = bytes(key_bytes).decode("utf-8")
-            utf8_valid = True
-        except UnicodeDecodeError:
-            text = bytes(key_bytes).decode("latin-1")
-            utf8_valid = False
-        if utf8_valid:
-            self._add(bytearray(text[::-1].encode("utf-8")))
-        hex_lower = bytearray(binascii.hexlify(key_bytes))
-        hex_upper = bytearray(hex_lower.upper())
-        self._add(hex_lower)
-        self._add(hex_upper)
-        self._add(bytearray(text.encode("utf-16-le")))
-        self._add(bytearray(text.encode("utf-16-be")))
-        for align in (0, 1, 2):
-            skip = (8 * align + 5) // 6
-            end = (4 * (n + align)) // 3
-            if end <= skip:
-                continue
-            padded = bytearray(align)
-            padded.extend(key_bytes)
-            try:
-                std_full = bytearray(base64.b64encode(padded))
-                try:
-                    self._add(bytearray(std_full[skip:end]))
-                finally:
-                    _wipe(std_full)
-                url_full = bytearray(base64.urlsafe_b64encode(padded))
-                try:
-                    self._add(bytearray(url_full[skip:end]))
-                finally:
-                    _wipe(url_full)
-            finally:
-                _wipe(padded)
-        if n >= _WINDOW_BYTES:
-            if n <= _DIRECT_WINDOW_KEY_LIMIT:
+            if n < _WINDOW_BYTES:
+                self._add_unique(self._raw_windows, bytearray(key_bytes))
+                self._add_unique(self._rev_windows, bytearray(rev))
+            elif n <= _DIRECT_WINDOW_KEY_LIMIT:
                 for start in range(n - _WINDOW_BYTES + 1):
-                    self._add(bytearray(key_bytes[start : start + _WINDOW_BYTES]))
+                    self._add_unique(self._raw_windows, bytearray(key_bytes[start : start + _WINDOW_BYTES]))
+                    self._add_unique(self._rev_windows, bytearray(rev[start : start + _WINDOW_BYTES]))
             else:
                 self._large_key = bytearray(key_bytes)
                 offsets = list(range(n - _ANCHOR_BYTES + 1))
                 offsets.sort(key=lambda pos: self._large_key[pos : pos + _ANCHOR_BYTES])
                 self._large_offsets = offsets
+                self._large_rev = bytearray(rev)
+                rev_offsets = list(range(n - _ANCHOR_BYTES + 1))
+                rev_offsets.sort(key=lambda pos: self._large_rev[pos : pos + _ANCHOR_BYTES])
+                self._large_rev_offsets = rev_offsets
                 if _WINDOW_BYTES > self._max_len:
                     self._max_len = _WINDOW_BYTES
+            try:
+                text = bytes(key_bytes).decode("utf-8")
+                utf8_valid = True
+            except UnicodeDecodeError:
+                text = bytes(key_bytes).decode("latin-1")
+                utf8_valid = False
+            if utf8_valid:
+                rev_utf8 = bytearray(text[::-1].encode("utf-8"))
+                if rev_utf8 != rev:
+                    self._add_unique(self._extra_patterns, rev_utf8)
+                else:
+                    _wipe(rev_utf8)
+            self._add_unique(self._extra_patterns, bytearray(text.encode("utf-16-le")))
+            self._add_unique(self._extra_patterns, bytearray(text.encode("utf-16-be")))
+        finally:
+            _wipe(rev)
 
     @property
     def max_pattern_len(self) -> int:
-        return self._max_len
+        return max(self._max_len, _MIN_HEX_RUN)
 
-    def _has_anchor(self, block: bytes) -> bool:
-        key = self._large_key
-        offsets = self._large_offsets
-        if key is None or not offsets:
+    @property
+    def overlap_len(self) -> int:
+        return max(self._max_len - 1, _MIN_HEX_RUN)
+
+    def stream(self) -> _KeyStream:
+        if self._closed:
+            raise KeyScanError(ErrorClass.INTERNAL_ERROR)
+        return _KeyStream(self)
+
+    @staticmethod
+    def _has_large_window(
+        data: Union[bytes, bytearray],
+        key: Optional[bytearray],
+        offsets: List[int],
+    ) -> bool:
+        if key is None or not offsets or len(data) < _WINDOW_BYTES:
             return False
-        lo = 0
-        hi = len(offsets)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            pos = offsets[mid]
-            if key[pos : pos + _ANCHOR_BYTES] < block:
-                lo = mid + 1
+        dlen = len(data)
+        for q in range(0, dlen - _ANCHOR_BYTES + 1, _ANCHOR_BYTES):
+            block = bytes(data[q : q + _ANCHOR_BYTES])
+            lo = 0
+            hi = len(offsets)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                pos = offsets[mid]
+                if key[pos : pos + _ANCHOR_BYTES] < block:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < len(offsets) and key[offsets[lo] : offsets[lo] + _ANCHOR_BYTES] == block:
+                p_lo = max(0, q - _ANCHOR_BYTES)
+                p_hi = min(dlen - _WINDOW_BYTES, q)
+                for p in range(p_lo, p_hi + 1):
+                    if data[p : p + _WINDOW_BYTES] in key:
+                        return True
+        return False
+
+    def _has_raw_window(self, data: Union[bytes, bytearray]) -> bool:
+        for pattern in self._raw_windows:
+            if pattern in data:
+                return True
+        return self._has_large_window(data, self._large_key, self._large_offsets)
+
+    def _has_rev_window(self, data: Union[bytes, bytearray]) -> bool:
+        for pattern in self._rev_windows:
+            if pattern in data:
+                return True
+        return self._has_large_window(data, self._large_rev, self._large_rev_offsets)
+
+    def _matches_raw_only(self, data: Union[bytes, bytearray]) -> bool:
+        if self._has_raw_window(data) or self._has_rev_window(data):
+            return True
+        for pattern in self._extra_patterns:
+            if pattern in data:
+                return True
+        return False
+
+    def _decode_b64_run(self, run: Union[bytes, bytearray], urlsafe: bool) -> bool:
+        decode_fn = base64.urlsafe_b64decode if urlsafe else base64.b64decode
+        rlen = len(run)
+        for off in (0, 1, 2, 3):
+            rem = rlen - off
+            if rem < _MIN_B64_RUN:
+                continue
+            mod = rem & 3
+            if mod == 1:
+                sub = run[off : off + rem - 1]
+                pad = b""
+            elif mod == 2:
+                sub = run[off:]
+                pad = b"=="
+            elif mod == 3:
+                sub = run[off:]
+                pad = b"="
             else:
-                hi = mid
-        if lo < len(offsets):
-            pos = offsets[lo]
-            return key[pos : pos + _ANCHOR_BYTES] == block
+                sub = run[off:]
+                pad = b""
+            if len(sub) < _MIN_B64_RUN:
+                continue
+            decoded = bytearray(decode_fn(sub + pad))
+            try:
+                if self._has_raw_window(decoded):
+                    return True
+            finally:
+                _wipe(decoded)
+        return False
+
+    def _has_decoded_run(self, nows: Union[bytes, bytearray]) -> bool:
+        if len(nows) < _MIN_B64_RUN:
+            return False
+        if len(nows) >= _MIN_HEX_RUN:
+            for match in _HEX_RUN_RE.finditer(nows):
+                run = match.group(0)
+                rlen = len(run)
+                for off in (0, 1):
+                    sub_len = (rlen - off) & ~1
+                    if sub_len < _MIN_HEX_RUN:
+                        continue
+                    decoded = bytearray(binascii.unhexlify(run[off : off + sub_len]))
+                    try:
+                        if self._has_raw_window(decoded):
+                            return True
+                    finally:
+                        _wipe(decoded)
+        for match in _B64_STD_RUN_RE.finditer(nows):
+            if self._decode_b64_run(match.group(0), False):
+                return True
+        for match in _B64_URL_RUN_RE.finditer(nows):
+            run = match.group(0)
+            if b"-" not in run and b"_" not in run:
+                continue
+            if self._decode_b64_run(run, True):
+                return True
         return False
 
     def matches(self, data: Union[bytes, bytearray]) -> bool:
@@ -771,30 +920,29 @@ class _KeyMatcher:
             raise KeyScanError(ErrorClass.INTERNAL_ERROR)
         if not data:
             return False
-        for pattern in self._patterns:
-            if pattern in data:
-                return True
-        if self._large_key is not None and len(data) >= _WINDOW_BYTES:
-            key = self._large_key
-            dlen = len(data)
-            for q in range(0, dlen - _ANCHOR_BYTES + 1, _ANCHOR_BYTES):
-                if self._has_anchor(bytes(data[q : q + _ANCHOR_BYTES])):
-                    p_lo = max(0, q - _ANCHOR_BYTES)
-                    p_hi = min(dlen - _WINDOW_BYTES, q)
-                    for p in range(p_lo, p_hi + 1):
-                        if data[p : p + _WINDOW_BYTES] in key:
-                            return True
-        return False
+        if self._matches_raw_only(data):
+            return True
+        nows = data.translate(None, _ASCII_WS)
+        if not nows:
+            return False
+        if nows != data and self._matches_raw_only(nows):
+            return True
+        return self._has_decoded_run(nows)
 
     def close(self) -> None:
         self._closed = True
-        for pattern in self._patterns:
-            _wipe(pattern)
-        self._patterns.clear()
+        for bucket in (self._raw_windows, self._rev_windows, self._extra_patterns):
+            for pattern in bucket:
+                _wipe(pattern)
+            bucket.clear()
         if self._large_key is not None:
             _wipe(self._large_key)
             self._large_key = None
         self._large_offsets.clear()
+        if self._large_rev is not None:
+            _wipe(self._large_rev)
+            self._large_rev = None
+        self._large_rev_offsets.clear()
         self._max_len = 0
 
     def __enter__(self) -> _KeyMatcher:
@@ -831,8 +979,7 @@ def _scan_regular_file(
         os.close(fd)
         return STATUS_ERROR
 
-    overlap = max(0, matcher.max_pattern_len - 1)
-    found = False
+    stream = matcher.stream()
     try:
         with fh:
             fst = os.fstat(fh.fileno())
@@ -842,15 +989,11 @@ def _scan_regular_file(
                 return STATUS_ERROR
             if (stat.S_IMODE(fst.st_mode) & 0o444) == 0:
                 return STATUS_ERROR
-            tail = b""
             while True:
                 chunk = fh.read(CHUNK_SIZE)
                 if not chunk:
-                    return STATUS_HIT if found else STATUS_CLEAN
-                buf = tail + chunk
-                if not found and matcher.matches(buf):
-                    found = True
-                tail = buf[-overlap:] if overlap > 0 else b""
+                    return STATUS_HIT if stream.hit else STATUS_CLEAN
+                stream.feed(chunk)
     except OSError:
         return STATUS_ERROR
 

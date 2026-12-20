@@ -5,12 +5,15 @@ import binascii
 from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 import hashlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +22,7 @@ from tests.test_keyless_entry import (
 )
 from tests.test_s9_vm_writer_shared import VM, VMWriterSharedTestBase
 from tests.test_vm_adapter import _synthetic_writer_value, _write_writer_config
-from workro import vm_adapter
+from workro import vm_adapter, vm_keyscan
 
 
 _CLI = r'''
@@ -413,6 +416,287 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 self._assert_variant_hit(result, key, forbidden=(rev,))
             finally:
                 self.scenario_doc.pop("job_wait", None)
+
+    @staticmethod
+    def _long_key(length: int = 108) -> bytes:
+        buf = bytearray(b"synth-h1-")
+        idx = 0
+        while len(buf) < length:
+            buf.extend(f"{idx:02x}~?~?~?".encode("ascii"))
+            idx += 1
+        return bytes(buf[:length])
+
+    @staticmethod
+    def _wrap(data: bytes, width: int, sep: bytes = b"\n") -> bytes:
+        return sep.join(data[i : i + width] for i in range(0, len(data), width)) + sep
+
+    def _set_custom_key(self, key: bytes) -> bytes:
+        self.key.chmod(0o600)
+        self.key.write_bytes(key + b"\n")
+        self.key.chmod(0o600)
+        (self.bin / "expected_key").write_bytes(key)
+        return key
+
+    @staticmethod
+    def _load_keyless_entry():
+        spec = importlib.util.spec_from_file_location("workro_ke_h1_h2_mod", str(SHIM_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_h1_a2_wrapped_and_fragment_variants_108_byte_key_hit_and_no_push(self):
+        key = self._set_custom_key(self._long_key(108))
+        self.assertGreaterEqual(len(key), 107)
+        hex_full = binascii.hexlify(key)
+        hex_30 = binascii.hexlify(key[10:40])
+        cases = [
+            ("b64-wrap-76", base64.encodebytes(key)),
+            ("b64-wrap-64", self._wrap(base64.b64encode(key), 64)),
+            ("hex-xxd-60", self._wrap(hex_full, 60)),
+            ("hex-space-separated", b" ".join(hex_full[i : i + 2] for i in range(0, len(hex_full), 2))),
+            ("b64-40b-fragment", base64.b64encode(key[10:50])),
+            ("hex-30b-newline-split", hex_30[:29] + b"\n" + hex_30[29:]),
+            ("hex-slice-10-40", hex_30),
+            ("rev-30b-fragment", key[10:40][::-1]),
+            ("b64-60b-slice", base64.b64encode(key[10:70])),
+            ("hex-60b-slice", binascii.hexlify(key[10:70])),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                self.streams = []
+                body = b"def answer():\n    return 42\n'''\n" + payload + b"\n'''\n"
+                result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
+                self._assert_variant_hit(result, key, forbidden=(payload,))
+
+    def test_h1_a3_host_and_in_vm_matchers_agree_on_shared_corpus(self):
+        ke = self._load_keyless_entry()
+        key = self._long_key(108)
+        hex_full = binascii.hexlify(key)
+        hex_30 = binascii.hexlify(key[10:40])
+        unrelated = b"unrelated-synthetic-corpus-data-for-parity-check-0123456789-" * 4
+        short_23 = key[10:33]
+        rand_23 = bytes((i * 31 + 11) % 256 for i in range(23))
+        hex_24 = binascii.hexlify(key[10:34])
+        corpus = [
+            ("b64-wrap-76", base64.encodebytes(key), True),
+            ("b64-wrap-64", self._wrap(base64.b64encode(key), 64), True),
+            ("b64-url-align1-40b", base64.urlsafe_b64encode(b"P" + key[10:50]).rstrip(b"="), True),
+            ("hex-xxd-60", self._wrap(hex_full, 60), True),
+            ("hex-space-separated", b" ".join(hex_full[i : i + 2] for i in range(0, len(hex_full), 2)), True),
+            ("b64-40b-fragment", base64.b64encode(key[10:50]), True),
+            ("hex-30b-newline-split", hex_30[:29] + b"\n" + hex_30[29:], True),
+            ("hex-slice-10-40", hex_30, True),
+            ("rev-30b-fragment", key[10:40][::-1], True),
+            ("b64-60b-slice", base64.b64encode(key[10:70]), True),
+            ("hex-60b-slice", binascii.hexlify(key[10:70]), True),
+            (
+                "chunk-4096-ws-straddle",
+                (b"x" * 4080) + hex_24[:24] + (b" \n\t\r" * 1500) + hex_24[24:] + (b"y" * 9000),
+                True,
+            ),
+            ("neg-unrelated-b64", base64.b64encode(unrelated), False),
+            ("neg-unrelated-b64-wrap-76", base64.encodebytes(unrelated), False),
+            ("neg-unrelated-b64-wrap-64", self._wrap(base64.b64encode(unrelated), 64), False),
+            ("neg-short-23-raw", short_23, False),
+            ("neg-short-23-hex", binascii.hexlify(short_23), False),
+            ("neg-short-23-b64", base64.b64encode(b"PQ" + short_23).rstrip(b"="), False),
+            ("neg-random-23", rand_23 + b"\n" + base64.encodebytes(rand_23), False),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="workro-a3-") as td:
+            base = Path(os.path.realpath(td))
+            with vm_keyscan._KeyMatcher(key) as host_matcher:
+                for idx, (label, payload, expected) in enumerate(corpus):
+                    with self.subTest(case=label):
+                        host_verdict = host_matcher.matches(payload)
+                        stream = host_matcher.stream()
+                        for pos in range(0, len(payload), 4096):
+                            stream.feed(payload[pos : pos + 4096])
+                        stream_verdict = stream.hit
+
+                        run_root = base / f"case-{idx}"
+                        for sub in ("work", "home", "tmp"):
+                            (run_root / sub).mkdir(parents=True, mode=0o700)
+                        (run_root / "writer.prompt").write_bytes(b"")
+                        payload_file = run_root / "payload.bin"
+                        payload_file.write_bytes(payload)
+                        writer_cmd = json.dumps([
+                            sys.executable, "-I", "-B", "-c",
+                            "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+                            str(payload_file),
+                        ])
+                        env = {"PATH": os.environ.get("PATH", os.defpath)}
+                        env["ANTHROPIC_" + "API_KEY"] = key.decode("ascii")
+                        proc = subprocess.run(
+                            [
+                                sys.executable, "-I", "-B", "-c", ke._REMOTE_WRITER_RUN_PY,
+                                str(run_root), writer_cmd, "https://[::1]/test",
+                            ],
+                            env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                        )
+                        self.assertEqual(proc.returncode, 0, (label, proc.stderr))
+                        status_doc = json.loads((run_root / "writer.status.json").read_text(encoding="utf-8"))
+                        in_vm_verdict = bool(status_doc["key_hit"])
+                        self.assertEqual(host_verdict, expected, label)
+                        self.assertEqual(stream_verdict, expected, label)
+                        self.assertEqual(in_vm_verdict, host_verdict, label)
+
+    def test_h1_a4_negative_controls_108_byte_key_stay_clean(self):
+        key = self._set_custom_key(self._long_key(108))
+        unrelated = b"unrelated-synthetic-negative-control-data-no-key-bytes-0123456789-" * 3
+        short_23 = key[10:33]
+        self.assertEqual(len(short_23), 23)
+        rand_23 = bytes((i * 29 + 7) % 256 for i in range(23))
+        body = (
+            b"def answer():\n    return 42\n'''\n"
+            + base64.b64encode(unrelated) + b"\n"
+            + base64.encodebytes(unrelated) + b"\n"
+            + self._wrap(base64.b64encode(unrelated), 64) + b"\n"
+            + short_23 + b"\n"
+            + short_23[::-1] + b"\n"
+            + binascii.hexlify(short_23) + b"\n"
+            + base64.b64encode(b"PQ" + short_23).rstrip(b"=") + b"\n"
+            + base64.encodebytes(rand_23) + b"\n'''\n"
+        )
+        result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
+        self._assert_clean(key_value=key)
+        self.assert_ok(VM, result)
+        head = self.git(self.bare, "rev-parse", "refs/heads/workro/task-1")
+        self.assertEqual(self.git(self.bare, "rev-parse", head + "^"), self.base_sha)
+
+    def test_h2_a5_gitattributes_utf32le_index_blob_hit_and_no_push(self):
+        ke = self._load_keyless_entry()
+        key = self._long_key(108)
+        # 1. Direct index-vs-worktree regression: base .gitattributes encodes *.txt as UTF-32LE in
+        # the worktree while git apply --index stores the plaintext key in the index blob.
+        with tempfile.TemporaryDirectory(prefix="workro-h2-utf32-") as td:
+            root = Path(os.path.realpath(td))
+            base = root / "base"
+            bare = root / "bare.git"
+            stage_parent = root / "workro-vm-writer-h2"
+            stage = stage_parent / "stage"
+            home = stage_parent / "home"
+            base.mkdir(mode=0o700)
+            stage_parent.mkdir(mode=0o700)
+            home.mkdir(mode=0o700)
+            env = vm_adapter._isolated_git_env(str(home))
+            git_base = ["git", "-C", str(base)]
+            subprocess.run(git_base + ["init", "-q"], env=env, check=True)
+            (base / ".gitattributes").write_text("*.txt working-tree-encoding=UTF-32LE\n", encoding="ascii")
+            (base / "note.txt").write_bytes("initial\n".encode("utf-32-le"))
+            subprocess.run(git_base + ["add", ".gitattributes", "note.txt"], env=env, check=True)
+            subprocess.run(git_base + ["commit", "-q", "-m", "base"], env=env, check=True)
+            base_sha = subprocess.check_output(git_base + ["rev-parse", "HEAD"], env=env, text=True).strip()
+            subprocess.run(["git", "clone", "--bare", "-q", str(base), str(bare)], env=env, check=True)
+
+            # Build a binary patch containing the plaintext key in note.txt.
+            (base / "note.txt").write_bytes(("initial\n" + key.decode("ascii") + "\n").encode("utf-32-le"))
+            hit_patch = subprocess.check_output(git_base + ["diff", "--binary"], env=env)
+            (base / "note.txt").write_bytes("initial\nclean update\n".encode("utf-32-le"))
+            clean_patch = subprocess.check_output(git_base + ["diff", "--binary"], env=env)
+            subprocess.run(git_base + ["checkout", "--", "note.txt"], env=env, check=True)
+
+            # Standard checkout (no .git/info/attributes override): git apply --index writes UTF-32LE
+            # to the worktree while putting the plaintext UTF-8 key in the index blob.
+            subprocess.run(["git", "clone", "-q", str(base), str(stage)], env=env, check=True)
+            ok_exec = {"status": "exited", "exit_code": 0, "stderr": ""}
+            hit_report = {
+                "writer_status_read": True,
+                "key_hit": False,
+                "output_b64": ["", ""],
+                "patch_b64": base64.b64encode(hit_patch).decode("ascii"),
+            }
+            tree, err = ke._scan_writer_return(
+                str(stage), ok_exec, hit_report, bytearray(key), time.monotonic() + 30.0,
+            )
+            self.assertIsNone(tree)
+            self.assertEqual(err, "vm_writer_key_hit_rotate_key")
+            # Confirm the worktree file was UTF-32LE (so worktree-only scanning misses it, while tree-blob scanning hits).
+            wt_bytes = (stage / "note.txt").read_bytes()
+            self.assertNotIn(key, wt_bytes)
+            self.assertEqual(vm_keyscan.scan_worktree(str(stage), bytearray(key)).status, vm_keyscan.STATUS_CLEAN)
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(bare), "for-each-ref", "refs/heads/workro"], env=env, text=True),
+                "",
+            )
+
+            # Clean control on a fresh UTF-32LE stage succeeds and exports a pushable tree.
+            clean_stage = stage_parent / "stage-clean"
+            subprocess.run(["git", "clone", "-q", str(base), str(clean_stage)], env=env, check=True)
+            clean_report = {
+                "writer_status_read": True,
+                "key_hit": False,
+                "output_b64": ["", ""],
+                "patch_b64": base64.b64encode(clean_patch).decode("ascii"),
+            }
+            clean_tree, clean_err = ke._scan_writer_return(
+                str(clean_stage), ok_exec, clean_report, bytearray(key), time.monotonic() + 30.0,
+            )
+            self.assertEqual(clean_err, "")
+            self.assertIsNotNone(clean_tree)
+            delivery = vm_adapter.export_and_push_vm_commit(
+                base_repo=base, base_sha=base_sha, branch_out="workro/h2-clean",
+                push_url=bare.as_uri(), scanned_tree=(str(clean_stage), clean_tree),
+            )
+            self.assertTrue(delivery.ok, delivery)
+
+        # 2. Full E2E with "*.txt working-tree-encoding=UTF-32LE" committed in the base repo's .gitattributes.
+        (self.repo_dir / ".gitattributes").write_text("*.txt working-tree-encoding=UTF-32LE\n", encoding="ascii")
+        (self.repo_dir / "note.txt").write_bytes("base\n".encode("utf-32-le"))
+        self.git(self.repo_dir, "add", ".gitattributes", "note.txt")
+        self.git(self.repo_dir, "commit", "-q", "-m", "add utf32le gitattributes")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD")
+        self.git(self.repo_dir, "push", "-q", str(self.bare), f"{self.base_sha}:refs/heads/main")
+        self._set_custom_key(key)
+        self.streams = []
+        result = self._run_spec(
+            {"files": {"note.txt": base64.b64encode(b"base\n" + key + b"\n").decode("ascii")}},
+            extra_owned=("note.txt",),
+        )
+        self._assert_variant_hit(result, key)
+
+    def test_h1_a6_short_key_refused_before_any_lease_or_vm_step(self):
+        ke = self._load_keyless_entry()
+        cfg = ke.load_vm_writer_config(self.config_dir)
+        # Direct _read_writer_key checks: < MIN_KEY_BYTES rejected, == MIN_KEY_BYTES accepted.
+        for label, raw in (
+            ("short-9", b"short-key\n"),
+            ("len-23-no-nl", b"k" * 23),
+            ("len-23-lf", (b"k" * 23) + b"\n"),
+            ("len-23-crlf", (b"k" * 23) + b"\r\n"),
+        ):
+            with self.subTest(direct=label):
+                self.key.chmod(0o600)
+                self.key.write_bytes(raw)
+                self.key.chmod(0o600)
+                self.assertIsNone(ke._read_writer_key(cfg))
+
+        exact_24 = b"k" * vm_keyscan.MIN_KEY_BYTES
+        self.key.write_bytes(exact_24 + b"\n")
+        self.key.chmod(0o600)
+        got = ke._read_writer_key(cfg)
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertEqual(bytes(got), exact_24)
+        vm_keyscan._wipe(got)
+
+        # End-to-end: refused before any provider call, lease, or VM creation.
+        for label, raw, expected_status in (
+            ("size-lt-24", (b"k" * 22) + b"\n", "rejected"),
+            ("len-23-lf", (b"k" * 23) + b"\n", "before_submit_point"),
+            ("len-23-crlf", (b"k" * 23) + b"\r\n", "before_submit_point"),
+        ):
+            with self.subTest(e2e=label):
+                self.streams = []
+                self.key.chmod(0o600)
+                self.key.write_bytes(raw)
+                self.key.chmod(0o600)
+                result = self._run()
+                self.assertEqual((result.status, result.reason), (expected_status, "vm_writer_key_invalid"))
+                self.assertEqual(self.actions, [])
+                self._assert_no_push()
 
 
 if __name__ == "__main__":

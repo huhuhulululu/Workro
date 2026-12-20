@@ -21,6 +21,7 @@ from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 from .policy import read_config_object
+from .vm_keyscan import MIN_KEY_BYTES
 
 PathLikeStr = Union[str, os.PathLike]
 
@@ -120,7 +121,7 @@ def load_vm_writer_config(config_dir: Path, repo: Optional[str] = None) -> VMWri
         st = key.lstat()
         parent = key.parent.lstat()
         if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
-                or stat.S_IMODE(st.st_mode) != 0o600 or not st.st_size
+                or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size < MIN_KEY_BYTES
                 or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
                 or stat.S_IMODE(parent.st_mode) != 0o700):
             raise ValueError

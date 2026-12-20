@@ -1664,5 +1664,121 @@ class TestVmKeyscanVariants(_KeyscanTestBase):
         self.assertEqual((big_clean.status, big_clean.hit_count), (STATUS_CLEAN, 0))
 
 
+def _synthetic_long_key(length: int = 108) -> bytes:
+    """Build a deterministic >=107-byte synthetic key with '+' and '/' in base64 at all 3 alignments."""
+    buf = bytearray(b"synth-h1-")
+    idx = 0
+    while len(buf) < length:
+        buf.extend(f"{idx:02x}~?~?~?".encode("ascii"))
+        idx += 1
+    return bytes(buf[:length])
+
+
+def _wrap_bytes(data: bytes, width: int, sep: bytes = b"\n") -> bytes:
+    return sep.join(data[i : i + width] for i in range(0, len(data), width)) + sep
+
+
+class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
+    """H1/A2/A4: wrapped encodings, encoded >=24-byte fragments, chunk overlap and negative controls."""
+
+    def test_h1_wrapped_and_fragment_variants_on_107_and_108_byte_keys(self) -> None:
+        for key_len in (107, 108):
+            key = _synthetic_long_key(key_len)
+            self.assertEqual(len(key), key_len)
+            key_path = self._write_key_file(f"h1-{key_len}.key", key + b"\n", 0o600)
+            hex_full = binascii.hexlify(key)
+            hex_30 = binascii.hexlify(key[10:40])
+            b64_40 = base64.b64encode(key[10:50])
+            b64_40_url = base64.urlsafe_b64encode(b"P" + key[10:50]).rstrip(b"=")
+            b64_24_al2 = base64.b64encode(b"PQ" + key[20:44]).rstrip(b"=")
+            b64_60 = base64.b64encode(key[10:70])
+            hex_60 = binascii.hexlify(key[10:70])
+
+            cases = [
+                ("b64-wrap-76", base64.encodebytes(key)),
+                ("b64-wrap-64", _wrap_bytes(base64.b64encode(key), 64)),
+                ("b64-url-wrap-64", _wrap_bytes(base64.urlsafe_b64encode(key), 64, b"\r\n")),
+                ("hex-xxd-60", _wrap_bytes(hex_full, 60)),
+                ("hex-upper-xxd-60", _wrap_bytes(hex_full.upper(), 60)),
+                ("hex-space-separated", b" ".join(hex_full[i : i + 2] for i in range(0, len(hex_full), 2))),
+                ("hex-slice-10-40", hex_30),
+                ("hex-30b-newline-split", hex_30[:29] + b"\n" + hex_30[29:]),
+                ("b64-40b-fragment", b64_40),
+                ("b64-url-40b-align1-unpadded", b64_40_url),
+                ("b64-24b-align2-unpadded", b64_24_al2),
+                ("rev-30b-fragment", key[10:40][::-1]),
+                ("b64-60b-slice", b64_60),
+                ("hex-60b-slice", hex_60),
+            ]
+            with vm_keyscan._KeyMatcher(key) as matcher:
+                for label, payload in cases:
+                    with self.subTest(key_len=key_len, case=label):
+                        self.assertTrue(matcher.matches(payload))
+                        case_dir = os.path.join(self.root, f"h1-{key_len}-{label}")
+                        self._write_file(case_dir, "artifact.txt", b"hdr\n" + payload + b"\nftr\n")
+                        res = scan_for_key(key_path, [case_dir])
+                        self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 1, 1))
+                        wt = vm_keyscan.scan_worktree(case_dir, bytearray(key))
+                        self.assertEqual((wt.status, wt.hit_count, wt.file_count), (STATUS_HIT, 1, 1))
+
+    def test_h1_whitespace_stripped_chunk_overlap_across_1mib_boundary(self) -> None:
+        key = _synthetic_long_key(108)
+        key_path = self._write_key_file("h1-chunk.key", key + b"\n", 0o600)
+        hex_24 = binascii.hexlify(key[10:34])
+        # Split a 48-char hex window right across the 1 MiB chunk boundary with 4096 spaces in between.
+        hex_spaced = (
+            (b"Z" * (CHUNK_SIZE - 24 - 2048))
+            + hex_24[:24]
+            + (b" \t\r\n" * 1024)
+            + hex_24[24:]
+            + b"Z"
+        )
+        b64_24 = base64.b64encode(b"PQ" + key[20:44]).rstrip(b"=")
+        b64_wrapped = (
+            (b"!" * (CHUNK_SIZE - 18 - 1024))
+            + b64_24[:18]
+            + (b"\n" * 2048)
+            + b64_24[18:]
+            + b"!"
+        )
+        for label, body in (("hex-spaced-1mib", hex_spaced), ("b64-wrapped-1mib", b64_wrapped)):
+            with self.subTest(case=label):
+                case_dir = os.path.join(self.root, f"h1-boundary-{label}")
+                self._write_file(case_dir, "stream.bin", body)
+                res = scan_for_key(key_path, [case_dir])
+                self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 1, 1))
+
+    def test_h1_a4_negative_controls_stay_clean(self) -> None:
+        key = _synthetic_long_key(108)
+        key_path = self._write_key_file("h1-neg.key", key + b"\n", 0o600)
+        unrelated = b"unrelated-synthetic-corpus-payload-for-wrapped-base64-negative-control-" * 3
+        short_23 = key[10:33]
+        self.assertEqual(len(short_23), MIN_KEY - 1)
+        rand_23 = bytes((i * 29 + 17) % 256 for i in range(23))
+        hex_23 = binascii.hexlify(short_23)
+        controls = [
+            ("unrelated-b64", base64.b64encode(unrelated)),
+            ("unrelated-b64-wrap-76", base64.encodebytes(unrelated)),
+            ("unrelated-b64-wrap-64", _wrap_bytes(base64.b64encode(unrelated), 64)),
+            ("short-23-raw", short_23),
+            ("short-23-rev", short_23[::-1]),
+            ("short-23-hex", hex_23),
+            ("short-23-hex-spaced", b" ".join(hex_23[i : i + 2] for i in range(0, len(hex_23), 2))),
+            ("short-23-b64-al0", base64.b64encode(short_23)),
+            ("short-23-b64-al1", base64.b64encode(b"!" + short_23).rstrip(b"=")),
+            ("short-23-b64-al2", base64.b64encode(b"!!" + short_23).rstrip(b"=")),
+            ("short-23-b64-url-al2", base64.urlsafe_b64encode(b"!!" + short_23).rstrip(b"=")),
+            ("random-23-raw-and-b64", rand_23 + b"\n" + base64.encodebytes(rand_23)),
+        ]
+        with vm_keyscan._KeyMatcher(key) as matcher:
+            for label, payload in controls:
+                with self.subTest(control=label):
+                    self.assertFalse(matcher.matches(payload))
+                    case_dir = os.path.join(self.root, f"h1-neg-{label}")
+                    self._write_file(case_dir, "clean.txt", b"hdr:\n" + payload + b"\n:ftr\n")
+                    res = scan_for_key(key_path, [case_dir])
+                    self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_CLEAN, 0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

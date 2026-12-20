@@ -4545,6 +4545,37 @@ class WriterKeyCooldownRemovalTests(unittest.TestCase):
                     self.assertEqual(len(obs["claims"]), expected_claims)
                     self.assertEqual(obs["release_added_calls"], 0)
 
+    def test_acquire_refuses_key_shorter_than_min_key_bytes_before_provider_or_slot(self):
+        from tests.test_vm_adapter import _write_writer_config
+
+        for label, raw_key in (
+            ("len-22-lf", (b"k" * 22) + b"\n"),
+            ("len-23-raw", b"k" * 23),
+            ("len-23-lf", (b"k" * 23) + b"\n"),
+            ("len-23-crlf", (b"k" * 23) + b"\r\n"),
+        ):
+            with self.subTest(case=label), config_test_dir() as td:
+                root = Path(os.path.realpath(td))
+                vm_state = root / "vm-state"
+                cfg_dir = root / "config"
+                cfg_dir.mkdir(mode=0o700)
+                key_path = _write_writer_config(cfg_dir)
+                key_path.write_bytes(raw_key)
+                key_path.chmod(0o600)
+
+                provider, _, p_state = _write_fake_provider(root, _default_provider_cfg())
+                env = {
+                    **_repo_env(root),
+                    "PROVIDER_CMD": str(provider),
+                    "VM_STATE": str(vm_state),
+                    "WORKRO_CONFIG_DIR": str(cfg_dir),
+                }
+                rc_acq, doc_acq, err_acq = _run_shim_cli(["acquire", "--vm-writer"], env=env)
+                self.assertEqual(rc_acq, 2, (doc_acq, err_acq))
+                self.assertEqual(doc_acq, {"status": "denied", "reason": "vm_writer_key_invalid"})
+                self.assertEqual(_read_provider_calls(p_state), [])
+                self.assertFalse((vm_state / "vm-sessions" / "state.sqlite3").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

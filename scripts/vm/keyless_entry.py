@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -419,7 +420,7 @@ _REMOTE_WRITER_WATCH_PY = (
 
 
 _REMOTE_WRITER_RUN_PY = (
-    "import atexit, base64, binascii, json, os, signal, subprocess, sys, tempfile, threading, time\n"
+    "import atexit, base64, binascii, json, os, re, signal, subprocess, sys, tempfile, threading, time\n"
     "root, writer_cmd = sys.argv[1], sys.argv[2]\n"
     + "watch_py = " + repr(_REMOTE_WRITER_WATCH_PY) + "\n"
     + "work = os.path.join(root, 'work')\n"
@@ -430,51 +431,63 @@ _REMOTE_WRITER_RUN_PY = (
     "gateway = len(sys.argv) > 3\n"
     "writer_env = None\n"
     "writer_input = subprocess.DEVNULL\n"
-    "patterns = []\n"
-    "ov_len = 0\n"
+    "raw_wins = []\n"
+    "rev_wins = []\n"
+    "extra_pats = []\n"
+    "ov_len = 48\n"
     "large_key = None\n"
     "large_offsets = []\n"
+    "large_rev = None\n"
+    "large_rev_offsets = []\n"
+    "_ASCII_WS = b' \\t\\r\\n'\n"
+    "_HEX_RE = re.compile(rb'[0-9A-Fa-f]{48,}')\n"
+    "_B64_STD_RE = re.compile(rb'[A-Za-z0-9+/]{32,}')\n"
+    "_B64_URL_RE = re.compile(rb'[A-Za-z0-9\\-_]{32,}')\n"
     "def _wipe_ba(b):\n"
     "    b[:] = bytes(len(b))\n"
     "if gateway:\n"
     "    def remove_key():\n"
-    "        for p in patterns: _wipe_ba(p)\n"
-    "        patterns.clear()\n"
+    "        for bucket in (raw_wins, rev_wins, extra_pats):\n"
+    "            for p in bucket: _wipe_ba(p)\n"
+    "            bucket.clear()\n"
     "        if large_key is not None: _wipe_ba(large_key)\n"
+    "        if large_rev is not None: _wipe_ba(large_rev)\n"
     "        try: os.unlink(os.path.join(root, 'writer.key'))\n"
     "        except FileNotFoundError: pass\n"
     "    atexit.register(remove_key)\n"
     "    key = os.environb.pop(b'ANTHROPIC_API_KEY')\n"
-    "    def _add_p(b):\n"
+    "    def _add_u(lst, b):\n"
     "        if not b: return\n"
-    "        for e in patterns:\n"
+    "        for e in lst:\n"
     "            if e == b: _wipe_ba(b); return\n"
-    "        patterns.append(b)\n"
-    "    _add_p(bytearray(key))\n"
-    "    rev = bytearray(key); rev.reverse(); _add_p(rev)\n"
-    "    try: ktxt = key.decode('utf-8'); kutf8 = True\n"
-    "    except UnicodeDecodeError: ktxt = key.decode('latin-1'); kutf8 = False\n"
-    "    if kutf8: _add_p(bytearray(ktxt[::-1].encode('utf-8')))\n"
-    "    hl = bytearray(binascii.hexlify(key)); hu = bytearray(hl.upper())\n"
-    "    _add_p(hl); _add_p(hu)\n"
-    "    _add_p(bytearray(ktxt.encode('utf-16-le')))\n"
-    "    _add_p(bytearray(ktxt.encode('utf-16-be')))\n"
+    "        lst.append(b)\n"
     "    kn = len(key)\n"
-    "    for al in (0, 1, 2):\n"
-    "        sk = (8 * al + 5) // 6; ed = (4 * (kn + al)) // 3\n"
-    "        if ed > sk:\n"
-    "            pad = bytearray(al); pad.extend(key)\n"
-    "            sf = bytearray(base64.b64encode(pad)); _add_p(bytearray(sf[sk:ed])); _wipe_ba(sf)\n"
-    "            uf = bytearray(base64.urlsafe_b64encode(pad)); _add_p(bytearray(uf[sk:ed])); _wipe_ba(uf)\n"
-    "            _wipe_ba(pad)\n"
-    "    if kn >= 24:\n"
-    "        if kn <= 512:\n"
-    "            for i in range(kn - 23): _add_p(bytearray(key[i:i+24]))\n"
+    "    rev = bytearray(key); rev.reverse()\n"
+    "    try:\n"
+    "        if kn < 24:\n"
+    "            _add_u(raw_wins, bytearray(key)); _add_u(rev_wins, bytearray(rev))\n"
+    "        elif kn <= 512:\n"
+    "            for i in range(kn - 23):\n"
+    "                _add_u(raw_wins, bytearray(key[i:i+24]))\n"
+    "                _add_u(rev_wins, bytearray(rev[i:i+24]))\n"
     "        else:\n"
     "            large_key = bytearray(key)\n"
     "            large_offsets = list(range(kn - 11))\n"
     "            large_offsets.sort(key=lambda pos: large_key[pos:pos+12])\n"
-    "    ov_len = max([len(p) for p in patterns] + ([24] if large_key is not None else [0])) - 1\n"
+    "            large_rev = bytearray(rev)\n"
+    "            large_rev_offsets = list(range(kn - 11))\n"
+    "            large_rev_offsets.sort(key=lambda pos: large_rev[pos:pos+12])\n"
+    "        try: ktxt = key.decode('utf-8'); kutf8 = True\n"
+    "        except UnicodeDecodeError: ktxt = key.decode('latin-1'); kutf8 = False\n"
+    "        if kutf8:\n"
+    "            ru = bytearray(ktxt[::-1].encode('utf-8'))\n"
+    "            if ru != rev: _add_u(extra_pats, ru)\n"
+    "            else: _wipe_ba(ru)\n"
+    "        _add_u(extra_pats, bytearray(ktxt.encode('utf-16-le')))\n"
+    "        _add_u(extra_pats, bytearray(ktxt.encode('utf-16-be')))\n"
+    "    finally:\n"
+    "        _wipe_ba(rev)\n"
+    "    ov_len = max([len(p) - 1 for p in raw_wins + rev_wins + extra_pats] + [48])\n"
     "    writer_input = open(os.path.join(root, 'writer.prompt'), 'rb')\n"
     "    config_dir = tempfile.mkdtemp(prefix='claude-', dir=root)\n"
     "    os.chmod(config_dir, 0o700)\n"
@@ -556,24 +569,74 @@ _REMOTE_WRITER_RUN_PY = (
     "tail = [b'']\n"
     "key_hit = []\n"
     "read_complete = []\n"
-    "def _match_block(blk):\n"
-    "    for p in patterns:\n"
+    "def _has_large(blk, lkey, loffs):\n"
+    "    if lkey is None or not loffs or len(blk) < 24: return False\n"
+    "    bl = len(blk)\n"
+    "    for q in range(0, bl - 11, 12):\n"
+    "        an = bytes(blk[q:q+12])\n"
+    "        lo, hi = 0, len(loffs)\n"
+    "        while lo < hi:\n"
+    "            md = (lo + hi) // 2\n"
+    "            if lkey[loffs[md]:loffs[md]+12] < an: lo = md + 1\n"
+    "            else: hi = md\n"
+    "        if lo < len(loffs) and lkey[loffs[lo]:loffs[lo]+12] == an:\n"
+    "            for pos in range(max(0, q - 12), min(bl - 24, q) + 1):\n"
+    "                if blk[pos:pos+24] in lkey: return True\n"
+    "    return False\n"
+    "def _has_raw(blk):\n"
+    "    for p in raw_wins:\n"
     "        if p in blk: return True\n"
-    "    if large_key is not None and len(blk) >= 24:\n"
-    "        bl = len(blk)\n"
-    "        for q in range(0, bl - 11, 12):\n"
-    "            an = blk[q:q+12]\n"
-    "            lo, hi = 0, len(large_offsets)\n"
-    "            while lo < hi:\n"
-    "                md = (lo + hi) // 2\n"
-    "                if large_key[large_offsets[md]:large_offsets[md]+12] < an: lo = md + 1\n"
-    "                else: hi = md\n"
-    "            if lo < len(large_offsets) and large_key[large_offsets[lo]:large_offsets[lo]+12] == an:\n"
-    "                for pos in range(max(0, q - 12), min(bl - 24, q) + 1):\n"
-    "                    if blk[pos:pos+24] in large_key: return True\n"
+    "    return _has_large(blk, large_key, large_offsets)\n"
+    "def _has_rev(blk):\n"
+    "    for p in rev_wins:\n"
+    "        if p in blk: return True\n"
+    "    return _has_large(blk, large_rev, large_rev_offsets)\n"
+    "def _match_raw_only(blk):\n"
+    "    if _has_raw(blk) or _has_rev(blk): return True\n"
+    "    for p in extra_pats:\n"
+    "        if p in blk: return True\n"
+    "    return False\n"
+    "def _decode_b64_run(run, urlsafe):\n"
+    "    dfn = base64.urlsafe_b64decode if urlsafe else base64.b64decode\n"
+    "    rl = len(run)\n"
+    "    for off in (0, 1, 2, 3):\n"
+    "        rem = rl - off\n"
+    "        if rem < 32: continue\n"
+    "        mod = rem & 3\n"
+    "        if mod == 1: sub = run[off:off + rem - 1]; pad = b''\n"
+    "        elif mod == 2: sub = run[off:]; pad = b'=='\n"
+    "        elif mod == 3: sub = run[off:]; pad = b'='\n"
+    "        else: sub = run[off:]; pad = b''\n"
+    "        if len(sub) < 32: continue\n"
+    "        dec = bytearray(dfn(sub + pad))\n"
+    "        try:\n"
+    "            if _has_raw(dec): return True\n"
+    "        finally:\n"
+    "            _wipe_ba(dec)\n"
+    "    return False\n"
+    "def _has_decoded_run(nows):\n"
+    "    if len(nows) < 32: return False\n"
+    "    if len(nows) >= 48:\n"
+    "        for m in _HEX_RE.finditer(nows):\n"
+    "            run = m.group(0); rl = len(run)\n"
+    "            for off in (0, 1):\n"
+    "                sl = (rl - off) & ~1\n"
+    "                if sl < 48: continue\n"
+    "                dec = bytearray(binascii.unhexlify(run[off:off + sl]))\n"
+    "                try:\n"
+    "                    if _has_raw(dec): return True\n"
+    "                finally:\n"
+    "                    _wipe_ba(dec)\n"
+    "    for m in _B64_STD_RE.finditer(nows):\n"
+    "        if _decode_b64_run(m.group(0), False): return True\n"
+    "    for m in _B64_URL_RE.finditer(nows):\n"
+    "        run = m.group(0)\n"
+    "        if b'-' not in run and b'_' not in run: continue\n"
+    "        if _decode_b64_run(run, True): return True\n"
     "    return False\n"
     "def _read_out():\n"
-    "    overlap = b''\n"
+    "    raw_tail = b''\n"
+    "    nows_tail = b''\n"
     "    while True:\n"
     "        try:\n"
     "            chunk = proc.stdout.read(4096)\n"
@@ -583,9 +646,17 @@ _REMOTE_WRITER_RUN_PY = (
     "            read_complete.append(True)\n"
     "            return\n"
     "        if gateway and not key_hit:\n"
-    "            block = overlap + chunk\n"
-    "            if _match_block(block): key_hit.append(True)\n"
-    "            overlap = block[-ov_len:] if ov_len > 0 else b''\n"
+    "            raw_buf = raw_tail + chunk\n"
+    "            if _match_raw_only(raw_buf):\n"
+    "                key_hit.append(True); raw_tail = b''; nows_tail = b''\n"
+    "            else:\n"
+    "                raw_tail = raw_buf[-ov_len:] if ov_len > 0 else b''\n"
+    "                nows_chunk = chunk.translate(None, _ASCII_WS)\n"
+    "                if nows_chunk:\n"
+    "                    nows_buf = nows_tail + nows_chunk\n"
+    "                    hit = _has_decoded_run(nows_buf) if nows_buf == raw_buf else (_match_raw_only(nows_buf) or _has_decoded_run(nows_buf))\n"
+    "                    if hit: key_hit.append(True); raw_tail = b''; nows_tail = b''\n"
+    "                    else: nows_tail = nows_buf[-ov_len:] if ov_len > 0 else b''\n"
     "        tail[0] = (tail[0] + chunk)[-8192:]\n"
     "reader = None\n"
     "if proc is not None:\n"
@@ -2033,7 +2104,7 @@ def _verified_cli(rc: Optional[int], doc: Optional[Dict[str, Any]]) -> Optional[
 
 
 def _read_writer_key(cfg: VMWriterConfig) -> Optional[bytearray]:
-    """Open the key exactly once, only after the VM verified its executable."""
+    """Open the key and validate permissions, minimum length, and disallowed bytes."""
     try:
         parent = os.stat(os.path.dirname(cfg.key_file), follow_symlinks=False)
         if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
@@ -2045,8 +2116,9 @@ def _read_writer_key(cfg: VMWriterConfig) -> Optional[bytearray]:
         key, _ = vm_keyscan._read_key_fd(fd)  # consumes fd, removes one optional line ending
     except OSError:
         return None
-    if key is not None and any(char in key for char in (0, 10, 13)):
-        vm_keyscan._wipe(key)
+    if key is None or len(key) < vm_keyscan.MIN_KEY_BYTES or any(char in key for char in (0, 10, 13)):
+        if key is not None:
+            vm_keyscan._wipe(key)
         return None
     return key
 
@@ -2077,12 +2149,148 @@ def _claude_job(root: str, path: str, cfg: VMWriterConfig, turns: str) -> str:
     ])
 
 
+def _scan_git_tree_blobs(
+    stage: str, tree_sha: str, matcher: vm_keyscan._KeyMatcher,
+    git: Sequence[str], env: Dict[str, str], deadline: float,
+) -> str:
+    """Scan every path and raw blob object of ``tree_sha`` via ls-tree and cat-file --batch."""
+    failed = "vm_writer_scan_unconfirmed"
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return failed
+    ls_proc = subprocess.run(
+        list(git) + ["ls-tree", "-r", "-z", tree_sha], env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=rem,
+    )
+    if ls_proc.returncode != 0:
+        return failed
+    ls_out = ls_proc.stdout
+    if ls_out and not ls_out.endswith(b"\x00"):
+        return failed
+    blob_oids: List[str] = []
+    seen_oids = set()
+    if ls_out:
+        for rec in ls_out[:-1].split(b"\x00"):
+            if b"\t" not in rec:
+                return failed
+            meta, raw_path = rec.split(b"\t", 1)
+            parts = meta.split(b" ")
+            if len(parts) != 3 or not raw_path:
+                return failed
+            _, obj_type_b, oid_b = parts
+            if not re.fullmatch(rb"[0-9a-f]{40}", oid_b):
+                return failed
+            if matcher.matches(raw_path):
+                return "vm_writer_key_hit_rotate_key"
+            if obj_type_b == b"blob":
+                oid = oid_b.decode("ascii")
+                if oid not in seen_oids:
+                    seen_oids.add(oid)
+                    blob_oids.append(oid)
+            elif obj_type_b == b"commit":
+                continue
+            else:
+                return failed
+    if not blob_oids:
+        return ""
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return failed
+    proc: Optional[subprocess.Popen] = None
+    timer: Optional[threading.Timer] = None
+    timed_out = threading.Event()
+    try:
+        with tempfile.TemporaryFile(dir=os.path.dirname(stage)) as oid_fh:
+            for oid in blob_oids:
+                oid_fh.write((oid + "\n").encode("ascii"))
+            oid_fh.flush()
+            oid_fh.seek(0)
+            proc = subprocess.Popen(
+                list(git) + ["cat-file", "--batch"],
+                stdin=oid_fh, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=env, shell=False,
+            )
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                assert proc is not None
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+            timer = threading.Timer(rem, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+
+            assert proc.stdout is not None
+            for expected_oid in blob_oids:
+                if timed_out.is_set() or (deadline - time.monotonic()) <= 0:
+                    return failed
+                hdr = proc.stdout.readline(256)
+                if not hdr.endswith(b"\n"):
+                    return failed
+                hdr_parts = hdr[:-1].split(b" ")
+                if len(hdr_parts) != 3:
+                    return failed
+                try:
+                    got_oid = hdr_parts[0].decode("ascii")
+                    got_type = hdr_parts[1]
+                    size = int(hdr_parts[2].decode("ascii"))
+                except (UnicodeDecodeError, ValueError):
+                    return failed
+                if got_oid != expected_oid or got_type != b"blob" or size < 0:
+                    return failed
+                stream = matcher.stream()
+                remaining = size
+                while remaining > 0:
+                    if timed_out.is_set() or (deadline - time.monotonic()) <= 0:
+                        return failed
+                    want = vm_keyscan.CHUNK_SIZE if remaining > vm_keyscan.CHUNK_SIZE else remaining
+                    chunk = proc.stdout.read(want)
+                    if not chunk:
+                        return failed
+                    remaining -= len(chunk)
+                    if stream.feed(chunk):
+                        return "vm_writer_key_hit_rotate_key"
+                if proc.stdout.read(1) != b"\n":
+                    return failed
+            if proc.stdout.read(1) != b"":
+                return failed
+            proc.stdout.close()
+            wait_rem = deadline - time.monotonic()
+            if wait_rem <= 0 or proc.wait(timeout=wait_rem) != 0 or timed_out.is_set():
+                return failed
+            return ""
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait()
+                except OSError:
+                    pass
+
+
 def _scan_writer_return(
     stage: str, result: Dict[str, Any], report: Dict[str, Any], key: bytearray, deadline: float,
     matcher: Optional[vm_keyscan._KeyMatcher] = None,
 ) -> Tuple[Optional[str], str]:
-    """Apply the binary diff privately and identify the exact index tree that passed the scan."""
+    """Apply the binary diff privately and scan the exact git tree objects that will be pushed."""
     failed = "vm_writer_scan_unconfirmed"
+    if not key or len(key) < vm_keyscan.MIN_KEY_BYTES:
+        return None, failed
     own_matcher = matcher is None
     active_matcher = vm_keyscan._KeyMatcher(key) if own_matcher else matcher
     assert active_matcher is not None
@@ -2108,7 +2316,7 @@ def _scan_writer_return(
         if not patch:
             return None, "empty_patch" if patch == b"" else "malformed_patch_output"
         env = _isolated_git_env(os.path.join(os.path.dirname(stage), "home"))
-        git = ["git", "-C", stage, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
+        git = ["git", "--no-replace-objects", "-C", stage, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
         try:
             applied = subprocess.run(
                 git + ["apply", "--index", "--whitespace=nowarn", "-"], input=patch, env=env,
@@ -2116,26 +2324,17 @@ def _scan_writer_return(
             )
             if applied.returncode:
                 return None, "patch_apply_failed"
-            scan = vm_keyscan.scan_worktree(stage, key)
-            if scan.hit_count:
-                return None, "vm_writer_key_hit_rotate_key"
-            if scan.status != vm_keyscan.STATUS_CLEAN:
-                return None, failed
-            # Refuse an index/worktree discrepancy (for example colliding names on
-            # a case-insensitive filesystem) before binding the scan to this tree.
-            diff = subprocess.run(
-                git + ["diff-files", "--quiet", "--no-ext-diff", "--no-textconv"], env=env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=deadline - time.monotonic(),
-            )
-            if diff.returncode:
-                return None, failed
             tree = subprocess.run(
                 git + ["write-tree"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
             )
-            if tree.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}\n", tree.stdout):
-                return tree.stdout.strip().decode("ascii"), ""
+            if tree.returncode != 0 or not re.fullmatch(rb"[0-9a-f]{40}\n", tree.stdout):
+                return None, failed
+            tree_sha = tree.stdout.strip().decode("ascii")
+            scan_err = _scan_git_tree_blobs(stage, tree_sha, active_matcher, git, env, deadline)
+            if scan_err:
+                return None, scan_err
+            return tree_sha, ""
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         return None, failed
@@ -3151,6 +3350,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             parsed.writer_config = load_vm_writer_config(Path(config_dir), os.environ.get("PROVIDER_REPO"))
         except ValueError as exc:
             return err_out(str(exc))
+        if verb == "acquire":
+            key_check = _read_writer_key(parsed.writer_config)
+            if key_check is None:
+                return err_out("vm_writer_key_invalid")
+            vm_keyscan._wipe(key_check)
         if verb == "run" and not _writer_inputs_valid(parsed, parsed.writer_config):
             return err_out("invalid_writer_args")
 
