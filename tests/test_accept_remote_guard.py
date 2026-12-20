@@ -85,28 +85,38 @@ def _py(code: str) -> List[str]:
 
 
 def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False, secondary_role="blind_secondary",
-                        risk="high", review_diff=None, dispatch_overrides=None):
+                        risk="high", review_diff=None, dispatch_overrides=None, override_index=None,
+                        review_roles=None, start_index=0, prior_writer=None):
     repo = "owner/demo-repo"
     writer_model = "gpt-5.4"
-    ledger.append_many([
-        {"type": "handover", "node": writer, "node_type": "implement", "repo": repo, "risk": risk,
-         "graph": json.dumps({"item_ref": writer, "kind": "implement", "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}})},
-        {"type": "graph_accepted", "node": writer},
-    ])
-    def complete(nid, model, family, **receipt_fields):
-        common = dict(node=nid, sample_ref=f"ctx_{nid}", attempt=1, fence=1, repo=repo, model=model, family=family)
+    if not start_index:
+        ledger.append_many([
+            {"type": "handover", "node": writer, "node_type": "implement", "repo": repo, "risk": risk,
+             "graph": json.dumps({"item_ref": writer, "kind": "implement", "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}})},
+            {"type": "graph_accepted", "node": writer},
+        ])
+    def complete(nid, model, family, *, attempt=1, **receipt_fields):
+        common = dict(node=nid, sample_ref=f"ctx_{nid}", attempt=attempt, fence=attempt, repo=repo, model=model, family=family)
         rows = [{"type": "route", **common}, {"type": "submit", "status": "submitted", "sha": info["base"], **common},
                 {"type": "receipt", "status": "completed", "exit_code": 0, **common, **receipt_fields}]
         overrides = (dispatch_overrides or {}).get(nid, {})
         for row in rows:
             row.update(overrides.get(row["type"], {}))
         ledger.append_many([{k: v for k, v in row.items() if v is not None} for row in rows])
-    if any(ev.get("type") == "submit" and ev.get("node") == writer for ev in ledger.read_events()):
-        ledger.append({"type": "claim", "node": writer, "attempt": 1, "fence": 1})
-    complete(writer, writer_model, "openai", node_type="implement", commit=info["tip"])
-    for i, (model, family) in enumerate(models):
+    if not start_index:
+        if any(ev.get("type") == "submit" and ev.get("node") == writer for ev in ledger.read_events()):
+            ledger.append({"type": "claim", "node": writer, "attempt": 1, "fence": 1})
+        if prior_writer:
+            complete(writer, *prior_writer, node_type="implement", commit="d" * 40)
+            ledger.append_many([
+                dict(type="reject", node=writer, reason="review_rework", attempt=1, fence=1),
+                dict(type="claim", node=writer, attempt=2, fence=2),
+            ])
+        complete(writer, writer_model, "openai", attempt=2 if prior_writer else 1, node_type="implement", commit=info["tip"])
+    roles = review_roles or ("blind_primary", secondary_role, "security", "blind_secondary")
+    for i, (model, family) in enumerate(models, start_index):
         nid = f"review-{i}"
-        role = secondary_role if i else "blind_primary"
+        role = roles[i]
         ledger.append_many([
             {"type": "handover", "node": nid, "node_type": "review", "repo": repo, "risk": risk,
              "graph": json.dumps({"item_ref": nid, "kind": "review", "review_role": role})},
@@ -115,7 +125,7 @@ def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, 
         path = Path(exec_local.verdict_path_for(ledger.state_dir, nid, nid, 1))
         path.parent.mkdir(parents=True, exist_ok=True)
         verdict = {"repo": repo, "base": info["base"], "tip": info["tip"], "diff_sha256": review_diff or info["diff_sha"], "verdict": "approve"}
-        if i == len(models) - 1 and verdict_override:
+        if i == (len(models) + start_index - 1 if override_index is None else override_index) and verdict_override:
             verdict.update(verdict_override)
         path.write_text(json.dumps(verdict))
         complete(nid, model, family, node_type="review", report_path=os.path.relpath(path, ledger.state_dir))
@@ -124,20 +134,28 @@ def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, 
 _ANTHROPIC = ("claude-sonnet-4-6", "anthropic")
 _GOOGLE = ("gemini-3", "google")
 _OPENAI = ("gpt-5.4", "openai")
+_XAI = ("grok-4", "xai")
+_THREE_REVIEWERS = (_ANTHROPIC, _GOOGLE, _XAI)
 _HIGH_RISK_CASES = (
     ("one", [_ANTHROPIC], {}, "insufficient_high_risk_reviews"),
-    ("duplicate", [_ANTHROPIC, ("claude-opus-4-6", "anthropic")], {}, "duplicate_reviewer_family"),
-    ("writer", [_ANTHROPIC, _OPENAI], {}, "duplicate_reviewer_family"),
-    ("spoofed", [_ANTHROPIC, ("claude-opus-4-6", "google")], {}, "insufficient_high_risk_reviews"),
-    ("unknown", [_ANTHROPIC, ("unmapped-model", "google")], {}, "insufficient_high_risk_reviews"),
-    ("unrelated", [_ANTHROPIC, _GOOGLE], {"unrelated": True}, "insufficient_high_risk_reviews"),
+    ("duplicate", [_ANTHROPIC, ("claude-opus-4-6", "anthropic"), _XAI], {}, "duplicate_reviewer_family"),
+    ("writer", [_ANTHROPIC, _OPENAI, _XAI], {}, "duplicate_reviewer_family"),
+    ("spoofed", [_ANTHROPIC, ("claude-opus-4-6", "google"), _XAI], {}, "insufficient_high_risk_reviews"),
+    ("unknown", [_ANTHROPIC, ("unmapped-model", "google"), _XAI], {}, "insufficient_high_risk_reviews"),
+    ("unrelated", _THREE_REVIEWERS, {"unrelated": True}, "insufficient_high_risk_reviews"),
     ("security", [_ANTHROPIC, _GOOGLE], {"secondary_role": "security"}, "insufficient_high_risk_reviews"),
-    ("repo", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"repo": "other/repo"}}, "insufficient_high_risk_reviews"),
-    ("base", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"base": "f" * 40}}, "insufficient_high_risk_reviews"),
-    ("tip", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"tip": "f" * 40}}, "insufficient_high_risk_reviews"),
-    ("diff", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"diff_sha256": "f" * 64}}, "insufficient_high_risk_reviews"),
-    ("reject", [_ANTHROPIC, _GOOGLE], {"verdict_override": {"verdict": "reject"}}, "insufficient_high_risk_reviews"),
-    ("distinct", [_ANTHROPIC, _GOOGLE], {}, None),
+    ("duplicate_role", _THREE_REVIEWERS, {"secondary_role": "blind_primary"}, "insufficient_high_risk_reviews"),
+    ("blind_for_security", _THREE_REVIEWERS, {"review_roles": ("blind_primary", "blind_secondary", "blind_secondary")},
+     "insufficient_high_risk_reviews"),
+    ("security_same_family", [_ANTHROPIC, _GOOGLE, _ANTHROPIC], {}, "duplicate_reviewer_family"),
+    ("security_stale", _THREE_REVIEWERS, {"verdict_override": {"tip": "f" * 40}}, "insufficient_high_risk_reviews"),
+    ("repo", _THREE_REVIEWERS, {"verdict_override": {"repo": "other/repo"}, "override_index": 1}, "insufficient_high_risk_reviews"),
+    ("base", _THREE_REVIEWERS, {"verdict_override": {"base": "f" * 40}, "override_index": 1}, "insufficient_high_risk_reviews"),
+    ("tip", _THREE_REVIEWERS, {"verdict_override": {"tip": "f" * 40}, "override_index": 1}, "insufficient_high_risk_reviews"),
+    ("diff", _THREE_REVIEWERS, {"verdict_override": {"diff_sha256": "f" * 64}, "override_index": 1}, "insufficient_high_risk_reviews"),
+    ("reject", _THREE_REVIEWERS, {"verdict_override": {"verdict": "reject"}, "override_index": 1}, "insufficient_high_risk_reviews"),
+    ("security_reject", _THREE_REVIEWERS, {"verdict_override": {"verdict": "reject"}}, "insufficient_high_risk_reviews"),
+    ("distinct", _THREE_REVIEWERS, {}, None),
 )
 
 
@@ -197,8 +215,8 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                 else:
                     self.assertTrue(result.accepted, result)
                     event = ledger.read_events()[-1]
-                    self.assertEqual(event["review_nodes"], ["review-0", "review-1"])
-                    self.assertEqual(event["review_families"], ["anthropic", "google"])
+                    self.assertEqual(event["review_nodes"], ["review-0", "review-1", "review-2"])
+                    self.assertEqual(event["review_families"], ["anthropic", "google", "xai"])
 
     def test_normal_risk_review_diff_sha_is_checked_against_snapshot(self):
         # A valid-hex but wrong review diff_sha256 must not reach an accept, whatever the risk tier.
@@ -228,7 +246,11 @@ class RemoteAcceptGuardTests(unittest.TestCase):
 
     def test_high_risk_rework_clears_old_reviews_even_on_same_tip(self):
         _, info, _, ledger = self._setup()
-        _high_risk_evidence(ledger, "run-impl", info, [_ANTHROPIC, _GOOGLE])
+        _high_risk_evidence(ledger, "run-impl", info, _THREE_REVIEWERS)
+        self.assertIsNone(accept.remote_high_risk_review_proof(
+            ledger, ledger.read_events(), node="run-impl", repo="owner/demo-repo",
+            base=info["base"], tip=info["tip"], diff=info["diff_sha"],
+        )[1])
         old = ledger.read_events()
         writer_records = [ev for ev in old if ev["node"] == "run-impl" and ev["type"] in ("route", "submit", "receipt")][-3:]
         ledger.append_many([
@@ -524,9 +546,9 @@ class OpenRemotePRTests(unittest.TestCase):
     def _accept_reviewed_writer(self, *, extra_reject=False, dispatch_overrides=None):
         harness = _CloudReviewHarness(self.root / "env", push_url=self.info["bare_url"], reg_repo=self.info["reg_repo"])
         self.ledger = Ledger(str(harness.env.state_dir))
-        models = [_ANTHROPIC, _GOOGLE]
+        models = list(_THREE_REVIEWERS)
         if extra_reject:
-            models.append(("grok-4", "xai"))
+            models.append(("composer-2.5", "cursor"))
         _high_risk_evidence(self.ledger, "n-impl", self.info, models,
                             verdict_override={"verdict": "reject"} if extra_reject else None,
                             dispatch_overrides=dispatch_overrides)
@@ -539,7 +561,7 @@ class OpenRemotePRTests(unittest.TestCase):
         self.assertEqual(events[-1]["reason"], "remote_accept_ok")
         reports = {e["node"]: e["report_path"] for e in events if e["type"] == "receipt" and e["node_type"] == "review"}
         return ship.Task(7, self.info["tip"], self.info["base"], "high", ["app.txt"], self.ledger.state_dir,
-                         [reports["review-0"], reports["review-1"]])
+                         [reports["review-0"], reports["review-1"], reports["review-2"]])
 
     def test_remote_review_accepts_are_bound_and_precede_pr_opened(self):
         task = self._accept_reviewed_writer()
@@ -547,10 +569,10 @@ class OpenRemotePRTests(unittest.TestCase):
         events = self.ledger.read_events()
         self.assertEqual(events[-1]["type"], "pr_opened")
         reviews = [e for e in events[:-1] if e["type"] == "accept" and e["node_type"] == "review"]
-        self.assertCountEqual([e["node"] for e in reviews], ["review-0", "review-1"])
+        self.assertCountEqual([e["node"] for e in reviews], ["review-0", "review-1", "review-2"])
         store = Path(task.engine_state_dir) / "evidence" / "accepted_reviews"
-        self.assertEqual(len(list(store.glob("*.json"))), 2)
-        for i, (model, family) in enumerate((_ANTHROPIC, _GOOGLE)):
+        self.assertEqual(len(list(store.glob("*.json"))), 3)
+        for i, (model, family) in enumerate(_THREE_REVIEWERS):
             node = f"review-{i}"
             verdict = json.loads((Path(task.engine_state_dir) / task.verdicts[i]).read_text())
             digest = accept._canonical_sha256(verdict)
@@ -576,7 +598,7 @@ class OpenRemotePRTests(unittest.TestCase):
         diff = self.info["diff_sha"]
         self.assertEqual(ship.coverage("owner/demo-repo", task, diff), [
             f"family={family} range={task.base_sha}..{task.head} diff={diff} verdict={path} model={model}"
-            for (model, family), path in zip((_ANTHROPIC, _GOOGLE), task.verdicts)])
+            for (model, family), path in zip(_THREE_REVIEWERS, task.verdicts)])
 
     def _assert_remote_review_evidence_skipped(self, task, reason):
         stderr = io.StringIO()
@@ -588,7 +610,7 @@ class OpenRemotePRTests(unittest.TestCase):
         self.assertFalse(accept._store_file_path(self.ledger, "accepted_reviews", "review-0").exists())
         self.assertFalse(accept._store_file_path(self.ledger, "audits", "review-0").exists())
         reviews = [e["node"] for e in events if e["type"] == "accept" and e["node_type"] == "review"]
-        self.assertEqual(reviews, ["review-1"])
+        self.assertEqual(reviews, ["review-1", "review-2"])
         self.assertEqual(stderr.getvalue().splitlines(), [f"workro: remote review 'review-0' evidence skipped ({reason})"])
         with self.assertRaisesRegex(ship.Refused, "^review_proof_mismatch$"):
             ship.coverage("owner/demo-repo", task, self.info["diff_sha"])
@@ -630,6 +652,7 @@ class OpenRemotePRTests(unittest.TestCase):
         self._accept_reviewed_writer(dispatch_overrides={
             "review-0": {"receipt": {"model": None}},
             "review-1": {"receipt": {"model": None}},
+            "review-2": {"receipt": {"model": None}},
         })
         stderr = io.StringIO()
         with mock.patch("workro.cursor_cloud._fetched_bare", side_effect=AssertionError("unexpected audit fetch")), redirect_stderr(stderr):
@@ -637,6 +660,7 @@ class OpenRemotePRTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue().splitlines(), [
             "workro: remote review 'review-0' evidence skipped (no_receipt_model)",
             "workro: remote review 'review-1' evidence skipped (no_receipt_model)",
+            "workro: remote review 'review-2' evidence skipped (no_receipt_model)",
         ])
         self.assertFalse((Path(self.ledger.state_dir) / "evidence" / "accepted_reviews").exists())
 
@@ -644,19 +668,19 @@ class OpenRemotePRTests(unittest.TestCase):
         self._accept_reviewed_writer(extra_reject=True)
         self.assertTrue(self._open().ok)
         reviews = [e["node"] for e in self.ledger.read_events() if e["type"] == "accept" and e["node_type"] == "review"]
-        self.assertCountEqual(reviews, ["review-0", "review-1"])
-        self.assertFalse(accept._store_file_path(self.ledger, "accepted_reviews", "review-2").exists())
+        self.assertCountEqual(reviews, ["review-0", "review-1", "review-2"])
+        self.assertFalse(accept._store_file_path(self.ledger, "accepted_reviews", "review-3").exists())
 
     def test_remote_review_resume_preserves_records_and_events(self):
         self._accept_reviewed_writer()
         self.assertTrue(self._open().ok)
         events = self.ledger.read_events()
-        paths = [accept._store_file_path(self.ledger, "accepted_reviews", node) for node in ("review-0", "review-1")]
+        paths = [accept._store_file_path(self.ledger, "accepted_reviews", f"review-{i}") for i in range(3)]
         for path in paths:
             os.utime(path, (1, 1))
         self.assertEqual(self._open().reason, PR_RERUN_REASON)
         self.assertEqual(self.ledger.read_events(), events)
-        self.assertEqual([path.stat().st_mtime for path in paths], [1, 1])
+        self.assertEqual([path.stat().st_mtime for path in paths], [1, 1, 1])
 
     def test_remote_review_retry_after_ledger_failure_reuses_stored_evidence(self):
         task = self._accept_reviewed_writer()
@@ -665,15 +689,15 @@ class OpenRemotePRTests(unittest.TestCase):
             self.assertEqual(self._open().reason, "ledger_write_failed")
         self.assertEqual(self.ledger.read_events(), before)
         paths = list((Path(task.engine_state_dir) / "evidence").glob("*/*.json"))
-        self.assertEqual(len(paths), 4)
+        self.assertEqual(len(paths), 6)
         for path in paths:
             os.utime(path, (1, 1))
         self.assertTrue(self._open().ok)
         self.assertTrue(all(path.stat().st_mtime == 1 for path in paths))
         new_events = self.ledger.read_events()[len(before):]
         self.assertEqual([(e["type"], e["node"]) for e in new_events], [
-            ("accept", "review-0"), ("accept", "review-1"), ("pr_opened", "n-impl")])
-        self.assertEqual(len(ship.coverage("owner/demo-repo", task, self.info["diff_sha"])), 2)
+            ("accept", "review-0"), ("accept", "review-1"), ("accept", "review-2"), ("pr_opened", "n-impl")])
+        self.assertEqual(len(ship.coverage("owner/demo-repo", task, self.info["diff_sha"])), 3)
 
     def test_remote_review_retry_recaptures_audits_for_another_session_or_diff(self):
         self._accept_reviewed_writer()
@@ -743,7 +767,7 @@ class OpenRemotePRTests(unittest.TestCase):
                 _high_risk_evidence(self.ledger, "n-impl", self.info, models, **options)
                 accepted = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"],
                                                    diff_sha256=self.info["diff_sha"], changed_files=1,
-                                                   review_nodes=["review-0", "review-1"], review_families=["anthropic", "google"])
+                                                   review_nodes=["review-0", "review-1", "review-2"], review_families=["anthropic", "google", "xai"])
                 self.assertIsNotNone(accept.record_remote_accept_decision(
                     self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=accepted, timestamp=2))
                 result = self._open()
