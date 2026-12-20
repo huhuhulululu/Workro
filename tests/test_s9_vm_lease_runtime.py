@@ -240,6 +240,7 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
                     now_fn=lambda: 100.0,
                     extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
                     patch_text=_PATCH_TEXT,
+                    provider="instabox",
                 )
                 self.assertEqual(result.status, "refused", result)
                 self.assertEqual(result.reason, vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON)
@@ -490,6 +491,186 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
         receipt = ledger.read_events()[-1]
         self.assertEqual(receipt["type"], "receipt")
         self.assertIn(vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON, receipt["reason"])
+
+    def test_l2_auto_selection_instabox_only_above_cap_denied_by_entry_without_create(self) -> None:
+        # Automatic selection: the adapter does not refuse; the entry skips instabox because
+        # its capped lease cannot cover the requested runtime and denies with no slot row.
+        writer = self.make_writer()
+        attempt = Attempt("instabox-vm", "task-auto-7500", 1, self.base_sha, 7600.0, 100.0, "tok-auto-7500")
+        result = writer.execute(
+            attempt,
+            task={"task_text": "Edit greeting"},
+            branch_out="workro/task-auto-7500",
+            base_repo=self.base,
+            push_url=str(self.bare),
+            now_fn=lambda: 100.0,
+            extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+            patch_text=_PATCH_TEXT,
+        )
+        self.assertEqual(result.status, "denied", result)
+        self.assertEqual(result.reason, "provider_contract_unverified")
+        self.assertTrue(result.fallthrough)
+        self.assertIsNone(result.contract_lease)
+        calls = self.provider_calls()
+        self.assertEqual(calls, [["--list"]])
+        self.assertFalse((self.root / "reserved.json").exists())
+        self.assertEqual(self.slot_rows(), [])
+
+
+# Wraps the Mode A fake provider from tests/test_keyless_entry.py: "--list" answers come
+# from a scripted sequence (last answer repeats), "inactive caps" fails, everything else
+# is delegated unchanged.
+_MULTI_PROVIDER_WRAPPER = r"""
+import json, os, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+with (root / "multi-calls.jsonl").open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps(args) + "\n")
+if args == ["--list"]:
+    seq_path = root / "list-seq.json"
+    seq = json.loads(seq_path.read_text(encoding="utf-8"))
+    step = seq[0]
+    if len(seq) > 1:
+        seq_path.write_text(json.dumps(seq[1:]), encoding="utf-8")
+    sys.stdout.write(step.get("out", ""))
+    sys.exit(step.get("rc", 0))
+if args[:2] == ["inactive", "caps"]:
+    sys.exit(1)
+target = os.environ.get("SYNTHETIC_MODE_A_PROVIDER") or str(root / "mode-a-provider")
+os.execv(target, [target] + args)
+"""
+
+
+class VMLeaseRuntimeAutoSelectionTests(VMLeaseRuntimeTestBase):
+    """Automatic provider selection: the ceiling check lives in the entry's provider loop."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from tests.test_keyless_entry import _default_provider_cfg, _write_fake_provider
+
+        self.mode_a_script, _, self.mode_a_state = _write_fake_provider(
+            self.root, _default_provider_cfg(), name="mode-a-provider"
+        )
+        self.wrapper = self.root / "multi-provider"
+        self.wrapper.write_text(f"#!{sys.executable}\n" + _MULTI_PROVIDER_WRAPPER, encoding="utf-8")
+        self.wrapper.chmod(0o700)
+        (self.cfg_dir / "config.json").write_text(
+            json.dumps({"vm_lease_entry": str(SHIM_PATH), "vm_provider_cmd": str(self.wrapper)}),
+            encoding="utf-8",
+        )
+        self.set_list([{"out": json.dumps({"providers": ["fakeprov"]}) + "\n"}])
+
+    def set_list(self, seq: list[dict[str, object]]) -> None:
+        (self.root / "list-seq.json").write_text(json.dumps(seq), encoding="utf-8")
+
+    def wrapper_calls(self) -> list[list[str]]:
+        path = self.root / "multi-calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def creates(self) -> list[list[str]]:
+        return [argv for argv in self.wrapper_calls() if len(argv) >= 2 and argv[1] == "create"]
+
+    def observed_slot(self) -> dict[str, object]:
+        doc = json.loads((self.mode_a_state / "create_observed.json").read_text(encoding="utf-8"))
+        self.assertIsNotNone(doc.get("slot"), doc)
+        return doc["slot"]
+
+    def cooldown_rows(self) -> list[dict[str, object]]:
+        db_path = self.vm_state / "vm-sessions" / "state.sqlite3"
+        if not db_path.is_file():
+            return []
+        with sqlite3.connect(db_path) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute("SELECT * FROM cooldown").fetchall()]
+
+    def run_writer(self, label: str, rem_s: float, *, provider: str | None = None):
+        writer = self.make_writer()
+        attempt = Attempt("instabox-vm", f"task-{label}", 1, self.base_sha, 100.0 + rem_s, 100.0, f"tok-{label}")
+        return writer.execute(
+            attempt,
+            task={"task_text": "Edit greeting"},
+            branch_out=f"workro/task-{label}",
+            base_repo=self.base,
+            push_url=str(self.bare),
+            now_fn=lambda: 100.0,
+            extra_run_args=["--tarball", str(self.tarball), "--suite-cmd", "true"],
+            patch_text=_PATCH_TEXT,
+            provider=provider,
+        )
+
+    def assert_fakeprov_lease_7060(self, result) -> None:
+        self.assertEqual(result.status, "succeeded", result)
+        self.assertTrue(result.released)
+        creates = self.creates()
+        self.assertEqual(len(creates), 1, creates)
+        self.assertEqual(creates[0][0], "fakeprov")
+        self.assertEqual(creates[0][-1], "118")
+        slot = self.observed_slot()
+        self.assertEqual((slot["provider"], slot["max_runtime_s"]), ("fakeprov", 7060))
+        self.assertEqual(self.slot_rows(), [])
+
+    def test_round1_auto_selection_mode_a_provider_grants_7000s_writer(self) -> None:
+        # Red on round 1: the adapter refused vm_lease_runtime_exceeds_max before acquire.
+        result = self.run_writer("auto-7000", 7000.0)
+        self.assert_fakeprov_lease_7060(result)
+        self.assertEqual(self.wrapper_calls()[0], ["--list"])
+
+    def test_round1_explicit_mode_a_provider_matches_auto_selection(self) -> None:
+        result = self.run_writer("explicit-7000", 7000.0, provider="fakeprov")
+        self.assert_fakeprov_lease_7060(result)
+        self.assertNotIn(["--list"], self.wrapper_calls())
+
+    def test_transient_list_failure_then_instabox_only_denies_without_create(self) -> None:
+        self.set_list([
+            {"rc": 1, "out": ""},
+            {"out": json.dumps({"providers": ["instabox"]}) + "\n"},
+        ])
+        first = self.run_writer("list-fail", 7000.0)
+        self.assertEqual((first.status, first.reason, first.fallthrough), ("denied", "provider_contract_unverified", True))
+        self.assertEqual(self.wrapper_calls(), [["--list"]])
+        self.assertEqual(self.slot_rows(), [])
+
+        # Next attempt lists instabox only; a runtime instabox cannot grant is still denied.
+        second = self.run_writer("instabox-only", 7500.0)
+        self.assertEqual((second.status, second.reason, second.fallthrough), ("denied", "provider_contract_unverified", True))
+        self.assertEqual(self.wrapper_calls(), [["--list"], ["--list"]])
+        self.assertEqual(self.creates(), [])
+        self.assertFalse((self.mode_a_state / "create_observed.json").exists())
+        self.assertEqual(self.slot_rows(), [])
+
+    def test_list_http_429_with_exit_zero_triggers_cooldown_without_create(self) -> None:
+        self.set_list([{"rc": 0, "out": json.dumps({"http_status": 429, "retry_after": 600}) + "\n"}])
+        result = self.run_writer("list-429", 7000.0)
+        self.assertEqual(result.status, "cooling_down", result)
+        self.assertTrue(result.fallthrough)
+        self.assertEqual(self.wrapper_calls(), [["--list"]])
+        rows = self.cooldown_rows()
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual((rows[0]["http_status"], rows[0]["reason"]), (429, "list_providers_cooldown"))
+        self.assertEqual(self.creates(), [])
+        self.assertEqual(self.slot_rows(), [])
+
+    def test_instabox_inactive_fakeprov_with_7000s_selects_fakeprov(self) -> None:
+        self.set_list([{"out": json.dumps({"providers": ["instabox", "inactive", "fakeprov"]}) + "\n"}])
+        result = self.run_writer("three-7000", 7000.0)
+        self.assert_fakeprov_lease_7060(result)
+        self.assertIn(["inactive", "caps"], self.wrapper_calls())
+
+    def test_instabox_skipped_by_ceiling_moves_on_to_later_provider(self) -> None:
+        self.set_list([{"out": json.dumps({"providers": ["instabox", "inactive", "fakeprov"]}) + "\n"}])
+        result = self.run_writer("three-7500", 7500.0)
+        self.assertEqual(result.status, "succeeded", result)
+        calls = self.wrapper_calls()
+        self.assertFalse(any(argv[:1] == ["instabox"] for argv in calls), calls)
+        creates = self.creates()
+        self.assertEqual(len(creates), 1, creates)
+        self.assertEqual((creates[0][0], creates[0][-1]), ("fakeprov", "126"))
+        self.assertEqual(self.observed_slot()["max_runtime_s"], 7560)
+        self.assertEqual(self.slot_rows(), [])
 
 
 if __name__ == "__main__":
