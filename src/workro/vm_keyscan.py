@@ -20,8 +20,8 @@ accepted key occurs in the repr, str or audit text of a result, those render
 as :data:`WITHHELD_RENDERING` instead, shorter than any accepted key.
 
 Every path (key file and targets) is resolved one component at a time from
-directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
-skipped, never traversed, and a step that cannot be checked is an error.
+directory descriptors with ``O_NOFOLLOW``. Symlinks are never traversed. The
+target bytes of a leaf symlink are checked with readlink.
 Directory trees are walked the same way, each child opened relative to its
 parent's descriptor. Where the platform offers ``O_PATH`` the intermediate
 components are opened for search only, so a directory that permits search
@@ -391,7 +391,8 @@ class _Resolved:
     """Outcome of a no-follow path resolution.
 
     ``fd`` is owned by the caller: for ``dir`` it is the directory itself, for
-    ``leaf`` it is the parent directory holding ``name``; ``symlink`` has none.
+    ``leaf`` and leaf symlinks it is the parent directory holding ``name``.
+    An intermediate symlink stops resolution and has no descriptor.
     """
 
     __slots__ = ("kind", "fd", "name", "st", "had_dir_suffix")
@@ -429,7 +430,7 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
     Every directory component is opened relative to its parent's descriptor
     with ``O_NOFOLLOW | O_DIRECTORY``, so no symlink anywhere in the path is
     ever traversed. A symlink component stops resolution and is reported as
-    ``symlink`` (the caller skips it). Every ``..`` step is checked against the
+    ``symlink``. Every ``..`` step is checked against the
     directory it leaves: the lookup of ``..`` must succeed there and must land
     on the parent already held open, otherwise the result is an error. Any
     component that cannot be checked is an error, never dropped.
@@ -500,10 +501,8 @@ def _resolve_nofollow(raw_path: str) -> Tuple[Optional[_Resolved], Optional[str]
             except (OSError, ValueError):
                 return None, "walk_error"
             if stat.S_ISLNK(leaf_st.st_mode):
-                return (
-                    _Resolved(_KIND_SYMLINK, None, part, leaf_st, had_dir_suffix),
-                    None,
-                )
+                parent_fd, _ = stack.pop()
+                return _Resolved(_KIND_SYMLINK, parent_fd, part, leaf_st, had_dir_suffix), None
             if stat.S_ISDIR(leaf_st.st_mode):
                 try:
                     child_fd = _open_dir_nofollow(part, dir_fd=top_fd)
@@ -743,7 +742,18 @@ class _Tally:
         return KeyScanResult(status=STATUS_CLEAN, file_count=self.file_count)
 
 
-def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally) -> None:
+def _scan_link(parent_fd: int, name: str, name_hit: bool, key_bytes: bytearray, tally: _Tally) -> None:
+    try:
+        target = os.readlink(os.fsencode(name), dir_fd=parent_fd)
+    except (OSError, ValueError):
+        tally.error(ErrorClass.WALK_ERROR)
+        target = b""
+    if name_hit or key_bytes in target:
+        tally.hit()
+
+
+def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally,
+          *, worktree: bool = False) -> None:
     """Walk the tree under ``root_fd``; takes ownership of ``root_fd``.
 
     Each subdirectory is opened relative to its parent's descriptor with
@@ -771,6 +781,8 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
 
         subdirs: List[Tuple[str, str, bool, os.stat_result]] = []
         for name in names:
+            if worktree and not rel_dir and name == ".git":
+                continue
             rel_path = f"{rel_dir}/{name}" if rel_dir else name
             name_hit = _name_contains_key(name, key_bytes) or (
                 not dir_has_key and _name_contains_key(rel_path, key_bytes)
@@ -784,8 +796,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally)
                 continue
 
             if stat.S_ISLNK(est.st_mode):
-                if name_hit:
-                    tally.hit()
+                _scan_link(dir_fd, name, name_hit, key_bytes, tally)
                 continue
 
             if stat.S_ISDIR(est.st_mode):
@@ -855,7 +866,9 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         )
 
         if resolved.kind == _KIND_SYMLINK:
-            if base_hit:
+            if resolved.fd is not None:
+                _scan_link(resolved.fd, target_base, base_hit, key_bytes, tally)
+            elif base_hit:
                 tally.hit()
             return
 
@@ -890,6 +903,24 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         tally.error(ErrorClass.NON_REGULAR_ENTRY)
     finally:
         resolved.close()
+
+
+def scan_worktree(root: str, key_bytes: bytearray) -> KeyScanResult:
+    """Scan a private Git worktree using the writer entry's live key buffer."""
+    try:
+        if not key_bytes:
+            return _withheld(_error_result(ErrorClass.KEY_FILE_EMPTY))
+        resolved, error = _resolve_nofollow(root)
+        if error or resolved is None:
+            return _withheld(_error_result(ErrorClass.WALK_ERROR))
+        if resolved.kind != _KIND_DIR or resolved.fd is None:
+            resolved.close()
+            return _withheld(_error_result(ErrorClass.WALK_ERROR))
+        tally = _Tally()
+        _walk(resolved.fd, False, key_bytes, tally, worktree=True)
+        return _withhold_if_rendered(tally.result(), key_bytes)
+    except Exception:
+        return _withheld(_error_result(ErrorClass.INTERNAL_ERROR))
 
 
 def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
@@ -932,7 +963,8 @@ def scan_for_key(
     component of the key file path, a target path, or a walked tree.
 
     A file, directory or symlink whose name holds the key counts as a hit, as
-    does a regular file whose contents hold it; each entry counts once.
+    does a regular file whose contents or a symlink whose target holds it.
+    Each entry counts once.
 
     A key shorter than :data:`MIN_KEY_BYTES` gives an ``error`` result with
     ``ErrorClass.KEY_TOO_SHORT`` before any target is scanned, rendered

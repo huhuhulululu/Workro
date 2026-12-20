@@ -2220,12 +2220,10 @@ def _uses_vm_free_writer(dispatch: exec_local.DispatchRecord, placement: Optiona
 
 
 class _VMWriterRunLease(vm_adapter.VMLeaseAdapter):
-    """Lease adapter for the writer run verb: run takes only handle, --tarball, --suite-cmd, --timeout.
+    """Track create and release outcomes across the writer's lease lifecycle.
 
-    VMWriterAdapter puts the task id and turn budget on both acquire and run; the acquire call keeps
-    them, the run call drops that leading pair so the run arguments stay the fixed writer suite form.
-    It also keeps the acquire and release outcomes, which VMWriterResult does not carry: an acquire
-    that answered rc 5 comes back as breaker_tripped without a lease although the VM may exist."""
+    An acquire that answered rc 5 comes back as breaker_tripped without a lease
+    although the VM may exist."""
 
     acquire_started = False
     last_acquire: Optional[vm_adapter.LeaseResult] = None
@@ -2257,12 +2255,6 @@ class _VMWriterRunLease(vm_adapter.VMLeaseAdapter):
         if res.status in _VM_WRITER_UNCERTAIN_STATUSES and not released:
             return False, True
         return False, self.acquire_started and (acq is None or acq.status == "unknown")
-
-    def run(self, lease, args=(), **kwargs):
-        clean = list(args)
-        if len(clean) >= 4 and clean[0] == "--task-id" and clean[2] == "--max-turns":
-            clean = clean[4:]
-        return super().run(lease, clean, **kwargs)
 
 
 def _vm_writer_components(config_dir, repo_path: str, state_dir: str):
@@ -2370,6 +2362,10 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             return _done(dispatch, "rejected", "state_dir_inside_git_work_tree")
         except (ValueError, OSError):
             return _done(dispatch, "rejected", "vm_entry_failed")
+        try:
+            vm_writer_cmd.load_vm_writer_config(lease.config_dir, repo_path)
+        except ValueError as exc:
+            return _done(dispatch, "rejected", str(exc))
         assert initial_policy_snap is not None
         final_gate = _safe_final_gate(lambda: _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=initial_policy_snap))
         mono = monotonic or time.monotonic
@@ -2458,7 +2454,8 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         try:
             res = writer.execute(
                 attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
-                fence=dispatch.fence or 1, extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
+                fence=dispatch.fence or 1, writer_spec=spec_file,
+                extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
                 owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
                 on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
             )
@@ -2483,7 +2480,9 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
         vm_uncertain = True
     code = (
         res.reason
-        if (res.status == "refused" and res.reason == vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON)
+        if res.reason in {vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON, "vm_writer_key_hit_rotate_key",
+                          "vm_writer_config_invalid", "vm_writer_key_invalid", "vm_writer_model_not_allowed",
+                          "vm_writer_cli_unverified", "vm_writer_key_write_failed", "vm_writer_scan_unconfirmed"}
         else _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
     )
     detail = _vm_provider_text(res.reason, res.detail)
