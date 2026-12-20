@@ -2137,13 +2137,16 @@ def _read_writer_key(cfg: VMWriterConfig) -> Optional[bytearray]:
             os.close(fd)
             return None
         key, _ = vm_keyscan._read_key_fd(fd)  # consumes fd, removes one optional line ending
-    except OSError:
+    except (OSError, ValueError):
         return None
     if (key is None or len(key) < vm_keyscan.MIN_KEY_BYTES
             or any(char in key for char in b"\x00" + vm_keyscan._ASCII_WS)):
         if key is not None:
             vm_keyscan._wipe(key)
         return None
+    if b"/" in key:
+        vm_keyscan._wipe(key)
+        raise ValueError("vm_writer_key_has_slash")
     return key
 
 
@@ -2664,7 +2667,10 @@ def _run_writer_mode(
             if prompt_rc != 0:
                 return _refuse_start("writer_prompt_failed")
             writer_wrapper = _claude_job(remote_root, cli, config, args.max_turns)
-            key = _read_writer_key(config)
+            try:
+                key = _read_writer_key(config)
+            except ValueError as exc:
+                return _refuse_start(str(exc))
             if key is None:
                 return _refuse_start("vm_writer_key_invalid")
             key_matcher = vm_keyscan._KeyMatcher(key)
@@ -3374,8 +3380,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             parsed.writer_config = load_vm_writer_config(Path(config_dir), os.environ.get("PROVIDER_REPO"))
         except ValueError as exc:
             return err_out(str(exc))
-        if verb == "acquire":
-            key_check = _read_writer_key(parsed.writer_config)
+        if verb in ("acquire", "run"):
+            try:
+                key_check = _read_writer_key(parsed.writer_config)
+            except ValueError as exc:
+                return err_out(str(exc))
             if key_check is None:
                 return err_out("vm_writer_key_invalid")
             vm_keyscan._wipe(key_check)
