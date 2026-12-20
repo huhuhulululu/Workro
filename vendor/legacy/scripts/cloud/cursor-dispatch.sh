@@ -3,7 +3,7 @@
 #
 # 用法：
 #   bash scripts/cloud/cursor-dispatch.sh --repo <owner/name> --task <任务 id> --prompt-file <文件> \
-#        --model <模型 id> [--base <基线分支>] [--purpose <一句话>] [--refs-dir <目录>] [--dry-run] \
+#        --model <模型 id> [--base <基线分支>] [--purpose <一句话>] [--environment <环境名>] [--refs-dir <目录>] [--dry-run] \
 #        [--no-tail --no-tail-reason <不少于 8 个字符的理由>]
 #
 # 退出码：
@@ -63,6 +63,7 @@ C_POLICY_REQUIRED="${WORKRO_POLICY_REQUIRED:-}"
 ALLOWED_MODEL_RE='^(composer|grok)-[0-9][A-Za-z0-9._-]*$'
 MAX_PROMPT_BYTES=60000
 MAX_TASK_LEN=48
+MAX_ENVIRONMENT_LEN=64
 
 die() { local rc="$1"; shift; printf '%s\n' "$*" >&2; exit "$rc"; }
 usage() { sed -n '2,/^set -u$/p' "$0" | sed '$d' >&2; exit 64; }
@@ -136,7 +137,7 @@ PY
   cloud_task_register cursor "${AID}" "${REPO}" "${BRANCH}" "${PURPOSE}" "${REG_ARGS[@]}"
 }
 
-REPO=""; TASK=""; PROMPT_FILE=""; MODEL=""; BASE=""; PURPOSE=""; REFS_DIR=".claude-state/cloud"; DRY=0
+REPO=""; TASK=""; PROMPT_FILE=""; MODEL=""; BASE=""; PURPOSE=""; ENVIRONMENT=""; ENVIRONMENT_SET=0; REFS_DIR=".claude-state/cloud"; DRY=0
 NO_TAIL=0; NO_TAIL_REASON=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -146,6 +147,7 @@ while [ $# -gt 0 ]; do
     --model) [ $# -ge 2 ] || usage; MODEL="$2"; shift 2 ;;
     --base) [ $# -ge 2 ] || usage; BASE="$2"; shift 2 ;;
     --purpose) [ $# -ge 2 ] || usage; PURPOSE="$2"; shift 2 ;;
+    --environment) [ $# -ge 2 ] || usage; ENVIRONMENT="$2"; ENVIRONMENT_SET=1; shift 2 ;;
     --refs-dir) [ $# -ge 2 ] || usage; REFS_DIR="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --no-tail) NO_TAIL=1; shift ;;
@@ -164,13 +166,14 @@ no_ws_ctrl() {
   esac
   return 0
 }
-for v in "${REPO}" "${TASK}" "${MODEL}" "${BASE}"; do
+for v in "${REPO}" "${TASK}" "${MODEL}" "${BASE}" "${ENVIRONMENT}"; do
   no_ws_ctrl "${v}" || die 64 "参数值含空白或控制字符，已拒绝"
 done
 RE_REPO='^[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*$'
 RE_TASK='^[a-z0-9][a-z0-9-]*$'
 RE_MODEL_CHARS='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 RE_BASE='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+RE_ENVIRONMENT='^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 [[ "${REPO}" =~ ${RE_REPO} ]] || die 64 "仓库名不合法：须为 owner/name，两段都不得以点或连字符开头"
 [[ "${TASK}" =~ ${RE_TASK} ]] || die 64 "任务 id 只允许小写字母、数字、连字符，且不得以连字符开头"
 [ "${#TASK}" -le "${MAX_TASK_LEN}" ] || die 64 "任务 id 过长（上限 ${MAX_TASK_LEN}）"
@@ -186,6 +189,12 @@ esac
 if [ -n "${BASE}" ]; then
   [[ "${BASE}" =~ ${RE_BASE} ]] && case "${BASE}" in *..*) false ;; *) true ;; esac \
     || die 64 "基线分支名不合法"
+fi
+if [ "${ENVIRONMENT_SET}" = 1 ]; then
+  valid_env_chars() { local LC_ALL=C; [[ "$1" =~ ${RE_ENVIRONMENT} ]]; }
+  valid_env_chars "${ENVIRONMENT}" && [ "${#ENVIRONMENT}" -le "${MAX_ENVIRONMENT_LEN}" ] \
+    && case "${ENVIRONMENT}" in *..*) false ;; *) true ;; esac \
+    || die 64 "环境名不合法"
 fi
 [ -n "${PURPOSE}" ] || PURPOSE="cursor-dispatch ${TASK}"
 BRANCH="workro/${TASK}"
@@ -443,8 +452,9 @@ def check():
     purpose = BAD_CHARS_ANY.sub("", E["_CD_PURPOSE"])[:200]
     if not purpose.strip():
         purpose = "cursor-dispatch"
+    env_name = E.get("_CD_ENVIRONMENT", "")
     key = read_key(E["_CD_STRICT"] == "1")
-    blobs = (text, purpose, reason) if reason else (text, purpose)
+    blobs = tuple(x for x in (text, purpose, reason, env_name) if x)
     if key is None:
         sys.stderr.write("NOTE: 未能读取密钥文件，已跳过本机密钥比对（试跑模式）\n")
     else:
@@ -462,6 +472,9 @@ def check():
     if reason:
         with open(os.path.join(tmp, "reason.txt"), "w", encoding="utf-8") as f:
             f.write(reason)
+    if env_name:
+        with open(os.path.join(tmp, "environment.txt"), "w", encoding="utf-8") as f:
+            f.write(env_name)
     rec = {"tail_appended": appended, "tail_sha256": tail_sha, "sample": sample_line}
     if no_tail:
         rec["no_tail_reason"] = reason
@@ -492,6 +505,8 @@ def build():
     source = {"repository": "https://github.com/" + E["_CD_REPO"]}
     if E.get("_CD_BASE"):
         source["ref"] = E["_CD_BASE"]
+    if E.get("_CD_ENVIRONMENT"):
+        source["environmentName"] = E["_CD_ENVIRONMENT"]
     body = {
         "prompt": {"text": text},
         "model": E["_CD_MODEL"],
@@ -631,6 +646,7 @@ PREAMBLE="${PREAMBLE//@TASK@/${TASK}}"
 
 pyrun() {  # $1=模式；本脚本显式设置 python 读取的全部变量，不依赖外部环境里的同名变量
   _CD_MODE="$1" _CD_TMP="${TMP}" _CD_REPO="${REPO}" _CD_TASK="${TASK}" _CD_BASE="${BASE}" _CD_MODEL="${MODEL}" \
+    _CD_ENVIRONMENT="${ENVIRONMENT}" \
     _CD_KEY_FILE="${C_KEY_FILE}" _CD_API="${C_API_BASE}" _CD_SCHEME="${C_API_SCHEME}" _CD_HOST="${C_API_HOST}" \
     _CD_PROMPT_FILE="${PROMPT_FILE}" _CD_PURPOSE="${PURPOSE}" _CD_MAXBYTES="${MAX_PROMPT_BYTES}" \
     _CD_STRICT="$((1 - DRY))" _CD_DRY="${DRY}" _CD_PREAMBLE="${PREAMBLE}" \
@@ -674,8 +690,8 @@ SECRET_RE="${_C_SECRET_RE}"
 [ -n "${SECRET_RE:-}" ] || die 2 "无法读取密钥形态正则"
 SAMPLE="sk-"; SAMPLE=" ${SAMPLE}aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 [[ "${SAMPLE}" =~ ${SECRET_RE} ]] || die 2 "密钥形态正则不命中已知样例，疑似被篡改，失败关闭"
-for f in prompt purpose reason; do
-  if [ "${f}" = "reason" ] && [ ! -f "${TMP}/${f}.txt" ]; then
+for f in prompt purpose reason environment; do
+  if { [ "${f}" = "reason" ] || [ "${f}" = "environment" ]; } && [ ! -f "${TMP}/${f}.txt" ]; then
     continue
   fi
   LC_ALL=C "${C_GREP}" -a -E -q -e "${SECRET_RE}" < "${TMP}/${f}.txt" 2>/dev/null
@@ -684,6 +700,9 @@ for f in prompt purpose reason; do
     0)
       if [ "${f}" = "reason" ]; then
         die 65 "--no-tail-reason 命中密钥形态扫描，已拒绝（请移除凭据后重试）"
+      fi
+      if [ "${f}" = "environment" ]; then
+        die 65 "--environment 命中密钥形态扫描，已拒绝（请移除凭据后重试）"
       fi
       die 65 "任务书或 purpose 命中密钥形态扫描，已拒绝（请移除凭据后重试）"
       ;;
