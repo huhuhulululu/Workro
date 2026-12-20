@@ -321,7 +321,7 @@ elif cmd == "dispatch":
     save_db()
     sub_ts = cfg.get("submit_ts_by_did", {{}}).get(did, 1_800_000_005.0)
     sub_ev_doc = {{
-        "type": "submit", "node": nid, "node_type": ho["kind"], "attempt": att, "fence": fence,
+        "type": "submit", "node": nid, "graph": nid, "node_type": ho["kind"], "attempt": att, "fence": fence,
         "status": "submitted", "state": "submitted", "placement": rt["placement"], "lane": rt["lane"],
         "agent": rt.get("agent", "agy"), "family": rt["family"], "model": rt["model"],
         "risk": ho["risk_tier"], "repo": ho["repo"],
