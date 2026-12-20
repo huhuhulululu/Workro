@@ -794,6 +794,10 @@ _VERIFY_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     )),
 )
 
+_VERIFY_SINGLE_UNITTEST_RE = re.compile(
+    r"^(PYTHONPATH=src )?python3( -B)? -m unittest tests\.test_[A-Za-z0-9_]+$"
+)
+
 _TASK_TEXT_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("shell_heavy_text", re.compile(
         r"(?i)\b(?:shell[- ]heavy|bash\s*3\.2|bash\s+script|shell\s+script|interactive\s+shell|requires\s+shell|bats|shellcheck|pty|tty)\b"
@@ -1076,9 +1080,16 @@ def check_vm_suitability(
     cmds, cmds_ok = _extract_verify_commands(task, verify_commands)
     if not cmds_ok or cmds is None:
         return VMSuitabilityResult(False, "invalid_task_spec", True, ("invalid_verify_commands",))
+    relaxed_unittest = [
+        _VERIFY_SINGLE_UNITTEST_RE.fullmatch(cmd) is not None for cmd in cmds
+    ]
+    allow_single_unittest = sum(relaxed_unittest) == 1
     verify_hits: List[str] = []
-    for cmd in cmds:
+    for cmd, is_single_unittest in zip(cmds, relaxed_unittest):
+        relax_test_runner = allow_single_unittest and is_single_unittest
         for label, pat in _VERIFY_HEAVY_PATTERNS:
+            if label == "test_runner" and relax_test_runner:
+                continue
             if pat.search(cmd) and label not in verify_hits:
                 verify_hits.append(label)
     if verify_hits:
