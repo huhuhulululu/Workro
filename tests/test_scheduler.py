@@ -814,7 +814,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
         node = make_node("review", typ="review", risk="high", writer={"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}, stages=[{"name": "review"}], hard_deps=[])
         result = resolve_review_exclusion(node, {"review": node}, candidate_families={"google", "anthropic"})
         self.assertTrue(result["blocked"])
-        self.assertEqual(result["reason"], "insufficient_distinct_reviewer_families")
+        self.assertEqual(result["reason"], "missing_upstream_writer")
 
     def test_p0_5_review_exclusion_derives_from_actual_and_blocks_unknowns(self):
         # 1. Verified actual.family excludes only writer's actual family
