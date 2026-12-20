@@ -1006,12 +1006,29 @@ def completed_worker_cleanups(events: Sequence[Mapping[str, Any]]) -> Dict[int, 
     return cleanups
 
 
-def replay_activity(events: Sequence[Mapping[str, Any]]) -> Iterator[Tuple[int, Mapping[str, Any]]]:
-    """Omit only verified cleanup markers, preserving ledger offsets and completion metadata."""
+def is_settled_cleanup(cleanups: Mapping[int, CompletedCleanup], index: int) -> bool:
+    """Check an absolute ledger offset against the cleanup index for the same snapshot."""
+    cleanup = cleanups.get(index)
+    return cleanup is not None and cleanup.released
+
+
+def replay_activity(
+    events: Sequence[Mapping[str, Any]], *, start: int = 0,
+) -> Iterator[Tuple[int, Mapping[str, Any]]]:
+    """Omit verified cleanup markers using full-ledger offsets, even when replaying a suffix."""
     cleanups = completed_worker_cleanups(events)
-    for index, ev in enumerate(events):
-        if index not in cleanups or not cleanups[index].released:
+    rows = events[start:] if start else events
+    for index, ev in enumerate(rows, start=start):
+        if not is_settled_cleanup(cleanups, index):
             yield index, ev
+
+
+def unknown_submitted_nodes(events: Sequence[Mapping[str, Any]]) -> Set[str]:
+    """Nodes with an unknown submission in any attempt of this ledger snapshot."""
+    return {
+        ev["node"] for _, ev in replay_activity(events)
+        if ev.get("type") == "unknown_submitted" and isinstance(ev.get("node"), str)
+    }
 
 
 def _activity_state(ev: Mapping[str, Any]) -> Optional[str]:

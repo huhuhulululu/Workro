@@ -10,6 +10,7 @@ from workro.host_reservations import (
     reap_expired_reservations,
     registry_path as reservation_registry_path,
     release as release_reservation,
+    replay_activity,
     reserve as reserve_slot,
 )
 
@@ -743,7 +744,7 @@ def _bound_writer_completed_pair(
         ("node_type", "node_type"), ("fence", "fence"), ("repo", "repo"), ("sha", "sha"),
     )}
     latest_rec: Optional[Mapping[str, Any]] = None
-    for ev in events[sub_idx + 1 :]:
+    for _, ev in replay_activity(events, start=sub_idx + 1):
         if ev.get("node") == writer_id and ev.get("type") in ("unknown_submitted", "reject"):
             latest_rec = None
             continue

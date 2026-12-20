@@ -25,6 +25,7 @@ from . import readings, rework_writer
 from . import cursor_cloud, orca_remote, remote_dispatch
 from . import vm_adapter
 from . import intake_split
+from .host_reservations import unknown_submitted_nodes
 from .ledger import Ledger, LedgerError
 from .policy import ConfigFileError, read_optional_config_object, resolve_config_dir
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
@@ -1181,7 +1182,7 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
 
 
 def _is_operator_stopped_review_receipt(events, node_id, *, execution=None):
-    if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
+    if node_id in unknown_submitted_nodes(events):
         return False
     tail, _, sub_pair = remote_dispatch._latest_claim_submit(events, node_id)
     if sub_pair is None:
@@ -2216,7 +2217,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             ):
                 stopped_res = cres._replace(outcome="failed", exit_code=1, reason="operator_stopped")
                 return _emit_result(1, _collect_row(args.node_id, "failed", "failed", False, "operator_stopped", stopped_res, False))
-            has_unknown = any(ev.get("type") == "unknown_submitted" and ev.get("node") == args.node_id for ev in post_events)
+            has_unknown = args.node_id in unknown_submitted_nodes(post_events)
             is_orca = remote_dispatch._uses_orca_remote(execution.agent, placement)
             pending = is_orca and remote_dispatch.has_pending_orca_release(post_events, args.node_id)
             retryable = (not has_unknown) and (

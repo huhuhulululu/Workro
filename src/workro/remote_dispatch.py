@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
+from .host_reservations import unknown_submitted_nodes
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
 DEFAULT_COLLECT_TIMEOUT_S, SUBMIT_POINT, VALID_WHERES, NO_REAL_SAMPLES_LINE, ALLOWED_FILES_PREFIX = 5400.0, "remote_dispatch_invoked", ("cloud", "local"), "真实样本：无（仅合成夹具与桩，不含任何真实数据与凭据）", "允许写入的文件："
@@ -1468,7 +1469,7 @@ def has_pending_orca_release(events: Sequence[Mapping[str, Any]], node_id: str) 
     """Return True when node_id has a failed Orca submit awaiting confirmed worker-release."""
     if not exec_local._is_canonical_str(node_id):
         return False
-    if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
+    if node_id in unknown_submitted_nodes(events):
         return False
     tail, _, sub_pair = _latest_claim_submit(events, node_id)
     if sub_pair is None:
@@ -1508,8 +1509,9 @@ def _collect_unsettled_released_orca_events(
     target_nodes = [node_id] if isinstance(node_id, str) and node_id else sorted({ev["node"] for ev in events if isinstance(ev.get("node"), str) and ev["node"]})
     to_append: List[Dict[str, Any]] = []
     kept = ("node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref", "branch", "repo", "sha", "rules_digest")
+    unknown_nodes = unknown_submitted_nodes(events)
     for nid in target_nodes:
-        if any(ev.get("type") == "unknown_submitted" and ev.get("node") == nid for ev in events):
+        if nid in unknown_nodes:
             continue
         tail, _, sub_pair = _latest_claim_submit(events, nid)
         if sub_pair is None:
@@ -3196,7 +3198,7 @@ def load_submitted_remote_execution(events: Sequence[Mapping[str, Any]], node_id
     if route_ev is not None and route_ev.get("placement") == "local":
         return None, None, "local_placement"
     if sub_pair is None:
-        if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
+        if node_id in unknown_submitted_nodes(events):
             return None, None, "unknown_submitted"
         return None, None, ("not_submitted" if any(ev.get("node") == node_id for ev in events) else "unknown_node")
     sub_idx, sub_ev = sub_pair
@@ -3207,7 +3209,7 @@ def load_submitted_remote_execution(events: Sequence[Mapping[str, Any]], node_id
         return None, None, ("local_placement" if localish else "invalid_remote_submit")
     after = [ev for ev in tail[sub_idx + 1:] if ev.get("node") == node_id]
     sub_fence, sub_att, sub_did = sub_ev.get("fence"), sub_ev.get("attempt"), sub_ev.get("sample_ref")
-    if any(ev.get("type") == "unknown_submitted" and ev.get("node") == node_id for ev in events):
+    if node_id in unknown_submitted_nodes(events):
         return None, None, "unknown_submitted"
     bound_ids = lambda ev: (ev.get("attempt"), ev.get("sample_ref"), ev.get("fence")) == (sub_att, sub_did, sub_fence)
     if any(ev.get("type") == "receipt" and bound_ids(ev) and (ev.get("status") not in ("before_submit_point", "backpressure") or is_needs_human_receipt(ev)) for ev in after):
