@@ -148,7 +148,10 @@ _HIGH_RISK_CASES = (
     ("blind_for_security", _THREE_REVIEWERS, {"review_roles": ("blind_primary", "blind_secondary", "blind_secondary")},
      "insufficient_high_risk_reviews"),
     ("security_same_family", [_ANTHROPIC, _GOOGLE, _ANTHROPIC], {}, "duplicate_reviewer_family"),
-    ("security_stale", _THREE_REVIEWERS, {"verdict_override": {"tip": "f" * 40}}, "insufficient_high_risk_reviews"),
+    ("security_stale", _THREE_REVIEWERS, {"verdict_override": {"tip": "f" * 40}}, "missing_security_review"),
+    ("security_failed", _THREE_REVIEWERS,
+     {"dispatch_overrides": {"review-2": {"receipt": {"status": "failed", "exit_code": 1}}}},
+     "missing_security_review"),
     ("repo", _THREE_REVIEWERS, {"verdict_override": {"repo": "other/repo"}, "override_index": 1}, "insufficient_high_risk_reviews"),
     ("base", _THREE_REVIEWERS, {"verdict_override": {"base": "f" * 40}, "override_index": 1}, "insufficient_high_risk_reviews"),
     ("tip", _THREE_REVIEWERS, {"verdict_override": {"tip": "f" * 40}, "override_index": 1}, "insufficient_high_risk_reviews"),
@@ -195,6 +198,10 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         self.assertIn(code, accept.REMOTE_ACCEPT_REASONS)
         self.assertEqual(res.decision["reason"], code)
         rejects = [e for e in ledger.read_events() if e["type"] == "reject"]
+        if code == "missing_security_review":
+            self.assertEqual(rejects, [])
+            self.assertFalse(any(e["type"] == "accept" for e in ledger.read_events()))
+            return
         self.assertEqual(len(rejects), 1)
         self.assertEqual(rejects[0]["reason"], f"remote_accept_{code}")
         self.assertEqual(rejects[0]["status"], "rejected")
