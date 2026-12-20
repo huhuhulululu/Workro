@@ -8,7 +8,7 @@ from .scheduler_graph import (
     RISK_LEVELS, GraphError, generate_review_nodes, validate_graph, _compute_ancestors,
     review_upstream_map, has_valid_mainline, paths_overlap, _resolve_now, _node_feature_key,
     fill_priority, resolve_review_exclusion, classify_bound_receipt, _resolve_claimed_and_model,
-    _normalize_family, replay_lineage, _validate_implement_provenance,
+    _normalize_family, _normalize_git_sha, _is_retryable_infra_reject, replay_lineage, _validate_implement_provenance,
 )
 
 
@@ -159,6 +159,12 @@ class Scheduler:
             st = states[nid]
             if etype == "reject":
                 if not st["unknown_submitted"] and st["fence"] >= 1 and ev.get("fence") == st["fence"]:
+                    if _is_retryable_infra_reject(ev) and st["done"]:
+                        rec = completed_receipts.get(nid) or {}
+                        rec_head = _normalize_git_sha(rec.get("commit"))
+                        ev_head = _normalize_git_sha(ev.get("sha"))
+                        if ev_head is None or rec_head is None or ev_head == rec_head:
+                            continue
                     settle(st, "rejected")
                     clear_work(nid, receipts=True, families=True, errors=True)
                 continue
