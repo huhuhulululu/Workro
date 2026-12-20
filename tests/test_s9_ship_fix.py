@@ -216,7 +216,7 @@ esac
         for case, second in (("duplicate", ("claude-other", "anthropic")), ("writer", ("gpt-synthetic", "openai"))):
             with self.subTest(case=case):
                 ledger = Ledger(str(self.cli.root / case))
-                _high_risk_evidence(ledger, "writer", info, [("claude-synthetic", "anthropic"), second])
+                _high_risk_evidence(ledger, "writer", info, [("claude-synthetic", "anthropic"), second, ("grok-synthetic", "xai")])
                 decision = accept._remote_decision("ok", base_sha=BASE, tip_sha=HEAD, diff_sha256=DIGEST, changed_files=1)
                 self.assertIsNotNone(accept.record_remote_accept_decision(
                     ledger, node="writer", repo=repo, attempt=1, fence=1, result=decision, timestamp=1))

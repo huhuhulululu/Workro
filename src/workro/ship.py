@@ -28,9 +28,10 @@ import tempfile
 import time
 import uuid
 
-from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store
+from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_remote, accept_store
 from .ledger import Ledger, resolve_state_dir
 from .model_lineage import infer_family_from_model
+from .scheduler import replay_lineage
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -188,6 +189,16 @@ def coverage(repo, task, diff):
                     and writer_receipt.get("status") == "completed", "writer_proof_mismatch")
         require(writer and writer_event.get("status") == "accepted", "writer_proof_mismatch")
         require("high" not in (writer_event.get("risk"), writer_submit.get("risk")) or task.risk == "high", "risk_mismatch")
+        roles, passed, prior_families = {}, {}, {}
+        scheduler = None
+        if task.risk == "high":
+            scheduler, error = accept_remote._remote_review_scheduler(ledger, events)
+            require(not error and scheduler is not None, "insufficient_high_risk_reviews")
+            roles = accept_remote._high_risk_review_roles(scheduler, writer_node)
+        lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None,
+                                 prior_writer_families=prior_families)
+        writer_families = {writer} | prior_families.get(writer_node, set())
+        require(None not in writer_families, "writer_proof_mismatch")
         lines = {}
         for path in task.verdicts:
             verdict, _, error, detail = accept_policy.read_bound_review(task.engine_state_dir, path, binding)
@@ -214,10 +225,29 @@ def coverage(repo, task, diff):
                         events, review_node=node, repo=repo, base_sha=task.base_sha, tip_sha=task.head,
                         diff_sha256=diff, verdict_sha256=digest, served_family=family, served_model=model),
                     "review_proof_mismatch")
-            if family != writer:
+            if task.risk == "high":
+                role = roles.get(node)
+                require(role is not None and role not in passed, "review_proof_mismatch")
+                review_state = lineage.get(node, {})
+                submit = review_state.get("submit", {})
+                require(review_state.get("receipt") == receipts[node] and review_state.get("family") == family
+                        and submit.get("repo") == repo
+                        and decisions[node].get("sample_ref") == f"verdict:{digest}"
+                        and accept_remote._review_has_binding(receipts[node], decisions[node], submit),
+                        "review_proof_mismatch")
+                passed[role] = (family, node)
+            if family not in writer_families:
                 lines[family] = (f"family={family} range={task.base_sha}..{task.head} "
                                  f"diff={diff} verdict={path} model={model}")
-        require(len(lines) >= (2 if task.risk == "high" else 1), "insufficient_families")
+        if task.risk == "high":
+            writer_families = accept_remote._review_writer_families(
+                writer_node, writer, prior_families, lineage, scheduler, [node for _, node in passed.values()])
+            require(None not in writer_families, "writer_proof_mismatch")
+            error = accept_remote._high_risk_review_error(
+                passed, writer_families, security_receipted=accept_remote._security_receipted(events, writer_node, roles))
+            require(error is None, error)
+        else:
+            require(bool(lines), "insufficient_families")
         return sorted(lines.values())
 
 

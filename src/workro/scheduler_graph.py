@@ -591,8 +591,21 @@ def _route_is_last_resort(ev):
     val = plan["last_resort"]
     return True if type(val) is not bool else val
 
-def replay_lineage(events, upstreams=None):
-    """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts."""
+def _retired_family(state):
+    """Use the bound model lineage, with family-only support for older normal-tier records."""
+    submit, receipt = state.get("submit", {}), state.get("receipt")
+    if not receipt:
+        return None
+    if submit.get("risk") == "high" or state.get("route_model") or "model" in submit or "model" in receipt:
+        return state.get("family")
+    family = _normalize_family(submit.get("family"))
+    if family in DEFAULT_CANDIDATE_FAMILIES and receipt.get("family") in (None, family):
+        return family
+    return None
+
+
+def replay_lineage(events, upstreams=None, *, prior_writer_families=None):
+    """Replay current bound receipts and optionally retain families of superseded writer rounds."""
     from .host_reservations import replay_activity
 
     if iter(events) is events:
@@ -613,7 +626,12 @@ def replay_lineage(events, upstreams=None):
             continue
         if kind in ("release", "reject"):
             live.pop(nid, None)
-            if kind == "reject" and ev.get("reason") == "review_rework":
+            rework = kind == "reject" and ev.get("reason") == "review_rework"
+            if rework or (kind == "reject" and state.get("receipt")):
+                if prior_writer_families is not None:
+                    submit = state.get("submit", {})
+                    matched = all(ev.get(key, submit.get(key)) == submit.get(key) for key in ("attempt", "fence"))
+                    prior_writer_families.setdefault(nid, set()).add(_retired_family(state) if matched else None)
                 for review, writers in (upstreams or {}).items():
                     if nid in writers:
                         live.pop(review, None)
@@ -661,7 +679,7 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False,
             merge_targets.update(anc for anc in ancestors.get(n["id"], ()) if anc in reviews_by_impl)
     for impl_id, rev_nodes in reviews_by_impl.items():
         risk = by_id[impl_id].get("risk", "normal")
-        if risk == "high" and enforce_high_risk_topology:
+        if risk == "high" and (enforce_high_risk_topology or require_reviews or rev_nodes or impl_id in merge_targets):
             if any("risk" in review and review["risk"] != "high" for review in rev_nodes):
                 _graph_fail("high-risk review cannot downgrade risk", "review_risk_downgrade")
             if sorted(str(r.get("review_role")) for r in rev_nodes) != sorted(HIGH_RISK_REVIEW_ROLES):
@@ -671,14 +689,6 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False,
             continue
         if risk in ("small", "normal") and len(rev_nodes) < 1:
             _graph_fail(f"{risk}-risk node {impl_id!r} requires at least 1 review node", "incomplete_review_topology")
-        elif risk == "high" and require_reviews:
-            blind = [r for r in rev_nodes if r.get("review_role") != "security"]
-            security = [r for r in rev_nodes if r.get("review_role") == "security"]
-            if len(blind) < 2 or len(security) < 1:
-                _graph_fail(
-                    f"high-risk node {impl_id!r} requires 2 distinct blind reviews and 1 security review",
-                    "incomplete_review_topology",
-                )
 def _normalize_family(val):
     cleaned = val.strip().lower() if isinstance(val, str) else ""
     return cleaned if cleaned and cleaned != "unknown" else None
@@ -739,7 +749,7 @@ def _direct_writer_exclusion(review_node, pool):
         return _exclusion_result(True, "unknown_writer_family")
     excluded, eligible = {actual_fam}, pool - {actual_fam}
     needs_two = review_node.get("risk") == "high" and review_node.get("review_role") != "security"
-    if needs_two and len(eligible) < 2:
+    if review_node.get("risk") == "high" and len(eligible) < len(HIGH_RISK_REVIEW_ROLES):
         return _exclusion_result(True, "insufficient_distinct_reviewer_families", excluded)
     return _exclusion_result(
         not bool(eligible), None if eligible else "no_eligible_reviewer_family",
@@ -775,7 +785,7 @@ def _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage):
 
 def resolve_review_exclusion(
     review_node, nodes_by_id, *, gateway_groups=None, candidate_families=None, actual_families=None,
-    ancestors=None, actual_errors=None, upstreams=None, lineage=None,
+    ancestors=None, actual_errors=None, upstreams=None, lineage=None, prior_writer_families=None,
 ):
     """Derive reviewer family exclusions from upstream writer actual/route state, never draft excludes."""
     pool = _candidate_pool(candidate_families)
@@ -792,6 +802,10 @@ def resolve_review_exclusion(
         return _direct_writer_exclusion(review_node, pool)
     writer_excluded = set()
     for wid in sorted(writer_ids):
+        prior = (prior_writer_families or {}).get(wid, ())
+        if None in prior:
+            return _exclusion_result(True, "unknown_writer_family", writer_excluded)
+        writer_excluded.update(prior)
         if wid in err_map:
             return _exclusion_result(True, err_map[wid], writer_excluded)
         writer = nodes_by_id[wid]
@@ -817,18 +831,23 @@ def resolve_review_exclusion(
             writer_excluded.add(req_fam)
     excluded, live_sibling = set(writer_excluded), False
     sibling_last_resort, sibling_accounts = False, set()
-    if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
+    role = review_node.get("review_role")
+    if high_writers and (role in BLIND_REVIEW_ROLES or role == "security"):
         for nid, other_writers in upstreams.items():
+            sibling_role = nodes_by_id[nid].get("review_role")
             if (nid == review_node["id"] or not (high_writers & other_writers)
-                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES):
+                    or (sibling_role not in BLIND_REVIEW_ROLES and sibling_role != "security")):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:
                 continue
             if sibling_family is None or nid in err_map:
                 return _exclusion_result(True, "unverifiable_sibling_family", excluded)
-            live_sibling = True
             excluded.add(sibling_family)
+            # A security leg neither uses nor enables the blind pair's last-resort routing.
+            if role == "security" or sibling_role == "security":
+                continue
+            live_sibling = True
             if lineage is not None and nid in lineage:
                 if lineage[nid].get("last_resort") is True:
                     sibling_last_resort = True
@@ -844,9 +863,12 @@ def resolve_review_exclusion(
                     if acct is not None:
                         sibling_accounts.add(acct)
     eligible = pool - excluded
+    if high_writers and role == "security" and len((pool | excluded) - writer_excluded) < len(HIGH_RISK_REVIEW_ROLES):
+        return _exclusion_result(True, "three_reviewer_families_unavailable", excluded)
     if not eligible:
-        return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
-    needs_two = bool(high_writers and not live_sibling and review_node.get("review_role") in BLIND_REVIEW_ROLES)
+        reason = "three_reviewer_families_unavailable" if high_writers and role == "security" else "no_eligible_reviewer_family"
+        return _exclusion_result(True, reason, excluded)
+    needs_two = bool(high_writers and not live_sibling and role in BLIND_REVIEW_ROLES)
     if needs_two and len(eligible) < 2:
         return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
     return _exclusion_result(

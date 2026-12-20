@@ -23,6 +23,7 @@ from .accept_fs import *
 from .accept_scope import *
 from .accept_remote import *
 from .accept_decide import *
+from .scheduler import HIGH_RISK_REVIEW_ROLES, replay_lineage
 
 
 def accept_worker_result(
@@ -133,6 +134,9 @@ def accept_worker_result(
             timeout_s: Optional[float] = None,
             elapsed_s: Optional[float] = None,
         ) -> AcceptResult:
+            if reason == "missing_security_review":
+                # Preserve the completed writer so the same revision can finish review.
+                return AcceptResult(ok=False, reason=reason, detail=detail, intake=intake, reviews=rev_results)
             ev = _record_reject(
                 ledger,
                 reason=reason,
@@ -327,8 +331,9 @@ def accept_worker_result(
                 return _reject("missing_reviewer_intake_proof", f"invalid review node id: {rn!r}")
             clean_rev_nodes.append(rn.strip())
 
-        required_reviews = 2 if risk == "high" else 1
-        if len(clean_rev_nodes) < required_reviews:
+        required_reviews = len(HIGH_RISK_REVIEW_ROLES) if risk == "high" else 1
+        # With exactly two reviews, validate both blinds before offering a security-only resume.
+        if len(clean_rev_nodes) < required_reviews and not (risk == "high" and len(clean_rev_nodes) == 2):
             reason = "insufficient_high_risk_reviews" if risk == "high" else "missing_review_evidence"
             return _reject(reason, f"risk={risk} requires at least {required_reviews} accepted review node(s)")
 
@@ -380,10 +385,31 @@ def accept_worker_result(
         if l_reason is not None or ledger_events is None:
             return _reject(l_reason or "corrupt_ledger", l_detail)
         review_results: List[ReviewEvidenceResult] = []
-        seen_reviewer_families: Set[str] = set()
-        seen_review_nodes: Set[str] = set()
+        roles, passed = {}, {}
+        prior_families = {}
+        scheduler = None
+        if risk == "high":
+            scheduler, error = _remote_review_scheduler(ledger, ledger_events)
+            if error:
+                return _reject(error, "unable to read the accepted review graph")
+            roles = _high_risk_review_roles(scheduler, clean_node)
+            if any(node not in roles for node in clean_rev_nodes):
+                return _reject("unlabelled_high_risk_review", "review nodes require an accepted role bound to this writer")
+            selected = [roles[node] for node in clean_rev_nodes]
+            if len(selected) != len(set(selected)):
+                return _reject("duplicate_high_risk_review_role", "each high-risk role requires its own review node")
+            security_receipted = _security_receipted(ledger_events, clean_node, roles)
+        lineage = replay_lineage(ledger_events, scheduler.review_upstreams if scheduler else None,
+                                 prior_writer_families=prior_families)
+        writer_families = _review_writer_families(clean_node, eff_writer_family, prior_families, lineage,
+                                                   scheduler, clean_rev_nodes)
+        if None in writer_families:
+            return _reject("unknown_writer_family", "unable to verify an earlier writer family")
 
         for rev_node in clean_rev_nodes:
+            if risk == "high" and roles[rev_node] == "security" and not security_receipted:
+                # Validate both blinds even when the caller also listed the pending security node.
+                continue
             # Load accepted review record from Workro's own store (never inline).
             acc_rev, acc_reason, acc_detail = _load_accepted_review_record(ledger, rev_node)
             if acc_reason is not None or acc_rev is None:
@@ -469,15 +495,29 @@ def accept_worker_result(
                     rev_results=tuple(review_results),
                 )
 
-            seen_review_nodes.add(rev_node)
-            seen_reviewer_families.add(rres.served_family)
+            if rres.served_family in writer_families:
+                return _reject("same_family_reviewer", "reviewer family wrote an earlier revision",
+                               rev_results=tuple(review_results))
+            if risk == "high":
+                review_state = lineage.get(rev_node, {})
+                submit, receipt = review_state.get("submit", {}), review_state.get("receipt")
+                latest = next((e for e in reversed(ledger_events) if e.get("node") == rev_node
+                               and e.get("type") in ("accept", "reject", "submit")), None)
+                session = submit.get("sample_ref") or f"{rev_node}-attempt-{submit.get('attempt')}"
+                if (not _review_has_binding(receipt, latest, submit)
+                        or latest.get("sample_ref") != f"verdict:{stored_vsha}" or submit.get("repo") != norm_repo
+                        or review_state.get("family") != rres.served_family
+                        or session != rres.session):
+                    return _reject("missing_reviewer_intake_proof", "approval is not bound to the current review receipt",
+                                   rev_results=tuple(review_results))
+                passed[roles[rev_node]] = (rres.served_family, rev_node)
 
-        if risk == "high" and (len(seen_reviewer_families) < 2 or len(seen_review_nodes) < 2):
-            return _reject(
-                "duplicate_reviewer_family",
-                "high-risk acceptance requires two distinct review nodes from distinct non-writer families",
-                rev_results=tuple(review_results),
-            )
+        if risk == "high":
+            error = _high_risk_review_error(passed, writer_families, security_receipted=security_receipted)
+            if error:
+                detail = ("security is the only missing review role" if error == "missing_security_review" else
+                          "high-risk acceptance requires all three review roles from distinct non-writer families")
+                return _reject(error, detail, rev_results=tuple(review_results))
 
         # Gate 3: Run trusted policy verify_commands inside the pinned detached snapshot.
         verify = _execute_verify_commands_in_checkout(
@@ -554,6 +594,16 @@ def accept_worker_result(
 
         # Final atomic decision under ledger lock: re-verify tip before writing accept.
         with ledger.exclusive_lock():
+            if risk == "high":
+                current, error, detail = _safe_read_ledger_events(ledger)
+                if error or current is None:
+                    return _reject(error or "corrupt_ledger", detail)
+                relevant = {clean_node, *clean_rev_nodes}
+                for review in clean_rev_nodes:
+                    relevant.update(scheduler.review_upstreams[review])
+                if any(e.get("node") in relevant and e.get("type") in ("submit", "receipt", "accept", "reject", "claim", "release", "unknown_submitted")
+                       for e in current[len(ledger_events):]):
+                    return _reject("missing_reviewer_intake_proof", "review evidence changed during verification")
             re_err, re_detail = _reverify_tip_before_ledger_write()
             if re_err is not None:
                 return _reject(
