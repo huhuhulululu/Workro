@@ -78,7 +78,7 @@ def _review_writer_families(writer, family, prior, lineage, scheduler, reviews):
 
 
 def _security_receipted(ledger, lineage, roles, *, repo, base, tip):
-    """Return True only when a security node has a passed receipt bound to the current head."""
+    """Return True when a security node has a verdict receipt bound to the current head (a reject also counts, which is stricter)."""
     from .accept_store import _load_accepted_review_record
 
     binding = (repo, _normalize_git_sha(base), _normalize_git_sha(tip))
