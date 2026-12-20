@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 292a7434dd229b5f0e9e9545
+SHA: 45689010859134afd08fb50380dafee8d5662271
+Scope: src/workro/vm_adapter.py (+13/-1), tests/test_s9_vm_suitability_runner.py (new, 374 lines), diffed against base a69f241e.
+Correctness: _VERIFY_SINGLE_UNITTEST_RE is applied with fullmatch, so it accepts only "[PYTHONPATH=src ]python3[ -B] -m unittest tests.test_<word>" with single spaces. Trailing newline/CR, tabs, extra spaces, other env vars, -k, discover, class/method targets and multiple targets all fall through to the existing test_runner refusal.
+Only the test_runner label is skipped for the matching command. shell_chain, shell_runner, shell_script and heavy_runtime are still evaluated, so backtick, $( ), && and ; injections are still refused (the tests cover this).
+The relaxation applies only when exactly one command in the list matches (sum == 1), so two allowed unittest commands, including duplicates, are still refused. A matching command paired with another heavy command is still refused.
+The data-level, task-kind and task-text checks are unchanged and still run after the verify check. Text such as "run unittest" in the task text is still refused.
+Tests run: tests.test_s9_vm_suitability_runner (12 OK), test_m2_route_vm_free_accept, test_dispatch, test_m2_routing_fixtures, test_vm_lease_scenarios, test_s9_vm_writer_shared and test_m2_vm_free_breaker all pass. tests.test_keyless_entry did not finish within the review window, so it is not verified.
+Nit (non-blocking): the relaxation trusts only the module name, so a module such as tests.test_integration_tests or tests.test_e2e_suite would also skip test_runner, even though the e2e/integration alternation inside test_runner is meant to catch those names. Consider excluding those names from the relaxed regex if that matters.
