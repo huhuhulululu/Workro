@@ -9,7 +9,7 @@ from .scheduler_graph import (
     GraphError, generate_review_nodes, validate_graph, _compute_ancestors,
     review_upstream_map, has_valid_mainline, paths_overlap, _resolve_now, _node_feature_key,
     fill_priority, resolve_review_exclusion, classify_bound_receipt, _resolve_claimed_and_model,
-    _normalize_family, _infra_retry_keeps_head, replay_lineage, _validate_implement_provenance,
+    _normalize_family, replay_lineage, _validate_implement_provenance,
 )
 
 
@@ -161,8 +161,6 @@ class Scheduler:
             st = states[nid]
             if etype == "reject":
                 if not st["unknown_submitted"] and st["fence"] >= 1 and ev.get("fence") == st["fence"]:
-                    if st["done"] and _infra_retry_keeps_head(ev, completed_receipts.get(nid)):
-                        continue
                     settle(st, "rejected")
                     clear_work(nid, receipts=True, families=True, errors=True)
                 continue

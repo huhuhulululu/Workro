@@ -247,12 +247,13 @@ class GraphValidationRulesTests(unittest.TestCase):
             validate_graph([w_high, only_one], enforce_high_risk_topology=True)
         self.assertEqual(ctx.exception.code, "incomplete_review_topology")
 
-        # Required graph validation rejects an incomplete role set.
+        # Required graph validation rejects an incomplete role set; replay mode allows earlier accepted graphs.
         two_blind = [
             make_node("r-1", [], deps=["w-h"], typ="review", risk="high", review_role="blind_primary"),
             make_node("r-2", [], deps=["w-h"], typ="review", risk="high", review_role="blind_secondary"),
         ]
-        for options in ({}, {"require_reviews": True}, {"enforce_high_risk_topology": True}):
+        self.assertTrue(validate_graph([w_high] + two_blind))
+        for options in ({"require_reviews": True}, {"enforce_high_risk_topology": True}):
             with self.assertRaises(GraphError) as ctx:
                 validate_graph([w_high] + two_blind, **options)
             self.assertEqual(ctx.exception.code, "incomplete_review_topology")
