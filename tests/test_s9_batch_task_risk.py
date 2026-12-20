@@ -108,8 +108,10 @@ history = ledger.Ledger(state_dir)
 def review_family(ho):
     role = ho.get("review_role")
     if role == "blind_secondary":
-        return "fam-c"
-    return "fam-b"
+        return "google"
+    if role == "security":
+        return "xai"
+    return "anthropic"
 
 
 if cmd == "intake-handover":
@@ -129,7 +131,7 @@ elif cmd == "next":
 elif cmd == "route":
     nid = args[1]
     ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    family = review_family(ho) if ho["kind"] == "review" else "fam-a"
+    family = review_family(ho) if ho["kind"] == "review" else "openai"
     print(json.dumps({{"routed": True, "decision": {{"placement": "local", "family": family, "agent": "agy", "model": "m1", "lane_id": "l1"}}}}))
 elif cmd == "dispatch":
     nid = args[1]
@@ -137,7 +139,7 @@ elif cmd == "dispatch":
     is_rev = ho["kind"] == "review"
     did = f"ctx_{{nid.replace('-', '_')}}"
     wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
-    fam = review_family(ho) if is_rev else "fam-a"
+    fam = review_family(ho) if is_rev else "openai"
     history.append({{
         "type": "submit",
         "node": nid,
@@ -169,7 +171,7 @@ elif cmd == "report":
     nid = args[1]
     rep = json.loads(Path(args[args.index("--file") + 1]).read_text(encoding="utf-8"))
     ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    fam = review_family(ho) if ho["kind"] == "review" else "fam-a"
+    fam = review_family(ho) if ho["kind"] == "review" else "openai"
     ev = {{"type": "receipt", "node": nid, "status": "completed", "sha": ho["base_sha"], "family": fam, "exit_code": 0}}
     if ho["kind"] == "implement":
         ev["commit"] = cfg["tip_sha"]
@@ -338,13 +340,14 @@ class BatchTaskRiskTests(unittest.TestCase):
         self.assertNotIn("review_role", rev_ho)
         self.assertFalse((self._handover_dir() / f"{rid}-rev-blind_primary.json").exists())
         self.assertFalse((self._handover_dir() / f"{rid}-rev-blind_secondary.json").exists())
+        self.assertFalse((self._handover_dir() / f"{rid}-rev-security.json").exists())
 
     def _assert_high_risk_review_tier(self, rid: str) -> None:
         impl_ho = self._read_handover(f"{rid}-impl")
         self.assertEqual(impl_ho["kind"], "implement")
         self.assertEqual(impl_ho["risk_tier"], "high")
         self.assertFalse((self._handover_dir() / f"{rid}-rev.json").exists())
-        for role in ("blind_primary", "blind_secondary"):
+        for role in ("blind_primary", "blind_secondary", "security"):
             rev_ho = self._read_handover(f"{rid}-rev-{role}")
             self.assertEqual(rev_ho["kind"], "review")
             self.assertEqual(rev_ho["risk_tier"], "high")

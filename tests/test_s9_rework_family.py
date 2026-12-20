@@ -1,11 +1,12 @@
 """Round-two rework moves to a writer of another family after the first evidence-backed rejection."""
 import json
+import shutil
 import sys
 import unittest
 
 from tests import test_s9_peer_writer as peer
 from tests import test_s9_rework_writer_fallback as prior_rework
-from tests.test_workro_run import _WorkroRunRealEndToEndBase, _write_exec
+from tests.test_workro_run import REPO_ROOT, SRC_DIR, _WorkroRunRealEndToEndBase, _write_exec
 from workro import ledger
 
 CLAUDE = peer.CLAUDE
@@ -119,6 +120,21 @@ raise SystemExit(process.returncode)
         ratings = [claude_review, dict(google_rating, task_type="review", id="rev-google", priority=0)]
         lanes["lanes"].append(dict(audit, id="local-google", agent="agy", orca_agent="antigravity",
                                    account_lane="agy", priority=2))
+        if (self.tmp / "src").is_symlink():
+            (self.tmp / "src").unlink()
+            shutil.copytree(SRC_DIR, self.tmp / "src", ignore=shutil.ignore_patterns("__pycache__"))
+        if not (self.tmp / "scripts").exists():
+            (self.tmp / "scripts").symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+        catalog = read_json(REPO_ROOT / "catalog/model-info.json")
+        catalog.append(dict(family="cursor", model="composer-synthetic", effort="high", tier="L", best_for=["review"]))
+        (self.tmp / "catalog").mkdir(exist_ok=True)
+        write_json(self.tmp / "catalog/model-info.json", catalog)
+        ratings.append(dict(claude_review, task_type="review", id="rev-independent", agent="cursor", group="cursor",
+                            family="cursor", model="composer-synthetic", source="owner line", priority=5))
+        routing["groups"]["cursor"], routing["group_members"]["cursor"] = ["cursor"], ["synthetic"]
+        lanes["lanes"].append(dict(audit, id="independent", agent="cursor", account_lane="cursor", priority=5))
+        with self.cap_script.open("a") as capacity:
+            capacity.write("printf 'cursor   synthetic   Cursor Models 85%%                 可用     -                 实测/cursor\\n'\n")
         if writer == "anthropic":
             ratings.append(dict(claude_review, id="impl-anthropic", task_type="implement", agent="agy", priority=0,
                                 effort="xhigh", source=f"catalog/model-info.json#{CLAUDE}/xhigh"))
