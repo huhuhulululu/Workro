@@ -1,13 +1,15 @@
 """Review independence across writer rounds, replay, acceptance, and shipping."""
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from workro import accept, accept_policy, accept_remote, accept_store, cli, exec_local
 from workro.ledger import Ledger
 from workro.scheduler import GraphError, Scheduler, generate_review_nodes, validate_graph
-from tests import test_cli, test_scheduler, test_ship, test_workro_run
+from tests import test_accept_remote_guard, test_cli, test_high_risk_gates, test_scheduler, test_ship, test_workro_run
 
 
 class ReviewRoutingTests(unittest.TestCase):
@@ -57,6 +59,21 @@ class ReviewRoutingTests(unittest.TestCase):
             validate_graph([n for n in nodes if n.get("review_role") != "security"])
         self.assertEqual(raised.exception.code, "incomplete_review_topology")
 
+    def _cli_config_with_cursor(self):
+        config, readings = test_cli.load_cli_config_snapshot(stamp=True)
+        routing = config["routing"]
+        routing["ratings"].append(dict(routing["ratings"][-1], id="independent", agent="cursor", family="cursor",
+                                       group="cursor", model="composer-synthetic", priority=4))
+        routing["group_members"]["cursor"] = ["synthetic"]
+        config["catalog"] = [dict(model=r["model"], effort=r["effort"], tier="L") for r in routing["ratings"]]
+        lanes = config["lanes"]["lanes"]
+        lanes.append(dict(lanes[-1], id="independent", agent="cursor", account_lane="cursor"))
+        for lane in lanes:
+            lane["key"] = "direct"
+        readings["accounts"].append(dict(readings["accounts"][-1], account="synthetic", lane="cursor",
+                                         group="cursor", family="cursor", windows={"cursor_models": 90}))
+        return config, readings
+
     def test_cli_routes_all_three_legs_away_from_both_writer_rounds(self):
         harness = test_cli.CliTests()
         self.addCleanup(harness.doCleanups)
@@ -75,18 +92,7 @@ class ReviewRoutingTests(unittest.TestCase):
         history.append_many([dict(common, type="submit", status="submitted"),
                              dict(common, type="receipt", status="completed", exit_code=0)])
 
-        config, readings = test_cli.load_cli_config_snapshot(stamp=True)
-        routing = config["routing"]
-        routing["ratings"].append(dict(routing["ratings"][-1], id="independent", agent="cursor", family="cursor",
-                                       group="cursor", model="composer-synthetic", priority=4))
-        routing["group_members"]["cursor"] = ["synthetic"]
-        config["catalog"] = [dict(model=r["model"], effort=r["effort"], tier="L") for r in routing["ratings"]]
-        lanes = config["lanes"]["lanes"]
-        lanes.append(dict(lanes[-1], id="independent", agent="cursor", account_lane="cursor"))
-        for lane in lanes:
-            lane["key"] = "direct"
-        readings["accounts"].append(dict(readings["accounts"][-1], account="synthetic", lane="cursor",
-                                         group="cursor", family="cursor", windows={"cursor_models": 90}))
+        config, readings = self._cli_config_with_cursor()
         routed = set()
         with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=readings):
             for role in roles:
@@ -97,6 +103,378 @@ class ReviewRoutingTests(unittest.TestCase):
                 self.assertNotIn(family, routed | {"google", "openai"})
                 routed.add(family)
         self.assertEqual(routed, {"anthropic", "cursor", "xai"})
+
+    def test_failed_released_or_reclaimed_round_one_writer_excluded_at_route(self):
+        roles = ("blind_primary", "blind_secondary", "security")
+        for ending in ("failed_receipt", "released_receipt", "submitted_commit_released", "reclaimed_without_reject"):
+            with self.subTest(ending=ending):
+                harness = test_cli.CliTests()
+                self.addCleanup(harness.doCleanups)
+                harness.setUp()
+                self.addCleanup(harness.tearDown)
+                harness._plan_review_split(["writer"], [dict(id=role, type="review", review_role=role,
+                                                           hard_deps=["writer"]) for role in roles], "high")
+                history = Ledger(os.path.realpath(harness.state))
+                harness._claim_split_node("writer")
+                fence1 = harness._claim_fence("writer")
+                first = dict(node="writer", attempt=1, fence=fence1, sample_ref="ctx_first",
+                             family="google", model="gemini-synthetic")
+                if ending == "failed_receipt":
+                    history.append_many([
+                        dict(first, type="submit", status="submitted"),
+                        dict(first, type="receipt", status="failed", exit_code=1, reason="worker_failed"),
+                    ])
+                elif ending == "released_receipt":
+                    history.append_many([
+                        dict(first, type="submit", status="submitted"),
+                        dict(first, type="receipt", status="completed", exit_code=0, commit="d" * 40),
+                        dict(type="release", node="writer", attempt=1, fence=fence1, reason="lease_expired_stopped"),
+                    ])
+                elif ending == "submitted_commit_released":
+                    history.append_many([
+                        dict(first, type="submit", status="submitted", commit="d" * 40),
+                        dict(type="release", node="writer", attempt=1, fence=fence1, reason="lease_expired_stopped"),
+                    ])
+                else:
+                    history.append_many([
+                        dict(first, type="submit", status="submitted"),
+                        dict(first, type="receipt", status="completed", exit_code=0, commit="d" * 40),
+                    ])
+                # Round 2 written by openai (re-claim directly when round 1 completed without reject).
+                if ending in ("reclaimed_without_reject", "released_receipt"):
+                    fence2 = fence1 + 1
+                    history.append(dict(type="claim", node="writer", node_type="implement", attempt=2,
+                                        fence=fence2, status="claimed", timestamp=20.0))
+                else:
+                    harness._claim_split_node("writer")
+                    fence2 = harness._claim_fence("writer")
+                second = dict(node="writer", attempt=2, fence=fence2, sample_ref="ctx_second",
+                              family="openai", model="gpt-synthetic")
+                history.append_many([
+                    dict(second, type="submit", status="submitted"),
+                    dict(second, type="receipt", status="completed", exit_code=0, commit="e" * 40),
+                ])
+
+                config, readings = self._cli_config_with_cursor()
+                routed = set()
+                with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=readings):
+                    for role in roles:
+                        harness._claim_split_node(role)
+                        code, rows, error = harness.invoke("route", role)
+                        self.assertEqual(code, 0, (ending, role, rows, error))
+                        decision = rows[0]["decision"]
+                        self.assertNotIn(decision["family"], routed | {"google", "openai"})
+                        self.assertTrue(any(item["reason"] == "writer_family" and "gemini" in item["cand"]
+                                            for item in decision["excluded"]), decision)
+                        routed.add(decision["family"])
+                self.assertEqual(routed, {"anthropic", "cursor", "xai"})
+
+
+class CrossRoundEnforcementTests(unittest.TestCase):
+    """R2: round-1 google ending in failed receipt or release is refused at local accept, remote accept, and ship."""
+
+    ROLES = ("blind_primary", "blind_secondary", "security")
+
+    def _seed_prior_round(self, history, writer, ending, *, repo, base, commit="d" * 40, placement="local"):
+        first = dict(node=writer, node_type="implement", attempt=1, fence=1, repo=repo,
+                     sample_ref=f"ctx_{writer}_r1", family="google", model="gemini-3")
+        history.append(dict(type="claim", node=writer, node_type="implement", attempt=1, fence=1,
+                            status="claimed", timestamp=1.0))
+        history.append(dict(type="route", **first, timestamp=1.1))
+        if ending == "failed_receipt":
+            history.append_many([
+                dict(type="submit", status="submitted", state="submitted", sha=base, placement=placement, **first, timestamp=1.2),
+                dict(type="receipt", status="failed", exit_code=1, reason="worker_failed", **first, timestamp=1.3),
+                dict(type="worker_release", status="released", reason="worker_failed", **first, timestamp=1.35),
+            ])
+            if placement != "local":
+                history.append(dict(type="release", node=writer, attempt=1, fence=1, status="attempt_failed",
+                                    reason="worker_failed", timestamp=1.4))
+        elif ending == "released_receipt":
+            history.append_many([
+                dict(type="submit", status="submitted", state="submitted", sha=base, placement=placement, **first, timestamp=1.2),
+                dict(type="receipt", status="completed", exit_code=0, commit=commit, **first, timestamp=1.3),
+                dict(type="worker_release", status="released", reason="lease_expired_stopped", **first, timestamp=1.35),
+                dict(type="release", node=writer, attempt=1, fence=1, reason="lease_expired_stopped", timestamp=1.4),
+            ])
+        elif ending == "reclaimed_without_reject":
+            history.append_many([
+                dict(type="submit", status="submitted", state="submitted", sha=base, placement=placement, **first, timestamp=1.2),
+                dict(type="receipt", status="completed", exit_code=0, commit=commit, **first, timestamp=1.3),
+            ])
+        else:
+            raise AssertionError(f"unknown ending {ending}")
+
+    def test_failed_or_released_round1_google_refused_at_local_accept(self):
+        for ending in ("failed_receipt", "released_receipt", "submitted_commit_released", "reclaimed_without_reject"):
+            for google_role in self.ROLES:
+                with self.subTest(ending=ending, google_role=google_role):
+                    case = test_high_risk_gates.LocalCliHighRiskGateTests()
+                    self.addCleanup(case.doCleanups)
+                    case.setUp()
+                    self.addCleanup(case.tearDown)
+                    wt, tip, runner, calls = case._ready_writer()
+                    history = Ledger(case.state)
+                    orig = history.read_events()
+                    # Shift the live openai round to attempt=2, fence=2 and prepend round-1 google before it.
+                    claim_idx = next(i for i, e in enumerate(orig) if e.get("node") == "impl-1" and e.get("type") == "claim")
+                    shifted = []
+                    for ev in orig[claim_idx:]:
+                        row = dict(ev)
+                        if row.get("node") == "impl-1":
+                            if "attempt" in row:
+                                row["attempt"] = 2
+                            if "fence" in row:
+                                row["fence"] = 2
+                        shifted.append(row)
+                    tmp_dir = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp_dir.cleanup)
+                    tmp_ledger = Ledger(os.path.realpath(tmp_dir.name))
+                    if ending == "submitted_commit_released":
+                        first = dict(node="impl-1", node_type="implement", attempt=1, fence=1, repo=case.REPO,
+                                     sample_ref="ctx_impl_1_r1", family="google", model="gemini-3")
+                        tmp_ledger.append_many([
+                            dict(type="claim", node="impl-1", node_type="implement", attempt=1, fence=1,
+                                 status="claimed", timestamp=1.0),
+                            dict(type="route", **first, timestamp=1.1),
+                            dict(type="submit", status="submitted", state="submitted", sha=case.base_sha,
+                                 commit="d" * 40, placement="local", **first, timestamp=1.2),
+                            dict(type="release", node="impl-1", attempt=1, fence=1,
+                                 reason="lease_expired_stopped", timestamp=1.3),
+                        ])
+                    else:
+                        self._seed_prior_round(tmp_ledger, "impl-1", ending, repo=case.REPO, base=case.base_sha)
+                    rebuilt = orig[:claim_idx] + tmp_ledger.read_events() + shifted
+                    Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in rebuilt), encoding="utf-8")
+                    others = iter([test_high_risk_gates._ANTHROPIC, test_high_risk_gates._XAI])
+                    rev_nodes = []
+                    for role in self.ROLES:
+                        nid = f"rev-{role}"
+                        pair = test_high_risk_gates._GOOGLE if role == google_role else next(others)
+                        case.seed_review(wt, tip, nid, pair, role=role)
+                        rev_nodes.append(nid)
+                    if ending in ("failed_receipt", "submitted_commit_released"):
+                        case.assert_gate_closed(runner, calls, accept_reason="same_family_reviewer",
+                                                pr_reason="missing_accept", review_nodes=rev_nodes)
+                    else:
+                        pol = json.loads((case.config_dir / "accept-policy.json").read_text(encoding="utf-8"))
+                        res = accept.accept_worker_result(
+                            ledger=history, worker_path=wt, main_repo_path=case.repo_dir, repo=case.REPO,
+                            base_sha=case.base_sha, owned_files=["src/app.py"], node="impl-1", risk="high",
+                            repo_policy=pol, review_nodes=rev_nodes, attempt=2, fence=2,
+                            writer_actual={"family": "openai", "served_model": "gpt-5.4"},
+                        )
+                        self.assertEqual((res.ok, res.reason), (False, "same_family_reviewer"), res)
+
+    def test_failed_or_released_round1_google_refused_at_remote_accept(self):
+        for ending in ("failed_receipt", "released_receipt", "reclaimed_without_reject"):
+            for google_role in self.ROLES:
+                with self.subTest(ending=ending, google_role=google_role):
+                    case = test_high_risk_gates.RemoteHighRiskGateTests()
+                    self.addCleanup(case.doCleanups)
+                    case.setUp()
+                    self.addCleanup(case.tearDown)
+                    # Clear the bare submit seeded by RemoteHighRiskGateTests.setUp so we seed handover + rounds cleanly.
+                    Path(case.ledger.path).write_text("", encoding="utf-8")
+                    case.ledger.append_many([
+                        {"type": "handover", "node": case.NODE, "node_type": "implement", "repo": case.REPO, "risk": "high",
+                         "graph": json.dumps({"item_ref": case.NODE, "kind": "implement",
+                                              "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}})},
+                        {"type": "graph_accepted", "node": case.NODE},
+                    ])
+                    self._seed_prior_round(case.ledger, case.NODE, ending, repo=case.REPO,
+                                           base=case.info["base"], placement="agy_cloud")
+                    common = dict(node=case.NODE, node_type="implement", attempt=2, fence=2, repo=case.REPO,
+                                  sample_ref=f"ctx_{case.NODE}_r2", family="openai", model="gpt-5.4")
+                    case.ledger.append_many([
+                        dict(type="claim", node=case.NODE, node_type="implement", attempt=2, fence=2,
+                             status="claimed", timestamp=2.0),
+                        dict(type="route", **common, timestamp=2.1),
+                        dict(type="submit", status="submitted", state="submitted", sha=case.info["base"],
+                             branch=case.info["branch"], placement="agy_cloud", **common, timestamp=2.2),
+                        dict(type="receipt", status="completed", exit_code=0, commit=case.info["tip"], **common, timestamp=2.3),
+                    ])
+                    others = iter([test_accept_remote_guard._ANTHROPIC, test_accept_remote_guard._XAI])
+                    models = [test_accept_remote_guard._GOOGLE if role == google_role else next(others) for role in self.ROLES]
+                    # Seed only the 3 review nodes (start_index=1 skips writer handover/completion).
+                    test_accept_remote_guard._high_risk_evidence(
+                        case.ledger, case.NODE, case.info, models, start_index=1,
+                        review_roles=("unused", *self.ROLES),
+                    )
+                    res = case._accept()
+                    self.assertEqual((res.accepted, res.reason), (False, "duplicate_reviewer_family"), res.decision)
+
+    def test_failed_or_released_round1_google_refused_at_ship(self):
+        for ending in ("failed_receipt", "released_receipt", "reclaimed_without_reject"):
+            for google_role in self.ROLES:
+                with self.subTest(ending=ending, google_role=google_role):
+                    cmd = test_ship.ShipTest()
+                    self.addCleanup(cmd.doCleanups)
+                    cmd.setUp()
+                    others = iter([("anthropic", "claude-synthetic"), ("xai", "grok-synthetic")])
+                    reviewers = tuple(
+                        (role, *("google", "gemini-synthetic")) if role == google_role else (role, *next(others))
+                        for role in self.ROLES
+                    )
+                    cmd.task = cmd.evidence(9, test_ship.HEAD, "high", reviewers=reviewers)
+                    cmd.task["pr"] = 7
+                    history = Ledger(cmd.task["engine_state_dir"])
+                    orig = history.read_events()
+                    # Prepend round-1 google writer attempt (failed/released/reclaimed) and round-2 openai writer receipt.
+                    prefix = []
+                    tmp_dir = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp_dir.cleanup)
+                    tmp_ledger = Ledger(os.path.realpath(tmp_dir.name))
+                    self._seed_prior_round(tmp_ledger, "writer", ending, repo=test_ship.REPO, base=test_ship.BASE)
+                    common2 = dict(node="writer", node_type="implement", attempt=2, fence=2, repo=test_ship.REPO,
+                                   sample_ref="ctx_writer_r2", family="openai", model="gpt-synthetic")
+                    tmp_ledger.append_many([
+                        dict(type="claim", node="writer", node_type="implement", attempt=2, fence=2,
+                             status="claimed", timestamp=2.0),
+                        dict(type="route", **common2, timestamp=2.1),
+                        dict(type="submit", status="submitted", state="submitted", sha=test_ship.BASE, **common2, timestamp=2.2),
+                        dict(type="receipt", status="completed", exit_code=0, commit=test_ship.HEAD, **common2, timestamp=2.3),
+                    ])
+                    prefix = tmp_ledger.read_events()
+                    Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in (orig[:2] + prefix + orig[2:])),
+                                                  encoding="utf-8")
+                    cmd.refuse("duplicate_reviewer_family", preflight=True)
+
+
+class InfraRetryResumeTests(unittest.TestCase):
+    """R3: retryable infra reject keeps passed review receipts for the same head and refuses if head changed."""
+
+    def _seed_claimed_review_with_report(self, case, wt, tip, node, pair, *, role, fence, labelled=True):
+        history = Ledger(case.state)
+        diff_sha = accept.compute_diff_sha256(wt, case.base_sha, tip)[0]
+        rel_report = f"reports/{node}/attempt-1.json"
+        report_path = Path(case.state) / rel_report
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        verdict = {"repo": case.REPO, "base": case.base_sha, "tip": tip, "diff_sha256": diff_sha, "verdict": "approve"}
+        report_path.write_text(json.dumps(verdict), encoding="utf-8")
+        # Claim before seed_review so Scheduler sees the review node as done=True.
+        history.append(dict(type="claim", node=node, node_type="review", attempt=1, fence=fence,
+                            status="claimed", timestamp=float(fence)))
+        case.seed_review(wt, tip, node, pair, role=role, labelled=labelled)
+        # Update the seeded review submit/receipt/accept fence & report_path to match the claim fence.
+        events = history.read_events()
+        for ev in events:
+            if ev.get("node") == node and ev.get("type") in ("submit", "receipt", "accept"):
+                ev["fence"] = fence
+                if ev.get("type") == "receipt":
+                    ev["report_path"] = rel_report
+        Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return diff_sha
+
+    def test_three_receipts_then_infra_retry_keeps_blinds_and_dispatches_only_security(self):
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        wt, tip, runner, calls = case._ready_writer()
+        # Three receipts: writer (from _ready_writer) + blind_primary + blind_secondary.
+        diff_sha = self._seed_claimed_review_with_report(
+            case, wt, tip, "rev-blind_primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
+        self._seed_claimed_review_with_report(
+            case, wt, tip, "rev-blind_secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
+        history = Ledger(case.state)
+        # Register the pending security node in the graph as well.
+        sec_graph = json.dumps(dict(item_ref="rev-security", kind="review", review_role="security"))
+        history.append_many([
+            dict(type="handover", node="rev-security", node_type="review", repo=case.REPO, risk="high", graph=sec_graph),
+            dict(type="graph_accepted", node="rev-security", writer_node_id="impl-1"),
+        ])
+        # Writer gets a retryable infra reject after its receipt (e.g. infra_red / infra_retry).
+        history.append(dict(
+            type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
+            reason="infra_red", status="infra_retry", attempt=1, fence=1,
+            commit=case.base_sha, sha=tip, timestamp=100.0,
+        ))
+
+        # Scheduler keeps writer and both blind reviews done; only the missing security leg is ready (no rewrite).
+        scheduler = cli._scheduler_for(history.read_events(), history)
+        self.assertEqual([n["id"] for n in scheduler.ready(now=101)], ["rev-security"])
+        excl = scheduler.review_exclusion("rev-security", now=101)
+        self.assertFalse(excl["blocked"], excl)
+        self.assertEqual(excl["excluded"], {"openai", "anthropic", "google"})
+
+        # Local accept before security reports missing_security_review (not missing_reviewer_intake_proof).
+        code, row = case.accept_cli(runner, ["rev-blind_primary", "rev-blind_secondary"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_security_review"), row)
+
+        # Resume dispatches only the missing security leg on the same head, then accept succeeds without rewrite.
+        dispatched = []
+        state_path = Path(case.state) / "review-state.json"
+
+        def fake_drive(review, _handover, _spec, on_routed=None):
+            dispatched.append(review)
+            self._seed_claimed_review_with_report(
+                case, wt, tip, review, test_high_risk_gates._XAI, role="security", fence=4, labelled=False)
+            if on_routed:
+                on_routed()
+
+        passed, rejected = accept_policy.review_revision(
+            history, state_path, {}, "rev", (case.REPO, case.base_sha, tip), f"{case.REPO} ({case.base_sha}..{tip})",
+            writer=("impl-1", "high", "openai"), writer_worktree=str(wt), handed_at="2026-12-20T00:00:00Z",
+            data_level="normal", goal="goal", allowed_files=["src/app.py"], verify_commands=["true"],
+            drive=fake_drive, budget=lambda _pl: "60s", expected_diff_sha256=diff_sha,
+        )
+        self.assertEqual(dispatched, ["rev-security"])
+        self.assertEqual(rejected, [])
+        self.assertEqual([node for node, _ in passed], ["rev-blind_primary", "rev-blind_secondary", "rev-security"])
+
+        # Now accept impl-1 with the three reviews (including the original blinds preserved across infra_retry).
+        code, row = case.accept_cli(runner, ["rev-blind_primary", "rev-blind_secondary", "rev-security"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
+        self.assertEqual(
+            [e["attempt"] for e in history.read_events() if e.get("node") == "impl-1" and e.get("type") == "submit"],
+            [1],
+        )
+
+    def test_infra_retry_after_three_reviews_refuses_when_head_changed(self):
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        wt, tip1, runner, calls = case._ready_writer()
+        self._seed_claimed_review_with_report(
+            case, wt, tip1, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
+        self._seed_claimed_review_with_report(
+            case, wt, tip1, "rev-secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
+        self._seed_claimed_review_with_report(
+            case, wt, tip1, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
+        history = Ledger(case.state)
+        history.append(dict(
+            type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
+            reason="infra_red", status="infra_retry", attempt=1, fence=1,
+            commit=case.base_sha, sha=tip1, timestamp=100.0,
+        ))
+        # Advance the worktree HEAD after the infra_retry reject: must refuse with a named reason.
+        tip2 = case.commit_writer(wt, "def answer():\n    return 99\n")
+        self.assertNotEqual(tip1, tip2)
+        case.assert_gate_closed(runner, calls, accept_reason="stale_tip", pr_reason="missing_accept",
+                                review_nodes=["rev-primary", "rev-secondary", "rev-security"])
+
+    def test_infra_retry_after_three_reviews_accepts_on_same_head(self):
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        wt, tip, runner, _calls = case._ready_writer()
+        self._seed_claimed_review_with_report(
+            case, wt, tip, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
+        self._seed_claimed_review_with_report(
+            case, wt, tip, "rev-secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
+        self._seed_claimed_review_with_report(
+            case, wt, tip, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
+        history = Ledger(case.state)
+        history.append(dict(
+            type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
+            reason="infra_red", status="infra_retry", attempt=1, fence=1,
+            commit=case.base_sha, sha=tip, timestamp=100.0,
+        ))
+        code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
 
 
 class ReviewResumeTests(test_workro_run._WorkroRunRealEndToEndBase, unittest.TestCase):
@@ -148,4 +526,20 @@ class ShipReviewTests(unittest.TestCase):
         history = Ledger(self.task["engine_state_dir"])
         receipt = next(e for e in history.read_events() if e.get("report_path") == security)
         history.append(dict(receipt, status="failed", exit_code=1))
+        self.command.refuse("missing_security_review", preflight=True)
+
+    def test_stale_security_receipt_is_not_counted_as_receipted(self):
+        security = self.task["verdicts"].pop()
+        path = Path(self.task["engine_state_dir"]) / security
+        verdict = json.loads(path.read_text(encoding="utf-8"))
+        verdict["tip"] = "f" * 40
+        path.write_text(json.dumps(verdict), encoding="utf-8")
+        self.command.refuse("missing_security_review", preflight=True)
+
+    def test_rejected_security_on_current_head_counts_as_receipted(self):
+        security = self.task["verdicts"].pop()
+        path = Path(self.task["engine_state_dir"]) / security
+        verdict = json.loads(path.read_text(encoding="utf-8"))
+        verdict["verdict"] = "reject"
+        path.write_text(json.dumps(verdict), encoding="utf-8")
         self.command.refuse("insufficient_high_risk_reviews", preflight=True)

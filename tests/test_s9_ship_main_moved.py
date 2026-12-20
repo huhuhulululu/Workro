@@ -254,7 +254,7 @@ class ShipMainMoved(unittest.TestCase):
     def downgrade_after_red_gate(self):
         # Ship can order a high-risk review even when the writer acceptance is normal.
         ledger = Ledger(self.cli.task["engine_state_dir"])
-        writer = next(event for event in ledger.read_events() if event["node"] == "writer")
+        writer = next(event for event in ledger.read_events() if event["node"] == "writer" and event["type"] == "accept")
         ledger.append(dict(writer, risk="normal"))
         self.outcomes = ["failure"]
         self.cli.refuse("gate_failed")

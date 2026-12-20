@@ -244,7 +244,9 @@ def coverage(repo, task, diff):
                 writer_node, writer, prior_families, lineage, scheduler, [node for _, node in passed.values()])
             require(None not in writer_families, "writer_proof_mismatch")
             error = accept_remote._high_risk_review_error(
-                passed, writer_families, security_receipted=accept_remote._security_receipted(events, writer_node, roles))
+                passed, writer_families,
+                security_receipted=accept_remote._security_receipted(
+                    ledger, lineage, roles, repo=repo, base=task.base_sha, tip=task.head))
             require(error is None, error)
         else:
             require(bool(lines), "insufficient_families")
