@@ -17,7 +17,6 @@ import pickle
 import subprocess
 import sys
 import tempfile
-import traceback
 import unittest
 from unittest import mock
 
@@ -53,8 +52,26 @@ def _hex_key() -> bytes:
 
 def _escape_key() -> bytes:
     # Bytes that repr()/ascii()/JSON render as escapes: control characters,
-    # backslash, both quotes, DEL, a tab, and non-UTF-8 high bytes.
+    # backslash, both quotes, DEL, a tab, and non-UTF-8 high bytes. Not valid
+    # UTF-8, so it cannot be a file name on macOS (APFS refuses it).
     return b"\x01synth\x1b\\esc'\"\x7f\t\xff\x80tail"
+
+
+def _escape_name_key() -> bytes:
+    # Escaped by repr() as well, but valid UTF-8 (U+0080 and U+00FF as two-byte
+    # sequences), so it can be planted in file and directory names everywhere.
+    return b"\x01synth\x1b\\esc'\"\x7f\t\xc3\xbf\xc2\x80tail"
+
+
+def _fs_accepts_name(directory: str, name: bytes) -> bool:
+    probe = os.path.join(os.fsencode(directory), b"probe-" + name)
+    try:
+        with open(probe, "wb"):
+            pass
+    except OSError:
+        return False
+    os.unlink(probe)
+    return True
 
 
 def _key_forms(key_bytes: bytes):
@@ -160,13 +177,53 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
     # escaped-byte keys, with the key also planted in file names, directory
     # names and as the key file path's basename.
     def test_m1_no_rendering_carries_key(self) -> None:
-        for label, key_bytes in (
+        keys = [
             ("letters", _letters_key()),
             ("hex", _hex_key()),
-            ("escape", _escape_key()),
-        ):
+            ("escape", _escape_name_key()),
+        ]
+        # Raw non-UTF-8 bytes go into names only where the filesystem allows
+        # it (Linux); they are always planted in contents below.
+        if _fs_accepts_name(self.tmp_dir, _escape_key()):
+            keys.append(("escape-raw", _escape_key()))
+        for label, key_bytes in keys:
             with self.subTest(key=label):
                 self._check_key_never_rendered(label, key_bytes)
+        with self.subTest(key="escape-raw-contents"):
+            self._check_contents_only_key_never_rendered(_escape_key())
+
+    def _check_contents_only_key_never_rendered(self, key_bytes: bytes) -> None:
+        case = os.path.join(self.root, "m1-raw-contents")
+        key_path = self._write_key_file("raw-contents.key", key_bytes + b"\n")
+        tree = os.path.join(case, "tree")
+        self._write_file(tree, "clean.txt", b"clean\n")
+        self._write_file(tree, "body.log", b"x=" + key_bytes + b"\n")
+        hit_res = scan_for_key(key_path, [tree])
+        self.assertEqual(hit_res.status, STATUS_HIT)
+        self.assertEqual((hit_res.hit_count, hit_res.file_count), (1, 2))
+        clean_dir = os.path.join(case, "clean")
+        self._write_file(clean_dir, "ok.txt", b"ok\n")
+        clean_res = scan_for_key(key_path, [clean_dir])
+        self.assertEqual(clean_res.status, STATUS_CLEAN)
+        self._lock_file(self._write_file(tree, "zz-locked", b"clean\n"))
+        err_res = scan_for_key(key_path, [tree])
+        self.assertEqual(err_res.error_class, ErrorClass.UNREADABLE_FILE)
+        self.assertEqual(err_res.hit_count, 1)
+        loose = self._write_key_file("raw-loose.key", key_bytes, 0o644)
+        link = os.path.join(self.key_dir, "raw-link.key")
+        os.symlink(key_path, link)
+        key_errs = (
+            (scan_for_key(loose, [clean_dir]), ErrorClass.KEY_FILE_PERMISSIONS),
+            (scan_for_key(link, [clean_dir]), ErrorClass.KEY_FILE_SYMLINK),
+        )
+        for res, expected in key_errs:
+            self.assertEqual(res.error_class, expected)
+        for res in (hit_res, clean_res, err_res) + tuple(r for r, _ in key_errs):
+            self._assert_no_key_anywhere(res, key_bytes)
+        for member in ErrorClass:
+            self._assert_no_key_anywhere(
+                KeyScanResult(STATUS_ERROR, 1, 7, member), key_bytes
+            )
 
     def _check_key_never_rendered(self, label: str, key_bytes: bytes) -> None:
         case = os.path.join(self.root, f"m1-{label}")
@@ -256,25 +313,64 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertEqual(ctx.exception.args, ("invalid_result",))
         self.assertIsNone(ctx.exception.__context__)
 
-    # M1 (degenerate key): a key that is a substring of the fixed result text
-    # makes the scan raise a KeyScanError holding only an error_class, with
-    # no key reachable from the exception or its traceback frames.
-    def test_m1_degenerate_key_raises_error_class_only(self) -> None:
-        degenerate = b"KeyScanResult(status="
-        key_path = self._write_key_file("degenerate.key", degenerate + b"\n")
-        self._write_file(self.scan_root, "ok.txt", b"ok\n")
-        with self.assertRaises(KeyScanError) as ctx:
-            scan_for_key(key_path, [self.scan_root])
-        exc = ctx.exception
-        self.assertEqual(exc.error_class, ErrorClass.OUTPUT_COLLISION)
-        self.assertEqual(exc.args, ("output_collision",))
-        self.assertEqual(str(exc), "output_collision")
-        self.assertIsNone(exc.__context__)
-        self.assertIsNone(exc.__cause__)
-        for frame, _ in traceback.walk_tb(exc.__traceback__):
-            for value in frame.f_locals.values():
-                if isinstance(value, (bytes, bytearray)):
-                    self.assertNotIn(degenerate, bytes(value))
+    # M1/M3 (key inside the output vocabulary): a key that could occur in
+    # any fixed output text is refused before scanning with a returned error
+    # result; the scan never raises, even with a hit next to an unreadable
+    # file.
+    def test_m1_key_in_output_vocabulary_is_refused_without_raising(self) -> None:
+        tree = os.path.join(self.root, "m1-vocab")
+        locked = self._write_file(tree, "zz-locked", b"clean\n")
+        self._lock_file(locked)
+        for degenerate in (
+            b"o",
+            b"file",
+            b"symlink",
+            b"error",
+            b"1234",
+            b"KeyScanResult(status=",
+            b"hit_count=12, fi",
+            b'"file_count":90,"hit',
+            b"key_in_output_vocabulary",
+        ):
+            with self.subTest(key=degenerate):
+                self._write_file(tree, "a-hit.log", b"k=" + degenerate + b"\n")
+                key_path = self._write_key_file(b"vocab-key", degenerate + b"\n")
+                res = scan_for_key(key_path, [tree])
+                self.assertIs(type(res), KeyScanResult)
+                self.assertEqual(res.status, STATUS_ERROR)
+                self.assertEqual(
+                    res.error_class, ErrorClass.KEY_IN_OUTPUT_VOCABULARY
+                )
+                self.assertEqual((res.hit_count, res.file_count), (0, 0))
+
+        # Keys that only resemble the vocabulary are usable.
+        for usable in (b"Q", b"symlinkZ", b"hit_count=x"):
+            with self.subTest(key=usable):
+                key_path = self._write_key_file(b"usable-key", usable + b"\n")
+                hit_dir = os.path.join(self.root, "m1-usable")
+                self._write_file(hit_dir, "a.log", b"k=" + usable + b"\n")
+                res = scan_for_key(key_path, [hit_dir])
+                self.assertEqual(res.status, STATUS_HIT)
+                self._assert_no_key_anywhere(res, usable)
+                for member in ErrorClass:
+                    self._assert_no_key_anywhere(
+                        KeyScanResult(STATUS_ERROR, 12, 90, member), usable
+                    )
+
+        # A symlinked key path is refused unread. Its error text may share
+        # bytes only with keys that would be refused if read directly.
+        target = self._write_key_file("symlink.key", b"symlink\n")
+        link = os.path.join(self.key_dir, "symlink-link")
+        os.symlink(target, link)
+        self.assertEqual(
+            scan_for_key(link, [self.scan_root]).error_class,
+            ErrorClass.KEY_FILE_SYMLINK,
+        )
+        self.assertEqual(
+            scan_for_key(target, [self.scan_root]).error_class,
+            ErrorClass.KEY_IN_OUTPUT_VOCABULARY,
+        )
+        self.assertFalse(hasattr(ErrorClass, "OUTPUT_COLLISION"))
 
     # M1 (internal failure): an unexpected exception inside the scan whose
     # text carries the key never escapes; the result is a fixed error.

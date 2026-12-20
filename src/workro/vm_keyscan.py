@@ -12,7 +12,8 @@ status (``clean``, ``hit`` or ``error``), a hit count, a file count and an
 anything derived from the key or from file contents. Exceptions raised out
 of this module are :class:`KeyScanError` instances carrying only an
 :class:`ErrorClass`. The key is never placed in argv, the environment, a
-return value or an exception.
+return value or an exception. A key that could occur inside the fixed output
+text itself is refused before scanning (``key_in_output_vocabulary``).
 
 Every path (key file and targets) is resolved one component at a time from
 directory descriptors with ``O_NOFOLLOW``; a symlink in any component is
@@ -64,9 +65,9 @@ class ErrorClass(str, enum.Enum):
     WALK_ERROR = "walk_error"
     UNREADABLE_FILE = "unreadable_file"
     NON_REGULAR_ENTRY = "non_regular_entry"
+    KEY_IN_OUTPUT_VOCABULARY = "key_in_output_vocabulary"
     INTERNAL_ERROR = "internal_error"
     INVALID_RESULT = "invalid_result"
-    OUTPUT_COLLISION = "output_collision"
 
 
 _ERROR_CLASS_BY_VALUE = {member.value: member for member in ErrorClass}
@@ -813,31 +814,86 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         resolved.close()
 
 
-def _renders_key(result: KeyScanResult, key_bytes: bytearray) -> bool:
-    for text in (repr(result), str(result), audit_record(result)):
-        if key_bytes in text.encode("utf-8"):
-            return True
-    return False
+_DIGITS = frozenset(b"0123456789")
 
 
-def _scan(
-    key_file: PathLikeStr, paths: Iterable[PathLikeStr]
-) -> Tuple[KeyScanResult, bool]:
-    """Run the scan; returns ``(result, output_collides_with_key)``."""
+def _collapse_digit_runs(data: Union[bytes, bytearray]) -> bytearray:
+    """Copy ``data`` with every maximal run of ASCII digits replaced by ``0``."""
+    out = bytearray()
+    in_run = False
+    for byte in data:
+        if byte in _DIGITS:
+            if not in_run:
+                out.append(0x30)
+            in_run = True
+        else:
+            out.append(byte)
+            in_run = False
+    return out
+
+
+_OUTPUT_VOCABULARY: Optional[Tuple[bytes, ...]] = None
+
+
+def _output_vocabulary() -> Tuple[bytes, ...]:
+    """Every text this module can emit, with each digit run collapsed to ``0``.
+
+    Covers ``repr``, ``str`` and :func:`audit_record` of a result for every
+    status and every error class, and ``str``/``repr`` of :class:`KeyScanError`
+    for every error class. The only variable parts of those texts are the two
+    counts, and the fixed text around them holds no digits, so a key occurs in
+    some possible output exactly when its digit-collapsed form occurs in one of
+    these digit-collapsed templates.
+    """
+    global _OUTPUT_VOCABULARY
+    if _OUTPUT_VOCABULARY is None:
+        samples = [
+            KeyScanResult(STATUS_CLEAN, 0, 0),
+            KeyScanResult(STATUS_HIT, 1, 0),
+        ]
+        samples.extend(KeyScanResult(STATUS_ERROR, 0, 0, member) for member in ErrorClass)
+        texts: List[str] = []
+        for sample in samples:
+            texts.extend((repr(sample), str(sample), audit_record(sample)))
+        for member in ErrorClass:
+            exc = KeyScanError(member)
+            texts.extend((str(exc), repr(exc)))
+        _OUTPUT_VOCABULARY = tuple(
+            bytes(_collapse_digit_runs(text.encode("ascii"))) for text in texts
+        )
+    return _OUTPUT_VOCABULARY
+
+
+def _key_in_output_vocabulary(key_bytes: bytearray) -> bool:
+    """True when the key could appear inside any text this module emits.
+
+    Such a key cannot be kept out of a fixed-field rendering, so it is
+    rejected before any scan. Every emitted text is plain ASCII without
+    backslashes, so a key escaped by ``repr``/``ascii``/JSON can only match
+    in its raw form, which is what is checked here.
+    """
+    collapsed = _collapse_digit_runs(key_bytes)
+    try:
+        return any(collapsed in text for text in _output_vocabulary())
+    finally:
+        _wipe(collapsed)
+
+
+def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
     key_bytes, key_err = _load_key_bytes(key_file)
     if key_bytes is None:
-        return _error_result(key_err or ErrorClass.KEY_FILE_INVALID), False
+        return _error_result(key_err or ErrorClass.KEY_FILE_INVALID)
 
     try:
+        if _key_in_output_vocabulary(key_bytes):
+            return _error_result(ErrorClass.KEY_IN_OUTPUT_VOCABULARY)
         target_paths = _coerce_scan_paths(paths)
         if target_paths is None:
-            result = _error_result(ErrorClass.INVALID_PATHS)
-        else:
-            tally = _Tally()
-            for raw_target in target_paths:
-                _scan_target(raw_target, key_bytes, tally)
-            result = tally.result()
-        return result, _renders_key(result, key_bytes)
+            return _error_result(ErrorClass.INVALID_PATHS)
+        tally = _Tally()
+        for raw_target in target_paths:
+            _scan_target(raw_target, key_bytes, tally)
+        return tally.result()
     finally:
         _wipe(key_bytes)
 
@@ -857,16 +913,18 @@ def scan_for_key(
     A file, directory or symlink whose name holds the key counts as a hit, as
     does a regular file whose contents hold it; each entry counts once.
 
-    Raises :class:`KeyScanError` with ``ErrorClass.OUTPUT_COLLISION`` only if
-    the key is a substring of the fixed result text itself (a degenerate key
-    such as ``"clean"``), so that no rendering of a result can carry it.
+    A key that could occur inside any text this module emits (for example
+    ``"o"``, ``"file"`` or ``"hit_count="``) is unusable: no fixed-field
+    output could be kept free of it. Such a key gives an ``error`` result with
+    ``ErrorClass.KEY_IN_OUTPUT_VOCABULARY`` before any target is scanned. For
+    every other key, no rendering of any result can contain it, including the
+    results for key files that are refused before being read. This function
+    never raises.
     """
     try:
-        result, collides = _scan(key_file, paths)
+        return _scan(key_file, paths)
     except Exception:  # noqa: BLE001 - fail closed; never let detail escape.
         # Leaving this block drops the exception and its traceback, whose
         # frames may reference paths or the key buffer.
-        result, collides = _error_result(ErrorClass.INTERNAL_ERROR), False
-    if collides:
-        raise KeyScanError(ErrorClass.OUTPUT_COLLISION)
-    return result
+        pass
+    return _error_result(ErrorClass.INTERNAL_ERROR)
