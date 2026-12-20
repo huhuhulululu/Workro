@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sqlite3
 import stat
@@ -3816,6 +3817,535 @@ class WriterModeTests(unittest.TestCase):
                 rc_rel3, doc_rel3, _ = _run_shim_cli(["release", handle3], env=env3)
                 self.assertEqual(rc_rel3, 4, doc_rel3)
                 self.assertEqual(len(_read_provider_calls(p_state3)), calls_before_rel3)
+
+
+class WriterJobProofTests(unittest.TestCase):
+    """The run claim is released only after job-wait proves the writer job ended.
+
+    Each writer records its PID in a marker file so the tests can check whether it still runs.
+    """
+
+    setUp = WriterModeTests.setUp
+    _cleanup_any_jobs = WriterModeTests._cleanup_any_jobs
+    _build_synthetic_repo = WriterModeTests._build_synthetic_repo
+    _acquire_handle = WriterModeTests._acquire_handle
+    _provider_actions = WriterModeTests._provider_actions
+    _run_raw = WriterModeTests._run_raw
+
+    def _set_cfg(self, **updates):
+        for key, value in updates.items():
+            if value is None:
+                self.cfg.pop(key, None)
+            else:
+                self.cfg[key] = value
+        self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+
+    def _sleep_writer(self, name: str) -> tuple[Path, Path]:
+        marker = self.root / f"{name}.pid"
+        _, tarball, _ = self._build_synthetic_repo({
+            "tools/sleep_writer.sh": (
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$$\" > {str(marker)!r}\n"
+                "exec sleep 60\n",
+                0o755,
+            ),
+        }, name=f"repo-{name}")
+        return marker, tarball
+
+    def _run(self, handle: str, tarball: Path, writer: str, timeout_s: str) -> tuple[int, dict]:
+        rc, doc, err = _run_shim_cli([
+            "run", handle,
+            "--tarball", str(tarball),
+            "--writer-cmd", writer,
+            "--suite-cmd", "true",
+            "--timeout", timeout_s,
+        ], env=self.env, timeout=30.0)
+        self.assertIsNotNone(doc, err)
+        assert doc is not None
+        return rc, doc
+
+    def _claims(self) -> list[dict]:
+        return _db_query(self.vm_state, "SELECT * FROM run_claim")
+
+    def _writer_pid(self, marker: Path) -> int:
+        _wait_for_file(marker)
+        return int(marker.read_text(encoding="utf-8").strip())
+
+    def _wait_pid_gone(self, pid: int, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while _pid_alive(pid):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
+    def _assert_second_run_refused(self, handle: str, tarball: Path, error: str, rc_expected: int) -> None:
+        calls_before = len(_read_provider_calls(self.p_state))
+        rc2, doc2 = self._run(handle, tarball, "true", "10")
+        self.assertEqual(rc2, rc_expected, doc2)
+        self.assertEqual(doc2["error"], error, doc2)
+        self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before)
+
+    def test_1_wrong_job_id_on_job_wait_is_not_proof_of_end(self):
+        marker, tarball = self._sleep_writer("wrong-id")
+        handle = self._acquire_handle()
+        # job-wait answers "exited 0" for another job; job-kill is acknowledged but kills nothing.
+        self._set_cfg(
+            job_wait={
+                "rc": 0,
+                "doc": {"status": "exited", "exit_code": 0, "job_id": "job-someone-else-1"},
+                "wait_for_file": str(marker),
+            },
+            job_kill={"rc": 0, "doc": {"status": "killed"}},
+        )
+        rc, doc = self._run(handle, tarball, "./tools/sleep_writer.sh", "3")
+        self.assertEqual(rc, 4, doc)
+        self.assertEqual(doc["status"], "error", doc)
+        self.assertNotEqual(doc.get("exit_code"), 0, doc)
+        self.assertTrue(doc["ambiguous"], doc)
+        self.assertNotIn("patch", doc)
+
+        actions = self._provider_actions()
+        self.assertIn("job-kill", actions)
+        # The kill is followed by a job-wait confirmation, which also fails the job-id check.
+        self.assertIn("job-wait", actions[actions.index("job-kill") + 1:], actions)
+
+        writer_pid = self._writer_pid(marker)
+        self.assertTrue(_pid_alive(writer_pid), "fixture: writer must still run")
+        self.assertEqual(len(self._claims()), 1, "claim must stay while the writer may run")
+        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
+        self.assertEqual((rc_rel, doc_rel["reason"]), (5, "run_teardown_blocked"), doc_rel)
+
+        self._cleanup_any_jobs()
+        self.assertTrue(self._wait_pid_gone(writer_pid))
+        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+        self._set_cfg(job_wait=None, job_kill=None)
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_2_http_429_on_job_kill_persists_cooldown_and_keeps_claim(self):
+        marker, tarball = self._sleep_writer("kill-429")
+        handle = self._acquire_handle()
+        self._set_cfg(
+            job_wait={"rc": 5, "doc": {"status": "error"}, "wait_for_file": str(marker)},
+            job_kill={"rc": 4, "doc": {"status": "error", "http_status": 429, "retry_after": 120}},
+        )
+        rc, doc = self._run(handle, tarball, "./tools/sleep_writer.sh", "2")
+        self.assertEqual(rc, 3, doc)
+        self.assertEqual(doc["error"], "provider_cooldown_triggered", doc)
+        self.assertEqual(doc["http_status"], 429, doc)
+        self.assertTrue(doc["ambiguous"], doc)
+
+        actions = self._provider_actions()
+        self.assertEqual(actions[actions.index("job-kill") + 1:], [], actions)
+        cd_rows = _db_query(self.vm_state, "SELECT http_status, recorded_at_epoch, backoff_until_epoch FROM cooldown")
+        self.assertEqual(len(cd_rows), 1, cd_rows)
+        self.assertEqual(cd_rows[0]["http_status"], 429)
+        self.assertGreaterEqual(cd_rows[0]["backoff_until_epoch"] - cd_rows[0]["recorded_at_epoch"], 120)
+        slot = _db_query(self.vm_state, "SELECT quiet_stop, quiet_stop_http_status FROM slot")[0]
+        self.assertEqual((slot["quiet_stop"], slot["quiet_stop_http_status"]), (1, 429))
+
+        writer_pid = self._writer_pid(marker)
+        self.assertTrue(_pid_alive(writer_pid), "fixture: writer must still run after the 429 kill")
+        self.assertEqual(len(self._claims()), 1, "a 429 must not clear the claim while the writer may run")
+        self._assert_second_run_refused(handle, tarball, "cooldown_active", 3)
+
+        self._cleanup_any_jobs()
+        self.assertTrue(self._wait_pid_gone(writer_pid))
+
+    def test_3_job_wait_error_kills_job_and_keeps_claim(self):
+        marker, tarball = self._sleep_writer("wait-error")
+        handle = self._acquire_handle()
+        self._set_cfg(job_wait={"rc": 5, "doc": {"status": "error"}, "wait_for_file": str(marker)})
+        rc, doc = self._run(handle, tarball, "./tools/sleep_writer.sh", "2")
+        self.assertEqual(rc, 4, doc)
+        self.assertNotEqual(doc["status"], "exited", doc)
+        self.assertEqual(doc["error"], "job_wait_failed", doc)
+        self.assertTrue(doc["ambiguous"], doc)
+
+        actions = self._provider_actions()
+        self.assertIn("job-kill", actions)
+        self.assertIn("job-wait", actions[actions.index("job-kill") + 1:], actions)
+        self.assertEqual(len(self._claims()), 1)
+        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+
+        # Resolving the claim lets the handle run and release again.
+        self._cleanup_any_jobs()
+        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+        self._set_cfg(job_wait=None)
+        rc_ok, doc_ok = self._run(handle, tarball, "true", "10")
+        self.assertEqual(rc_ok, 0, doc_ok)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_4_http_429_during_cleanup_after_confirmed_kill(self):
+        marker, tarball = self._sleep_writer("cleanup-429")
+        handle = self._acquire_handle()
+        self._set_cfg(exec_json={
+            "run_wrapper_locally": True,
+            "after_action_override": {
+                "after_action": "job-wait",
+                "rc": 4,
+                "doc": {"status": "error", "http_status": 429, "retry_after": 120},
+            },
+        })
+        rc, doc = self._run(handle, tarball, "./tools/sleep_writer.sh", "2")
+        self.assertEqual(rc, 3, doc)
+        self.assertEqual(doc["error"], "provider_cooldown_triggered", doc)
+        self.assertEqual(doc["http_status"], 429, doc)
+
+        actions = self._provider_actions()
+        kill_idx = actions.index("job-kill")
+        self.assertEqual(actions[kill_idx + 1:], ["job-wait", "exec-json"], actions)
+        cd_rows = _db_query(self.vm_state, "SELECT http_status, recorded_at_epoch, backoff_until_epoch FROM cooldown")
+        self.assertEqual(len(cd_rows), 1, cd_rows)
+        self.assertGreaterEqual(cd_rows[0]["backoff_until_epoch"] - cd_rows[0]["recorded_at_epoch"], 120)
+        self.assertEqual(_db_query(self.vm_state, "SELECT quiet_stop FROM slot")[0]["quiet_stop"], 1)
+        # The kill was confirmed by job-wait, so the writer is proven ended and the claim released.
+        self.assertTrue(self._wait_pid_gone(self._writer_pid(marker)))
+        self.assertEqual(self._claims(), [])
+
+        calls_before = len(_read_provider_calls(self.p_state))
+        rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
+        self.assertEqual(rc_rel, 4, doc_rel)
+        self.assertEqual(doc_rel["reason"], "cooldown_active", doc_rel)
+        self.assertEqual(len(_read_provider_calls(self.p_state)), calls_before)
+
+    def _pid_running(self, pid: int) -> bool:
+        # A zombie has ended; it only waits for a parent that may never reap it.
+        try:
+            data = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return _pid_alive(pid)
+        return data[data.rindex(b")") + 2:].split()[0] not in (b"Z", b"X")
+
+    def _wait_not_running(self, pid: int, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while self._pid_running(pid):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
+    def test_5_writer_signalling_its_wrapper_cleans_tree_and_releases_proven_claim(self):
+        _, tarball, _ = self._build_synthetic_repo(name="repo-sig-wrapper")
+        handle = self._acquire_handle()
+        for label, writer_fmt in (
+            ("exec_sleep", "printf '%s\\n' \"$$\" > {m}; kill -TERM \"$PPID\"; exec sleep 30"),
+            # A background child of the writer must not outlive the wrapper's SIGTERM either.
+            ("background_child", "sleep 30 & printf '%s\\n' \"$!\" > {m}; kill -TERM \"$PPID\"; wait"),
+        ):
+            with self.subTest(case=label):
+                marker = self.root / f"sig-wrapper-{label}.pid"
+                calls_start = len(_read_provider_calls(self.p_state))
+                rc, doc = self._run(handle, tarball, writer_fmt.format(m=shlex.quote(str(marker))), "10")
+                writer_pid = self._writer_pid(marker)
+                # The wrapper killed every descendant before it wrote the exit sentinel.
+                self.assertFalse(self._pid_running(writer_pid), "writer process must be gone when run returns")
+                self.assertEqual(rc, 0, doc)
+                self.assertEqual((doc["status"], doc["signal"], doc["ambiguous"]), ("killed", signal.SIGTERM, False), doc)
+                self.assertEqual(doc["stdout"], "", "no patch may be emitted for a signalled writer")
+                new_actions = [c["argv"][1] for c in _read_provider_calls(self.p_state)[calls_start:]]
+                self.assertIn("job-wait", new_actions)
+                self.assertNotIn("job-kill", new_actions)
+                self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+                # job-wait proved the job ended and the exit sentinel was read: the claim is released.
+                self.assertEqual(self._claims(), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_7_missing_exit_sentinel_keeps_claim_while_writer_runs(self):
+        # The writer leaves its process group (setsid) and SIGKILLs its wrapper, so no exit sentinel
+        # is written while the writer goes on, out of reach of the wrapper's group kill.
+        # job-wait proves the wrapper job ended, but without the sentinel the writer is not proven ended.
+        marker = self.root / "no-sentinel.pid"
+        _, tarball, _ = self._build_synthetic_repo(name="repo-no-sentinel")
+        handle = self._acquire_handle()
+        escape = (
+            "import os, signal, sys, time\n"
+            "os.setsid()\n"
+            "open(sys.argv[1], 'w').write('%d\\n' % os.getpid())\n"
+            "os.kill(os.getppid(), signal.SIGKILL)\n"
+            "time.sleep(30)\n"
+        )
+        writer = (
+            f"exec python3 -I -B -c {shlex.quote(escape)} {shlex.quote(str(marker))} >/dev/null 2>&1"
+        )
+        rc, doc = self._run(handle, tarball, writer, "10")
+        self.assertEqual(rc, 4, doc)
+        self.assertEqual((doc["status"], doc["error"], doc["ambiguous"]), ("error", "writer_status_unproven", True), doc)
+        self.assertNotIn("exit_code", doc)
+        actions = self._provider_actions()
+        self.assertIn("job-wait", actions)
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+
+        writer_pid = self._writer_pid(marker)
+        self.assertTrue(self._pid_running(writer_pid), "fixture: writer must still run")
+        self.assertEqual(len(self._claims()), 1, "claim must stay while the writer may run")
+        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+        rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=self.env)
+        self.assertEqual((rc_rel, doc_rel["reason"]), (5, "run_teardown_blocked"), doc_rel)
+
+        os.kill(writer_pid, signal.SIGKILL)
+        self.assertTrue(self._wait_not_running(writer_pid))
+        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_8_job_wait_and_exit_sentinel_disagreeing_keeps_claim(self):
+        # job-wait reports this job exited 1 (rc 1) while the writer itself exits 0: the two proofs
+        # disagree (or the sentinel is not written yet), so nothing is proven and the claim stays.
+        marker = self.root / "disagree.pid"
+        _, tarball, _ = self._build_synthetic_repo(name="repo-disagree")
+        handle = self._acquire_handle()
+        self._set_cfg(job_wait={
+            "rc": 1,
+            "doc": {"status": "exited", "exit_code": 1},
+            "wait_for_file": str(marker),
+        })
+        rc, doc = self._run(handle, tarball, f"printf '%s\\n' \"$$\" > {shlex.quote(str(marker))}", "10")
+        self.assertEqual(rc, 4, doc)
+        self.assertEqual(doc["status"], "error", doc)
+        self.assertIn(doc["error"], ("job_wait_failed", "writer_status_unproven"), doc)
+        self.assertTrue(doc["ambiguous"], doc)
+        self.assertEqual(doc.get("raw_rc"), 1, doc)
+        self.assertNotIn("job-kill", self._provider_actions())
+        self.assertEqual(len(self._claims()), 1)
+        self._assert_second_run_refused(handle, tarball, "prior_run_teardown_blocked", 4)
+
+        self._cleanup_any_jobs()
+        _db_exec(self.vm_state, "DELETE FROM run_claim WHERE id = 1")
+        self._set_cfg(job_wait=None)
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_9_writer_background_child_is_ended_before_the_sentinel(self):
+        # A writer that exits 0 but leaves a detached background child: the wrapper kills the child
+        # before it writes the exit sentinel, so the claim is released only once nothing of the writer runs.
+        marker = self.root / "bg-child.pid"
+        _, tarball, _ = self._build_synthetic_repo(name="repo-bg-child")
+        handle = self._acquire_handle()
+        writer = f"sleep 30 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > {shlex.quote(str(marker))}; exit 0"
+        rc, doc = self._run(handle, tarball, writer, "20")
+        writer_pid = self._writer_pid(marker)
+        self.assertFalse(self._pid_running(writer_pid), "background child must be gone when run returns")
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual((doc["status"], doc["exit_code"], doc["ambiguous"]), ("exited", 0, False), doc)
+        self.assertEqual(json.loads(doc["stdout"]), {"patch_b64": ""}, doc)
+        self.assertNotIn("job-kill", self._provider_actions())
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    _BG_PROBE_PY = (
+        # A background child of the writer that keeps the writer's stdout open and records, while
+        # it is still alive, whether the exit sentinel exists or the run claim is already gone.
+        "import os, sqlite3, sys, time\n"
+        "db, seen_path, pid_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "sentinel = os.path.abspath(os.path.join('..', 'writer.status.json'))\n"
+        "with open(pid_path + '.tmp', 'w') as fh:\n"
+        "    fh.write('%d\\n' % os.getpid())\n"
+        "os.replace(pid_path + '.tmp', pid_path)\n"
+        "while True:\n"
+        "    seen = []\n"
+        "    if os.path.exists(sentinel):\n"
+        "        seen.append('sentinel')\n"
+        "    try:\n"
+        "        conn = sqlite3.connect(db, timeout=0.05)\n"
+        "        try:\n"
+        "            if conn.execute('SELECT COUNT(*) FROM run_claim').fetchone()[0] == 0:\n"
+        "                seen.append('claim_released')\n"
+        "        finally:\n"
+        "            conn.close()\n"
+        "    except sqlite3.Error:\n"
+        "        pass\n"
+        "    if seen:\n"
+        "        with open(seen_path, 'a') as fh:\n"
+        "            fh.write(' '.join(seen) + '\\n')\n"
+        "    time.sleep(0.01)\n"
+    )
+
+    def _bg_probe_writer(self, name: str, tail: str) -> tuple[Path, Path, Path, str]:
+        pid_path = self.root / f"{name}.pid"
+        seen_path = self.root / f"{name}.seen"
+        _, tarball, _ = self._build_synthetic_repo({
+            "tools/bg_probe.py": (self._BG_PROBE_PY, 0o644),
+        }, name=f"repo-{name}")
+        db = self.vm_state / "vm-sessions" / "state.sqlite3"
+        q = shlex.quote
+        writer = (
+            f"python3 -I -B tools/bg_probe.py {q(str(db))} {q(str(seen_path))} {q(str(pid_path))} & "
+            f"while [ ! -s {q(str(pid_path))} ]; do sleep 0.01; done; {tail}"
+        )
+        return tarball, pid_path, seen_path, writer
+
+    def test_10_f1_background_child_of_writer_ends_before_sentinel_and_claim_release(self):
+        # The writer exits 0 and leaves a background child that still holds its stdout. The wrapper
+        # ends the child through the writer's process group before it writes the exit sentinel, and
+        # the claim is released only after that: the child never saw either while it was alive.
+        tarball, pid_path, seen_path, writer = self._bg_probe_writer("f1-bg-exit0", "exit 0")
+        handle = self._acquire_handle()
+        rc, doc = self._run(handle, tarball, writer, "30")
+        child_pid = self._writer_pid(pid_path)
+        self.assertFalse(self._pid_running(child_pid), "background child must be gone when run returns")
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual((doc["status"], doc["exit_code"], doc["ambiguous"]), ("exited", 0, False), doc)
+        self.assertEqual(json.loads(doc["stdout"]), {"patch_b64": ""}, doc)
+        self.assertFalse(seen_path.exists(), seen_path.read_text() if seen_path.exists() else "")
+        self.assertNotIn("job-kill", self._provider_actions())
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_11_f1_sigterm_to_wrapper_with_background_child_returns_killed_promptly(self):
+        # The writer starts a background child, then SIGTERMs its wrapper. The wrapper ends the whole
+        # group, proves it empty, and reports killed by SIGTERM well inside the run timeout.
+        tarball, pid_path, seen_path, writer = self._bg_probe_writer(
+            "f1-bg-sigterm", "kill -TERM \"$PPID\"; wait",
+        )
+        handle = self._acquire_handle()
+        started = time.monotonic()
+        rc, doc = self._run(handle, tarball, writer, "30")
+        elapsed = time.monotonic() - started
+        child_pid = self._writer_pid(pid_path)
+        self.assertFalse(self._pid_running(child_pid), "background child must be gone when run returns")
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual((doc["status"], doc["signal"], doc["ambiguous"]), ("killed", signal.SIGTERM, False), doc)
+        self.assertEqual(doc["stdout"], "", "no patch may be emitted for a signalled writer")
+        self.assertLess(elapsed, 15.0, "the wrapper must return promptly after SIGTERM, not at the timeout")
+        self.assertFalse(seen_path.exists(), seen_path.read_text() if seen_path.exists() else "")
+        actions = self._provider_actions()
+        self.assertIn("job-wait", actions)
+        self.assertNotIn("job-kill", actions)
+        # Both proofs held (job-wait for this job id and the killed sentinel): the claim is released.
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+    def test_6_normal_writer_is_proven_ended_and_patch_is_unchanged(self):
+        marker = self.root / "normal.pid"
+        repo, tarball, base_sha = self._build_synthetic_repo({
+            "tools/pid_writer.py": (
+                "import os\n"
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "p = Path('src/app.py')\n"
+                "p.write_text(p.read_text(encoding='utf-8').replace('return 41', 'return 42'), encoding='utf-8')\n"
+                "Path('data').mkdir()\n"
+                "Path('data/blob.bin').write_bytes(bytes(range(256)))\n",
+                0o644,
+            ),
+        }, name="repo-normal")
+        handle = self._acquire_handle()
+        rc, doc = self._run(handle, tarball, "python3 -I -B tools/pid_writer.py", "30")
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual((doc["status"], doc["exit_code"], doc["ambiguous"]), ("exited", 0, False), doc)
+        actions = self._provider_actions()
+        self.assertIn("job-wait", actions)
+        self.assertNotIn("job-kill", actions)
+        self.assertTrue(self._wait_pid_gone(self._writer_pid(marker)))
+        self.assertEqual(self._claims(), [])
+
+        # Byte-exact patch export from (a2): the same git diff run locally over the writer's tree.
+        git_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.fake_home),
+            "TMPDIR": str(self.tmp_dir),
+            "LANG": "C",
+            "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        expected = self.root / "expected-normal"
+        subprocess.run(["git", "clone", "-q", str(repo), str(expected)], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(expected), "checkout", "-q", "--detach", base_sha], env=git_env, check=True)
+        subprocess.run(["python3", "-I", "-B", "tools/pid_writer.py"], cwd=expected, env=git_env, check=True)
+        subprocess.run(["git", "-C", str(expected), "add", "-A"], env=git_env, check=True)
+        expected_patch = subprocess.run(
+            ["git", "-C", str(expected), "-c", "core.quotepath=off", "-c", "core.autocrlf=false",
+             "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+             "diff", "--cached", "--binary", "--full-index", "-M",
+             "--no-color", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
+            env=git_env, check=True, capture_output=True,
+        ).stdout
+        self.assertTrue(expected_patch)
+        self.assertEqual(json.loads(doc["stdout"]), {"patch_b64": base64.b64encode(expected_patch).decode("ascii")})
+        self.assertEqual(list((self.p_state / "vm-tmp").iterdir()), [])
+        self.assertEqual(_run_shim_cli(["release", handle], env=self.env)[0], 0)
+
+
+class WriterWrapperGroupTests(unittest.TestCase):
+    """The remote writer wrapper, run directly: it ends the writer's process group with os.killpg
+    and writes the exit sentinel only once the group is proven empty (no /proc, no prctl)."""
+
+    _pid_running = WriterJobProofTests._pid_running
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("workro_keyless_entry_wrapper_mod", str(SHIM_PATH))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        self.wrapper_py = mod._REMOTE_WRITER_RUN_PY
+        self._tmp = config_test_dir()
+        self.root = Path(self._tmp.__enter__())
+        self.addCleanup(self._tmp.__exit__, None, None, None)
+        self.run_root = self.root / "run"
+        for d in ("work", "home", "tmp"):
+            (self.run_root / d).mkdir(parents=True)
+        self.bg_pid = self.root / "bg.pid"
+        self.addCleanup(self._kill_bg)
+
+    def _kill_bg(self):
+        try:
+            os.kill(int(self.bg_pid.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    def _start(self, writer: str) -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", self.wrapper_py, str(self.run_root), writer],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def _bg_writer(self, tail: str) -> str:
+        q = shlex.quote(str(self.bg_pid))
+        return f"sleep 30 & printf '%s\\n' \"$!\" > {q}; {tail}"
+
+    def _status(self):
+        path = self.run_root / "writer.status.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def _wait_not_running(self, pid: int, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while self._pid_running(pid):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
+    def test_background_sleep_of_exiting_writer_is_ended_before_the_sentinel(self):
+        proc = self._start(self._bg_writer("exit 0"))
+        self.assertEqual(proc.wait(timeout=30), 0)
+        bg = int(self.bg_pid.read_text(encoding="utf-8").strip())
+        self.assertFalse(self._pid_running(bg), "background sleep must be ended before the sentinel")
+        self.assertEqual(self._status(), {"status": "exited", "exit_code": 0})
+
+    def test_sigterm_to_wrapper_returns_killed_promptly_and_ends_background_sleep(self):
+        started = time.monotonic()
+        proc = self._start(self._bg_writer("kill -TERM \"$PPID\"; wait"))
+        self.assertEqual(proc.wait(timeout=30), 128 + signal.SIGTERM)
+        self.assertLess(time.monotonic() - started, 15.0)
+        bg = int(self.bg_pid.read_text(encoding="utf-8").strip())
+        self.assertFalse(self._pid_running(bg), "background sleep must be ended before the sentinel")
+        self.assertEqual(self._status(), {"status": "killed", "signal": int(signal.SIGTERM)})
+
+    def test_sigkilled_wrapper_leaves_no_sentinel_and_its_group_is_still_ended(self):
+        # A wrapper killed outright (e.g. by job-kill) cannot prove anything: no sentinel is written.
+        # The watcher in the writer's group sees the wrapper go and ends the group on its own.
+        proc = self._start(self._bg_writer("kill -KILL \"$PPID\"; wait"))
+        self.assertEqual(proc.wait(timeout=30), -signal.SIGKILL)
+        _wait_for_file(self.bg_pid)
+        bg = int(self.bg_pid.read_text(encoding="utf-8").strip())
+        self.assertTrue(self._wait_not_running(bg, 10.0), "writer group must end when its wrapper is killed")
+        self.assertIsNone(self._status())
 
 
 if __name__ == "__main__":
