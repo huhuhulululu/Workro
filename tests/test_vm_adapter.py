@@ -137,6 +137,7 @@ def _write_writer_config(config_dir: Path, *, prefix="0123456789abcdef") -> Path
     (config_dir / "vm-writer.json").write_text(json.dumps({
         "key_file": str(key), "gateway_base_url": "https://[::1]/test", "model": model,
         "claude_sha256_prefix": prefix, "claude_version": "fixture version 1",
+        "image": "synthetic-writer",
     }), encoding="utf-8")
     return key
 

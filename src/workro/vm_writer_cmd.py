@@ -61,6 +61,7 @@ class VMWriterConfig(NamedTuple):
     model: str
     claude_sha256_prefix: str
     claude_version: str
+    image: str
 
 
 def _valid_writer_url(value: str) -> bool:
@@ -97,11 +98,19 @@ def _model_allowed(cfg: VMWriterConfig, key_stat: os.stat_result) -> bool:
 
 def load_vm_writer_config(config_dir: Path, repo: Optional[str] = None) -> VMWriterConfig:
     """Check operator policy and file metadata without opening the credential."""
+    # The adapter imports this loader, so defer importing its image validator.
+    from .vm_adapter import valid_vm_image
+
     path = config_dir / "vm-writer.json"
     try:
         if repo and path.resolve().is_relative_to(Path(repo).resolve()):
             raise ValueError
         doc = read_config_object(path)
+    except (ValueError, OSError, RuntimeError):
+        raise ValueError("vm_writer_config_invalid") from None
+    if not valid_vm_image(doc.get("image")):
+        raise ValueError("vm_writer_image_invalid")
+    try:
         if set(doc) != set(VMWriterConfig._fields) or not all(
             type(v) is str and v and v == v.strip() and v.isprintable() for v in doc.values()
         ):

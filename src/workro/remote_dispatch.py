@@ -2363,7 +2363,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         except (ValueError, OSError):
             return _done(dispatch, "rejected", "vm_entry_failed")
         try:
-            vm_writer_cmd.load_vm_writer_config(lease.config_dir, repo_path)
+            writer_config = vm_writer_cmd.load_vm_writer_config(lease.config_dir, repo_path)
         except ValueError as exc:
             return _done(dispatch, "rejected", str(exc))
         assert initial_policy_snap is not None
@@ -2454,7 +2454,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         try:
             res = writer.execute(
                 attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
-                fence=dispatch.fence or 1, writer_spec=spec_file,
+                fence=dispatch.fence or 1, writer_spec=spec_file, image=writer_config.image,
                 extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
                 owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
                 on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
@@ -2481,7 +2481,8 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
     code = (
         res.reason
         if res.reason in {vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON, "vm_writer_key_hit_rotate_key",
-                          "vm_writer_config_invalid", "vm_writer_key_invalid", "vm_writer_key_has_slash",
+                          "vm_writer_config_invalid", "vm_writer_image_invalid",
+                          "vm_writer_key_invalid", "vm_writer_key_has_slash",
                           "vm_writer_model_not_allowed", "vm_writer_cli_unverified",
                           "vm_writer_key_write_failed", "vm_writer_scan_unconfirmed"}
         else _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
