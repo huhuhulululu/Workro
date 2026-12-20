@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
+import subprocess
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import exec_local, orca_probe, policy, remote_adapter
 
@@ -680,6 +681,69 @@ def build_worker_release_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[s
 
 def build_worker_stop_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
     return _dispatch_verb_argv(cfg, dispatch_id, "worker-stop", ())
+
+
+def cleanup_submit(
+    events: Sequence[Mapping[str, Any]], *, graph: str, node: str, attempt: int, fence: int, dispatch_id: str,
+) -> Optional[Mapping[str, Any]]:
+    """Find a unique remote Orca submission for this attempt in a ledger snapshot."""
+    from . import dispatch
+
+    if (not _is_valid_token(graph) or not _is_valid_token(node) or not is_valid_dispatch_id(dispatch_id)
+            or type(attempt) is not int or attempt < 1 or type(fence) is not int or fence < 1):
+        return None
+    matches = [
+        (index, event) for index, event in enumerate(events)
+        if event.get("type") == "submit" and event.get("graph") == graph
+        and dispatch._bound_ids(event, node, attempt, fence) and event.get("sample_ref") == dispatch_id
+    ]
+    if len(matches) != 1:
+        return None
+    index, submit = matches[0]
+    if (not dispatch._is_open_submit(submit) or type(submit.get("attempt")) is not int
+            or type(submit.get("fence")) is not int or submit.get("placement") != PLACEMENT
+            or not isinstance(submit.get("agent"), str) or submit["agent"] not in SUPPORTED_AGENTS):
+        return None
+    claim_index = dispatch.latest_scheduler_claim_index(events, node)
+    if claim_index >= 0:
+        claim = events[claim_index]
+        if (claim_index > index or claim.get("graph", graph) != graph
+                or claim.get("attempt", attempt) != attempt or claim.get("fence", fence) != fence):
+            return None
+    return submit
+
+
+def run_worker_cleanup(
+    cfg: OrcaRemoteConfig, *, events: Sequence[Mapping[str, Any]], graph: str, node: str,
+    attempt: int, fence: int, dispatch_id: str, verb: str, env: Mapping[str, str],
+    spawn: Callable[[List[str], Dict[str, str]], Optional[int]],
+) -> Tuple[Optional[int], Optional[str]]:
+    """Authorize one paired cleanup and return only its exit code or a fixed failure reason."""
+    if verb not in ("worker-stop", "worker-release"):
+        return None, "unsupported_cleanup_verb"
+    submit = cleanup_submit(events, graph=graph, node=node, attempt=attempt, fence=fence, dispatch_id=dispatch_id)
+    if submit is None:
+        return None, "dispatch_not_in_ledger"
+    recorded_env, _ = parse_environment_binding(submit.get("reason"))
+    if recorded_env is None:
+        return None, "missing_recorded_orca_environment"
+    if recorded_env != cfg.environment:
+        return None, "orca_environment_changed"
+    build = build_worker_stop_argv if verb == "worker-stop" else build_worker_release_argv
+    try:
+        argv = build(cfg, submit["sample_ref"])
+    except ValueError:
+        return None, "invalid_orca_cleanup_target"
+    child_env = dict(env)
+    child_env.pop("ORCA_AGENT_SESSION_ID", None)
+    child_env.pop("ORCA_AGENT_SESSION_SPAWN_TOKEN", None)
+    try:
+        rc = spawn(argv, child_env)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, "exec_error"
+    return (rc, None) if rc is None or type(rc) is int else (None, "runner_error")
 
 
 def _parse_bounded_json_obj(stdout: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:

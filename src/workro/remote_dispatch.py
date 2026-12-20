@@ -1466,7 +1466,7 @@ def _pending_orca_failed_release_receipt(
 
 
 def has_pending_orca_release(events: Sequence[Mapping[str, Any]], node_id: str) -> bool:
-    """Return True when node_id has a failed Orca submit awaiting confirmed worker-release."""
+    """Include cleanup refusals recorded while the submit still holds its seat."""
     if not exec_local._is_canonical_str(node_id):
         return False
     if node_id in unknown_submitted_nodes(events):
@@ -1476,7 +1476,41 @@ def has_pending_orca_release(events: Sequence[Mapping[str, Any]], node_id: str) 
         return False
     sub_idx, sub_ev = sub_pair
     after = [ev for ev in tail[sub_idx + 1:] if ev.get("node") == node_id]
-    return _pending_orca_failed_release_receipt(after, sub_ev) is not None
+    if _pending_orca_failed_release_receipt(after, sub_ev) is not None:
+        return True
+    # A terminal review receipt would settle the seat. A refusal alone keeps it
+    # open for a fresh collect, which must poll again before attempting release.
+    if not orca_remote.is_orca_submit_event(sub_ev) or _has_attempt_failed_release(after, sub_ev.get("fence")):
+        return False
+    for ev in reversed(after):
+        if any(ev.get(key) != sub_ev.get(key) for key in ("graph", "attempt", "fence", "sample_ref")):
+            continue
+        if ev.get("type") == "worker_release" and ev.get("status") in _CONFIRMED_RELEASE_STATUSES:
+            return False
+        if ev.get("type") == "receipt" and ev.get("status") == "completed":
+            return False
+    return any(
+        ev.get("type") == "worker_release" and ev.get("status") == "release_failed"
+        and ev.get("state") == "release_pending"
+        and all(ev.get(key) == sub_ev.get(key) for key in ("graph", "attempt", "fence", "sample_ref"))
+        for ev in after
+    )
+
+
+def record_orca_cleanup_refusal(ledger, node_id, attempt, reason, *, now=None):
+    """Only copy dispatch identity from the ledger, even if polling used a fallback id."""
+    from . import dispatch
+
+    with ledger.exclusive_lock():
+        _, _, pair = _latest_claim_submit(ledger.read_events(), node_id)
+        submit = pair[1] if pair and pair[1].get("attempt") == attempt else {}
+        fields = {key: submit[key] for key in dispatch._REVIEW_LEG_FAILURE_COPY_FIELDS if key in submit}
+        row = {
+            **fields, "type": "worker_release", "node": node_id, "attempt": attempt,
+            "state": "release_pending", "status": "release_failed", "reason": reason,
+            "timestamp": exec_local._resolve_now(now),
+        }
+        _append_terminal_rows(ledger, [row])
 
 
 def _unsettled_released_orca_failure(after_events: Sequence[Mapping[str, Any]], sub_ev: Optional[Mapping[str, Any]]) -> Optional[Tuple[Optional[Mapping[str, Any]], Mapping[str, Any]]]:
@@ -1670,9 +1704,11 @@ def _recheck_orca_egress_policy(dispatch: exec_local.DispatchRecord, *, handover
     return _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=snapshot.repo_policy_snap, backend_check=_orca_backend)
 
 
-def _spawn_orca_subprocess(argv: Sequence[str], *, runner: Any, timeout_s: float, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, require_complete_stderr: bool = False, pre_spawn_gate: Optional[Callable[[], Optional[str]]] = None) -> Tuple[Optional[int], str, str, Optional[str]]:
+def _spawn_orca_subprocess(argv: Sequence[str], *, runner: Any, timeout_s: float, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, require_complete_stderr: bool = False, pre_spawn_gate: Optional[Callable[[], Optional[str]]] = None, env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[int], str, str, Optional[str]]:
     """Unified Orca spawn helper: build env and compute deadline first; final gate (ending in repo policy check) is last before spawn."""
-    env, mono, eff = exec_local._scrubbed_worker_env(), monotonic or time.monotonic, float(timeout_s)
+    if env is None:
+        env = exec_local._scrubbed_worker_env()
+    mono, eff = monotonic or time.monotonic, float(timeout_s)
     if deadline is not None:
         rem = deadline - mono()
         if rem <= 0:
@@ -2502,7 +2538,12 @@ def _classify_collect_backend(execution: exec_local.ExecutionResult, placement: 
     return ("orca", None) if uses else ("agy", None)
 
 
-def _release_orca_worker(orca_cfg: orca_remote.OrcaRemoteConfig, execution: exec_local.ExecutionResult, dispatch_id: str, *, eff_placement: str, ledger: _ledger.Ledger, runner, rec_ts: float, timeout_s: Optional[float] = None, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, config_dir: Any = None, release_claim_reason: Optional[str] = None) -> Dict[str, Any]:
+def _release_orca_worker(
+    orca_cfg: orca_remote.OrcaRemoteConfig, execution: exec_local.ExecutionResult, dispatch_id: str, *,
+    eff_placement: str, ledger: _ledger.Ledger, runner, rec_ts: float, timeout_s: Optional[float] = None,
+    deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, config_dir: Any = None,
+    release_claim_reason: Optional[str] = None, receipt: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     if orca_cfg is None or not orca_cfg.enabled:
         return {"released": False, "status": "refused", "reason": "remote_a_orca_unconfigured"}
     eff_timeout = float(orca_cfg.timeouts.release_s) if timeout_s is None else float(timeout_s)
@@ -2513,9 +2554,29 @@ def _release_orca_worker(orca_cfg: orca_remote.OrcaRemoteConfig, execution: exec
         if cur_err or cur_orca is None or not cur_orca.enabled:
             return "remote_a_orca_unconfigured"
         return "orca_environment_changed" if cur_orca.environment != orca_cfg.environment else None
-    rc, _, _, run_err = _spawn_orca_subprocess(orca_remote.build_worker_release_argv(orca_cfg, dispatch_id), runner=runner, timeout_s=eff_timeout, deadline=deadline, monotonic=monotonic, pre_spawn_gate=_release_gate)
-    if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
-        return {"released": False, "status": "refused", "reason": run_err.split(":", 1)[1]}
+    run_err = None
+
+    def spawn(argv, env):
+        nonlocal run_err
+        rc, _, _, run_err = _spawn_orca_subprocess(
+            argv, runner=runner, timeout_s=eff_timeout, deadline=deadline, monotonic=monotonic,
+            pre_spawn_gate=_release_gate, env=env,
+        )
+        return rc
+
+    if dispatch_id != execution.dispatch_id or eff_placement != orca_remote.PLACEMENT:
+        rc, refusal = None, "dispatch_not_in_ledger"
+    else:
+        rc, refusal = orca_remote.run_worker_cleanup(
+            orca_cfg, events=ledger.read_events(), graph=execution.task_id, node=execution.node_id,
+            attempt=execution.attempt_id, fence=execution.fence, dispatch_id=dispatch_id, verb="worker-release",
+            env=exec_local._scrubbed_worker_env(), spawn=spawn,
+        )
+    if run_err and run_err.startswith("pre_spawn_gate:"):
+        refusal = run_err.split(":", 1)[1]
+    if refusal:
+        record_orca_cleanup_refusal(ledger, execution.node_id, execution.attempt_id, refusal, now=rec_ts)
+        return {"released": False, "status": "refused", "reason": refusal}
     if run_err == "deadline_exceeded":
         rc, rel_state, rel_status, rel_reason = None, "release_pending", "release_failed", "orca_worker_release_deadline_exceeded"
     elif run_err is None and rc == 0:
@@ -2523,7 +2584,7 @@ def _release_orca_worker(orca_cfg: orca_remote.OrcaRemoteConfig, execution: exec
     else:
         rel_state, rel_status, rel_reason = "release_pending", "release_failed", f"orca_worker_release_{run_err or f'exit_{rc}'}"
     ev = _worker_release_row(execution, eff_placement, rec_ts, sample_ref=dispatch_id, state=rel_state, status=rel_status, reason=rel_reason, exit_code=rc)
-    rows = [ev]
+    rows = [receipt, ev] if receipt is not None else [ev]
     if release_claim_reason is not None and rel_status == "released":
         rows.append(_attempt_failed_release_row(execution, eff_placement, rec_ts, release_claim_reason, sample_ref=dispatch_id, branch=execution.branch))
     _append_terminal_rows(ledger, rows)
@@ -2638,6 +2699,11 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     if err:
         return refuse(err)
     assert orca_cfg is not None and did is not None and tid is not None and br is not None and eff_t is not None and ts is not None
+
+    def refuse_cleanup(reason):
+        record_orca_cleanup_refusal(ledger, execution.node_id, execution.attempt_id, reason, now=ts)
+        return refuse(reason)
+
     pending_failed_rec: Optional[Mapping[str, Any]] = None
     unsettled_released: Optional[Tuple[Optional[Mapping[str, Any]], Mapping[str, Any]]] = None
     with ledger.exclusive_lock():
@@ -2654,11 +2720,16 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             return refuse("remote_placement_mismatch")
         if execution.agent is not None and execution.agent != sub_agent:
             return refuse("remote_agent_mismatch")
+        if orca_remote.cleanup_submit(
+            all_events, graph=tid, node=execution.node_id, attempt=execution.attempt_id,
+            fence=execution.fence, dispatch_id=did,
+        ) is not sub_ev:
+            return refuse_cleanup("dispatch_not_in_ledger")
         recorded_env, is_attempt_task = orca_remote.parse_environment_binding(sub_ev.get("reason"), expected_env=orca_cfg.environment)
         if recorded_env is None:
-            return refuse("missing_recorded_orca_environment")
+            return refuse_cleanup("missing_recorded_orca_environment")
         if recorded_env != orca_cfg.environment:
-            return refuse("orca_environment_changed")
+            return refuse_cleanup("orca_environment_changed")
         task = _cloud_task(tid, execution.attempt_id) if is_attempt_task else tid
         is_review = sub_ev.get("node_type") == "review"
         expected_branch = _orca_review_branch(execution.node_id, execution.attempt_id) if is_review else f"workro/{task}"
@@ -2677,8 +2748,12 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     mono, slp = monotonic or time.monotonic, sleep or time.sleep
     deadline = mono() + float(eff_t)
 
-    def _release(when, reason):
-        return _release_orca_worker(eff_cfg, execution, did, eff_placement=eff_placement, ledger=ledger, runner=runner, rec_ts=when, timeout_s=float(eff_cfg.timeouts.release_s), deadline=deadline, monotonic=mono, config_dir=config_dir, release_claim_reason=reason)
+    def _release(when, reason, receipt=None):
+        return _release_orca_worker(
+            eff_cfg, execution, did, eff_placement=eff_placement, ledger=ledger, runner=runner, rec_ts=when,
+            timeout_s=float(eff_cfg.timeouts.release_s), deadline=deadline, monotonic=mono, config_dir=config_dir,
+            release_claim_reason=reason, receipt=receipt,
+        )
 
     # Crash recovery: durable worker_release=released without its follow-up receipt/release. Complete once, do not re-invoke Orca.
     if unsettled_released is not None:
@@ -2777,7 +2852,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 verdict_raw, commit_err = _read_orca_review_verdict(sub_ev, br, commit_sha, ledger.state_dir, config_dir, git_runner, deadline, mono)
         if commit_err == "deadline_exceeded" or mono() > deadline:
             timed_out, commit_sha, commit_err = True, None, None
-    should_release, release_claim_reason = False, None
+    receipt, release_claim_reason = None, None
     with ledger.exclusive_lock():
         if (re_err := _submit_state(ledger.read_events(), execution)[1]):
             return refuse(re_err)
@@ -2799,27 +2874,32 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             result = CollectResult("needs_human", did, tid, br, 20, "waiting_on_human")
         elif poll.status == "failed":
             fail_reason = poll.reason or "orca_worker_failed"
-            _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "failed", fail_reason, exit_code=1, **common)])
-            result, should_release, release_claim_reason = CollectResult("failed", did, tid, br, 1, fail_reason), True, fail_reason
+            receipt = _terminal_receipt_row(execution, eff_placement, rec_ts, "failed", fail_reason, exit_code=1, **common)
+            result, release_claim_reason = CollectResult("failed", did, tid, br, 1, fail_reason), fail_reason
         elif commit_err in ("ls_remote_failed", "ls_remote_malformed", "review_fetch_failed", "review_verdict_write_failed"):
             reason, exit_code = f"collect_{commit_err}", (23 if commit_err in ("ls_remote_failed", "ls_remote_malformed") else 24)
             ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason=reason, exit_code=exit_code, **common))
             result = CollectResult("failed", did, tid, br, exit_code, reason)
         elif is_review and commit_err:
-            _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "failed", commit_err, exit_code=1, **common)])
-            result, should_release, release_claim_reason = CollectResult("failed", did, tid, br, 1, commit_err), True, commit_err
+            receipt = _terminal_receipt_row(execution, eff_placement, rec_ts, "failed", commit_err, exit_code=1, **common)
+            result, release_claim_reason = CollectResult("failed", did, tid, br, 1, commit_err), commit_err
         elif commit_err is not None or not commit_sha:
             # Unsuccessful SHA collection: fail closed and never release the worker.
             reason = f"collect_{commit_err or 'remote_commit_not_found'}"
             _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, reason, exit_code=0)])
             result = CollectResult("failed", did, tid, br, 0, reason)
         else:
-            _append_terminal_rows(ledger, [_terminal_receipt_row(execution, eff_placement, rec_ts, "completed", "pushed", exit_code=0, commit=commit_sha, **common, **report)])
-            result, should_release = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha), True
-    if should_release:
-        rel_t0 = mono()
-        _release(rec_ts, release_claim_reason)
-        rel_elapsed = max(0.0, mono() - rel_t0)
+            receipt = _terminal_receipt_row(execution, eff_placement, rec_ts, "completed", "pushed", exit_code=0, commit=commit_sha, **common, **report)
+            result = CollectResult("pushed", did, tid, br, 0, "pushed", commit_sha)
+        if receipt is not None:
+            # A completed or failed review receipt settles the seat. Commit it with
+            # the cleanup outcome only after authorization and the final gate pass.
+            rel_t0 = mono()
+            release = _release(rec_ts, release_claim_reason, receipt)
+            rel_elapsed = max(0.0, mono() - rel_t0)
+            if release.get("status") == "refused":
+                return refuse(release["reason"])
+    if receipt is not None:
         _record_remote_gateway_usage(
             ledger, execution, sub_ev, rec_ts, config_dir=config_dir, gateway_runner=gateway_runner,
             query_ts=max(time.time(), rec_ts + rel_elapsed),
