@@ -375,6 +375,13 @@ except BaseException:
 """
 
 
+_REMOTE_REMOVE_KEY_PY = (
+    "import os, sys\n"
+    "try: os.unlink(os.path.join(sys.argv[1], 'writer.key'))\n"
+    "except FileNotFoundError: pass\n"
+)
+
+
 # This shell runs under env -i. Only the VM job gets the credential. The wrapper
 # removes it from its environment before spawning the watcher or any other child.
 _REMOTE_CLAUDE_START = r"""
@@ -412,7 +419,7 @@ _REMOTE_WRITER_WATCH_PY = (
 
 
 _REMOTE_WRITER_RUN_PY = (
-    "import atexit, json, os, signal, subprocess, sys, tempfile, threading, time\n"
+    "import atexit, base64, binascii, json, os, signal, subprocess, sys, tempfile, threading, time\n"
     "root, writer_cmd = sys.argv[1], sys.argv[2]\n"
     + "watch_py = " + repr(_REMOTE_WRITER_WATCH_PY) + "\n"
     + "work = os.path.join(root, 'work')\n"
@@ -423,12 +430,51 @@ _REMOTE_WRITER_RUN_PY = (
     "gateway = len(sys.argv) > 3\n"
     "writer_env = None\n"
     "writer_input = subprocess.DEVNULL\n"
+    "patterns = []\n"
+    "ov_len = 0\n"
+    "large_key = None\n"
+    "large_offsets = []\n"
+    "def _wipe_ba(b):\n"
+    "    b[:] = bytes(len(b))\n"
     "if gateway:\n"
     "    def remove_key():\n"
+    "        for p in patterns: _wipe_ba(p)\n"
+    "        patterns.clear()\n"
+    "        if large_key is not None: _wipe_ba(large_key)\n"
     "        try: os.unlink(os.path.join(root, 'writer.key'))\n"
     "        except FileNotFoundError: pass\n"
     "    atexit.register(remove_key)\n"
     "    key = os.environb.pop(b'ANTHROPIC_API_KEY')\n"
+    "    def _add_p(b):\n"
+    "        if not b: return\n"
+    "        for e in patterns:\n"
+    "            if e == b: _wipe_ba(b); return\n"
+    "        patterns.append(b)\n"
+    "    _add_p(bytearray(key))\n"
+    "    rev = bytearray(key); rev.reverse(); _add_p(rev)\n"
+    "    try: ktxt = key.decode('utf-8'); kutf8 = True\n"
+    "    except UnicodeDecodeError: ktxt = key.decode('latin-1'); kutf8 = False\n"
+    "    if kutf8: _add_p(bytearray(ktxt[::-1].encode('utf-8')))\n"
+    "    hl = bytearray(binascii.hexlify(key)); hu = bytearray(hl.upper())\n"
+    "    _add_p(hl); _add_p(hu)\n"
+    "    _add_p(bytearray(ktxt.encode('utf-16-le')))\n"
+    "    _add_p(bytearray(ktxt.encode('utf-16-be')))\n"
+    "    kn = len(key)\n"
+    "    for al in (0, 1, 2):\n"
+    "        sk = (8 * al + 5) // 6; ed = (4 * (kn + al)) // 3\n"
+    "        if ed > sk:\n"
+    "            pad = bytearray(al); pad.extend(key)\n"
+    "            sf = bytearray(base64.b64encode(pad)); _add_p(bytearray(sf[sk:ed])); _wipe_ba(sf)\n"
+    "            uf = bytearray(base64.urlsafe_b64encode(pad)); _add_p(bytearray(uf[sk:ed])); _wipe_ba(uf)\n"
+    "            _wipe_ba(pad)\n"
+    "    if kn >= 24:\n"
+    "        if kn <= 512:\n"
+    "            for i in range(kn - 23): _add_p(bytearray(key[i:i+24]))\n"
+    "        else:\n"
+    "            large_key = bytearray(key)\n"
+    "            large_offsets = list(range(kn - 11))\n"
+    "            large_offsets.sort(key=lambda pos: large_key[pos:pos+12])\n"
+    "    ov_len = max([len(p) for p in patterns] + ([24] if large_key is not None else [0])) - 1\n"
     "    writer_input = open(os.path.join(root, 'writer.prompt'), 'rb')\n"
     "    config_dir = tempfile.mkdtemp(prefix='claude-', dir=root)\n"
     "    os.chmod(config_dir, 0o700)\n"
@@ -510,6 +556,22 @@ _REMOTE_WRITER_RUN_PY = (
     "tail = [b'']\n"
     "key_hit = []\n"
     "read_complete = []\n"
+    "def _match_block(blk):\n"
+    "    for p in patterns:\n"
+    "        if p in blk: return True\n"
+    "    if large_key is not None and len(blk) >= 24:\n"
+    "        bl = len(blk)\n"
+    "        for q in range(0, bl - 11, 12):\n"
+    "            an = blk[q:q+12]\n"
+    "            lo, hi = 0, len(large_offsets)\n"
+    "            while lo < hi:\n"
+    "                md = (lo + hi) // 2\n"
+    "                if large_key[large_offsets[md]:large_offsets[md]+12] < an: lo = md + 1\n"
+    "                else: hi = md\n"
+    "            if lo < len(large_offsets) and large_key[large_offsets[lo]:large_offsets[lo]+12] == an:\n"
+    "                for pos in range(max(0, q - 12), min(bl - 24, q) + 1):\n"
+    "                    if blk[pos:pos+24] in large_key: return True\n"
+    "    return False\n"
     "def _read_out():\n"
     "    overlap = b''\n"
     "    while True:\n"
@@ -522,8 +584,8 @@ _REMOTE_WRITER_RUN_PY = (
     "            return\n"
     "        if gateway and not key_hit:\n"
     "            block = overlap + chunk\n"
-    "            if key in block: key_hit.append(True)\n"
-    "            overlap = block[1-len(key):] if len(key) > 1 else b''\n"
+    "            if _match_block(block): key_hit.append(True)\n"
+    "            overlap = block[-ov_len:] if ov_len > 0 else b''\n"
     "        tail[0] = (tail[0] + chunk)[-8192:]\n"
     "reader = None\n"
     "if proc is not None:\n"
@@ -2017,61 +2079,69 @@ def _claude_job(root: str, path: str, cfg: VMWriterConfig, turns: str) -> str:
 
 def _scan_writer_return(
     stage: str, result: Dict[str, Any], report: Dict[str, Any], key: bytearray, deadline: float,
+    matcher: Optional[vm_keyscan._KeyMatcher] = None,
 ) -> Tuple[Optional[str], str]:
     """Apply the binary diff privately and identify the exact index tree that passed the scan."""
     failed = "vm_writer_scan_unconfirmed"
-    if report.get("key_hit") is True or key in (result.get("stderr") or "").encode("utf-8"):
-        return None, "vm_writer_key_hit_rotate_key"
-    outputs = report.get("output_b64")
-    if type(outputs) is not list or report.get("key_hit") is not False:
-        return None, failed
-    for encoded in outputs:
-        data = decode_patch_b64(encoded)
-        if data is None:
-            return None, failed
-        if key in data:
-            return None, "vm_writer_key_hit_rotate_key"
-    if report.get("output_overflow"):
-        return None, failed
-    if not _successful_exec(result):
-        return None, "vm_writer_failed"
-    if len(outputs) != 2 or set(report) != {"writer_status_read", "key_hit", "output_b64", "patch_b64"}:
-        return None, failed
-    patch = decode_patch_b64(report["patch_b64"])
-    if not patch:
-        return None, "empty_patch" if patch == b"" else "malformed_patch_output"
-    env = _isolated_git_env(os.path.join(os.path.dirname(stage), "home"))
-    git = ["git", "-C", stage, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
+    own_matcher = matcher is None
+    active_matcher = vm_keyscan._KeyMatcher(key) if own_matcher else matcher
+    assert active_matcher is not None
     try:
-        applied = subprocess.run(
-            git + ["apply", "--index", "--whitespace=nowarn", "-"], input=patch, env=env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
-        )
-        if applied.returncode:
-            return None, "patch_apply_failed"
-        scan = vm_keyscan.scan_worktree(stage, key)
-        if scan.hit_count:
+        if report.get("key_hit") is True or active_matcher.matches((result.get("stderr") or "").encode("utf-8")):
             return None, "vm_writer_key_hit_rotate_key"
-        if scan.status != vm_keyscan.STATUS_CLEAN:
+        outputs = report.get("output_b64")
+        if type(outputs) is not list or report.get("key_hit") is not False:
             return None, failed
-        # Refuse an index/worktree discrepancy (for example colliding names on
-        # a case-insensitive filesystem) before binding the scan to this tree.
-        diff = subprocess.run(
-            git + ["diff-files", "--quiet", "--no-ext-diff", "--no-textconv"], env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=deadline - time.monotonic(),
-        )
-        if diff.returncode:
+        for encoded in outputs:
+            data = decode_patch_b64(encoded)
+            if data is None:
+                return None, failed
+            if active_matcher.matches(data):
+                return None, "vm_writer_key_hit_rotate_key"
+        if report.get("output_overflow"):
             return None, failed
-        tree = subprocess.run(
-            git + ["write-tree"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
-        )
-        if tree.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}\n", tree.stdout):
-            return tree.stdout.strip().decode("ascii"), ""
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return None, failed
+        if not _successful_exec(result):
+            return None, "vm_writer_failed"
+        if len(outputs) != 2 or set(report) != {"writer_status_read", "key_hit", "output_b64", "patch_b64"}:
+            return None, failed
+        patch = decode_patch_b64(report["patch_b64"])
+        if not patch:
+            return None, "empty_patch" if patch == b"" else "malformed_patch_output"
+        env = _isolated_git_env(os.path.join(os.path.dirname(stage), "home"))
+        git = ["git", "-C", stage, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
+        try:
+            applied = subprocess.run(
+                git + ["apply", "--index", "--whitespace=nowarn", "-"], input=patch, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
+            )
+            if applied.returncode:
+                return None, "patch_apply_failed"
+            scan = vm_keyscan.scan_worktree(stage, key)
+            if scan.hit_count:
+                return None, "vm_writer_key_hit_rotate_key"
+            if scan.status != vm_keyscan.STATUS_CLEAN:
+                return None, failed
+            # Refuse an index/worktree discrepancy (for example colliding names on
+            # a case-insensitive filesystem) before binding the scan to this tree.
+            diff = subprocess.run(
+                git + ["diff-files", "--quiet", "--no-ext-diff", "--no-textconv"], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=deadline - time.monotonic(),
+            )
+            if diff.returncode:
+                return None, failed
+            tree = subprocess.run(
+                git + ["write-tree"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
+            )
+            if tree.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}\n", tree.stdout):
+                return tree.stdout.strip().decode("ascii"), ""
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return None, failed
+    finally:
+        if own_matcher:
+            active_matcher.close()
 
 
 def _run_writer_mode(
@@ -2084,6 +2154,7 @@ def _run_writer_mode(
     remote_root: Optional[str] = None
     config: Optional[VMWriterConfig] = getattr(args, "writer_config", None)
     key: Optional[bytearray] = None
+    key_matcher: Optional[vm_keyscan._KeyMatcher] = None
     remote_cleaned = False
     active_job_id: Optional[str] = None
     quiet_stopped = False
@@ -2175,6 +2246,18 @@ def _run_writer_mode(
             job_unsettled = False
             return True, None, jk_rc, jk_http
         return False, None, cw_rc, cw_http
+
+    def _remove_remote_key_best_effort() -> None:
+        if remote_root is None:
+            return
+        rm_cmd = "exec " + shlex.join(["python3", "-I", "-B", "-c", _REMOTE_REMOVE_KEY_PY, remote_root])
+        try:
+            _run_provider(
+                [provider_cmd, pid, "exec-json", vm_id, str(int(REMOTE_CLEANUP_TIMEOUT_CAP_S)), rm_cmd],
+                deadline=deadline, cap_s=REMOTE_CLEANUP_TIMEOUT_CAP_S,
+            )
+        except OSError:
+            pass
 
     def _cleanup_remote(*, emit_cooldown: bool = True) -> Optional[int]:
         nonlocal remote_cleaned
@@ -2361,12 +2444,14 @@ def _run_writer_mode(
             key = _read_writer_key(config)
             if key is None:
                 return _refuse_start("vm_writer_key_invalid")
+            key_matcher = vm_keyscan._KeyMatcher(key)
             write_cmd = "exec " + shlex.join(["python3", "-I", "-B", "-c", _REMOTE_WRITE_KEY_PY, remote_root])
             write_t = max(1, math.ceil(work_deadline - time.monotonic()))
             written, code, retry = _write_writer_key(
                 [provider_cmd, pid, "exec-stdin", vm_id, str(write_t), write_cmd], key, work_deadline,
             )
             if code in QUIET_HTTP_CODES:
+                _remove_remote_key_best_effort()
                 return _quiet_stop(code, retry, "exec_cooldown")
             if not written:
                 return _refuse_start("vm_writer_key_write_failed")
@@ -2384,6 +2469,8 @@ def _run_writer_mode(
         js_doc = _decode_json_object(js_out)
         js_http, js_ra = _http_and_retry(js_doc)
         if js_http in QUIET_HTTP_CODES:
+            if key is not None:
+                _remove_remote_key_best_effort()
             return _quiet_stop(js_http, js_ra, "job_start_cooldown")
         if js_rc is None:
             cd_rc = _cleanup_remote()
@@ -2404,7 +2491,7 @@ def _run_writer_mode(
             clear_run_claim()
             return _emit_run_err("egress_denied" if (isinstance(js_doc, dict) and js_doc.get("egress_denied") is True) else "job_start_denied", 2)
         job_id = _parse_job_id(js_out) if js_rc == 0 else None
-        if job_id is None or (key is not None and key in job_id.encode("ascii")):
+        if job_id is None or (key_matcher is not None and key_matcher.matches(job_id.encode("ascii"))):
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
@@ -2424,8 +2511,10 @@ def _run_writer_mode(
                 deadline=work_deadline,
             )
             w_doc = _decode_json_object(w_out)
-            if key is not None and w_doc and isinstance(w_doc.get("stderr"), str):
-                wait_key_hit |= key in w_doc["stderr"].encode("utf-8")
+            if key_matcher is not None and w_doc:
+                for stream_field in ("stdout", "stderr"):
+                    if isinstance(w_doc.get(stream_field), str):
+                        wait_key_hit |= key_matcher.matches(w_doc[stream_field].encode("utf-8"))
             w_http, w_ra = _http_and_retry(w_doc)
             if w_http in QUIET_HTTP_CODES:
                 # No more provider calls under quiet_stop: the job stays unproven, the claim stays.
@@ -2542,7 +2631,7 @@ def _run_writer_mode(
             if not _claim_releasable():
                 return _emit_run_err("writer_status_unproven", 4, ambiguous=True)
             assert key is not None
-            tree, error = _scan_writer_return(args.writer_stage, f_parsed, report, key, deadline)
+            tree, error = _scan_writer_return(args.writer_stage, f_parsed, report, key, deadline, matcher=key_matcher)
             clear_run_claim()
             if not tree:
                 return _emit_run_err(error, 4)
@@ -2593,6 +2682,8 @@ def _run_writer_mode(
                     pass
         raise
     finally:
+        if key_matcher is not None:
+            key_matcher.close()
         if key is not None:
             vm_keyscan._wipe(key)
 

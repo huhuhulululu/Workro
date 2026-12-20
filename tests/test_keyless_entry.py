@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib.util
 import io
 import json
@@ -266,6 +267,10 @@ if act == "exec-stdin" and CFG.get("exec_json", {{}}).get("run_wrapper_locally")
         sys.exit(proc.returncode)
     assert (root / "writer.key").stat().st_mode & 0o777 == 0o600
     (STATE / "key-mode-ok").touch()
+    es = CFG.get("exec_stdin", {{}})
+    if "doc" in es:
+        sys.stdout.write(json.dumps(es["doc"]) + "\\n")
+        sys.exit(es.get("rc", 0))
     if not CFG.get("drop_key_sentinel"):
         sys.stdout.buffer.write(proc.stdout)
     sys.exit(0)
@@ -378,7 +383,8 @@ if act == "job-start":
             "    json.dump({{'rc': rc, 'pid': os.getpid()}}, fh)\\n"
             "os.replace(tmp, done_path)\\n"
         )
-        run_env = dict(os.environ, TMPDIR=str(vm_tmp), ANTHROPIC_AUTH_TOKEN="inherited-placeholder")
+        run_env = dict(os.environ, TMPDIR=str(vm_tmp))
+        run_env["ANTHROPIC_" + "AUTH_TOKEN"] = "inherited-placeholder"
         proc = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", helper_code, rest[1], str(done_path)],
             stdin=subprocess.DEVNULL,
@@ -436,7 +442,8 @@ if act == "job-wait":
         rc_val = int(done["rc"])
         result = {{"status": "exited", "exit_code": rc_val}}
         if jw.get("synthetic_stderr"):
-            result["stderr"] = bytes(65 + (i * 7) % 26 for i in range(37)).decode()
+            raw = jw["synthetic_stderr"]
+            result["stderr"] = raw if isinstance(raw, str) else bytes(65 + (i * 7) % 26 for i in range(37)).decode()
         sys.stdout.write(json.dumps(result) + "\\n")
         if jw.get("propagate_rc"):
             sys.exit(rc_val if rc_val >= 0 else 128 + (-rc_val))
@@ -4369,6 +4376,174 @@ class WriterWrapperGroupTests(unittest.TestCase):
         bg = int(self.bg_pid.read_text(encoding="utf-8").strip())
         self.assertTrue(self._wait_not_running(bg, 10.0), "writer group must end when its wrapper is killed")
         self.assertIsNone(self._status())
+
+
+class WriterKeyCooldownRemovalTests(unittest.TestCase):
+    """F2/A3: 429 cooldown paths after VM key write issue best-effort key removal before quiet stop."""
+
+    def _run_gateway_429(self, *, stage_name: str, fail_removal: str = ""):
+        from tests.test_vm_adapter import _write_writer_config
+
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            vm_state = root / "vm-state"
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(mode=0o700)
+            tools = root / "tools"
+            tools.mkdir(mode=0o700)
+            cli = tools / "claude"
+            cli.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('fixture version 1')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            cli.chmod(0o700)
+            prefix = hashlib.sha256(cli.read_bytes()).hexdigest()[:16]
+            _write_writer_config(cfg_dir, prefix=prefix)
+
+            p_cfg = _default_provider_cfg()
+            p_cfg["exec_json"] = {"run_wrapper_locally": True}
+            if stage_name == "key_write_429":
+                p_cfg["exec_stdin"] = {
+                    "rc": 3,
+                    "doc": {"status": "error", "http_status": 429, "retry_after": 120},
+                }
+                override_after = "exec-stdin"
+            elif stage_name == "job_start_429":
+                p_cfg["job_start"] = {
+                    "rc": 3,
+                    "doc": {"status": "error", "http_status": 429, "retry_after": 120},
+                }
+                override_after = "job-start"
+            else:
+                raise AssertionError(stage_name)
+
+            if fail_removal == "error":
+                p_cfg["exec_json"]["after_action_override"] = {
+                    "after_action": override_after,
+                    "rc": 5,
+                    "doc": {"status": "error", "error": "removal failed"},
+                }
+            elif fail_removal == "429":
+                p_cfg["exec_json"]["after_action_override"] = {
+                    "after_action": override_after,
+                    "rc": 3,
+                    "doc": {"status": "error", "http_status": 429, "retry_after": 60},
+                }
+
+            provider, _, p_state = _write_fake_provider(root, p_cfg)
+            env = {
+                **_repo_env(root),
+                "PROVIDER_CMD": str(provider),
+                "VM_STATE": str(vm_state),
+                "WORKRO_CONFIG_DIR": str(cfg_dir),
+                "PATH": str(tools) + os.pathsep + os.environ.get("PATH", os.defpath),
+            }
+            rc_acq, doc_acq, err_acq = _run_shim_cli(["acquire", "--vm-writer"], env=env)
+            self.assertEqual(rc_acq, 0, (doc_acq, err_acq))
+            handle = doc_acq["handle"]
+
+            tar_path = _make_tarball(root / "repo.tar", {"app.py": b"print(1)\n"})
+            spec_path = root / "writer.spec.txt"
+            spec_path.write_text("synthetic task\n", encoding="utf-8")
+            stage_parent = root / "workro-vm-writer-stage"
+            stage_parent.mkdir(mode=0o700)
+            stage_dir = stage_parent / "stage"
+            stage_dir.mkdir(mode=0o700)
+            (stage_dir / ".git").mkdir(mode=0o700)
+
+            rc_run, doc_run, err_run = _run_shim_cli(
+                [
+                    "run", handle,
+                    "--tarball", str(tar_path),
+                    "--suite-cmd", "true",
+                    "--timeout", "60",
+                    "--max-turns", "40",
+                    "--vm-writer",
+                    "--writer-spec", str(spec_path),
+                    "--writer-stage", str(stage_dir),
+                ],
+                env=env,
+            )
+            calls = _read_provider_calls(p_state)
+            actions = [c["argv"][1] for c in calls if len(c["argv"]) > 1]
+            cooldowns = _db_query(vm_state, "SELECT http_status, reason FROM cooldown")
+            slots = _db_query(vm_state, "SELECT quiet_stop, quiet_stop_http_status FROM slot")
+            claims = _db_query(vm_state, "SELECT * FROM run_claim")
+            key_left = list((p_state / "vm-tmp").rglob("writer.key")) if (p_state / "vm-tmp").exists() else []
+            key_mode_ok = (p_state / "key-mode-ok").exists()
+
+            # Verify subsequent release stays quiet and makes zero provider calls.
+            calls_before_rel = len(calls)
+            rc_rel, doc_rel, _ = _run_shim_cli(["release", handle], env=env)
+            calls_after_rel = _read_provider_calls(p_state)
+
+            return {
+                "rc_run": rc_run,
+                "doc_run": doc_run,
+                "err_run": err_run,
+                "calls": calls,
+                "actions": actions,
+                "cooldowns": cooldowns,
+                "slots": slots,
+                "claims": claims,
+                "key_left": key_left,
+                "key_mode_ok": key_mode_ok,
+                "rc_rel": rc_rel,
+                "doc_rel": doc_rel,
+                "release_added_calls": len(calls_after_rel) - calls_before_rel,
+            }
+
+    def test_key_write_429_removes_vm_key_before_quiet_stop(self):
+        obs = self._run_gateway_429(stage_name="key_write_429")
+        self.assertTrue(obs["key_mode_ok"])
+        self.assertEqual(obs["rc_run"], 3, (obs["doc_run"], obs["err_run"]))
+        self.assertEqual(obs["doc_run"]["error"], "provider_cooldown_triggered")
+        self.assertEqual(obs["doc_run"]["http_status"], 429)
+        self.assertNotIn("job-start", obs["actions"])
+        self.assertEqual(obs["actions"][-2:], ["exec-stdin", "exec-json"], obs["actions"])
+        self.assertIn("writer.key", obs["calls"][-1]["argv"][-1])
+        self.assertEqual(obs["key_left"], [], "VM key file must be removed before quiet stop")
+        self.assertEqual(obs["cooldowns"], [{"http_status": 429, "reason": "exec_cooldown"}])
+        self.assertEqual(obs["slots"], [{"quiet_stop": 1, "quiet_stop_http_status": 429}])
+        self.assertEqual(obs["claims"], [], "no writer job started before key_write_429")
+        self.assertEqual(obs["release_added_calls"], 0)
+
+    def test_job_start_429_removes_vm_key_before_quiet_stop(self):
+        obs = self._run_gateway_429(stage_name="job_start_429")
+        self.assertTrue(obs["key_mode_ok"])
+        self.assertEqual(obs["rc_run"], 3, (obs["doc_run"], obs["err_run"]))
+        self.assertEqual(obs["doc_run"]["error"], "provider_cooldown_triggered")
+        self.assertEqual(obs["doc_run"]["http_status"], 429)
+        self.assertEqual(obs["actions"][-3:], ["exec-stdin", "job-start", "exec-json"], obs["actions"])
+        self.assertIn("writer.key", obs["calls"][-1]["argv"][-1])
+        self.assertEqual(obs["key_left"], [], "VM key file must be removed before quiet stop")
+        self.assertEqual(obs["cooldowns"], [{"http_status": 429, "reason": "job_start_cooldown"}])
+        self.assertEqual(obs["slots"], [{"quiet_stop": 1, "quiet_stop_http_status": 429}])
+        self.assertEqual(len(obs["claims"]), 1, "job_start_429 keeps claim because job start is unsettled")
+        self.assertEqual(obs["release_added_calls"], 0)
+
+    def test_failed_key_removal_still_ends_in_quiet_stop(self):
+        for stage_name, expected_reason, expected_claims in (
+            ("key_write_429", "exec_cooldown", 0),
+            ("job_start_429", "job_start_cooldown", 1),
+        ):
+            for fail_mode in ("error", "429"):
+                with self.subTest(stage=stage_name, fail_mode=fail_mode):
+                    obs = self._run_gateway_429(stage_name=stage_name, fail_removal=fail_mode)
+                    self.assertTrue(obs["key_mode_ok"])
+                    self.assertEqual(obs["rc_run"], 3, (obs["doc_run"], obs["err_run"]))
+                    self.assertEqual(obs["doc_run"]["error"], "provider_cooldown_triggered")
+                    self.assertEqual(obs["doc_run"]["http_status"], 429)
+                    self.assertEqual(obs["actions"][-1], "exec-json", obs["actions"])
+                    self.assertIn("writer.key", obs["calls"][-1]["argv"][-1])
+                    self.assertEqual(obs["cooldowns"], [{"http_status": 429, "reason": expected_reason}])
+                    self.assertEqual(obs["slots"], [{"quiet_stop": 1, "quiet_stop_http_status": 429}])
+                    self.assertEqual(len(obs["claims"]), expected_claims)
+                    self.assertEqual(obs["release_added_calls"], 0)
 
 
 if __name__ == "__main__":
