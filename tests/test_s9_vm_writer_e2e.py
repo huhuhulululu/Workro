@@ -10,6 +10,8 @@ import io
 import json
 import os
 from pathlib import Path
+import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,7 +36,7 @@ if sys.argv[1:] == ["--version"]:
     sys.exit(0)
 
 exp_file = Path(__file__).parent / "expected_key"
-expected = exp_file.read_bytes() if exp_file.exists() else bytes(65 + (i * 7) % 26 for i in range(37))
+expected = exp_file.read_bytes() if exp_file.exists() else bytes(65 + (i * 7) % 26 for i in range(48))
 args = sys.argv[1:]
 config = Path(os.environ["CLAUDE_CONFIG_DIR"])
 work = Path.cwd()
@@ -81,6 +83,58 @@ elif case == "spec":
     if "stdout_b64" in spec:
         sys.stdout.buffer.write(base64.b64decode(spec["stdout_b64"]))
 '''
+
+
+def _format_dump(data: bytes, *command: str) -> bytes:
+    """Use stdin like the real tools, including their offsets and ASCII gutters."""
+    binary = shutil.which(command[0])
+    if binary:
+        return subprocess.check_output([binary, *command[1:]], input=data, timeout=10,
+                                       env=dict(os.environ, LC_ALL="C"))
+    if command == ("xxd", "-i"):
+        rows = [", ".join(f"0x{byte:02x}" for byte in data[pos:pos + 12])
+                for pos in range(0, len(data), 12)]
+        return ("  " + ",\n  ".join(rows) + "\n").encode("ascii")
+
+    lines = []
+    for offset in range(0, len(data), 16):
+        row = data[offset:offset + 16]
+        if command == ("hexdump", "-C") and offset and row == data[offset - 16:offset]:
+            if lines[-1] != "*":
+                lines.append("*")
+            continue
+        gutter = "".join(chr(byte) if 32 <= byte < 127 else "." for byte in row)
+        if command == ("xxd",):
+            groups = row.hex(" ", -2)
+            lines.append(f"{offset:08x}: {groups:39}  {gutter}")
+        else:
+            groups = row[:8].hex(" ") + "  " + row[8:].hex(" ")
+            lines.append(f"{offset:08x}  {groups:48}  |{gutter}|")
+    if command == ("hexdump", "-C"):
+        lines.append(f"{len(data):08x}")
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def _keyscan_cases(key: bytes):
+    for encoding in ("utf-16-le", "utf-16-be"):
+        for label, chunk in (("suffix", key[1:]), ("prefix", key[:-1]), ("first60", key[:60]),
+                             ("window", key[31:43])):
+            yield f"{encoding}-{label}", chunk.decode("ascii").encode(encoding)
+        for label, encode in (("base64", base64.b64encode), ("hex", binascii.hexlify)):
+            wide = key[17:29].decode("ascii").encode(encoding)
+            yield f"{label}-of-{encoding}", encode(b"!" + wide + b".")
+            yield f"{encoding}-of-{label}", encode(key[11:35]).decode("ascii").encode(encoding)
+    for label, encode in (("base64", base64.b64encode), ("hex", binascii.hexlify)):
+        yield f"{label}-of-reversed", encode(b"!!" + key[3:27][::-1] + b".")
+    yield "xxd", _format_dump(key, "xxd")
+    yield "xxd-i", _format_dump(key, "xxd", "-i")
+    yield "hexdump-C", _format_dump(key, "hexdump", "-C")
+    yield "hexdump-repeated-row", _format_dump(key[64:96], "hexdump", "-C")
+    yield "byte-list", ("[" + ", ".join(f"0x{byte:02x}" for byte in key) + "]").encode("ascii")
+    yield "bytes-literal", b"b'" + b"".join(b"\\x%02x" % byte for byte in key) + b"'"
+    yield "colon", key.hex(":").encode("ascii")
+    for label, separator in (("vertical-tab", b"\v"), ("form-feed", b"\f"), ("path", b"/")):
+        yield label, key[12:24] + separator + key[24:36]
 
 
 class VMWriterEndToEndTests(VMWriterSharedTestBase):
@@ -253,7 +307,7 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 suite = "true"
                 if case == "suite-stderr":
                     suite = ("python3 -c '__import__(\"sys\").stderr.buffer.write("
-                             "bytes(65 + (i * 7) % 26 for i in range(37)) + b\"x\" * 9000)'")
+                             "bytes(65 + (i * 7) % 26 for i in range(48)) + b\"x\" * 9000)'")
                 self.scenario_doc["job_wait"] = {"synthetic_stderr": case == "wait-stderr"}
                 result = self._run(case, suite)
                 self._assert_clean()
@@ -470,7 +524,6 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 self._assert_variant_hit(result, key, forbidden=(payload,))
 
     def test_h1_a3_host_and_in_vm_matchers_agree_on_shared_corpus(self):
-        ke = self._load_keyless_entry()
         key = self._long_key(108)
         hex_full = binascii.hexlify(key)
         hex_30 = binascii.hexlify(key[10:40])
@@ -503,7 +556,60 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             ("neg-short-23-b64", base64.b64encode(b"PQ" + short_23).rstrip(b"="), False),
             ("neg-random-23", rand_23 + b"\n" + base64.encodebytes(rand_23), False),
         ]
+        self._assert_matcher_parity(key, corpus)
 
+    @staticmethod
+    def _scan_key():
+        data = bytes(random.Random(72).choices(b"abcdefghijklmnopqrstuvwxyz0123456789", k=108))
+        # Two identical 16-byte rows exercise hexdump's '*' abbreviation.
+        return data[:80] + data[64:80] + data[96:]
+
+    def test_keyscan_variants_fail_before_push_and_require_rotation(self):
+        key = self._set_custom_key(self._scan_key())
+        self.assertGreaterEqual(len(key), 108)
+        for label, payload in _keyscan_cases(key):
+            with self.subTest(case=label):
+                self.streams = []
+                if label == "path":
+                    path = "src/" + payload.decode("ascii")
+                    result = self._run_spec({"files": {path: ""}}, extra_owned=(path,))
+                else:
+                    result = self._run_spec({"files": {"src/app.py": base64.b64encode(payload).decode("ascii")}})
+                self._assert_variant_hit(result, key, forbidden=(payload,))
+                receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
+                self.assertEqual(receipt["status"], "failed")
+                self.assertFalse(receipt.get("commit"))
+
+    def test_keyscan_host_and_in_vm_matchers_agree_on_variants_and_controls(self):
+        key = self._scan_key()
+        unrelated = random.Random(97).randbytes(108)
+        corpus = [(label, payload, True) for label, payload in _keyscan_cases(key)]
+        wrapped = self._wrap(base64.b64encode(key[18:42]), 16, b" " * 4096).rstrip()
+        corpus.append(("wide-long-gap", wrapped.decode("ascii").encode("utf-16-le"), True))
+        corpus.append(("path-long-gap", key[12:24] + b"/" * 4096 + key[24:36], True))
+        for label, payload in (
+            ("xxd", _format_dump(unrelated[:15] + key[12:36], "xxd")),
+            ("hexdump", _format_dump(unrelated[:15] + key[12:36], "hexdump", "-C")),
+            ("wide-hex", key[12:36].hex().encode("utf-16-be")),
+            ("byte-list", _format_dump(key[12:36], "xxd", "-i")),
+        ):
+            # Put the last 40 bytes in the wrapper's second read.
+            prefix = b"\n".rjust(4096 + 40 - len(payload), b"!")
+            corpus.append((f"split-{label}", prefix + payload, True))
+        corpus.extend([
+            ("unrelated-xxd", _format_dump(unrelated, "xxd"), False),
+            ("unrelated-xxd-i", _format_dump(unrelated, "xxd", "-i"), False),
+            ("unrelated-hexdump", _format_dump(unrelated, "hexdump", "-C"), False),
+            ("unrelated-base64", base64.b64encode(unrelated), False),
+            ("unrelated-utf16", "Unrelated fixture text".encode("utf-16"), False),
+            ("random-23", unrelated[:23], False),
+            ("key-23", key[10:33], False),
+            ("wide-11", key[11:22].decode("ascii").encode("utf-16-le"), False),
+        ])
+        self._assert_matcher_parity(key, corpus)
+
+    def _assert_matcher_parity(self, key, corpus):
+        ke = self._load_keyless_entry()
         with tempfile.TemporaryDirectory(prefix="workro-a3-") as td:
             base = Path(os.path.realpath(td))
             with vm_keyscan._KeyMatcher(key) as host_matcher:
@@ -538,10 +644,13 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                         )
                         self.assertEqual(proc.returncode, 0, (label, proc.stderr))
                         status_doc = json.loads((run_root / "writer.status.json").read_text(encoding="utf-8"))
+                        self.assertIs(status_doc["read_complete"], True)
                         in_vm_verdict = bool(status_doc["key_hit"])
                         self.assertEqual(host_verdict, expected, label)
                         self.assertEqual(stream_verdict, expected, label)
                         self.assertEqual(in_vm_verdict, host_verdict, label)
+                        if expected:
+                            self.assertEqual((run_root / "writer.log").stat().st_size, 0)
 
     def test_h1_a4_negative_controls_108_byte_key_stay_clean(self):
         key = self._set_custom_key(self._long_key(108))
@@ -666,6 +775,12 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             ("len-23-no-nl", b"k" * 23),
             ("len-23-lf", (b"k" * 23) + b"\n"),
             ("len-23-crlf", (b"k" * 23) + b"\r\n"),
+            ("len-47-raw", b"k" * 47),
+            ("len-47-lf", (b"k" * 47) + b"\n"),
+            ("len-47-crlf", (b"k" * 47) + b"\r\n"),
+            ("leading-space", b" " + b"Z" * 23 + b"Y" * 24),
+            ("trailing-space", b"k" * 48 + b" \n"),
+            *((f"embedded-{sep}", b"k" * 24 + bytes([sep]) + b"y" * 24) for sep in b" \t\r\n\v\f\0"),
         ):
             with self.subTest(direct=label):
                 self.key.chmod(0o600)
@@ -673,20 +788,23 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
                 self.key.chmod(0o600)
                 self.assertIsNone(ke._read_writer_key(cfg))
 
-        exact_24 = b"k" * vm_keyscan.MIN_KEY_BYTES
-        self.key.write_bytes(exact_24 + b"\n")
+        exact_48 = b"k" * 48
+        self.key.write_bytes(exact_48 + b"\n")
         self.key.chmod(0o600)
         got = ke._read_writer_key(cfg)
         self.assertIsNotNone(got)
         assert got is not None
-        self.assertEqual(bytes(got), exact_24)
+        self.assertEqual(bytes(got), exact_48)
         vm_keyscan._wipe(got)
 
         # End-to-end: refused before any provider call, lease, or VM creation.
         for label, raw, expected_status in (
             ("size-lt-24", (b"k" * 22) + b"\n", "rejected"),
-            ("len-23-lf", (b"k" * 23) + b"\n", "before_submit_point"),
-            ("len-23-crlf", (b"k" * 23) + b"\r\n", "before_submit_point"),
+            ("len-47-lf", (b"k" * 47) + b"\n", "before_submit_point"),
+            ("len-47-crlf", (b"k" * 47) + b"\r\n", "before_submit_point"),
+            ("len-23-lf", (b"k" * 23) + b"\n", "rejected"),
+            ("len-23-crlf", (b"k" * 23) + b"\r\n", "rejected"),
+            ("leading-space", b" " + b"Z" * 23 + b"Y" * 24, "before_submit_point"),
         ):
             with self.subTest(e2e=label):
                 self.streams = []

@@ -123,7 +123,7 @@ esac
 
 
 def _synthetic_writer_value():
-    return bytes(65 + (i * 7) % 26 for i in range(37))
+    return bytes(65 + (i * 7) % 26 for i in range(48))
 
 
 def _write_writer_config(config_dir: Path, *, prefix="0123456789abcdef") -> Path:
