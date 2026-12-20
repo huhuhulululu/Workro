@@ -1319,6 +1319,19 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self.assertEqual(top_res.status, STATUS_CLEAN)
         self.assertEqual(top_res.file_count, 0)
 
+    def test_link_target_bytes_nested_and_direct(self) -> None:
+        nested = Path(self.scan_root, "inside")
+        nested.mkdir()
+        link = nested / "link"
+        link.symlink_to("missing/" + self.fake_key + "/other")
+        for target in (self.scan_root, link):
+            result = scan_for_key(self.key_file, [target])
+            self.assertEqual((result.status, result.hit_count, result.file_count), (STATUS_HIT, 1, 0))
+            self._assert_no_key_anywhere(result, self.fake_key_bytes)
+        with mock.patch.object(os, "readlink", side_effect=OSError()):
+            for target in (self.scan_root, link):
+                self.assertEqual(scan_for_key(self.key_file, [target]).status, STATUS_ERROR)
+
     # K4: dot and dot-dot spellings through a symlink are not followed.
     def test_k4_symlink_dot_and_dotdot_targets_not_followed(self) -> None:
         self._write_file(

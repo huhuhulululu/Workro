@@ -20,6 +20,7 @@ from unittest.mock import patch
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_remote_dispatch import git_stdio_tuple, ok_runner, write_repo_policy
 from tests.synthetic_shapes import mail_address
+from tests.test_vm_adapter import _write_writer_config
 from workro import cursor_cloud, exec_local, exec_local_support, remote_dispatch, rule_bundle, vm_adapter, vm_writer_cmd
 from workro.dispatch import count_inflight_dispatches
 from workro.ledger import Ledger, LedgerError, validate_event
@@ -35,7 +36,7 @@ PATCH = (
 )
 
 _ENTRY = """#!{python}
-import json, os, sys
+import json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
 row = {{"argv": argv}}
@@ -47,6 +48,12 @@ with open(os.path.join(here, "calls.jsonl"), "a") as fh:
 with open(os.path.join(here, "scenario.json")) as fh:
     scen = json.load(fh)
 resp = scen.get(argv[0], {{}})
+if argv[0] == "run" and "stage_patch" in resp:
+    stage = argv[argv.index("--writer-stage") + 1]
+    subprocess.run(["git", "-C", stage, "apply", "--index", "-"],
+                   input=resp["stage_patch"].encode(), check=True)
+    tree = subprocess.check_output(["git", "-C", stage, "write-tree"], text=True).strip()
+    resp["out"]["stdout"] = json.dumps({{"scanned_tree": tree}})
 sys.stdout.write(json.dumps(resp.get("out", {{}})))
 sys.exit(resp.get("rc", 0))
 """
@@ -55,7 +62,7 @@ sys.exit(resp.get("rc", 0))
 def _default_scenario() -> Dict[str, Any]:
     return {
         "acquire": {"rc": 0, "out": {"status": "leased", "handle": HANDLE}},
-        "run": {"rc": 0, "out": {"status": "exited", "exit_code": 0, "stdout": json.dumps({"patch": PATCH})}},
+        "run": {"rc": 0, "stage_patch": PATCH, "out": {"status": "exited", "exit_code": 0}},
         "release": {"rc": 0, "out": {"status": "released"}},
     }
 
@@ -88,6 +95,7 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
         self.entry.chmod(0o700)
         self.set_scenario(_default_scenario())
         self.write_local_exec()
+        _write_writer_config(self.config_dir)
         self._n = 0
 
     # -- fixtures ---------------------------------------------------------------------------
@@ -599,14 +607,29 @@ class Item8RunArgumentsAndUnchangedPathsTests(VMWriterSharedTestBase):
         self.assert_ok(VM, self.run_lane(VM, self.record(VM), ledger))
         run = next(c for c in self.vm_calls() if c["argv"][0] == "run")
         argv = run["argv"]
-        self.assertEqual(argv[:2], ["run", HANDLE])
-        self.assertEqual([a for a in argv[2:] if a.startswith("--")], ["--tarball", "--suite-cmd", "--timeout"])
-        self.assertEqual(len(argv), 8)
-        self.assertEqual(argv[argv.index("--suite-cmd") + 1], vm_writer_cmd.build_vm_writer_suite_cmd(VERIFY))
-        self.assertTrue(argv[argv.index("--timeout") + 1].isdigit())
+        stage = argv[argv.index("--writer-stage") + 1]
+        self.assertEqual(Path(stage).name, "stage")
+        self.assertFalse(Path(stage).parent.exists())
+        tarball = argv[argv.index("--tarball") + 1]
+        self.assertEqual(Path(tarball).name, "attempt-1.tar.gz")
+        self.assertEqual(argv, ["run", HANDLE, "--task-id", "task-1-a1-f1", "--max-turns", "40", "--tarball", tarball,
+                                "--suite-cmd", vm_writer_cmd.build_vm_writer_suite_cmd(VERIFY),
+                                "--vm-writer", "--writer-spec", str(self.files_under(ledger, "specs")[0]),
+                                "--writer-stage", stage, "--timeout", "600"])
         self.assertTrue(run["tarball_gzip"])
         acquire = next(c for c in self.vm_calls() if c["argv"][0] == "acquire")["argv"]
         self.assertIn("--task-id", acquire)
+        self.assertIn("--vm-writer", acquire)
+
+    def test_old_entry_without_scan_proof_cannot_deliver(self) -> None:
+        for response in ({"patch": PATCH}, {"scanned_tree": "1" * 40}):
+            with self.subTest(response=tuple(response)):
+                self.scenario(run={"rc": 0, "out": {"status": "exited", "exit_code": 0,
+                                                     "stdout": json.dumps(response)}})
+                result = self.run_lane(VM, self.record(VM), self.new_ledger())
+                self.assertEqual((result.status, result.reason), ("failed", "vm_writer_scan_unconfirmed"))
+                self.assertEqual(self.verbs(), ["acquire", "run", "release"])
+                self.assertEqual(self.git(self.bare, "for-each-ref", "refs/heads/workro"), "")
 
     def test_item8_review_and_other_lanes_never_reach_the_vm_writer(self) -> None:
         self.assertFalse(remote_dispatch._uses_vm_free_writer(self.record(VM, node_type="review"), VM))
@@ -922,7 +945,7 @@ class Round3Item6SettlementTests(Round3Base):
         self.assertIsNone(exec_local._check_ledger_dispatch_allowed(ledger, attempt2))
         (self.entry_dir / "calls.jsonl").unlink(missing_ok=True)
         rework_patch = PATCH.replace("-    return 41\n+    return 42\n", "-    return 42\n+    return 43\n")
-        self.scenario(run={"rc": 0, "out": {"status": "exited", "exit_code": 0, "stdout": json.dumps({"patch": rework_patch})}})
+        self.scenario(run={"rc": 0, "stage_patch": rework_patch, "out": {"status": "exited", "exit_code": 0}})
         res2 = self.run_lane(VM, attempt2, ledger)
         self.assertNotEqual(res2.reason, "prior_attempt_pending_submit")
         self.assert_ok(VM, res2)

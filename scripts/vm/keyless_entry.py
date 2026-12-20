@@ -34,8 +34,10 @@ _REPO_SRC = str(Path(__file__).resolve().parents[2] / "src")
 if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
+from workro import vm_keyscan
 from workro.keyallow import _is_strict_command
 from workro.policy import read_config_object
+from workro.vm_writer_cmd import VMWriterConfig, load_vm_writer_config
 from workro.vm_adapter import (
     DEFAULT_ACQUIRE_TIMEOUT_S,
     DENY_HTTP_CODES,
@@ -50,6 +52,7 @@ from workro.vm_adapter import (
     VM_WRITER_TURN_BUDGETS,
     _SAFE_TASK_ID_RE,
     _decode_json_object,
+    _isolated_git_env,
     _kill_process_group,
     _run_proc_capped,
     _validate_run_output,
@@ -324,6 +327,69 @@ _REMOTE_WRITER_SETUP_PY = (
 )
 
 
+_REMOTE_CLAUDE_PROBE_PY = r"""
+import hashlib, json, os, shutil, subprocess, sys
+root, prefix, version = sys.argv[1:]
+path = shutil.which('claude')
+if not path or not os.path.isabs(path):
+    sys.exit(1)
+path = os.path.realpath(path)
+if not os.path.isfile(path) or not os.access(path, os.X_OK):
+    sys.exit(1)
+digest = hashlib.sha256()
+with open(path, 'rb') as binary:
+    pinned = os.fstat(binary.fileno())
+    for chunk in iter(lambda: binary.read(1024 * 1024), b''):
+        digest.update(chunk)
+if not digest.hexdigest().startswith(prefix.lower()):
+    sys.exit(1)
+env = dict(PATH='/usr/local/bin:/usr/bin:/bin', HOME=root + '/home', TMPDIR=root + '/tmp')
+result = subprocess.run([path, '--version'], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+expected = version.encode('utf-8')
+current = os.stat(path)
+if (result.returncode or result.stdout not in (expected, expected + b'\n')
+        or not os.path.samestat(pinned, current) or pinned.st_ctime_ns != current.st_ctime_ns):
+    sys.exit(1)
+print(json.dumps({'verified_claude': path}))
+"""
+
+
+_REMOTE_WRITE_KEY_PY = r"""
+import os, sys
+path = os.path.join(sys.argv[1], 'writer.key')
+line = sys.stdin.buffer.read(1024 * 1024 + 2)
+if len(line) < 2 or not line.endswith(b'\n') or line.count(b'\n') != 1:
+    sys.exit(1)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, 'wb') as stream:
+        os.fchmod(fd, 0o600)
+        stream.write(line)
+        stream.flush()
+        os.fsync(fd)
+    print('WORKRO_KEY_WRITTEN', flush=True)
+except BaseException:
+    os.unlink(path)
+    raise
+"""
+
+
+# This shell runs under env -i. Only the VM job gets the credential. The wrapper
+# removes it from its environment before spawning the watcher or any other child.
+_REMOTE_CLAUDE_START = r"""
+set -eu
+key_file=$1/writer.key
+trap 'rm -f "$key_file"' EXIT
+trap 'exit 125' HUP INT TERM
+IFS= read -r writer_key < "$key_file"
+rm -f "$key_file"
+test -n "$writer_key"
+shift
+ANTHROPIC_API_KEY="$writer_key" exec "$@"
+"""
+
+
 _REMOTE_WRITER_WATCH_PY = (
     # Member of the writer's process group that holds the only read end of a pipe whose write
     # end only the wrapper holds. If the wrapper dies without ending the group (e.g. SIGKILL
@@ -346,7 +412,7 @@ _REMOTE_WRITER_WATCH_PY = (
 
 
 _REMOTE_WRITER_RUN_PY = (
-    "import json, os, signal, subprocess, sys, threading, time\n"
+    "import atexit, json, os, signal, subprocess, sys, tempfile, threading, time\n"
     "root, writer_cmd = sys.argv[1], sys.argv[2]\n"
     + "watch_py = " + repr(_REMOTE_WRITER_WATCH_PY) + "\n"
     + "work = os.path.join(root, 'work')\n"
@@ -354,6 +420,25 @@ _REMOTE_WRITER_RUN_PY = (
     "vm_tmp = os.path.join(root, 'tmp')\n"
     "log_path = os.path.join(root, 'writer.log')\n"
     "status_path = os.path.join(root, 'writer.status.json')\n"
+    "gateway = len(sys.argv) > 3\n"
+    "writer_env = None\n"
+    "writer_input = subprocess.DEVNULL\n"
+    "if gateway:\n"
+    "    def remove_key():\n"
+    "        try: os.unlink(os.path.join(root, 'writer.key'))\n"
+    "        except FileNotFoundError: pass\n"
+    "    atexit.register(remove_key)\n"
+    "    key = os.environb.pop(b'ANTHROPIC_API_KEY')\n"
+    "    writer_input = open(os.path.join(root, 'writer.prompt'), 'rb')\n"
+    "    config_dir = tempfile.mkdtemp(prefix='claude-', dir=root)\n"
+    "    os.chmod(config_dir, 0o700)\n"
+    "    writer_env = dict(PATH='/usr/local/bin:/usr/bin:/bin', HOME=empty_home, TMPDIR=vm_tmp, LANG='C',\n"
+    "                      CLAUDE_CONFIG_DIR=config_dir, ANTHROPIC_BASE_URL=sys.argv[3],\n"
+    "                      ANTHROPIC_API_KEY=os.fsdecode(key))\n"
+    "    command = json.loads(writer_cmd)\n"
+    "else:\n"
+    "    command = ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
+    "               'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', writer_cmd]\n"
     # The exit sentinel (writer.status.json) is the proof that the writer ended: it is written
     # only after the writer exited AND its process group is proven empty (os.killpg(pgid, 0)
     # raises ProcessLookupError). The writer runs in its own process group, so the writer and
@@ -413,9 +498,8 @@ _REMOTE_WRITER_RUN_PY = (
     "else:\n"
     "    try:\n"
     "        proc = subprocess.Popen(\n"
-    "            ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
-    "             'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', writer_cmd],\n"
-    "            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n"
+    "            command, env=writer_env, cwd=work, stdin=writer_input,\n"
+    "            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n"
     "            **_group_kw(pgid),\n"
     "        )\n"
     "        children.append(proc)\n"
@@ -424,14 +508,22 @@ _REMOTE_WRITER_RUN_PY = (
     "    if terminated:\n"
     "        _kill_group()\n"
     "tail = [b'']\n"
+    "key_hit = []\n"
+    "read_complete = []\n"
     "def _read_out():\n"
+    "    overlap = b''\n"
     "    while True:\n"
     "        try:\n"
     "            chunk = proc.stdout.read(4096)\n"
     "        except (OSError, ValueError):\n"
     "            return\n"
     "        if not chunk:\n"
+    "            read_complete.append(True)\n"
     "            return\n"
+    "        if gateway and not key_hit:\n"
+    "            block = overlap + chunk\n"
+    "            if key in block: key_hit.append(True)\n"
+    "            overlap = block[1-len(key):] if len(key) > 1 else b''\n"
     "        tail[0] = (tail[0] + chunk)[-8192:]\n"
     "reader = None\n"
     "if proc is not None:\n"
@@ -447,7 +539,7 @@ _REMOTE_WRITER_RUN_PY = (
     "    reader.join(1.0)\n"
     "fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
     "with os.fdopen(fd, 'wb') as lfh:\n"
-    "    lfh.write(tail[0])\n"
+    "    if not key_hit: lfh.write(tail[0])\n"
     "    if start_err is not None:\n"
     "        lfh.write(('writer start failed: %s\\n' % type(start_err).__name__).encode('ascii'))\n"
     "if group_gone is not True:\n"
@@ -460,6 +552,8 @@ _REMOTE_WRITER_RUN_PY = (
     "    st = {'status': 'killed', 'signal': -rc}\n"
     "else:\n"
     "    st = {'status': 'exited', 'exit_code': rc}\n"
+    "if gateway:\n"
+    "    st.update(key_hit=bool(key_hit), read_complete=bool(read_complete))\n"
     "tmp_status = status_path + '.tmp'\n"
     "sfd = os.open(tmp_status, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
     "with os.fdopen(sfd, 'w', encoding='utf-8') as sfh:\n"
@@ -474,6 +568,9 @@ _REMOTE_WRITER_RUN_PY = (
 _REMOTE_WRITER_FINISH_PY = (
     "import base64, json, os, shutil, signal, subprocess, sys\n"
     "root, suite_cmd, allow_suite = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "gateway = len(sys.argv) > 4\n"
+    "output = []\n"
+    "report = {}\n"
     "work = os.path.join(root, 'work')\n"
     "empty_home = os.path.join(root, 'home')\n"
     "vm_tmp = os.path.join(root, 'tmp')\n"
@@ -486,10 +583,16 @@ _REMOTE_WRITER_FINISH_PY = (
     "            fh.seek(0, os.SEEK_END)\n"
     "            size = fh.tell()\n"
     "            fh.seek(max(0, size - limit))\n"
-    "            return fh.read(limit).decode('utf-8', 'replace')\n"
+    "            data = fh.read(limit)\n"
+    "            return data if gateway else data.decode('utf-8', 'replace')\n"
     "    except OSError:\n"
+    "        if gateway: raise\n"
     "        return ''\n"
     "def write_err(text):\n"
+    "    if gateway:\n"
+    "        data = text if isinstance(text, bytes) else text.encode('utf-8')\n"
+    "        output.append(base64.b64encode(data).decode('ascii'))\n"
+    "        return\n"
     "    if text:\n"
     "        sys.stderr.write(text)\n"
     "        if not text.endswith('\\n'):\n"
@@ -508,6 +611,8 @@ _REMOTE_WRITER_FINISH_PY = (
     "        write_err(writer_tail)\n"
     "        sys.stderr.write('writer status malformed\\n')\n"
     "        return (126, None)\n"
+    "    if gateway:\n"
+    "        report['key_hit'] = wstat.get('key_hit')\n"
     "    if wstat.get('status') == 'killed':\n"
     "        write_err(writer_tail)\n"
     "        sig = wstat.get('signal')\n"
@@ -521,11 +626,14 @@ _REMOTE_WRITER_FINISH_PY = (
     "        sys.stderr.write('writer status malformed\\n')\n"
     "        return (126, None)\n"
     "    status_read.append(True)\n"
+    "    if gateway and (wstat.get('key_hit') is not False or wstat.get('read_complete') is not True):\n"
+    "        return (125, None)\n"
     "    if w_rc != 0:\n"
     "        write_err(writer_tail)\n"
     "        return (w_rc, None)\n"
     "    if allow_suite != '1':\n"
     "        write_err(writer_tail)\n"
+    "        if gateway: report['wait_disagrees'] = True\n"
     "        sys.stderr.write('workro: job-wait failed\\n')\n"
     "        return (126, None)\n"
     "    git_env = {\n"
@@ -550,7 +658,7 @@ _REMOTE_WRITER_FINISH_PY = (
     "        write_err(writer_tail)\n"
     "        write_err(add_res.stderr.decode('utf-8', 'replace'))\n"
     "        return (1, None)\n"
-    "    suite_tail = b''\n"
+    "    suite_tail = bytearray()\n"
     "    with subprocess.Popen(\n"
     "        ['env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=' + empty_home,\n"
     "         'LANG=C', 'TMPDIR=' + vm_tmp, 'PYTHONDONTWRITEBYTECODE=1', 'sh', '-c', suite_cmd],\n"
@@ -560,10 +668,19 @@ _REMOTE_WRITER_FINISH_PY = (
     "            chunk = proc.stdout.read(4096)\n"
     "            if not chunk:\n"
     "                break\n"
-    "            suite_tail = (suite_tail + chunk)[-8192:]\n"
+    "            if gateway:\n"
+    "                # Keep the complete stream within the provider response budget.\n"
+    "                remaining = 256 * 1024 - len(suite_tail)\n"
+    "                suite_tail.extend(chunk[:remaining])\n"
+    "                if len(chunk) > remaining: report['output_overflow'] = True\n"
+    "            else:\n"
+    "                suite_tail = (suite_tail + chunk)[-8192:]\n"
     "        s_rc = proc.wait()\n"
     "    write_err(writer_tail)\n"
-    "    if suite_tail:\n"
+    "    if gateway:\n"
+    "        write_err(bytes(suite_tail))\n"
+    "        if report.get('output_overflow'): return (125, None)\n"
+    "    elif suite_tail:\n"
     "        write_err(suite_tail.decode('utf-8', 'replace'))\n"
     "    if s_rc < 0:\n"
     "        return (None, -s_rc)\n"
@@ -583,15 +700,20 @@ _REMOTE_WRITER_FINISH_PY = (
     "        write_err(diff_res.stderr.decode('utf-8', 'replace'))\n"
     "        return (1, None)\n"
     "    patch_b64 = base64.b64encode(diff_res.stdout).decode('ascii')\n"
-    "    sys.stdout.write(json.dumps({'patch_b64': patch_b64}) + '\\n')\n"
-    "    sys.stdout.flush()\n"
+    "    if gateway:\n"
+    "        report['patch_b64'] = patch_b64\n"
+    "    else:\n"
+    "        print(json.dumps({'patch_b64': patch_b64}), flush=True)\n"
     "    return (0, None)\n"
     "rc, kill_sig = 1, None\n"
     "try:\n"
     "    rc, kill_sig = run()\n"
     "finally:\n"
     "    shutil.rmtree(root, ignore_errors=True)\n"
-    "if status_read and (rc != 0 or kill_sig is not None):\n"
+    "if gateway and status_read:\n"
+    "    report.update(writer_status_read=True, output_b64=output)\n"
+    "    print(json.dumps(report), flush=True)\n"
+    "elif status_read and (rc != 0 or kill_sig is not None):\n"
     "    sys.stdout.write(json.dumps({'writer_status_read': True}) + '\\n')\n"
     "    sys.stdout.flush()\n"
     "if kill_sig is not None:\n"
@@ -609,6 +731,8 @@ _REMOTE_WRITER_CLEANUP_PY = (
     "import json, os, shutil, sys\n"
     "root, tar_path = sys.argv[1], sys.argv[2]\n"
     "if root:\n"
+    "    try: os.unlink(os.path.join(root, 'writer.key'))\n"
+    "    except FileNotFoundError: pass\n"
     "    try:\n"
     # The sentinel name is split so this cleanup command never looks like the finish command.
     "        with open(os.path.join(root, 'writer.status' + '.json'), 'r', encoding='utf-8') as fh:\n"
@@ -1245,7 +1369,7 @@ def _handle_term_signal(signum: int, _frame: Any) -> None:
 def _run_provider(
     argv: Sequence[str], *, deadline: float, cap_s: Optional[float] = None,
     max_stdout_bytes: int = CONTROL_MAX_STDOUT_BYTES, extra_env: Optional[Dict[str, str]] = None,
-    cwd: Optional[str] = None, on_provider_spawn: Optional[Any] = None,
+    cwd: Optional[str] = None, on_provider_spawn: Optional[Any] = None, write_stdin: Optional[Any] = None,
 ) -> Tuple[Optional[int], bytes, Optional[str]]:
     rem = deadline - time.monotonic()
     if rem <= 0:
@@ -1262,7 +1386,7 @@ def _run_provider(
     rc, out, _, fail = _run_proc_capped(
         argv, min(rem, cap_s) if cap_s is not None else rem, child_env, max_stdout_bytes,
         capture_stderr=False, on_spawn=_on_spawn, graceful_kill_s=0.0,
-        cwd=cwd,
+        cwd=cwd, write_stdin=write_stdin,
     )
     return rc, (out or b""), ("provider_timeout" if fail == "outer_timeout" else fail)
 
@@ -1823,14 +1947,143 @@ def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job
     return "error"
 
 
+def _successful_exec(result: Dict[str, Any]) -> bool:
+    return (
+        result["status"] == "exited" and result.get("exit_code") == 0
+        and result.get("http_status") in (None, 200) and result.get("raw_rc") in (None, 0)
+        and not any(result.get(k) for k in ("ambiguous", "truncated", "timed_out", "invalid_utf8",
+                                           "oom_killed", "signal", "error", "egress_denied"))
+    )
+
+
+def _verified_cli(rc: Optional[int], doc: Optional[Dict[str, Any]]) -> Optional[str]:
+    result = _validate_run_output(doc)
+    if rc != 0 or not result or not _successful_exec(result) or result.get("stderr"):
+        return None
+    payload = _decode_json_object((result.get("stdout") or "").encode("utf-8"))
+    if not payload or set(payload) != {"verified_claude"}:
+        return None
+    path = payload["verified_claude"]
+    if (type(path) is str and os.path.isabs(path) and os.path.normpath(path) == path
+            and path != "/" and not _has_control_chars(path)):
+        return path
+    return None
+
+
+def _read_writer_key(cfg: VMWriterConfig) -> Optional[bytearray]:
+    """Open the key exactly once, only after the VM verified its executable."""
+    try:
+        parent = os.stat(os.path.dirname(cfg.key_file), follow_symlinks=False)
+        if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+            return None
+        fd, st = _open_regular_nofollow(cfg.key_file)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            os.close(fd)
+            return None
+        key, _ = vm_keyscan._read_key_fd(fd)  # consumes fd, removes one optional line ending
+    except OSError:
+        return None
+    if key is not None and any(char in key for char in (0, 10, 13)):
+        vm_keyscan._wipe(key)
+        return None
+    return key
+
+
+def _write_writer_key(argv: Sequence[str], key: bytearray, deadline: float) -> Tuple[bool, Optional[int], Optional[int]]:
+    offset = 0
+
+    def write_chunk(fd: int) -> bool:
+        nonlocal offset
+        if offset == len(key):
+            return os.write(fd, b"\n") == 1
+        offset += os.write(fd, memoryview(key)[offset:])
+        return False
+
+    rc, out, _ = _run_provider(argv, deadline=deadline, write_stdin=write_chunk)
+    if rc == 0 and out == b"WORKRO_KEY_WRITTEN\n":
+        return True, None, None
+    http, retry = _http_and_retry(_decode_json_object(out))
+    return False, http, retry
+
+
+def _claude_job(root: str, path: str, cfg: VMWriterConfig, turns: str) -> str:
+    command = [path, "-p", "--model", cfg.model, "--setting-sources", "", "--strict-mcp-config",
+               "--max-turns", turns, "--permission-mode", "acceptEdits", "--no-session-persistence"]
+    return "exec " + shlex.join([
+        "env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "sh", "-c", _REMOTE_CLAUDE_START, "writer", root,
+        "python3", "-I", "-B", "-c", _REMOTE_WRITER_RUN_PY, root, json.dumps(command), cfg.gateway_base_url,
+    ])
+
+
+def _scan_writer_return(
+    stage: str, result: Dict[str, Any], report: Dict[str, Any], key: bytearray, deadline: float,
+) -> Tuple[Optional[str], str]:
+    """Apply the binary diff privately and identify the exact index tree that passed the scan."""
+    failed = "vm_writer_scan_unconfirmed"
+    if report.get("key_hit") is True or key in (result.get("stderr") or "").encode("utf-8"):
+        return None, "vm_writer_key_hit_rotate_key"
+    outputs = report.get("output_b64")
+    if type(outputs) is not list or report.get("key_hit") is not False:
+        return None, failed
+    for encoded in outputs:
+        data = decode_patch_b64(encoded)
+        if data is None:
+            return None, failed
+        if key in data:
+            return None, "vm_writer_key_hit_rotate_key"
+    if report.get("output_overflow"):
+        return None, failed
+    if not _successful_exec(result):
+        return None, "vm_writer_failed"
+    if len(outputs) != 2 or set(report) != {"writer_status_read", "key_hit", "output_b64", "patch_b64"}:
+        return None, failed
+    patch = decode_patch_b64(report["patch_b64"])
+    if not patch:
+        return None, "empty_patch" if patch == b"" else "malformed_patch_output"
+    env = _isolated_git_env(os.path.join(os.path.dirname(stage), "home"))
+    git = ["git", "-C", stage, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]
+    try:
+        applied = subprocess.run(
+            git + ["apply", "--index", "--whitespace=nowarn", "-"], input=patch, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
+        )
+        if applied.returncode:
+            return None, "patch_apply_failed"
+        scan = vm_keyscan.scan_worktree(stage, key)
+        if scan.hit_count:
+            return None, "vm_writer_key_hit_rotate_key"
+        if scan.status != vm_keyscan.STATUS_CLEAN:
+            return None, failed
+        # Refuse an index/worktree discrepancy (for example colliding names on
+        # a case-insensitive filesystem) before binding the scan to this tree.
+        diff = subprocess.run(
+            git + ["diff-files", "--quiet", "--no-ext-diff", "--no-textconv"], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=deadline - time.monotonic(),
+        )
+        if diff.returncode:
+            return None, failed
+        tree = subprocess.run(
+            git + ["write-tree"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic(),
+        )
+        if tree.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}\n", tree.stdout):
+            return tree.stdout.strip().decode("ascii"), ""
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None, failed
+
+
 def _run_writer_mode(
-    *, args: argparse.Namespace, writer_cmd: str, provider_cmd: str,
+    *, args: argparse.Namespace, writer_cmd: Optional[str], provider_cmd: str,
     pid: str, vm_id: str, remote_tar: str, deadline: float, suite_timeout: int,
     clear_run_claim: Any, record_cooldown_and_clear_claim: Any,
 ) -> int:
     run_start = time.monotonic()
     work_deadline = min(deadline, run_start + float(suite_timeout))
     remote_root: Optional[str] = None
+    config: Optional[VMWriterConfig] = getattr(args, "writer_config", None)
+    key: Optional[bytearray] = None
     remote_cleaned = False
     active_job_id: Optional[str] = None
     quiet_stopped = False
@@ -1969,6 +2222,13 @@ def _run_writer_mode(
             duration_ms=_elapsed_ms(),
         )
 
+    def _refuse_start(reason: str) -> int:
+        cleanup_rc = _cleanup_remote()
+        if cleanup_rc is not None:
+            return cleanup_rc
+        clear_run_claim()
+        return _emit_run_err(reason, 2)
+
     def _finish_wait_error(
         err_code: str,
         rc: int,
@@ -2048,9 +2308,11 @@ def _run_writer_mode(
             clear_run_claim()
             return _emit_run_err("exec_provider_error", 4, http_status=s_http, ambiguous=True)
         if s_st == "timeout" or s_parsed.get("timed_out") is True:
-            return _finish_timeout(s_parsed.get("stderr") or "setup timed out\n")
+            return _finish_timeout("setup timed out\n" if config else s_parsed.get("stderr") or "setup timed out\n")
         if s_st != "exited" or s_parsed.get("exit_code") != 0:
             clear_run_claim()
+            if config:
+                return _emit_run_err("vm_writer_setup_failed", 4)
             return _emit_run_result(
                 status=s_st, exit_code=s_parsed.get("exit_code"), signal_val=s_parsed.get("signal"),
                 oom_killed=bool(s_parsed.get("oom_killed", False)),
@@ -2064,15 +2326,55 @@ def _run_writer_mode(
             clear_run_claim()
             return _emit_run_err("malformed_exec_json", 4, ambiguous=True)
         remote_root = setup_payload["root"]
+        if config and not _successful_exec(s_parsed):
+            return _refuse_start("exec_provider_error")
 
         # Phase 2: Start writer command via job-start and wait via job-wait (job-kill on budget expiry).
         rem = work_deadline - time.monotonic()
         if rem <= 0:
             return _finish_timeout("budget exhausted before writer\n")
-        writer_wrapper = (
-            f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_RUN_PY)} "
-            f"{shlex.quote(remote_root)} {shlex.quote(writer_cmd)}"
-        )
+        if config is not None:
+            probe = "exec " + shlex.join([
+                "python3", "-I", "-B", "-c", _REMOTE_CLAUDE_PROBE_PY, remote_root,
+                config.claude_sha256_prefix, config.claude_version,
+            ])
+            probe_rc, probe_out, _ = _run_provider(
+                [provider_cmd, pid, "exec-json", vm_id, str(math.ceil(rem)), probe], deadline=work_deadline,
+            )
+            probe_doc = _decode_json_object(probe_out)
+            code, retry = _http_and_retry(probe_doc)
+            if code in QUIET_HTTP_CODES:
+                return _quiet_stop(code, retry, "exec_cooldown")
+            cli = _verified_cli(probe_rc, probe_doc)
+            if not cli:
+                return _refuse_start("vm_writer_cli_unverified")
+            prompt_rc, prompt_out, _ = _run_provider(
+                [provider_cmd, pid, "push", vm_id, args.writer_spec, remote_root + "/writer.prompt"],
+                deadline=work_deadline, cap_s=PUSH_TIMEOUT_CAP_S,
+            )
+            code, retry = _http_and_retry(_decode_json_object(prompt_out))
+            if code in QUIET_HTTP_CODES:
+                return _quiet_stop(code, retry, "push_cooldown")
+            if prompt_rc != 0:
+                return _refuse_start("writer_prompt_failed")
+            writer_wrapper = _claude_job(remote_root, cli, config, args.max_turns)
+            key = _read_writer_key(config)
+            if key is None:
+                return _refuse_start("vm_writer_key_invalid")
+            write_cmd = "exec " + shlex.join(["python3", "-I", "-B", "-c", _REMOTE_WRITE_KEY_PY, remote_root])
+            write_t = max(1, math.ceil(work_deadline - time.monotonic()))
+            written, code, retry = _write_writer_key(
+                [provider_cmd, pid, "exec-stdin", vm_id, str(write_t), write_cmd], key, work_deadline,
+            )
+            if code in QUIET_HTTP_CODES:
+                return _quiet_stop(code, retry, "exec_cooldown")
+            if not written:
+                return _refuse_start("vm_writer_key_write_failed")
+        else:
+            writer_wrapper = (
+                f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_RUN_PY)} "
+                f"{shlex.quote(remote_root)} {shlex.quote(writer_cmd)}"
+            )
         # From here a writer job may exist until job-wait proves it ended.
         job_unsettled = True
         js_rc, js_out, js_fail = _run_provider(
@@ -2102,7 +2404,7 @@ def _run_writer_mode(
             clear_run_claim()
             return _emit_run_err("egress_denied" if (isinstance(js_doc, dict) and js_doc.get("egress_denied") is True) else "job_start_denied", 2)
         job_id = _parse_job_id(js_out) if js_rc == 0 else None
-        if job_id is None:
+        if job_id is None or (key is not None and key in job_id.encode("ascii")):
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
@@ -2110,6 +2412,7 @@ def _run_writer_mode(
         active_job_id = job_id
 
         wait_rc: Optional[int] = None
+        wait_key_hit = False
         while True:
             rem = work_deadline - time.monotonic()
             if rem <= 0:
@@ -2121,6 +2424,8 @@ def _run_writer_mode(
                 deadline=work_deadline,
             )
             w_doc = _decode_json_object(w_out)
+            if key is not None and w_doc and isinstance(w_doc.get("stderr"), str):
+                wait_key_hit |= key in w_doc["stderr"].encode("utf-8")
             w_http, w_ra = _http_and_retry(w_doc)
             if w_http in QUIET_HTTP_CODES:
                 # No more provider calls under quiet_stop: the job stays unproven, the claim stays.
@@ -2153,11 +2458,16 @@ def _run_writer_mode(
         if rem <= 0:
             return _finish_timeout("budget exhausted before suite\n")
         finish_t = max(1, min(suite_timeout, int(math.ceil(rem))))
-        allow_suite = "1" if wait_rc == 0 else "0"
+        wait_ok = wait_rc == 0
+        if config is not None:
+            wait_ok = wait_ok and bool(_validate_run_output(w_doc)) and _successful_exec(w_doc)
+        allow_suite = "1" if wait_ok and not wait_key_hit else "0"
         finish_cmd = (
             f"exec python3 -I -B -c {shlex.quote(_REMOTE_WRITER_FINISH_PY)} "
             f"{shlex.quote(remote_root)} {shlex.quote(args.suite_cmd)} {allow_suite}"
         )
+        if config is not None:
+            finish_cmd += " gateway"
         f_rc, f_out, f_fail = _run_provider(
             [provider_cmd, pid, "exec-json", vm_id, str(finish_t), finish_cmd],
             deadline=work_deadline, max_stdout_bytes=MAX_OUTPUT_LIMIT,
@@ -2204,7 +2514,7 @@ def _run_writer_mode(
             _release_claim_if_proven()
             return _emit_run_err("exec_provider_error", 4, http_status=f_http, ambiguous=True)
         if f_st == "timeout" or f_parsed.get("timed_out") is True:
-            return _finish_timeout(f_parsed.get("stderr") or "suite timed out\n")
+            return _finish_timeout("suite timed out\n" if config else f_parsed.get("stderr") or "suite timed out\n")
 
         # The finish wrapper reports on stdout that it read the writer's exit sentinel.
         _note_status_read(f_parsed.get("stdout"))
@@ -2215,10 +2525,29 @@ def _run_writer_mode(
             cd_rc = _cleanup_remote()
             if cd_rc is not None:
                 return cd_rc
-        if (f_st == "exited" and f_parsed.get("exit_code") == 126 and allow_suite == "0"
+        if (f_st == "exited" and f_parsed.get("exit_code") == 126 and not wait_ok
                 and (f_parsed.get("stderr") or "").endswith("workro: job-wait failed\n")):
             # job-wait and the exit sentinel disagree: nothing is proven, the claim stays.
             return _emit_run_err("job_wait_failed", 4, raw_rc=wait_rc, ambiguous=True)
+        if config is not None:
+            # A gateway run never forwards VM text or patch data to the adapter.
+            # Keep end proof independent of both the scan verdict and suite status.
+            report = _decode_json_object((f_parsed.get("stdout") or "").encode("utf-8")) or {}
+            status_read = status_read or report.get("writer_status_read") is True
+            if wait_key_hit:
+                disagrees = not wait_ok and report.get("wait_disagrees") is True
+                return _emit_run_err("vm_writer_key_hit_rotate_key", 4, ambiguous=disagrees or not _release_claim_if_proven())
+            if report.get("wait_disagrees") is True or (not wait_ok and "patch_b64" in report):
+                return _emit_run_err("job_wait_failed", 4, raw_rc=wait_rc, ambiguous=True)
+            if not _claim_releasable():
+                return _emit_run_err("writer_status_unproven", 4, ambiguous=True)
+            assert key is not None
+            tree, error = _scan_writer_return(args.writer_stage, f_parsed, report, key, deadline)
+            clear_run_claim()
+            if not tree:
+                return _emit_run_err(error, 4)
+            return _emit_run_result(status="exited", exit_code=0, stdout=json.dumps({"scanned_tree": tree}),
+                                    duration_ms=_elapsed_ms())
         if f_st != "exited" or f_parsed.get("exit_code") != 0:
             if not _release_claim_if_proven():
                 # No exit sentinel was read (e.g. "writer status missing"): the writer may still run.
@@ -2263,6 +2592,9 @@ def _run_writer_mode(
                 except BaseException:
                     pass
         raise
+    finally:
+        if key is not None:
+            vm_keyscan._wipe(key)
 
 
 def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connection, sess_fd: int, sess_path: Path, deadline: float, suite_timeout: int) -> int:
@@ -2344,9 +2676,9 @@ def _cmd_run(args: argparse.Namespace, provider_cmd: str, conn: sqlite3.Connecti
             conn.execute("DELETE FROM run_claim WHERE id = 1 AND claim_token = ?", (run_token,))
             return err_rc
 
-    # 4. Run writer mode (if --writer-cmd provided) or existing isolated tarfile wrapper via exec-json.
+    # 4. Both writer modes use the same job lifecycle and termination proofs.
     writer_cmd = getattr(args, "writer_cmd", None)
-    if writer_cmd is not None:
+    if getattr(args, "vm_writer", False) or writer_cmd is not None:
         return _run_writer_mode(
             args=args, writer_cmd=writer_cmd, provider_cmd=provider_cmd,
             pid=pid, vm_id=vm_id, remote_tar=remote_tar,
@@ -2583,8 +2915,11 @@ def _build_parser() -> _JsonArgumentParser:
     suite.add_argument("--suite-cmd")
     suite.add_argument("--vm-accept", action="store_true")
     p_run.add_argument("--writer-cmd", default=None)
+    p_run.add_argument("--writer-spec")
+    p_run.add_argument("--writer-stage")
     p_run.add_argument("--timeout", required=True)
     for command in (p_acq, p_run):
+        command.add_argument("--vm-writer", action="store_true")
         command.add_argument("--task-id")
         command.add_argument("--max-turns")
     p_rel = sub.add_parser("release", add_help=False)
@@ -2627,6 +2962,12 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
             return None, None, _emit({"status": "denied", "reason": "invalid_vm_image"}, 2)
         return float(acq_t), max_rt, None
     if verb == "run":
+        if parsed.vm_writer:
+            if (parsed.vm_accept or parsed.writer_cmd is not None or not parsed.max_turns
+                    or not parsed.writer_spec or not parsed.writer_stage):
+                return None, None, _emit_run_err("invalid_writer_args", 2)
+        elif parsed.writer_spec is not None or parsed.writer_stage is not None:
+            return None, None, _emit_run_err("invalid_writer_args", 2)
         if not _HANDLE_RE.fullmatch(parsed.handle):
             return None, None, _emit_run_err("invalid_handle", 2)
         suite_t = _parse_int_range(parsed.timeout, -1, MIN_SUITE_TIMEOUT_S, MAX_SUITE_TIMEOUT_S)
@@ -2643,6 +2984,27 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
             return None, None, _emit({"status": "denied", "reason": "invalid_release_args"}, 2)
         return float(del_t), None, None
     return DEFAULT_DELETE_TIMEOUT_S, None, None
+
+
+def _writer_inputs_valid(args: argparse.Namespace, cfg: VMWriterConfig) -> bool:
+    try:
+        key_stat = os.lstat(cfg.key_file)
+        for path in (args.writer_spec, args.tarball):
+            st = os.lstat(path)
+            if (os.path.realpath(path) != path or not stat.S_ISREG(st.st_mode)
+                    or os.path.samestat(st, key_stat) or not st.st_size):
+                return False
+        stage = Path(args.writer_stage)
+        if (stage.name != "stage" or not stage.parent.name.startswith("workro-vm-writer-")
+                or os.path.realpath(stage) != args.writer_stage or not (stage / ".git").is_dir()):
+            return False
+        for directory in (stage, stage.parent):
+            st = directory.lstat()
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                return False
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2689,6 +3051,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     deadline = entry_start + budget_s
     verb = parsed.verb
     err_out = (lambda c: _emit_run_err(c, 2)) if verb == "run" else (lambda c: _emit({"status": "denied", "reason": c}, 2))
+
+    if getattr(parsed, "vm_writer", False):
+        config_dir = os.environ.get("WORKRO_CONFIG_DIR", "")
+        if not os.path.isabs(config_dir):
+            return err_out("vm_writer_config_invalid")
+        try:
+            parsed.writer_config = load_vm_writer_config(Path(config_dir), os.environ.get("PROVIDER_REPO"))
+        except ValueError as exc:
+            return err_out(str(exc))
+        if verb == "run" and not _writer_inputs_valid(parsed, parsed.writer_config):
+            return err_out("invalid_writer_args")
 
     provider_cmd = _validate_provider_cmd(os.environ.get("PROVIDER_CMD"))
     if provider_cmd is None:

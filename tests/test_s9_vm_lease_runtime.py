@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from tests import config_test_dir
 from tests._helpers_remote_dispatch import write_repo_policy
-from tests.test_vm_adapter import _init_test_git_repos
+from tests.test_vm_adapter import _init_test_git_repos, _write_writer_config
 from workro import exec_local, remote_dispatch, rule_bundle, vm_adapter
 from workro.lane_contract import Attempt
 from workro.ledger import Ledger
@@ -45,7 +45,7 @@ _PATCH_TEXT = (
 )
 
 _FAKE_INSTABOX_PROVIDER = r'''
-import json, os, sqlite3, sys
+import base64, json, os, sqlite3, sys
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -81,6 +81,14 @@ elif len(args) >= 2 and args[1] == "create":
 elif len(args) >= 2 and args[1] == "exec-json":
     stdout_file = root / "exec_stdout.txt"
     stdout_text = stdout_file.read_text(encoding="utf-8") if stdout_file.exists() else ""
+    if "verified_claude" in args[-1]:
+        stdout_text = json.dumps({"verified_claude": "/synthetic/claude"})
+    elif "writer.status.json" in args[-1]:
+        patch = json.loads(stdout_text)["patch"].encode()
+        stdout_text = json.dumps({"writer_status_read": True, "key_hit": False, "output_b64": ["", ""],
+                                  "patch_b64": base64.b64encode(patch).decode()})
+    elif "workro-run-" in args[-1]:
+        stdout_text = json.dumps({"root": str(root / "workro-run-fixture")})
     print(json.dumps({
         "v": 1,
         "status": "exited",
@@ -90,6 +98,13 @@ elif len(args) >= 2 and args[1] == "exec-json":
         "error": None,
         "oom_killed": None,
     }))
+elif args[1] == "exec-stdin":
+    assert sys.stdin.buffer.read()
+    print("WORKRO_KEY_WRITTEN")
+elif args[1] == "job-start":
+    print("fixture-job")
+elif args[1] == "job-wait":
+    print(json.dumps({"status": "exited", "exit_code": 0, "job_id": args[3]}))
 elif len(args) >= 2 and args[1] in ("push", "delete"):
     pass
 else:
@@ -139,6 +154,7 @@ class VMLeaseRuntimeTestBase(unittest.TestCase):
 
         self.cfg_dir = root / "cfg"
         self.cfg_dir.mkdir(mode=0o700)
+        _write_writer_config(self.cfg_dir)
         (self.cfg_dir / "config.json").write_text(
             json.dumps({
                 "vm_lease_entry": str(SHIM_PATH),
@@ -356,9 +372,10 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
             )
         self.assertEqual(result.status, "succeeded", result)
         self.assertEqual(len(seen_acquire_args), 1)
-        self.assertEqual(seen_acquire_args[0][-2:], ["--image", "template:base"])
-        self.assertIn("--max-runtime-s", seen_acquire_args[0])
-        self.assertIn("--provider", seen_acquire_args[0])
+        self.assertEqual(seen_acquire_args[0], [
+            "--task-id", "task-img-a1-f1", "--max-turns", "40", "--vm-writer",
+            "--max-runtime-s", "1860", "--provider", "instabox", "--image", "template:base",
+        ])
 
     def test_remote_dispatch_vm_free_writer_3600s_forwards_lease_runtime(self) -> None:
         (self.base / "AGENTS.md").write_text("# Synthetic rules\n", encoding="utf-8")
