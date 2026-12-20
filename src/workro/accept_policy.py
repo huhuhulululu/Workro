@@ -514,6 +514,9 @@ def wait_remote_orca_review_leg(
     clock=None,
     sleep=None,
     leg_deadline_s: float,
+    history: Optional[Ledger] = None,
+    node_id: Optional[str] = None,
+    attempt: Optional[int] = None,
 ) -> tuple[Optional[str], bool]:
     """Bound a remote-a Orca review leg by its per-leg deadline; stop and release on expiry.
 
@@ -528,7 +531,8 @@ def wait_remote_orca_review_leg(
     recorded_env, _ = orca_remote.parse_environment_binding(sub_ev.get("reason"))
     if recorded_env is None or recorded_env != orca_cfg.environment:
         return None, False
-    eff_did = sub_ev.get("sample_ref") if isinstance(sub_ev.get("sample_ref"), str) and sub_ev.get("sample_ref") else did
+    sample_ref = sub_ev.get("sample_ref")
+    eff_did = sample_ref if isinstance(sample_ref, str) and sample_ref else did
     if not orca_remote.is_valid_dispatch_id(eff_did):
         return None, False
     eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
@@ -550,48 +554,67 @@ def wait_remote_orca_review_leg(
     def timed_out(cmd) -> None:
         fail(f"timed out waiting for {eff_did} (state={state or 'unknown'})", shlex.join(cmd))
 
-    def gate_ok() -> bool:
+    def gate_error() -> Optional[str]:
         cur_cfg, cur_err = orca_remote.load_orca_remote_config(config_dir=cfg_dir, check_exec=False)
-        return cur_err is None and cur_cfg is not None and cur_cfg.enabled and cur_cfg.environment == recorded_env
+        if cur_err or cur_cfg is None or not cur_cfg.enabled:
+            return "remote_a_orca_unconfigured"
+        return "orca_environment_changed" if cur_cfg.environment != recorded_env else None
 
-    def bounded_run_ok(cmd, step: str, limit_s: float):
+    def cleanup(verb, spawn):
+        if history is None or node_id is None or attempt is None:
+            return None, "dispatch_not_in_ledger"
+        events = history.read_events()
+        if sub_ev not in events or sub_ev.get("node") != node_id or sub_ev.get("attempt") != attempt:
+            return None, "dispatch_not_in_ledger"
+        if error := gate_error():
+            return None, error
+        return orca_remote.run_worker_cleanup(
+            eff_cfg, events=events, graph=sub_ev.get("graph"), node=node_id, attempt=attempt,
+            fence=sub_ev.get("fence"), dispatch_id=sample_ref, verb=verb, env=env, spawn=spawn,
+        )
+
+    def stop(cmd, child_env):
+        step = f"worker-stop {eff_did}"
+        rl_stop = run_left()
+        if rl_stop <= 0.0:
+            timed_out(cmd)
+            return 1
+        limit_s = min(rl_stop, float(eff_cfg.timeouts.release_s))
         prior = getattr(_call_timeouts, "propagate", False)
         _call_timeouts.propagate = True
         try:
-            return run_ok(cmd, env, step, shlex.join(cmd), timeout=limit_s)
+            result = run_ok(cmd, child_env, step, shlex.join(cmd), timeout=limit_s)
+            return 1 if result is None else 0
         except subprocess.TimeoutExpired:
             rl_after = run_left()
             if rl_after <= 0.0:
                 timed_out(cmd)
-                return None
+                return 1
             fail(f"{step} call timed out with {rl_after:.3g}s of the poll budget left", shlex.join(cmd))
-            return None
+            return 1
         finally:
             _call_timeouts.propagate = prior
 
-    def release_remote_worker() -> bool:
+    def release_remote_worker(reason) -> tuple[Optional[str], bool]:
         rl_rel = run_left()
-        if rl_rel <= 0.0 or not gate_ok():
-            return False
-        release_argv = orca_remote.build_worker_release_argv(eff_cfg, eff_did)
-        rel_p = sh(release_argv, env, timeout=min(rl_rel, float(eff_cfg.timeouts.release_s)))
-        return rel_p.returncode == 0
+        if rl_rel <= 0.0:
+            return reason, False
+
+        def release(argv, child_env):
+            return sh(argv, child_env, timeout=min(rl_rel, float(eff_cfg.timeouts.release_s))).returncode
+
+        rc, error = cleanup("worker-release", release)
+        return error or reason, rc == 0
 
     def stop_for_leg_timeout() -> tuple[Optional[str], bool]:
-        if not gate_ok():
-            return None, False
-        stop_argv = orca_remote._dispatch_verb_argv(eff_cfg, eff_did, "worker-stop", ())
-        rl_stop = run_left()
-        if rl_stop <= 0.0:
-            timed_out(stop_argv)
-            return None, False
-        if bounded_run_ok(stop_argv, f"worker-stop {eff_did}", min(rl_stop, float(eff_cfg.timeouts.release_s))) is None:
-            return None, False
-        return "review_leg_timeout", release_remote_worker()
+        rc, error = cleanup("worker-stop", stop)
+        if rc != 0:
+            return error, False
+        return release_remote_worker("review_leg_timeout")
 
     polls = 0
     while True:
-        if not gate_ok():
+        if gate_error():
             return None, False
         rl = run_left()
         if rl <= 0.0:
@@ -633,7 +656,7 @@ def wait_remote_orca_review_leg(
                     timeout_s=min(run_left(), float(DEFAULT_CMD_TIMEOUT_S)),
                 )
                 if sha_err == "remote_commit_not_found" and not sha:
-                    return "orca_worker_stopped", release_remote_worker()
+                    return release_remote_worker("orca_worker_stopped")
             return None, False
         contradictory_waiting = poll.status == "needs_human" and poll.raw_state in orca_remote._FAILED_STATES
         non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
@@ -868,15 +891,19 @@ class ReviewLegCollection:
 
     def wait_remote(self, poll_s: float, env: dict[str, str], *, run_ok, sh, fail, review_time_left) -> bool:
         """Return whether the remote review leg ended and should be rerouted."""
+        from . import dispatch, remote_dispatch
+
         if self._leg_deadline_s is None or not is_remote_orca_review_submit(self._submit, self._placement):
             return False
         reason, released = wait_remote_orca_review_leg(
             self._cfg_dir, self._submit, self._did, poll_s, self._collect_timeout_s, env,
             run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left, leg_deadline_s=self._leg_deadline_s,
+            history=self._history, node_id=self._nid, attempt=self._attempt,
         )
-        sample_ref = self._submit.get("sample_ref")
-        did = sample_ref if isinstance(sample_ref, str) and sample_ref else self._did
-        return self._record_failure(reason, did, worker_released=released)
+        if reason and reason not in dispatch._REVIEW_DEAD_REASONS:
+            remote_dispatch.record_orca_cleanup_refusal(self._history, self._nid, self._attempt, reason)
+            return False
+        return self._record_failure(reason, self._submit.get("sample_ref"), worker_released=released)
 
     def collect_local(self, orca_cmd: str, did: str, rfile: Path, poll_s: float, env: dict[str, str], *, collect) -> bool:
         """Collect locally and return whether a failed review leg should be rerouted."""

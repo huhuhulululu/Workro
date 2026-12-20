@@ -1046,6 +1046,7 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
 
 
 def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None):
+    """Return a local argv or the recorded remote configuration for bound cleanup."""
     dispatch_id = sub_ev.get("sample_ref")
     if orca_remote.is_orca_submit_event(sub_ev):
         if resolved_placement not in (None, orca_remote.PLACEMENT):
@@ -1059,11 +1060,7 @@ def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None
         if recorded_env is None:
             return None, None, "missing_recorded_orca_environment"
         eff_cfg = dataclasses.replace(orca_cfg, environment=recorded_env)
-        try:
-            argv = orca_remote.build_worker_stop_argv(eff_cfg, dispatch_id)
-        except ValueError:
-            return None, None, "invalid_orca_stop_target"
-        return argv, float(eff_cfg.timeouts.release_s), None
+        return eff_cfg, float(eff_cfg.timeouts.release_s), None
 
     if sub_ev.get("placement") == "local_non_repo" or resolved_placement != "local":
         return None, None, "unsupported_placement"
@@ -1130,12 +1127,12 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
         )
         if sub_ev is None:
             return 1, {"stopped": False, "reason": "no_inflight_submit"}
-        stop_argv, stop_timeout_s, cmd_err = _resolve_stop_worker_cmd(
+        target, stop_timeout_s, cmd_err = _resolve_stop_worker_cmd(
             sub_ev,
             resolved_placement=entry.get("resolved_placement"),
             config_dir=config_dir,
         )
-        if cmd_err is not None or stop_argv is None:
+        if cmd_err is not None or target is None:
             payload = {"stopped": False, "node": node_id, "reason": cmd_err or "unsupported_placement"}
             if cmd_err == "unsupported_placement":
                 placement = entry.get("resolved_placement") or sub_ev.get("placement")
@@ -1144,18 +1141,28 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
             return 1, payload
         dispatch_id = sub_ev["sample_ref"]
         active_runner = workro_dispatch.adapt_command_runner(runner) or workro_dispatch.exec_local.default_runner
-        try:
-            stop_res = workro_dispatch.exec_local._invoke_runner(
-                active_runner,
-                stop_argv,
-                cwd=None,
-                env=workro_dispatch.exec_local._scrubbed_worker_env(),
-                timeout=stop_timeout_s,
+
+        def stop(argv, env):
+            try:
+                result = workro_dispatch.exec_local._invoke_runner(
+                    active_runner, argv, cwd=None, env=env, timeout=stop_timeout_s,
+                )
+            except Exception:
+                return 1
+            doc = workro_dispatch.exec_local._try_parse_json_obj(result.stdout)
+            return 1 if doc is not None and doc.get("ok") is False else result.returncode
+
+        env = workro_dispatch.exec_local._scrubbed_worker_env()
+        if isinstance(target, orca_remote.OrcaRemoteConfig):
+            rc, refusal = orca_remote.run_worker_cleanup(
+                target, events=fresh, graph=task_id, node=node_id, attempt=state["attempt"], fence=state["fence"],
+                dispatch_id=dispatch_id, verb="worker-stop", env=env, spawn=stop,
             )
-        except Exception:
-            return 1, {"stopped": False, "node": node_id, "dispatch_id": dispatch_id, "reason": "worker_stop_failed"}
-        stop_doc = workro_dispatch.exec_local._try_parse_json_obj(stop_res.stdout)
-        if stop_res.returncode != 0 or (stop_doc is not None and stop_doc.get("ok") is False):
+            if refusal:
+                return 1, {"stopped": False, "node": node_id, "reason": refusal}
+        else:
+            rc = stop(target, env)
+        if rc != 0:
             return 1, {"stopped": False, "node": node_id, "dispatch_id": dispatch_id, "reason": "worker_stop_failed"}
         stop_detail = {}
         rel_code, rel_payload = _release_verified_stopped(
