@@ -8,8 +8,11 @@ the network, or starts a subprocess.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -522,10 +525,16 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertEqual((res.hit_count, res.file_count), (1, 2))
         self.assertIsNone(res.error_class)
         clean_dir = os.path.join(self.root, "n3-clean")
-        self._write_file(clean_dir, "a.log", b"k=" + key[:-1] + b"\n")
+        self._write_file(clean_dir, "a.log", b"k=" + key[:MIN_KEY - 1] + b"\n")
         res = scan_for_key(key_path, [clean_dir])
         self.assertEqual((res.status, res.file_count), (STATUS_CLEAN, 1))
         self._assert_no_key_anywhere(res, key)
+        # F1: a 24-byte-or-longer contiguous prefix (31 bytes here) hits.
+        window_dir = os.path.join(self.root, "n3-window-hit")
+        self._write_file(window_dir, "a.log", b"k=" + key[:-1] + b"\n")
+        win_res = scan_for_key(key_path, [window_dir])
+        self.assertEqual((win_res.status, win_res.hit_count), (STATUS_HIT, 1))
+        self._assert_no_key_anywhere(win_res, key)
 
     # N4 (round 2 review): out-of-range counts are refused in the constructor
     # with the module's own error; rendering a valid result never raises.
@@ -1223,9 +1232,9 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
             self.assertEqual(res.hit_count, 1)
             self.assertEqual(res.file_count, 1)
 
-        # Negative control: partial key prefix straddling 1 MiB must stay clean.
+        # Negative control: partial key prefix shorter than 24 bytes straddling 1 MiB stays clean.
         clean_big_dir = os.path.join(self.root, "boundary-clean")
-        partial = self.fake_key_bytes[:-1]
+        partial = self.fake_key_bytes[:MIN_KEY - 1]
         self._write_file(
             clean_big_dir,
             "clean.bin",
@@ -1235,6 +1244,16 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self.assertEqual(clean_res.status, STATUS_CLEAN)
         self.assertEqual(clean_res.hit_count, 0)
         self.assertEqual(clean_res.file_count, 1)
+
+        # F1: a 24-byte prefix straddling 1 MiB hits.
+        window_big_dir = os.path.join(self.root, "boundary-window-hit")
+        self._write_file(
+            window_big_dir,
+            "hit.bin",
+            (b"A" * (CHUNK_SIZE - 4)) + self.fake_key_bytes[:MIN_KEY] + (b"Z" * 128),
+        )
+        window_res = scan_for_key(self.key_file, [window_big_dir])
+        self.assertEqual((window_res.status, window_res.hit_count), (STATUS_HIT, 1))
 
         # Edge case: shortest accepted key split at every offset around 1 MiB.
         min_key = b"Q" * (MIN_KEY - 1) + b"R"
@@ -1514,6 +1533,135 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
             any(self.fake_key in k or self.fake_key in v for k, v in os.environ.items())
         )
         self.assertFalse(hasattr(vm_keyscan, "subprocess"))
+
+
+class TestVmKeyscanVariants(_KeyscanTestBase):
+    """F1/A2: deterministic variant matching over files, names, symlink targets and worktrees."""
+
+    @staticmethod
+    def _variant_key() -> bytes:
+        # 50-byte synthetic fixture whose base64 contains both '+' and '/' at all 3 alignments,
+        # whose hex contains a-f, and which splits cleanly into two >= 24-byte disjoint pieces.
+        return b"synth-f1-fixture-01-~?~?~?-middle-piece-~?~?~?-end"
+
+    def _assert_no_variant_or_hash_rendered(self, res: KeyScanResult, key: bytes, variant: bytes) -> None:
+        self._assert_no_key_anywhere(res, key)
+        forbidden = [
+            variant,
+            hashlib.sha256(key).hexdigest().encode("ascii"),
+            hashlib.sha256(variant).hexdigest().encode("ascii"),
+        ]
+        for text in (repr(res), str(res), ascii(res), audit_record(res)):
+            raw = text.encode("utf-8", "surrogateescape")
+            for item in forbidden:
+                self.assertNotIn(item, raw)
+
+    def test_f1_all_variants_and_alignments_in_files_and_worktree(self) -> None:
+        key = self._variant_key()
+        self.assertEqual(len(key), 50)
+        key_path = self._write_key_file("variant.key", key + b"\n", 0o600)
+
+        cases = []
+        for align in (0, 1, 2):
+            prefix = b"PQ"[:align]
+            suffix = b"Z" if (len(key) + align) % 3 == 0 else b""
+            std_padded = base64.b64encode(prefix + key + suffix)
+            url_padded = base64.urlsafe_b64encode(prefix + key + suffix)
+            self.assertTrue(std_padded.endswith(b"="))
+            self.assertNotEqual(std_padded, url_padded)
+            cases.append((f"b64-std-align{align}-padded", std_padded))
+            cases.append((f"b64-std-align{align}-unpadded", std_padded.rstrip(b"=")))
+            cases.append((f"b64-url-align{align}-padded", url_padded))
+            cases.append((f"b64-url-align{align}-unpadded", url_padded.rstrip(b"=")))
+        hex_lo = binascii.hexlify(key)
+        hex_hi = hex_lo.upper()
+        self.assertNotEqual(hex_lo, hex_hi)
+        cases.extend([
+            ("hex-lower", hex_lo),
+            ("hex-upper", hex_hi),
+            ("reversed", key[::-1]),
+            ("utf16-le", key.decode("utf-8").encode("utf-16-le")),
+            ("utf16-be", key.decode("utf-8").encode("utf-16-be")),
+            ("substring-24", key[7:31]),
+        ])
+
+        for label, payload in cases:
+            with self.subTest(variant=label):
+                case_dir = os.path.join(self.root, f"var-{label}")
+                self._write_file(case_dir, "artifact.bin", b"hdr:" + payload + b":ftr")
+                res = scan_for_key(key_path, [case_dir])
+                self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 1, 1))
+                self._assert_no_variant_or_hash_rendered(res, key, payload)
+                wt_res = vm_keyscan.scan_worktree(case_dir, bytearray(key))
+                self.assertEqual((wt_res.status, wt_res.hit_count, wt_res.file_count), (STATUS_HIT, 1, 1))
+                self._assert_no_variant_or_hash_rendered(wt_res, key, payload)
+
+    def test_f1_split_copy_across_two_files_hits_each_piece(self) -> None:
+        key = self._variant_key()
+        key_path = self._write_key_file("split.key", key + b"\n", 0o600)
+        tree = os.path.join(self.root, "split-two-files")
+        part_a, part_b = key[:25], key[25:]
+        self.assertGreaterEqual(len(part_a), MIN_KEY)
+        self.assertGreaterEqual(len(part_b), MIN_KEY)
+        self._write_file(tree, "part_a.txt", b"a=" + part_a + b"\n")
+        self._write_file(tree, "part_b.txt", b"b=" + part_b + b"\n")
+        res = scan_for_key(key_path, [tree])
+        self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 2, 2))
+        wt = vm_keyscan.scan_worktree(tree, bytearray(key))
+        self.assertEqual((wt.status, wt.hit_count, wt.file_count), (STATUS_HIT, 2, 2))
+
+    def test_f1_negative_unrelated_base64_and_short_substring_stay_clean(self) -> None:
+        key = self._variant_key()
+        key_path = self._write_key_file("neg.key", key + b"\n", 0o600)
+        tree = os.path.join(self.root, "neg-clean")
+        unrelated_b64 = base64.b64encode(b"completely-unrelated-payload-bytes-for-negative-control-1234567890")
+        short_sub = key[4 : 4 + MIN_KEY - 1]
+        self.assertEqual(len(short_sub), MIN_KEY - 1)
+        self._write_file(tree, "unrelated.txt", unrelated_b64 + b"\n" + unrelated_b64.rstrip(b"=") + b"\n")
+        self._write_file(tree, "short.txt", b"prefix:" + short_sub + b":suffix\n")
+        res = scan_for_key(key_path, [tree])
+        self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_CLEAN, 0, 2))
+        wt = vm_keyscan.scan_worktree(tree, bytearray(key))
+        self.assertEqual((wt.status, wt.hit_count, wt.file_count), (STATUS_CLEAN, 0, 2))
+
+    def test_f1_variants_in_filename_and_symlink_target_hit(self) -> None:
+        key = self._variant_key()
+        key_path = self._write_key_file("name-link.key", key + b"\n", 0o600)
+        hex_name = binascii.hexlify(key).decode("ascii")
+        b64_url = base64.urlsafe_b64encode(key).rstrip(b"=").decode("ascii")
+
+        name_tree = os.path.join(self.root, "var-name")
+        self._write_file(name_tree, f"f-{hex_name}.txt", b"clean body\n")
+        name_res = scan_for_key(key_path, [name_tree])
+        self.assertEqual((name_res.status, name_res.hit_count), (STATUS_HIT, 1))
+
+        link_tree = os.path.join(self.root, "var-link")
+        os.makedirs(link_tree)
+        os.symlink("missing/" + b64_url + "/end", os.path.join(link_tree, "ref"))
+        link_res = scan_for_key(key_path, [link_tree])
+        self.assertEqual((link_res.status, link_res.hit_count), (STATUS_HIT, 1))
+
+    def test_f1_variant_straddling_1mib_boundary_and_large_key_sliding_window(self) -> None:
+        key = self._variant_key()
+        key_path = self._write_key_file("boundary-var.key", key + b"\n", 0o600)
+        hex_payload = binascii.hexlify(key)
+        tree = os.path.join(self.root, "var-1mib")
+        # Place hex (100 bytes > len(key)) across the 1 MiB chunk boundary.
+        self._write_file(tree, "big.bin", (b"A" * (CHUNK_SIZE - 50)) + hex_payload + b"B")
+        res = scan_for_key(key_path, [tree])
+        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
+
+        # Large key (> 512 bytes) exercises the anchor-indexed sliding window path.
+        big_key = bytes(65 + ((i * 17 + i // 26) % 26) for i in range(700))
+        big_key_path = self._write_key_file("large-700.key", big_key + b"\n", 0o600)
+        hit_dir = os.path.join(self.root, "large-hit")
+        self._write_file(hit_dir, "piece.bin", b"0123456" + big_key[333:357] + b"789")
+        big_hit = scan_for_key(big_key_path, [hit_dir])
+        self.assertEqual((big_hit.status, big_hit.hit_count), (STATUS_HIT, 1))
+        clean_dir = os.path.join(self.root, "large-clean")
+        self._write_file(clean_dir, "piece.bin", b"0123456" + big_key[333:356] + b"789")
+        big_clean = scan_for_key(big_key_path, [clean_dir])
+        self.assertEqual((big_clean.status, big_clean.hit_count), (STATUS_CLEAN, 0))
 
 
 if __name__ == "__main__":

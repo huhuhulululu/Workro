@@ -30,6 +30,8 @@ but not listing can still be passed through.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Iterable
 import enum
 import json
@@ -646,13 +648,169 @@ def _load_key_bytes(
     return _read_key_fd(fd)
 
 
-def _name_contains_key(name: str, key_bytes: bytearray) -> bool:
-    return key_bytes in os.fsencode(name)
+_WINDOW_BYTES: int = MIN_KEY_BYTES
+_ANCHOR_BYTES: int = _WINDOW_BYTES // 2
+_DIRECT_WINDOW_KEY_LIMIT: int = 512
+
+
+class _KeyMatcher:
+    """Ephemeral deterministic variant matcher over raw byte streams.
+
+    Matches exact bytes, any contiguous 24-byte-or-longer key substring
+    (sliding window), standard and URL-safe base64 at all 3 alignments
+    (padded and unpadded), lowercase and uppercase hex, reversed bytes, and
+    UTF-16LE / UTF-16BE encodings. Holds no persistent state, never prints,
+    logs or hashes the key or any variant, and wipes all pattern buffers on
+    close().
+    """
+
+    __slots__ = ("_patterns", "_max_len", "_large_key", "_large_offsets", "_closed")
+
+    def __init__(self, key_bytes: Union[bytes, bytearray]) -> None:
+        self._patterns: List[bytearray] = []
+        self._max_len: int = 0
+        self._large_key: Optional[bytearray] = None
+        self._large_offsets: List[int] = []
+        self._closed: bool = False
+        if not key_bytes:
+            return
+        try:
+            self._build(key_bytes)
+        except BaseException:
+            self.close()
+            raise
+
+    def _add(self, buf: bytearray) -> None:
+        if not buf:
+            return
+        for existing in self._patterns:
+            if existing == buf:
+                _wipe(buf)
+                return
+        self._patterns.append(buf)
+        if len(buf) > self._max_len:
+            self._max_len = len(buf)
+
+    def _build(self, key_bytes: Union[bytes, bytearray]) -> None:
+        n = len(key_bytes)
+        self._add(bytearray(key_bytes))
+        rev = bytearray(key_bytes)
+        rev.reverse()
+        self._add(rev)
+        try:
+            text = bytes(key_bytes).decode("utf-8")
+            utf8_valid = True
+        except UnicodeDecodeError:
+            text = bytes(key_bytes).decode("latin-1")
+            utf8_valid = False
+        if utf8_valid:
+            self._add(bytearray(text[::-1].encode("utf-8")))
+        hex_lower = bytearray(binascii.hexlify(key_bytes))
+        hex_upper = bytearray(hex_lower.upper())
+        self._add(hex_lower)
+        self._add(hex_upper)
+        self._add(bytearray(text.encode("utf-16-le")))
+        self._add(bytearray(text.encode("utf-16-be")))
+        for align in (0, 1, 2):
+            skip = (8 * align + 5) // 6
+            end = (4 * (n + align)) // 3
+            if end <= skip:
+                continue
+            padded = bytearray(align)
+            padded.extend(key_bytes)
+            try:
+                std_full = bytearray(base64.b64encode(padded))
+                try:
+                    self._add(bytearray(std_full[skip:end]))
+                finally:
+                    _wipe(std_full)
+                url_full = bytearray(base64.urlsafe_b64encode(padded))
+                try:
+                    self._add(bytearray(url_full[skip:end]))
+                finally:
+                    _wipe(url_full)
+            finally:
+                _wipe(padded)
+        if n >= _WINDOW_BYTES:
+            if n <= _DIRECT_WINDOW_KEY_LIMIT:
+                for start in range(n - _WINDOW_BYTES + 1):
+                    self._add(bytearray(key_bytes[start : start + _WINDOW_BYTES]))
+            else:
+                self._large_key = bytearray(key_bytes)
+                offsets = list(range(n - _ANCHOR_BYTES + 1))
+                offsets.sort(key=lambda pos: self._large_key[pos : pos + _ANCHOR_BYTES])
+                self._large_offsets = offsets
+                if _WINDOW_BYTES > self._max_len:
+                    self._max_len = _WINDOW_BYTES
+
+    @property
+    def max_pattern_len(self) -> int:
+        return self._max_len
+
+    def _has_anchor(self, block: bytes) -> bool:
+        key = self._large_key
+        offsets = self._large_offsets
+        if key is None or not offsets:
+            return False
+        lo = 0
+        hi = len(offsets)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            pos = offsets[mid]
+            if key[pos : pos + _ANCHOR_BYTES] < block:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < len(offsets):
+            pos = offsets[lo]
+            return key[pos : pos + _ANCHOR_BYTES] == block
+        return False
+
+    def matches(self, data: Union[bytes, bytearray]) -> bool:
+        if self._closed:
+            raise KeyScanError(ErrorClass.INTERNAL_ERROR)
+        if not data:
+            return False
+        for pattern in self._patterns:
+            if pattern in data:
+                return True
+        if self._large_key is not None and len(data) >= _WINDOW_BYTES:
+            key = self._large_key
+            dlen = len(data)
+            for q in range(0, dlen - _ANCHOR_BYTES + 1, _ANCHOR_BYTES):
+                if self._has_anchor(bytes(data[q : q + _ANCHOR_BYTES])):
+                    p_lo = max(0, q - _ANCHOR_BYTES)
+                    p_hi = min(dlen - _WINDOW_BYTES, q)
+                    for p in range(p_lo, p_hi + 1):
+                        if data[p : p + _WINDOW_BYTES] in key:
+                            return True
+        return False
+
+    def close(self) -> None:
+        self._closed = True
+        for pattern in self._patterns:
+            _wipe(pattern)
+        self._patterns.clear()
+        if self._large_key is not None:
+            _wipe(self._large_key)
+            self._large_key = None
+        self._large_offsets.clear()
+        self._max_len = 0
+
+    def __enter__(self) -> _KeyMatcher:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _name_contains_key(name: str, matcher: _KeyMatcher) -> bool:
+    return matcher.matches(os.fsencode(name))
 
 
 def _scan_regular_file(
     path: str,
-    key_bytes: bytearray,
+    matcher: _KeyMatcher,
     *,
     dir_fd: Optional[int] = None,
     expected: Optional[os.stat_result] = None,
@@ -673,7 +831,7 @@ def _scan_regular_file(
         os.close(fd)
         return STATUS_ERROR
 
-    overlap = len(key_bytes) - 1
+    overlap = max(0, matcher.max_pattern_len - 1)
     found = False
     try:
         with fh:
@@ -690,7 +848,7 @@ def _scan_regular_file(
                 if not chunk:
                     return STATUS_HIT if found else STATUS_CLEAN
                 buf = tail + chunk
-                if not found and key_bytes in buf:
+                if not found and matcher.matches(buf):
                     found = True
                 tail = buf[-overlap:] if overlap > 0 else b""
     except OSError:
@@ -742,17 +900,17 @@ class _Tally:
         return KeyScanResult(status=STATUS_CLEAN, file_count=self.file_count)
 
 
-def _scan_link(parent_fd: int, name: str, name_hit: bool, key_bytes: bytearray, tally: _Tally) -> None:
+def _scan_link(parent_fd: int, name: str, name_hit: bool, matcher: _KeyMatcher, tally: _Tally) -> None:
     try:
         target = os.readlink(os.fsencode(name), dir_fd=parent_fd)
     except (OSError, ValueError):
         tally.error(ErrorClass.WALK_ERROR)
         target = b""
-    if name_hit or key_bytes in target:
+    if name_hit or matcher.matches(target):
         tally.hit()
 
 
-def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally,
+def _walk(root_fd: int, root_has_key: bool, matcher: _KeyMatcher, tally: _Tally,
           *, worktree: bool = False) -> None:
     """Walk the tree under ``root_fd``; takes ownership of ``root_fd``.
 
@@ -784,8 +942,8 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally,
             if worktree and not rel_dir and name == ".git":
                 continue
             rel_path = f"{rel_dir}/{name}" if rel_dir else name
-            name_hit = _name_contains_key(name, key_bytes) or (
-                not dir_has_key and _name_contains_key(rel_path, key_bytes)
+            name_hit = _name_contains_key(name, matcher) or (
+                not dir_has_key and _name_contains_key(rel_path, matcher)
             )
             try:
                 est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -796,7 +954,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally,
                 continue
 
             if stat.S_ISLNK(est.st_mode):
-                _scan_link(dir_fd, name, name_hit, key_bytes, tally)
+                _scan_link(dir_fd, name, name_hit, matcher, tally)
                 continue
 
             if stat.S_ISDIR(est.st_mode):
@@ -807,7 +965,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally,
 
             if stat.S_ISREG(est.st_mode):
                 tally.file_count += 1
-                outcome = _scan_regular_file(name, key_bytes, dir_fd=dir_fd, expected=est)
+                outcome = _scan_regular_file(name, matcher, dir_fd=dir_fd, expected=est)
                 if name_hit or outcome == STATUS_HIT:
                     tally.hit()
                 if outcome == STATUS_ERROR:
@@ -852,7 +1010,7 @@ def _walk(root_fd: int, root_has_key: bool, key_bytes: bytearray, tally: _Tally,
                 pass
 
 
-def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
+def _scan_target(raw_target: str, matcher: _KeyMatcher, tally: _Tally) -> None:
     resolved, resolve_err = _resolve_nofollow(raw_target)
     if resolve_err is not None or resolved is None:
         tally.error(ErrorClass.WALK_ERROR)
@@ -862,12 +1020,12 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         st = resolved.st
         target_base = resolved.name
         base_hit = target_base not in ("", ".", "..") and _name_contains_key(
-            target_base, key_bytes
+            target_base, matcher
         )
 
         if resolved.kind == _KIND_SYMLINK:
             if resolved.fd is not None:
-                _scan_link(resolved.fd, target_base, base_hit, key_bytes, tally)
+                _scan_link(resolved.fd, target_base, base_hit, matcher, tally)
             elif base_hit:
                 tally.hit()
             return
@@ -878,7 +1036,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
             root_fd = resolved.fd
             resolved.fd = None
             if root_fd is not None:
-                _walk(root_fd, base_hit, key_bytes, tally)
+                _walk(root_fd, base_hit, matcher, tally)
             return
 
         if resolved.had_dir_suffix:
@@ -890,7 +1048,7 @@ def _scan_target(raw_target: str, key_bytes: bytearray, tally: _Tally) -> None:
         if stat.S_ISREG(st.st_mode):
             tally.file_count += 1
             outcome = _scan_regular_file(
-                target_base, key_bytes, dir_fd=resolved.fd, expected=st
+                target_base, matcher, dir_fd=resolved.fd, expected=st
             )
             if base_hit or outcome == STATUS_HIT:
                 tally.hit()
@@ -910,6 +1068,8 @@ def scan_worktree(root: str, key_bytes: bytearray) -> KeyScanResult:
     try:
         if not key_bytes:
             return _withheld(_error_result(ErrorClass.KEY_FILE_EMPTY))
+        if len(key_bytes) < MIN_KEY_BYTES:
+            return _withheld(_error_result(ErrorClass.KEY_TOO_SHORT))
         resolved, error = _resolve_nofollow(root)
         if error or resolved is None:
             return _withheld(_error_result(ErrorClass.WALK_ERROR))
@@ -917,7 +1077,8 @@ def scan_worktree(root: str, key_bytes: bytearray) -> KeyScanResult:
             resolved.close()
             return _withheld(_error_result(ErrorClass.WALK_ERROR))
         tally = _Tally()
-        _walk(resolved.fd, False, key_bytes, tally, worktree=True)
+        with _KeyMatcher(key_bytes) as matcher:
+            _walk(resolved.fd, False, matcher, tally, worktree=True)
         return _withhold_if_rendered(tally.result(), key_bytes)
     except Exception:
         return _withheld(_error_result(ErrorClass.INTERNAL_ERROR))
@@ -942,8 +1103,9 @@ def _scan(key_file: PathLikeStr, paths: Iterable[PathLikeStr]) -> KeyScanResult:
             result = _error_result(ErrorClass.INVALID_PATHS)
         else:
             tally = _Tally()
-            for raw_target in target_paths:
-                _scan_target(raw_target, key_bytes, tally)
+            with _KeyMatcher(key_bytes) as matcher:
+                for raw_target in target_paths:
+                    _scan_target(raw_target, matcher, tally)
             result = tally.result()
         return _withhold_if_rendered(result, key_bytes)
     finally:

@@ -1,5 +1,7 @@
 """Exercise the full vm_free writer with a local command provider and a synthetic CLI."""
 
+import base64
+import binascii
 from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 import hashlib
@@ -21,14 +23,15 @@ from workro import vm_adapter
 
 
 _CLI = r'''
-import os, stat, sys
+import base64, json, os, stat, sys
 from pathlib import Path
 
 if sys.argv[1:] == ["--version"]:
     print("fixture version 1")
     sys.exit(0)
 
-expected = bytes(65 + (i * 7) % 26 for i in range(37))
+exp_file = Path(__file__).parent / "expected_key"
+expected = exp_file.read_bytes() if exp_file.exists() else bytes(65 + (i * 7) % 26 for i in range(37))
 args = sys.argv[1:]
 config = Path(os.environ["CLAUDE_CONFIG_DIR"])
 work = Path.cwd()
@@ -60,6 +63,20 @@ elif case in ("stderr", "failed-stderr"):
         sys.exit(7)
 elif case == "failure":
     sys.exit(8)
+elif case == "spec":
+    spec = json.loads((Path(__file__).parent / "payload.json").read_text(encoding="utf-8"))
+    for rel, b64 in spec.get("files", {}).items():
+        target = Path(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(base64.b64decode(b64))
+    for rel, target_str in spec.get("symlinks", {}).items():
+        link = Path(rel)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target_str)
+    if "stderr_b64" in spec:
+        sys.stderr.buffer.write(base64.b64decode(spec["stderr_b64"]))
+    if "stdout_b64" in spec:
+        sys.stdout.buffer.write(base64.b64decode(spec["stdout_b64"]))
 '''
 
 
@@ -93,7 +110,7 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
         }
         self.streams = []
 
-    def _run(self, case="clean", suite="test -f src/app.py"):
+    def _run(self, case="clean", suite="test -f src/app.py", *, extra_owned=()):
         (self.bin / "case").write_text(case)
         self.provider_cfg.write_text(json.dumps(self.scenario_doc))
         real_run = vm_adapter._run_proc_capped
@@ -107,7 +124,8 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
 
         out, err = io.StringIO(), io.StringIO()
         self.ledger = self.new_ledger()
-        rec = dataclasses.replace(self.record(VM), owned_files=("src/app.py", "link", "src/link"))
+        owned = ("src/app.py", "link", "src/link") + tuple(extra_owned)
+        rec = dataclasses.replace(self.record(VM), owned_files=owned)
         with patch.dict(os.environ, self.env), patch.object(tempfile, "tempdir", str(self.scratch)), \
                 redirect_stdout(out), redirect_stderr(err), \
                 patch.object(vm_adapter, "_run_proc_capped", side_effect=capture_entry):
@@ -123,12 +141,16 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             self.assertNotIn("WORKRO_CONFIG_DIR", row["env_keys"])
         return result
 
-    def _assert_clean(self):
+    def _assert_clean(self, *, key_value=None, extra_forbidden=()):
         # The original operator input is the sole permitted occurrence.
-        value = _synthetic_writer_value()
-        leaks = sum(data.count(value) for data in self.streams)
+        value = _synthetic_writer_value() if key_value is None else key_value
+        forbidden = [value, hashlib.sha256(value).hexdigest().encode("ascii")]
+        for item in extra_forbidden:
+            forbidden.append(item)
+            forbidden.append(hashlib.sha256(item).hexdigest().encode("ascii"))
+        leaks = sum(data.count(pat) for data in self.streams for pat in forbidden)
         for path in self.root.rglob("*"):
-            if path == self.key:
+            if path in (self.key, self.bin / "expected_key", self.bin / "payload.json"):
                 continue
             leaks += os.fsencode(path.name).count(value)
             if path.is_symlink():
@@ -252,6 +274,145 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
         self.assertEqual(self.actions[-1], "delete")
         self._assert_no_push()
         self._assert_clean()
+
+    def _set_variant_key(self) -> bytes:
+        # 50-byte synthetic key whose base64 contains '+' and '/' at all 3 alignments,
+        # whose hex contains a-f, and whose two disjoint halves are each >= 24 bytes.
+        key = b"synth-f1-fixture-01-~?~?~?-middle-piece-~?~?~?-end"
+        self.key.chmod(0o600)
+        self.key.write_bytes(key + b"\n")
+        self.key.chmod(0o600)
+        (self.bin / "expected_key").write_bytes(key)
+        return key
+
+    def _run_spec(self, spec: dict, *, suite="test -f src/app.py", extra_owned=()):
+        (self.bin / "payload.json").write_text(json.dumps(spec), encoding="utf-8")
+        return self._run("spec", suite=suite, extra_owned=extra_owned)
+
+    def _assert_variant_hit(self, result, key: bytes, forbidden=()):
+        self._assert_clean(key_value=key, extra_forbidden=forbidden)
+        self.assertEqual(self.actions[-1], "delete")
+        self.assertEqual((result.status, result.reason), ("failed", "vm_writer_key_hit_rotate_key"))
+        receipt = next(e for e in self.ledger.read_events() if e["type"] == "receipt")
+        self.assertIn("rotate_key", receipt["reason"])
+        self._assert_no_push()
+
+    def test_f1_variant_files_discarded_without_push_and_require_rotation(self):
+        key = self._set_variant_key()
+        cases = []
+        for align in (0, 1, 2):
+            prefix = b"PQ"[:align]
+            suffix = b"Z" if (len(key) + align) % 3 == 0 else b""
+            std_padded = base64.b64encode(prefix + key + suffix)
+            url_padded = base64.urlsafe_b64encode(prefix + key + suffix)
+            self.assertTrue(std_padded.endswith(b"="))
+            self.assertNotEqual(std_padded, url_padded)
+            cases.append((f"b64-std-align{align}-padded", std_padded))
+            cases.append((f"b64-std-align{align}-unpadded", std_padded.rstrip(b"=")))
+            cases.append((f"b64-url-align{align}-padded", url_padded))
+            cases.append((f"b64-url-align{align}-unpadded", url_padded.rstrip(b"=")))
+        hex_lo = binascii.hexlify(key)
+        hex_hi = hex_lo.upper()
+        self.assertNotEqual(hex_lo, hex_hi)
+        cases.extend([
+            ("hex-lower", hex_lo),
+            ("hex-upper", hex_hi),
+            ("reversed", key[::-1]),
+            ("utf16-le", key.decode("utf-8").encode("utf-16-le")),
+            ("utf16-be", key.decode("utf-8").encode("utf-16-be")),
+            ("substring-24", key[9:33]),
+        ])
+        for label, payload in cases:
+            with self.subTest(variant=label):
+                self.streams = []
+                body = b"def answer():\n    return 42\n# " + payload + b"\n"
+                result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
+                self._assert_variant_hit(result, key, forbidden=(payload,))
+
+    def test_f1_split_copy_across_two_files_is_caught(self):
+        key = self._set_variant_key()
+        part_a, part_b = key[:25], key[25:]
+        self.assertGreaterEqual(len(part_a), 24)
+        self.assertGreaterEqual(len(part_b), 24)
+        spec = {
+            "files": {
+                "src/part_a.txt": base64.b64encode(b"a=" + part_a + b"\n").decode("ascii"),
+                "src/part_b.txt": base64.b64encode(b"b=" + part_b + b"\n").decode("ascii"),
+            },
+        }
+        result = self._run_spec(spec, extra_owned=("src/part_a.txt", "src/part_b.txt"))
+        self._assert_variant_hit(result, key, forbidden=(part_a, part_b))
+
+    def test_f1_negative_unrelated_base64_and_short_substring_stay_clean(self):
+        key = self._set_variant_key()
+        unrelated_b64 = base64.b64encode(b"unrelated-fixture-text-not-containing-key-material-0123456789")
+        short_sub = key[5:28]
+        self.assertEqual(len(short_sub), 23)
+        body = (
+            b"def answer():\n    return 42\n# "
+            + unrelated_b64 + b"\n# "
+            + unrelated_b64.rstrip(b"=") + b"\n# "
+            + short_sub + b"\n"
+        )
+        result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
+        self._assert_clean(key_value=key)
+        self.assert_ok(VM, result)
+        head = self.git(self.bare, "rev-parse", "refs/heads/workro/task-1")
+        self.assertEqual(self.git(self.bare, "rev-parse", head + "^"), self.base_sha)
+
+    def test_f1_variants_in_filename_symlink_target_and_stderr_are_caught(self):
+        key = self._set_variant_key()
+        hex_lo = binascii.hexlify(key)
+        b64_url = base64.urlsafe_b64encode(key).rstrip(b"=")
+        rev = key[::-1]
+
+        with self.subTest(channel="filename"):
+            self.streams = []
+            rel_name = "src/f-" + hex_lo.decode("ascii") + ".txt"
+            result = self._run_spec(
+                {"files": {rel_name: base64.b64encode(b"clean body\n").decode("ascii")}},
+                extra_owned=(rel_name,),
+            )
+            self._assert_variant_hit(result, key, forbidden=(hex_lo,))
+
+        with self.subTest(channel="symlink-target"):
+            self.streams = []
+            result = self._run_spec({"symlinks": {"src/link": "missing/" + b64_url.decode("ascii") + "/end"}})
+            self._assert_variant_hit(result, key, forbidden=(b64_url,))
+
+        with self.subTest(channel="writer-stderr"):
+            self.streams = []
+            # Write variant early followed by >8192 bytes so in-stream writer scan must catch it too.
+            err_stream = b"x" * 4090 + rev + b"y" * 9000 + b"\n"
+            result = self._run_spec({"stderr_b64": base64.b64encode(err_stream).decode("ascii")})
+            self._assert_variant_hit(result, key, forbidden=(rev,))
+
+        with self.subTest(channel="writer-stdout"):
+            self.streams = []
+            out_stream = b"x" * 100 + hex_lo + b"y" * 9000 + b"\n"
+            result = self._run_spec({"stdout_b64": base64.b64encode(out_stream).decode("ascii")})
+            self._assert_variant_hit(result, key, forbidden=(hex_lo,))
+
+        with self.subTest(channel="suite-stderr"):
+            self.streams = []
+            b64_std_str = base64.b64encode(b"X" + key).rstrip(b"=").decode("ascii")
+            suite = (
+                "python3 -c '__import__(\"sys\").stderr.buffer.write("
+                "__import__(\"base64\").b64encode("
+                "b\"X\" + b\"synth-f1-\" + b\"fixture-01-~?~?~?-middle-piece-~?~?~?-end\""
+                ").rstrip(b\"=\") + b\"\\n\")'"
+            )
+            result = self._run_spec({}, suite=suite)
+            self._assert_variant_hit(result, key, forbidden=(b64_std_str.encode("ascii"),))
+
+        with self.subTest(channel="wait-stderr"):
+            self.streams = []
+            self.scenario_doc["job_wait"] = {"synthetic_stderr": "prefix:" + rev.decode("ascii") + ":suffix"}
+            try:
+                result = self._run_spec({})
+                self._assert_variant_hit(result, key, forbidden=(rev,))
+            finally:
+                self.scenario_doc.pop("job_wait", None)
 
 
 if __name__ == "__main__":
