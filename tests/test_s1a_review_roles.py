@@ -58,9 +58,13 @@ class ReviewRoutingTests(unittest.TestCase):
 
     def test_high_graph_with_only_blind_roles_is_incomplete(self):
         nodes = generate_review_nodes([test_scheduler.make_node("writer", risk="high")])
-        with self.assertRaises(GraphError) as raised:
-            validate_graph([n for n in nodes if n.get("review_role") != "security"])
-        self.assertEqual(raised.exception.code, "incomplete_review_topology")
+        only_blinds = [n for n in nodes if n.get("review_role") != "security"]
+        self.assertTrue(validate_graph(only_blinds))
+        for options in ({"enforce_high_risk_topology": True}, {"require_reviews": True}):
+            with self.subTest(options=options):
+                with self.assertRaises(GraphError) as raised:
+                    validate_graph(only_blinds, **options)
+                self.assertEqual(raised.exception.code, "incomplete_review_topology")
 
     def test_high_risk_review_without_upstream_writer_is_refused(self):
         writer = {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}
@@ -361,7 +365,7 @@ class CrossRoundEnforcementTests(unittest.TestCase):
 
 
 class InfraRetryResumeTests(unittest.TestCase):
-    """R3: retryable infra reject keeps passed review receipts for the same head and refuses if head changed."""
+    """Any writer infra_retry reject clears downstream review lineage and returns work to the writer."""
 
     def _seed_claimed_review_with_report(self, case, wt, tip, node, pair, *, role, fence, labelled=True):
         history = Ledger(case.state)
@@ -385,77 +389,12 @@ class InfraRetryResumeTests(unittest.TestCase):
         Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
         return diff_sha
 
-    def test_three_receipts_then_infra_retry_keeps_blinds_and_dispatches_only_security(self):
+    def _assert_infra_retry_clears_lineage(self, mode):
         case = test_high_risk_gates.LocalCliHighRiskGateTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
         self.addCleanup(case.tearDown)
-        wt, tip, runner, calls = case._ready_writer()
-        # Three receipts: writer (from _ready_writer) + blind_primary + blind_secondary.
-        diff_sha = self._seed_claimed_review_with_report(
-            case, wt, tip, "rev-blind_primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
-        self._seed_claimed_review_with_report(
-            case, wt, tip, "rev-blind_secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
-        history = Ledger(case.state)
-        # Register the pending security node in the graph as well.
-        sec_graph = json.dumps(dict(item_ref="rev-security", kind="review", review_role="security"))
-        history.append_many([
-            dict(type="handover", node="rev-security", node_type="review", repo=case.REPO, risk="high", graph=sec_graph),
-            dict(type="graph_accepted", node="rev-security", writer_node_id="impl-1"),
-        ])
-        # Writer gets a retryable infra reject after its receipt (e.g. infra_red / infra_retry).
-        history.append(dict(
-            type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
-            reason="infra_red", status="infra_retry", attempt=1, fence=1,
-            commit=case.base_sha, sha=tip, timestamp=100.0,
-        ))
-
-        # Scheduler keeps writer and both blind reviews done; only the missing security leg is ready (no rewrite).
-        scheduler = cli._scheduler_for(history.read_events(), history)
-        self.assertEqual([n["id"] for n in scheduler.ready(now=101)], ["rev-security"])
-        excl = scheduler.review_exclusion("rev-security", now=101)
-        self.assertFalse(excl["blocked"], excl)
-        self.assertEqual(excl["excluded"], {"openai", "anthropic", "google"})
-
-        # Local accept before security reports missing_security_review (not missing_reviewer_intake_proof).
-        code, row = case.accept_cli(runner, ["rev-blind_primary", "rev-blind_secondary"])
-        self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_security_review"), row)
-
-        # Resume dispatches only the missing security leg on the same head, then accept succeeds without rewrite.
-        dispatched = []
-        state_path = Path(case.state) / "review-state.json"
-
-        def fake_drive(review, _handover, _spec, on_routed=None):
-            dispatched.append(review)
-            self._seed_claimed_review_with_report(
-                case, wt, tip, review, test_high_risk_gates._XAI, role="security", fence=4, labelled=False)
-            if on_routed:
-                on_routed()
-
-        passed, rejected = accept_policy.review_revision(
-            history, state_path, {}, "rev", (case.REPO, case.base_sha, tip), f"{case.REPO} ({case.base_sha}..{tip})",
-            writer=("impl-1", "high", "openai"), writer_worktree=str(wt), handed_at="2026-12-20T00:00:00Z",
-            data_level="normal", goal="goal", allowed_files=["src/app.py"], verify_commands=["true"],
-            drive=fake_drive, budget=lambda _pl: "60s", expected_diff_sha256=diff_sha,
-        )
-        self.assertEqual(dispatched, ["rev-security"])
-        self.assertEqual(rejected, [])
-        self.assertEqual([node for node, _ in passed], ["rev-blind_primary", "rev-blind_secondary", "rev-security"])
-
-        # Now accept impl-1 with the three reviews (including the original blinds preserved across infra_retry).
-        code, row = case.accept_cli(runner, ["rev-blind_primary", "rev-blind_secondary", "rev-security"])
-        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
-        self.assertEqual(
-            [e["attempt"] for e in history.read_events() if e.get("node") == "impl-1" and e.get("type") == "submit"],
-            [1],
-        )
-
-    def test_infra_retry_after_three_reviews_refuses_when_head_changed(self):
-        case = test_high_risk_gates.LocalCliHighRiskGateTests()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        self.addCleanup(case.tearDown)
-        wt, tip1, runner, calls = case._ready_writer()
+        wt, tip1, runner, _calls = case._ready_writer()
         self._seed_claimed_review_with_report(
             case, wt, tip1, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
         self._seed_claimed_review_with_report(
@@ -463,85 +402,48 @@ class InfraRetryResumeTests(unittest.TestCase):
         self._seed_claimed_review_with_report(
             case, wt, tip1, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
         history = Ledger(case.state)
-        history.append(dict(
+        if mode == "missing_receipt_commit":
+            events = history.read_events()
+            for ev in events:
+                if ev.get("node") == "impl-1" and ev.get("type") == "receipt":
+                    ev.pop("commit", None)
+            Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        reject_ev = dict(
             type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
             reason="infra_red", status="infra_retry", attempt=1, fence=1,
-            commit=case.base_sha, sha=tip1, timestamp=100.0,
-        ))
-        # Advance the worktree HEAD after the infra_retry reject: must refuse with a named reason.
-        tip2 = case.commit_writer(wt, "def answer():\n    return 99\n")
-        self.assertNotEqual(tip1, tip2)
-        case.assert_gate_closed(runner, calls, accept_reason="stale_tip", pr_reason="missing_accept",
-                                review_nodes=["rev-primary", "rev-secondary", "rev-security"])
+            commit=case.base_sha, timestamp=100.0,
+        )
+        if mode == "same_sha":
+            reject_ev["sha"] = tip1
+        elif mode == "different_sha":
+            other_sha = ("a" if tip1[0] != "a" else "b") * 40
+            reject_ev["sha"] = other_sha
+        elif mode == "missing_receipt_commit":
+            reject_ev["sha"] = tip1
+        history.append(reject_ev)
 
-    def test_infra_retry_after_three_reviews_accepts_on_same_head(self):
-        case = test_high_risk_gates.LocalCliHighRiskGateTests()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        self.addCleanup(case.tearDown)
-        wt, tip, runner, _calls = case._ready_writer()
-        self._seed_claimed_review_with_report(
-            case, wt, tip, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
-        self._seed_claimed_review_with_report(
-            case, wt, tip, "rev-secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
-        self._seed_claimed_review_with_report(
-            case, wt, tip, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
-        history = Ledger(case.state)
-        history.append(dict(
-            type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
-            reason="infra_red", status="infra_retry", attempt=1, fence=1,
-            commit=case.base_sha, sha=tip, timestamp=100.0,
-        ))
-        code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
-        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
+        events = history.read_events()
+        scheduler = cli._scheduler_for(events, history)
+        prior = {}
+        lineage = replay_lineage(events, scheduler.review_upstreams, prior_writer_families=prior)
+        self.assertEqual(lineage, {}, mode)
+        self.assertEqual(prior.get("impl-1"), {"openai"}, mode)
+        self.assertEqual([n["id"] for n in scheduler.ready(now=101)], ["impl-1"], mode)
+        st = scheduler._replay_locked()["states"]["impl-1"]
+        self.assertFalse(st["done"], st)
+        self.assertEqual(st["status"], "rejected", st)
+        # Worktree HEAD is still tip1, so refusal proves cleared review lineage (not stale_tip).
+        if mode in ("same_sha", "different_sha", "missing_reject_sha"):
+            code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
+            self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_reviewer_intake_proof"), row)
+
+    def test_infra_retry_same_sha_clears_lineage_back_to_writer(self):
+        self._assert_infra_retry_clears_lineage("same_sha")
 
     def test_infra_retry_different_or_missing_sha_clears_lineage_back_to_writer(self):
         for mode in ("different_sha", "missing_reject_sha", "missing_receipt_commit"):
             with self.subTest(mode=mode):
-                case = test_high_risk_gates.LocalCliHighRiskGateTests()
-                self.addCleanup(case.doCleanups)
-                case.setUp()
-                self.addCleanup(case.tearDown)
-                wt, tip1, runner, _calls = case._ready_writer()
-                self._seed_claimed_review_with_report(
-                    case, wt, tip1, "rev-primary", test_high_risk_gates._ANTHROPIC, role="blind_primary", fence=2)
-                self._seed_claimed_review_with_report(
-                    case, wt, tip1, "rev-secondary", test_high_risk_gates._GOOGLE, role="blind_secondary", fence=3)
-                self._seed_claimed_review_with_report(
-                    case, wt, tip1, "rev-security", test_high_risk_gates._XAI, role="security", fence=4)
-                history = Ledger(case.state)
-                if mode == "missing_receipt_commit":
-                    events = history.read_events()
-                    for ev in events:
-                        if ev.get("node") == "impl-1" and ev.get("type") == "receipt":
-                            ev.pop("commit", None)
-                    Path(history.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
-                reject_ev = dict(
-                    type="reject", node="impl-1", node_type="implement", repo=case.REPO, risk="high",
-                    reason="infra_red", status="infra_retry", attempt=1, fence=1,
-                    commit=case.base_sha, timestamp=100.0,
-                )
-                if mode == "different_sha":
-                    other_sha = ("a" if tip1[0] != "a" else "b") * 40
-                    reject_ev["sha"] = other_sha
-                elif mode == "missing_receipt_commit":
-                    reject_ev["sha"] = tip1
-                history.append(reject_ev)
-
-                events = history.read_events()
-                scheduler = cli._scheduler_for(events, history)
-                prior = {}
-                lineage = replay_lineage(events, scheduler.review_upstreams, prior_writer_families=prior)
-                self.assertEqual(lineage, {}, mode)
-                self.assertEqual(prior.get("impl-1"), {"openai"}, mode)
-                self.assertEqual([n["id"] for n in scheduler.ready(now=101)], ["impl-1"], mode)
-                st = scheduler._replay_locked()["states"]["impl-1"]
-                self.assertFalse(st["done"], st)
-                self.assertEqual(st["status"], "rejected", st)
-                # Worktree HEAD is still tip1, so refusal proves cleared review lineage (not stale_tip).
-                if mode in ("different_sha", "missing_reject_sha"):
-                    code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
-                    self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_reviewer_intake_proof"), row)
+                self._assert_infra_retry_clears_lineage(mode)
 
 
 class RealWriterCrossRoundExclusionTests(unittest.TestCase):
@@ -850,3 +752,215 @@ class ShipReviewTests(unittest.TestCase):
         verdict["verdict"] = "reject"
         path.write_text(json.dumps(verdict), encoding="utf-8")
         self.command.refuse("insufficient_high_risk_reviews", preflight=True)
+
+
+class LegacyHighRiskReplayGateTests(unittest.TestCase):
+    """B3: replayed legacy two-review high-tier ledgers stay refused at local accept, remote accept, open-pr, and ship."""
+
+    @staticmethod
+    def _seed_legacy_split(ledger, *, item_ref, repo, writer_node, review_nodes, base_sha=None):
+        split_dir = Path(ledger.state_dir) / "handover-splits"
+        split_dir.mkdir(parents=True, exist_ok=True)
+        split = [writer_node, *review_nodes]
+        raw = json.dumps(split, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        import hashlib
+        digest = hashlib.sha256(raw).hexdigest()
+        safe = hashlib.sha256(item_ref.encode("utf-8")).hexdigest()
+        (split_dir / f"{safe}.json").write_bytes(raw)
+        persisted = {"item_ref": item_ref, "kind": "implement", "acceptance": ["checks pass"], "data_level": "normal"}
+        if base_sha is not None:
+            persisted["base_sha"] = base_sha
+        ledger.append_many([
+            {
+                "type": "handover", "node": item_ref, "repo": repo, "node_type": "implement",
+                "risk": "high", "timestamp": "2026-12-09T10:00:00Z",
+                "graph": json.dumps(persisted, ensure_ascii=True, separators=(",", ":")),
+                "acceptance": ["checks pass"], "data_level": "normal", "split_sha256": digest,
+            },
+            {"type": "graph_accepted", "node": item_ref, "graph": item_ref},
+        ])
+
+    def _setup_local_legacy_two_review(self, *, labelled):
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        ledger = Ledger(case.state)
+        writer = {
+            "id": "impl-1", "type": "implement", "risk": "high", "owned_files": ["src/app.py"],
+            "source": {"plan_sha256": case.PLAN_SHA, "approval": "legacy-ok"},
+        }
+        reviews = []
+        for idx, role in enumerate(("blind_primary", "blind_secondary"), 1):
+            row = {"id": f"legacy-rev-{idx}", "type": "review", "hard_deps": ["impl-1"]}
+            if labelled:
+                row["review_role"] = role
+            reviews.append(row)
+        self._seed_legacy_split(ledger, item_ref="legacy-split", repo=case.REPO,
+                                writer_node=writer, review_nodes=reviews, base_sha=case.base_sha)
+        code, rows, err = case.invoke("next")
+        self.assertEqual((code, rows[0].get("node")), (0, "impl-1"), (rows, err))
+        code, rows, err = case.route_node("impl-1")
+        self.assertEqual(code, 0, (rows, err))
+        runner, calls = case.make_runner(pr_number=92)
+        wt = case.dispatch_writer(runner)
+        tip = case.commit_writer(wt, "def answer():\n    return 42\n")
+        case.report_writer()
+        diff_1 = case.seed_review(wt, tip, "legacy-rev-1", test_high_risk_gates._ANTHROPIC, labelled=False)
+        diff_2 = case.seed_review(wt, tip, "legacy-rev-2", test_high_risk_gates._XAI, labelled=False)
+        self.assertEqual(diff_1, diff_2)
+        return case, wt, tip, diff_1, runner, calls
+
+    def _setup_remote_legacy_two_review(self, *, labelled):
+        case = test_high_risk_gates.RemoteHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        Path(case.ledger.path).write_text("", encoding="utf-8")
+        writer = {
+            "id": case.NODE, "type": "implement", "risk": "high", "owned_files": ["app.txt"],
+            "source": {"plan_sha256": "a" * 64, "approval": "legacy-ok"},
+        }
+        reviews = []
+        for idx, role in enumerate(("blind_primary", "blind_secondary")):
+            row = {"id": f"review-{idx}", "type": "review", "hard_deps": [case.NODE]}
+            if labelled:
+                row["review_role"] = role
+            reviews.append(row)
+        self._seed_legacy_split(case.ledger, item_ref="legacy-remote", repo=case.REPO,
+                                writer_node=writer, review_nodes=reviews, base_sha=case.info["base"])
+        common = dict(node=case.NODE, node_type="implement", attempt=1, fence=1, repo=case.REPO,
+                      sample_ref="ctx_legacy_writer", family="openai", model="gpt-5.4")
+        case.ledger.append_many([
+            dict(type="claim", node=case.NODE, node_type="implement", attempt=1, fence=1,
+                 status="claimed", timestamp=1.0),
+            dict(type="route", **common, timestamp=1.1),
+            dict(type="submit", status="submitted", state="submitted", sha=case.info["base"],
+                 branch=case.info["branch"], placement="agy_cloud", **common, timestamp=1.2),
+            dict(type="receipt", status="completed", exit_code=0, commit=case.info["tip"], **common, timestamp=1.3),
+        ])
+        reports = Path(case.ledger.state_dir) / "reports"
+        reports.mkdir(parents=True, exist_ok=True)
+        for idx, (model, family) in enumerate((test_accept_remote_guard._ANTHROPIC, test_accept_remote_guard._GOOGLE)):
+            rnode = f"review-{idx}"
+            rel = f"reports/{rnode}.json"
+            (Path(case.ledger.state_dir) / rel).write_text(json.dumps({
+                "repo": case.REPO, "base": case.info["base"], "tip": case.info["tip"],
+                "diff_sha256": case.info["diff_sha"], "verdict": "approve",
+            }), encoding="utf-8")
+            rf = dict(node=rnode, node_type="review", attempt=1, fence=idx + 2, repo=case.REPO,
+                      sample_ref=f"ctx_{rnode}", family=family, model=model)
+            case.ledger.append_many([
+                dict(type="claim", node=rnode, node_type="review", attempt=1, fence=idx + 2,
+                     status="claimed", timestamp=2.0 + idx),
+                dict(type="route", **rf, timestamp=2.1 + idx),
+                dict(type="submit", status="submitted", state="submitted", sha=case.info["base"],
+                     placement="local", **rf, timestamp=2.2 + idx),
+                dict(type="receipt", status="completed", exit_code=0, report_path=rel, **rf, timestamp=2.3 + idx),
+            ])
+        return case
+
+    def test_legacy_two_review_graph_refused_at_local_accept(self):
+        for labelled in (False, True):
+            with self.subTest(labelled=labelled):
+                case, _wt, _tip, _diff, runner, calls = self._setup_local_legacy_two_review(labelled=labelled)
+                expected = "missing_security_review" if labelled else "unlabelled_high_risk_review"
+                case.assert_gate_closed(runner, calls, accept_reason=expected, pr_reason="missing_accept",
+                                        review_nodes=["legacy-rev-1", "legacy-rev-2"])
+
+    def test_legacy_two_review_graph_refused_at_remote_accept(self):
+        for labelled in (False, True):
+            with self.subTest(labelled=labelled):
+                case = self._setup_remote_legacy_two_review(labelled=labelled)
+                expected = "missing_security_review" if labelled else "insufficient_high_risk_reviews"
+                res = case._accept()
+                self.assertEqual((res.accepted, res.reason), (False, expected), res.decision)
+                self.assertEqual(test_high_risk_gates._gate_events(case.ledger, case.NODE)["accept"], [])
+
+    def test_legacy_two_review_graph_refused_at_open_pr_despite_older_writer_accept(self):
+        for labelled in (False, True):
+            with self.subTest(path="local", labelled=labelled):
+                case, _wt, tip, diff_sha, runner, calls = self._setup_local_legacy_two_review(labelled=labelled)
+                ledger = Ledger(case.state)
+                # Older-engine writer accept recorded with only two blind reviews and no security leg.
+                ledger.append({
+                    "type": "accept", "node": "impl-1", "node_type": "implement", "repo": case.REPO,
+                    "risk": "high", "commit": case.base_sha, "sha": tip, "diff_sha256": diff_sha,
+                    "status": "accepted", "exit_code": 0, "attempt": 1, "fence": 1,
+                    "family": "openai", "model": "gpt-5.4", "timestamp": 50.0,
+                })
+                expected = "missing_security_review" if labelled else "insufficient_high_risk_reviews"
+                code, row = case.open_pr_cli(runner)
+                self.assertEqual((code, row["opened"], row["reason"]), (1, False, expected), row)
+                self.assertEqual(test_high_risk_gates._gate_events(ledger, "impl-1")["pr_opened"], [])
+                self.assertFalse(any(c[:3] == ["gh", "pr", "create"] or (c[:1] == ["git"] and "push" in c) for c, _ in calls))
+
+            with self.subTest(path="remote", labelled=labelled):
+                case = self._setup_remote_legacy_two_review(labelled=labelled)
+                ok = accept._remote_decision("ok", base_sha=case.info["base"], tip_sha=case.info["tip"],
+                                             diff_sha256=case.info["diff_sha"], changed_files=1)
+                self.assertIsNotNone(accept.record_remote_accept_decision(
+                    case.ledger, node=case.NODE, repo=case.REPO, attempt=1, fence=1, result=ok, timestamp=50.0))
+                expected = "missing_security_review" if labelled else "insufficient_high_risk_reviews"
+                pr = case._open_pr()
+                self.assertEqual((pr.ok, pr.reason), (False, expected), pr)
+                self.assertEqual(case.gh, [])
+                self.assertEqual(test_high_risk_gates._gate_events(case.ledger, case.NODE)["pr_opened"], [])
+
+    def test_legacy_two_review_graph_refused_at_ship_despite_older_writer_accept(self):
+        for labelled in (False, True):
+            with self.subTest(labelled=labelled):
+                cmd = test_ship.ShipTest()
+                self.addCleanup(cmd.doCleanups)
+                cmd.setUp()
+                cmd.task = cmd.evidence(8, test_ship.HEAD, "high", reviewers=test_ship.REVIEWERS[:2])
+                cmd.task["pr"] = 7
+                history = Ledger(cmd.task["engine_state_dir"])
+                orig = history.read_events()
+                # Replace individual handovers with a single replayed legacy two-review high-tier split.
+                kept = [e for e in orig if e.get("type") not in ("handover", "graph_accepted")]
+                Path(history.path).write_text("", encoding="utf-8")
+                writer = {
+                    "id": "writer", "type": "implement", "risk": "high", "owned_files": ["a.txt"],
+                    "source": {"plan_sha256": "a" * 64, "approval": "legacy-ok"},
+                }
+                reviews = []
+                for role, family, _ in test_ship.REVIEWERS[:2]:
+                    row = {"id": f"review-{family}", "type": "review", "hard_deps": ["writer"]}
+                    if labelled:
+                        row["review_role"] = role
+                    reviews.append(row)
+                self._seed_legacy_split(history, item_ref="legacy-ship-split", repo=test_ship.REPO,
+                                        writer_node=writer, review_nodes=reviews, base_sha=test_ship.BASE)
+                history.append_many(kept)
+                expected = "missing_security_review" if labelled else "review_proof_mismatch"
+                cmd.refuse(expected, preflight=True)
+
+    def test_separately_planned_two_review_high_tier_graph_refused_at_accept(self):
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        wt, tip, runner, calls = case._ready_writer()
+        for rev_id, role, reviewer in (
+            ("rev-primary", "blind_primary", test_high_risk_gates._ANTHROPIC),
+            ("rev-secondary", "blind_secondary", test_high_risk_gates._XAI),
+        ):
+            ho_path = case.root / f"handover-{rev_id}.json"
+            ho_path.write_text(json.dumps({
+                "item_ref": rev_id, "repo": case.REPO, "acceptance": ["review passes"], "data_level": "normal",
+                "handed_at": "2026-12-09T10:01:00Z", "kind": "review", "review_role": role,
+                "writer_node": {
+                    "id": "impl-1", "type": "implement", "risk": "high",
+                    "actual_family": "openai", "mainline": "impl-1",
+                },
+            }), encoding="utf-8")
+            code, rows, err = case.invoke("intake-handover", str(ho_path))
+            self.assertEqual(code, 0, (rev_id, rows, err))
+            code, rows, err = case.invoke("plan", rev_id)
+            self.assertEqual(code, 0, (rev_id, rows, err))
+            case.seed_review(wt, tip, rev_id, reviewer, role=role, labelled=False)
+
+        case.assert_gate_closed(runner, calls, accept_reason="missing_security_review", pr_reason="missing_accept",
+                                review_nodes=["rev-primary", "rev-secondary"])
+        case.assert_gate_closed(runner, calls, accept_reason="missing_security_review", pr_reason="missing_accept")

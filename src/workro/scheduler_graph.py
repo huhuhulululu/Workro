@@ -591,15 +591,6 @@ def _route_is_last_resort(ev):
     val = plan["last_resort"]
     return True if type(val) is not bool else val
 
-_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-
-
-def _normalize_git_sha(val):
-    if isinstance(val, str) and _GIT_SHA_RE.match(val.strip()):
-        return val.strip().lower()
-    return None
-
-
 def _attempt_produced_output(state, receipt=None):
     return bool(
         receipt is not None
@@ -608,19 +599,6 @@ def _attempt_produced_output(state, receipt=None):
         or state.get("submit")
         or state.get("unknown")
     )
-
-
-def _is_retryable_infra_reject(ev):
-    return ev.get("type") == "reject" and ev.get("status") == "infra_retry"
-
-
-def _infra_retry_keeps_head(ev, receipt):
-    """Keep review receipts across infra_retry only when reject.sha and receipt.commit both exist and match."""
-    if not _is_retryable_infra_reject(ev) or not isinstance(receipt, dict):
-        return False
-    rec_head = _normalize_git_sha(receipt.get("commit"))
-    ev_head = _normalize_git_sha(ev.get("sha"))
-    return rec_head is not None and ev_head is not None and ev_head == rec_head
 
 
 def _is_non_output_receipt(ev):
@@ -763,8 +741,6 @@ def replay_lineage(events, upstreams=None, *, prior_writer_families=None):
                     _retire_writer(nid, state, ev=ev, clear_reviews=False)
             continue
         if kind in ("release", "reject"):
-            if _infra_retry_keeps_head(ev, state.get("receipt")):
-                continue
             live.pop(nid, None)
             _remember_superseded(nid, state, ev=ev)
             rework = kind == "reject" and ev.get("reason") == "review_rework"
@@ -846,7 +822,7 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False,
             merge_targets.update(anc for anc in ancestors.get(n["id"], ()) if anc in reviews_by_impl)
     for impl_id, rev_nodes in reviews_by_impl.items():
         risk = by_id[impl_id].get("risk", "normal")
-        if risk == "high" and (enforce_high_risk_topology or require_reviews or rev_nodes or impl_id in merge_targets):
+        if risk == "high" and (enforce_high_risk_topology or require_reviews):
             if any("risk" in review and review["risk"] != "high" for review in rev_nodes):
                 _graph_fail("high-risk review cannot downgrade risk", "review_risk_downgrade")
             if sorted(str(r.get("review_role")) for r in rev_nodes) != sorted(HIGH_RISK_REVIEW_ROLES):

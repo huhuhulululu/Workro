@@ -309,6 +309,97 @@ class LocalCliHighRiskGateTests(_HighRiskCliCase):
         self.assert_gate_closed(runner, calls, accept_reason="duplicate_high_risk_review_role", pr_reason="missing_accept",
                                 review_nodes=["rev-primary", "rev-duplicate", "rev-security"])
 
+    def test_security_revocation_recheck_rejects_writer_and_blocks_open_pr(self):
+        wt, tip, runner, calls = self._ready_writer()
+        diff_sha = self.seed_review(wt, tip, "rev-primary", _ANTHROPIC)
+        self.seed_review(wt, tip, "rev-secondary", _XAI, role="blind_secondary")
+        ledger = Ledger(self.state)
+        ledger.append(dict(type="claim", node="rev-security", node_type="review", attempt=1, fence=1,
+                           status="claimed", timestamp=10.0))
+        self.seed_review(wt, tip, "rev-security", _GOOGLE, role="security")
+        events = ledger.read_events()
+        for ev in events:
+            if ev.get("node") == "rev-security" and ev.get("type") == "submit":
+                ev.update(state="submitted", placement="local", graph="rev-security", feature="rev-security",
+                          sha=self.base_sha, agent="agy", effort="high", account="acct-g1", timestamp=10.1)
+            elif ev.get("node") == "rev-security" and ev.get("type") == "receipt":
+                ev.update(state="completed", placement="local", graph="rev-security", feature="rev-security",
+                          sha=self.base_sha, agent="agy", effort="high", account="acct-g1", timestamp=10.2)
+        Path(ledger.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+        code, row = self.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
+
+        reject_verdict = Path(self.state) / "security-reject.json"
+        reject_verdict.write_text(json.dumps({
+            "repo": self.REPO, "base": self.base_sha, "tip": tip,
+            "diff_sha256": diff_sha, "verdict": "reject: security finding",
+        }), encoding="utf-8")
+        code, rows, err = self.invoke("accept", "rev-security", "--verdict-file", str(reject_verdict), runner=runner)
+        self.assertEqual((code, rows[0]["accepted"], rows[0]["reason"]), (1, False, "review_verdict_rejected"), (rows, err))
+        self.assertTrue(any(
+            e.get("type") == "reject" and e.get("node") == "rev-security" and e.get("reason") == "review_verdict_rejected"
+            for e in ledger.read_events()
+        ))
+
+        code, row = self.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
+        self.assertEqual((code, row["accepted"]), (1, False), row)
+        self.assertEqual(row["event_type"], "reject", row)
+        writer_decisions = [
+            e for e in ledger.read_events()
+            if e.get("node") == "impl-1" and e.get("type") in ("accept", "reject") and e.get("node_type") != "review"
+        ]
+        self.assertEqual(writer_decisions[-1]["type"], "reject", writer_decisions)
+
+        code, row = self.open_pr_cli(runner)
+        self.assertEqual((code, row["opened"], row["reason"]), (1, False, "missing_accept"), row)
+        self.assertEqual(_gate_events(ledger, "impl-1")["pr_opened"], [])
+        self.assertFalse(any(c[:3] == ["gh", "pr", "create"] or (c[:1] == ["git"] and "push" in c) for c, _ in calls))
+
+    def test_missing_security_recheck_after_writer_accept_records_reject_and_blocks_open_pr(self):
+        wt, tip, runner, calls = self._ready_writer()
+        diff_sha = self.seed_review(wt, tip, "rev-primary", _ANTHROPIC)
+        self.seed_review(wt, tip, "rev-secondary", _XAI, role="blind_secondary")
+        ledger = Ledger(self.state)
+        ledger.append(dict(type="claim", node="rev-security", node_type="review", attempt=1, fence=1,
+                           status="claimed", timestamp=10.0))
+        self.seed_review(wt, tip, "rev-security", _GOOGLE, role="security")
+        events = ledger.read_events()
+        for ev in events:
+            if ev.get("node") == "rev-security" and ev.get("type") == "submit":
+                ev.update(state="submitted", placement="local", graph="rev-security", feature="rev-security",
+                          sha=self.base_sha, agent="agy", effort="high", account="acct-g1", timestamp=10.1)
+            elif ev.get("node") == "rev-security" and ev.get("type") == "receipt":
+                ev.update(state="completed", placement="local", graph="rev-security", feature="rev-security",
+                          sha=self.base_sha, agent="agy", effort="high", account="acct-g1", timestamp=10.2)
+        Path(ledger.path).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+        code, row = self.accept_cli(runner, ["rev-primary", "rev-secondary", "rev-security"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
+
+        reject_verdict = Path(self.state) / "security-reject-two.json"
+        reject_verdict.write_text(json.dumps({
+            "repo": self.REPO, "base": self.base_sha, "tip": tip,
+            "diff_sha256": diff_sha, "verdict": "reject: security finding",
+        }), encoding="utf-8")
+        code, rows, err = self.invoke("accept", "rev-security", "--verdict-file", str(reject_verdict), runner=runner)
+        self.assertEqual((code, rows[0]["accepted"], rows[0]["reason"]), (1, False, "review_verdict_rejected"), (rows, err))
+
+        code, row = self.accept_cli(runner, ["rev-primary", "rev-secondary"])
+        self.assertEqual((code, row["accepted"], row["reason"], row["event_type"]),
+                         (1, False, "missing_security_review", "reject"), row)
+        writer_decisions = [
+            e for e in ledger.read_events()
+            if e.get("node") == "impl-1" and e.get("type") in ("accept", "reject") and e.get("node_type") != "review"
+        ]
+        self.assertEqual((writer_decisions[-1]["type"], writer_decisions[-1]["reason"]),
+                         ("reject", "missing_security_review"), writer_decisions)
+
+        code, row = self.open_pr_cli(runner)
+        self.assertEqual((code, row["opened"], row["reason"]), (1, False, "missing_accept"), row)
+        self.assertEqual(_gate_events(ledger, "impl-1")["pr_opened"], [])
+        self.assertFalse(any(c[:3] == ["gh", "pr", "create"] or (c[:1] == ["git"] and "push" in c) for c, _ in calls))
+
 
 class BoundaryFloorHighRiskTests(_HighRiskCliCase):
     """Case 5: today's boundary states leave the high-risk gate closed (no accept, no PR, no merge)."""
