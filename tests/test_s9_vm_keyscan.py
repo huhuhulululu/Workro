@@ -41,34 +41,35 @@ from workro.vm_keyscan import (
 EXPECTED_FIELDS = ("status", "hit_count", "file_count", "error_class")
 # Values from the module under test; read as attributes so that the N1-N4
 # regressions still import (and fail for their own reason) on round 2.
-MIN_KEY = 24
+MIN_KEY = 48
+WINDOW = 24
 WITHHELD = "KeyScanResult(withheld)"
 
 
 def _synthetic_fake_key() -> str:
     """Build a synthetic, low-entropy fake key strictly for test fixtures."""
-    return "-".join(("synth", "vm", "gateway", "fixture", "0001"))
+    return "-".join(("synth", "vm", "writer", "fixture", "0001", "deterministic", "scan", "bytes"))
 
 
 def _letters_key() -> bytes:
-    return ("synthLetters" + "OnlyKeyAbcXyzQrs").encode("ascii")
+    return ("synthLetters" + "OnlyKeyAbcXyzQrs" * 3).encode("ascii")
 
 
 def _hex_key() -> bytes:
-    return ("0123456789abcdef" + "fedcba9876543210").encode("ascii")
+    return ("0123456789abcdef" + "fedcba9876543210" * 2).encode("ascii")
 
 
 def _escape_key() -> bytes:
     # Bytes that repr()/ascii()/JSON render as escapes: control characters,
     # backslash, both quotes, DEL, a tab, and non-UTF-8 high bytes. Not valid
     # UTF-8, so it cannot be a file name on macOS (APFS refuses it).
-    return b"\x01synth\x1b\\esc'\"\x7f\t\xff\x80tail-padding"
+    return b"\x01synth\x1b\\esc'\"\x7f\t\xff\x80tail-padding" + b"-more-padding-for-scan"
 
 
 def _escape_name_key() -> bytes:
     # Escaped by repr() as well, but valid UTF-8 (U+0080 and U+00FF as two-byte
     # sequences), so it can be planted in file and directory names everywhere.
-    return b"\x01synth\x1b\\esc'\"\x7f\t\xc3\xbf\xc2\x80tail-padding"
+    return b"\x01synth\x1b\\esc'\"\x7f\t\xc3\xbf\xc2\x80tail-padding" + b"-more-padding-for-scan"
 
 
 def _fs_accepts_name(directory: str, name: bytes) -> bool:
@@ -335,7 +336,7 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertFalse(hasattr(ErrorClass, "KEY_IN_OUTPUT_VOCABULARY"))
         tree = os.path.join(self.root, "m1-short")
         self._lock_file(self._write_file(tree, "zz-locked", b"clean\n"))
-        for short in (b"Q", b"o", b"1234", b"symlink", b"x" * (MIN_KEY - 1)):
+        for short in (b"Q", b"o", b"1234", b"symlink", b"x" * (WINDOW - 1), b"x" * (MIN_KEY - 1)):
             with self.subTest(key=short):
                 self._write_file(tree, "a-hit.log", b"k=" + short + b"\n")
                 key_path = self._write_key_file(b"short-key", short + b"\n")
@@ -352,12 +353,13 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         res = scan_for_key(key_path, [hit_dir])
         self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
 
-    # E1: a key file holding one space followed by 23 Z bytes (no newline,
-    # mode 0600) is 24 raw bytes, accepted without stripping the space, and
-    # hits an artifact containing those exact 24 bytes.
+    # E1: keep the leading space in the first 24-byte window of an accepted key.
     def test_e1_leading_space_24_byte_key_hits(self) -> None:
-        raw_key = b" " + (b"Z" * 23)
+        raw_key = b" " + (b"Z" * 23) + (b"Y" * 24)
         self.assertEqual(len(raw_key), MIN_KEY)
+        with vm_keyscan._KeyMatcher(raw_key) as matcher:
+            self.assertTrue(matcher.matches(raw_key[:WINDOW]))
+            self.assertFalse(matcher.matches(raw_key[1:WINDOW]))
         key_path = self._write_key_file("e1-leading-space.key", raw_key, 0o600)
         tree = os.path.join(self.root, "e1-tree")
         self._write_file(tree, "artifact.bin", raw_key)
@@ -383,7 +385,7 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
             (crlf_res.status, crlf_res.hit_count, crlf_res.file_count, crlf_res.error_class),
             (STATUS_HIT, 1, 1, None),
         )
-        trailing_space_key = (b"Z" * 23) + b" "
+        trailing_space_key = (b"Z" * (MIN_KEY - 1)) + b" "
         ts_key_path = self._write_key_file("e1-trailing-space.key", trailing_space_key, 0o600)
         ts_tree = os.path.join(self.root, "e1-trailing-space")
         self._write_file(ts_tree, "artifact.bin", trailing_space_key)
@@ -392,7 +394,7 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
             (ts_res.status, ts_res.hit_count, ts_res.file_count, ts_res.error_class),
             (STATUS_HIT, 1, 1, None),
         )
-        bare_cr_key = (b"Z" * 23) + b"\r"
+        bare_cr_key = (b"Z" * (MIN_KEY - 1)) + b"\r"
         cr_key_path = self._write_key_file("e1-bare-cr.key", bare_cr_key, 0o600)
         cr_tree = os.path.join(self.root, "e1-bare-cr")
         self._write_file(cr_tree, "artifact.bin", bare_cr_key)
@@ -420,6 +422,7 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
             b"error",
             b"key_too_short",
             b"KeyScanResult",
+            b"x" * (WINDOW - 1),
             b"x" * (MIN_KEY - 1),
         )
         rendered = []
@@ -459,10 +462,12 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         fifo_dir = os.path.join(tree, "fifo")
         os.makedirs(fifo_dir)
         os.mkfifo(os.path.join(fifo_dir, "pipe.fifo"), 0o600)
-        keys = [b"key_in_output_vocabulary"]
+        keys = [b"hit_count=1, file_count=1, error_class='key_in_output_vocabulary')"]
         for member in ErrorClass:
-            keys.append(("error_class='" + member.value + "')").encode("ascii"))
-            keys.append(('"error_class":"' + member.value + '"').encode("ascii"))
+            count = 1 if member == ErrorClass.NON_REGULAR_ENTRY else 0
+            rendered = KeyScanResult(STATUS_ERROR, count, count, member)
+            keys.append(repr(rendered).encode("ascii")[-MIN_KEY:])
+            keys.append(audit_record(rendered).encode("ascii")[1:1 + MIN_KEY])
         for key in keys:
             with self.subTest(key=key):
                 self.assertGreaterEqual(len(key), MIN_KEY)
@@ -508,14 +513,14 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
                     self.assertEqual((res.hit_count, res.file_count), (0, 0))
                     for text in (repr(res), str(res), ascii(res), audit_record(res)):
                         self.assertNotIn(key, text.encode("ascii"))
-                    if len(key) >= MIN_KEY:
+                    if len(key) >= WINDOW:
                         # A shorter key equals the error_class value itself,
                         # which the field must still hold.
                         self._assert_no_key_anywhere(res, key)
 
     # N3 (round 2 review): a digit-only key of adequate length scans as is.
     def test_n3_digit_only_key_scans_normally(self) -> None:
-        key = "".join(str(index % 10) for index in range(32)).encode("ascii")
+        key = "".join(str(index % 10) for index in range(MIN_KEY)).encode("ascii")
         key_path = self._write_key_file(b"n3-key", key + b"\n")
         hit_dir = os.path.join(self.root, "n3-hit")
         self._write_file(hit_dir, "a.log", b"k=" + key + b"\n")
@@ -525,13 +530,13 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertEqual((res.hit_count, res.file_count), (1, 2))
         self.assertIsNone(res.error_class)
         clean_dir = os.path.join(self.root, "n3-clean")
-        self._write_file(clean_dir, "a.log", b"k=" + key[:MIN_KEY - 1] + b"\n")
+        self._write_file(clean_dir, "a.log", b"k=" + key[:WINDOW - 1] + b"\n")
         res = scan_for_key(key_path, [clean_dir])
         self.assertEqual((res.status, res.file_count), (STATUS_CLEAN, 1))
         self._assert_no_key_anywhere(res, key)
-        # F1: a 24-byte-or-longer contiguous prefix (31 bytes here) hits.
+        # F1: a 24-byte-or-longer contiguous prefix hits.
         window_dir = os.path.join(self.root, "n3-window-hit")
-        self._write_file(window_dir, "a.log", b"k=" + key[:-1] + b"\n")
+        self._write_file(window_dir, "a.log", b"k=" + key[:31] + b"\n")
         win_res = scan_for_key(key_path, [window_dir])
         self.assertEqual((win_res.status, win_res.hit_count), (STATUS_HIT, 1))
         self._assert_no_key_anywhere(win_res, key)
@@ -1234,7 +1239,7 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
 
         # Negative control: partial key prefix shorter than 24 bytes straddling 1 MiB stays clean.
         clean_big_dir = os.path.join(self.root, "boundary-clean")
-        partial = self.fake_key_bytes[:MIN_KEY - 1]
+        partial = self.fake_key_bytes[:WINDOW - 1]
         self._write_file(
             clean_big_dir,
             "clean.bin",
@@ -1250,7 +1255,7 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self._write_file(
             window_big_dir,
             "hit.bin",
-            (b"A" * (CHUNK_SIZE - 4)) + self.fake_key_bytes[:MIN_KEY] + (b"Z" * 128),
+            (b"A" * (CHUNK_SIZE - 4)) + self.fake_key_bytes[:WINDOW] + (b"Z" * 128),
         )
         window_res = scan_for_key(self.key_file, [window_big_dir])
         self.assertEqual((window_res.status, window_res.hit_count), (STATUS_HIT, 1))
@@ -1302,11 +1307,11 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
 
         # Key containing '/' spanned across a dir/file relative path.
-        slash_key = b"synth-dir-name/synth-leaf-name"
+        slash_key = b"synth-dir-name/synth-middle-dir-name/synth-leaf-name"
         slash_key_file = self._write_key_file("slash.key", slash_key + b"\n")
         slash_root = os.path.join(self.root, "k3-slash")
         self._write_file(
-            slash_root, os.path.join("synth-dir-name", "synth-leaf-name"), b"clean\n"
+            slash_root, os.fsdecode(slash_key), b"clean\n"
         )
         res = scan_for_key(slash_key_file, [slash_root])
         self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
@@ -1601,8 +1606,8 @@ class TestVmKeyscanVariants(_KeyscanTestBase):
         key_path = self._write_key_file("split.key", key + b"\n", 0o600)
         tree = os.path.join(self.root, "split-two-files")
         part_a, part_b = key[:25], key[25:]
-        self.assertGreaterEqual(len(part_a), MIN_KEY)
-        self.assertGreaterEqual(len(part_b), MIN_KEY)
+        self.assertGreaterEqual(len(part_a), WINDOW)
+        self.assertGreaterEqual(len(part_b), WINDOW)
         self._write_file(tree, "part_a.txt", b"a=" + part_a + b"\n")
         self._write_file(tree, "part_b.txt", b"b=" + part_b + b"\n")
         res = scan_for_key(key_path, [tree])
@@ -1615,8 +1620,8 @@ class TestVmKeyscanVariants(_KeyscanTestBase):
         key_path = self._write_key_file("neg.key", key + b"\n", 0o600)
         tree = os.path.join(self.root, "neg-clean")
         unrelated_b64 = base64.b64encode(b"completely-unrelated-payload-bytes-for-negative-control-1234567890")
-        short_sub = key[4 : 4 + MIN_KEY - 1]
-        self.assertEqual(len(short_sub), MIN_KEY - 1)
+        short_sub = key[4 : 4 + WINDOW - 1]
+        self.assertEqual(len(short_sub), WINDOW - 1)
         self._write_file(tree, "unrelated.txt", unrelated_b64 + b"\n" + unrelated_b64.rstrip(b"=") + b"\n")
         self._write_file(tree, "short.txt", b"prefix:" + short_sub + b":suffix\n")
         res = scan_for_key(key_path, [tree])
@@ -1680,6 +1685,25 @@ def _wrap_bytes(data: bytes, width: int, sep: bytes = b"\n") -> bytes:
 
 class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
     """H1/A2/A4: wrapped encodings, encoded >=24-byte fragments, chunk overlap and negative controls."""
+
+    def test_keyscan_encoded_windows_across_file_chunk_boundary(self) -> None:
+        key = _synthetic_long_key(108)
+        key_path = self._write_key_file("windows.key", key + b"\n")
+        wide = key[33:45].decode("ascii").encode("utf-16-le")
+        wrapped = _wrap_bytes(base64.b64encode(key[6:30]), 16, b" " * 4096).rstrip()
+        payloads = (
+            wide,
+            base64.b64encode(wide),
+            key[9:33][::-1].hex(":").encode("ascii"),
+            base64.b64encode(key[6:30]).decode("ascii").encode("utf-16-be"),
+            wrapped.decode("ascii").encode("utf-16-le"),
+        )
+        for index, payload in enumerate(payloads):
+            with self.subTest(index=index):
+                prefix = b"!" * (CHUNK_SIZE - len(payload) // 2)
+                path = self._write_file(self.scan_root, "artifact.bin", prefix + payload)
+                result = scan_for_key(key_path, [path])
+                self.assertEqual((result.status, result.hit_count, result.file_count), (STATUS_HIT, 1, 1))
 
     def test_h1_wrapped_and_fragment_variants_on_107_and_108_byte_keys(self) -> None:
         for key_len in (107, 108):
@@ -1753,7 +1777,7 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
         key_path = self._write_key_file("h1-neg.key", key + b"\n", 0o600)
         unrelated = b"unrelated-synthetic-corpus-payload-for-wrapped-base64-negative-control-" * 3
         short_23 = key[10:33]
-        self.assertEqual(len(short_23), MIN_KEY - 1)
+        self.assertEqual(len(short_23), WINDOW - 1)
         rand_23 = bytes((i * 29 + 17) % 256 for i in range(23))
         hex_23 = binascii.hexlify(short_23)
         controls = [

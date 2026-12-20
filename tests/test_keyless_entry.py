@@ -443,7 +443,7 @@ if act == "job-wait":
         result = {{"status": "exited", "exit_code": rc_val}}
         if jw.get("synthetic_stderr"):
             raw = jw["synthetic_stderr"]
-            result["stderr"] = raw if isinstance(raw, str) else bytes(65 + (i * 7) % 26 for i in range(37)).decode()
+            result["stderr"] = raw if isinstance(raw, str) else bytes(65 + (i * 7) % 26 for i in range(48)).decode()
         sys.stdout.write(json.dumps(result) + "\\n")
         if jw.get("propagate_rc"):
             sys.exit(rc_val if rc_val >= 0 else 128 + (-rc_val))
@@ -4553,6 +4553,14 @@ class WriterKeyCooldownRemovalTests(unittest.TestCase):
             ("len-23-raw", b"k" * 23),
             ("len-23-lf", (b"k" * 23) + b"\n"),
             ("len-23-crlf", (b"k" * 23) + b"\r\n"),
+            ("len-47-raw", b"k" * 47),
+            ("len-47-lf", (b"k" * 47) + b"\n"),
+            ("len-47-crlf", (b"k" * 47) + b"\r\n"),
+            ("leading-space", b" " + b"Z" * 23 + b"Y" * 24),
+            ("trailing-space", b"k" * 48 + b" \n"),
+            ("embedded-tab", b"k" * 24 + b"\t" + b"y" * 24),
+            ("vertical-tab", b"k" * 24 + b"\v" + b"y" * 24),
+            ("form-feed", b"k" * 24 + b"\f" + b"y" * 24),
         ):
             with self.subTest(case=label), config_test_dir() as td:
                 root = Path(os.path.realpath(td))
