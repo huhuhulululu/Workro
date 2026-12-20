@@ -1,4 +1,4 @@
-"""Regression floor for the high-risk two-family delivery gates (test-only lockdown).
+"""Regression floor for high-risk delivery with two blind reviews and one security review.
 
 Every case runs at risk ``high`` against real on-disk ledgers and real git repositories created in a
 ``tempfile.TemporaryDirectory``. Only external agent subprocesses (Orca worker-start, the reviewer audit
@@ -26,7 +26,7 @@ import unittest
 from typing import Any, Dict, List, Optional, Sequence
 
 from tests.cli_harness import CliFlowMixin
-from tests.test_accept_remote_guard import _ANTHROPIC, _GOOGLE, _OPENAI, _high_risk_evidence, _py, _remote_repo
+from tests.test_accept_remote_guard import _ANTHROPIC, _GOOGLE, _OPENAI, _XAI, _high_risk_evidence, _py, _remote_repo
 from tests.test_review_cloud_branch import _CloudReviewHarness
 from tests.test_s9_stop_successor import CleanOrcaStop
 from workro import accept as workro_accept
@@ -36,7 +36,6 @@ from workro.ledger import Ledger
 
 RISK = "high"
 _ANTHROPIC_2 = ("claude-opus-4-6", "anthropic")
-_XAI = ("grok-4", "xai")
 
 
 def _gate_events(ledger: Ledger, node: str) -> Dict[str, List[Dict[str, Any]]]:
@@ -86,7 +85,7 @@ class _HighRiskCliCase(CliFlowMixin, unittest.TestCase):
         self.assertEqual(code, 0, (rows, err))
 
     def seed_review(self, wt: Path, tip: str, node: str, reviewer, *, base: Optional[str] = None,
-                    verdict_diff: Optional[str] = None):
+                    verdict_diff: Optional[str] = None, role="blind_primary", labelled=True):
         """CliFlowMixin.seed_trusted_review with a chosen (model, family) reviewer; fakes only the external audit entry.
 
         Returns the bound diff_sha256 on review accept, or the review intake refusal when ``verdict_diff`` forges the
@@ -102,6 +101,17 @@ class _HighRiskCliCase(CliFlowMixin, unittest.TestCase):
             "model_identity": {"requested": model, "served": model, "swapped": False},
         }
         ledger = Ledger(self.state)
+        if labelled:
+            graph = json.dumps(dict(item_ref=node, kind="review", review_role=role))
+            ledger.append_many([
+                dict(type="handover", node=node, node_type="review", repo=self.REPO, risk=RISK, graph=graph),
+                dict(type="graph_accepted", node=node, writer_node_id="impl-1"),
+            ])
+        fields = dict(node=node, node_type="review", repo=self.REPO, attempt=1, fence=1, model=model, family=family)
+        ledger.append_many([
+            dict(fields, type="submit", status="submitted", sample_ref=f"sess-{node}", commit=tip),
+            dict(fields, type="receipt", status="completed", exit_code=0, sample_ref=f"sess-{node}"),
+        ])
         cap = workro_accept.capture_review_audit(
             ledger=ledger, node=node, session=f"sess-{node}", repo=self.REPO, base_sha=eff_base, tip_sha=tip,
             diff_sha256=diff_sha, audit_argv=["audit-entry", "--dump"],
@@ -120,7 +130,7 @@ class _HighRiskCliCase(CliFlowMixin, unittest.TestCase):
         )
         acc = workro_accept.accept_worker_result(
             ledger=ledger, worker_path=review_wt, repo=self.REPO, base_sha=eff_base, owned_files=[], node=node,
-            readonly=True, verdict_file="verdict.json", expected_tip=tip, node_type="review",
+            readonly=True, verdict_file="verdict.json", expected_tip=tip, node_type="review", attempt=1, fence=1,
         )
         if verdict_diff is not None:
             self.assertFalse(acc.ok, acc)
@@ -172,16 +182,18 @@ class LocalCliHighRiskGateTests(_HighRiskCliCase):
     def test_case2_two_approvals_same_non_writer_family_refused(self):
         wt, tip, runner, calls = self._ready_writer()
         self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC)
-        self.seed_review(wt, tip, "rev-anthropic-2", _ANTHROPIC_2)
+        self.seed_review(wt, tip, "rev-anthropic-2", _ANTHROPIC_2, role="blind_secondary")
+        self.seed_review(wt, tip, "rev-google", _GOOGLE, role="security")
         self.assert_gate_closed(runner, calls, accept_reason="duplicate_reviewer_family",
-                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-anthropic-2"])
+                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-anthropic-2", "rev-google"])
 
     def test_case2b_second_approval_from_writer_family_refused(self):
         wt, tip, runner, calls = self._ready_writer()
         self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC)
-        self.seed_review(wt, tip, "rev-openai", _OPENAI)
+        self.seed_review(wt, tip, "rev-openai", _OPENAI, role="blind_secondary")
+        self.seed_review(wt, tip, "rev-google", _GOOGLE, role="security")
         self.assert_gate_closed(runner, calls, accept_reason="same_family_reviewer",
-                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-openai"])
+                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-openai", "rev-google"])
 
     def test_case3_distinct_families_bound_to_different_tips_refused(self):
         self.intake_high_risk()
@@ -192,9 +204,10 @@ class LocalCliHighRiskGateTests(_HighRiskCliCase):
         tip2 = self.commit_writer(wt, "def answer():\n    return 43\n")
         self.assertNotEqual(tip1, tip2)
         self.report_writer()
-        self.seed_review(wt, tip2, "rev-xai", _XAI)
+        self.seed_review(wt, tip2, "rev-xai", _XAI, role="blind_secondary")
+        self.seed_review(wt, tip2, "rev-google", _GOOGLE, role="security")
         self.assert_gate_closed(runner, calls, accept_reason="stale_tip",
-                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai"])
+                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai", "rev-google"])
 
     def test_case3_distinct_families_bound_to_different_diff_sha256_refused(self):
         self.intake_high_risk()
@@ -205,27 +218,33 @@ class LocalCliHighRiskGateTests(_HighRiskCliCase):
         self.report_writer()
         # Same tip, but the anthropic review is bound to the tip1..tip2 diff instead of base..tip2.
         diff_other = self.seed_review(wt, tip2, "rev-anthropic", _ANTHROPIC, base=tip1)
-        diff_writer = self.seed_review(wt, tip2, "rev-xai", _XAI)
+        diff_writer = self.seed_review(wt, tip2, "rev-xai", _XAI, role="blind_secondary")
+        self.seed_review(wt, tip2, "rev-google", _GOOGLE, role="security")
         self.assertNotEqual(diff_other, diff_writer)
         self.assert_gate_closed(runner, calls, accept_reason="base_mismatch",
-                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai"])
+                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai", "rev-google"])
 
     def test_case3_verdict_claiming_other_diff_sha256_on_same_tip_refused(self):
         wt, tip, runner, calls = self._ready_writer()
         intake_reason = self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC, verdict_diff="f" * 64)
         self.assertEqual(intake_reason, "diff_hash_mismatch")
-        self.seed_review(wt, tip, "rev-xai", _XAI)
+        self.seed_review(wt, tip, "rev-xai", _XAI, role="blind_secondary")
+        self.seed_review(wt, tip, "rev-google", _GOOGLE, role="security")
         self.assert_gate_closed(runner, calls, accept_reason="missing_reviewer_intake_proof",
-                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai"])
+                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai", "rev-google"])
 
     def test_case4_two_distinct_families_bound_to_same_revision_allowed(self):
         wt, tip, runner, calls = self._ready_writer()
         diff_a = self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC)
-        diff_x = self.seed_review(wt, tip, "rev-xai", _XAI)
+        diff_x = self.seed_review(wt, tip, "rev-xai", _XAI, role="blind_secondary")
         self.assertEqual(diff_a, diff_x)
-        code, row = self.accept_cli(runner, ["rev-anthropic", "rev-xai"])
+        self.assert_gate_closed(runner, calls, accept_reason="missing_security_review",
+                                pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai"])
+        diff_g = self.seed_review(wt, tip, "rev-google", _GOOGLE, role="security")
+        self.assertEqual(diff_a, diff_g)
+        code, row = self.accept_cli(runner, ["rev-anthropic", "rev-xai", "rev-google"])
         self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
-        self.assertEqual(sorted(r["served_family"] for r in row["reviews"]), ["anthropic", "xai"])
+        self.assertEqual(sorted(r["served_family"] for r in row["reviews"]), ["anthropic", "google", "xai"])
         acc = row["ledger_event"]
         self.assertEqual((acc["risk"], acc["family"], acc["commit"], acc["sha"], acc["diff_sha256"]),
                          (RISK, "openai", self.base_sha, tip, diff_a))
@@ -248,6 +267,47 @@ class LocalCliHighRiskGateTests(_HighRiskCliCase):
         merges = _gate_events(ledger, "impl-1")["merge"]
         self.assertEqual([(m["status"], m["reason"], m["risk"]) for m in merges],
                          [("not_eligible", "auto_merge_not_eligible:declared_risk", RISK)])
+
+    def test_unlabelled_explicit_review_id_cannot_supply_security(self):
+        wt, tip, runner, calls = self._ready_writer()
+        self.seed_review(wt, tip, "rev-primary", _ANTHROPIC)
+        self.seed_review(wt, tip, "rev-secondary", _GOOGLE, role="blind_secondary")
+        self.seed_review(wt, tip, "rev-security", _XAI, labelled=False)
+        self.assert_gate_closed(runner, calls, accept_reason="unlabelled_high_risk_review", pr_reason="missing_accept",
+                                review_nodes=["rev-primary", "rev-secondary", "rev-security"])
+
+    def test_discovered_reviews_need_security_for_this_revision(self):
+        wt, tip, runner, calls = self._ready_writer()
+        self.seed_review(wt, tip, "rev-primary", _ANTHROPIC)
+        self.seed_review(wt, tip, "rev-secondary", _GOOGLE, role="blind_secondary")
+        self.assert_gate_closed(runner, calls, accept_reason="missing_security_review", pr_reason="missing_accept")
+        self.seed_review(wt, tip, "rev-security", _XAI, role="security")
+        code, row = self.accept_cli(runner, [])
+        self.assertEqual((code, row["accepted"]), (0, True), row)
+        self.assertCountEqual([r["served_family"] for r in row["reviews"]], ["anthropic", "google", "xai"])
+
+    def test_pending_security_node_keeps_blind_approvals_and_writer(self):
+        wt, tip, runner, calls = self._ready_writer()
+        self.seed_review(wt, tip, "rev-primary", _ANTHROPIC)
+        self.seed_review(wt, tip, "rev-secondary", _GOOGLE, role="blind_secondary")
+        ledger = Ledger(self.state)
+        graph = json.dumps(dict(item_ref="rev-security", kind="review", review_role="security"))
+        ledger.append_many([
+            dict(type="handover", node="rev-security", node_type="review", repo=self.REPO, risk=RISK, graph=graph),
+            dict(type="graph_accepted", node="rev-security", writer_node_id="impl-1"),
+        ])
+        before = ledger.read_events()
+        self.assert_gate_closed(runner, calls, accept_reason="missing_security_review", pr_reason="missing_accept",
+                                review_nodes=["rev-primary", "rev-secondary", "rev-security"])
+        self.assertEqual(ledger.read_events(), before)
+
+    def test_three_distinct_families_cannot_repeat_a_blind_role(self):
+        wt, tip, runner, calls = self._ready_writer()
+        self.seed_review(wt, tip, "rev-primary", _ANTHROPIC)
+        self.seed_review(wt, tip, "rev-duplicate", _GOOGLE)
+        self.seed_review(wt, tip, "rev-security", _XAI, role="security")
+        self.assert_gate_closed(runner, calls, accept_reason="duplicate_high_risk_review_role", pr_reason="missing_accept",
+                                review_nodes=["rev-primary", "rev-duplicate", "rev-security"])
 
 
 class BoundaryFloorHighRiskTests(_HighRiskCliCase):
@@ -288,9 +348,10 @@ class BoundaryFloorHighRiskTests(_HighRiskCliCase):
         runner, calls = self.make_runner()
         wt = self.dispatch_writer(runner)
         tip = self.commit_writer(wt, "def answer():\n    return 42\n")
-        # Valid two-family evidence exists for the tip, yet the stopped dispatch must not reach accept.
+        # All three reviews exist for the tip, yet the stopped dispatch must not reach accept.
         self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC)
-        self.seed_review(wt, tip, "rev-xai", _XAI)
+        self.seed_review(wt, tip, "rev-xai", _XAI, role="blind_secondary")
+        self.seed_review(wt, tip, "rev-google", _GOOGLE, role="security")
         show_doc = {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "stopped", "stage": "process_stopped",
                                            "liveness": "exited", "terminalState": "released", "waitingOnHuman": "unknown"}}
         clean = CleanOrcaStop()
@@ -300,11 +361,11 @@ class BoundaryFloorHighRiskTests(_HighRiskCliCase):
         )
         self.assertEqual((code, rows[0]["released"], rows[0]["reason"]), (0, True, "operator_stopped"), err)
         self.assert_gate_closed(runner, calls, accept_reason="receipt_failed", pr_reason="missing_accept",
-                                review_nodes=["rev-anthropic", "rev-xai"])
+                                review_nodes=["rev-anthropic", "rev-xai", "rev-google"])
 
 
 class CliMergePathTests(_HighRiskCliCase):
-    """No CLI command merges, and the only CLI delivery path (open-pr) needs the two-family accept."""
+    """No CLI command merges, and the CLI delivery path requires acceptance of all three roles."""
 
     def test_cli_exposes_no_merge_command(self):
         sub = next(a for a in cli._build_parser()._actions if getattr(a, "choices", None) and "accept" in a.choices)
@@ -391,29 +452,43 @@ class RemoteHighRiskGateTests(unittest.TestCase):
         self._assert_refused([_ANTHROPIC], "insufficient_high_risk_reviews")
 
     def test_case2_two_approvals_same_non_writer_family_refused(self):
-        self._assert_refused([_ANTHROPIC, _ANTHROPIC_2], "duplicate_reviewer_family")
+        self._assert_refused([_ANTHROPIC, _ANTHROPIC_2, _XAI], "duplicate_reviewer_family")
 
     def test_case3_distinct_families_bound_to_different_tip_refused(self):
-        self._assert_refused([_ANTHROPIC, _GOOGLE], "insufficient_high_risk_reviews", verdict_override={"tip": "f" * 40})
+        self._assert_refused([_ANTHROPIC, _GOOGLE, _XAI], "insufficient_high_risk_reviews", override_index=1,
+                             verdict_override={"tip": "f" * 40})
 
     def test_case3_distinct_families_bound_to_different_diff_sha256_refused(self):
-        self._assert_refused([_ANTHROPIC, _GOOGLE], "insufficient_high_risk_reviews", verdict_override={"diff_sha256": "f" * 64})
+        self._assert_refused([_ANTHROPIC, _GOOGLE, _XAI], "insufficient_high_risk_reviews", override_index=1,
+                             verdict_override={"diff_sha256": "f" * 64})
+
+    def test_security_from_an_earlier_writer_is_refused(self):
+        self._assert_refused([_ANTHROPIC, _XAI, _GOOGLE], "duplicate_reviewer_family", prior_writer=_GOOGLE)
+
+    def test_normal_review_from_an_earlier_writer_is_refused(self):
+        self._assert_refused([_GOOGLE], "duplicate_reviewer_family", risk="normal", prior_writer=_GOOGLE)
 
     def test_case4_two_distinct_families_bound_to_same_revision_allowed(self):
         _high_risk_evidence(self.ledger, self.NODE, self.info, [_ANTHROPIC, _GOOGLE])
+        result = self._accept()
+        self.assertEqual((result.accepted, result.reason), (False, "missing_security_review"))
+        self.assertEqual(self._open_pr().reason, "missing_accept_record")
+        self.assertEqual(self.gh, [])
+        _high_risk_evidence(self.ledger, self.NODE, self.info, [_XAI], start_index=2)
         res = self._accept()
         self.assertTrue(res.accepted, res.decision)
         acc = _gate_events(self.ledger, self.NODE)["accept"]
         self.assertEqual(len(acc), 1)
         self.assertEqual((acc[0]["commit"], acc[0]["sha"], acc[0]["diff_sha256"]), (self.info["base"], self.info["tip"], self.info["diff_sha"]))
-        self.assertEqual((acc[0]["review_nodes"], acc[0]["review_families"]), (["review-0", "review-1"], ["anthropic", "google"]))
+        self.assertEqual((acc[0]["review_nodes"], acc[0]["review_families"]),
+                         (["review-0", "review-1", "review-2"], ["anthropic", "google", "xai"]))
         pr = self._open_pr()
         self.assertTrue(pr.ok, pr)
         self.assertEqual(sum(c[:3] == ["gh", "pr", "create"] for c in self.gh), 1)
         self.assertEqual(len(_gate_events(self.ledger, self.NODE)["pr_opened"]), 1)
 
     def test_open_remote_pr_rechecks_two_families_even_with_recorded_accept(self):
-        # A remote accept row already in the ledger does not let a one-family high-risk change reach gh pr create.
+        # Even two bound approvals and an existing remote accept cannot reach PR creation without security.
         _high_risk_evidence(self.ledger, self.NODE, self.info, [_ANTHROPIC])
         ok = workro_accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"],
                                             diff_sha256=self.info["diff_sha"], changed_files=1)
@@ -421,6 +496,9 @@ class RemoteHighRiskGateTests(unittest.TestCase):
             self.ledger, node=self.NODE, repo=self.REPO, attempt=1, fence=1, result=ok, timestamp=2.0))
         pr = self._open_pr()
         self.assertEqual((pr.ok, pr.reason), (False, "insufficient_high_risk_reviews"))
+        _high_risk_evidence(self.ledger, self.NODE, self.info, [_GOOGLE], start_index=1)
+        pr = self._open_pr()
+        self.assertEqual((pr.ok, pr.reason), (False, "missing_security_review"))
         self.assertEqual(self.gh, [])
         self.assertEqual(_gate_events(self.ledger, self.NODE)["pr_opened"], [])
 
