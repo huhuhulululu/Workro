@@ -591,15 +591,46 @@ def _route_is_last_resort(ev):
     val = plan["last_resort"]
     return True if type(val) is not bool else val
 
-def _retired_family(state):
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _normalize_git_sha(val):
+    if isinstance(val, str) and _GIT_SHA_RE.match(val.strip()):
+        return val.strip().lower()
+    return None
+
+
+def _has_submitted_commit(submit):
+    return isinstance(submit, dict) and isinstance(submit.get("commit"), str) and bool(submit["commit"].strip())
+
+
+def _attempt_produced_output(state, receipt=None):
+    return bool(receipt is not None or state.get("receipt") or state.get("failed_receipt")
+                or _has_submitted_commit(state.get("submit")))
+
+
+def _is_retryable_infra_reject(ev):
+    return ev.get("type") == "reject" and ev.get("status") == "infra_retry"
+
+
+def _retired_family(state, receipt=None):
     """Use the bound model lineage, with family-only support for older normal-tier records."""
-    submit, receipt = state.get("submit", {}), state.get("receipt")
-    if not receipt:
+    submit = state.get("submit", {})
+    rec = receipt if receipt is not None else (state.get("receipt") or state.get("failed_receipt"))
+    if rec is None and not _has_submitted_commit(submit):
         return None
-    if submit.get("risk") == "high" or state.get("route_model") or "model" in submit or "model" in receipt:
+    if submit.get("risk") == "high" or state.get("route_model") or "model" in submit or (rec and "model" in rec):
+        if rec is not None and ("model" in rec or "family" in rec):
+            submit_model = submit.get("model", state.get("route_model"))
+            return _agreed_family(
+                rec.get("model", submit_model),
+                rec.get("family", state.get("family")),
+                state.get("family"),
+                check_prior=True,
+            )
         return state.get("family")
     family = _normalize_family(submit.get("family"))
-    if family in DEFAULT_CANDIDATE_FAMILIES and receipt.get("family") in (None, family):
+    if family in DEFAULT_CANDIDATE_FAMILIES and (rec is None or rec.get("family") in (None, family)):
         return family
     return None
 
@@ -610,12 +641,31 @@ def replay_lineage(events, upstreams=None, *, prior_writer_families=None):
 
     if iter(events) is events:
         events = list(events)
-    claims, live = {}, {}
+    claims, live, retired_attempts = {}, {}, set()
+
+    def _retire_writer(nid, state, *, ev=None, receipt=None):
+        if prior_writer_families is not None:
+            submit = state.get("submit", {})
+            matched = True if ev is None else all(
+                ev.get(key, submit.get(key)) == submit.get(key) for key in ("attempt", "fence")
+            )
+            prior_writer_families.setdefault(nid, set()).add(
+                _retired_family(state, receipt=receipt) if matched else None
+            )
+            attempt_key = (nid, submit.get("attempt"), submit.get("fence"))
+            if attempt_key[1] is not None or attempt_key[2] is not None:
+                retired_attempts.add(attempt_key)
+        for review, writers in (upstreams or {}).items():
+            if nid in writers:
+                live.pop(review, None)
+
     for _, ev in replay_activity(events):
         nid, kind = ev.get("node"), ev.get("type")
         if kind == "claim" and not ({ev.get("state"), ev.get("status")} & {"heartbeat", "write_ahead"}):
+            prev = live.pop(nid, None)
+            if prev and _attempt_produced_output(prev):
+                _retire_writer(nid, prev)
             claims[nid] = (ev.get("attempt"), ev.get("fence"))
-            live.pop(nid, None)
             continue
         attempt, fence = claims.get(nid, (None, None))
         if ((attempt is not None and ev.get("attempt", attempt) != attempt)
@@ -625,16 +675,20 @@ def replay_lineage(events, upstreams=None, *, prior_writer_families=None):
         if kind == "release" and ev.get("status") == "ownership_released":
             continue
         if kind in ("release", "reject"):
+            if _is_retryable_infra_reject(ev) and state.get("receipt"):
+                rec_head = _normalize_git_sha(
+                    state["receipt"].get("commit") or state.get("submit", {}).get("commit")
+                )
+                ev_head = _normalize_git_sha(ev.get("sha"))
+                if ev_head is None or rec_head is None or ev_head == rec_head:
+                    continue
             live.pop(nid, None)
             rework = kind == "reject" and ev.get("reason") == "review_rework"
-            if rework or (kind == "reject" and state.get("receipt")):
-                if prior_writer_families is not None:
-                    submit = state.get("submit", {})
-                    matched = all(ev.get(key, submit.get(key)) == submit.get(key) for key in ("attempt", "fence"))
-                    prior_writer_families.setdefault(nid, set()).add(_retired_family(state) if matched else None)
-                for review, writers in (upstreams or {}).items():
-                    if nid in writers:
-                        live.pop(review, None)
+            ev_key = (nid, ev.get("attempt", attempt), ev.get("fence", fence))
+            if _attempt_produced_output(state):
+                _retire_writer(nid, state, ev=ev)
+            elif rework and ev_key not in retired_attempts:
+                _retire_writer(nid, state, ev=ev)
         elif kind == "unknown_submitted":
             live[nid] = _lineage_row(state, unknown=True, receipt=None)
         elif not state.get("unknown"):
@@ -659,13 +713,22 @@ def replay_lineage(events, upstreams=None, *, prior_writer_families=None):
                     updates["account"] = acct
                 live[nid] = _lineage_row(state, **updates)
             elif kind == "receipt":
-                result = classify_bound_receipt(ev, state.get("submit"))
+                submit = state.get("submit")
+                result = classify_bound_receipt(ev, submit)
                 if result in ("failed", "needs_human"):
+                    _retire_writer(nid, state, ev=ev, receipt=ev)
                     live.pop(nid, None)
                 elif result == "done" and not state.get("receipt"):
-                    submit_model = state["submit"].get("model", state.get("route_model"))
+                    submit_model = submit.get("model", state.get("route_model"))
                     family = _agreed_family(ev.get("model", submit_model), ev.get("family"), state.get("family"), check_prior=True)
                     live[nid] = _lineage_row(state, family=family, receipt=ev)
+                elif (result is None and submit is not None
+                      and ev.get("state") != "before_submit_point"
+                      and ev.get("status") != "before_submit_point"
+                      and (ev.get("status") != "backpressure" or is_needs_human_receipt(ev))
+                      and _is_strict_int(ev.get("attempt")) and ev["attempt"] == submit.get("attempt")
+                      and _same_sample(submit, ev)):
+                    live[nid] = _lineage_row(state, failed_receipt=ev)
     return live
 def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False, enforce_high_risk_topology=False):
     reviews_by_impl = {n["id"]: [] for n in nodes if n.get("type") == "implement"}
