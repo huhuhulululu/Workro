@@ -48,7 +48,7 @@ _GIT_ENV_DROP = (
     "GIT_CONFIG_COUNT",
 )
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_UNQUOTED_BAD_RE = re.compile(r"[\s\"'`$;&|<>]")
+_UNQUOTED_BAD_RE = re.compile(r"[\s\"'`$;&|<>()\\~]")
 
 
 class EngineCheckoutRefused(EngineStartRefused):
@@ -193,55 +193,55 @@ def _validate_capacity_script(raw: object) -> Path:
 
 
 def _parse_env_value(raw_val: str, lineno: int) -> str:
-    val = raw_val.strip()
+    val = raw_val.rstrip()
     if not val:
         return ""
+    if val[0].isspace():
+        if val.lstrip().startswith("#"):
+            return ""
+        _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: invalid unquoted value")
     if val[0] == "'":
         end = val.find("'", 1)
         if end == -1:
             _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: unterminated single quote")
-        rest = val[end + 1 :].lstrip()
-        if rest and not rest.startswith("#"):
+        inner = val[1:end]
+        if "$" in inner:
+            _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: dollar_forbidden")
+        if "\\" in inner:
+            _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: backslash_forbidden")
+        tail = val[end + 1 :]
+        if tail and (not tail[0].isspace() or not tail.lstrip().startswith("#")):
             _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: trailing tokens after quote")
-        return val[1:end]
+        return inner
     if val[0] == '"':
-        chars: list[str] = []
-        i = 1
-        n = len(val)
-        closed = False
-        while i < n:
+        end = -1
+        for i in range(1, len(val)):
             ch = val[i]
             if ch == "\\":
-                if i + 1 >= n:
-                    _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: trailing backslash")
-                nxt = val[i + 1]
-                if nxt in ('"', "\\", "$", "`"):
-                    chars.append(nxt)
-                elif nxt == "n":
-                    chars.append("\n")
-                elif nxt == "t":
-                    chars.append("\t")
-                else:
-                    chars.append("\\" + nxt)
-                i += 2
-                continue
-            if ch == "`" or (ch == "$" and i + 1 < n and val[i + 1] == "("):
+                _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: backslash_forbidden")
+            if ch == "$":
+                _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: dollar_forbidden")
+            if ch == "`":
                 _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: command substitution forbidden")
             if ch == '"':
-                closed = True
-                rest = val[i + 1 :].lstrip()
-                if rest and not rest.startswith("#"):
-                    _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: trailing tokens after quote")
+                end = i
                 break
-            chars.append(ch)
-            i += 1
-        if not closed:
+        if end == -1:
             _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: unterminated double quote")
-        return "".join(chars)
+        tail = val[end + 1 :]
+        if tail and (not tail[0].isspace() or not tail.lstrip().startswith("#")):
+            _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: trailing tokens after quote")
+        return val[1:end]
     for idx, ch in enumerate(val):
         if ch == "#" and idx > 0 and val[idx - 1].isspace():
             val = val[:idx].rstrip()
             break
+    if "$" in val:
+        _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: dollar_forbidden")
+    if "\\" in val:
+        _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: backslash_forbidden")
+    if "~" in val:
+        _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: tilde_forbidden")
     if _UNQUOTED_BAD_RE.search(val):
         _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: invalid unquoted value")
     return val
@@ -266,7 +266,6 @@ def load_vendor_env(vendor_env_file: str | os.PathLike[str]) -> dict[str, str]:
         if "=" not in line:
             _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: invalid assignment")
         key, _, raw_val = line.partition("=")
-        key = key.strip()
         if not _ENV_KEY_RE.fullmatch(key):
             _refuse("engine_vendor_env_invalid", f"vendor_env_file line {lineno}: invalid variable name")
         parsed[key] = _parse_env_value(raw_val, lineno)

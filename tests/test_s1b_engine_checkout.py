@@ -404,7 +404,7 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
         self.vendor_env_file.write_text(
             "# comment\n"
             "export WORKRO_A='single quoted'\n"
-            'WORKRO_B="double \\"quoted\\" value"\n'
+            'WORKRO_B="double quoted value"\n'
             "WORKRO_C=plain-token # trailing comment\n"
             'WORKRO_EMPTY=""\n',
             encoding="utf-8",
@@ -414,7 +414,7 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
             parsed,
             {
                 "WORKRO_A": "single quoted",
-                "WORKRO_B": 'double "quoted" value',
+                "WORKRO_B": "double quoted value",
                 "WORKRO_C": "plain-token",
                 "WORKRO_EMPTY": "",
             },
@@ -490,6 +490,108 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
             rc2 = checkout_main(["--exec"], environ=self.environ)
         self.assertEqual(rc2, 2)
         self.assertIn("engine_exec_command_missing", err2.getvalue())
+
+    def _assert_vendor_env_refused(self, content: str, *, line: int, cause: str, canary: str) -> None:
+        self.vendor_env_file.write_text(content, encoding="utf-8")
+        with self.assertRaises(EngineCheckoutRefused) as ctx:
+            load_vendor_env(self.vendor_env_file)
+        self.assertEqual(ctx.exception.reason, "engine_vendor_env_invalid")
+        self.assertIn(f"line {line}", ctx.exception.detail)
+        self.assertIn(cause, ctx.exception.detail)
+        self.assertNotIn(canary, ctx.exception.detail)
+        self.assertNotIn(canary, str(ctx.exception))
+
+    def test_vendor_env_refuses_unquoted_dollar(self) -> None:
+        canary = "synthetic-dollar-unquoted-0001"
+        self._assert_vendor_env_refused(
+            f"# synthetic header\nWORKRO_VAL=$WORKRO_BASE/{canary}\n",
+            line=2,
+            cause="dollar_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_refuses_double_quoted_dollar(self) -> None:
+        canary = "synthetic-dollar-double-0002"
+        self._assert_vendor_env_refused(
+            f'# synthetic header\nWORKRO_VAL="$WORKRO_BASE/{canary}"\n',
+            line=2,
+            cause="dollar_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_refuses_single_quoted_dollar(self) -> None:
+        canary = "synthetic-dollar-single-0003"
+        self._assert_vendor_env_refused(
+            f"# synthetic header\nWORKRO_VAL='$WORKRO_BASE/{canary}'\n",
+            line=2,
+            cause="dollar_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_refuses_double_quoted_backslash(self) -> None:
+        canary = "synthetic-backslash-double-0004"
+        self._assert_vendor_env_refused(
+            f'# synthetic header\nWORKRO_VAL="prefix\\n{canary}"\n',
+            line=2,
+            cause="backslash_forbidden",
+            canary=canary,
+        )
+        self._assert_vendor_env_refused(
+            f'# synthetic header\nWORKRO_VAL="prefix \\"{canary}\\""\n',
+            line=2,
+            cause="backslash_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_refuses_unquoted_backslash(self) -> None:
+        canary = "synthetic-backslash-unquoted-0005"
+        self._assert_vendor_env_refused(
+            f"# synthetic header\nWORKRO_VAL=/opt/vendor\\{canary}\n",
+            line=2,
+            cause="backslash_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_refuses_single_quoted_backslash(self) -> None:
+        canary = "synthetic-backslash-single-0006"
+        self._assert_vendor_env_refused(
+            f"# synthetic header\nWORKRO_VAL='/opt/vendor\\{canary}'\n",
+            line=2,
+            cause="backslash_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_refuses_unquoted_tilde(self) -> None:
+        canary = "synthetic-tilde-unquoted-0007"
+        self._assert_vendor_env_refused(
+            f"# synthetic header\nWORKRO_VAL=~/{canary}\n",
+            line=2,
+            cause="tilde_forbidden",
+            canary=canary,
+        )
+        self._assert_vendor_env_refused(
+            f"# synthetic header\nWORKRO_VAL=/opt/bin:~/{canary}\n",
+            line=2,
+            cause="tilde_forbidden",
+            canary=canary,
+        )
+
+    def test_vendor_env_loads_plain_literal_absolute_path(self) -> None:
+        self.vendor_env_file.write_text(
+            "WORKRO_UNQUOTED=/opt/vendor/bin/tool\n"
+            'WORKRO_DOUBLE="/opt/vendor/lib/data"\n'
+            "WORKRO_SINGLE='/opt/vendor/etc/config'\n",
+            encoding="utf-8",
+        )
+        parsed = load_vendor_env(self.vendor_env_file)
+        self.assertEqual(
+            parsed,
+            {
+                "WORKRO_UNQUOTED": "/opt/vendor/bin/tool",
+                "WORKRO_DOUBLE": "/opt/vendor/lib/data",
+                "WORKRO_SINGLE": "/opt/vendor/etc/config",
+            },
+        )
 
 
 if __name__ == "__main__":
