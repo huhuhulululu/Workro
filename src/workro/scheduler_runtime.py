@@ -262,7 +262,8 @@ class Scheduler:
             "shelved_features": shelved_features,
         }
         if verify_writer_models:
-            snap["lineage"] = replay_lineage(events, self.review_upstreams)
+            prior_writer_families = snap["prior_writer_families"] = {}
+            snap["lineage"] = replay_lineage(events, self.review_upstreams, prior_writer_families=prior_writer_families)
         return snap, actual_errors
 
     def _replay_locked(self):
@@ -358,7 +359,7 @@ class Scheduler:
             node, self.nodes, gateway_groups=self.gateway_groups,
             candidate_families=self.candidate_families, actual_families=snap["actual_families"],
             ancestors=self._ancestors, actual_errors=actual_errors,
-            upstreams=self.review_upstreams, lineage=snap["lineage"],
+            upstreams=self.review_upstreams, lineage=snap["lineage"], prior_writer_families=snap["prior_writer_families"],
         )
 
     def _node_event(self, etype, nid, *, attempt, fence, ts, **fields):

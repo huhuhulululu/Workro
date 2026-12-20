@@ -1913,9 +1913,31 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
         self.assertEqual(impl_accepts, [])
 
     def test_high_risk_requires_two_distinct_non_writer_families(self) -> None:
-        _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-1", session="s1", requested="gpt-5.4", served="gpt-5.4", ts=80.0)
-        _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-2", session="s2", requested="o3-mini", served="o3-mini", ts=81.0)
-        _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-3", session="s3", requested="grok-4", served="grok-4", ts=82.0)
+        for writer, bindings in (
+            ("n-hi-2", ((1, "blind_primary", "gpt-5.4", "openai"), (2, "blind_secondary", "o3-mini", "openai"),
+                        (3, "security", "grok-4", "xai"))),
+            ("n-hi-3", ((5, "blind_primary", "gpt-5.4", "openai"), (6, "blind_secondary", "grok-4", "xai"),
+                        (4, "security", "gemini-3", "google"))),
+        ):
+            self.ledger.append_many([
+                dict(type="handover", node=writer, node_type="implement", repo=REPO_NAME, risk="high",
+                     graph=json.dumps(dict(item_ref=writer, kind="implement",
+                                           source=dict(plan_sha256="a" * 64, approval="synthetic")))),
+                dict(type="graph_accepted", node=writer),
+            ])
+            for i, role, model, family in bindings:
+                review, session = f"n-rev-{i}", f"s{i}"
+                fields = dict(node=review, node_type="review", repo=REPO_NAME, attempt=1, fence=1,
+                              family=family, model=model, sample_ref=session)
+                self.ledger.append_many([
+                    dict(type="handover", node=review, node_type="review", repo=REPO_NAME, risk="high",
+                         graph=json.dumps(dict(item_ref=review, kind="review", review_role=role))),
+                    dict(type="graph_accepted", node=review, writer_node_id=writer),
+                    dict(fields, type="submit", status="submitted"),
+                    dict(fields, type="receipt", status="completed", exit_code=0),
+                ])
+                _capture_and_accept_review(self.ledger, self.tmp, review_node=review, session=session,
+                                           requested=model, served=model, ts=80.0 + i, attempt=1, fence=1)
         runner = FakeRunner(worker_dir=self.worker)
 
         res_one = awr(
@@ -1941,7 +1963,7 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
             node="n-hi-2",
             risk="high",
             repo_policy=self.policy,
-            review_nodes=["n-rev-1", "n-rev-2"],
+            review_nodes=["n-rev-1", "n-rev-2", "n-rev-3"],
             writer_actual=self.writer_actual,
             now=201.0,
         )
@@ -1956,7 +1978,7 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
             node="n-hi-3",
             risk="high",
             repo_policy=self.policy,
-            review_nodes=["n-rev-1", "n-rev-3"],
+            review_nodes=["n-rev-5", "n-rev-6", "n-rev-4"],
             writer_actual=self.writer_actual,
             now=202.0,
         )
