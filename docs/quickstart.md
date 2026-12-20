@@ -157,3 +157,40 @@ WORKRO_CONFIG_DIR=/path/to/workro-config \
 ```
 
 要放弃非运行节点，可用 `workro --state-dir <state_dir> release <node> --reason <text>`。释放会记账，不会终止进程；仍在运行、无法确认已停止、提交状态未知或已完成的节点会被拒绝。
+
+## 6. 会话获取已部署引擎检出（`workro.engine_checkout`）
+
+部署目录的 `release` 树会在后续部署时被切换，`bin/workro-run` 拒绝直接从 `release` 启动。会话应通过 `workro.engine_checkout` 创建或复用一个指向 `state/deploy-main/last-deployed` 的干净分离头（detached）检出（位于 `<deploy_root>/checkouts/<commit>`，绝不落在 `release` 树内），并从运维配置目录读取供应商环境文件路径与容量脚本路径，替代手工建检出、手动 `source` 与手动导出 `WORKRO_CAPACITY_SCRIPT`。
+
+在 `$WORKRO_CONFIG_DIR/deploy.json` 中配置必要键（`capacity_script` 若省略则回退读取 `local-exec.json` 的 `entries.capacity_script`；`engine_repo` 可由调用方传 `--repo-path` 或回退读取 `local-exec.json` 的 `repos[repo]`；可选 `checkout_root` 覆盖默认 `<deploy_root>/checkouts`）：
+
+```json
+{
+  "deploy_root": "/path/to/deploy",
+  "engine_repo": "/path/to/workro-repo",
+  "vendor_env_file": "/path/to/workro-config/dispatch.env",
+  "capacity_script": "/path/to/capacity.sh"
+}
+```
+
+```sh
+# 从 release 树或任意目录获取/复用已校验的分离头检出（仅输出路径与提交 JSON，不打印环境文件取值）
+WORKRO_CONFIG_DIR=/path/to/workro-config \
+  PYTHONPATH=/path/to/deploy/release/src \
+  python3 -B -m workro.engine_checkout
+
+# 在已校验检出中加载供应商环境与容量脚本后直接启动驱动（环境文件取值仅驻留子进程内存，不输出也不入账）
+WORKRO_CONFIG_DIR=/path/to/workro-config \
+  PYTHONPATH=/path/to/deploy/release/src \
+  python3 -B -m workro.engine_checkout --exec -- \
+  bin/workro-run \
+  --task-file /path/to/task.md \
+  --repo owner/name \
+  --allowed-file docs/example.md \
+  --data-level normal \
+  --state-dir /path/to/workro-state \
+  --title "docs: 示例变更"
+```
+
+- 复用已有检出时会核验目录仍干净、分离头且 `HEAD` 等于 `last-deployed`；脏工作树（`engine_checkout_dirty`）、`HEAD` 偏移（`engine_checkout_head_moved`）或未分离（`engine_checkout_not_detached`）均按具名原因拒绝，绝不自动修复。
+- 缺少 `vendor_env_file`（`engine_vendor_env_missing`）或缺少 `capacity_script`（`engine_capacity_script_missing`）均按具名原因拒绝；`vendor_env_file` 内的键值不会出现在标准输出、标准错误、异常文本或账本中。
