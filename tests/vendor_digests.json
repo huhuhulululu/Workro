@@ -34,7 +34,7 @@
     "vendor/legacy/manifest.d/scripts__vm__instabox-api.sh.md": "472f48f8e88181312e660bf287fcd2d20d9cfcc7c29dde7979d86a91e8adcbb6",
     "vendor/legacy/manifest.d/scripts__vm__lease.sh.md": "80260b42292a5b040dbc39d42557d1d7deb178e381ece73f7a9232794dfc5184",
     "vendor/legacy/manifest.d/scripts__vm__provider.sh.md": "3b56a37943c3d05a4fe612e478c6eb5b50a278da3e4fc6bbedebfc7dc98b97a3",
-    "vendor/legacy/manifest.d/scripts__vm__providers__instabox.sh.md": "525373c583d9d0fb8d22e40c3f84827302de4255f8ccd826be3d3a6fc9a5aa5b",
+    "vendor/legacy/manifest.d/scripts__vm__providers__instabox.sh.md": "123d5cde7df2db6f14ae1ba6e80202ee84c0c25f938b2487b371c0a5c1e7d9f7",
     "vendor/legacy/manifest.d/scripts__vm__suite-entry.sh.md": "86bd2175fae2224c5df4f43ae9339b43b209b39aad8da442cc5e2cb7f121b346",
     "vendor/legacy/manifest.d/scripts__vm__writer-setup.sh.md": "3e1cdd29cbe91b46bc5d6ebb84c43318fe3dafacae9521b3bcdb6383701cb0dc",
     "vendor/legacy/scripts/ci/decide-scope.sh": "61cb73565c1e844cab7599083183afb6f17c66dc23225e4121d1f861983c7c02",
@@ -65,7 +65,7 @@
     "vendor/legacy/scripts/vm/instabox-api.sh": "dc733d594b135e6a0f39b30e6964ac3c8c21ee65a962ed03370da265a5051305",
     "vendor/legacy/scripts/vm/lease.sh": "1ae7ba7d0b2c810b9e215da9a22e45623cece09688eece456a24f3c52788185a",
     "vendor/legacy/scripts/vm/provider.sh": "39d1a230d1bed007965cff15eed81e8965b3f6aa5cfd866d099a00227c3f4d02",
-    "vendor/legacy/scripts/vm/providers/instabox.sh": "74e89e86471701ed5fc1d5f12d325069142486ad2e59f80251679468c6c0e3f7",
+    "vendor/legacy/scripts/vm/providers/instabox.sh": "e16812b4d28d1f6cfe60fd5aafef0b2543f32f129efa5ea69ccf5ae01dbd3a05",
     "vendor/legacy/scripts/vm/suite-entry.sh": "5eeea63518370fb0bfe398819084c603c6d412d78d7e1544921d78687b1af1c4",
     "vendor/legacy/scripts/vm/writer-setup.sh": "45054e051953486ab3ec1fb9613fae6957d153417cc91cef53146ed89ddb61b5"
   }

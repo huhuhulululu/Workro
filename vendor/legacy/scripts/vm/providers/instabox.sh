@@ -251,7 +251,7 @@ case "$act" in
     mid="${1:-}"; jid="${2:-}"; wsec="${3:-60}"
     ib_mid_ok "$mid" || exit 2; acct=$(ib_account_of "$mid"); ib_acct_ok "$acct" || exit 2
     case "$jid" in ""|*[!A-Za-z0-9_-]*) exit 2 ;; esac; case "$wsec" in ""|*[!0-9]*) wsec=60 ;; esac
-    ib_cli "$acct" jobs wait "$mid" "$jid" --timeout "${wsec}s" ;;
+    ib_cli "$acct" jobs wait "$mid" "$jid" --timeout "${wsec}s" --json ;;
   job-kill)
     mid="${1:-}"; jid="${2:-}"
     ib_mid_ok "$mid" || exit 2; acct=$(ib_account_of "$mid"); ib_acct_ok "$acct" || exit 2

@@ -2061,45 +2061,51 @@ def _emit_run_result(
     }, 0)
 
 
-def _classify_job_wait(w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job_id: str) -> str:
-    """Classify one job-wait answer as "ended", "running", "denied" or "error".
+def _decode_job_wait(raw: bytes, provider: str) -> Optional[Dict[str, Any]]:
+    """Map CLI fields once, retaining stream and cooldown data even on a conflict."""
+    doc = _decode_json_object(raw)
+    if doc is None:
+        return None
+    require_id = provider == "instabox"
+    for alias, field in (("jobId", "job_id"), ("exitCode", "exit_code"), ("oomKilled", "oom_killed")):
+        if alias not in doc:
+            continue
+        require_id = True
+        value = doc.pop(alias)
+        existing = doc.setdefault(field, value)
+        # JSON false and 0 compare equal in Python, but are different evidence.
+        if type(existing) is not type(value) or existing != value:
+            doc["ambiguous"] = True
+    if require_id and "job_id" not in doc:
+        doc["ambiguous"] = True
+    return doc
 
-    A writer job counts as ended only on positive proof: job-wait answered for THIS job id
-    with a settled status (exited with a matching rc, or killed). rc 124 or a running/timeout
-    status means still running; anything else is a query error, never death. This is the
-    rule of scripts/legion/vmrun.sh run_writer/collect in the old repo and of the engine's
-    orca-remote poll (src/workro/orca_remote.py poll, remote_dispatch._release_orca_worker
-    release_pending): what is not proven settled stays unknown and the claim is kept.
-    """
-    is_doc = isinstance(w_doc, dict)
-    status = w_doc.get("status") if is_doc else None
-    explicit_err = is_doc and (
-        status == "error" or w_doc.get("ambiguous") is True or bool(w_doc.get("error"))
-    )
-    timed_out = is_doc and not explicit_err and (
-        w_doc.get("timed_out") is True or status in ("timeout", "running")
-    )
-    same_job = is_doc and w_doc.get("job_id") in (None, job_id) and w_doc.get("jobId") in (None, job_id)
-    ec = w_doc.get("exit_code") if is_doc else None
-    expected_rc = (ec if ec >= 0 else 128 + (-ec)) if type(ec) is int else None
-    completed = (
-        is_doc
-        and same_job
-        and not explicit_err
-        and not timed_out
-        and w_doc.get("egress_denied") is not True
-        and w_rc is not None
-        and (
-            (status == "exited" and expected_rc is not None and w_rc in (0, expected_rc))
-            or (status == "killed" and (w_rc == 0 or w_rc >= 128))
-        )
-    )
-    if completed:
-        return "ended"
-    if w_rc == 2:
+
+def _classify_job_wait(
+    w_rc: Optional[int], w_doc: Optional[Dict[str, Any]], job_id: str, *, confirming_kill: bool = False,
+) -> str:
+    """Instabox reports every completed job, including a killed one, as exited with its rc."""
+    if w_rc == 2 and (not w_doc or w_doc.get("egress_denied") is True or w_doc.get("status") == "error"):
         return "denied"
-    if timed_out or (not explicit_err and w_rc == 124):
+    if (not w_doc or w_rc is None or w_rc < 0 or w_doc.get("job_id", job_id) != job_id
+            or w_doc.get("ambiguous") or w_doc.get("error") or w_doc.get("egress_denied")):
+        return "error"
+    status = w_doc.get("status")
+    if status == "running":
+        return "running" if w_rc == 124 and "exit_code" not in w_doc else "error"
+
+    # Older engine providers omit the ID, return 0 for a successful query, and
+    # use timeout and killed for a poll timeout and a confirmed kill respectively.
+    legacy = "job_id" not in w_doc
+    if legacy and status == "timeout" and w_rc == 124 and w_doc.get("timed_out") is True:
         return "running"
+    if not _validate_run_output(w_doc) or w_doc.get("timed_out"):
+        return "error"
+    if legacy and confirming_kill and status == "killed" and w_rc == 0:
+        return "ended"
+    ec = w_doc.get("exit_code")
+    if status == "exited" and type(ec) is int and (ec == w_rc or (legacy and w_rc == 0)):
+        return "ended"
     return "error"
 
 
@@ -2462,12 +2468,12 @@ def _run_writer_mode(
             [provider_cmd, pid, "job-wait", vm_id, jid, str(cw_s)],
             deadline=deadline, cap_s=float(cw_s) + JOB_KILL_TIMEOUT_CAP_S,
         )
-        cw_doc = _decode_json_object(cw_out)
+        cw_doc = _decode_job_wait(cw_out, pid)
         cw_http, cw_ra = _http_and_retry(cw_doc)
         if cw_http in QUIET_HTTP_CODES:
             cd_rc = _quiet_stop(cw_http, cw_ra, "job_wait_cooldown", emit=emit_cooldown)
             return False, cd_rc, cw_rc, cw_http
-        if _classify_job_wait(cw_rc, cw_doc, jid) == "ended":
+        if _classify_job_wait(cw_rc, cw_doc, jid, confirming_kill=True) == "ended":
             active_job_id = None
             job_unsettled = False
             return True, None, jk_rc, jk_http
@@ -2739,7 +2745,7 @@ def _run_writer_mode(
                 [provider_cmd, pid, "job-wait", vm_id, job_id, str(wait_s)],
                 deadline=work_deadline,
             )
-            w_doc = _decode_json_object(w_out)
+            w_doc = _decode_job_wait(w_out, pid)
             if key_matcher is not None and w_doc:
                 for stream_field in ("stdout", "stderr"):
                     if isinstance(w_doc.get(stream_field), str):
