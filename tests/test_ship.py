@@ -29,6 +29,8 @@ DIGEST = hashlib.sha256(DIFF).hexdigest()
 CHANGE = "src/item.py"
 OUTSIDE = "outside.txt"
 RUN = 721
+REVIEWERS = (("blind_primary", "anthropic", "claude-synthetic"), ("blind_secondary", "google", "gemini-synthetic"),
+             ("security", "xai", "grok-synthetic"))
 
 
 class Interrupted(BaseException):
@@ -73,14 +75,22 @@ class ShipTest(unittest.TestCase):
         self.dispatches = []
         self.merges = []
 
-    def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST):
+    def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST, reviewers=REVIEWERS):
         directory = self.root / f"evidence-{pr}"
         ledger = Ledger(str(directory))
         binding = dict(repo=REPO, commit=base, sha=head, diff_sha256=diff, risk=risk)
+        planned = {event["node"] for event in ledger.read_events() if event["type"] == "graph_accepted"}
+        if risk == "high" and "writer" not in planned:
+            ledger.append_many([
+                dict(type="handover", node="writer", node_type="implement", repo=REPO, risk=risk,
+                     graph=json.dumps(dict(item_ref="writer", kind="implement",
+                                           source=dict(plan_sha256="a" * 64, approval="synthetic")))),
+                dict(type="graph_accepted", node="writer"),
+            ])
         ledger.append(dict(binding, type="accept", node="writer", node_type="implement",
                            status="accepted", family="openai", model="gpt-synthetic"))
         verdicts = []
-        for family, model in [("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")]:
+        for role, family, model in reviewers:
             node = f"review-{family}"
             report = f"{node}.json"
             verdict = dict(repo=REPO, base=base, tip=head, diff_sha256=diff, verdict="approve")
@@ -90,9 +100,21 @@ class ShipTest(unittest.TestCase):
                 ledger, node=node, session=node, repo=REPO, base_sha=base, tip_sha=head,
                 diff_sha256=diff, verdict_doc=verdict, verdict_sha256=digest,
                 audit_sha256="f" * 64, served_family=family, served_model=model))
-            ledger.append(dict(type="receipt", node_type="review", node=node, status="completed", report_path=report))
+            dispatch_binding = {}
+            if risk == "high":
+                dispatch_binding = dict(attempt=1, fence=1)
+                if node not in planned:
+                    ledger.append_many([
+                        dict(type="handover", node=node, node_type="review", repo=REPO, risk=risk,
+                             graph=json.dumps(dict(item_ref=node, kind="review", review_role=role))),
+                        dict(type="graph_accepted", node=node, writer_node_id="writer"),
+                    ])
+                ledger.append(dict(dispatch_binding, type="submit", node=node, node_type="review", status="submitted",
+                                   sample_ref=node, repo=REPO, family=family, model=model))
+            ledger.append(dict(dispatch_binding, type="receipt", node_type="review", node=node, status="completed",
+                               report_path=report, sample_ref=node, exit_code=0, family=family, model=model))
             ledger.append(dict(binding, type="accept", node_type="review", node=node, status="accepted",
-                               family=family, model=model, sample_ref=f"verdict:{digest}"))
+                               family=family, model=model, sample_ref=f"verdict:{digest}", **dispatch_binding))
             verdicts.append(report)
             if risk == "normal":
                 break
@@ -441,16 +463,19 @@ class ShipTest(unittest.TestCase):
 
     def test_s1_high_requires_two_families(self):
         self.task["verdicts"].pop()
-        self.refuse("insufficient_families", preflight=True)
+        self.refuse("insufficient_high_risk_reviews", preflight=True)
+        self.task["verdicts"].pop()
+        self.refuse("insufficient_high_risk_reviews", preflight=True)
 
     def test_s1_repeated_review_does_not_supply_a_family(self):
         self.task["verdicts"][1] = self.task["verdicts"][0]
-        self.refuse("insufficient_families", preflight=True)
+        self.refuse("review_proof_mismatch", preflight=True)
 
     def test_s1_writer_family_is_excluded(self):
         ledger = Ledger(self.task["engine_state_dir"])
-        ledger.append({**ledger.read_events()[0], "family": "google", "model": "gemini-synthetic"})
-        self.refuse("insufficient_families", preflight=True)
+        writer = next(event for event in ledger.read_events() if event["type"] == "accept" and event["node"] == "writer")
+        ledger.append({**writer, "family": "google", "model": "gemini-synthetic"})
+        self.refuse("duplicate_reviewer_family", preflight=True)
 
     def test_s1_revoked_ledger_accept(self):
         ledger = Ledger(self.task["engine_state_dir"])
@@ -612,7 +637,7 @@ class ShipTest(unittest.TestCase):
         for text in (f"gate_run={RUN}", f"merge_commit={SQUASH}", f"tree={TREE}",
                      "test (ubuntu-latest, py3.9) 17s", "test (ubuntu-latest, py3.12) 23s"):
             self.assertIn(text, mail)
-        for family, model in (("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")):
+        for _, family, model in REVIEWERS:
             line = f"family={family} range={BASE}..{HEAD} diff={DIGEST} verdict=review-{family}.json model={model}"
             self.assertIn(line, mail)
             self.assertIn(line, self.comments[0]["body"])
