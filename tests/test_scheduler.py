@@ -247,13 +247,20 @@ class GraphValidationRulesTests(unittest.TestCase):
             validate_graph([w_high, only_one], enforce_high_risk_topology=True)
         self.assertEqual(ctx.exception.code, "incomplete_review_topology")
 
-        # Missing security review also rejected
+        # Required graph validation rejects an incomplete role set.
         two_blind = [
             make_node("r-1", [], deps=["w-h"], typ="review", risk="high", review_role="blind_primary"),
             make_node("r-2", [], deps=["w-h"], typ="review", risk="high", review_role="blind_secondary"),
         ]
-        with self.assertRaises(GraphError):
-            validate_graph([w_high] + two_blind, enforce_high_risk_topology=True)
+        for options in ({}, {"require_reviews": True}, {"enforce_high_risk_topology": True}):
+            with self.assertRaises(GraphError) as ctx:
+                validate_graph([w_high] + two_blind, **options)
+            self.assertEqual(ctx.exception.code, "incomplete_review_topology")
+        security = make_node("security", [], deps=["w-h"], typ="review", risk="high", review_role="security")
+        self.assertTrue(validate_graph([w_high, *two_blind, security], require_reviews=True))
+        with self.assertRaises(GraphError) as ctx:
+            validate_graph([w_high, two_blind[0], {**two_blind[1], "review_role": "blind_primary"}, security], require_reviews=True)
+        self.assertEqual(ctx.exception.code, "incomplete_review_topology")
 
     # --- Rule 4 & Type Enum ---
     def test_rule4_readonly_nodes_must_have_empty_owned_files(self):
@@ -733,9 +740,9 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory() as state:
                 ledger = Ledger(state)
                 writer = make_node("w", risk="high")
-                primary = make_node("p", typ="review", deps=["w"], review_role="blind_primary")
-                secondary = make_node("s", typ="review", deps=["w"], review_role="blind_secondary")
-                security = make_node("sec", typ="review", deps=["w"], review_role="security")
+                primary = make_node("p", typ="review", deps=["w"], review_role="blind_primary", risk="high")
+                secondary = make_node("s", typ="review", deps=["w"], review_role="blind_secondary", risk="high")
+                security = make_node("sec", typ="review", deps=["w"], review_role="security", risk="high")
                 scheduler = Scheduler([writer, primary, secondary, security], ledger)
                 record_bound_completion(ledger, scheduler, "w", scheduler.claim("w", now=1),
                                         actual={"family": "openai", "model": "gpt-5.4"})
@@ -748,7 +755,9 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
                 if ending not in {"mismatch", "missing_model"}:
                     self.assertEqual(scheduler.review_exclusion("s")["excluded"], {"openai", "anthropic"})
                     self.assertEqual(scheduler.review_exclusion("s")["required_reviewer_families"], 1)
-                self.assertEqual(scheduler.review_exclusion("sec")["excluded"], {"openai"})
+                    self.assertEqual(scheduler.review_exclusion("sec")["excluded"], {"openai", "anthropic"})
+                else:
+                    self.assertEqual(scheduler.review_exclusion("sec")["reason"], "unverifiable_sibling_family")
                 if ending in {"receipt", "needs_human", "unconfirmed", "bad_receipt", "bad_submit"}:
                     ledger.append({"type": "submit", "status": "submitted", "family": "google" if ending == "bad_submit" else "anthropic", **common})
                 if ending in {"release", "reject", "unknown_submitted"}:
@@ -790,7 +799,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
         by_id = {node["id"]: node for node in (high, low, primary, secondary, transitive, middle)}
         self.assertEqual(resolve_review_exclusion(primary, by_id)["excluded"], {"openai", "google"})
         self.assertEqual(resolve_review_exclusion(secondary, by_id)["excluded"], {"openai", "anthropic"})
-        self.assertEqual(resolve_review_exclusion(transitive, by_id)["excluded"], {"openai"})
+        self.assertEqual(resolve_review_exclusion(transitive, by_id)["excluded"], {"openai", "anthropic"})
         del low["actual"]
         self.assertTrue(resolve_review_exclusion(primary, by_id)["blocked"])
 
@@ -931,7 +940,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
         self.assertEqual(excl["excluded"], frozenset({"openai"}))
         self.assertNotIn("google", excl["excluded"])
 
-        # 6. High risk needs 2 distinct non-writer families; <2 blocks; blind_secondary excludes blind_primary
+        # 6. Blind review requires a pair, and security excludes both routed blind families.
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
             nodes = generate_review_nodes([make_node("w1", ["src/a.py"], risk="high")])
@@ -942,7 +951,8 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             )
             cw = sched.claim("w1", now=100.0)
             record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai", "model": "gpt-5.4"}, now=110.0)
-            self.assertEqual([node["review_role"] for node in sched.ready(now=111.0)], ["security"])
+            self.assertEqual(sched.ready(now=111.0), [])
+            self.assertEqual(sched.blocked_reviews(now=111.0)["rev-w1-security"], "three_reviewer_families_unavailable")
 
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
@@ -961,6 +971,10 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             by_id = {n["id"]: n for n in sched.ready(now=121.0)}
             self.assertEqual(by_id["rev-w1-blind-2"]["exclude_families"], ["google", "openai"])
             self.assertEqual(by_id["rev-w1-blind-2"]["eligible_families"], ["xai"])
+            secondary = sched.claim("rev-w1-blind-2", now=121.0)
+            record_bound_completion(ledger, sched, "rev-w1-blind-2", secondary,
+                                    actual={"family": "xai", "model": "grok-4"}, now=122.0)
+            self.assertEqual(sched.blocked_reviews(now=123), {"rev-w1-security": "three_reviewer_families_unavailable"})
 
     def test_p1_backpressure_claim_batch_enforces_stacked_prep_limit_atomically(self):
         with tempfile.TemporaryDirectory() as d:
