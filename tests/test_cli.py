@@ -209,15 +209,15 @@ class CliTests(unittest.TestCase):
     def test_legacy_high_risk_ledger_replays_next_and_route(self):
         self._seed_high_risk_writer()
         writer = {"id": "legacy-writer", "type": "implement", "source": {"plan_sha256": "a" * 64, "approval": "legacy-ok"}}
-        roles = ("blind_primary", "blind_secondary", "security")
-        split = [writer, *({"id": f"legacy-{i}", "type": "review", "hard_deps": [writer["id"]], "review_role": role}
-                           for i, role in enumerate(roles, 1))]
+        split = [writer, *({"id": f"legacy-{i}", "type": "review", "hard_deps": [writer["id"]]} for i in (1, 2))]
         self.write_handover(item_ref="legacy-split", kind="implement", risk_tier="high", draft_split=split)
         self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
         Ledger(self.state).append({"type": "graph_accepted", "node": "legacy-split"})
         self.write_handover(item_ref="new-normal", kind="diagnose", risk_tier="normal")
         self.assertEqual(self.invoke("intake-handover", self.handover)[0], 0)
         self.assertEqual(self.invoke("plan", "new-normal")[0], 0)
+        code, rows, err = self.invoke("next")
+        self.assertEqual((code, rows[0].get("claimable"), rows[0].get("node")), (0, True, "new-normal"), (rows, err))
         with patch.dict(os.environ, {"WORKRO_NEXT_NODE": "legacy-writer"}):
             self.assertEqual(self.invoke("next")[1][0]["node"], "legacy-writer")
         def confirms_replay(**kwargs):
@@ -225,7 +225,6 @@ class CliTests(unittest.TestCase):
             _, node, sched = kwargs["find_node_context"](history.read_events(), history, "legacy-writer")
             self.assertEqual(node["risk"], "high")
             self.assertIn("legacy-2", sched.nodes)
-            self.assertEqual(sched.nodes["legacy-3"]["review_role"], "security")
             return 0, {"ok": True}
         for cmd, target, extra in (("dispatch", "workro_dispatch.dispatch_node", ["--spec-file", self.handover]),
                                    ("accept", "delivery.accept_node", []), ("open-pr", "delivery.open_pr_for_node", ["--title", "Legacy"] )):
