@@ -1576,7 +1576,7 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertNotIn(db["dispatches"][secondary][1]["family"], {"openai", "anthropic"})
 
         calls = self._read_log(self.workro_log)
-        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
         self.assertEqual(calls[-1][:2], ["open-pr", writer])
 
     def test_s5_remote_a_review_leg_stopped_by_verb_is_reassigned_by_driver(self) -> None:
@@ -1623,6 +1623,7 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                         "lane": "remote_rev_grok_1", "placement": "remote-a", "family": "xai",
                         "agent": "grok", "model": "grok-4", "submit_reason": "orca_env:remote-a-env;attempt_task=0",
                     },
+                    {"lane": "local_rev_xai_1", "placement": "local", "family": "xai", "model": "grok-4"},
                     {"lane": "local_rev_google_1", "placement": "local", "family": "google", "model": "gemini-3-pro"},
                 ],
                 "worker_modes": {"ctx_remstopsec1": "hang"},
@@ -1671,8 +1672,9 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(len(db["dispatches"][primary]), 1)
         self.assertEqual(len(db["dispatches"][secondary]), 2)
         self.assertEqual(db["dispatches"][secondary][0]["lane"], "remote_rev_grok_1")
-        self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_google_1")
-        self.assertEqual([c[1] for c in workro_calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_xai_1")
+        self.assertEqual(db["dispatches"]["t1-rev-security"][0]["lane"], "local_rev_google_1")
+        self.assertEqual([c[1] for c in workro_calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
         self.assertEqual(workro_calls[-1][:2], ["open-pr", writer])
 
     def test_s5_remote_a_review_leg_stopped_during_collect_without_leg_deadline_is_reassigned(self) -> None:
@@ -1719,6 +1721,7 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                         "lane": "remote_rev_grok_1", "placement": "remote-a", "family": "xai",
                         "agent": "grok", "model": "grok-4", "submit_reason": "orca_env:remote-a-env;attempt_task=0",
                     },
+                    {"lane": "local_rev_xai_1", "placement": "local", "family": "xai", "model": "grok-4"},
                     {"lane": "local_rev_google_1", "placement": "local", "family": "google", "model": "gemini-3-pro"},
                 ],
                 "worker_modes": {"ctx_remstopcol1": "hang"},
@@ -1767,8 +1770,9 @@ class StopVerbDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(len(db["dispatches"][primary]), 1)
         self.assertEqual(len(db["dispatches"][secondary]), 2)
         self.assertEqual(db["dispatches"][secondary][0]["lane"], "remote_rev_grok_1")
-        self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_google_1")
-        self.assertEqual([c[1] for c in workro_calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual(db["dispatches"][secondary][1]["lane"], "local_rev_xai_1")
+        self.assertEqual(db["dispatches"]["t1-rev-security"][0]["lane"], "local_rev_google_1")
+        self.assertEqual([c[1] for c in workro_calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
         self.assertEqual(workro_calls[-1][:2], ["open-pr", writer])
 
 

@@ -555,6 +555,9 @@ class TestReviewCoordinationClock(unittest.TestCase):
             if review.endswith("blind_secondary"):
                 self.assertTrue(primary_done.wait(10))
                 self.clock.now += 600  # the secondary returns ten minutes after the primary
+            if review.endswith("security"):
+                self.assertEqual(set(verdict_times), {"rev-blind_primary", "rev-blind_secondary"})
+                self.clock.now += 60  # the security seat starts only after both blind reviews returned
             path = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(verdict("approve")), encoding="utf-8")
@@ -572,9 +575,10 @@ class TestReviewCoordinationClock(unittest.TestCase):
             history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
             writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
             allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s")
-        self.assertEqual((len(passed), rejected), (2, []))
-        first, joined = verdict_times["rev-blind_primary"], verdict_times["rev-blind_secondary"]
-        self.assertEqual(joined - first, 600)
+        self.assertEqual(([review for review, _ in passed], rejected),
+                         (["rev-blind_primary", "rev-blind_secondary", "rev-security"], []))
+        first, joined = verdict_times["rev-blind_primary"], verdict_times["rev-security"]
+        self.assertEqual(joined - first, 660)
         persisted = accept.load_review_state(self.state_path)
         self.assertEqual(persisted["started"], joined)
         self.assertNotIn("reviewing", persisted)
@@ -608,12 +612,13 @@ class TestReviewCoordinationClock(unittest.TestCase):
             allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s")
         self.assertIsNone(passed)
         self.assertEqual(rejected, [])
+        self.assertFalse(any(event["node"] == "rev-security" for event in history.read_events()))
         persisted = accept.load_review_state(self.state_path)
         self.assertEqual(persisted["retry_slot"], "rev-blind_secondary")
         self.assertNotIn("started", persisted)
         self.assertIsNone(accept.resume_review(persisted, self.BUDGET))
 
-        # After the malformed slot is retried and both required slots return valid verdicts, the clock starts.
+        # After the malformed slot is retried and every required slot returns a valid verdict, the clock starts.
         self.clock.now += 600
         state["reviewing"] = True
         passed, rejected = accept.review_revision(
@@ -621,7 +626,8 @@ class TestReviewCoordinationClock(unittest.TestCase):
             writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="goal",
             allowed_files=["app.py"], verify_commands=["true"], drive=drive, budget=lambda _pl: "300s",
             now=1700000610.0)
-        self.assertEqual((len(passed), rejected), (2, []))
+        self.assertEqual(([review for review, _ in passed], rejected),
+                         (["rev-blind_primary", "rev-blind_secondary-verdict-retry", "rev-security"], []))
         joined_state = accept.load_review_state(self.state_path)
         self.assertEqual(joined_state["started"], self.clock.now)
         self.assertEqual(accept.review_time_remaining(accept.resume_review(joined_state, self.BUDGET)), self.BUDGET)
