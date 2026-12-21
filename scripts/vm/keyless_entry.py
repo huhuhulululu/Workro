@@ -2316,6 +2316,28 @@ def _scan_git_tree_blobs(
                     pass
 
 
+_WRITER_FAIL_FLAGS: Tuple[str, ...] = (
+    "timed_out",
+    "truncated",
+    "oom_killed",
+    "signal",
+    "egress_denied",
+    "error",
+    "invalid_utf8",
+    "ambiguous",
+)
+
+
+def _format_writer_failure_reason(result: Dict[str, Any]) -> str:
+    ec = result.get("exit_code")
+    exit_label = str(ec) if type(ec) is int else "none"
+    flags = [flag for flag in _WRITER_FAIL_FLAGS if result.get(flag)]
+    prefix = f"vm_writer_failed:exit={exit_label}"
+    if flags:
+        return f"{prefix},{','.join(flags)}"
+    return prefix
+
+
 def _scan_writer_return(
     stage: str, result: Dict[str, Any], report: Dict[str, Any], key: bytearray, deadline: float,
     matcher: Optional[vm_keyscan._KeyMatcher] = None,
@@ -2342,7 +2364,7 @@ def _scan_writer_return(
         if report.get("output_overflow"):
             return None, failed
         if not _successful_exec(result):
-            return None, "vm_writer_failed"
+            return None, _format_writer_failure_reason(result)
         if len(outputs) != 2 or set(report) != {"writer_status_read", "key_hit", "output_b64", "patch_b64"}:
             return None, failed
         patch = decode_patch_b64(report["patch_b64"])
