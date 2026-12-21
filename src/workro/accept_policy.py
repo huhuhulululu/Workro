@@ -11,6 +11,7 @@ import unicodedata
 
 from .accept_core import *
 from .accept_paths import *
+from .scheduler import HIGH_RISK_REVIEW_ROLES, replay_lineage
 
 def parse_push_credential(raw: Any, *, forbidden_roots: Sequence[Union[str, Path]] = (), push_url: Optional[str] = None) -> Tuple[Optional[PushCredential], Optional[str]]:
     """Validate operator push_credential fail-closed; when push_url is set, enforce exact host match."""
@@ -191,6 +192,88 @@ def read_bound_review(state_dir: str, report_path: Any, binding: Tuple[str, str,
         return None, path, "invalid_verdict_file", detail
     verdict, err, detail = _validate_strict_verdict(doc, expected_binding=binding)
     return verdict, path, err, detail
+
+
+def _review_scheduler(ledger, events):
+    from . import cli
+
+    try:
+        return cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None, None
+    except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
+        return None, "insufficient_high_risk_reviews"
+
+
+def _writer_requires_high_risk_reviews(events, node, writer):
+    if writer and writer.get("risk") == "high":
+        return True
+    current = {}
+    for event in reversed(events):
+        if event.get("node") == node and (event.get("type") == "handover"
+                or (event.get("type") == "submit" and event.get("status") in (None, "submitted"))):
+            current.setdefault(event["type"], event.get("risk"))
+    return "high" in current.values()
+
+
+def _passing_review_reports(ledger, scheduler, lineage, *, node, repo, base, tip, diff):
+    from . import dispatch
+
+    reports = {}
+    for review, upstreams in scheduler.review_upstreams.items():
+        if node not in upstreams:
+            continue
+        state = lineage.get(review, {})
+        receipt = state.get("receipt")
+        if not receipt or state["submit"].get("repo") != repo:
+            continue
+        try:
+            verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip, diff_sha256=diff)
+        except (OSError, ValueError):
+            continue
+        if verdict["verdict"].lower() in PASSING_VERDICTS:
+            reports[review] = verdict
+    return reports
+
+
+def _high_risk_review_error(events, scheduler, reports, families, *, node, repo, base, tip, diff, writer_family):
+    # A caller can supply only the evidence it verified. Other passing nodes still veto the decision.
+    if None in families.values():
+        return "insufficient_high_risk_reviews"
+    if writer_family in families.values() or len(set(families.values())) != len(families):
+        return "duplicate_reviewer_family"
+    if len(families) != len(HIGH_RISK_REVIEW_ROLES) or reports.keys() - families.keys():
+        return "insufficient_high_risk_reviews"
+
+    decisions = {}
+    for event in events:
+        if (event.get("type") in ("accept", "reject") and event.get("node_type") == "review"
+                and event.get("repo") == repo and _normalize_git_sha(event.get("commit")) == base
+                and _normalize_git_sha(event.get("sha")) == tip):
+            decisions[event.get("node")] = event
+
+    roles = set()
+    for review, upstreams in scheduler.review_upstreams.items():
+        if node not in upstreams:
+            continue
+        if review in families:
+            roles.add(scheduler.nodes[review].get("review_role"))
+        else:
+            decision = decisions.get(review, {})
+            if decision.get("type") == "accept" and _normalize_sha256(decision.get("diff_sha256")) == diff:
+                return "insufficient_high_risk_reviews"
+    if any(role not in roles for role in HIGH_RISK_REVIEW_ROLES):
+        return "insufficient_high_risk_reviews"
+    return None
+
+
+def _accepted_review_error(ledger, events, families, *, node, repo, base, tip, diff, writer_family):
+    scheduler, error = _review_scheduler(ledger, events)
+    if error or not scheduler:
+        return "insufficient_high_risk_reviews"
+    lineage = replay_lineage(events, scheduler.review_upstreams)
+    reports = _passing_review_reports(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff)
+    return _high_risk_review_error(events, scheduler, reports, families, node=node, repo=repo, base=base, tip=tip,
+                                   diff=diff, writer_family=writer_family)
+
 
 REVIEW_STOP_LOSS = "review stop-loss elapsed (12-minute coordination budget from joined review verdicts)"
 REWORK_WRITER_EXPIRED = "rework writer expiry elapsed (persisted writer budget exhausted)"

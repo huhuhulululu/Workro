@@ -2439,6 +2439,27 @@ class _WorkroRunRealEndToEndBase:
             capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
         return tip
 
+    def _assert_missing_security(self, process, writer, events):
+        self.assertEqual(process.returncode, 1, process.stderr)
+        refused = [e for e in events if e.get("node") == writer and e["type"] == "reject"
+                   and e.get("reason") == "remote_accept_insufficient_high_risk_reviews"]
+        self.assertEqual(len(refused), 1, process.stderr)
+        self.assertFalse(any(e["type"] in ("accept", "pr_opened") and e.get("node") == writer for e in events))
+        self.assertFalse(self.gh_log.exists() and any(json.loads(line)["argv"][:2] == ["pr", "create"]
+                                                     for line in self.gh_log.read_text().splitlines()))
+        decision = refused[0]
+        passed = {}
+        for event in events:
+            if event["type"] != "receipt" or event.get("node_type") != "review" or event.get("status") != "completed":
+                continue
+            verdict, _, error, _ = accept.read_bound_review(
+                str(self.state_dir), event.get("report_path"), (REPO_KEY, decision["commit"], decision["sha"]))
+            if not error and verdict["verdict"] in accept.PASSING_VERDICTS:
+                self.assertEqual(verdict["diff_sha256"], decision["diff_sha256"])
+                passed[event["node"]] = event["family"]
+        self.assertEqual(len(passed), 2)
+        return passed
+
     def _assert_e11_resume_proc(self, proc) -> None:
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("remote accept guard refused e11-impl: already_accepted", proc.stderr)
@@ -2760,20 +2781,17 @@ raise SystemExit(cli.main(args))
 class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     """Real bin/workro-run -> real bin/workro -> fake_agy_dispatch.sh + fake orca + fake gh."""
 
-    def test_high_risk_remote_driver_opens_after_two_distinct_reviews(self):
+    def test_high_risk_remote_driver_refuses_two_distinct_blind_reviews(self):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)
         orca_doc = json.loads(self.orca_state.read_text())
         self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve", "approve"])))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
-        self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
-        accepted = next(ev for ev in events if ev["type"] == "accept" and ev["node"] == "high-impl")
-        self.assertEqual(accepted["review_families"], ["anthropic", "xai"])
-        self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-blind_secondary"])
-        self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 1)
+        passed = self._assert_missing_security(process, "high-impl", events)
+        self.assertEqual(passed, {"high-rev-blind_primary": "anthropic", "high-rev-blind_secondary": "xai"})
 
-    def test_high_risk_accepts_a_clean_patch_with_only_speculative_notes(self):
+    def test_high_risk_speculative_notes_pass_blind_review_but_still_need_security(self):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)
         orca_doc = json.loads(self.orca_state.read_text())
@@ -2784,11 +2802,9 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         ]})
         self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=[notes, "approve"])))
         result = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
-        self.assertEqual(result.returncode, 0, result.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertFalse(any(e.get("reason") == "review_rework" for e in events))
-        self.assertTrue(any(e.get("reason") == "remote_accept_ok" for e in events))
-        self.assertTrue(any(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()))
+        self._assert_missing_security(result, "high-impl", events)
 
     def test_high_risk_retries_one_malformed_verdict_with_two_distinct_passing_reviewers(self):
         branch = "workro/high-impl"
@@ -2796,11 +2812,10 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         cfg = json.loads(self.orca_state.read_text())
         self.orca_state.write_text(json.dumps(dict(cfg, decisions=["{", "approve", "approve"])))
         result = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
-        self.assertEqual(result.returncode, 0, result.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
-        accepted = next(e for e in events if e.get("reason") == "remote_accept_ok")
-        self.assertEqual(set(accepted["review_families"]), {"anthropic", "xai"})
-        self.assertEqual(sum(n.endswith("-verdict-retry") for n in accepted["review_nodes"]), 1)
+        passed = self._assert_missing_security(result, "high-impl", events)
+        self.assertEqual(set(passed.values()), {"anthropic", "xai"})
+        self.assertEqual(sum(n.endswith("-verdict-retry") for n in passed), 1)
         self.assertFalse(any(e.get("reason") == "review_rework" for e in events))
 
     def test_high_risk_rework_runs_both_reviews_for_the_new_tip(self):
@@ -2836,8 +2851,8 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.orca_state.write_text(json.dumps(dict(orca_doc, diff_by_tip={next_tip: diff},
                                                   decisions=[primary, secondary, "approve", "approve"])))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
-        self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
+        passed = self._assert_missing_security(process, "high-impl", events)
         rejections = [ev for ev in events if ev.get("reason") == "review_rework"]
         self.assertEqual(len(rejections), 1)
         rejection = rejections[0]
@@ -2852,9 +2867,9 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         for path in ("verdict.json", "../outside/verdict.json", str(self.tmp / "outside/verdict.json")):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "invalid saved rejection"):
                 dispatch.resume_rework(str(self.state_dir), {**rejection, "review_rework_paths": [path]})
-        accepted = next(ev for ev in events if ev.get("reason") == "remote_accept_ok")
-        self.assertEqual(accepted["sha"], next_tip)
-        self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-blind_secondary"])
+        refused = next(ev for ev in events if ev.get("reason") == "remote_accept_insufficient_high_risk_reviews")
+        self.assertEqual(refused["sha"], next_tip)
+        self.assertCountEqual(passed, ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-blind_secondary"])
 
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:
         branch = "workro/e7-impl"

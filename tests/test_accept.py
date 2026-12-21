@@ -55,6 +55,7 @@ from tests._helpers_accept_exec import (
     _make_audit_record,
     _make_gh_pr_view_payload,
     _make_verdict,
+    _seed_review_split,
     _seed_writer_accept,
     _store_path_for,
     AcceptTmpCase,
@@ -1912,10 +1913,13 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
         impl_accepts = [e for e in self.ledger.read_events() if e["type"] == "accept" and e.get("node_type") != "review"]
         self.assertEqual(impl_accepts, [])
 
-    def test_high_risk_requires_two_distinct_non_writer_families(self) -> None:
+    def test_high_risk_requires_three_distinct_non_writer_families(self) -> None:
+        reviews = ["n-rev-1", "n-rev-3", "n-rev-4"]
+        _seed_review_split(self.ledger, REPO_NAME, "n-hi-3", reviews)
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-1", session="s1", requested="gpt-5.4", served="gpt-5.4", ts=80.0)
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-2", session="s2", requested="o3-mini", served="o3-mini", ts=81.0)
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-3", session="s3", requested="grok-4", served="grok-4", ts=82.0)
+        _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-4", session="s4", requested="gemini-3", served="gemini-3", ts=83.0)
         runner = FakeRunner(worker_dir=self.worker)
 
         res_one = awr(
@@ -1956,7 +1960,7 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
             node="n-hi-3",
             risk="high",
             repo_policy=self.policy,
-            review_nodes=["n-rev-1", "n-rev-3"],
+            review_nodes=reviews,
             writer_actual=self.writer_actual,
             now=202.0,
         )
@@ -2769,7 +2773,6 @@ class TestLocalGitIntegrationNoNetwork(AcceptTmpCase):
     tmp_prefix = "workro-localgit-test-"
     make_worker = False
     make_ledger = True
-    resolve_tmp = True
 
 
 
