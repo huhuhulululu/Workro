@@ -238,6 +238,9 @@ def coverage(repo, task, diff):
                 lines[family] = (f"family={family} range={task.base_sha}..{task.head} "
                                  f"diff={diff} verdict={path} model={model}")
         if task.risk == "high":
+            prior_missing = accept_policy._prior_missing_role_reject(
+                events, node=writer_node, attempt=writer_event.get("attempt"), fence=writer_event.get("fence"))
+            require(prior_missing is None, prior_missing)
             writer_families = accept_remote._review_writer_families(
                 writer_node, writer, lineage, scheduler, [node for _, node in passed.values()])
             require(None not in writer_families, "writer_proof_mismatch")
@@ -246,6 +249,9 @@ def coverage(repo, task, diff):
                 security_receipted=accept_remote._security_receipted(
                     ledger, lineage, roles, repo=repo, base=task.base_sha, tip=task.head))
             require(error is None, error)
+            require(not accept_remote._has_unlabelled_passing_review(
+                ledger, events, scheduler, lineage, writer=writer_node, repo=repo, base=task.base_sha, tip=task.head),
+                "unlabelled_high_risk_review")
         else:
             require(bool(lines), "insufficient_families")
         return sorted(lines.values())
