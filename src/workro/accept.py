@@ -484,7 +484,9 @@ def accept_worker_result(
         ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
         if l_reason is not None or ledger_events is None:
             return AcceptResult(ok=False, reason=l_reason or "corrupt_ledger", detail=l_detail, intake=intake)
-        if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
+        # The review plan reads the ledger itself: a failed read there ends this call as corrupt_ledger.
+        plan_ledger = _ReadCheckedLedger(ledger)
+        if risk != "high" and _recorded_high_risk(plan_ledger, ledger_events, clean_node):
             risk = "high"
 
         review_results: List[ReviewEvidenceResult] = []
@@ -676,7 +678,7 @@ def accept_worker_result(
                     )
                 if risk == "high":
                     re_err = _accepted_review_error(
-                        ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
+                        plan_ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
                         tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
                     )
                     if not re_err and not all(
@@ -717,6 +719,9 @@ def accept_worker_result(
             ledger_event=accept_ev,
             rules_digest=eff_rules_digest,
         )
+    except LedgerReadFailed as exc:
+        # Nothing was decided: no reject is written for evidence that could not be read.
+        return AcceptResult(ok=False, reason="corrupt_ledger", detail=str(exc))
     finally:
         lock_stack.close()
         for root in snapshot_roots:

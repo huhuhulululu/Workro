@@ -857,11 +857,16 @@ def _open_remote_pr_locked(
     acc_idx = max(i for i, e in enumerate(events) if e is acc)
     diff = acc.get("diff_sha256")
     revision = dict(node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
-    reviews, review_error = _proving_remote_reviews(ledger, events, **revision)
-    # Only high-risk reviews require blind roles and come directly from the guard.
-    review_risk = "high"
-    if not review_error and not reviews:
-        reviews, review_risk, review_error = _normal_remote_reviews(ledger, events, **revision)
+    # Both lookups build the review plan, which reads the ledger itself: a failed read is not a review decision.
+    plan_ledger = _ReadCheckedLedger(ledger)
+    try:
+        reviews, review_error = _proving_remote_reviews(plan_ledger, events, **revision)
+        # Only high-risk reviews require blind roles and come directly from the guard.
+        review_risk = "high"
+        if not review_error and not reviews:
+            reviews, review_risk, review_error = _normal_remote_reviews(plan_ledger, events, **revision)
+    except LedgerReadFailed as exc:
+        return OpenPRResult(ok=False, reason="corrupt_ledger", detail=str(exc))
     if review_error:
         return OpenPRResult(ok=False, reason=review_error, detail="missing distinct passing high-risk reviews")
     prior_pr = find_remote_pr_opened(events, after=acc_idx, node=node, repo=repo, tip_sha=norm_tip)

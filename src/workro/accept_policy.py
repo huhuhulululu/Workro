@@ -200,6 +200,7 @@ def _review_scheduler(ledger, events):
     try:
         return cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None, None
     except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
+        # LedgerReadFailed is none of these: a read-checked ledger's read error is not a plan error.
         return None, "insufficient_high_risk_reviews"
 
 
@@ -218,10 +219,13 @@ def _recorded_high_risk(ledger, events, node):
     """True when the plan or the writer's own handover or submit records it at high tier.
 
     A plan that cannot be built leaves the recorded events to decide, so a lower-tier
-    decision is the same with or without the plan.
+    decision is the same with or without the plan. A failed read of a read-checked
+    ledger is not such a plan: it is raised.
     """
     try:
         scheduler, _ = _review_scheduler(ledger, events)
+    except LedgerReadFailed:
+        raise
     except Exception:
         scheduler = None
     return _writer_requires_high_risk_reviews(events, node, scheduler.nodes.get(node) if scheduler else None)

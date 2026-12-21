@@ -487,6 +487,38 @@ def _safe_read_ledger_events(ledger: Ledger) -> Tuple[Optional[List[Dict[str, An
     except (LedgerError, OSError, ValueError) as exc:
         return None, "corrupt_ledger", f"unable to read ledger: {exc}"
 
+
+class LedgerReadFailed(Exception):
+    """A ledger read failed in code that must not decide without it; the caller refuses with corrupt_ledger."""
+
+
+class _ReadCheckedLedger(Ledger):
+    """View of a ledger for code that reads it out of the caller's sight, such as the review plan build.
+
+    A failed read raises LedgerReadFailed. Handlers that turn a plan that cannot be built into
+    a review decision do not catch it, so it reaches the caller. The lock and the writes stay
+    with the wrapped ledger.
+    """
+
+    def __init__(self, ledger: Ledger) -> None:
+        self._ledger = ledger
+        self.state_dir, self.path, self.lock_path = ledger.state_dir, ledger.path, ledger.lock_path
+
+    def exclusive_lock(self):
+        return self._ledger.exclusive_lock()
+
+    def append(self, event):
+        self._ledger.append(event)
+
+    def append_many(self, events):
+        self._ledger.append_many(events)
+
+    def read_events(self):
+        events, _reason, detail = _safe_read_ledger_events(self._ledger)
+        if events is None:
+            raise LedgerReadFailed(detail)
+        return events
+
 def _fallback_fields(minimal: Dict[str, Any], keys: Tuple[str, ...], fields: Mapping[str, Any], *, per_field: bool) -> Dict[str, Any]:
     """Grow a minimal ledger event. per_field keeps each key only when that candidate validates."""
     if per_field:
