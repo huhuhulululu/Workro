@@ -848,9 +848,6 @@ def resolve_review_exclusion(
     needs_two = bool(high_writers and not live_sibling and role in BLIND_REVIEW_ROLES)
     if needs_two and len(eligible) < 2:
         return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
-    if (high_writers and (role in BLIND_REVIEW_ROLES or role == "security")
-            and len((pool | excluded) - writer_excluded) < len(HIGH_RISK_REVIEW_ROLES)):
-        return _exclusion_result(True, "three_reviewer_families_unavailable", excluded)
     return _exclusion_result(
         False, None, excluded, eligible, 2 if needs_two else 1,
         live_sibling=live_sibling,

@@ -2802,27 +2802,6 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-security", "high-rev-blind_secondary"])
         self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 1)
 
-    def test_h1_two_non_writer_families_dispatches_zero_review_workers(self):
-        branch = "workro/h1two-impl"
-        tip = self._setup_high_risk_stack(branch, security=False)
-        orca_doc = json.loads(self.orca_state.read_text())
-        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
-        process = self._run_real_driver("h1two", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
-        self.assertNotEqual(process.returncode, 0, process.stderr)
-        self.assertIn("three_reviewer_families_unavailable", process.stderr)
-        events = ledger.Ledger(str(self.state_dir)).read_events()
-        review_events = [
-            ev for ev in events
-            if str(ev.get("node", "")).startswith("h1two-rev-")
-            and ev.get("type") in ("route", "submit", "receipt")
-        ]
-        self.assertEqual(review_events, [], review_events)
-        orca_calls = [json.loads(line) for line in self.orca_log.read_text().splitlines()] if self.orca_log.exists() else []
-        self.assertEqual([c for c in orca_calls if "worker-start" in c and "--help" not in c], [], orca_calls)
-        self.assertFalse(any(ev.get("type") in ("accept", "pr_opened") for ev in events))
-        gh_calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()] if self.gh_log.exists() else []
-        self.assertFalse(any(c.get("argv", [])[:2] == ["pr", "create"] for c in gh_calls))
-
     def test_h2_remote_resume_after_missing_security_reject_refuses_same_attempt(self):
         branch = "workro/h2res-impl"
         tip = self._setup_high_risk_stack(branch, security=True)
@@ -2854,6 +2833,33 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         after = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertFalse(any(e.get("type") == "accept" and e.get("node") == "h2res-impl" for e in after))
         self.assertFalse(any(e.get("type") == "pr_opened" and e.get("node") == "h2res-impl" for e in after))
+        gh_calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()] if self.gh_log.exists() else []
+        self.assertFalse(any(c.get("argv", [])[:2] == ["pr", "create"] for c in gh_calls))
+
+    def test_two_non_writer_families_no_rework_stops_after_missing_security_reject(self):
+        branch = "workro/twofam-impl"
+        tip = self._setup_high_risk_stack(branch, security=False)
+        orca_doc = json.loads(self.orca_state.read_text())
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
+        process = self._run_real_driver(
+            "twofam", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high", "--no-rework"],
+        )
+        self.assertNotEqual(process.returncode, 0, process.stderr)
+        self.assertIn("missing_security_review", process.stderr)
+        self.assertIn("no third available reviewer family", process.stderr.lower())
+        self.assertIn("not a writer fault", process.stderr.lower())
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        writer_rejects = [
+            ev for ev in events
+            if ev.get("type") == "reject" and ev.get("node") == "twofam-impl" and ev.get("node_type") != "review"
+        ]
+        self.assertTrue(any(ev.get("reason") == "missing_security_review" for ev in writer_rejects), writer_rejects)
+        writer_submits = [
+            ev for ev in events
+            if ev.get("type") == "submit" and ev.get("node") == "twofam-impl"
+        ]
+        self.assertEqual([ev.get("attempt") for ev in writer_submits], [1], writer_submits)
+        self.assertFalse(any(ev.get("type") in ("accept", "pr_opened") and ev.get("node") == "twofam-impl" for ev in events))
         gh_calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()] if self.gh_log.exists() else []
         self.assertFalse(any(c.get("argv", [])[:2] == ["pr", "create"] for c in gh_calls))
 

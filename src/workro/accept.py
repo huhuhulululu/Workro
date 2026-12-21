@@ -688,8 +688,19 @@ def accept_worker_result(
         if risk == "high":
             error = _high_risk_review_error(passed, writer_families, security_receipted=security_receipted)
             if error:
-                detail = ("security is the only missing review role" if error == "missing_security_review" else
-                          "high-risk acceptance requires all three review roles from distinct non-writer families")
+                if error == "missing_security_review":
+                    sec_attempted = any(
+                        lineage.get(r, {}).get("submit") or lineage.get(r, {}).get("receipt")
+                        or _has_review_reject_for_binding(r)
+                        for r, r_role in roles.items() if r_role == "security"
+                    )
+                    detail = (
+                        "security is the only missing review role"
+                        if sec_attempted else
+                        "missing security review: no third available reviewer family exists (not a writer fault)"
+                    )
+                else:
+                    detail = "high-risk acceptance requires all three review roles from distinct non-writer families"
                 return _reject(error, detail, rev_results=tuple(review_results))
             if _has_unlabelled_passing_review(
                 ledger, ledger_events, scheduler, lineage,

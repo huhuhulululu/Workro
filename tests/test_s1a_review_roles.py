@@ -9,12 +9,10 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
 
 from tests import (
     _helpers_accept_exec,
     test_accept_remote_guard,
-    test_cli,
     test_high_risk_gates,
     test_scheduler,
     test_ship,
@@ -22,11 +20,9 @@ from tests import (
 from workro import accept, accept_core, accept_policy, accept_remote, accept_store, cli, dispatch, exec_local
 from workro.ledger import Ledger
 from workro.scheduler import (
-    DEFAULT_CANDIDATE_FAMILIES,
     GraphError,
     Scheduler,
     generate_review_nodes,
-    resolve_review_exclusion,
     validate_graph,
 )
 
@@ -97,75 +93,6 @@ class Goal1ThreeRoleRoutingTests(unittest.TestCase):
                     actual={"family": family, "model": model},
                 )
                 excluded.add(family)
-
-    def test_two_non_writer_families_security_leg_stops_at_routing_no_worker_dispatched(self) -> None:
-        # 1. Scheduler-level routing with only two non-writer families blocks all roles (including security)
-        #    with three_reviewer_families_unavailable and makes zero review nodes claimable.
-        with tempfile.TemporaryDirectory(prefix="workro-s1b-2fam-") as raw_tmp:
-            ledger = Ledger(os.path.realpath(raw_tmp))
-            nodes = generate_review_nodes([test_scheduler.make_node("writer", risk="high")])
-            scheduler = Scheduler(nodes, ledger, candidate_families={"openai", "anthropic", "google"})
-            cw = scheduler.claim("writer", now=1)
-            test_scheduler.record_bound_completion(
-                ledger, scheduler, "writer", cw, now=2,
-                actual={"family": "openai", "model": "gpt-5.4"},
-            )
-            sec_excl = scheduler.review_exclusion("rev-writer-security", now=3)
-            self.assertTrue(sec_excl["blocked"], sec_excl)
-            self.assertEqual(sec_excl["reason"], "three_reviewer_families_unavailable", sec_excl)
-            self.assertEqual(scheduler.ready(now=3), [])
-            self.assertEqual(
-                scheduler.blocked_reviews(now=3),
-                {
-                    "rev-writer-blind-1": "three_reviewer_families_unavailable",
-                    "rev-writer-blind-2": "three_reviewer_families_unavailable",
-                    "rev-writer-security": "three_reviewer_families_unavailable",
-                },
-            )
-            for review_id in ("rev-writer-blind-1", "rev-writer-blind-2", "rev-writer-security"):
-                with self.assertRaises(GraphError):
-                    scheduler.claim(review_id, now=3)
-            self.assertFalse(any(e.get("type") == "submit" and e.get("node") != "writer" for e in ledger.read_events()))
-
-        # 2. CLI routing with only two non-writer families left in DEFAULT_CANDIDATE_FAMILIES:
-        #    `workro next` claims nothing, `workro route` on the security leg stops with
-        #    three_reviewer_families_unavailable, and no review worker is dispatched for any role.
-        cli_case = test_cli.CliTests()
-        self.addCleanup(cli_case.doCleanups)
-        cli_case.setUp()
-        self.addCleanup(cli_case.tearDown)
-        writers = [
-            {"id": nid, "type": "implement", "risk": risk, "owned_files": [f"src/{nid}.py"],
-             "source": {"plan_sha256": "a" * 64, "approval": "approval-1"}}
-            for nid, risk in (("impl-high", "high"), ("impl-b", "normal"), ("impl-c", "normal"))
-        ]
-        reviews = [
-            {"id": role, "type": "review", "risk": "high", "review_role": role, "review_of": "impl-high",
-             "hard_deps": ["impl-high", "impl-b", "impl-c"]}
-            for role in ("blind_primary", "blind_secondary", "security")
-        ]
-        cli_case.write_handover(kind="implement", risk_tier="high", draft_split=writers + reviews)
-        self.assertEqual(cli_case.invoke("intake-handover", cli_case.handover)[0], 0)
-        self.assertEqual(cli_case.invoke("plan", "item-1")[0], 0)
-        cli_case._complete_split_node("impl-high", "openai", "gpt-5.4")
-        cli_case._complete_split_node("impl-b", "google", "gemini-2.5-pro")
-        cli_case._complete_split_node("impl-c", "cursor", "composer-synthetic")
-
-        code, rows, err = cli_case.invoke("next")
-        self.assertEqual((code, rows[0].get("claimable")), (0, False), (rows, err))
-
-        # Even if a security node had a claim row, routing stops at review_exclusion before calling route_node.
-        ledger = Ledger(cli_case.state)
-        ledger.append({"type": "claim", "node": "security", "attempt": 1, "fence": 10, "timestamp": 10.0})
-        before = ledger.read_events()
-        with patch("workro.cli.route_node", side_effect=AssertionError("must not route when <3 families")):
-            code, rows, _ = cli_case.invoke("route", "security")
-        self.assertEqual((code, rows[0].get("reason")), (1, "three_reviewer_families_unavailable"), rows)
-        self.assertEqual(ledger.read_events(), before)
-        self.assertFalse(
-            any(e.get("type") in ("route", "submit") and e.get("node") in {"blind_primary", "blind_secondary", "security"}
-                for e in ledger.read_events())
-        )
 
 
 class Goal2FourPlacesRoleChecksTests(unittest.TestCase):
@@ -255,6 +182,30 @@ class Goal2FourPlacesRoleChecksTests(unittest.TestCase):
             runner4, calls4, accept_reason="unlabelled_high_risk_review", pr_reason="missing_accept",
             review_nodes=["rev-p", "rev-s", "rev-u"],
         )
+
+    def test_two_non_writer_families_missing_security_reject_detail(self) -> None:
+        case = test_high_risk_gates.LocalCliHighRiskGateTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        wt, tip, runner, calls = case._ready_writer()
+        case.seed_review(wt, tip, "rev-primary", _ANTHROPIC, role="blind_primary")
+        case.seed_review(wt, tip, "rev-secondary", _XAI, role="blind_secondary")
+        code, row = case.accept_cli(runner, ["rev-primary", "rev-secondary"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (1, False, "missing_security_review"), row)
+        detail = (row.get("detail") or "").lower()
+        self.assertIn("no third available reviewer family", detail, row)
+        self.assertIn("not a writer fault", detail, row)
+        writer_rejects = [
+            e for e in Ledger(case.state).read_events()
+            if e.get("type") == "reject" and e.get("node") == "impl-1" and e.get("node_type") != "review"
+        ]
+        self.assertTrue(writer_rejects)
+        self.assertEqual(writer_rejects[-1].get("reason"), "missing_security_review")
+        self.assertNotIn("detail", writer_rejects[-1])
+        code, pr_row = case.open_pr_cli(runner)
+        self.assertEqual((code, pr_row["opened"], pr_row["reason"]), (1, False, "missing_accept"), pr_row)
+        self.assertFalse(any(c[:3] == ["gh", "pr", "create"] for c, _ in calls))
 
     def test_goal2_roles_enforced_at_remote_accept_and_ship(self) -> None:
         # Remote accept checks: missing security (records reject), security for blind, duplicate role, unlabelled.

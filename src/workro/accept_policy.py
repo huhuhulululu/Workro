@@ -1263,169 +1263,6 @@ def _record_writer_missing_role_reject(
         history.append(ev)
 
 
-def _plan_high_risk_review_group(
-    history,
-    events: Sequence[Mapping[str, Any]],
-    slots: Sequence[Tuple[str, Optional[str]]],
-    completed_prior: Set[str],
-    *,
-    impl_id: str,
-    family: Any,
-    repo: str,
-    base: str,
-    target: str,
-    handed_at: str,
-    data_level: str,
-    drive: Any,
-) -> None:
-    """Dry-run all three high-risk review roles with workro.route.route before dispatching any review worker."""
-    from datetime import datetime, timezone
-    from . import cli, dispatch, keyallow, plane_status, policy, readings, route
-
-    if all(review in completed_prior for review, _ in slots):
-        return
-    raw_cfg = os.environ.get("WORKRO_CONFIG_DIR")
-    if isinstance(raw_cfg, str) and raw_cfg.strip():
-        cfg_dir = policy.resolve_config_dir(raw_cfg)
-    elif getattr(drive, "__module__", "") == "workro.slot_hold":
-        cfg_dir = policy.resolve_config_dir()
-    else:
-        return
-    if not (Path(cfg_dir) / "routing.json").is_file() or not (Path(cfg_dir) / "lanes.json").is_file():
-        return
-    config = route.load_config(config_dir=cfg_dir, enforce_launch_qualification=False)
-    if not isinstance(config, dict):
-        raise ReviewRejected("invalid_routing_config")
-    if "reason" in config:
-        raise ReviewRejected(str(config["reason"]))
-    try:
-        provider = keyallow.make_key_allow_provider(
-            lanes_cfg=config["lanes"],
-            routing_cfg=config["routing"],
-            config_dir=cfg_dir,
-            runner=None,
-            settings=config.get("settings"),
-        )
-    except policy.ConfigFileError as exc:
-        raise ReviewRejected(str(exc)) from exc
-    snapshot_kwargs: Dict[str, Any] = {"key_allow_provider": provider, "config_dir": cfg_dir}
-    if "limits" in config:
-        snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
-    snapshot = readings.snapshot(**snapshot_kwargs)
-    if isinstance(snapshot, dict) and "reason" in snapshot:
-        raise ReviewRejected(str(snapshot["reason"]))
-    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
-        raise ReviewRejected("readings_unavailable")
-    instant = datetime.now(timezone.utc)
-    now_iso = instant.isoformat()
-    config = plane_status.routing_config(config, events, instant.timestamp(), history.state_dir)
-
-    writer_fam = normalize_family(family)
-    excluded_families: Set[str] = {writer_fam} if writer_fam else set()
-    live_blind_sibling = False
-    sibling_last_resort = False
-    sibling_accounts: Set[str] = set()
-    for review, role in slots:
-        if review not in completed_prior:
-            continue
-        sub_p, rec_p, _ = dispatch.latest_node(events, review)
-        rev_fam = normalize_family(rec_p.get("family") or sub_p.get("family"))
-        if rev_fam:
-            excluded_families.add(rev_fam)
-        if role in ("blind_primary", "blind_secondary"):
-            live_blind_sibling = True
-            rt_p = next((e for e in reversed(events) if e.get("node") == review and e.get("type") == "route"), {})
-            if rt_p.get("last_resort") is True or sub_p.get("last_resort") is True:
-                sibling_last_resort = True
-            acct = rec_p.get("account") or sub_p.get("account") or rt_p.get("account")
-            if isinstance(acct, str) and acct.strip():
-                sibling_accounts.add(acct.strip())
-
-    for review, role in slots:
-        if review in completed_prior:
-            continue
-        handover_record: Dict[str, Any] = {
-            "item_ref": review,
-            "repo": repo,
-            "acceptance": [f"Review {impl_id} ({target}) and emit 5-key verdict json."],
-            "risk_tier": "high",
-            "handed_at": handed_at,
-            "kind": "review",
-            "data_level": data_level,
-            "base_sha": base,
-            "writer_node": {
-                "id": impl_id, "type": "implement", "risk": "high",
-                "actual_family": family, "mainline": impl_id,
-            },
-        }
-        if role is not None:
-            handover_record["review_role"] = role
-        handover_event = {
-            "type": "handover",
-            "node": review,
-            "repo": repo,
-            "node_type": "review",
-            "risk": "high",
-            "data_level": data_level,
-        }
-        node = cli._nodes_from_handover(handover_event, history.state_dir, record=handover_record)[0]
-        route_input = cli._project_node_for_route(
-            node, handover_record, handover_event, config, inherited_data_level=data_level,
-        )
-        if route_input is None:
-            raise ReviewRejected("invalid_node")
-        if role in ("blind_primary", "blind_secondary") and not live_blind_sibling:
-            req_fams = 2
-            allow_last_resort = False
-            excl_accounts: frozenset[str] = frozenset()
-        elif role in ("blind_primary", "blind_secondary"):
-            req_fams = 1
-            allow_last_resort = not sibling_last_resort
-            excl_accounts = frozenset(sibling_accounts)
-        else:
-            req_fams = 1
-            allow_last_resort = False
-            excl_accounts = frozenset()
-
-        router_fn = route.route
-        if allow_last_resort:
-            _excl_accts = excl_accounts
-            router_fn = lambda *r_args, _ea=_excl_accts, **r_kwargs: route.route(
-                *r_args, **r_kwargs,
-                allow_single_seat_last_resort=True,
-                review_excluded_accounts=_ea,
-            )
-        result = router_fn(
-            route_input,
-            config,
-            snapshot,
-            now_iso,
-            inflight_by_lane={},
-            inflight_by_plane={},
-            review_excluded_families=frozenset(excluded_families),
-            excluded_lanes=dispatch.failed_lanes(events, review, 1, fence=0),
-            required_reviewer_families=req_fams,
-        )
-        if not result.get("placement"):
-            reason = result.get("reason") or "no_legal_candidate"
-            if reason == "backpressure":
-                return
-            if reason in ("no_legal_candidate", "two_reviewer_families_unavailable"):
-                raise ReviewRejected("three_reviewer_families_unavailable")
-            raise ReviewRejected(str(reason))
-        picked_fam = infer_family_from_model(result.get("model"))
-        if picked_fam is None or picked_fam != result.get("family") or picked_fam in excluded_families:
-            raise ReviewRejected("three_reviewer_families_unavailable")
-        excluded_families.add(picked_fam)
-        if role in ("blind_primary", "blind_secondary"):
-            live_blind_sibling = True
-            if result.get("last_resort") is True:
-                sibling_last_resort = True
-            acct = result.get("account")
-            if isinstance(acct, str) and acct.strip():
-                sibling_accounts.add(acct.strip())
-
-
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
                     goal, allowed_files, verify_commands, drive, budget,
@@ -1465,11 +1302,6 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             for review in sorted(completed_prior):
                 _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
             completed_prior.clear()
-        _plan_high_risk_review_group(
-            history, prior_events, slots, completed_prior,
-            impl_id=impl_id, family=family, repo=repo, base=base, target=target,
-            handed_at=handed_at, data_level=data_level, drive=drive,
-        )
     rubric = review_verdict_template(repo, base, tip)
     primary_routed = Event()
 
@@ -1504,13 +1336,17 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                     drive(review, handover, spec, primary_routed.set if role == "blind_primary" else None)
             except ReviewBindingError as exc:
                 return None, None, "invalid_binding", str(exc)
-            _, receipt, bad = dispatch.latest_node(history.read_events(), review)
+            submit, receipt, bad = dispatch.latest_node(history.read_events(), review)
             if role == "security" and not receipt:
                 _record_writer_missing_role_reject(
                     history, impl_id, "missing_security_review",
                     repo=repo, base=base, tip=tip, now=now, clock=clock,
                 )
-                raise ReviewRejected("missing_security_review")
+                msg = (
+                    "missing_security_review: no third available reviewer family exists (not a writer fault)"
+                    if not submit else "missing_security_review"
+                )
+                raise ReviewRejected(msg)
             rc = receipt.get("exit_code")
             if bad or receipt.get("status") != "completed" or (rc is not None and (type(rc) is not int or rc != 0)):
                 raise ReviewRejected(f"review {review} did not complete cleanly in ledger")
@@ -1550,7 +1386,9 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                         history, impl_id, "missing_security_review",
                         repo=repo, base=base, tip=tip, now=now, clock=clock,
                     )
-                    raise ReviewRejected("missing_security_review") from exc
+                    raise ReviewRejected(
+                        "missing_security_review: no third available reviewer family exists (not a writer fault)"
+                    ) from exc
                 raise
             stale = binding_changed(outcomes)
     else:

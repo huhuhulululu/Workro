@@ -941,7 +941,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
         self.assertEqual(excl["excluded"], frozenset({"openai"}))
         self.assertNotIn("google", excl["excluded"])
 
-        # 6. High risk needs 3 distinct non-writer families; <3 blocks all roles; siblings exclude each other
+        # 6. High risk needs 2 distinct non-writer families; <2 blocks; blind_secondary excludes blind_primary
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
             nodes = generate_review_nodes([make_node("w1", ["src/a.py"], risk="high")])
@@ -952,28 +952,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             )
             cw = sched.claim("w1", now=100.0)
             record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai", "model": "gpt-5.4"}, now=110.0)
-            self.assertEqual(sched.ready(now=111.0), [])
-            self.assertEqual(sched.blocked_reviews(now=111.0)["rev-w1-security"], "three_reviewer_families_unavailable")
-
-        with tempfile.TemporaryDirectory() as d:
-            ledger = Ledger(d)
-            nodes = generate_review_nodes([make_node("w1", ["src/a.py"], risk="high")])
-            sched = Scheduler(
-                nodes,
-                ledger,
-                candidate_families={"openai", "google", "xai"},  # only 2 left after excluding openai
-            )
-            cw = sched.claim("w1", now=100.0)
-            record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai", "model": "gpt-5.4"}, now=110.0)
-            self.assertEqual(sched.ready(now=111.0), [])
-            self.assertEqual(
-                sched.blocked_reviews(now=111.0),
-                {
-                    "rev-w1-blind-1": "three_reviewer_families_unavailable",
-                    "rev-w1-blind-2": "three_reviewer_families_unavailable",
-                    "rev-w1-security": "three_reviewer_families_unavailable",
-                },
-            )
+            self.assertEqual([node["review_role"] for node in sched.ready(now=111.0)], ["security"])
 
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
