@@ -217,11 +217,13 @@ def _writer_requires_high_risk_reviews(events, node, writer):
 def _recorded_high_risk(ledger, events, node):
     """True when the plan or the writer's own handover or submit records it at high tier.
 
-    A plan that cannot be built leaves the recorded events to decide, so a lower-tier
-    decision is the same with or without the plan.
+    A plan that cannot be built leaves the recorded events to decide, except when
+    a local decision cannot read the ledger itself.
     """
     try:
         scheduler, _ = _review_scheduler(ledger, events)
+    except _LedgerReadError:
+        raise
     except Exception:
         scheduler = None
     return _writer_requires_high_risk_reviews(events, node, scheduler.nodes.get(node) if scheduler else None)

@@ -303,6 +303,8 @@ def accept_worker_result(
             return _reject("empty_diff", "writer tip commit equals base_sha")
 
         # Write node Gate 2b: Resolve trusted writer actual identity (strict schema + receipt family/model consistency).
+        if not isinstance(ledger, _LocalDecisionLedger):
+            ledger = _LocalDecisionLedger(ledger)
         eff_writer_family, eff_writer_model, wf_reason, wf_detail = _resolve_trusted_writer_actual_family(
             ledger=ledger,
             node=clean_node,
@@ -377,9 +379,7 @@ def accept_worker_result(
         if snap_diff_err is not None or snap_diff_sha != intake.diff_sha256:
             return _reject("diff_hash_mismatch", "pinned snapshot diff_sha256 differs from intake diff_sha256")
 
-        ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
-        if l_reason is not None or ledger_events is None:
-            return _reject(l_reason or "corrupt_ledger", l_detail)
+        ledger_events = ledger.read_events()
         if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
             risk = "high"
 
@@ -559,20 +559,19 @@ def accept_worker_result(
         with ledger.exclusive_lock():
             re_err, re_detail = _reverify_tip_before_ledger_write()
             if not re_err and risk == "high":
-                events, re_err, re_detail = _safe_read_ledger_events(ledger)
-                if not re_err and events is not None:
-                    re_err = _accepted_review_error(
-                        ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
-                        tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
-                    )
-                    if not re_err and not all(
-                        _has_bound_reviewer_intake_proof(
-                            events, review_node=review, repo=norm_repo, base_sha=norm_base, tip_sha=pinned_tip,
-                            diff_sha256=snap_diff_sha, verdict_sha256=verdict_digests[review],
-                            served_family=evidence.served_family, served_model=evidence.served_model,
-                        ) for review, evidence in zip(clean_rev_nodes, review_results)
-                    ):
-                        re_err = "verdict_digest_mismatch"
+                events = ledger.read_events()
+                re_err = _accepted_review_error(
+                    ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
+                    tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
+                )
+                if not re_err and not all(
+                    _has_bound_reviewer_intake_proof(
+                        events, review_node=review, repo=norm_repo, base_sha=norm_base, tip_sha=pinned_tip,
+                        diff_sha256=snap_diff_sha, verdict_sha256=verdict_digests[review],
+                        served_family=evidence.served_family, served_model=evidence.served_model,
+                    ) for review, evidence in zip(clean_rev_nodes, review_results)
+                ):
+                    re_err = "verdict_digest_mismatch"
             if re_err is not None:
                 return _reject(
                     re_err,
@@ -599,6 +598,8 @@ def accept_worker_result(
             ledger_event=accept_ev,
             rules_digest=eff_rules_digest,
         )
+    except _LedgerReadError as exc:
+        return AcceptResult(ok=False, reason="corrupt_ledger", detail=_redact_error_text(str(exc)))
     finally:
         for root in snapshot_roots:
             shutil.rmtree(root, ignore_errors=True)

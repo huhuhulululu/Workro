@@ -2562,7 +2562,7 @@ class TestOpenPR(AcceptTmpCase):
         self.assertEqual(runner.calls, [])
         self.assertEqual([e for e in self.ledger.read_events() if e["type"] == "pr_opened"], [])
 
-        # Review-only accept cannot authorize opening a write PR
+        # The review accept does not supersede the writer reject from the first call.
         _capture_and_accept_review(self.ledger, self.tmp, review_node="n-1")
         res_rev = open_pr(
             self.worker,
@@ -2579,7 +2579,7 @@ class TestOpenPR(AcceptTmpCase):
             now=500.5,
         )
         self.assertFalse(res_rev.ok)
-        self.assertEqual(res_rev.reason, "missing_accept_record")
+        self.assertEqual(res_rev.reason, "missing_accept")
         self.assertEqual(runner.calls, [])
 
     def test_negative_gh_reports_created_but_ls_remote_lacks_branch(self) -> None:
@@ -2613,6 +2613,14 @@ class TestOpenPR(AcceptTmpCase):
         self.assertEqual(events[-1]["type"], "reject")
         self.assertEqual(events[-1]["reason"], "remote_branch_missing")
 
+    def _check_refused_retry_and_reaccept(self, branch, runner, now):
+        retry = open_pr(
+            self.worker, REPO_NAME, branch, "main", TIP_SHA, "标题", "正文",
+            push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=runner, now=now,
+        )
+        self.assertEqual((retry.ok, retry.reason, runner.calls), (False, "missing_accept", []))
+        _seed_writer_accept(self.ledger, node="n-1", ts=now + 0.1)
+
     def test_negative_p1_4_ls_remote_two_shas_and_other_repo_pr_url_rejected(self) -> None:
         _seed_writer_accept(self.ledger, node="n-1")
 
@@ -2640,6 +2648,7 @@ class TestOpenPR(AcceptTmpCase):
 
         other_repo_view = json.dumps(_make_gh_pr_view_payload(url="https://github.com/other-org/other-repo/pull/99"))
         r_url = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, gh_view_stdout=other_repo_view)
+        self._check_refused_retry_and_reaccept("feat/w2-3-accept", r_url, 505.5)
         res_url = open_pr(
             self.worker,
             REPO_NAME,
@@ -2691,6 +2700,7 @@ class TestOpenPR(AcceptTmpCase):
         self.assertEqual(res_ls.reason, "remote_branch_sha_mismatch")
 
         r_fail = FakeRunner(worker_dir=self.worker, gh_view_rc=1, gh_view_stdout="")
+        self._check_refused_retry_and_reaccept("feat/b1", r_fail, 503.0)
         res_fail = open_pr(
             self.worker, REPO_NAME, "feat/b1", "main", TIP_SHA, "标题", "正文", push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=r_fail, now=510.0
         )
@@ -2758,6 +2768,7 @@ class TestOpenPR(AcceptTmpCase):
         self.assertEqual(runner.calls, [])
 
         r_push = FakeRunner(worker_dir=self.worker, push_rc=1)
+        self._check_refused_retry_and_reaccept("feat/b2", r_push, 520.5)
         res_push = open_pr(
             self.worker, REPO_NAME, "feat/b2", "main", TIP_SHA, "标题", "正文", push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=r_push, now=521.0
         )
