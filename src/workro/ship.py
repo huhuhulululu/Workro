@@ -188,12 +188,8 @@ def coverage(repo, task, diff):
                     and writer_receipt.get("status") == "completed", "writer_proof_mismatch")
         require(writer and writer_event.get("status") == "accepted", "writer_proof_mismatch")
         if task.risk != "high":
-            scheduler, error = accept_policy._review_scheduler(ledger, events)
-            require(not error, "review_proof_mismatch")
-            writer_plan = scheduler.nodes.get(writer_node) if scheduler else None
             require("high" not in (writer_event.get("risk"), writer_submit.get("risk"))
-                    and not accept_policy._writer_requires_high_risk_reviews(events, writer_node, writer_plan),
-                    "risk_mismatch")
+                    and not accept_policy._recorded_high_risk(ledger, events, writer_node), "risk_mismatch")
         lines = {}
         reviewer_families = {}
         for path in task.verdicts:
@@ -203,9 +199,7 @@ def coverage(repo, task, diff):
                 raise Refused(f"verdict_{field}_mismatch")
             require(not error, error)
             require(verdict["diff_sha256"] == diff, "diff_hash_mismatch")
-            decision = verdict["verdict"]
-            require(decision == "approve" or (task.risk == "high" and decision.lower() in accept_core.PASSING_VERDICTS),
-                    "verdict_not_approve")
+            require(verdict["verdict"] == "approve", "verdict_not_approve")
             nodes = [node for node, receipt in receipts.items()
                      if receipt.get("node_type") == "review" and receipt.get("report_path") == path
                      and receipt.get("status") == "completed" and receipt.get("exit_code", 0) == 0]

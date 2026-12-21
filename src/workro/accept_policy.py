@@ -214,6 +214,19 @@ def _writer_requires_high_risk_reviews(events, node, writer):
     return "high" in current.values()
 
 
+def _recorded_high_risk(ledger, events, node):
+    """True when the plan or the writer's own handover or submit records it at high tier.
+
+    A plan that cannot be built leaves the recorded events to decide, so a lower-tier
+    decision is the same with or without the plan.
+    """
+    try:
+        scheduler, _ = _review_scheduler(ledger, events)
+    except Exception:
+        scheduler = None
+    return _writer_requires_high_risk_reviews(events, node, scheduler.nodes.get(node) if scheduler else None)
+
+
 def _passing_review_reports(ledger, scheduler, lineage, *, node, repo, base, tip, diff):
     from . import dispatch
 
@@ -1271,13 +1284,13 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     impl_id, risk, family = writer
     repo, base, tip = binding
     state_dir = history.state_dir
-    roles = ("blind_primary", "blind_secondary") if risk == "high" else (None,)
+    roles = HIGH_RISK_REVIEW_ROLES if risk == "high" else (None,)
     slots = [(f"{stem}-{role}" if role else stem, role) for role in roles]
     retry_slot = state.get("retry_slot")
     if any(review == retry_slot for review, _ in slots):
         _reject_review(history, retry_slot, "invalid_verdict", now=now, clock=clock)
         slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
-    if len(slots) == 2:
+    if len(slots) > 1:
         prior_events = history.read_events()
         completed_prior = []
         stale_prior = False
@@ -1338,31 +1351,37 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             if role == "blind_primary":
                 primary_routed.set()
 
-    if len(slots) == 2:
+    def binding_moved(results):
+        """True when the writer tip moved or the returned verdicts do not share the current diff."""
+        _, _, cur_tip, cur_diff = resolve_binding() if resolve_binding is not None else (repo, base, tip, expected_diff_sha256)
+        norm_tip, cur_tip_norm = _normalize_git_sha(tip), _normalize_git_sha(cur_tip)
+        diffs = {verdict["diff_sha256"] for verdict, _, error, _ in results if verdict is not None and not error}
+        return ((cur_tip_norm is not None and norm_tip is not None and cur_tip_norm != norm_tip)
+                or (cur_diff is not None and bool(diffs - {cur_diff})) or len(diffs) > 1)
+
+    stale = False
+    if len(slots) > 1:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(review_one, slots))
+            outcomes = list(pool.map(review_one, slots[:2]))
+        stale = binding_moved(outcomes)
+        # The security seat routes only after both blind reviews passed this revision, so it can exclude their families.
+        if not stale and all(verdict and not error and verdict["verdict"].lower() in PASSING_VERDICTS
+                             for verdict, _, error, _ in outcomes):
+            outcomes.append(review_one(slots[2]))
+            stale = binding_moved(outcomes)
     else:
         outcomes = [review_one(slots[0])]
     state.pop("reviewing", None)
-    if len(slots) == 2:
-        _, _, cur_tip, cur_diff = resolve_binding() if resolve_binding is not None else (repo, base, tip, expected_diff_sha256)
-        norm_tip, cur_tip_norm = _normalize_git_sha(tip), _normalize_git_sha(cur_tip)
-        tip_changed = cur_tip_norm is not None and norm_tip is not None and cur_tip_norm != norm_tip
-        valid_verdicts = [verdict for verdict, _, error, _ in outcomes if verdict is not None and not error]
-        diff_changed = (
-            (cur_diff is not None and any(verdict["diff_sha256"] != cur_diff for verdict in valid_verdicts))
-            or (len(valid_verdicts) == 2 and valid_verdicts[0]["diff_sha256"] != valid_verdicts[1]["diff_sha256"])
-        )
-        if tip_changed or diff_changed:
-            if state.get("stale_binding_retried"):
-                raise ReviewRejected("review verdicts do not agree on tip or diff_sha256 after rerun")
-            for review, _ in slots:
-                sub_s, _, retired_s = dispatch.latest_node(history.read_events(), review)
-                if sub_s and not retired_s:
-                    _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
-            state["stale_binding_retried"] = True
-            write_json(state_path, state)
-            return None, []
+    if stale:
+        if state.get("stale_binding_retried"):
+            raise ReviewRejected("review verdicts do not agree on tip or diff_sha256 after rerun")
+        for review, _ in slots:
+            sub_s, _, retired_s = dispatch.latest_node(history.read_events(), review)
+            if sub_s and not retired_s:
+                _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
+        state["stale_binding_retried"] = True
+        write_json(state_path, state)
+        return None, []
     if outcomes and all(verdict and not error for verdict, _, error, _ in outcomes):
         # The coordination budget starts at the join, not at the first of two skewed slots.
         state.pop("stale_binding_retried", None)
