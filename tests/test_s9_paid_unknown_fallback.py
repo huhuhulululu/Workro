@@ -17,7 +17,13 @@ from tests._helpers_route import (
     verified_writer,
 )
 from workro import readings
-from workro.route import parse_accounts, route
+from workro.route import (
+    may_choose_paid,
+    parse_accounts,
+    parse_paid_register,
+    parse_windows_spec,
+    route,
+)
 
 NOW_STR = "2026-12-09T12:00:00Z"
 NOW_DT = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
@@ -28,14 +34,19 @@ FUTURE_RESET_SHORT = "12-09T14:00Z"
 
 OPENAI_MODEL = "gpt-5.4"
 ANTHROPIC_MODEL = "claude-sonnet-4-6"
+GOOGLE_MODEL = "gemini-2.5-pro"
 OPENAI_SUB_LAUNCH = "gw-sub/prov-a/gpt-5.4"
 OPENAI_PAID_LAUNCH = "gw-paid/prov-a/gpt-5.4-high"
 ANTHROPIC_PAID_LAUNCH = "gw-paid/prov-a/claude-sonnet-4-6-high"
+GOOGLE_SUB_LAUNCH = "gw-sub/prov-a/gemini-2.5-pro"
+GOOGLE_PAID_LAUNCH = "gw-paid/prov-a/gemini-2.5-pro-high"
 
 OPENAI_SUBS = ("acct-s1", "acct-s2", "acct-s3", "acct-s4", "acct-s5")
 OPENAI_PAID = "acct-p1"
 ANTHROPIC_SUBS = ("acct-c1", "acct-c2")
 ANTHROPIC_PAID = "acct-cp1"
+GOOGLE_SUBS = ("acct-g1", "acct-g2")
+GOOGLE_PAID = "acct-gp1"
 
 ACCOUNT_WINDOWS = {
     "subscription": {"required": ["5h", "7d"], "optional": ["30d"]},
@@ -53,6 +64,18 @@ READINGS_MAP = {
     "valid": True,
 }
 
+GOOGLE_READINGS_MAP = {
+    "lanes": {
+        **READINGS_MAP["lanes"],
+        "google-sub": {"group": "google", "family": "google", "paid": False, "required_windows": ["5h", "7d"]},
+        "gemini": {"group": "google", "family": "google", "paid": True, "required_windows": ["balance"]},
+    },
+    "providers": {
+        "google-sub": {"lane": "google-sub", "group": "google", "family": "google", "paid": False},
+    },
+    "valid": True,
+}
+
 
 def _summary_text(rows, *, generated_at=SUMMARY_GEN_STR):
     header = (
@@ -62,12 +85,12 @@ def _summary_text(rows, *, generated_at=SUMMARY_GEN_STR):
     return header + "".join(rows)
 
 
-def _parse_summary(rows, *, generated_at=SUMMARY_GEN_STR, now=NOW_DT):
+def _parse_summary(rows, *, generated_at=SUMMARY_GEN_STR, now=NOW_DT, readings_map=READINGS_MAP):
     return readings.parse_capacity_summary(
         _summary_text(rows, generated_at=generated_at),
         now=now,
         freshness_s=600,
-        readings_map=copy.deepcopy(READINGS_MAP),
+        readings_map=copy.deepcopy(readings_map),
     )
 
 
@@ -154,6 +177,52 @@ def _anthropic_env(accounts, *, task_type="review"):
     )
     node = make_node(
         f"node-ant-{task_type}",
+        task_type=task_type,
+        writer=verified_writer("openai") if task_type == "review" else None,
+    )
+    return node, config, snapshot
+
+
+def _google_env(accounts, *, task_type="implement"):
+    rating = make_rating(
+        f"{task_type}-google",
+        task_type=task_type,
+        agent="agy",
+        family="google",
+        group="google",
+        model=GOOGLE_MODEL,
+        effort="high",
+        priority=0,
+        source="owner line",
+    )
+    rating["launch_model"] = GOOGLE_SUB_LAUNCH
+    lanes = [
+        make_lane("google-sub-local", agent="agy", account_lane="google-sub", priority=0, key="key-gw"),
+        make_lane("google-paid-local", agent="agy", account_lane="gemini", priority=1, key="key-gw"),
+    ]
+    lanes[1]["launch_model"] = GOOGLE_PAID_LAUNCH
+    key_allow = [
+        {"key": "key-gw", "account": acct, "model": GOOGLE_MODEL, "allowed": True}
+        for acct in (*GOOGLE_SUBS, GOOGLE_PAID)
+    ]
+    config, snapshot = build_env(
+        [rating],
+        lanes,
+        accounts,
+        groups={"openai": ["openai"], "anthropic": ["anthropic"], "google": ["google"]},
+        group_members={
+            "openai": list(OPENAI_SUBS),
+            "anthropic": list(ANTHROPIC_SUBS),
+            "google": list(GOOGLE_SUBS),
+        },
+        paid_accounts={"google": [GOOGLE_PAID]},
+        account_windows=copy.deepcopy(ACCOUNT_WINDOWS),
+        key_allow=key_allow,
+        taken_at=SUMMARY_GEN_STR,
+        readings_map=copy.deepcopy(GOOGLE_READINGS_MAP),
+    )
+    node = make_node(
+        f"node-google-{task_type}",
         task_type=task_type,
         writer=verified_writer("openai") if task_type == "review" else None,
     )
@@ -433,6 +502,172 @@ class PaidUnknownFallbackTests(unittest.TestCase):
             {"cand": f"codex-local/{OPENAI_MODEL}/acct-s3", "reason": "capacity_unknown"},
             res["excluded"],
         )
+
+    def test_c1_third_group_unknown_subscription_refuses_paid(self):
+        cases = (
+            (
+                "empty_windows",
+                "google-sub acct-g1   未登录\n",
+                {},
+                (),
+            ),
+            (
+                "none_windows",
+                "google-sub acct-g1   -                                       未知     -                 实测/remote\n",
+                {"5h": None, "7d": None},
+                (),
+            ),
+            (
+                "numeric_windows",
+                "google-sub acct-g1   5 hours 40% · 7 days 30%                未知     -                 实测/remote\n",
+                {"5h": 40, "7d": 30},
+                (("5h", 40), ("7d", 30)),
+            ),
+        )
+        for label, unknown_row, expected_raw_windows, expected_parsed_windows in cases:
+            with self.subTest(case=label):
+                rows = [
+                    unknown_row,
+                    f"google-sub acct-g2   5 hours 0% · 7 days 0%                  暂停     {FUTURE_RESET_SHORT}      实测/remote\n",
+                    "gemini   acct-gp1  余额≈$25.00（网关估）                     可用     -                 实测/remote\n",
+                ]
+                accounts = _parse_summary(rows, readings_map=GOOGLE_READINGS_MAP)
+                g1 = next(a for a in accounts if a["account"] == "acct-g1")
+                self.assertEqual(g1["state"], "unknown")
+                self.assertEqual(g1["windows"], expected_raw_windows)
+
+                node, config, snapshot = _google_env(accounts, task_type="implement")
+                parsed = parse_accounts(
+                    accounts,
+                    config["routing"],
+                    config["lanes"],
+                    now=NOW_STR,
+                    readings_map=config["readings_map"],
+                )
+                self.assertIsNotNone(parsed)
+                parsed_g1 = next(item for item in parsed if item.account == "acct-g1")
+                self.assertEqual(parsed_g1.state, "unknown")
+                self.assertEqual(parsed_g1.windows, expected_parsed_windows)
+                paid_reading = next(item for item in parsed if item.account == GOOGLE_PAID)
+                self.assertEqual(paid_reading.state, "enough")
+                paid_register = parse_paid_register(config["routing"])
+                windows_spec = parse_windows_spec(config["routing"])
+                self.assertFalse(
+                    may_choose_paid(
+                        paid_reading,
+                        parsed,
+                        GOOGLE_SUBS,
+                        paid_register,
+                        windows_spec,
+                        config["routing"]["groups"],
+                        readings_map=config["readings_map"],
+                    )
+                )
+
+                res = route(node, config, snapshot, NOW_STR)
+                self.assertIsNone(res.get("placement"), res)
+                self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+                self.assertIn(
+                    {"cand": f"google-paid-local/{GOOGLE_MODEL}/{GOOGLE_PAID}", "reason": "subscription_not_exhausted"},
+                    res["excluded"],
+                )
+                self.assertIn(
+                    {"cand": f"google-sub-local/{GOOGLE_MODEL}/acct-g1", "reason": "capacity_unknown"},
+                    res["excluded"],
+                )
+
+    def test_c2_non_openai_unknown_subscription_never_chosen_as_subscription_seat(self):
+        group_cases = (
+            (
+                "google",
+                _google_env,
+                GOOGLE_READINGS_MAP,
+                "implement",
+                "google-sub",
+                "google-sub-local",
+                GOOGLE_MODEL,
+                "acct-g1",
+                "acct-g2",
+            ),
+            (
+                "anthropic",
+                _anthropic_env,
+                READINGS_MAP,
+                "review",
+                "claude",
+                "claude-local",
+                ANTHROPIC_MODEL,
+                "acct-c1",
+                "acct-c2",
+            ),
+        )
+        window_cases = (
+            ("empty_windows", None, {}, ()),
+            ("numeric_windows", "5 hours 95% · 7 days 95%", {"5h": 95, "7d": 95}, (("5h", 95), ("7d", 95))),
+        )
+        for group_name, env_fn, rmap, task_type, acct_lane, lane_id, model, unk_acct, other_acct in group_cases:
+            for win_label, win_text, expected_raw_windows, expected_parsed_windows in window_cases:
+                if win_text is None:
+                    unknown_row = f"{acct_lane:<10} {unk_acct:<9} 未登录\n"
+                else:
+                    unknown_row = (
+                        f"{acct_lane:<10} {unk_acct:<9} {win_text:<39} 未知     -                 实测/remote\n"
+                    )
+                with self.subTest(group=group_name, windows=win_label, mode="enough_sibling"):
+                    rows = [
+                        unknown_row,
+                        f"{acct_lane:<10} {other_acct:<9} {'5 hours 15% · 7 days 15%':<39} 可用     {FUTURE_RESET_SHORT}      实测/remote\n",
+                    ]
+                    accounts = _parse_summary(rows, readings_map=rmap)
+                    unk_row = next(a for a in accounts if a["account"] == unk_acct)
+                    self.assertEqual(unk_row["state"], "unknown")
+                    self.assertEqual(unk_row["windows"], expected_raw_windows)
+
+                    node, config, snapshot = env_fn(accounts, task_type=task_type)
+                    parsed = parse_accounts(
+                        accounts,
+                        config["routing"],
+                        config["lanes"],
+                        now=NOW_STR,
+                        readings_map=config["readings_map"],
+                    )
+                    self.assertIsNotNone(parsed)
+                    parsed_unk = next(item for item in parsed if item.account == unk_acct)
+                    self.assertEqual(parsed_unk.state, "unknown")
+                    self.assertEqual(parsed_unk.windows, expected_parsed_windows)
+
+                    res = route(node, config, snapshot, NOW_STR)
+                    self.assertEqual(res.get("account"), other_acct, res)
+                    self.assertEqual(res.get("lane_id"), lane_id, res)
+                    self.assertIs(res.get("paid"), False)
+                    self.assertEqual(res.get("group"), group_name)
+                    self.assertIn(
+                        {"cand": f"{lane_id}/{model}/{unk_acct}", "reason": "capacity_unknown"},
+                        res["excluded"],
+                    )
+
+                with self.subTest(group=group_name, windows=win_label, mode="no_enough_sibling"):
+                    rows = [
+                        unknown_row,
+                        f"{acct_lane:<10} {other_acct:<9} {'5 hours 0% · 7 days 0%':<39} 暂停     {FUTURE_RESET_SHORT}      实测/remote\n",
+                    ]
+                    accounts = _parse_summary(rows, readings_map=rmap)
+                    node, config, snapshot = env_fn(accounts, task_type=task_type)
+                    parsed = parse_accounts(
+                        accounts,
+                        config["routing"],
+                        config["lanes"],
+                        now=NOW_STR,
+                        readings_map=config["readings_map"],
+                    )
+                    self.assertIsNotNone(parsed)
+                    res = route(node, config, snapshot, NOW_STR)
+                    self.assertIsNone(res.get("placement"), res)
+                    self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+                    self.assertIn(
+                        {"cand": f"{lane_id}/{model}/{unk_acct}", "reason": "capacity_unknown"},
+                        res["excluded"],
+                    )
 
 
 if __name__ == "__main__":
