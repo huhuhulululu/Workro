@@ -318,6 +318,24 @@ def accept_worker_result(
         if wf_reason is not None or eff_writer_family is None:
             return _reject(wf_reason or "missing_writer_actual_identity", wf_detail)
 
+        ledger_events = ledger.read_events()
+        attempt, fence = _resolve_writer_attempt_fence(
+            ledger_events,
+            node=clean_node,
+            repo=norm_repo,
+            graph=graph,
+            attempt=attempt,
+            fence=fence,
+        )
+        prior_reject = _permanent_review_reject_for_attempt(
+            ledger_events,
+            node=clean_node,
+            attempt=attempt,
+            fence=fence,
+        )
+        if prior_reject is not None:
+            return AcceptResult(ok=False, reason=prior_reject, intake=intake)
+
         # Write node Gate 2c: Validate review_nodes list.
         if review_nodes is None or isinstance(review_nodes, (str, bytes)) or not isinstance(review_nodes, Sequence):
             reason = "insufficient_high_risk_reviews" if risk == "high" else "missing_review_evidence"
@@ -379,7 +397,6 @@ def accept_worker_result(
         if snap_diff_err is not None or snap_diff_sha != intake.diff_sha256:
             return _reject("diff_hash_mismatch", "pinned snapshot diff_sha256 differs from intake diff_sha256")
 
-        ledger_events = ledger.read_events()
         if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
             risk = "high"
 
@@ -560,6 +577,17 @@ def accept_worker_result(
             re_err, re_detail = _reverify_tip_before_ledger_write()
             if not re_err and risk == "high":
                 events = ledger.read_events()
+                prior_err = _permanent_review_reject_for_attempt(
+                    events, node=clean_node, attempt=attempt, fence=fence,
+                )
+                if prior_err is not None:
+                    return AcceptResult(
+                        ok=False,
+                        reason=prior_err,
+                        intake=intake,
+                        reviews=tuple(review_results),
+                        verify=verify,
+                    )
                 re_err = _accepted_review_error(
                     ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
                     tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,

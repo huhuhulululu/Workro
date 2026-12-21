@@ -290,6 +290,98 @@ def _accepted_review_error(ledger, events, families, *, node, repo, base, tip, d
                                    diff=diff, writer_family=writer_family)
 
 
+_PERMANENT_REVIEW_REJECT_REASONS = frozenset({
+    "insufficient_high_risk_reviews",
+    "duplicate_reviewer_family",
+})
+
+
+def _same_optional_positive_int(value: Any, expected: Optional[int]) -> bool:
+    if expected is None:
+        return value is None
+    return _is_strict_int(value) and value == expected
+
+
+def _permanent_review_reject_reason(event: Mapping[str, Any]) -> Optional[str]:
+    if event.get("type") != "reject" or event.get("node_type") == "review":
+        return None
+    reason = event.get("reason")
+    if not isinstance(reason, str):
+        return None
+    if reason in _PERMANENT_REVIEW_REJECT_REASONS:
+        return reason
+    if reason.startswith("remote_accept_"):
+        bare = reason[len("remote_accept_"):]
+        if bare in _PERMANENT_REVIEW_REJECT_REASONS:
+            return bare
+    return None
+
+
+def _resolve_writer_attempt_fence(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    node: str,
+    repo: Optional[str] = None,
+    graph: Optional[str] = None,
+    attempt: Optional[int] = None,
+    fence: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve missing writer attempt/fence from the latest matching writer receipt or submit."""
+    eff_attempt = attempt if _is_strict_int(attempt) and attempt >= 1 else None
+    eff_fence = fence if _is_strict_int(fence) and fence >= 1 else None
+    if eff_attempt is not None and eff_fence is not None:
+        return eff_attempt, eff_fence
+    for ev in reversed(events):
+        kind = ev.get("type")
+        if kind not in ("receipt", "submit") or ev.get("node") != node or ev.get("node_type") == "review":
+            continue
+        if kind == "submit" and (
+            ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted")
+        ):
+            continue
+        if kind == "receipt" and (
+            ev.get("state") == "before_submit_point"
+            or ev.get("status") in ("before_submit_point", "backpressure", "submit_not_started")
+        ):
+            continue
+        if graph is not None and ev.get("graph") is not None and ev.get("graph") != graph:
+            continue
+        if repo is not None and ev.get("repo") is not None and ev.get("repo") != repo:
+            continue
+        ev_attempt = ev.get("attempt") if _is_strict_int(ev.get("attempt")) and ev.get("attempt") >= 1 else None
+        ev_fence = ev.get("fence") if _is_strict_int(ev.get("fence")) and ev.get("fence") >= 1 else None
+        if eff_attempt is not None and ev_attempt != eff_attempt:
+            continue
+        if eff_fence is not None and ev_fence != eff_fence:
+            continue
+        if eff_attempt is None and ev_attempt is not None:
+            eff_attempt = ev_attempt
+        if eff_fence is None and ev_fence is not None:
+            eff_fence = ev_fence
+        if eff_attempt is not None and eff_fence is not None:
+            break
+    return eff_attempt, eff_fence
+
+
+def _permanent_review_reject_for_attempt(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    node: str,
+    attempt: Optional[int],
+    fence: Optional[int],
+) -> Optional[str]:
+    """Return the recorded review-shortfall reject reason if this writer attempt and fence is burned."""
+    for ev in events:
+        if ev.get("node") != node:
+            continue
+        reason = _permanent_review_reject_reason(ev)
+        if reason is None:
+            continue
+        if _same_optional_positive_int(ev.get("attempt"), attempt) and _same_optional_positive_int(ev.get("fence"), fence):
+            return reason
+    return None
+
+
 REVIEW_STOP_LOSS = "review stop-loss elapsed (12-minute coordination budget from joined review verdicts)"
 REWORK_WRITER_EXPIRED = "rework writer expiry elapsed (persisted writer budget exhausted)"
 MAX_REVIEW_ROUNDS = 3

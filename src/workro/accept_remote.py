@@ -99,6 +99,10 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
 
     For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
     """
+    attempt, fence = _resolve_writer_attempt_fence(events, node=node, repo=repo)
+    prior = _permanent_review_reject_for_attempt(events, node=node, attempt=attempt, fence=fence)
+    if prior is not None:
+        return {}, prior
     scheduler, err = _remote_review_scheduler(ledger, events)
     if err:
         return {}, err
@@ -433,6 +437,24 @@ def record_remote_accept_decision(
         if isinstance(d.get(src), str):
             kw[key] = d[src]
     if not result.accepted:
+        if result.reason in _PERMANENT_REVIEW_REJECT_REASONS:
+            try:
+                existing = ledger.read_events()
+            except (LedgerError, OSError, ValueError):
+                return None
+            eff_attempt, eff_fence = _resolve_writer_attempt_fence(
+                existing,
+                node=node,
+                repo=repo,
+                attempt=attempt if _is_strict_int(attempt) and attempt >= 1 else None,
+                fence=fence if _is_strict_int(fence) and fence >= 1 else None,
+            )
+            if _permanent_review_reject_for_attempt(
+                existing, node=node, attempt=eff_attempt, fence=eff_fence,
+            ) is not None:
+                return None
+            kw["attempt"] = eff_attempt
+            kw["fence"] = eff_fence
         if result.reason == "verify_timeout":
             cmd = d.get("command")
             to_val = _finite_float_or_none(d.get("timeout_s"))
