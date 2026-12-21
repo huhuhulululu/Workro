@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import traceback
 
 from .accept_core import *
 from .accept_paths import *
@@ -170,32 +171,29 @@ def _has_bound_reviewer_intake_proof(
         return False
     return True
 
-def _has_bound_accept_record(
+def _bound_accept_error(
     events: Sequence[Mapping[str, Any]],
     *,
     repo: str,
     node: str,
     tip_sha: str,
     diff_sha256: Optional[str] = None,
-) -> bool:
-    for ev in events:
-        if ev.get("type") != "accept":
+) -> Optional[str]:
+    """Select the latest writer decision as delivery does, then check its binding."""
+    for ev in reversed(events):
+        if ev.get("type") not in ("accept", "reject"):
             continue
-        if ev.get("node_type") == "review":
+        if ev.get("node") != node or ev.get("node_type") == "review":
             continue
-        if ev.get("repo") != repo:
-            continue
-        if ev.get("node") != node:
-            continue
-        if _normalize_git_sha(ev.get("sha")) != tip_sha:
-            continue
+        if ev["type"] == "reject":
+            return "missing_accept"
+        if ev.get("repo") != repo or _normalize_git_sha(ev.get("sha")) != tip_sha:
+            break
         ev_diff = _normalize_sha256(ev.get("diff_sha256"))
-        if ev_diff is None:
-            continue
-        if diff_sha256 is not None and ev_diff != diff_sha256:
-            continue
-        return True
-    return False
+        if ev_diff is not None and (diff_sha256 is None or ev_diff == diff_sha256):
+            return None
+        break
+    return "missing_accept_record"
 
 
 def _parse_ls_remote_heads_strict(stdout: str, branch: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -457,6 +455,21 @@ def verify_head_matches(
         )
     return True, live_head, None, None
 
+
+def _run_pre_push_check(ledger: Ledger, check: Callable[[], Optional[str]]) -> Optional[str]:
+    # Public callers can close over the original ledger in this zero-argument
+    # callback. Only translate an exception that passed through its reader.
+    try:
+        return check()
+    except _LedgerReadError:
+        raise
+    except Exception as exc:
+        reader = getattr(ledger.read_events, "__code__", None)
+        if any(frame.f_code is reader for frame, _ in traceback.walk_tb(exc.__traceback__)):
+            raise _LedgerReadError(exc) from exc
+        raise
+
+
 def open_pr(
     repo_path: Union[str, Path],
     repo: str,
@@ -550,16 +563,20 @@ def open_pr(
 
     lock_ctx = ledger.exclusive_lock() if pre_push_check is not None else contextlib.nullcontext()
     with lock_ctx:
-        if pre_push_check is not None:
-            check_err = pre_push_check()
-            if check_err is not None:
-                return OpenPRResult(ok=False, reason=check_err, detail="pre-push lock check refused", branch=branch, base_branch=base_branch, tip_sha=norm_tip)
-
-        ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
-        if l_reason is not None or ledger_events is None:
-            return _fail_pr(l_reason or "corrupt_ledger", l_detail or "corrupt ledger")
-        if not _has_bound_accept_record(ledger_events, repo=norm_repo, node=clean_node, tip_sha=norm_tip, diff_sha256=norm_diff):
-            return _fail_pr("missing_accept_record", f"no verifiable accept record in ledger bound to repo={norm_repo!r}, node={clean_node!r}, tip={norm_tip}")
+        try:
+            if pre_push_check is not None:
+                check_err = _run_pre_push_check(ledger, pre_push_check)
+                if check_err is not None:
+                    return OpenPRResult(ok=False, reason=check_err, detail="pre-push lock check refused", branch=branch, base_branch=base_branch, tip_sha=norm_tip)
+            if not isinstance(ledger, _LocalDecisionLedger):
+                ledger = _LocalDecisionLedger(ledger)
+            ledger_events = ledger.read_events()
+        except _LedgerReadError as exc:
+            return OpenPRResult(ok=False, reason="corrupt_ledger", detail=_redact_error_text(str(exc)),
+                                branch=branch, base_branch=base_branch, tip_sha=norm_tip)
+        accept_error = _bound_accept_error(ledger_events, repo=norm_repo, node=clean_node, tip_sha=norm_tip, diff_sha256=norm_diff)
+        if accept_error:
+            return _fail_pr(accept_error, f"no verifiable accept record in ledger bound to repo={norm_repo!r}, node={clean_node!r}, tip={norm_tip}")
 
         if verify_head:
             head_ok, _live_head, head_reason, head_detail = verify_head_matches(repo_path, norm_tip, runner=runner)

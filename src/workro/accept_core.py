@@ -480,6 +480,44 @@ def _build_whitelisted_event(
     validate_event(ev)
     return ev
 
+class _LedgerReadError(Exception):
+    """A failed read during a local decision, distinct from other plan or I/O failures."""
+
+    def __init__(self, error: Exception):
+        super().__init__(f"unable to read ledger: {error}")
+
+
+class _LocalDecisionLedger(Ledger):
+    """Tag read failures at their source while using the caller's lock and writes."""
+
+    def __init__(self, ledger: Ledger):
+        self._ledger = ledger
+        self._read_error: Optional[_LedgerReadError] = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ledger, name)
+
+    def exclusive_lock(self):
+        return self._ledger.exclusive_lock()
+
+    def append(self, event):
+        return self._ledger.append(event)
+
+    def append_many(self, events):
+        return self._ledger.append_many(events)
+
+    def read_events(self):
+        # Reconciliation can suppress a failed read while recording optional usage.
+        # A later successful read must not authorize this same command.
+        if self._read_error is not None:
+            raise self._read_error
+        try:
+            return self._ledger.read_events()
+        except Exception as exc:
+            self._read_error = _LedgerReadError(exc)
+            raise self._read_error from exc
+
+
 def _safe_read_ledger_events(ledger: Ledger) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], Optional[str]]:
     """Read ledger events without letting LedgerError/OSError escape."""
     try:

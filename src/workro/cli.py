@@ -18,6 +18,7 @@ from . import export as workro_export
 from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
 from . import route as workro_route
+from .accept_core import _LedgerReadError, _LocalDecisionLedger
 from .bench_report import render_bench_report
 from . import keyallow
 from . import gateway_usage
@@ -1859,6 +1860,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
+        if args.command in ("accept", "open-pr"):
+            ledger = _LocalDecisionLedger(ledger)
         if args.command not in ("collect", "stop"):
             remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
@@ -2253,6 +2256,10 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             if args.planes: payload["planes"] = plane_status.plane_counts(events)
             _emit(payload)
             return 0
+    except _LedgerReadError:
+        if args.command == "open-pr":
+            return _emit_result(*delivery._refuse_pr("corrupt_ledger"))
+        return _emit_result(1, {"accepted": False, "reason": "corrupt_ledger"})
     except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
         safe_msg = delivery.accept._redact_error_text(str(exc))
         print(safe_msg, file=sys.stderr)
