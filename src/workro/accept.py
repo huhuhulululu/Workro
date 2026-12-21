@@ -25,6 +25,84 @@ from .accept_remote import *
 from .accept_decide import *
 
 
+def _resolve_writer_attempt_fence(
+    ledger: Ledger,
+    *,
+    node: str,
+    repo: str,
+    graph: Optional[str] = None,
+    attempt: Optional[int] = None,
+    fence: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int], Optional[str], Optional[str]]:
+    """Resolve omitted writer (attempt, fence) from the ledger and compute lock key ids."""
+    eff_attempt = attempt
+    eff_fence = fence
+    if eff_attempt is None or eff_fence is None:
+        events, read_reason, read_detail = _safe_read_ledger_events(ledger)
+        if read_reason is not None or events is None:
+            return None, None, None, None, read_reason or "corrupt_ledger", read_detail
+        for ev in reversed(events):
+            etype = ev.get("type")
+            if ev.get("node") != node:
+                continue
+            if etype == "claim":
+                if ev.get("status") in ("heartbeat", "write_ahead") or ev.get("state") in ("heartbeat", "write_ahead"):
+                    continue
+            elif etype == "submit":
+                if ev.get("status") not in (None, "submitted") or ev.get("state") not in (None, "submitted"):
+                    continue
+            elif etype != "receipt":
+                continue
+            if graph is not None and ev.get("graph") is not None and ev.get("graph") != graph:
+                continue
+            if ev.get("repo") is not None and ev.get("repo") != repo:
+                continue
+            if eff_attempt is not None and ev.get("attempt") is not None and ev.get("attempt") != eff_attempt:
+                continue
+            if eff_fence is not None and ev.get("fence") is not None and ev.get("fence") != eff_fence:
+                continue
+            ev_att = ev.get("attempt")
+            ev_fence = ev.get("fence")
+            if eff_attempt is None and _is_strict_int(ev_att) and ev_att >= 1:
+                eff_attempt = ev_att
+            if eff_fence is None and _is_strict_int(ev_fence) and ev_fence >= 1:
+                eff_fence = ev_fence
+            if eff_attempt is not None and eff_fence is not None:
+                break
+    lock_attempt = eff_attempt if eff_attempt is not None else 1
+    lock_fence = eff_fence if eff_fence is not None else 1
+    return eff_attempt, eff_fence, lock_attempt, lock_fence, None, None
+
+
+def _existing_identical_writer_accept(
+    events: Sequence[Mapping[str, Any]],
+    accept_ev: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Return an existing latest writer accept if it matches accept_ev and has not been superseded."""
+    node = accept_ev.get("node")
+    latest_idx, latest = -1, None
+    for idx, ev in enumerate(events):
+        if ev.get("node") != node or ev.get("node_type") == "review":
+            continue
+        if ev.get("type") in ("accept", "reject"):
+            latest_idx, latest = idx, ev
+    if latest is None or latest.get("type") != "accept":
+        return None
+    for ev in events[latest_idx + 1:]:
+        if ev.get("node") == node and ev.get("type") in ("claim", "submit", "release"):
+            return None
+    for key in (
+        "node_type", "repo", "risk", "commit", "sha", "diff_sha256",
+        "status", "exit_code", "family", "model", "rules_digest",
+    ):
+        if latest.get(key) != accept_ev.get(key):
+            return None
+    for key in ("attempt", "fence"):
+        if accept_ev.get(key) is not None and latest.get(key) != accept_ev.get(key):
+            return None
+    return dict(latest)
+
+
 def accept_worker_result(
     *,
     ledger: Ledger,
@@ -69,6 +147,7 @@ def accept_worker_result(
       worktree HEAD under ledger lock right before appending 'accept'.
     """
     snapshot_roots: List[str] = []
+    lock_stack = contextlib.ExitStack()
     try:
         del worker_report  # Never trust worker self-reports (Plan §8.2, W-13).
 
@@ -102,6 +181,29 @@ def accept_worker_result(
             return _reject_early("invalid_attempt", "attempt must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
         if fence is not None and (not _is_strict_int(fence) or fence < 1):
             return _reject_early("invalid_fence", "fence must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
+
+        eff_attempt = attempt
+        eff_fence = fence
+        if not readonly:
+            eff_attempt, eff_fence, lock_attempt, lock_fence, af_reason, af_detail = _resolve_writer_attempt_fence(
+                ledger,
+                node=clean_node,
+                repo=norm_repo,
+                graph=graph,
+                attempt=attempt,
+                fence=fence,
+            )
+            if af_reason is not None or lock_attempt is None or lock_fence is None:
+                return AcceptResult(ok=False, reason=af_reason or "corrupt_ledger", detail=af_detail)
+            attempt_lock_cm, lock_err = _writer_attempt_lock(
+                ledger.state_dir, norm_repo, clean_node, lock_attempt, lock_fence
+            )
+            if lock_err is not None or attempt_lock_cm is None:
+                return AcceptResult(ok=False, reason=lock_err or "store_write_failed")
+            try:
+                lock_stack.enter_context(attempt_lock_cm)
+            except OSError:
+                return AcceptResult(ok=False, reason="store_write_failed")
 
         # Gate 1: Zero-trust worktree intake via pure-Python validation + engine-owned clean repo.
         intake, wt_git, clean_repo_dir, linked_snap_dir, linked_clean_home = _inspect_worktree_impl(
@@ -148,8 +250,8 @@ def accept_worker_result(
                 diff_sha256=intake.diff_sha256,
                 exit_code=exit_code,
                 status=status,
-                attempt=attempt,
-                fence=fence,
+                attempt=eff_attempt,
+                fence=eff_fence,
                 family=family,
                 model=model,
                 routing=routing,
@@ -308,11 +410,13 @@ def accept_worker_result(
             node=clean_node,
             repo=norm_repo,
             graph=graph,
-            attempt=attempt,
-            fence=fence,
+            attempt=eff_attempt,
+            fence=eff_fence,
             writer_actual=writer_actual,
             writer_family=writer_family,
         )
+        if wf_reason == "corrupt_ledger":
+            return AcceptResult(ok=False, reason="corrupt_ledger", detail=wf_detail, intake=intake)
         if wf_reason is not None or eff_writer_family is None:
             return _reject(wf_reason or "missing_writer_actual_identity", wf_detail)
 
@@ -379,7 +483,7 @@ def accept_worker_result(
 
         ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
         if l_reason is not None or ledger_events is None:
-            return _reject(l_reason or "corrupt_ledger", l_detail)
+            return AcceptResult(ok=False, reason=l_reason or "corrupt_ledger", detail=l_detail, intake=intake)
         if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
             risk = "high"
 
@@ -540,8 +644,8 @@ def accept_worker_result(
                 diff_sha256=snap_diff_sha,
                 status="accepted",
                 exit_code=0,
-                attempt=attempt,
-                fence=fence,
+                attempt=eff_attempt,
+                fence=eff_fence,
                 family=eff_writer_family,
                 model=eff_writer_model,
                 rules_digest=eff_rules_digest,
@@ -558,9 +662,19 @@ def accept_worker_result(
         # Recheck the pinned tip and high-risk review proof under the append lock.
         with ledger.exclusive_lock():
             re_err, re_detail = _reverify_tip_before_ledger_write()
-            if not re_err and risk == "high":
-                events, re_err, re_detail = _safe_read_ledger_events(ledger)
-                if not re_err and events is not None:
+            events: Optional[List[Dict[str, Any]]] = None
+            if not re_err:
+                events, read_err, read_detail = _safe_read_ledger_events(ledger)
+                if read_err is not None or events is None:
+                    return AcceptResult(
+                        ok=False,
+                        reason=read_err or "corrupt_ledger",
+                        detail=read_detail,
+                        intake=intake,
+                        reviews=tuple(review_results),
+                        verify=verify,
+                    )
+                if risk == "high":
                     re_err = _accepted_review_error(
                         ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
                         tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
@@ -580,15 +694,19 @@ def accept_worker_result(
                     rev_results=tuple(review_results),
                     verify_res=verify,
                 )
-            try:
-                ledger.append(accept_ev)
-            except (LedgerError, OSError) as exc:
-                return _reject(
-                    "ledger_write_failed",
-                    str(exc),
-                    rev_results=tuple(review_results),
-                    verify_res=verify,
-                )
+            existing_accept = _existing_identical_writer_accept(events or (), accept_ev)
+            if existing_accept is not None:
+                accept_ev = existing_accept
+            else:
+                try:
+                    ledger.append(accept_ev)
+                except (LedgerError, OSError) as exc:
+                    return _reject(
+                        "ledger_write_failed",
+                        str(exc),
+                        rev_results=tuple(review_results),
+                        verify_res=verify,
+                    )
 
         return AcceptResult(
             ok=True,
@@ -600,5 +718,6 @@ def accept_worker_result(
             rules_digest=eff_rules_digest,
         )
     finally:
+        lock_stack.close()
         for root in snapshot_roots:
             shutil.rmtree(root, ignore_errors=True)

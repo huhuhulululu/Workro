@@ -170,6 +170,19 @@ def _has_bound_reviewer_intake_proof(
         return False
     return True
 
+def _latest_writer_decision(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    node: str,
+) -> Optional[Mapping[str, Any]]:
+    """Return the latest non-review accept/reject decision recorded for node."""
+    latest: Optional[Mapping[str, Any]] = None
+    for ev in events:
+        if ev.get("node") == node and ev.get("type") in ("accept", "reject") and ev.get("node_type") != "review":
+            latest = ev
+    return latest
+
+
 def _has_bound_accept_record(
     events: Sequence[Mapping[str, Any]],
     *,
@@ -178,24 +191,19 @@ def _has_bound_accept_record(
     tip_sha: str,
     diff_sha256: Optional[str] = None,
 ) -> bool:
-    for ev in events:
-        if ev.get("type") != "accept":
-            continue
-        if ev.get("node_type") == "review":
-            continue
-        if ev.get("repo") != repo:
-            continue
-        if ev.get("node") != node:
-            continue
-        if _normalize_git_sha(ev.get("sha")) != tip_sha:
-            continue
-        ev_diff = _normalize_sha256(ev.get("diff_sha256"))
-        if ev_diff is None:
-            continue
-        if diff_sha256 is not None and ev_diff != diff_sha256:
-            continue
-        return True
-    return False
+    latest = _latest_writer_decision(events, node=node)
+    if latest is None or latest.get("type") != "accept":
+        return False
+    if latest.get("repo") != repo:
+        return False
+    if _normalize_git_sha(latest.get("sha")) != tip_sha:
+        return False
+    ev_diff = _normalize_sha256(latest.get("diff_sha256"))
+    if ev_diff is None:
+        return False
+    if diff_sha256 is not None and ev_diff != diff_sha256:
+        return False
+    return True
 
 
 def _parse_ls_remote_heads_strict(stdout: str, branch: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -551,15 +559,39 @@ def open_pr(
     lock_ctx = ledger.exclusive_lock() if pre_push_check is not None else contextlib.nullcontext()
     with lock_ctx:
         if pre_push_check is not None:
-            check_err = pre_push_check()
+            try:
+                check_err = pre_push_check()
+            except (LedgerError, OSError) as exc:
+                return OpenPRResult(
+                    ok=False,
+                    reason="corrupt_ledger",
+                    detail=_redact_error_text(f"unable to read ledger: {exc}"),
+                    branch=branch,
+                    base_branch=base_branch,
+                    tip_sha=norm_tip,
+                )
             if check_err is not None:
                 return OpenPRResult(ok=False, reason=check_err, detail="pre-push lock check refused", branch=branch, base_branch=base_branch, tip_sha=norm_tip)
 
         ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
         if l_reason is not None or ledger_events is None:
-            return _fail_pr(l_reason or "corrupt_ledger", l_detail or "corrupt ledger")
+            return OpenPRResult(
+                ok=False,
+                reason=l_reason or "corrupt_ledger",
+                detail=_redact_error_text(l_detail or "corrupt ledger"),
+                branch=branch,
+                base_branch=base_branch,
+                tip_sha=norm_tip,
+            )
         if not _has_bound_accept_record(ledger_events, repo=norm_repo, node=clean_node, tip_sha=norm_tip, diff_sha256=norm_diff):
-            return _fail_pr("missing_accept_record", f"no verifiable accept record in ledger bound to repo={norm_repo!r}, node={clean_node!r}, tip={norm_tip}")
+            return OpenPRResult(
+                ok=False,
+                reason="missing_accept",
+                detail=_redact_error_text(f"no verifiable accept record in ledger bound to repo={norm_repo!r}, node={clean_node!r}, tip={norm_tip}"),
+                branch=branch,
+                base_branch=base_branch,
+                tip_sha=norm_tip,
+            )
 
         if verify_head:
             head_ok, _live_head, head_reason, head_detail = verify_head_matches(repo_path, norm_tip, runner=runner)
