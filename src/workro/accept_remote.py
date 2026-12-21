@@ -203,9 +203,14 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
                                       prior_writers=prior_families.get(node, ()))
         return {}, diff_err
     writer_family = writer_state.get("family")
-    if not writer_family or not writer_state.get("receipt") or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:
+    norm_tip = _normalize_git_sha(tip)
+    if (not writer_family or not writer_state.get("receipt") or writer_submit.get("repo") != repo
+            or _normalize_sha256(diff) is None or norm_tip is None):
         return {}, "insufficient_high_risk_reviews"
-    if _normalize_git_sha(writer_state["receipt"].get("commit") or writer_submit.get("commit")) != tip:
+    writer_commit = writer_state["receipt"].get("commit")
+    if writer_commit in (None, ""):
+        writer_commit = writer_submit.get("commit")
+    if writer_commit not in (None, "") and _normalize_git_sha(writer_commit) != norm_tip:
         return {}, "insufficient_high_risk_reviews"
     roles = _high_risk_review_roles(scheduler, node)
     passed = {}

@@ -16,7 +16,7 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from workro import accept, exec_local, ship
+from workro import accept, accept_policy, dispatch, exec_local, ship
 from workro.accept import accept_worker_result
 from workro.ledger import Ledger, validate_event
 from tests.test_accept import (
@@ -224,6 +224,49 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                     event = ledger.read_events()[-1]
                     self.assertEqual(event["review_nodes"], ["review-0", "review-1", "review-2"])
                     self.assertEqual(event["review_families"], ["anthropic", "google", "xai"])
+
+    def test_high_risk_remote_accept_allows_driver_resolved_tip_without_writer_commit(self):
+        root, info, harness, ledger = self._setup()
+        _high_risk_evidence(
+            ledger, "run-impl", info, _THREE_REVIEWERS,
+            dispatch_overrides={"run-impl": {
+                "submit": {"branch": info["branch"]},
+                "receipt": {"branch": info["branch"], "commit": None},
+            }},
+        )
+        sub, rec, wbad = dispatch.latest_node(ledger.read_events(), "run-impl")
+        self.assertNotIn("commit", sub)
+        self.assertNotIn("commit", rec)
+
+        def _resolve_tip(branch: str) -> str:
+            out = _run_git(root, root / "git-home", "ls-remote", "--heads", info["bare_url"], f"refs/heads/{branch}")
+            return out.split()[0]
+
+        tip, base, _, branch, fam, risk = accept_policy.writer_revision(
+            "run-impl", sub, rec, wbad, True, "owner/demo-repo", "main", "high", _resolve_tip,
+        )
+        self.assertEqual((tip, base, branch, fam, risk), (info["tip"], info["base"], info["branch"], "openai", "high"))
+        result = self._call(root, info, harness, ledger, override_expected_base=base, override_tip=tip)
+        self.assertTrue(result.accepted, result.decision)
+        self.assertEqual(result.reason, "ok")
+        self.assertTrue(result.decision["diff_sha256_compared"], result.decision)
+        self.assertEqual(result.decision["verify_exit_code"], 0, result.decision)
+        event = ledger.read_events()[-1]
+        self.assertEqual(event["type"], "accept")
+        self.assertEqual(event["review_nodes"], ["review-0", "review-1", "review-2"])
+        self.assertEqual(event["review_families"], ["anthropic", "google", "xai"])
+
+    def test_high_risk_remote_accept_refuses_mismatched_writer_commit(self):
+        root, info, harness, ledger = self._setup()
+        _high_risk_evidence(
+            ledger, "run-impl", info, _THREE_REVIEWERS,
+            dispatch_overrides={"run-impl": {
+                "submit": {"branch": info["branch"]},
+                "receipt": {"branch": info["branch"], "commit": "e" * 40},
+            }},
+        )
+        result = self._call(root, info, harness, ledger)
+        self._assert_refused(result, ledger, "insufficient_high_risk_reviews")
 
     def test_normal_risk_review_diff_sha_is_checked_against_snapshot(self):
         # A valid-hex but wrong review diff_sha256 must not reach an accept, whatever the risk tier.

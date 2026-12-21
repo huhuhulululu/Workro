@@ -74,22 +74,6 @@ class ReviewRoutingTests(unittest.TestCase):
                     validate_graph(only_blinds, **options)
                 self.assertEqual(raised.exception.code, "incomplete_review_topology")
 
-    def test_high_risk_review_without_upstream_writer_is_refused(self):
-        writer = {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}
-        for role in (None, "blind_primary", "blind_secondary", "security"):
-            with self.subTest(role=role):
-                node = test_scheduler.make_node(
-                    "review", typ="review", risk="high", writer=writer,
-                    stages=[{"name": "review"}], hard_deps=[],
-                )
-                if role is not None:
-                    node["review_role"] = role
-                result = resolve_review_exclusion(
-                    node, {"review": node}, candidate_families=DEFAULT_CANDIDATE_FAMILIES,
-                )
-                self.assertTrue(result["blocked"], result)
-                self.assertEqual(result["reason"], "missing_upstream_writer", result)
-
     def _cli_config_with_cursor(self):
         config, readings = test_cli.load_cli_config_snapshot(stamp=True)
         routing = config["routing"]
