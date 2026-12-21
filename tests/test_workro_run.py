@@ -304,7 +304,9 @@ elif cmd == "route":
     if not is_rev and cfg.get("route_delay_s"):
         time.sleep(float(cfg["route_delay_s"]))
     placement = cfg.get("impl_placement", "local") if not is_rev else cfg.get("review_placement", "local")
-    family = ("google" if ho.get("review_role") == "blind_secondary" else "anthropic") if ho["risk_tier"] == "high" and is_rev else (cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a"))
+    family = cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a")
+    if ho["risk_tier"] == "high" and is_rev:
+        family = {{"blind_primary": "anthropic", "blind_secondary": "google", "security": "xai"}}[ho["review_role"]]
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
@@ -911,10 +913,12 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stderr)
         primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
         calls = self._read_log(self.workro_log)
-        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        security = "t1-rev-security"
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, security, writer])
         self.assertEqual(calls[-1][:2], ["open-pr", writer])
         db = json.loads((self.state_dir / "stub-db.json").read_text())
-        for review, role, family in ((primary, "blind_primary", "anthropic"), (secondary, "blind_secondary", "google")):
+        for review, role, family in ((primary, "blind_primary", "anthropic"), (secondary, "blind_secondary", "google"),
+                                     (security, "security", "xai")):
             handover = db["handovers"][review]
             self.assertEqual((handover["review_role"], handover["writer_node"]["id"]), (role, writer))
             self.assertEqual(db["routed"][review]["family"], family)
@@ -931,7 +935,7 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertIn("secondary finding", process.stderr)
         calls = self._read_log(self.workro_log)
         self.assertCountEqual([c[1] for c in calls if c[0] == "report"],
-                              ["t1-impl", "t1-rev-blind_primary", "t1-rev-blind_secondary"])
+                              ["t1-impl", "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-rev-security"])
         self.assertFalse(any(c[0] in ("accept", "open-pr") for c in calls))
 
     def test_blind_review_blocks_unsupported_input_when_it_demonstrates_a_regression(self):
@@ -2422,7 +2426,7 @@ class _WorkroRunRealEndToEndBase:
             self.assertIn(decisions[index], prompt)
         return proc
 
-    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH):
+    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH, *, security=True):
         tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
         routing_path = self.cfg_dir / "routing.json"
         routing = json.loads(routing_path.read_text())
@@ -2437,7 +2441,32 @@ class _WorkroRunRealEndToEndBase:
         lanes_path.write_text(json.dumps(lanes))
         with self.cap_script.open("a") as capacity:
             capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
+        if security:
+            self._add_security_lane()
         return tip
+
+    def _add_security_lane(self):
+        # Provide a synthetic third non-writer review family in the isolated workspace.
+        (self.tmp / "src").unlink()
+        shutil.copytree(SRC_DIR, self.tmp / "src", ignore=shutil.ignore_patterns("__pycache__"))
+        (self.tmp / "scripts").symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+        catalog = json.loads((REPO_ROOT / "catalog/model-info.json").read_text())
+        catalog.append(dict(family="cursor", model="composer-synthetic", effort="high", tier="L", best_for=["review"]))
+        (self.tmp / "catalog").mkdir()
+        (self.tmp / "catalog/model-info.json").write_text(json.dumps(catalog))
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["ratings"].append(dict(routing["ratings"][1], id="rev-independent", agent="cursor", group="cursor",
+                                       family="cursor", model="composer-synthetic", source="owner line", priority=2))
+        routing["groups"]["cursor"] = ["cursor"]
+        routing["group_members"]["cursor"] = ["synthetic"]
+        routing_path.write_text(json.dumps(routing))
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = json.loads(lanes_path.read_text())
+        lanes["lanes"].append(dict(lanes["lanes"][1], id="independent", agent="cursor", account_lane="cursor", priority=3))
+        lanes_path.write_text(json.dumps(lanes))
+        with self.cap_script.open("a") as capacity:
+            capacity.write("printf 'cursor   synthetic   Cursor Models 85%%                 可用     -                 实测/cursor\\n'\n")
 
     def _assert_e11_resume_proc(self, proc) -> None:
         self.assertNotEqual(proc.returncode, 0)
@@ -2764,13 +2793,13 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)
         orca_doc = json.loads(self.orca_state.read_text())
-        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve", "approve"])))
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
         accepted = next(ev for ev in events if ev["type"] == "accept" and ev["node"] == "high-impl")
-        self.assertEqual(accepted["review_families"], ["anthropic", "xai"])
-        self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-blind_secondary"])
+        self.assertEqual(accepted["review_families"], ["anthropic", "cursor", "xai"])
+        self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-security", "high-rev-blind_secondary"])
         self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 1)
 
     def test_high_risk_accepts_a_clean_patch_with_only_speculative_notes(self):
@@ -2782,7 +2811,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
             {"summary": "A downstream reader might misparse non-UTF-8 input, which the contract excludes."},
             {"summary": "An unrelated baseline log message could use different punctuation."},
         ]})
-        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=[notes, "approve"])))
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=[notes, "approve", "approve"])))
         result = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(result.returncode, 0, result.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
@@ -2794,12 +2823,12 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)
         cfg = json.loads(self.orca_state.read_text())
-        self.orca_state.write_text(json.dumps(dict(cfg, decisions=["{", "approve", "approve"])))
+        self.orca_state.write_text(json.dumps(dict(cfg, decisions=["{", "approve", "approve", "approve"])))
         result = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(result.returncode, 0, result.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
         accepted = next(e for e in events if e.get("reason") == "remote_accept_ok")
-        self.assertEqual(set(accepted["review_families"]), {"anthropic", "xai"})
+        self.assertEqual(set(accepted["review_families"]), {"anthropic", "cursor", "xai"})
         self.assertEqual(sum(n.endswith("-verdict-retry") for n in accepted["review_nodes"]), 1)
         self.assertFalse(any(e.get("reason") == "review_rework" for e in events))
 
@@ -2834,7 +2863,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         diff, _, err = accept.compute_diff_sha256(self.tmp / f"child-{next_branch.replace('/', '_')}", self.base_sha, next_tip)
         self.assertIsNone(err)
         self.orca_state.write_text(json.dumps(dict(orca_doc, diff_by_tip={next_tip: diff},
-                                                  decisions=[primary, secondary, "approve", "approve"])))
+                                                  decisions=[primary, secondary, "approve", "approve", "approve", "approve"])))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
@@ -2854,7 +2883,9 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
                 dispatch.resume_rework(str(self.state_dir), {**rejection, "review_rework_paths": [path]})
         accepted = next(ev for ev in events if ev.get("reason") == "remote_accept_ok")
         self.assertEqual(accepted["sha"], next_tip)
-        self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-blind_secondary"])
+        self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-security",
+                                                     "high-rev-attempt-2-blind_secondary"])
+        self.assertEqual(accepted["review_families"], ["anthropic", "cursor", "xai"])
 
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:
         branch = "workro/e7-impl"
