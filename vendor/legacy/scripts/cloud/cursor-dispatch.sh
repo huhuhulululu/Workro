@@ -227,7 +227,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 read -r -d '' PYCODE <<'EOT'
-import base64, errno, hashlib, http.client, json, os, re, stat, sys, urllib.error, urllib.parse, urllib.request
+import base64, errno, hashlib, http.client, json, os, re, stat, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
 E = os.environ
 tmp = E.get("_CD_TMP", "")
@@ -502,16 +502,32 @@ def build():
     with open(os.path.join(tmp, "prompt.txt"), encoding="utf-8") as f:
         text = f.read()
     text = E["_CD_PREAMBLE"] + "\n\n---\n\n" + text
-    source = {"repository": "https://github.com/" + E["_CD_REPO"]}
-    if E.get("_CD_BASE"):
-        source["ref"] = E["_CD_BASE"]
-    if E.get("_CD_ENVIRONMENT"):
-        source["environmentName"] = E["_CD_ENVIRONMENT"]
+    env_name = E.get("_CD_ENVIRONMENT", "")
+    base_ref = E.get("_CD_BASE", "")
+    task_id = E["_CD_TASK"]
+    if env_name:
+        if base_ref:
+            env_line = (
+                "【云端环境基线约束】在执行任何其他步骤前，先从 origin 拉取基线提交 %s，"
+                "并严格从该提交创建任务分支 workro/%s（如 git fetch origin %s && git checkout -B workro/%s FETCH_HEAD）。"
+                % (base_ref, task_id, base_ref, task_id)
+            )
+        else:
+            env_line = (
+                "【云端环境基线约束】在执行任何其他步骤前，先从 origin 拉取默认分支最新提交，"
+                "并严格从默认分支创建任务分支 workro/%s。" % task_id
+            )
+        text = env_line + "\n\n" + text
+        source = {"environmentName": env_name}
+    else:
+        source = {"repository": "https://github.com/" + E["_CD_REPO"]}
+        if base_ref:
+            source["ref"] = base_ref
     body = {
         "prompt": {"text": text},
         "model": E["_CD_MODEL"],
         "source": source,
-        "target": {"branchName": "workro/" + E["_CD_TASK"], "autoCreatePr": False},
+        "target": {"branchName": "workro/" + task_id, "autoCreatePr": False},
     }
     out = json.dumps(body, ensure_ascii=False)
     with open(os.path.join(tmp, "body.json"), "w", encoding="utf-8") as f:
@@ -553,6 +569,50 @@ def send():
         fail(65, "请求体含本机密钥，已拒绝")
 
     ERR_CODE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
+    REDACTED = "[REDACTED]"
+    MAX_ERR_BODY_CHARS = 300
+
+    def secret_shape_hit(text):
+        secret_re = E.get("_CD_SECRET_RE", "")
+        grep_bin = E.get("_CD_GREP", "grep")
+        if not secret_re:
+            return True
+        try:
+            proc = subprocess.run(
+                [grep_bin, "-a", "-E", "-q", "-e", secret_re],
+                input=text.encode("utf-8", "replace"),
+                env={"LC_ALL": "C", "PATH": E.get("PATH", "")},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return proc.returncode != 1
+        except OSError:
+            return True
+
+    def extract_body(eb):
+        msg = eb
+        try:
+            j = json.loads(eb)
+            if isinstance(j, dict):
+                ev = j.get("error")
+                if isinstance(ev, dict) and isinstance(ev.get("message"), str) and ev.get("message").strip():
+                    msg = ev.get("message")
+                elif isinstance(ev, str) and ev.strip():
+                    msg = ev
+        except ValueError:
+            pass
+        if not msg or not msg.strip():
+            return ""
+        if echoes_secret(msg, key, b64) or secret_shape_hit(msg):
+            return REDACTED
+        clean = re.sub(r"[\r\n\t]+", " ", msg)
+        clean = BAD_CHARS_ANY.sub("", clean).strip()
+        if not clean:
+            return ""
+        if echoes_secret(clean, key, b64) or secret_shape_hit(clean):
+            return REDACTED
+        return clean[:MAX_ERR_BODY_CHARS]
 
     def extract_code(eb):
         def text(v):
@@ -593,8 +653,11 @@ def send():
         except Exception:
             eb = ""
         is_json, raw_code, err_code = extract_code(eb)
+        err_body = extract_body(eb)
+        if err_body:
+            sys.stderr.write("接口响应详情：%s\n" % err_body)
         code_low = raw_code.lower()
-        # 先按状态：401/403 认证、429 限流；额度关键字只看 HTTP 状态与去首尾空白后的错误码，不输出任何服务端消息正文（402 本身即计费）
+        # 先按状态：401/403 认证、429 限流；额度关键字只看 HTTP 状态与去首尾空白后的错误码（402 本身即计费）
         if e.code in (401, 403):
             fail(4, "认证失败（HTTP %d %s）" % (e.code, err_code))
         if e.code == 429:
@@ -646,7 +709,7 @@ PREAMBLE="${PREAMBLE//@TASK@/${TASK}}"
 
 pyrun() {  # $1=模式；本脚本显式设置 python 读取的全部变量，不依赖外部环境里的同名变量
   _CD_MODE="$1" _CD_TMP="${TMP}" _CD_REPO="${REPO}" _CD_TASK="${TASK}" _CD_BASE="${BASE}" _CD_MODEL="${MODEL}" \
-    _CD_ENVIRONMENT="${ENVIRONMENT}" \
+    _CD_ENVIRONMENT="${ENVIRONMENT}" _CD_GREP="${C_GREP}" _CD_SECRET_RE="${_C_SECRET_RE}" \
     _CD_KEY_FILE="${C_KEY_FILE}" _CD_API="${C_API_BASE}" _CD_SCHEME="${C_API_SCHEME}" _CD_HOST="${C_API_HOST}" \
     _CD_PROMPT_FILE="${PROMPT_FILE}" _CD_PURPOSE="${PURPOSE}" _CD_MAXBYTES="${MAX_PROMPT_BYTES}" \
     _CD_STRICT="$((1 - DRY))" _CD_DRY="${DRY}" _CD_PREAMBLE="${PREAMBLE}" \
