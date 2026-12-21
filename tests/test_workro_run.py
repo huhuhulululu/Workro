@@ -304,7 +304,7 @@ elif cmd == "route":
     if not is_rev and cfg.get("route_delay_s"):
         time.sleep(float(cfg["route_delay_s"]))
     placement = cfg.get("impl_placement", "local") if not is_rev else cfg.get("review_placement", "local")
-    family = ("google" if ho.get("review_role") == "blind_secondary" else "anthropic") if ho["risk_tier"] == "high" and is_rev else (cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a"))
+    family = {{"blind_secondary": "google", "security": "xai"}}.get(ho.get("review_role"), "anthropic") if ho["risk_tier"] == "high" and is_rev else (cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a"))
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
@@ -905,16 +905,20 @@ raise SystemExit(1)
 
 
 class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
-    def test_non_split_high_risk_drives_two_reviews_and_gates_open_pr(self):
+    def test_non_split_high_risk_drives_three_reviews_and_gates_open_pr(self):
         self._write_stubs(orca_overrides={"primary_wait": "secondary"})
         process = self._run_driver(["--risk", "high", "--no-rework", "--timeout", "30"], process_timeout=60)
         self.assertEqual(process.returncode, 0, process.stderr)
-        primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+        primary, secondary, security, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-rev-security", "t1-impl"
         calls = self._read_log(self.workro_log)
-        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, security, writer])
         self.assertEqual(calls[-1][:2], ["open-pr", writer])
+        # The security seat is routed only after both blind reviews reported.
+        steps = [c[:2] for c in calls]
+        self.assertGreater(steps.index(["route", security]), max(steps.index(["report", primary]), steps.index(["report", secondary])))
         db = json.loads((self.state_dir / "stub-db.json").read_text())
-        for review, role, family in ((primary, "blind_primary", "anthropic"), (secondary, "blind_secondary", "google")):
+        for review, role, family in ((primary, "blind_primary", "anthropic"), (secondary, "blind_secondary", "google"),
+                                     (security, "security", "xai")):
             handover = db["handovers"][review]
             self.assertEqual((handover["review_role"], handover["writer_node"]["id"]), (role, writer))
             self.assertEqual(db["routed"][review]["family"], family)
@@ -2422,21 +2426,32 @@ class _WorkroRunRealEndToEndBase:
             self.assertIn(decisions[index], prompt)
         return proc
 
-    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH):
+    def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH, *, third_reviewer=True):
         tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
         routing_path = self.cfg_dir / "routing.json"
         routing = json.loads(routing_path.read_text())
-        routing["ratings"].append(dict(routing["ratings"][1], id="rev-grok", agent="grok", group="xai",
+        review = routing["ratings"][1]
+        routing["ratings"].append(dict(review, id="rev-grok", agent="grok", group="xai",
                                       family="xai", model="grok-4.7", source="catalog/model-info.json#grok-4.7/high", priority=1))
         routing["groups"]["xai"] = ["xai"]
         routing["group_members"]["xai"] = ["acct-b1"]
-        routing_path.write_text(json.dumps(routing))
         lanes_path = self.cfg_dir / "lanes.json"
         lanes = json.loads(lanes_path.read_text())
-        lanes["lanes"].append(dict(lanes["lanes"][1], id="grok-audit", agent="grok", account_lane="grok", priority=2))
+        audit = lanes["lanes"][1]
+        lanes["lanes"].append(dict(audit, id="grok-audit", agent="grok", account_lane="grok", priority=2))
+        rows = ["printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n"]
+        if third_reviewer:
+            # The blind seats take the two best-rated families; this one is left for the security seat.
+            routing["ratings"].append(dict(review, id="rev-agy", agent="agy", group="Gemini Models", family="google",
+                                          model="gemini-4-neon", source="catalog/model-info.json#gemini-4-neon/high", priority=2))
+            routing["groups"]["Gemini Models"] = ["google"]
+            routing["group_members"]["Gemini Models"] = ["acct-g1"]
+            lanes["lanes"].append(dict(audit, id="agy-audit", agent="agy", orca_agent="antigravity", account_lane="agy", priority=3))
+            rows.append("printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n")
+        routing_path.write_text(json.dumps(routing))
         lanes_path.write_text(json.dumps(lanes))
         with self.cap_script.open("a") as capacity:
-            capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
+            capacity.writelines(rows)
         return tip
 
     def _assert_e11_resume_proc(self, proc) -> None:
@@ -2760,18 +2775,24 @@ raise SystemExit(cli.main(args))
 class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     """Real bin/workro-run -> real bin/workro -> fake_agy_dispatch.sh + fake orca + fake gh."""
 
-    def test_high_risk_remote_driver_opens_after_two_distinct_reviews(self):
+    def test_f4_high_risk_remote_driver_opens_after_three_role_reviews(self):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)
         orca_doc = json.loads(self.orca_state.read_text())
-        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve", "approve"])))
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
         accepted = next(ev for ev in events if ev["type"] == "accept" and ev["node"] == "high-impl")
-        self.assertEqual(accepted["review_families"], ["anthropic", "xai"])
-        self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-blind_secondary"])
+        self.assertEqual(accepted["review_families"], ["anthropic", "google", "xai"])
+        self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-security", "high-rev-blind_secondary"])
         self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 1)
+        submitted = {ev["node"]: ev["family"] for ev in events if ev["type"] == "submit" and ev.get("node_type") == "review"}
+        self.assertEqual(submitted, {"high-rev-blind_primary": "anthropic", "high-rev-blind_secondary": "xai",
+                                     "high-rev-security": "google"})
+        security = next(ev for ev in events if ev["type"] == "route" and ev["node"] == "high-rev-security")
+        self.assertEqual(sorted(row["cand"] for row in security["excluded"]),
+                         ["grok-audit/grok-4.7", "local_audit/claude-fable-5-2"])
 
     def test_high_risk_accepts_a_clean_patch_with_only_speculative_notes(self):
         branch = "workro/high-impl"
@@ -2782,7 +2803,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
             {"summary": "A downstream reader might misparse non-UTF-8 input, which the contract excludes."},
             {"summary": "An unrelated baseline log message could use different punctuation."},
         ]})
-        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=[notes, "approve"])))
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=[notes, "approve", "approve"])))
         result = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(result.returncode, 0, result.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
@@ -2790,20 +2811,21 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertTrue(any(e.get("reason") == "remote_accept_ok" for e in events))
         self.assertTrue(any(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()))
 
-    def test_high_risk_retries_one_malformed_verdict_with_two_distinct_passing_reviewers(self):
+    def test_high_risk_retries_one_malformed_verdict_with_three_distinct_passing_reviewers(self):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)
         cfg = json.loads(self.orca_state.read_text())
-        self.orca_state.write_text(json.dumps(dict(cfg, decisions=["{", "approve", "approve"])))
+        self.orca_state.write_text(json.dumps(dict(cfg, decisions=["{", "approve", "approve", "approve"])))
         result = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(result.returncode, 0, result.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
         accepted = next(e for e in events if e.get("reason") == "remote_accept_ok")
-        self.assertEqual(set(accepted["review_families"]), {"anthropic", "xai"})
+        self.assertEqual(set(accepted["review_families"]), {"anthropic", "google", "xai"})
         self.assertEqual(sum(n.endswith("-verdict-retry") for n in accepted["review_nodes"]), 1)
+        self.assertIn("high-rev-security", accepted["review_nodes"])
         self.assertFalse(any(e.get("reason") == "review_rework" for e in events))
 
-    def test_high_risk_rework_runs_both_reviews_for_the_new_tip(self):
+    def test_high_risk_rework_runs_every_review_role_for_the_new_tip(self):
         branch = "workro/high-impl"
         next_branch = "workro/high-impl-attempt-2"
         wrapper = self.tmp / "dispatch.sh"
@@ -2812,15 +2834,14 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         routing_path = self.cfg_dir / "routing.json"
         routing = json.loads(routing_path.read_text())
         routing["ratings"].append({"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1})
-        routing["groups"]["Gemini Models"] = ["google"]
-        routing["group_members"]["Gemini Models"] = ["acct-g1"]
+        # The round-2 google writer and both blind seats leave only the openai family for the security seat.
+        routing["ratings"].append(dict(routing["ratings"][0], id="rev-openai", task_type="review", agent="cursor", priority=3))
         routing_path.write_text(json.dumps(routing))
         lanes_path = self.cfg_dir / "lanes.json"
         lanes = json.loads(lanes_path.read_text())
         lanes["lanes"].append(dict(lanes["lanes"][0], id="agy-remote", agent="agy", account_lane="agy", placement="remote-a", priority=2))
+        lanes["lanes"].append(dict(lanes["lanes"][1], id="openai-audit", agent="cursor", account_lane="codex", priority=4))
         lanes_path.write_text(json.dumps(lanes))
-        with self.cap_script.open("a") as capacity:
-            capacity.write("printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n")
         next_tip = self._push_child(tip, next_branch)
         _write_exec(wrapper, "#!/bin/sh\ncase \"$*\" in\n" +
                     f"*attempt-2*) export FAKE_WAIT_COMMIT={next_tip} FAKE_BRANCH={next_branch} ;;\n" +
@@ -2834,7 +2855,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         diff, _, err = accept.compute_diff_sha256(self.tmp / f"child-{next_branch.replace('/', '_')}", self.base_sha, next_tip)
         self.assertIsNone(err)
         self.orca_state.write_text(json.dumps(dict(orca_doc, diff_by_tip={next_tip: diff},
-                                                  decisions=[primary, secondary, "approve", "approve"])))
+                                                  decisions=[primary, secondary, "approve", "approve", "approve"])))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
@@ -2854,7 +2875,10 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
                 dispatch.resume_rework(str(self.state_dir), {**rejection, "review_rework_paths": [path]})
         accepted = next(ev for ev in events if ev.get("reason") == "remote_accept_ok")
         self.assertEqual(accepted["sha"], next_tip)
-        self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-blind_secondary"])
+        self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-security",
+                                                    "high-rev-attempt-2-blind_secondary"])
+        self.assertEqual(accepted["review_families"], ["anthropic", "openai", "xai"])
+        self.assertFalse(any(ev["node"] == "high-rev-security" for ev in events if ev["type"] == "submit"))
 
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:
         branch = "workro/e7-impl"

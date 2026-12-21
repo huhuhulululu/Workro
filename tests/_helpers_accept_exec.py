@@ -208,6 +208,19 @@ def _create_stub_worktree(parent: Path, name: str = "worker", *, tip_sha: str = 
     return wt
 
 
+def _seed_review_split(ledger, repo, writer, reviews):
+    roles = ("blind_primary", "blind_secondary", "security")
+    assert len(reviews) == len(roles)
+    split = [dict(id=writer, type="implement", source=dict(plan_sha256="a" * 64, approval="approval-1"))]
+    split.extend(dict(id=node, type="review", hard_deps=[writer], review_role=role)
+                 for node, role in zip(reviews, roles))
+    graph = dict(item_ref="plan", kind="implement", draft_split=split)
+    ledger.append_many([
+        dict(type="handover", node="plan", node_type="implement", repo=repo, graph=json.dumps(graph)),
+        dict(type="graph_accepted", node="plan"),
+    ])
+
+
 def _seed_writer_accept(
     ledger: Ledger,
     *,
@@ -1107,11 +1120,9 @@ class AcceptTmpCase(unittest.TestCase):
     make_source_file = False
     load_policy = False
     with_writer_actual = False
-    resolve_tmp = False
 
     def setUp(self) -> None:
-        tmp = Path(tempfile.mkdtemp(prefix=self.tmp_prefix))
-        self.tmp = tmp.resolve() if self.resolve_tmp else tmp
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix=self.tmp_prefix)))
         if self.make_ledger:
             self.state_dir = self.tmp / "state"
             self.ledger = Ledger(str(self.state_dir))

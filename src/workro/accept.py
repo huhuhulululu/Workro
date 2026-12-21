@@ -327,10 +327,11 @@ def accept_worker_result(
                 return _reject("missing_reviewer_intake_proof", f"invalid review node id: {rn!r}")
             clean_rev_nodes.append(rn.strip())
 
-        required_reviews = 2 if risk == "high" else 1
-        if len(clean_rev_nodes) < required_reviews:
-            reason = "insufficient_high_risk_reviews" if risk == "high" else "missing_review_evidence"
-            return _reject(reason, f"risk={risk} requires at least {required_reviews} accepted review node(s)")
+        if not clean_rev_nodes:
+            if risk == "high":
+                return _reject("insufficient_high_risk_reviews", None)
+            required_reviews = 1
+            return _reject("missing_review_evidence", f"risk={risk} requires at least {required_reviews} accepted review node(s)")
 
         if expected_verdict_digests is not None:
             if not isinstance(expected_verdict_digests, Mapping):
@@ -379,9 +380,12 @@ def accept_worker_result(
         ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
         if l_reason is not None or ledger_events is None:
             return _reject(l_reason or "corrupt_ledger", l_detail)
+        if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
+            risk = "high"
+
         review_results: List[ReviewEvidenceResult] = []
-        seen_reviewer_families: Set[str] = set()
-        seen_review_nodes: Set[str] = set()
+        reviewer_families = {}
+        verdict_digests = {}
 
         for rev_node in clean_rev_nodes:
             # Load accepted review record from Workro's own store (never inline).
@@ -469,15 +473,14 @@ def accept_worker_result(
                     rev_results=tuple(review_results),
                 )
 
-            seen_review_nodes.add(rev_node)
-            seen_reviewer_families.add(rres.served_family)
+            reviewer_families[rev_node] = rres.served_family
+            verdict_digests[rev_node] = stored_vsha
 
-        if risk == "high" and (len(seen_reviewer_families) < 2 or len(seen_review_nodes) < 2):
-            return _reject(
-                "duplicate_reviewer_family",
-                "high-risk acceptance requires two distinct review nodes from distinct non-writer families",
-                rev_results=tuple(review_results),
-            )
+        if risk == "high":
+            if len(set(reviewer_families.values())) != len(clean_rev_nodes):
+                return _reject("duplicate_reviewer_family", None, rev_results=tuple(review_results))
+            if len(clean_rev_nodes) != len(HIGH_RISK_REVIEW_ROLES):
+                return _reject("insufficient_high_risk_reviews", None, rev_results=tuple(review_results))
 
         # Gate 3: Run trusted policy verify_commands inside the pinned detached snapshot.
         verify = _execute_verify_commands_in_checkout(
@@ -552,9 +555,24 @@ def accept_worker_result(
                 verify_res=verify,
             )
 
-        # Final atomic decision under ledger lock: re-verify tip before writing accept.
+        # Recheck the pinned tip and high-risk review proof under the append lock.
         with ledger.exclusive_lock():
             re_err, re_detail = _reverify_tip_before_ledger_write()
+            if not re_err and risk == "high":
+                events, re_err, re_detail = _safe_read_ledger_events(ledger)
+                if not re_err and events is not None:
+                    re_err = _accepted_review_error(
+                        ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
+                        tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
+                    )
+                    if not re_err and not all(
+                        _has_bound_reviewer_intake_proof(
+                            events, review_node=review, repo=norm_repo, base_sha=norm_base, tip_sha=pinned_tip,
+                            diff_sha256=snap_diff_sha, verdict_sha256=verdict_digests[review],
+                            served_family=evidence.served_family, served_model=evidence.served_model,
+                        ) for review, evidence in zip(clean_rev_nodes, review_results)
+                    ):
+                        re_err = "verdict_digest_mismatch"
             if re_err is not None:
                 return _reject(
                     re_err,

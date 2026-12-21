@@ -187,8 +187,11 @@ def coverage(repo, task, diff):
             require(not error and writer_receipt.get("commit") == task.head
                     and writer_receipt.get("status") == "completed", "writer_proof_mismatch")
         require(writer and writer_event.get("status") == "accepted", "writer_proof_mismatch")
-        require("high" not in (writer_event.get("risk"), writer_submit.get("risk")) or task.risk == "high", "risk_mismatch")
+        if task.risk != "high":
+            require("high" not in (writer_event.get("risk"), writer_submit.get("risk"))
+                    and not accept_policy._recorded_high_risk(ledger, events, writer_node), "risk_mismatch")
         lines = {}
+        reviewer_families = {}
         for path in task.verdicts:
             verdict, _, error, detail = accept_policy.read_bound_review(task.engine_state_dir, path, binding)
             if error == "invalid_binding":
@@ -214,10 +217,18 @@ def coverage(repo, task, diff):
                         events, review_node=node, repo=repo, base_sha=task.base_sha, tip_sha=task.head,
                         diff_sha256=diff, verdict_sha256=digest, served_family=family, served_model=model),
                     "review_proof_mismatch")
+            reviewer_families[node] = family
             if family != writer:
                 lines[family] = (f"family={family} range={task.base_sha}..{task.head} "
                                  f"diff={diff} verdict={path} model={model}")
-        require(len(lines) >= (2 if task.risk == "high" else 1), "insufficient_families")
+        if task.risk == "high":
+            require(len(task.verdicts) == len(accept_policy.HIGH_RISK_REVIEW_ROLES), "insufficient_families")
+            error = accept_policy._accepted_review_error(
+                ledger, events, reviewer_families, node=writer_node, repo=repo, base=task.base_sha,
+                tip=task.head, diff=diff, writer_family=writer,
+            )
+            require(not error, "insufficient_families")
+        require(lines, "insufficient_families")
         return sorted(lines.values())
 
 
