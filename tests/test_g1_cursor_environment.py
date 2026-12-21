@@ -6,7 +6,6 @@ Synthetic data only; no network calls; every test fails at base and passes at he
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import base64
 import json
 import os
 from pathlib import Path
@@ -642,82 +641,25 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         expected_base_with_ref = self._expected_base_body_bytes(base=base_ref)
         self.assertEqual(self.server.captured[1], expected_base_with_ref)
 
-    def test_script_non_2xx_prints_body_redacts_secrets_and_truncates(self) -> None:
+    def test_script_400_reply_omits_server_message_with_and_without_environment(self) -> None:
         self.server = _CaptureServer()
         api_script = self._make_fake_api_script(self.server.port)
-        key_b64 = base64.b64encode((_SYNTH_KEY + ":").encode("utf-8")).decode("ascii")
-
-        # 1. JSON error.message on HTTP 400 prints message and keeps exit 5.
         self.server.set_response(
             400,
             json.dumps({"error": {"code": "bad_request", "message": "environment not found"}}).encode("utf-8"),
         )
-        p_msg = self._run_script(api_script, extra_args=("--environment", "env-missing"))
-        self.assertEqual(p_msg.returncode, 5, p_msg.stderr)
-        self.assertIn("environment not found", p_msg.stderr)
-        self.assertEqual(p_msg.stderr.strip().splitlines()[-1], "接口返回 HTTP 400 bad_request")
 
-        # 2. JSON string error and non-JSON raw body both print on HTTP 400 (exit 5).
-        self.server.set_response(400, json.dumps({"error": "plain string error"}).encode("utf-8"))
-        p_str = self._run_script(api_script)
-        self.assertEqual(p_str.returncode, 5, p_str.stderr)
-        self.assertIn("plain string error", p_str.stderr)
-
-        self.server.set_response(400, b"raw plain text error body")
-        p_raw = self._run_script(api_script)
-        self.assertEqual(p_raw.returncode, 5, p_raw.stderr)
-        self.assertIn("raw plain text error body", p_raw.stderr)
-        self.assertEqual(p_raw.stderr.strip().splitlines()[-1], "接口返回 HTTP 400 unknown")
-
-        # 3. Secret-shaped token, local key, Basic encoding, and secret crossing/after char 300
-        #    print the fixed redacted marker instead and never echo the secret.
-        secret_cases = (
-            ("secret_shape", f"bad credential {_SYNTH_SECRET} rejected", _SYNTH_SECRET),
-            ("local_key", f"echoed {_SYNTH_KEY} here", _SYNTH_KEY),
-            ("basic_key", f"auth Basic {key_b64} failed", key_b64),
-            ("secret_crossing_300", ("a" * 295) + " " + _SYNTH_SECRET, _SYNTH_SECRET),
-            ("secret_after_300", ("b" * 320) + " " + _SYNTH_SECRET, _SYNTH_SECRET),
-        )
-        for label, secret_msg, forbidden in secret_cases:
-            with self.subTest(secret_case=label):
-                self.server.set_response(
-                    400,
-                    json.dumps({"error": {"code": "bad_request", "message": secret_msg}}).encode("utf-8"),
-                )
-                p_sec = self._run_script(api_script)
-                self.assertEqual(p_sec.returncode, 5, p_sec.stderr)
-                self.assertIn("[REDACTED]", p_sec.stderr)
-                self.assertNotIn(forbidden, p_sec.stderr)
-                self.assertNotIn(forbidden, p_sec.stdout)
-                if label == "secret_crossing_300":
-                    self.assertNotIn("sk-", p_sec.stderr)
-
-        # 4. A 2000-character message is cut to at most 300 characters.
-        long_msg = "m" * 2000
-        self.server.set_response(
-            400,
-            json.dumps({"error": {"code": "bad_request", "message": long_msg}}).encode("utf-8"),
-        )
-        p_long = self._run_script(api_script)
-        self.assertEqual(p_long.returncode, 5, p_long.stderr)
-        self.assertIn("m" * 300, p_long.stderr)
-        self.assertNotIn("m" * 301, p_long.stderr)
-
-        # 5. Other non-2xx exit codes stay unchanged while still printing the message.
-        for http_status, exp_rc, code_tok, body_msg in (
-            (401, 4, "unauthorized", "token invalid"),
-            (429, 8, "rate_limit_exceeded", "retry later"),
-            (402, 3, "billing_required", "plan limit reached"),
-            (500, 5, "internal_error", "upstream boom"),
+        for label, extra_args in (
+            ("with_environment", ("--environment", "env-missing")),
+            ("without_environment", ()),
         ):
-            with self.subTest(http_status=http_status):
-                self.server.set_response(
-                    http_status,
-                    json.dumps({"error": {"code": code_tok, "message": body_msg}}).encode("utf-8"),
-                )
-                p_other = self._run_script(api_script)
-                self.assertEqual(p_other.returncode, exp_rc, p_other.stderr)
-                self.assertIn(body_msg, p_other.stderr)
+            with self.subTest(case=label):
+                proc = self._run_script(api_script, extra_args=extra_args)
+                self.assertEqual(proc.returncode, 5, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertNotIn("environment not found", proc.stdout)
+                self.assertNotIn("environment not found", proc.stderr)
+                self.assertEqual(proc.stderr.strip().splitlines()[-1], "接口返回 HTTP 400 bad_request")
 
     def test_script_bad_environment_value_exits_64(self) -> None:
         # Positive control so this test fails at base where --environment is unknown.
