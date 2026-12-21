@@ -607,11 +607,28 @@ class RouteBoundaryTest(unittest.TestCase):
         for account in self.x["snapshot"]["accounts"]:
             if account["group"] == "openai" and account["paid"] is False:
                 account["state"] = "exhausted"
-        # One subscription unknown -> blocks paid. Other free lanes are exhausted,
-        # so a paid gate that wrongly returns True would select acct-paid.
+        # For openai only, unknown subscription counts as unavailable for paid fallback;
+        # a non-openai group (anthropic) with an unknown subscription still refuses paid.
         self._exhaust_non_openai_free_accounts(self.x)
         self.x["snapshot"]["accounts"][0]["state"] = "unknown"
-        self._assert_paid_account_refused(self.x, "unknown subscription")
+        self.assertEqual(self.run_route()["account"], "acct-paid")
+        import copy
+        ant_sample = copy.deepcopy(self.x)
+        ant_sample["snapshot"]["accounts"][5]["state"] = "exhausted"
+        ant_paid = dict(ant_sample["snapshot"]["accounts"][5], lane="claude", account="acct-ant-paid",
+                        family="anthropic", group="anthropic", state="enough")
+        ant_sample["snapshot"]["accounts"].append(ant_paid)
+        next(a for a in ant_sample["snapshot"]["accounts"] if a["group"] == "anthropic" and a["paid"] is False)["state"] = "unknown"
+        ant_sample["config"]["routing"]["paid_accounts"]["anthropic"] = ["acct-ant-paid"]
+        ant_sample["snapshot"]["key_allow"].append(
+            {"key": "key-a", "account": "acct-ant-paid", "model": "claude-sonnet-4-6", "allowed": True}
+        )
+        ant_chosen = route(ant_sample["node"], ant_sample["config"], ant_sample["snapshot"], ant_sample["now"])
+        self.assertIsNone(ant_chosen.get("placement"))
+        self.assertIn(
+            {"cand": "claude-local/claude-sonnet-4-6/acct-ant-paid", "reason": "subscription_not_exhausted"},
+            ant_chosen["excluded"],
+        )
         # Any account in group with non-bool paid -> blocks paid.
         self.x["snapshot"]["accounts"][0]["state"] = "exhausted"
         for bad_paid in (None, 0, 1, "false", "true"):
@@ -2765,9 +2782,9 @@ class FloatBalanceGateTest(unittest.TestCase):
                     )
                 )
 
-        # Paid selection rules stay strict for positive float balance (unexhausted sub or unregistered paid).
+        # Paid selection rules stay strict for positive float balance (unexhausted sub or unknown non-openai sub).
         accounts, routing, lanes = self._paid_balance_setup(25.5)
-        accounts[0]["state"] = "unknown"
+        accounts[0].update(state="enough", windows={"5h": 50, "7d": 50})
         parsed_sub = parse_accounts(accounts, routing, lanes)
         paid_sub = next(item for item in parsed_sub if item.account == "acct-paid")
         self.assertFalse(
@@ -2778,6 +2795,24 @@ class FloatBalanceGateTest(unittest.TestCase):
                 parse_paid_register(routing),
                 parse_windows_spec(routing),
                 routing["groups"],
+            )
+        )
+        accounts_ant, routing_ant, lanes_ant = self._paid_balance_setup(25.5)
+        ant_paid = dict(accounts_ant[5], lane="claude", account="acct-ant-paid",
+                        family="anthropic", group="anthropic")
+        accounts_ant.append(ant_paid)
+        next(a for a in accounts_ant if a["group"] == "anthropic" and a["paid"] is False)["state"] = "unknown"
+        routing_ant["paid_accounts"]["anthropic"] = ["acct-ant-paid"]
+        parsed_ant = parse_accounts(accounts_ant, routing_ant, lanes_ant)
+        paid_ant = next(item for item in parsed_ant if item.account == "acct-ant-paid")
+        self.assertFalse(
+            may_choose_paid(
+                paid_ant,
+                parsed_ant,
+                tuple(routing_ant["group_members"]["anthropic"]),
+                parse_paid_register(routing_ant),
+                parse_windows_spec(routing_ant),
+                routing_ant["groups"],
             )
         )
 
