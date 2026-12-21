@@ -2802,6 +2802,61 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual(accepted["review_nodes"], ["high-rev-blind_primary", "high-rev-security", "high-rev-blind_secondary"])
         self.assertEqual(sum(json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()), 1)
 
+    def test_h1_two_non_writer_families_dispatches_zero_review_workers(self):
+        branch = "workro/h1two-impl"
+        tip = self._setup_high_risk_stack(branch, security=False)
+        orca_doc = json.loads(self.orca_state.read_text())
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
+        process = self._run_real_driver("h1two", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
+        self.assertNotEqual(process.returncode, 0, process.stderr)
+        self.assertIn("three_reviewer_families_unavailable", process.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        review_events = [
+            ev for ev in events
+            if str(ev.get("node", "")).startswith("h1two-rev-")
+            and ev.get("type") in ("route", "submit", "receipt")
+        ]
+        self.assertEqual(review_events, [], review_events)
+        orca_calls = [json.loads(line) for line in self.orca_log.read_text().splitlines()] if self.orca_log.exists() else []
+        self.assertEqual([c for c in orca_calls if "worker-start" in c and "--help" not in c], [], orca_calls)
+        self.assertFalse(any(ev.get("type") in ("accept", "pr_opened") for ev in events))
+        gh_calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()] if self.gh_log.exists() else []
+        self.assertFalse(any(c.get("argv", [])[:2] == ["pr", "create"] for c in gh_calls))
+
+    def test_h2_remote_resume_after_missing_security_reject_refuses_same_attempt(self):
+        branch = "workro/h2res-impl"
+        tip = self._setup_high_risk_stack(branch, security=True)
+        orca_doc = json.loads(self.orca_state.read_text())
+        self.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
+        # Keep the 3rd family available for pre-dispatch planning and blinds, then hide it once
+        # both blind reviews complete so the security leg fails with missing_security_review.
+        flag = self.tmp / "enable-third-family"
+        original_cap = self.cap_script.read_text(encoding="utf-8")
+        lines = original_cap.splitlines(keepends=True)
+        cursor_line = next(ln for ln in lines if "cursor" in ln)
+        without_cursor = "".join(ln for ln in lines if ln != cursor_line)
+        toggle_cap = (
+            without_cursor
+            + f"if [ -f {shlex.quote(str(flag))} ] || [ $(find {shlex.quote(str(self.state_dir))} -name '*blind_secondary*.json' 2>/dev/null | wc -l) -eq 0 ]; then\n"
+            + f"  {cursor_line}"
+            + "fi\n"
+        )
+        self.cap_script.write_text(toggle_cap, encoding="utf-8")
+
+        first = self._run_real_driver("h2res", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
+        self.assertNotEqual(first.returncode, 0, first.stderr)
+        self.assertIn("missing_security_review", first.stderr)
+
+        # Re-enable the 3rd family and resume the same run / writer attempt -> must still refuse.
+        flag.write_text("1\n", encoding="utf-8")
+        resumed = self._run_real_driver("h2res", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
+        self.assertNotEqual(resumed.returncode, 0, resumed.stderr)
+        after = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertFalse(any(e.get("type") == "accept" and e.get("node") == "h2res-impl" for e in after))
+        self.assertFalse(any(e.get("type") == "pr_opened" and e.get("node") == "h2res-impl" for e in after))
+        gh_calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()] if self.gh_log.exists() else []
+        self.assertFalse(any(c.get("argv", [])[:2] == ["pr", "create"] for c in gh_calls))
+
     def test_high_risk_accepts_a_clean_patch_with_only_speculative_notes(self):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch)

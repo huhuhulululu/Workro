@@ -15,6 +15,8 @@ Structural guarantees:
 
 from __future__ import annotations
 
+import fcntl
+
 from .accept_core import *
 from .accept_paths import *
 from .accept_policy import *
@@ -24,6 +26,146 @@ from .accept_scope import *
 from .accept_remote import *
 from .accept_decide import *
 from .scheduler import HIGH_RISK_REVIEW_ROLES, replay_lineage
+
+_accept_decide_open_pr = open_pr
+
+
+@contextlib.contextmanager
+def _attempt_accept_lock(ledger: Ledger, node: str, attempt: Optional[int]):
+    """Serialize writer acceptance per (node, attempt) via an exclusive flock in the state directory."""
+    evidence_dir = Path(ledger.state_dir) / "evidence"
+    locks_dir = evidence_dir / "accept_locks"
+    for d in (evidence_dir, locks_dir):
+        if os.path.lexists(d):
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise OSError(f"accept lock directory is invalid or symlink: {d.name}")
+        else:
+            os.makedirs(d, exist_ok=True)
+    key = f"{node}\0{'none' if attempt is None else attempt}"
+    lock_path = locks_dir / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("accept lock path is not a regular file")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                break
+            except InterruptedError:
+                continue
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _has_bound_accept_record(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    repo: str,
+    node: str,
+    tip_sha: str,
+    diff_sha256: Optional[str] = None,
+) -> bool:
+    """Return True iff the node's latest writer decision is an accept bound to (repo, tip_sha[, diff_sha256])."""
+    latest: Optional[Mapping[str, Any]] = None
+    for ev in events:
+        if ev.get("node") == node and ev.get("type") in ("accept", "reject") and ev.get("node_type") != "review":
+            latest = ev
+    if latest is None or latest.get("type") != "accept":
+        return False
+    if latest.get("repo") != repo:
+        return False
+    if _normalize_git_sha(latest.get("sha")) != tip_sha:
+        return False
+    ev_diff = _normalize_sha256(latest.get("diff_sha256"))
+    if ev_diff is None:
+        return False
+    if diff_sha256 is not None and ev_diff != diff_sha256:
+        return False
+    return True
+
+
+def open_pr(
+    repo_path: Union[str, Path],
+    repo: str,
+    branch: str,
+    base_branch: str,
+    tip_sha: str,
+    title: str,
+    body: str,
+    *,
+    push_url: Optional[str] = None,
+    push_credential: Optional[Union[PushCredential, Mapping[str, Any]]] = None,
+    remote: Optional[str] = None,
+    ledger: Optional[Ledger] = None,
+    node: Optional[str] = None,
+    graph: Optional[str] = None,
+    risk: Optional[str] = None,
+    diff_sha256: Optional[str] = None,
+    routing: Optional[Mapping[str, Any]] = None,
+    verify_head: bool = False,
+    pre_push_check: Optional[Callable[[], Optional[str]]] = None,
+    runner: Optional[RunnerFn] = None,
+    now: Optional[float] = None,
+) -> OpenPRResult:
+    """Push from engine clean repo and open PR only when the latest writer decision is a bound accept."""
+    eff_pre_push_check = pre_push_check
+    norm_tip = _normalize_git_sha(tip_sha)
+    norm_diff = _normalize_sha256(diff_sha256) if diff_sha256 is not None else None
+    if (
+        isinstance(ledger, Ledger)
+        and _is_valid_repo_name(repo)
+        and _is_nonempty_str(node)
+        and not _has_control_chars(node)
+        and norm_tip is not None
+        and (diff_sha256 is None or norm_diff is not None)
+    ):
+        norm_repo, clean_node = repo.strip(), node.strip()
+
+        def _check_latest_writer_accept() -> Optional[str]:
+            if pre_push_check is not None:
+                err = pre_push_check()
+                if err is not None:
+                    return err
+            events, l_reason, _ = _safe_read_ledger_events(ledger)
+            if l_reason is not None or events is None:
+                return None
+            if not _has_bound_accept_record(
+                events, repo=norm_repo, node=clean_node, tip_sha=norm_tip, diff_sha256=norm_diff,
+            ):
+                return "missing_accept_record"
+            return None
+
+        eff_pre_push_check = _check_latest_writer_accept
+
+    return _accept_decide_open_pr(
+        repo_path,
+        repo,
+        branch,
+        base_branch,
+        tip_sha,
+        title,
+        body,
+        push_url=push_url,
+        push_credential=push_credential,
+        remote=remote,
+        ledger=ledger,
+        node=node,
+        graph=graph,
+        risk=risk,
+        diff_sha256=diff_sha256,
+        routing=routing,
+        verify_head=verify_head,
+        pre_push_check=eff_pre_push_check,
+        runner=runner,
+        now=now,
+    )
 
 
 def accept_worker_result(
@@ -70,6 +212,7 @@ def accept_worker_result(
       worktree HEAD under ledger lock right before appending 'accept'.
     """
     snapshot_roots: List[str] = []
+    lock_stack = contextlib.ExitStack()
     try:
         del worker_report  # Never trust worker self-reports (Plan §8.2, W-13).
 
@@ -103,6 +246,16 @@ def accept_worker_result(
             return _reject_early("invalid_attempt", "attempt must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
         if fence is not None and (not _is_strict_int(fence) or fence < 1):
             return _reject_early("invalid_fence", "fence must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
+
+        if not readonly:
+            try:
+                lock_stack.enter_context(_attempt_accept_lock(ledger, clean_node, attempt))
+            except OSError as exc:
+                return _reject_early(
+                    "store_write_failed",
+                    f"failed to acquire per-attempt accept lock ({exc.__class__.__name__})",
+                    node=clean_node, graph=graph, repo=norm_repo,
+                )
 
         # Gate 1: Zero-trust worktree intake via pure-Python validation + engine-owned clean repo.
         intake, wt_git, clean_repo_dir, linked_snap_dir, linked_clean_home = _inspect_worktree_impl(
@@ -386,6 +539,14 @@ def accept_worker_result(
         scheduler = None
         security_receipted = False
         if risk == "high":
+            prior_missing = _prior_missing_role_reject(
+                ledger_events, node=clean_node, attempt=attempt, fence=fence,
+            )
+            if prior_missing is not None:
+                return _reject(
+                    prior_missing,
+                    "writer attempt was already rejected for a missing high-risk review role; a new writer attempt is required",
+                )
             scheduler, error = _remote_review_scheduler(ledger, ledger_events)
             if error:
                 return _reject(error, "unable to read the accepted review graph")
@@ -530,6 +691,15 @@ def accept_worker_result(
                 detail = ("security is the only missing review role" if error == "missing_security_review" else
                           "high-risk acceptance requires all three review roles from distinct non-writer families")
                 return _reject(error, detail, rev_results=tuple(review_results))
+            if _has_unlabelled_passing_review(
+                ledger, ledger_events, scheduler, lineage,
+                writer=clean_node, repo=norm_repo, base=norm_base, tip=pinned_tip,
+            ):
+                return _reject(
+                    "unlabelled_high_risk_review",
+                    "high-risk acceptance refuses any passing review without a role label bound to this writer and head",
+                    rev_results=tuple(review_results),
+                )
 
         # Gate 3: Run trusted policy verify_commands inside the pinned detached snapshot.
         verify = _execute_verify_commands_in_checkout(
@@ -610,6 +780,16 @@ def accept_worker_result(
                 current, error, detail = _safe_read_ledger_events(ledger)
                 if error or current is None:
                     return _reject(error or "corrupt_ledger", detail)
+                prior_missing = _prior_missing_role_reject(
+                    current, node=clean_node, attempt=attempt, fence=fence,
+                )
+                if prior_missing is not None:
+                    return _reject(
+                        prior_missing,
+                        "writer attempt was already rejected for a missing high-risk review role; a new writer attempt is required",
+                        rev_results=tuple(review_results),
+                        verify_res=verify,
+                    )
                 relevant = {clean_node, *clean_rev_nodes}
                 for review in clean_rev_nodes:
                     relevant.update(scheduler.review_upstreams[review])
@@ -644,5 +824,6 @@ def accept_worker_result(
             rules_digest=eff_rules_digest,
         )
     finally:
+        lock_stack.close()
         for root in snapshot_roots:
             shutil.rmtree(root, ignore_errors=True)

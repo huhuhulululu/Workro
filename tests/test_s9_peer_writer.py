@@ -284,14 +284,12 @@ raise SystemExit(process.returncode)
         proc = self._run_rework(None, "--risk", "high")
         self.assertEqual([row["family"] for row in self._writer_events("submit")], ["anthropic", "google"], proc.stderr)
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("missing_security_review", proc.stderr)
+        self.assertIn("three_reviewer_families_unavailable", proc.stderr)
         state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
         self.assertNotEqual(state.get("status"), "needs_human")
         history = ledger.Ledger(str(self.state_dir)).read_events()
-        self.assertFalse(any(event["type"] == "submit" and event["node"] == "r-rev-attempt-2-security"
-                             for event in history))
         self.assertFalse(any(event["type"] == "submit" and event["node"].startswith("r-rev-attempt-2-")
-                             and event.get("family") == "google" for event in history))
+                             for event in history))
         self.assertFalse(any(event["type"] in ("accept", "pr_opened") for event in history))
 
     def test_p9_removing_pin_resumes_same_round(self):
