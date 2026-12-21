@@ -171,6 +171,23 @@ def _has_bound_reviewer_intake_proof(
         return False
     return True
 
+
+def _writer_review_reject_reason(
+    events: Sequence[Mapping[str, Any]], *, node: str, attempt: Optional[int], fence: Optional[int],
+) -> Optional[str]:
+    """The first review shortfall closes this writer attempt, even across later accepts."""
+    from . import dispatch
+
+    if attempt is None or fence is None:
+        return None
+    for event in events:
+        if (event.get("type") == "reject" and event.get("node_type") != "review"
+                and dispatch._bound_ids(event, node, attempt, fence)
+                and event.get("reason") in ("insufficient_high_risk_reviews", "duplicate_reviewer_family")):
+            return event["reason"]
+    return None
+
+
 def _bound_accept_error(
     events: Sequence[Mapping[str, Any]],
     *,
@@ -185,7 +202,9 @@ def _bound_accept_error(
             continue
         if ev.get("node") != node or ev.get("node_type") == "review":
             continue
-        if ev["type"] == "reject":
+        if ev["type"] == "reject" or _writer_review_reject_reason(
+            events, node=node, attempt=ev.get("attempt"), fence=ev.get("fence"),
+        ):
             return "missing_accept"
         if ev.get("repo") != repo or _normalize_git_sha(ev.get("sha")) != tip_sha:
             break
