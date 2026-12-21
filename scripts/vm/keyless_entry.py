@@ -2316,6 +2316,59 @@ def _scan_git_tree_blobs(
                     pass
 
 
+_WRITER_FAIL_FLAGS: Tuple[str, ...] = (
+    "timed_out",
+    "truncated",
+    "oom_killed",
+    "signal",
+    "egress_denied",
+    "error",
+    "invalid_utf8",
+    "ambiguous",
+)
+_WRITER_FAIL_STDERR_LIMIT = 500
+
+
+def _redaction_removed_all(text: str) -> bool:
+    if not text or not text.strip():
+        return True
+    if "[redacted]" not in text:
+        return False
+    return not any(ch.isalnum() for ch in text.replace("[redacted]", ""))
+
+
+def _format_writer_failure_reason(result: Dict[str, Any], raw_stderr: str) -> str:
+    ec = result.get("exit_code")
+    exit_label = str(ec) if type(ec) is int else "none"
+    flags = [flag for flag in _WRITER_FAIL_FLAGS if result.get(flag)]
+    prefix = f"vm_writer_failed:exit={exit_label}"
+    if flags:
+        prefix = f"{prefix},{','.join(flags)}"
+    if not raw_stderr or not raw_stderr.strip():
+        return prefix
+    from workro import exec_local, ledger as _ledger, remote_dispatch
+
+    tail = remote_dispatch._scrub_stderr_tail(raw_stderr, limit=_WRITER_FAIL_STDERR_LIMIT)
+    if not isinstance(tail, str):
+        tail = ""
+    if len(tail) > _WRITER_FAIL_STDERR_LIMIT:
+        tail = tail[:_WRITER_FAIL_STDERR_LIMIT]
+    if _redaction_removed_all(tail):
+        return f"{prefix} stderr: detail_redacted"
+    candidate = f"{prefix} stderr: {tail}"
+    try:
+        candidate.encode("utf-8")
+        _ledger._validate_scalar("reason", candidate, "str", None)
+    except (UnicodeEncodeError, _ledger.LedgerError):
+        return f"{prefix} stderr: detail_redacted"
+    if (
+        _ledger.has_disallowed_control_or_format_char(candidate)
+        or exec_local._contains_sensitive_ledger_value(candidate)
+    ):
+        return f"{prefix} stderr: detail_redacted"
+    return candidate
+
+
 def _scan_writer_return(
     stage: str, result: Dict[str, Any], report: Dict[str, Any], key: bytearray, deadline: float,
     matcher: Optional[vm_keyscan._KeyMatcher] = None,
@@ -2328,7 +2381,8 @@ def _scan_writer_return(
     active_matcher = vm_keyscan._KeyMatcher(key) if own_matcher else matcher
     assert active_matcher is not None
     try:
-        if report.get("key_hit") is True or active_matcher.matches((result.get("stderr") or "").encode("utf-8")):
+        raw_stderr = result.get("stderr") or ""
+        if report.get("key_hit") is True or active_matcher.matches(raw_stderr.encode("utf-8")):
             return None, "vm_writer_key_hit_rotate_key"
         outputs = report.get("output_b64")
         if type(outputs) is not list or report.get("key_hit") is not False:
@@ -2342,7 +2396,7 @@ def _scan_writer_return(
         if report.get("output_overflow"):
             return None, failed
         if not _successful_exec(result):
-            return None, "vm_writer_failed"
+            return None, _format_writer_failure_reason(result, raw_stderr)
         if len(outputs) != 2 or set(report) != {"writer_status_read", "key_hit", "output_b64", "patch_b64"}:
             return None, failed
         patch = decode_patch_b64(report["patch_b64"])
