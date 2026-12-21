@@ -1,4 +1,4 @@
-"""Regression floor for the high-risk two-family delivery gates (test-only lockdown).
+"""Regression floor for the high-risk delivery gates.
 
 Every case runs at risk ``high`` against real on-disk ledgers and real git repositories created in a
 ``tempfile.TemporaryDirectory``. Only external agent subprocesses (Orca worker-start, the reviewer audit
@@ -86,7 +86,7 @@ class _HighRiskCliCase(CliFlowMixin, unittest.TestCase):
         self.assertEqual(code, 0, (rows, err))
 
     def seed_review(self, wt: Path, tip: str, node: str, reviewer, *, base: Optional[str] = None,
-                    verdict_diff: Optional[str] = None):
+                    verdict_diff: Optional[str] = None, verdict_value: str = "approve"):
         """CliFlowMixin.seed_trusted_review with a chosen (model, family) reviewer; fakes only the external audit entry.
 
         Returns the bound diff_sha256 on review accept, or the review intake refusal when ``verdict_diff`` forges the
@@ -115,7 +115,7 @@ class _HighRiskCliCase(CliFlowMixin, unittest.TestCase):
         )
         self.git(review_wt, "checkout", "-q", "--detach", tip)
         (review_wt / "verdict.json").write_text(
-            json.dumps({"repo": self.REPO, "base": eff_base, "tip": tip, "diff_sha256": verdict_diff or diff_sha, "verdict": "approve"}),
+            json.dumps({"repo": self.REPO, "base": eff_base, "tip": tip, "diff_sha256": verdict_diff or diff_sha, "verdict": verdict_value}),
             encoding="utf-8",
         )
         acc = workro_accept.accept_worker_result(
@@ -218,17 +218,27 @@ class LocalCliHighRiskGateTests(_HighRiskCliCase):
         self.assert_gate_closed(runner, calls, accept_reason="missing_reviewer_intake_proof",
                                 pr_reason="missing_accept", review_nodes=["rev-anthropic", "rev-xai"])
 
-    def test_case4_two_distinct_families_bound_to_same_revision_allowed(self):
+    def test_case4_three_distinct_families_bound_to_same_revision_allowed(self):
         wt, tip, runner, calls = self._ready_writer()
-        diff_a = self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC)
-        diff_x = self.seed_review(wt, tip, "rev-xai", _XAI)
-        self.assertEqual(diff_a, diff_x)
-        code, row = self.accept_cli(runner, ["rev-anthropic", "rev-xai"])
+        nodes = []
+        diffs = set()
+        for role, reviewer in (("blind_primary", _ANTHROPIC), ("blind_secondary", _XAI), ("security", _GOOGLE)):
+            node = f"rev-{reviewer[1]}"
+            handover = dict(item_ref=node, repo=self.REPO, acceptance=["review"], data_level="normal",
+                            risk_tier=RISK, handed_at="2026-12-09T10:00:00Z", kind="review", review_role=role,
+                            writer_node=dict(id="impl-1", type="implement", risk=RISK, actual_family="openai", mainline="impl-1"))
+            self.handover_file.write_text(json.dumps(handover), encoding="utf-8")
+            self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
+            self.assertEqual(self.invoke("plan", node)[0], 0)
+            diffs.add(self.seed_review(wt, tip, node, reviewer))
+            nodes.append(node)
+        self.assertEqual(len(diffs), 1)
+        code, row = self.accept_cli(runner, nodes)
         self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
-        self.assertEqual(sorted(r["served_family"] for r in row["reviews"]), ["anthropic", "xai"])
+        self.assertEqual(sorted(r["served_family"] for r in row["reviews"]), ["anthropic", "google", "xai"])
         acc = row["ledger_event"]
         self.assertEqual((acc["risk"], acc["family"], acc["commit"], acc["sha"], acc["diff_sha256"]),
-                         (RISK, "openai", self.base_sha, tip, diff_a))
+                         (RISK, "openai", self.base_sha, tip, diffs.pop()))
         code, row = self.open_pr_cli(runner)
         self.assertEqual((code, row["opened"], row["tip_sha"]), (0, True, tip), row)
         gates = _gate_events(Ledger(self.state), "impl-1")
@@ -288,7 +298,7 @@ class BoundaryFloorHighRiskTests(_HighRiskCliCase):
         runner, calls = self.make_runner()
         wt = self.dispatch_writer(runner)
         tip = self.commit_writer(wt, "def answer():\n    return 42\n")
-        # Valid two-family evidence exists for the tip, yet the stopped dispatch must not reach accept.
+        # A stopped dispatch must fail at the receipt check.
         self.seed_review(wt, tip, "rev-anthropic", _ANTHROPIC)
         self.seed_review(wt, tip, "rev-xai", _XAI)
         show_doc = {"ok": True, "result": {"dispatchId": self.DISPATCH_ID, "state": "stopped", "stage": "process_stopped",
@@ -304,7 +314,7 @@ class BoundaryFloorHighRiskTests(_HighRiskCliCase):
 
 
 class CliMergePathTests(_HighRiskCliCase):
-    """No CLI command merges, and the only CLI delivery path (open-pr) needs the two-family accept."""
+    """No CLI command merges, and the only CLI delivery path (open-pr) needs an accept."""
 
     def test_cli_exposes_no_merge_command(self):
         sub = next(a for a in cli._build_parser()._actions if getattr(a, "choices", None) and "accept" in a.choices)
@@ -399,14 +409,15 @@ class RemoteHighRiskGateTests(unittest.TestCase):
     def test_case3_distinct_families_bound_to_different_diff_sha256_refused(self):
         self._assert_refused([_ANTHROPIC, _GOOGLE], "insufficient_high_risk_reviews", verdict_override={"diff_sha256": "f" * 64})
 
-    def test_case4_two_distinct_families_bound_to_same_revision_allowed(self):
-        _high_risk_evidence(self.ledger, self.NODE, self.info, [_ANTHROPIC, _GOOGLE])
+    def test_case4_three_distinct_families_bound_to_same_revision_allowed(self):
+        _high_risk_evidence(self.ledger, self.NODE, self.info, [_ANTHROPIC, _GOOGLE, _XAI])
         res = self._accept()
         self.assertTrue(res.accepted, res.decision)
         acc = _gate_events(self.ledger, self.NODE)["accept"]
         self.assertEqual(len(acc), 1)
         self.assertEqual((acc[0]["commit"], acc[0]["sha"], acc[0]["diff_sha256"]), (self.info["base"], self.info["tip"], self.info["diff_sha"]))
-        self.assertEqual((acc[0]["review_nodes"], acc[0]["review_families"]), (["review-0", "review-1"], ["anthropic", "google"]))
+        self.assertEqual((acc[0]["review_nodes"], acc[0]["review_families"]),
+                         (["review-0", "review-1", "review-2"], ["anthropic", "google", "xai"]))
         pr = self._open_pr()
         self.assertTrue(pr.ok, pr)
         self.assertEqual(sum(c[:3] == ["gh", "pr", "create"] for c in self.gh), 1)
