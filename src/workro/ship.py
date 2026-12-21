@@ -187,8 +187,15 @@ def coverage(repo, task, diff):
             require(not error and writer_receipt.get("commit") == task.head
                     and writer_receipt.get("status") == "completed", "writer_proof_mismatch")
         require(writer and writer_event.get("status") == "accepted", "writer_proof_mismatch")
-        require("high" not in (writer_event.get("risk"), writer_submit.get("risk")) or task.risk == "high", "risk_mismatch")
+        if task.risk != "high":
+            scheduler, error = accept_policy._review_scheduler(ledger, events)
+            require(not error, "review_proof_mismatch")
+            writer_plan = scheduler.nodes.get(writer_node) if scheduler else None
+            require("high" not in (writer_event.get("risk"), writer_submit.get("risk"))
+                    and not accept_policy._writer_requires_high_risk_reviews(events, writer_node, writer_plan),
+                    "risk_mismatch")
         lines = {}
+        reviewer_families = {}
         for path in task.verdicts:
             verdict, _, error, detail = accept_policy.read_bound_review(task.engine_state_dir, path, binding)
             if error == "invalid_binding":
@@ -196,7 +203,9 @@ def coverage(repo, task, diff):
                 raise Refused(f"verdict_{field}_mismatch")
             require(not error, error)
             require(verdict["diff_sha256"] == diff, "diff_hash_mismatch")
-            require(verdict["verdict"] == "approve", "verdict_not_approve")
+            decision = verdict["verdict"]
+            require(decision == "approve" or (task.risk == "high" and decision.lower() in accept_core.PASSING_VERDICTS),
+                    "verdict_not_approve")
             nodes = [node for node, receipt in receipts.items()
                      if receipt.get("node_type") == "review" and receipt.get("report_path") == path
                      and receipt.get("status") == "completed" and receipt.get("exit_code", 0) == 0]
@@ -214,10 +223,18 @@ def coverage(repo, task, diff):
                         events, review_node=node, repo=repo, base_sha=task.base_sha, tip_sha=task.head,
                         diff_sha256=diff, verdict_sha256=digest, served_family=family, served_model=model),
                     "review_proof_mismatch")
+            reviewer_families[node] = family
             if family != writer:
                 lines[family] = (f"family={family} range={task.base_sha}..{task.head} "
                                  f"diff={diff} verdict={path} model={model}")
-        require(len(lines) >= (2 if task.risk == "high" else 1), "insufficient_families")
+        if task.risk == "high":
+            require(len(task.verdicts) == len(accept_policy.HIGH_RISK_REVIEW_ROLES), "insufficient_families")
+            error = accept_policy._accepted_review_error(
+                ledger, events, reviewer_families, node=writer_node, repo=repo, base=task.base_sha,
+                tip=task.head, diff=diff, writer_family=writer,
+            )
+            require(not error, "insufficient_families")
+        require(lines, "insufficient_families")
         return sorted(lines.values())
 
 

@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_accept_exec import _seed_review_split
 from workro import accept_core, accept_remote, accept_store
 from workro.ledger import Ledger
 
@@ -29,6 +30,7 @@ DIGEST = hashlib.sha256(DIFF).hexdigest()
 CHANGE = "src/item.py"
 OUTSIDE = "outside.txt"
 RUN = 721
+REVIEWERS = (("anthropic", "claude-synthetic"), ("google", "gemini-synthetic"), ("xai", "grok-synthetic"))
 
 
 class Interrupted(BaseException):
@@ -79,8 +81,10 @@ class ShipTest(unittest.TestCase):
         binding = dict(repo=REPO, commit=base, sha=head, diff_sha256=diff, risk=risk)
         ledger.append(dict(binding, type="accept", node="writer", node_type="implement",
                            status="accepted", family="openai", model="gpt-synthetic"))
+        if risk == "high" and not any(e["type"] == "handover" for e in ledger.read_events()):
+            _seed_review_split(ledger, REPO, "writer", [f"review-{family}" for family, _ in REVIEWERS])
         verdicts = []
-        for family, model in [("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")]:
+        for family, model in REVIEWERS:
             node = f"review-{family}"
             report = f"{node}.json"
             verdict = dict(repo=REPO, base=base, tip=head, diff_sha256=diff, verdict="approve")
@@ -439,7 +443,7 @@ class ShipTest(unittest.TestCase):
         self.change_verdict(self.task, verdict="reject")
         self.refuse("verdict_not_approve", preflight=True)
 
-    def test_s1_high_requires_two_families(self):
+    def test_s1_high_requires_three_families(self):
         self.task["verdicts"].pop()
         self.refuse("insufficient_families", preflight=True)
 
@@ -612,7 +616,7 @@ class ShipTest(unittest.TestCase):
         for text in (f"gate_run={RUN}", f"merge_commit={SQUASH}", f"tree={TREE}",
                      "test (ubuntu-latest, py3.9) 17s", "test (ubuntu-latest, py3.12) 23s"):
             self.assertIn(text, mail)
-        for family, model in (("anthropic", "claude-synthetic"), ("google", "gemini-synthetic")):
+        for family, model in REVIEWERS:
             line = f"family={family} range={BASE}..{HEAD} diff={DIGEST} verdict=review-{family}.json model={model}"
             self.assertIn(line, mail)
             self.assertIn(line, self.comments[0]["body"])

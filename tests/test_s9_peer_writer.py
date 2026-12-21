@@ -262,7 +262,6 @@ raise SystemExit(process.returncode)
     def test_p7_blind_review_seats_exclude_peer_writer_family(self):
         self.configure_peer(high_risk=True)
         proc = self._run_rework(None, "--risk", "high")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         history = ledger.Ledger(str(self.state_dir)).read_events()
         third = [event for event in history if event["node"].startswith("r-rev-attempt-2-")]
         self.assertEqual({event["family"] for event in third if event["type"] == "graph_accepted"}, {"google"})
@@ -270,8 +269,8 @@ raise SystemExit(process.returncode)
         for row in (event for event in third if event["type"] == "route"):
             self.assertTrue(any(item["reason"] == "writer_family" and GEMINI in item["cand"]
                                 for item in row["excluded"]), row["node"])
-        accepted = next(event for event in history if event.get("reason") == "remote_accept_ok")
-        self.assertEqual(accepted["review_families"], ["anthropic", "openai"])
+        passed = self._assert_missing_security(proc, "r-impl", history)
+        self.assertCountEqual(passed.values(), ["anthropic", "openai"])
 
     def test_p7_peer_round_refuses_review_when_writer_family_is_needed(self):
         self.configure_peer(high_risk=True, reviewer_shortage=True)
