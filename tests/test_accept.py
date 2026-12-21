@@ -2558,7 +2558,7 @@ class TestOpenPR(AcceptTmpCase):
             now=500.0,
         )
         self.assertFalse(res.ok)
-        self.assertEqual(res.reason, "missing_accept_record")
+        self.assertEqual(res.reason, "missing_accept")
         self.assertEqual(runner.calls, [])
         self.assertEqual([e for e in self.ledger.read_events() if e["type"] == "pr_opened"], [])
 
@@ -2579,7 +2579,7 @@ class TestOpenPR(AcceptTmpCase):
             now=500.5,
         )
         self.assertFalse(res_rev.ok)
-        self.assertEqual(res_rev.reason, "missing_accept_record")
+        self.assertEqual(res_rev.reason, "missing_accept")
         self.assertEqual(runner.calls, [])
 
     def test_negative_gh_reports_created_but_ls_remote_lacks_branch(self) -> None:
@@ -2638,6 +2638,8 @@ class TestOpenPR(AcceptTmpCase):
         self.assertFalse(res_dup.ok)
         self.assertEqual(res_dup.reason, "ls_remote_ambiguous")
 
+        # ls_remote_ambiguous voids the prior accept with a reject event; re-seed for URL checks.
+        _seed_writer_accept(self.ledger, node="n-1")
         other_repo_view = json.dumps(_make_gh_pr_view_payload(url="https://github.com/other-org/other-repo/pull/99"))
         r_url = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, gh_view_stdout=other_repo_view)
         res_url = open_pr(
@@ -2690,6 +2692,8 @@ class TestOpenPR(AcceptTmpCase):
         self.assertFalse(res_ls.ok)
         self.assertEqual(res_ls.reason, "remote_branch_sha_mismatch")
 
+        # remote_branch_sha_mismatch voids the prior accept with a reject event; re-seed for pr view checks.
+        _seed_writer_accept(self.ledger, node="n-1")
         r_fail = FakeRunner(worker_dir=self.worker, gh_view_rc=1, gh_view_stdout="")
         res_fail = open_pr(
             self.worker, REPO_NAME, "feat/b1", "main", TIP_SHA, "标题", "正文", push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=r_fail, now=510.0
@@ -2757,6 +2761,8 @@ class TestOpenPR(AcceptTmpCase):
             self.assertEqual(res.reason, "protected_branch_forbidden")
         self.assertEqual(runner.calls, [])
 
+        # protected_branch_forbidden records a reject event; re-seed accept for the push failure case.
+        _seed_writer_accept(self.ledger, node="n-1")
         r_push = FakeRunner(worker_dir=self.worker, push_rc=1)
         res_push = open_pr(
             self.worker, REPO_NAME, "feat/b2", "main", TIP_SHA, "标题", "正文", push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=r_push, now=521.0

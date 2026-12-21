@@ -314,6 +314,8 @@ def accept_worker_result(
             writer_family=writer_family,
         )
         if wf_reason is not None or eff_writer_family is None:
+            if wf_reason == "corrupt_ledger":
+                return AcceptResult(ok=False, reason="corrupt_ledger", detail=wf_detail, intake=intake)
             return _reject(wf_reason or "missing_writer_actual_identity", wf_detail)
 
         # Write node Gate 2c: Validate review_nodes list.
@@ -379,9 +381,12 @@ def accept_worker_result(
 
         ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
         if l_reason is not None or ledger_events is None:
-            return _reject(l_reason or "corrupt_ledger", l_detail)
-        if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
-            risk = "high"
+            return AcceptResult(ok=False, reason=l_reason or "corrupt_ledger", detail=l_detail, intake=intake)
+        try:
+            if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
+                risk = "high"
+        except (LedgerError, OSError) as exc:
+            return AcceptResult(ok=False, reason="corrupt_ledger", detail=f"unable to read ledger: {exc}", intake=intake)
 
         review_results: List[ReviewEvidenceResult] = []
         reviewer_families = {}
@@ -561,10 +566,20 @@ def accept_worker_result(
             if not re_err and risk == "high":
                 events, re_err, re_detail = _safe_read_ledger_events(ledger)
                 if not re_err and events is not None:
-                    re_err = _accepted_review_error(
-                        ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
-                        tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
-                    )
+                    try:
+                        re_err = _accepted_review_error(
+                            ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
+                            tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
+                        )
+                    except (LedgerError, OSError) as exc:
+                        return AcceptResult(
+                            ok=False,
+                            reason="corrupt_ledger",
+                            detail=f"unable to read ledger: {exc}",
+                            intake=intake,
+                            reviews=tuple(review_results),
+                            verify=verify,
+                        )
                     if not re_err and not all(
                         _has_bound_reviewer_intake_proof(
                             events, review_node=review, repo=norm_repo, base_sha=norm_base, tip_sha=pinned_tip,
@@ -574,6 +589,15 @@ def accept_worker_result(
                     ):
                         re_err = "verdict_digest_mismatch"
             if re_err is not None:
+                if re_err == "corrupt_ledger":
+                    return AcceptResult(
+                        ok=False,
+                        reason="corrupt_ledger",
+                        detail=re_detail,
+                        intake=intake,
+                        reviews=tuple(review_results),
+                        verify=verify,
+                    )
                 return _reject(
                     re_err,
                     re_detail,

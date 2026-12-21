@@ -1859,6 +1859,22 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
+        if args.command in ("accept", "open-pr"):
+            try:
+                remote_dispatch.reconcile_released_orca_failures(ledger)
+                if args.command == "accept":
+                    return _call_json(
+                        delivery.accept_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree, main_repo=args.main_repo,
+                        base_sha=args.base_sha, expected_tip=args.expected_tip, review_nodes=args.review_nodes, verdict_file=args.verdict_file,
+                    )
+                return _call_json(
+                    delivery.open_pr_for_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree, branch=args.branch,
+                    base_branch=args.base_branch, title=args.title, body=args.body, body_file=args.body_file, remote=args.remote, required_checks=args.required_checks,
+                )
+            except (LedgerError, OSError):
+                if args.command == "accept":
+                    return _emit_result(1, {"accepted": False, "ok": False, "reason": "corrupt_ledger"})
+                return _emit_result(*delivery._refuse_pr("corrupt_ledger", ok=False))
         if args.command not in ("collect", "stop"):
             remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
@@ -2232,16 +2248,6 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 or (cloud_placement and cres.outcome == "timeout")
             )
             return _emit_result(0 if status == "completed" else 1, _collect_row(args.node_id, status, cres.outcome, status == "completed", cres.reason, cres, retryable))
-        if args.command == "accept":
-            return _call_json(
-                delivery.accept_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree, main_repo=args.main_repo,
-                base_sha=args.base_sha, expected_tip=args.expected_tip, review_nodes=args.review_nodes, verdict_file=args.verdict_file,
-            )
-        if args.command == "open-pr":
-            return _call_json(
-                delivery.open_pr_for_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree, branch=args.branch,
-                base_branch=args.base_branch, title=args.title, body=args.body, body_file=args.body_file, remote=args.remote, required_checks=args.required_checks,
-            )
         if args.command == "status":
             nodes = {}
             for nid, st in workro_dispatch.replay_ledger_nodes(events).items():
