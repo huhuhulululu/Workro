@@ -10,4 +10,4 @@
   - `secret-regex`: 内置 `_C_SECRET_LB` 与 `_C_SECRET_RE` 密钥形态正则，移除对已删除 `vmrun.sh` 的静态读取依赖
   - `function`: 嵌入 Python 的 `read_key` 在 `_CD_KEY_FILE`（来自 `WORKRO_CURSOR_API_KEY_FILE`）未设、非当前用户拥有的 `0600` 普通文件或为符号链接时直接以退出码 `2` 失败关闭（不回退默认路径，不打印路径或密钥）
   - `env`: 将 `WORKRO_CURSOR_API_KEY_FILE` 读入 `C_KEY_FILE` 后立即执行 `unset WORKRO_CURSOR_API_KEY_FILE`，防止该环境变量继续导出到出机门（`jq` 等）及其他子进程
-  - `flag`: 新增可选 `--environment <name>` 参数（按短令牌校验，非法值退出 `64`，命中密钥形态或本机密钥退出 `65`），在 v0 请求体中写入 `source.environmentName`；未传时请求体与基线逐字节一致
+  - `flag`: 新增可选 `--environment <name>` 参数（按短令牌校验，非法值退出 `64`，命中密钥形态或本机密钥退出 `65`），传入时 v0 请求体 `source` 仅包含 `environmentName`（不含 `repository` / `ref` / `prUrl`），`target` 保持 `branchName`（`workro/<task>`）与 `autoCreatePr: false`，并在前言前插入一行固定的基线拉取与建分支指令（指定 `--base`，未传时说明从默认分支开始）；未传 `--environment` 时请求体与提示词同基线逐字节一致

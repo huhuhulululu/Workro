@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -78,10 +79,10 @@ class _CaptureHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         raw = self.rfile.read(length) if length else b""
         self.server.captured.append(raw)  # type: ignore[attr-defined]
-        body = json.dumps(
-            {"id": "bc-env-001", "target": {"url": "https://cursor.example/agents?id=bc-env-001"}}
-        ).encode("utf-8")
-        self.send_response(200)
+        self.server.captured_paths.append(self.path)  # type: ignore[attr-defined]
+        status = self.server.response_status  # type: ignore[attr-defined]
+        body = self.server.response_body  # type: ignore[attr-defined]
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -92,9 +93,18 @@ class _CaptureHandler(BaseHTTPRequestHandler):
 
 
 class _CaptureServer:
-    def __init__(self) -> None:
+    _DEFAULT_OK_BODY = json.dumps(
+        {"id": "bc-env-001", "target": {"url": "https://cursor.example/agents?id=bc-env-001"}}
+    ).encode("utf-8")
+
+    def __init__(self, status: int = 200, response_body: Optional[bytes] = None) -> None:
         self.httpd = HTTPServer(("127.0.0.1", 0), _CaptureHandler)
         self.httpd.captured = []  # type: ignore[attr-defined]
+        self.httpd.captured_paths = []  # type: ignore[attr-defined]
+        self.httpd.response_status = status  # type: ignore[attr-defined]
+        self.httpd.response_body = (  # type: ignore[attr-defined]
+            self._DEFAULT_OK_BODY if response_body is None else response_body
+        )
         self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05})
         self.thread.daemon = True
         self.thread.start()
@@ -106,6 +116,14 @@ class _CaptureServer:
     @property
     def captured(self) -> List[bytes]:
         return self.httpd.captured  # type: ignore[attr-defined]
+
+    @property
+    def captured_paths(self) -> List[str]:
+        return self.httpd.captured_paths  # type: ignore[attr-defined]
+
+    def set_response(self, status: int, body: bytes) -> None:
+        self.httpd.response_status = status  # type: ignore[attr-defined]
+        self.httpd.response_body = body  # type: ignore[attr-defined]
 
     def close(self) -> None:
         self.httpd.shutdown()
@@ -513,30 +531,62 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         os.symlink(POLICY_SH, legion / "policy.sh")
         return script
 
+    def _expected_base_prompt_text(self, task: str = "t1") -> str:
+        script_text = CURSOR_DISPATCH.read_text(encoding="utf-8")
+        m = re.search(r"read -r -d '' PREAMBLE <<'EOT'\n(.*?)EOT", script_text, re.S)
+        self.assertIsNotNone(m, "PREAMBLE block not found in cursor-dispatch.sh")
+        assert m is not None
+        preamble = m.group(1).replace("@TASK@", task).rstrip("\n")
+        tail = PROMPT_TAIL.read_text(encoding="utf-8")
+        return preamble + "\n\n---\n\n" + _TASK_BODY.rstrip("\n") + "\n\n" + tail
+
+    def _expected_base_body_bytes(self, *, base: Optional[str] = None, task: str = "t1") -> bytes:
+        source: Dict[str, Any] = {"repository": "https://github.com/owner/name"}
+        if base is not None:
+            source["ref"] = base
+        body = {
+            "prompt": {"text": self._expected_base_prompt_text(task=task)},
+            "model": "composer-1",
+            "source": source,
+            "target": {"branchName": f"workro/{task}", "autoCreatePr": False},
+        }
+        return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
     def test_script_dry_run_and_api_body_with_and_without_environment(self) -> None:
-        # Dry-run without --environment (and ignore any ambient _CD_ENVIRONMENT in parent env).
+        # Dry-run without --environment (and ignore any ambient _CD_ENVIRONMENT in parent env)
+        # must match the exact base body byte-for-byte.
         base_proc = self._run_script(
             CURSOR_DISPATCH,
             extra_args=("--dry-run",),
             extra_env={"_CD_ENVIRONMENT": "spoofed-env"},
         )
         self.assertEqual(base_proc.returncode, 0, base_proc.stderr)
+        expected_base_raw = self._expected_base_body_bytes()
+        self.assertEqual(base_proc.stdout.rstrip("\n").encode("utf-8"), expected_base_raw)
         base_body = json.loads(base_proc.stdout)
         self.assertNotIn("environmentName", base_body["source"])
 
-        # Dry-run with --environment sets source.environmentName and changes nothing else.
+        # Dry-run with --environment (no --base) sends environmentName-only source and prepends
+        # one fixed default-branch instruction line before the existing preamble.
         env_proc = self._run_script(
             CURSOR_DISPATCH,
             extra_args=("--environment", "env-workro_1.2", "--dry-run"),
         )
         self.assertEqual(env_proc.returncode, 0, env_proc.stderr)
         env_body = json.loads(env_proc.stdout)
-        self.assertEqual(env_body["source"]["environmentName"], "env-workro_1.2")
-        stripped = json.loads(env_proc.stdout)
-        del stripped["source"]["environmentName"]
-        self.assertEqual(json.dumps(stripped, ensure_ascii=False) + "\n", base_proc.stdout)
+        self.assertEqual(env_body["source"], {"environmentName": "env-workro_1.2"})
+        for forbidden_key in ("repository", "ref", "prUrl", "inferRepository", "usePrivateWorker"):
+            self.assertNotIn(forbidden_key, env_body["source"])
+        self.assertEqual(env_body["model"], "composer-1")
+        self.assertEqual(env_body["target"], {"branchName": "workro/t1", "autoCreatePr": False})
+        env_first_line, sep, env_rest = env_body["prompt"]["text"].partition("\n\n")
+        self.assertEqual(sep, "\n\n")
+        self.assertNotIn("\n", env_first_line)
+        self.assertIn("默认分支", env_first_line)
+        self.assertIn("workro/t1", env_first_line)
+        self.assertEqual(env_rest, base_body["prompt"]["text"])
 
-        # Fake-API HTTP harness: verify actual POST request bodies sent to /v0/agents.
+        # Fake-API HTTP harness: verify actual POST path and request bodies sent to /v0/agents.
         self.server = _CaptureServer()
         api_script = self._make_fake_api_script(self.server.port)
 
@@ -545,9 +595,71 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         api_env = self._run_script(api_script, extra_args=("--environment", "env-workro_1.2"))
         self.assertEqual(api_env.returncode, 0, api_env.stderr)
 
+        self.assertEqual(self.server.captured_paths, ["/v0/agents", "/v0/agents"])
         self.assertEqual(len(self.server.captured), 2)
-        self.assertEqual(self.server.captured[0], base_proc.stdout.rstrip("\n").encode("utf-8"))
+        self.assertEqual(self.server.captured[0], expected_base_raw)
         self.assertEqual(self.server.captured[1], env_proc.stdout.rstrip("\n").encode("utf-8"))
+
+    def test_script_environment_with_base_and_without_environment_exact_base(self) -> None:
+        self.server = _CaptureServer()
+        api_script = self._make_fake_api_script(self.server.port)
+
+        base_ref = "0123456789abcdef0123456789abcdef01234567"
+        env_proc = self._run_script(
+            api_script,
+            extra_args=("--environment", "env-workro_1.2", "--base", base_ref),
+        )
+        self.assertEqual(env_proc.returncode, 0, env_proc.stderr)
+
+        no_env_proc = self._run_script(
+            api_script,
+            extra_args=("--base", base_ref),
+        )
+        self.assertEqual(no_env_proc.returncode, 0, no_env_proc.stderr)
+
+        self.assertEqual(self.server.captured_paths, ["/v0/agents", "/v0/agents"])
+        self.assertEqual(len(self.server.captured), 2)
+
+        # With --environment and --base: source has only environmentName, target keeps branchName
+        # and autoCreatePr=False, and prompt.text starts with the fixed base instruction naming --base.
+        env_body = json.loads(self.server.captured[0].decode("utf-8"))
+        self.assertEqual(env_body["source"], {"environmentName": "env-workro_1.2"})
+        self.assertNotIn("repository", env_body["source"])
+        self.assertNotIn("ref", env_body["source"])
+        self.assertNotIn("prUrl", env_body["source"])
+        self.assertEqual(env_body["target"], {"branchName": "workro/t1", "autoCreatePr": False})
+        first_line, sep, rest = env_body["prompt"]["text"].partition("\n\n")
+        self.assertEqual(sep, "\n\n")
+        self.assertNotIn("\n", first_line)
+        self.assertIn("origin", first_line)
+        self.assertIn(base_ref, first_line)
+        self.assertIn("workro/t1", first_line)
+        self.assertTrue(rest.startswith("【云端执行者固定约束"))
+        self.assertEqual(rest, self._expected_base_prompt_text())
+
+        # Without --environment (with --base): exact base request body byte-for-byte.
+        expected_base_with_ref = self._expected_base_body_bytes(base=base_ref)
+        self.assertEqual(self.server.captured[1], expected_base_with_ref)
+
+    def test_script_400_reply_omits_server_message_with_and_without_environment(self) -> None:
+        self.server = _CaptureServer()
+        api_script = self._make_fake_api_script(self.server.port)
+        self.server.set_response(
+            400,
+            json.dumps({"error": {"code": "bad_request", "message": "environment not found"}}).encode("utf-8"),
+        )
+
+        for label, extra_args in (
+            ("with_environment", ("--environment", "env-missing")),
+            ("without_environment", ()),
+        ):
+            with self.subTest(case=label):
+                proc = self._run_script(api_script, extra_args=extra_args)
+                self.assertEqual(proc.returncode, 5, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertNotIn("environment not found", proc.stdout)
+                self.assertNotIn("environment not found", proc.stderr)
+                self.assertEqual(proc.stderr.strip().splitlines()[-1], "接口返回 HTTP 400 bad_request")
 
     def test_script_bad_environment_value_exits_64(self) -> None:
         # Positive control so this test fails at base where --environment is unknown.

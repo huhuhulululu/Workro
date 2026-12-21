@@ -502,16 +502,32 @@ def build():
     with open(os.path.join(tmp, "prompt.txt"), encoding="utf-8") as f:
         text = f.read()
     text = E["_CD_PREAMBLE"] + "\n\n---\n\n" + text
-    source = {"repository": "https://github.com/" + E["_CD_REPO"]}
-    if E.get("_CD_BASE"):
-        source["ref"] = E["_CD_BASE"]
-    if E.get("_CD_ENVIRONMENT"):
-        source["environmentName"] = E["_CD_ENVIRONMENT"]
+    env_name = E.get("_CD_ENVIRONMENT", "")
+    base_ref = E.get("_CD_BASE", "")
+    task_id = E["_CD_TASK"]
+    if env_name:
+        if base_ref:
+            env_line = (
+                "【云端环境基线约束】在执行任何其他步骤前，先从 origin 拉取基线提交 %s，"
+                "并严格从该提交创建任务分支 workro/%s（如 git fetch origin %s && git checkout -B workro/%s FETCH_HEAD）。"
+                % (base_ref, task_id, base_ref, task_id)
+            )
+        else:
+            env_line = (
+                "【云端环境基线约束】在执行任何其他步骤前，先从 origin 拉取默认分支最新提交，"
+                "并严格从默认分支创建任务分支 workro/%s。" % task_id
+            )
+        text = env_line + "\n\n" + text
+        source = {"environmentName": env_name}
+    else:
+        source = {"repository": "https://github.com/" + E["_CD_REPO"]}
+        if base_ref:
+            source["ref"] = base_ref
     body = {
         "prompt": {"text": text},
         "model": E["_CD_MODEL"],
         "source": source,
-        "target": {"branchName": "workro/" + E["_CD_TASK"], "autoCreatePr": False},
+        "target": {"branchName": "workro/" + task_id, "autoCreatePr": False},
     }
     out = json.dumps(body, ensure_ascii=False)
     with open(os.path.join(tmp, "body.json"), "w", encoding="utf-8") as f:
