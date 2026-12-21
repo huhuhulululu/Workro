@@ -74,10 +74,10 @@ class ReviewRoutingTests(unittest.TestCase):
                     validate_graph(only_blinds, **options)
                 self.assertEqual(raised.exception.code, "incomplete_review_topology")
 
-    def test_high_risk_review_without_upstream_writer_is_refused(self):
+    def test_high_risk_direct_writer_requires_three_eligible_families(self):
         writer = {"actual_family": "google", "verified": True, "verified_by": "ledger", "status": "verified"}
         for role in (None, "blind_primary", "blind_secondary", "security"):
-            with self.subTest(role=role):
+            with self.subTest(role=role, pool="enough"):
                 node = test_scheduler.make_node(
                     "review", typ="review", risk="high", writer=writer,
                     stages=[{"name": "review"}], hard_deps=[],
@@ -87,8 +87,21 @@ class ReviewRoutingTests(unittest.TestCase):
                 result = resolve_review_exclusion(
                     node, {"review": node}, candidate_families=DEFAULT_CANDIDATE_FAMILIES,
                 )
+                self.assertFalse(result["blocked"], result)
+                self.assertEqual(result["excluded"], frozenset({"google"}), result)
+                self.assertEqual(result["required_reviewer_families"], 1 if role == "security" else 2, result)
+            with self.subTest(role=role, pool="short"):
+                node = test_scheduler.make_node(
+                    "review", typ="review", risk="high", writer=writer,
+                    stages=[{"name": "review"}], hard_deps=[],
+                )
+                if role is not None:
+                    node["review_role"] = role
+                result = resolve_review_exclusion(
+                    node, {"review": node}, candidate_families={"google", "anthropic", "xai"},
+                )
                 self.assertTrue(result["blocked"], result)
-                self.assertEqual(result["reason"], "missing_upstream_writer", result)
+                self.assertEqual(result["reason"], "insufficient_distinct_reviewer_families", result)
 
     def _cli_config_with_cursor(self):
         config, readings = test_cli.load_cli_config_snapshot(stamp=True)

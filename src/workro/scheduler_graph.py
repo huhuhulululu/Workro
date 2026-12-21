@@ -878,8 +878,6 @@ def _candidate_pool(candidate_families):
         if isinstance(fam, str) and fam.strip() and fam.strip().lower() != "unknown"
     )
 def _direct_writer_exclusion(review_node, pool):
-    if review_node.get("risk") == "high":
-        return _exclusion_result(True, "missing_upstream_writer")
     writer = review_node.get("writer")
     verified = (
         isinstance(writer, dict) and writer.get("verified") is True and writer.get("status") == "verified"
@@ -893,9 +891,12 @@ def _direct_writer_exclusion(review_node, pool):
     if actual_fam not in pool:
         return _exclusion_result(True, "unknown_writer_family")
     excluded, eligible = {actual_fam}, pool - {actual_fam}
+    needs_two = review_node.get("risk") == "high" and review_node.get("review_role") != "security"
+    if review_node.get("risk") == "high" and len(eligible) < len(HIGH_RISK_REVIEW_ROLES):
+        return _exclusion_result(True, "insufficient_distinct_reviewer_families", excluded)
     return _exclusion_result(
         not bool(eligible), None if eligible else "no_eligible_reviewer_family",
-        excluded, eligible, 1,
+        excluded, eligible, 2 if needs_two else 1,
     )
 def _route_families(route, gw_map):
     group = route.get("group") or route.get("gateway_group")
