@@ -661,24 +661,17 @@ def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False,
             merge_targets.update(anc for anc in ancestors.get(n["id"], ()) if anc in reviews_by_impl)
     for impl_id, rev_nodes in reviews_by_impl.items():
         risk = by_id[impl_id].get("risk", "normal")
-        if risk == "high" and enforce_high_risk_topology:
+        if risk == "high" and (enforce_high_risk_topology or require_reviews):
             if any("risk" in review and review["risk"] != "high" for review in rev_nodes):
                 _graph_fail("high-risk review cannot downgrade risk", "review_risk_downgrade")
-            if sorted(str(r.get("review_role")) for r in rev_nodes) != sorted(HIGH_RISK_REVIEW_ROLES):
+            if (any(r.get("review_role") not in HIGH_RISK_REVIEW_ROLES for r in rev_nodes)
+                    or sorted(r["review_role"] for r in rev_nodes) != sorted(HIGH_RISK_REVIEW_ROLES)):
                 _graph_fail(f"high-risk node {impl_id!r} requires all three review roles", "incomplete_review_topology")
             continue
         if not (require_reviews or rev_nodes or impl_id in merge_targets):
             continue
         if risk in ("small", "normal") and len(rev_nodes) < 1:
             _graph_fail(f"{risk}-risk node {impl_id!r} requires at least 1 review node", "incomplete_review_topology")
-        elif risk == "high" and require_reviews:
-            blind = [r for r in rev_nodes if r.get("review_role") != "security"]
-            security = [r for r in rev_nodes if r.get("review_role") == "security"]
-            if len(blind) < 2 or len(security) < 1:
-                _graph_fail(
-                    f"high-risk node {impl_id!r} requires 2 distinct blind reviews and 1 security review",
-                    "incomplete_review_topology",
-                )
 def _normalize_family(val):
     cleaned = val.strip().lower() if isinstance(val, str) else ""
     return cleaned if cleaned and cleaned != "unknown" else None
@@ -817,18 +810,23 @@ def resolve_review_exclusion(
             writer_excluded.add(req_fam)
     excluded, live_sibling = set(writer_excluded), False
     sibling_last_resort, sibling_accounts = False, set()
-    if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
+    role = review_node.get("review_role")
+    if high_writers and (role in BLIND_REVIEW_ROLES or role == "security"):
         for nid, other_writers in upstreams.items():
+            sibling_role = nodes_by_id[nid].get("review_role")
             if (nid == review_node["id"] or not (high_writers & other_writers)
-                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES):
+                    or (sibling_role not in BLIND_REVIEW_ROLES and sibling_role != "security")):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:
                 continue
             if sibling_family is None or nid in err_map:
                 return _exclusion_result(True, "unverifiable_sibling_family", excluded)
-            live_sibling = True
             excluded.add(sibling_family)
+            # A security leg neither uses nor enables the blind pair's last-resort routing.
+            if role == "security" or sibling_role == "security":
+                continue
+            live_sibling = True
             if lineage is not None and nid in lineage:
                 if lineage[nid].get("last_resort") is True:
                     sibling_last_resort = True
@@ -845,10 +843,14 @@ def resolve_review_exclusion(
                         sibling_accounts.add(acct)
     eligible = pool - excluded
     if not eligible:
-        return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
-    needs_two = bool(high_writers and not live_sibling and review_node.get("review_role") in BLIND_REVIEW_ROLES)
+        reason = "three_reviewer_families_unavailable" if high_writers and role == "security" else "no_eligible_reviewer_family"
+        return _exclusion_result(True, reason, excluded)
+    needs_two = bool(high_writers and not live_sibling and role in BLIND_REVIEW_ROLES)
     if needs_two and len(eligible) < 2:
         return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
+    if (high_writers and (role in BLIND_REVIEW_ROLES or role == "security")
+            and len((pool | excluded) - writer_excluded) < len(HIGH_RISK_REVIEW_ROLES)):
+        return _exclusion_result(True, "three_reviewer_families_unavailable", excluded)
     return _exclusion_result(
         False, None, excluded, eligible, 2 if needs_two else 1,
         live_sibling=live_sibling,

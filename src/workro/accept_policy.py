@@ -1183,30 +1183,32 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                     expected_diff_sha256: Optional[str] = None,
                     resolve_binding: Optional[Callable[[], Tuple[str, str, str, Optional[str]]]] = None):
     """Drive and evaluate the current revision's review slots against a shared binding."""
-    from . import dispatch, exec_local
+    from . import dispatch, exec_local, scheduler
 
     impl_id, risk, family = writer
     repo, base, tip = binding
     state_dir = history.state_dir
-    roles = ("blind_primary", "blind_secondary") if risk == "high" else (None,)
+    high = risk == "high"
+    roles = scheduler.HIGH_RISK_REVIEW_ROLES if high else (None,)
     slots = [(f"{stem}-{role}" if role else stem, role) for role in roles]
     retry_slot = state.get("retry_slot")
     if any(review == retry_slot for review, _ in slots):
         _reject_review(history, retry_slot, "invalid_verdict", now=now, clock=clock)
         slots = [(f"{review}-verdict-retry" if review == retry_slot else review, role) for review, role in slots]
-    if len(slots) == 2:
+    completed_prior = set()
+    if high:
         prior_events = history.read_events()
-        completed_prior = []
         stale_prior = False
         for review, _ in slots:
             sub_p, rec_p, bad_p = dispatch.latest_node(prior_events, review)
             if sub_p and dispatch.remote_writer_ok(rec_p, bad_p):
-                completed_prior.append(review)
+                completed_prior.add(review)
                 if _verdict_stale_for_binding(state_dir, rec_p.get("report_path"), binding, expected_diff_sha256):
                     stale_prior = True
         if stale_prior:
-            for review in completed_prior:
+            for review in sorted(completed_prior):
                 _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
+            completed_prior.clear()
     rubric = review_verdict_template(repo, base, tip)
     primary_routed = Event()
 
@@ -1223,7 +1225,8 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         def spec(attempt, placement):
             path = exec_local.verdict_path_for(state_dir, review, review, attempt)
             spec_target = f"{target} in {writer_worktree}" if writer_worktree and placement == "local" else target
-            return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
+            focus = "Review security invariants and security regressions in this revision.\n" if role == "security" else ""
+            return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{focus}{rubric}"
                     f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
                     f"Task acceptance instructions:\n{goal}\n"
                     "Verification commands:\n"
@@ -1236,10 +1239,13 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             if role == "blind_secondary":
                 primary_routed.wait()
             try:
-                drive(review, handover, spec, primary_routed.set if role == "blind_primary" else None)
+                if review not in completed_prior:
+                    drive(review, handover, spec, primary_routed.set if role == "blind_primary" else None)
             except ReviewBindingError as exc:
                 return None, None, "invalid_binding", str(exc)
             _, receipt, bad = dispatch.latest_node(history.read_events(), review)
+            if role == "security" and not receipt:
+                raise ReviewRejected("missing_security_review")
             rc = receipt.get("exit_code")
             if bad or receipt.get("status") != "completed" or (rc is not None and (type(rc) is not int or rc != 0)):
                 raise ReviewRejected(f"review {review} did not complete cleanly in ledger")
@@ -1255,33 +1261,60 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             if role == "blind_primary":
                 primary_routed.set()
 
-    if len(slots) == 2:
+    def binding_changed(outcomes):
+        _, _, cur_tip, cur_diff = resolve_binding() if resolve_binding is not None else (repo, base, tip, expected_diff_sha256)
+        norm_tip, cur_tip_norm = _normalize_git_sha(tip), _normalize_git_sha(cur_tip)
+        digests = {verdict["diff_sha256"] for verdict, _, error, _ in outcomes if verdict is not None and not error}
+        return ((cur_tip_norm is not None and norm_tip is not None and cur_tip_norm != norm_tip)
+                or len(digests) > 1 or (cur_diff is not None and bool(digests - {cur_diff})))
+
+    if high:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(review_one, slots))
+            outcomes = list(pool.map(review_one, slots[:2]))
+        # Blind reroutes can change either family. Reserve security once both are settled.
+        stale = binding_changed(outcomes)
+        if not stale:
+            try:
+                outcomes.append(review_one(slots[2]))
+            except SystemExit as exc:
+                submit, receipt, retired = dispatch.latest_node(history.read_events(), slots[2][0])
+                blinds_passed = all(v and not error and v["verdict"].lower() in PASSING_VERDICTS
+                                    for v, _, error, _ in outcomes)
+                if blinds_passed and not (submit or receipt or retired):
+                    raise ReviewRejected("missing_security_review") from exc
+                raise
+            stale = binding_changed(outcomes)
     else:
         outcomes = [review_one(slots[0])]
     state.pop("reviewing", None)
-    if len(slots) == 2:
-        _, _, cur_tip, cur_diff = resolve_binding() if resolve_binding is not None else (repo, base, tip, expected_diff_sha256)
-        norm_tip, cur_tip_norm = _normalize_git_sha(tip), _normalize_git_sha(cur_tip)
-        tip_changed = cur_tip_norm is not None and norm_tip is not None and cur_tip_norm != norm_tip
-        valid_verdicts = [verdict for verdict, _, error, _ in outcomes if verdict is not None and not error]
-        diff_changed = (
-            (cur_diff is not None and any(verdict["diff_sha256"] != cur_diff for verdict in valid_verdicts))
-            or (len(valid_verdicts) == 2 and valid_verdicts[0]["diff_sha256"] != valid_verdicts[1]["diff_sha256"])
-        )
-        if tip_changed or diff_changed:
-            if state.get("stale_binding_retried"):
-                raise ReviewRejected("review verdicts do not agree on tip or diff_sha256 after rerun")
-            for review, _ in slots:
-                sub_s, _, retired_s = dispatch.latest_node(history.read_events(), review)
-                if sub_s and not retired_s:
-                    _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
-            state["stale_binding_retried"] = True
-            write_json(state_path, state)
-            return None, []
+    if high and stale:
+        if state.get("stale_binding_retried"):
+            raise ReviewRejected("review verdicts do not agree on tip or diff_sha256 after rerun")
+        for review, _ in slots:
+            sub_s, _, retired_s = dispatch.latest_node(history.read_events(), review)
+            if sub_s and not retired_s:
+                _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
+        state["stale_binding_retried"] = True
+        write_json(state_path, state)
+        return None, []
     if outcomes and all(verdict and not error for verdict, _, error, _ in outcomes):
-        # The coordination budget starts at the join, not at the first of two skewed slots.
+        if high:
+            events = history.read_events()
+            writer_fam = normalize_family(family) or (
+                family.strip().lower()
+                if isinstance(family, str) and family.strip() and family.strip().lower() != "unknown"
+                else None
+            )
+            excluded = {writer_fam}
+            for review, _ in slots:
+                submit, receipt, retired = dispatch.latest_node(events, review)
+                reviewer = normalize_family(receipt.get("family") or submit.get("family"))
+                if retired or not reviewer or None in excluded:
+                    raise ReviewRejected("insufficient_high_risk_reviews")
+                if reviewer in excluded:
+                    raise ReviewRejected("duplicate_reviewer_family")
+                excluded.add(reviewer)
+        # Start the coordination budget after all required verdicts arrive.
         state.pop("stale_binding_retried", None)
         join_review_clock(state)
         write_json(state_path, state)

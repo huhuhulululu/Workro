@@ -512,6 +512,8 @@ def _capture_and_accept_review(
     commands: Optional[List[Dict[str, Any]]] = None,
     verdict_value: str = "approve",
     ts: float = 90.0,
+    attempt: Optional[int] = None,
+    fence: Optional[int] = None,
 ) -> str:
     """Run Workro's real trusted audit capture + read-only review intake, returning verdict_sha256."""
     rev_wt = _create_stub_worktree(tmp_root, f"rev_{review_node}_{int(ts)}")
@@ -562,6 +564,8 @@ def _capture_and_accept_review(
         node=review_node,
         readonly=True,
         verdict_file="verdict.json",
+        attempt=attempt,
+        fence=fence,
         runner=runner,
         now=ts,
     )
