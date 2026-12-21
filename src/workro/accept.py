@@ -75,6 +75,20 @@ def accept_worker_result(
         if not isinstance(ledger, Ledger):
             return AcceptResult(ok=False, reason="invalid_ledger", detail="ledger must be a workro.ledger.Ledger instance")
 
+        valid_node = _is_nonempty_str(node) and not _has_control_chars(node)
+        valid_attempt = _is_strict_int(attempt) and attempt >= 1
+        valid_fence = _is_strict_int(fence) and fence >= 1
+        if not readonly:
+            if not isinstance(ledger, _LocalDecisionLedger):
+                ledger = _LocalDecisionLedger(ledger)
+            # A retry must return the original refusal before any gate can record another decision.
+            if valid_node and valid_attempt and valid_fence:
+                reason = _writer_review_reject_reason(
+                    ledger.read_events(), node=node.strip(), attempt=attempt, fence=fence,
+                )
+                if reason is not None:
+                    return AcceptResult(ok=False, reason=reason)
+
         ts, now_err = _resolve_now_safe(now)
         if now_err is not None or ts is None:
             ev = _record_reject(ledger, reason="invalid_timestamp", timestamp=time.time())
@@ -87,7 +101,7 @@ def accept_worker_result(
         eff_node_type = node_type if node_type is not None else ("review" if readonly else "implement")
         if not isinstance(eff_node_type, str) or eff_node_type not in VALID_NODE_TYPES:
             return _reject_early("invalid_node_type", f"invalid node_type: {eff_node_type!r}")
-        if not _is_nonempty_str(node) or _has_control_chars(node):
+        if not valid_node:
             return _reject_early("invalid_node", "node id must be non-empty", repo=repo if _is_valid_repo_name(repo) else None)
         clean_node = node.strip()
         if not _is_valid_repo_name(repo):
@@ -98,9 +112,9 @@ def accept_worker_result(
             return _reject_early("invalid_base_sha", "base_sha must be a valid commit SHA", node=clean_node, graph=graph, repo=norm_repo)
         if not isinstance(risk, str) or risk not in VALID_RISK_LEVELS:
             return _reject_early("invalid_risk", f"invalid risk tier: {risk!r}", node=clean_node, graph=graph, repo=norm_repo)
-        if attempt is not None and (not _is_strict_int(attempt) or attempt < 1):
+        if attempt is not None and not valid_attempt:
             return _reject_early("invalid_attempt", "attempt must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
-        if fence is not None and (not _is_strict_int(fence) or fence < 1):
+        if fence is not None and not valid_fence:
             return _reject_early("invalid_fence", "fence must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
 
         # Gate 1: Zero-trust worktree intake via pure-Python validation + engine-owned clean repo.
@@ -303,8 +317,6 @@ def accept_worker_result(
             return _reject("empty_diff", "writer tip commit equals base_sha")
 
         # Write node Gate 2b: Resolve trusted writer actual identity (strict schema + receipt family/model consistency).
-        if not isinstance(ledger, _LocalDecisionLedger):
-            ledger = _LocalDecisionLedger(ledger)
         eff_writer_family, eff_writer_model, wf_reason, wf_detail = _resolve_trusted_writer_actual_family(
             ledger=ledger,
             node=clean_node,
