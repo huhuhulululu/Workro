@@ -182,7 +182,23 @@ class RestoredGateTests(unittest.TestCase):
                 args[1] = loaded
                 rows.append((label, may_egress, args))
 
-        add("subscription unknown", may_choose_paid, paid_inputs, lambda a: a[1][0].update(state="unknown"))
+        def non_openai_subscription_unknown(a):
+            paid_ant = dict(a[0], lane="claude", account="acct-ant-paid", family="anthropic", group="anthropic")
+            a[0] = paid_ant
+            a[1].append(paid_ant)
+            next(item for item in a[1] if item["group"] == "anthropic" and item["paid"] is False).update(state="unknown")
+            a[2]["paid_accounts"]["anthropic"] = ["acct-ant-paid"]
+            a[3] = "anthropic"
+        add("subscription unknown", may_choose_paid, paid_inputs, non_openai_subscription_unknown)
+        with self.subTest(row="openai subscriptions unknown, signed out or exhausted"):
+            pos = paid_inputs()
+            pos[1][1].update(state="unknown", windows={"5h": 40, "7d": 30})
+            pos[1][2].update(state="unknown", windows={"5h": None, "7d": None})
+            pos[1][3].update(state="unknown", windows={})
+            pos[1][4].update(state="unknown", windows={"5h": None, "7d": None})
+            self.assertTrue(may_choose_paid(*pos))
+        add("openai subscription enough", may_choose_paid, paid_inputs,
+            lambda a: a[1][0].update(state="enough", windows={"5h": 40, "7d": 30}))
         add("subscription missing group", may_choose_paid, paid_inputs, lambda a: a[1][0].pop("group"))
         add("exhausted subscription missing required window", may_choose_paid, paid_inputs, lambda a: a[1][0]["windows"].update({"5h": None}))
         add("configured member absent", may_choose_paid, paid_inputs, lambda a: a[1].pop(0))
