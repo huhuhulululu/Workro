@@ -12,7 +12,7 @@ REMOTE_ACCEPT_REASONS = frozenset({
     "diff_sha_mismatch", "missing_verify_commands", "verify_command_invalid", "verify_launch_failed",
     "verify_failed", "verify_timeout", "invalid_timeout", "ledger_write_failed", "decision_write_failed",
     "invalid_repo", "invalid_branch", "already_accepted",
-    "insufficient_high_risk_reviews", "duplicate_reviewer_family",
+    "insufficient_high_risk_reviews", "missing_security_review", "duplicate_reviewer_family",
 })
 
 REMOTE_ACCEPT_DECISION_KEYS = (
@@ -54,6 +54,78 @@ def _remote_review_scheduler(ledger, events):
         return cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None, None
     except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
         return None, "insufficient_high_risk_reviews"
+
+def _high_risk_review_roles(scheduler, writer):
+    from .scheduler import HIGH_RISK_REVIEW_ROLES
+
+    if scheduler is None:
+        return {}
+    return {node: scheduler.nodes[node]["review_role"] for node, writers in scheduler.review_upstreams.items()
+            if writer in writers and scheduler.nodes[node].get("review_role") in HIGH_RISK_REVIEW_ROLES}
+
+
+def _review_writer_families(writer, family, lineage, scheduler, reviews):
+    """Include the current writer family and any other current-round implement upstream of the selected reviews."""
+    families = {family}
+    if scheduler is not None:
+        for review in reviews:
+            for upstream in scheduler.review_upstreams.get(review, ()) - {writer}:
+                state = lineage.get(upstream, {})
+                families.add(state.get("family") if state.get("receipt") else None)
+    return families
+
+
+def _security_receipted(ledger, lineage, roles, *, repo, base, tip):
+    """Return True only when a security node has a passing receipt bound to (repo, base, tip)."""
+    from . import dispatch
+    from .accept_store import _load_accepted_review_record
+
+    binding = (repo, _normalize_git_sha(base), _normalize_git_sha(tip))
+    for review, role in roles.items():
+        if role != "security":
+            continue
+        state = lineage.get(review, {})
+        submit, receipt = state.get("submit", {}), state.get("receipt")
+        if (not receipt or submit.get("repo") != repo
+                or receipt.get("fence") != submit.get("fence")):
+            continue
+        if receipt.get("report_path"):
+            try:
+                verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip)
+            except (OSError, ValueError):
+                continue
+            if verdict["verdict"].lower() in PASSING_VERDICTS:
+                return True
+        else:
+            acc_rev, acc_err, _ = _load_accepted_review_record(ledger, review)
+            if (acc_err is None and acc_rev is not None
+                    and (acc_rev.get("repo"), acc_rev.get("base"), acc_rev.get("tip")) == binding
+                    and receipt.get("reason") != "review_no_go"
+                    and acc_rev.get("verdict", {}).get("verdict", "").lower() in PASSING_VERDICTS):
+                return True
+    return False
+
+
+def _review_has_binding(receipt, accepted, submit):
+    return (receipt is not None and accepted is not None and accepted.get("type") == "accept"
+            and accepted.get("status") == "accepted" and receipt.get("reason") != "review_no_go"
+            and receipt.get("fence") == submit.get("fence")
+            and accepted.get("attempt") == submit.get("attempt") and accepted.get("fence") == submit.get("fence"))
+
+
+def _high_risk_review_error(passed, writer_families, *, security_receipted):
+    from .scheduler import HIGH_RISK_REVIEW_ROLES
+
+    missing = set(HIGH_RISK_REVIEW_ROLES) - passed.keys()
+    families = {family for family, _ in passed.values()}
+    if len(families) != len(passed) or families & writer_families:
+        return "duplicate_reviewer_family"
+    if missing:
+        if missing == {"security"} and not security_receipted:
+            return "missing_security_review"
+        return "insufficient_high_risk_reviews"
+    return None
+
 
 def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
     """Return the diff_sha256 every verified review of (repo, base, tip) for this writer reports, or None if none does.
@@ -110,7 +182,7 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
     """
     from workro import dispatch
-    from workro.scheduler import BLIND_REVIEW_ROLES, replay_lineage
+    from workro.scheduler import replay_lineage
 
     scheduler, err = _remote_review_scheduler(ledger, events)
     if err:
@@ -129,31 +201,40 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     writer_family = writer_state.get("family")
     if not writer_family or not writer_state.get("receipt") or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:
         return {}, "insufficient_high_risk_reviews"
-    proof = {}
-    passing_nodes = 0
-    for review, upstreams in (scheduler.review_upstreams.items() if scheduler else ()):
-        if node not in upstreams or scheduler.nodes[review].get("review_role") not in BLIND_REVIEW_ROLES:
-            continue
+    recorded_tip = writer_state["receipt"].get("commit")
+    if recorded_tip is None:
+        recorded_tip = writer_submit.get("commit")
+    if recorded_tip is not None and _normalize_git_sha(recorded_tip) != tip:
+        return {}, "insufficient_high_risk_reviews"
+    roles = _high_risk_review_roles(scheduler, node)
+    passed = {}
+    report_paths = set()
+    for review, role in roles.items():
         state = lineage.get(review, {})
         receipt = state.get("receipt")
         family = state.get("family")
-        if not receipt or not family or state["submit"].get("repo") != repo:
+        if (not receipt or not family or state["submit"].get("repo") != repo
+                or receipt.get("fence") != state["submit"].get("fence")):
             continue
         try:
-            verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip, diff_sha256=diff)
+            verdict, path = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip, diff_sha256=diff)
         except (OSError, ValueError):
             continue
         if verdict["verdict"].lower() in PASSING_VERDICTS:
-            passing_nodes += 1
-            if family != writer_family:
-                proof.setdefault(family, _RemoteReview(review, verdict, state["submit"], receipt, state.get("route_model")))
-    if passing_nodes < 2:
+            if role in passed or path in report_paths:
+                return {}, "insufficient_high_risk_reviews"
+            passed[role] = (family, _RemoteReview(review, verdict, state["submit"], receipt, state.get("route_model")))
+            report_paths.add(path)
+    reviews = [review.node for _, review in passed.values()]
+    writer_families = _review_writer_families(node, writer_family, lineage, scheduler, reviews)
+    if None in writer_families:
         return {}, "insufficient_high_risk_reviews"
-    if len(proof) < 2:
-        return {}, "duplicate_reviewer_family"
+    security_receipted = _security_receipted(ledger, lineage, roles, repo=repo, base=base, tip=tip)
+    if error := _high_risk_review_error(passed, writer_families, security_receipted=security_receipted):
+        return {}, error
     if diff_err := _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff):
         return {}, diff_err
-    return proof, None
+    return dict(passed.values()), None
 
 
 def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):

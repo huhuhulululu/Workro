@@ -100,7 +100,7 @@ class PoolCapWaitDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         return proc, sleeps
 
     def test_a1_high_risk_two_seat_review_waits_and_resubmits_on_pool_cap_reached(self) -> None:
-        primary, secondary, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-impl"
+        primary, secondary, security, writer = "t1-rev-blind_primary", "t1-rev-blind_secondary", "t1-rev-security", "t1-impl"
         self._write_stubs(
             workro_overrides={
                 "fail_at": {
@@ -119,17 +119,18 @@ class PoolCapWaitDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual([c for c in calls if c[:2] == ["route", secondary]], [["route", secondary], ["route", secondary]])
         self.assertEqual(len([c for c in calls if c[:2] == ["dispatch", secondary]]), 2)
         self.assertEqual(len([c for c in calls if c[:2] == ["dispatch", primary]]), 1)
-        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual(len([c for c in calls if c[:2] == ["dispatch", security]]), 1)
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, security, writer])
         self.assertEqual(calls[-1][:2], ["open-pr", writer])
 
         events = ledger.Ledger(str(self.state_dir)).read_events()
         review_receipts = {
             ev["node"]: ev
             for ev in events
-            if ev.get("type") == "receipt" and ev.get("node") in (primary, secondary) and ev.get("status") == "completed"
+            if ev.get("type") == "receipt" and ev.get("node") in (primary, secondary, security) and ev.get("status") == "completed"
         }
-        self.assertEqual(set(review_receipts), {primary, secondary})
-        for node in (primary, secondary):
+        self.assertEqual(set(review_receipts), {primary, secondary, security})
+        for node in (primary, secondary, security):
             verdict_path = self.state_dir / review_receipts[node]["report_path"]
             verdict_doc = json.loads(verdict_path.read_text(encoding="utf-8"))
             self.assertEqual(verdict_doc["verdict"], "approve")
