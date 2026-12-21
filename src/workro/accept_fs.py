@@ -397,6 +397,41 @@ def resolve_worktree_git_source(
     head_sha, _ = _resolve_head_sha_from_git_dirs(dot_git, dot_git, reject_dir_symlinks=False)
     return ValidatedWorktreeGit(False, dot_git, dot_git, worker_dir, head_sha), None, None
 
+@contextlib.contextmanager
+def _exclusive_flock(lock_path: Union[str, Path]):
+    """Hold an exclusive flock on lock_path across threads and processes."""
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield lfh
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def _writer_attempt_lock(
+    state_dir: Union[str, Path],
+    repo: str,
+    node: str,
+    attempt: int,
+    fence: int,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Return an exclusive flock context manager keyed by writer (repo, node, attempt, fence)."""
+    try:
+        lock_dir = Path(os.path.realpath(str(state_dir))) / "accept-locks"
+        if os.path.islink(lock_dir):
+            return None, "store_write_failed"
+        lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        key = hashlib.sha256(
+            json.dumps([repo, node, attempt, fence], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:24]
+        lock_path = lock_dir / f"{key}.lock"
+        if os.path.islink(lock_path):
+            return None, "store_write_failed"
+    except OSError:
+        return None, "store_write_failed"
+    return _exclusive_flock(lock_path), None
+
+
 def _ensure_and_fetch_clean_repo(
     source_repo: Path,
     *,
@@ -423,31 +458,27 @@ def _ensure_and_fetch_clean_repo(
         return None, None, "git_error", "engine clean repo path must not be a symlink"
     os.makedirs(clean_home, exist_ok=True, mode=0o700)
     git_env = _clean_git_env(clean_home)
-    with open(lock_path, "a+", encoding="utf-8") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            if not (clean_dir / "HEAD").is_file():
-                clean_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                ires, ierr = _invoke_runner(runner, [git_cmd, "init", "--bare", "--template=", str(clean_dir)], env=git_env)
-                if ierr is not None or ires is None or ires.returncode != 0:
-                    return None, None, "git_error", ierr or (ires.stderr.strip() if ires else "git init --bare failed")
-                shutil.rmtree(clean_dir / "hooks", ignore_errors=True)
-            refspecs = ["+refs/heads/*:refs/heads/src/heads/*", "+refs/tags/*:refs/heads/src/tags/*"]
-            if include_source_head:
-                refspecs.append("+HEAD:refs/heads/src/HEAD")
-            elif (clean_dir / "refs" / "heads" / "src" / "HEAD").is_file() or (clean_dir / "packed-refs").is_file():
-                ures, uerr = _invoke_runner(runner, [git_cmd, "-C", str(clean_dir), "update-ref", "-d", "refs/heads/src/HEAD"], env=git_env)
-                if uerr is not None or ures is None or ures.returncode != 0:
-                    return None, None, "git_error", uerr or (ures.stderr.strip() if ures else "git update-ref -d failed")
-            fres, ferr = _invoke_runner(
-                runner,
-                [git_cmd, "-C", str(clean_dir), "-c", "protocol.ext.allow=never", "fetch", "--no-tags", "--prune", "--", source_real, *refspecs],
-                env=git_env,
-            )
-            if ferr is not None or fres is None or fres.returncode != 0:
-                return None, None, "fetch_failed", ferr or (fres.stderr.strip() if fres else "git fetch failed")
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with _exclusive_flock(lock_path):
+        if not (clean_dir / "HEAD").is_file():
+            clean_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ires, ierr = _invoke_runner(runner, [git_cmd, "init", "--bare", "--template=", str(clean_dir)], env=git_env)
+            if ierr is not None or ires is None or ires.returncode != 0:
+                return None, None, "git_error", ierr or (ires.stderr.strip() if ires else "git init --bare failed")
+            shutil.rmtree(clean_dir / "hooks", ignore_errors=True)
+        refspecs = ["+refs/heads/*:refs/heads/src/heads/*", "+refs/tags/*:refs/heads/src/tags/*"]
+        if include_source_head:
+            refspecs.append("+HEAD:refs/heads/src/HEAD")
+        elif (clean_dir / "refs" / "heads" / "src" / "HEAD").is_file() or (clean_dir / "packed-refs").is_file():
+            ures, uerr = _invoke_runner(runner, [git_cmd, "-C", str(clean_dir), "update-ref", "-d", "refs/heads/src/HEAD"], env=git_env)
+            if uerr is not None or ures is None or ures.returncode != 0:
+                return None, None, "git_error", uerr or (ures.stderr.strip() if ures else "git update-ref -d failed")
+        fres, ferr = _invoke_runner(
+            runner,
+            [git_cmd, "-C", str(clean_dir), "-c", "protocol.ext.allow=never", "fetch", "--no-tags", "--prune", "--", source_real, *refspecs],
+            env=git_env,
+        )
+        if ferr is not None or fres is None or fres.returncode != 0:
+            return None, None, "fetch_failed", ferr or (fres.stderr.strip() if fres else "git fetch failed")
     return clean_dir, clean_home, None, None
 
 def _verify_tip_in_clean_repo(
