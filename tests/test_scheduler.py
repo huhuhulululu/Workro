@@ -1301,5 +1301,72 @@ class DeclaredBatchOrderTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "overlapping_owned_files")
 
 
+class SecuritySeatExclusionTests(unittest.TestCase):
+    """The security seat of a high-risk writer, routed after both blind reviews returned."""
+
+    BLIND = (("p", "anthropic", "claude-sonnet-4-6"), ("s", "google", "gemini-3"))
+
+    def reviewed_writer(self, state, *, blind=BLIND, **scheduler_args):
+        ledger = Ledger(state)
+        nodes = [make_node("w", risk="high")] + [
+            make_node(node, typ="review", deps=["w"], review_role=role)
+            for node, role in (("p", "blind_primary"), ("s", "blind_secondary"), ("sec", "security"))
+        ]
+        scheduler = Scheduler(nodes, ledger, **scheduler_args)
+        record_bound_completion(ledger, scheduler, "w", scheduler.claim("w", now=1),
+                                actual={"family": "openai", "model": "gpt-5.4"})
+        for offset, (node, family, model) in enumerate(blind):
+            record_bound_completion(ledger, scheduler, node, scheduler.claim(node, now=120 + offset),
+                                    actual={"family": family, "model": model}, now=130 + offset)
+        return ledger, scheduler
+
+    def test_f6_security_seat_excludes_writer_and_both_blind_families(self):
+        with tempfile.TemporaryDirectory() as state:
+            _, scheduler = self.reviewed_writer(state)
+            detail = scheduler.review_exclusion("sec")
+            self.assertEqual(detail["excluded"], {"openai", "anthropic", "google"})
+            self.assertEqual(detail["eligible"], {"xai", "cursor"})
+            self.assertEqual((detail["blocked"], detail["reason"], detail["required_reviewer_families"]), (False, None, 1))
+            self.assertEqual((detail["live_sibling"], detail["sibling_last_resort"], detail["sibling_accounts"]),
+                             (False, False, frozenset()))
+            ready = {node["id"]: node for node in scheduler.ready(now=200)}
+            self.assertEqual(ready["sec"]["exclude_families"], ["anthropic", "google", "openai"])
+
+    def test_security_seat_counts_only_blind_reviews_that_returned(self):
+        with tempfile.TemporaryDirectory() as state:
+            ledger, scheduler = self.reviewed_writer(state, blind=self.BLIND[:1])
+            self.assertEqual(scheduler.review_exclusion("sec")["excluded"], {"openai", "anthropic"})
+            claim = scheduler.claim("s", now=140)
+            ledger.append({"type": "route", "node": "s", "family": "google", "model": "gemini-3",
+                           "fence": claim["fence"], "attempt": claim["attempt"]})
+            self.assertEqual(scheduler.review_exclusion("sec")["excluded"], {"openai", "anthropic"})
+
+    def test_security_seat_forgets_blind_reviews_of_a_reworked_writer(self):
+        with tempfile.TemporaryDirectory() as state:
+            ledger, scheduler = self.reviewed_writer(state)
+            first = next(event for event in ledger.read_events() if event["type"] == "claim" and event["node"] == "w")
+            ledger.append({"type": "reject", "node": "w", "reason": "review_rework",
+                           "attempt": first["attempt"], "fence": first["fence"]})
+            record_bound_completion(ledger, scheduler, "w", scheduler.claim("w", now=300),
+                                    actual={"family": "xai", "model": "grok-4"}, now=310)
+            detail = scheduler.review_exclusion("sec")
+            self.assertEqual((detail["blocked"], detail["excluded"]), (False, {"xai"}))
+
+    def test_security_seat_has_no_family_left_in_a_three_family_pool(self):
+        with tempfile.TemporaryDirectory() as state:
+            _, scheduler = self.reviewed_writer(state, candidate_families={"openai", "anthropic", "google"})
+            detail = scheduler.review_exclusion("sec")
+            self.assertEqual((detail["blocked"], detail["reason"]), (True, "no_eligible_reviewer_family"))
+            self.assertEqual(detail["excluded"], {"openai", "anthropic", "google"})
+            self.assertNotIn("sec", {node["id"] for node in scheduler.ready(now=200)})
+
+    def test_security_seat_blocks_on_a_blind_review_of_unverifiable_family(self):
+        with tempfile.TemporaryDirectory() as state:
+            mismatched = (("p", "anthropic", "claude-sonnet-4-6"), ("s", "google", "gpt-5.4"))
+            _, scheduler = self.reviewed_writer(state, blind=mismatched)
+            detail = scheduler.review_exclusion("sec")
+            self.assertEqual((detail["blocked"], detail["reason"]), (True, "unverifiable_sibling_family"))
+
+
 if __name__ == "__main__":
     unittest.main()

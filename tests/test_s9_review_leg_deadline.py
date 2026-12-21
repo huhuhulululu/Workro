@@ -618,7 +618,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertNotEqual(db["dispatches"][secondary][0]["lane"], db["dispatches"][secondary][1]["lane"])
 
         calls = self._read_log(self.workro_log)
-        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
         self.assertEqual(calls[-1][:2], ["open-pr", writer])
 
     def test_r2_stopped_or_exited_worker_without_verdict_records_receipt_and_reroutes(self) -> None:
@@ -658,7 +658,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                 self.assertNotEqual(db["dispatches"][secondary][0]["lane"], db["dispatches"][secondary][1]["lane"])
 
                 calls = self._read_log(self.workro_log)
-                self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+                self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
                 self.assertEqual(calls[-1][:2], ["open-pr", writer])
 
     def test_r3_absent_review_leg_deadline_keeps_run_timeout_behaviour(self) -> None:
@@ -750,6 +750,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                     "ctx_synth_blind_secondary_a2": DIFF_SHA_2,
                     "ctx_synth_blind_primary_a2": DIFF_SHA_2,
                     "ctx_synth_blind_secondary_a3": DIFF_SHA_2,
+                    "ctx_synth_security_a1": DIFF_SHA_2,
                 },
             })
             proc, _ = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="20")
@@ -766,7 +767,8 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
             self.assertEqual(len(db["dispatches"][writer]), 1, "stale sibling rerun must not start a writer rework round")
             self.assertEqual(len(db["dispatches"][primary]), 2, "sibling seat must rerun after diff hash changed")
             self.assertEqual(len(db["dispatches"][secondary]), 3, "both seats must rerun after diff hash changed")
-            for node in (primary, secondary):
+            self.assertEqual(len(db["dispatches"]["t1-rev-security"]), 1, "security seat waits for agreeing blind seats")
+            for node in (primary, secondary, "t1-rev-security"):
                 _, rec, bad = dispatch.latest_node(events, node)
                 self.assertFalse(bad)
                 verdict_doc = json.loads((self.state_dir / rec["report_path"]).read_text(encoding="utf-8"))
@@ -789,12 +791,14 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                     "ctx_synth_blind_secondary_a2": TIP_SHA_2,
                     "ctx_synth_blind_primary_a2": TIP_SHA_2,
                     "ctx_synth_blind_secondary_a3": TIP_SHA_2,
+                    "ctx_synth_security_a1": TIP_SHA_2,
                 },
                 "diff_by_did": {
                     "ctx_synth_blind_primary_a1": DIFF_SHA_1,
                     "ctx_synth_blind_secondary_a2": DIFF_SHA_2,
                     "ctx_synth_blind_primary_a2": DIFF_SHA_2,
                     "ctx_synth_blind_secondary_a3": DIFF_SHA_2,
+                    "ctx_synth_security_a1": DIFF_SHA_2,
                 },
             })
             proc, _ = self._run_virtual_clock(["--risk", "high", "--no-rework"], poll_interval="1.0", timeout="20")
@@ -811,7 +815,8 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
             self.assertEqual(len(db["dispatches"][writer]), 1, "stale sibling rerun must not start a writer rework round")
             self.assertEqual(len(db["dispatches"][primary]), 2, "sibling seat must rerun after tip changed")
             self.assertEqual(len(db["dispatches"][secondary]), 3, "both seats must rerun after tip changed")
-            for node in (primary, secondary):
+            self.assertEqual(len(db["dispatches"]["t1-rev-security"]), 1, "security seat waits for agreeing blind seats")
+            for node in (primary, secondary, "t1-rev-security"):
                 _, rec, bad = dispatch.latest_node(events, node)
                 self.assertFalse(bad)
                 verdict_doc = json.loads((self.state_dir / rec["report_path"]).read_text(encoding="utf-8"))
@@ -991,7 +996,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                 self.assertEqual(len(db["dispatches"][primary]), 1)
                 self.assertEqual(len(db["dispatches"][secondary]), 1, "valid attempt-1 verdict must not dispatch attempt 2")
                 calls = self._read_log(self.workro_log)
-                self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+                self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
                 self.assertEqual(calls[-1][:2], ["open-pr", writer])
 
         # Negative control: an empty assigned verdict file with a stopped worker and no worker_done still reroutes as orca_worker_stopped.

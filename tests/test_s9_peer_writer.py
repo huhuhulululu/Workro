@@ -200,13 +200,21 @@ raise SystemExit(process.returncode)
             lanes["lanes"].append(dict(audit, id="local-openai", agent="codex", account_lane="codex"))
         if reviewer_shortage:
             ratings.remove(claude)
+        elif high_risk:
+            # The peer round's writer and both blind seats leave this family for the security seat.
+            ratings.append(dict(claude, id="rev-xai", agent="grok", group="xai", family="xai", model="grok-4.7",
+                                source="catalog/model-info.json#grok-4.7/high", priority=2))
+            routing["groups"]["xai"], routing["group_members"]["xai"] = ["xai"], ["acct-b1"]
+            lanes["lanes"].append(dict(audit, id="local-xai", agent="grok", account_lane="grok", priority=3))
+            with self.cap_script.open("a") as capacity:
+                capacity.write("printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n")
         routing["ratings"] = ratings
         write_json(routing_path, routing)
         write_json(lanes_path, lanes)
         if high_risk:
             doc = read_json(self.orca_state)
             reject = doc["decisions"][0]
-            doc.update(decisions=[reject] * 2 + ["approve", "approve"])
+            doc.update(decisions=[reject] * 2 + ["approve"] * 3)
             write_json(self.orca_state, doc)
 
     def test_p3_peer_dispatched_and_recorded(self):
@@ -262,15 +270,18 @@ raise SystemExit(process.returncode)
     def test_p7_blind_review_seats_exclude_peer_writer_family(self):
         self.configure_peer(high_risk=True)
         proc = self._run_rework(None, "--risk", "high")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         history = ledger.Ledger(str(self.state_dir)).read_events()
         third = [event for event in history if event["node"].startswith("r-rev-attempt-2-")]
         self.assertEqual({event["family"] for event in third if event["type"] == "graph_accepted"}, {"google"})
-        self.assertEqual({event["family"] for event in third if event["type"] == "submit"}, {"anthropic", "openai"})
+        self.assertEqual({event["node"]: event["family"] for event in third if event["type"] == "submit"},
+                         {"r-rev-attempt-2-blind_primary": "anthropic", "r-rev-attempt-2-blind_secondary": "openai",
+                          "r-rev-attempt-2-security": "xai"})
         for row in (event for event in third if event["type"] == "route"):
             self.assertTrue(any(item["reason"] == "writer_family" and GEMINI in item["cand"]
                                 for item in row["excluded"]), row["node"])
-        passed = self._assert_missing_security(proc, "r-impl", history)
-        self.assertCountEqual(passed.values(), ["anthropic", "openai"])
+        accepted = next(event for event in history if event.get("reason") == "remote_accept_ok")
+        self.assertEqual(accepted["review_families"], ["anthropic", "openai", "xai"])
 
     def test_p7_peer_round_refuses_review_when_writer_family_is_needed(self):
         self.configure_peer(high_risk=True, reviewer_shortage=True)

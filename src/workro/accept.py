@@ -328,8 +328,10 @@ def accept_worker_result(
             clean_rev_nodes.append(rn.strip())
 
         if not clean_rev_nodes:
-            reason = "insufficient_high_risk_reviews" if risk == "high" else "missing_review_evidence"
-            return _reject(reason, None)
+            if risk == "high":
+                return _reject("insufficient_high_risk_reviews", None)
+            required_reviews = 1
+            return _reject("missing_review_evidence", f"risk={risk} requires at least {required_reviews} accepted review node(s)")
 
         if expected_verdict_digests is not None:
             if not isinstance(expected_verdict_digests, Mapping):
@@ -378,13 +380,8 @@ def accept_worker_result(
         ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
         if l_reason is not None or ledger_events is None:
             return _reject(l_reason or "corrupt_ledger", l_detail)
-        if risk != "high":
-            scheduler, review_error = _review_scheduler(ledger, ledger_events)
-            if review_error:
-                return _reject(review_error, None)
-            writer = scheduler.nodes.get(clean_node) if scheduler else None
-            if _writer_requires_high_risk_reviews(ledger_events, clean_node, writer):
-                risk = "high"
+        if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
+            risk = "high"
 
         review_results: List[ReviewEvidenceResult] = []
         reviewer_families = {}

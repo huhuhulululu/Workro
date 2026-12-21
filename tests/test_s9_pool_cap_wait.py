@@ -119,7 +119,7 @@ class PoolCapWaitDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual([c for c in calls if c[:2] == ["route", secondary]], [["route", secondary], ["route", secondary]])
         self.assertEqual(len([c for c in calls if c[:2] == ["dispatch", secondary]]), 2)
         self.assertEqual(len([c for c in calls if c[:2] == ["dispatch", primary]]), 1)
-        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, writer])
+        self.assertEqual([c[1] for c in calls if c[0] == "accept"], [primary, secondary, "t1-rev-security", writer])
         self.assertEqual(calls[-1][:2], ["open-pr", writer])
 
         events = ledger.Ledger(str(self.state_dir)).read_events()
