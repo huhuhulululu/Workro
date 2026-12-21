@@ -75,6 +75,26 @@ def accept_worker_result(
         if not isinstance(ledger, Ledger):
             return AcceptResult(ok=False, reason="invalid_ledger", detail="ledger must be a workro.ledger.Ledger instance")
 
+        # A review-shortfall reject is final for its writer attempt and fence, so its record is read before any
+        # check that can record a decision. A failed read changes nothing up to this flow's own first read,
+        # which then fails closed without a decision.
+        prior_events: Optional[List[Dict[str, Any]]] = None
+        if not readonly:
+            if not isinstance(ledger, _LocalDecisionLedger):
+                ledger = _LocalDecisionLedger(ledger)
+            with contextlib.suppress(_LedgerReadError):
+                prior_events = ledger.read_events()
+
+        def _already_refused(writer_node: Any, writer_attempt: Any, writer_fence: Any) -> Optional[AcceptResult]:
+            if prior_events is None or not _is_nonempty_str(writer_node):
+                return None
+            reason = _permanent_writer_reject(prior_events, writer_node.strip(), writer_attempt, writer_fence)
+            return None if reason is None else AcceptResult(ok=False, reason=reason)
+
+        refused = _already_refused(node, attempt, fence)
+        if refused is not None:
+            return refused
+
         ts, now_err = _resolve_now_safe(now)
         if now_err is not None or ts is None:
             ev = _record_reject(ledger, reason="invalid_timestamp", timestamp=time.time())
@@ -118,6 +138,16 @@ def accept_worker_result(
             snapshot_roots=snapshot_roots,
         )
 
+        # Omitted ids come only from the attempt that recorded the tip under acceptance.
+        writer_attempt, writer_fence = attempt, fence
+        if prior_events is not None and (attempt is None or fence is None):
+            tip_attempt, tip_fence = _writer_attempt_for_tip(prior_events, clean_node, intake.tip_sha)
+            if attempt in (None, tip_attempt) and fence in (None, tip_fence):
+                writer_attempt, writer_fence = tip_attempt, tip_fence
+            refused = _already_refused(clean_node, writer_attempt, writer_fence)
+            if refused is not None:
+                return refused
+
         def _reject(
             reason: str,
             detail: Optional[str],
@@ -133,6 +163,8 @@ def accept_worker_result(
             timeout_s: Optional[float] = None,
             elapsed_s: Optional[float] = None,
         ) -> AcceptResult:
+            # A review-shortfall reject names the writer attempt it refuses even when the caller omitted the ids.
+            permanent = reason in PERMANENT_WRITER_REJECTS
             ev = _record_reject(
                 ledger,
                 reason=reason,
@@ -148,8 +180,8 @@ def accept_worker_result(
                 diff_sha256=intake.diff_sha256,
                 exit_code=exit_code,
                 status=status,
-                attempt=attempt,
-                fence=fence,
+                attempt=writer_attempt if permanent else attempt,
+                fence=writer_fence if permanent else fence,
                 family=family,
                 model=model,
                 routing=routing,
@@ -303,8 +335,6 @@ def accept_worker_result(
             return _reject("empty_diff", "writer tip commit equals base_sha")
 
         # Write node Gate 2b: Resolve trusted writer actual identity (strict schema + receipt family/model consistency).
-        if not isinstance(ledger, _LocalDecisionLedger):
-            ledger = _LocalDecisionLedger(ledger)
         eff_writer_family, eff_writer_model, wf_reason, wf_detail = _resolve_trusted_writer_actual_family(
             ledger=ledger,
             node=clean_node,

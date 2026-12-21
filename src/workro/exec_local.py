@@ -859,6 +859,12 @@ def accept_remote_writer(
     def _no(reason: str) -> Any:
         return _done(_accept._remote_decision(reason, base_sha=base, tip_sha=tip))
 
+    # A review-shortfall reject is final for its writer attempt: repeat it before any check can record a decision.
+    burned = _accept.remote_permanent_decision(evs, node=node, attempt=last.get("attempt"), fence=last.get("fence"), base_sha=base, tip_sha=tip)
+    if burned is not None:
+        _write_decision(burned)
+        return burned
+
     if base is None or _accept._normalize_git_sha(expected_base) != base:
         return _no("base_mismatch")
     if tip is None:

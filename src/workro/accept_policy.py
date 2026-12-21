@@ -290,6 +290,45 @@ def _accepted_review_error(ledger, events, families, *, node, repo, base, tip, d
                                    diff=diff, writer_family=writer_family)
 
 
+# A writer reject for a review shortfall is final for the attempt and fence it names.
+PERMANENT_WRITER_REJECTS = frozenset({"insufficient_high_risk_reviews", "duplicate_reviewer_family"})
+
+
+def _is_attempt_id(value):
+    return _is_strict_int(value) and value >= 1
+
+
+def _permanent_writer_reject(events, node, attempt, fence):
+    """The review-shortfall reason already recorded for this writer attempt and fence, else None.
+
+    The remote guard records the same reasons behind its ``remote_accept_`` prefix.
+    """
+    if not (_is_attempt_id(attempt) and _is_attempt_id(fence)):
+        return None
+    for event in events:
+        if (event.get("type") != "reject" or event.get("node") != node or event.get("node_type") == "review"
+                or event.get("attempt") != attempt or event.get("fence") != fence):
+            continue
+        reason = event.get("reason")
+        if isinstance(reason, str) and reason.removeprefix("remote_accept_") in PERMANENT_WRITER_REJECTS:
+            return reason.removeprefix("remote_accept_")
+    return None
+
+
+def _writer_attempt_for_tip(events, node, tip):
+    """Attempt and fence of the writer attempt whose receipt or submit records ``tip``, else (None, None).
+
+    Only the attempt that recorded this tip names it, so a later attempt never lends its ids to an older tip.
+    """
+    ids = (None, None)
+    for event in events if tip else ():
+        if (event.get("node") == node and event.get("node_type") != "review"
+                and event.get("type") in ("submit", "receipt") and _normalize_git_sha(event.get("commit")) == tip
+                and _is_attempt_id(event.get("attempt")) and _is_attempt_id(event.get("fence"))):
+            ids = (event["attempt"], event["fence"])
+    return ids
+
+
 REVIEW_STOP_LOSS = "review stop-loss elapsed (12-minute coordination budget from joined review verdicts)"
 REWORK_WRITER_EXPIRED = "rework writer expiry elapsed (persisted writer budget exhausted)"
 MAX_REVIEW_ROUNDS = 3

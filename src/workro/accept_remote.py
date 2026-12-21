@@ -469,6 +469,16 @@ def record_remote_accept_decision(
     except (LedgerError, OSError):
         return None
 
+def remote_permanent_decision(
+    events: Sequence[Mapping[str, Any]], *, node: str, attempt: Any, fence: Any, base_sha: Optional[str], tip_sha: Optional[str],
+) -> Optional[RemoteAcceptResult]:
+    """The refusal for a writer attempt and fence that already holds a review-shortfall reject, else None.
+
+    It repeats the recorded reason; the caller appends nothing for it.
+    """
+    reason = _permanent_writer_reject(events, node, attempt, fence)
+    return None if reason is None else _remote_decision(reason, base_sha=base_sha, tip_sha=tip_sha)
+
 def find_remote_accept(events: Sequence[Mapping[str, Any]], *, node: str, repo: str, base_sha: str, tip_sha: str) -> Optional[Mapping[str, Any]]:
     """Return the node's latest accept/reject/submit if it is a remote guard accept bound to (repo, base, tip)
     with exactly ``REMOTE_ACCEPT_EVENT_KEYS``, else None."""
