@@ -450,6 +450,23 @@ def _ensure_and_fetch_clean_repo(
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return clean_dir, clean_home, None, None
 
+@contextlib.contextmanager
+def _exclusive_flock(lock_path: Union[str, Path]):
+    """Hold an exclusive flock on lock_path; another holder, in this process or any other, waits."""
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+def _writer_attempt_lock_path(state_dir: Union[str, Path], node: str, attempt: Optional[int], fence: Optional[int]) -> Path:
+    """The lock file of one writer attempt in Workro's state store."""
+    base = Path(os.path.realpath(str(state_dir))) / "accept-locks"
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(json.dumps([node, attempt, fence]).encode("utf-8")).hexdigest()[:24]
+    return base / f"{key}.lock"
+
 def _verify_tip_in_clean_repo(
     clean_repo_dir: Path, tip_sha: str, *, clean_home: Optional[str], runner: Optional[RunnerFn], git_cmd: str = "git"
 ) -> Tuple[Optional[str], Optional[str]]:

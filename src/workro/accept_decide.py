@@ -11,6 +11,56 @@ from .accept_fs import *
 from .accept_scope import *
 from .accept_remote import *
 
+def _latest_writer_receipt(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    node: str,
+    repo: str,
+    graph: Optional[str],
+    attempt: Optional[int],
+    fence: Optional[int],
+) -> Optional[Mapping[str, Any]]:
+    """The newest ledger receipt of a writer node that the given graph, repo, attempt and fence do not rule out."""
+    latest_receipt: Optional[Mapping[str, Any]] = None
+    for ev in events:
+        if ev.get("type") != "receipt" or ev.get("node") != node:
+            continue
+        if graph is not None and ev.get("graph") is not None and ev.get("graph") != graph:
+            continue
+        if ev.get("repo") is not None and ev.get("repo") != repo:
+            continue
+        if attempt is not None and ev.get("attempt") is not None and ev.get("attempt") != attempt:
+            continue
+        if fence is not None and ev.get("fence") is not None and ev.get("fence") != fence:
+            continue
+        latest_receipt = ev
+    return latest_receipt
+
+def _resolved_writer_attempt(
+    ledger: Ledger, *, node: str, repo: str, graph: Optional[str], attempt: Optional[int], fence: Optional[int],
+) -> Tuple[Optional[int], Optional[int]]:
+    """The attempt and fence an accept decides for: an omitted one defaults to the trusted writer receipt's."""
+    if attempt is not None and fence is not None:
+        return attempt, fence
+    receipt = _latest_writer_receipt(ledger.read_events(), node=node, repo=repo, graph=graph, attempt=attempt, fence=fence) or {}
+    recorded = {key: receipt.get(key) if _is_strict_int(receipt.get(key)) and receipt[key] >= 1 else None for key in ("attempt", "fence")}
+    return (recorded["attempt"] if attempt is None else attempt), (recorded["fence"] if fence is None else fence)
+
+@contextlib.contextmanager
+def _writer_attempt_lock(ledger: Ledger, *, node: str, repo: str, graph: Optional[str], attempt: Optional[int], fence: Optional[int]):
+    """Hold the one exclusive lock of a writer attempt; yields its attempt and fence with defaults resolved.
+
+    The defaults are read again under the lock, so the key always names the attempt the caller then
+    decides for, and calls with and without explicit ids for one attempt wait on the same file.
+    """
+    ids = dict(node=node, repo=repo, graph=graph, attempt=attempt, fence=fence)
+    while True:
+        key = _resolved_writer_attempt(ledger, **ids)
+        with _exclusive_flock(_writer_attempt_lock_path(ledger.state_dir, node, *key)):
+            if key == _resolved_writer_attempt(ledger, **ids):
+                yield key
+                return
+
 def _resolve_trusted_writer_actual_family(
     *,
     ledger: Ledger,
@@ -51,19 +101,7 @@ def _resolve_trusted_writer_actual_family(
     if read_reason is not None or events is None:
         return None, None, read_reason or "corrupt_ledger", read_detail
 
-    latest_receipt: Optional[Mapping[str, Any]] = None
-    for ev in events:
-        if ev.get("type") != "receipt" or ev.get("node") != node:
-            continue
-        if graph is not None and ev.get("graph") is not None and ev.get("graph") != graph:
-            continue
-        if ev.get("repo") is not None and ev.get("repo") != repo:
-            continue
-        if attempt is not None and ev.get("attempt") is not None and ev.get("attempt") != attempt:
-            continue
-        if fence is not None and ev.get("fence") is not None and ev.get("fence") != fence:
-            continue
-        latest_receipt = ev
+    latest_receipt = _latest_writer_receipt(events, node=node, repo=repo, graph=graph, attempt=attempt, fence=fence)
 
     actual_from_ledger: Optional[str] = None
     model_from_ledger: Optional[str] = None
@@ -196,6 +234,16 @@ def _has_bound_accept_record(
             continue
         return True
     return False
+
+def _latest_writer_decision(events: Sequence[Mapping[str, Any]], node: str) -> Optional[Mapping[str, Any]]:
+    """The newest accept or reject recorded for a writer node; review decisions are not writer decisions."""
+    return next((ev for ev in reversed(events) if ev.get("node") == node
+                 and ev.get("type") in ("accept", "reject") and ev.get("node_type") != "review"), None)
+
+def _recorded_writer_accept(events: Sequence[Mapping[str, Any]], accept_ev: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The same accept when it is already the node's newest ledger event, so a repeated decision is kept once."""
+    newest = next((ev for ev in reversed(events) if ev.get("node") == accept_ev["node"]), None)
+    return newest if newest is not None and {**newest, "timestamp": accept_ev["timestamp"]} == accept_ev else None
 
 
 def _parse_ls_remote_heads_strict(stdout: str, branch: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -457,6 +505,7 @@ def verify_head_matches(
         )
     return True, live_head, None, None
 
+@_ledger_reads_fail_closed(OpenPRResult)
 def open_pr(
     repo_path: Union[str, Path],
     repo: str,
@@ -555,11 +604,16 @@ def open_pr(
             if check_err is not None:
                 return OpenPRResult(ok=False, reason=check_err, detail="pre-push lock check refused", branch=branch, base_branch=base_branch, tip_sha=norm_tip)
 
-        ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
-        if l_reason is not None or ledger_events is None:
-            return _fail_pr(l_reason or "corrupt_ledger", l_detail or "corrupt ledger")
-        if not _has_bound_accept_record(ledger_events, repo=norm_repo, node=clean_node, tip_sha=norm_tip, diff_sha256=norm_diff):
-            return _fail_pr("missing_accept_record", f"no verifiable accept record in ledger bound to repo={norm_repo!r}, node={clean_node!r}, tip={norm_tip}")
+        ledger_events = ledger.read_events()
+        bound = dict(repo=norm_repo, node=clean_node, tip_sha=norm_tip, diff_sha256=norm_diff)
+        unbound_detail = f"no verifiable accept record in ledger bound to repo={norm_repo!r}, node={clean_node!r}, tip={norm_tip}"
+        if not _has_bound_accept_record(ledger_events, **bound):
+            return _fail_pr("missing_accept_record", unbound_detail)
+        # The open-pr command reads the node's newest writer decision. Read the same one here: a later
+        # reject, or a later accept of another revision, leaves this revision without an accept.
+        latest = _latest_writer_decision(ledger_events, clean_node)
+        if latest is None or not _has_bound_accept_record([latest], **bound):
+            return OpenPRResult(ok=False, reason="missing_accept", detail=unbound_detail, branch=branch, base_branch=base_branch, tip_sha=norm_tip)
 
         if verify_head:
             head_ok, _live_head, head_reason, head_detail = verify_head_matches(repo_path, norm_tip, runner=runner)
@@ -774,6 +828,7 @@ def _stage_remote_reviews(ledger, events, sources, *, risk, bare, runner, timest
     return pending, None
 
 
+@_ledger_reads_fail_closed(OpenPRResult)
 def open_remote_pr(
     *,
     ledger: Ledger,

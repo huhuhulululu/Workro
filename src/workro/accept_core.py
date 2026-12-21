@@ -6,6 +6,7 @@ import contextlib
 from dataclasses import dataclass
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -486,6 +487,51 @@ def _safe_read_ledger_events(ledger: Ledger) -> Tuple[Optional[List[Dict[str, An
         return ledger.read_events(), None, None
     except (LedgerError, OSError, ValueError) as exc:
         return None, "corrupt_ledger", f"unable to read ledger: {exc}"
+
+class LedgerReadError(Exception):
+    """A ledger read failed. Neither a LedgerError nor an OSError, so no handler on the way up absorbs it."""
+
+class _StrictReadLedger(Ledger):
+    """View of a ledger whose failed reads raise LedgerReadError; everything else is the wrapped ledger."""
+
+    def __init__(self, real: Ledger) -> None:
+        self._real, self.state_dir = real, real.state_dir
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def exclusive_lock(self):
+        return self._real.exclusive_lock()
+
+    def append(self, event):
+        return self._real.append(event)
+
+    def append_many(self, events):
+        return self._real.append_many(events)
+
+    def append_terminal_receipt(self, receipt, *, release_reason=None, following=()):
+        return self._real.append_terminal_receipt(receipt, release_reason=release_reason, following=following)
+
+    def read_events(self):
+        events, _, detail = _safe_read_ledger_events(self._real)
+        if events is None:
+            raise LedgerReadError(detail)
+        return events
+
+def _ledger_reads_fail_closed(result_type):
+    """Run an entry point on a strict view of its ledger: a failed read returns corrupt_ledger and writes nothing."""
+    def decorate(entry):
+        @functools.wraps(entry)
+        def guarded(*args, **kwargs):
+            ledger = kwargs.get("ledger")
+            if isinstance(ledger, Ledger) and not isinstance(ledger, _StrictReadLedger):
+                kwargs["ledger"] = _StrictReadLedger(ledger)
+            try:
+                return entry(*args, **kwargs)
+            except LedgerReadError as exc:
+                return result_type(ok=False, reason="corrupt_ledger", detail=_redact_error_text(str(exc)))
+        return guarded
+    return decorate
 
 def _fallback_fields(minimal: Dict[str, Any], keys: Tuple[str, ...], fields: Mapping[str, Any], *, per_field: bool) -> Dict[str, Any]:
     """Grow a minimal ledger event. per_field keeps each key only when that candidate validates."""

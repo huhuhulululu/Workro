@@ -2638,6 +2638,8 @@ class TestOpenPR(AcceptTmpCase):
         self.assertFalse(res_dup.ok)
         self.assertEqual(res_dup.reason, "ls_remote_ambiguous")
 
+        # The refusal above voided the accept: this case starts from its own.
+        _seed_writer_accept(self.ledger, node="n-1")
         other_repo_view = json.dumps(_make_gh_pr_view_payload(url="https://github.com/other-org/other-repo/pull/99"))
         r_url = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, gh_view_stdout=other_repo_view)
         res_url = open_pr(
@@ -2690,6 +2692,8 @@ class TestOpenPR(AcceptTmpCase):
         self.assertFalse(res_ls.ok)
         self.assertEqual(res_ls.reason, "remote_branch_sha_mismatch")
 
+        # The refusal above voided the accept: this case starts from its own.
+        _seed_writer_accept(self.ledger, node="n-1")
         r_fail = FakeRunner(worker_dir=self.worker, gh_view_rc=1, gh_view_stdout="")
         res_fail = open_pr(
             self.worker, REPO_NAME, "feat/b1", "main", TIP_SHA, "标题", "正文", push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=r_fail, now=510.0
@@ -2757,6 +2761,8 @@ class TestOpenPR(AcceptTmpCase):
             self.assertEqual(res.reason, "protected_branch_forbidden")
         self.assertEqual(runner.calls, [])
 
+        # The refusal above voided the accept: this case starts from its own.
+        _seed_writer_accept(self.ledger, node="n-1")
         r_push = FakeRunner(worker_dir=self.worker, push_rc=1)
         res_push = open_pr(
             self.worker, REPO_NAME, "feat/b2", "main", TIP_SHA, "标题", "正文", push_url=PUSH_URL, ledger=self.ledger, node="n-1", runner=r_push, now=521.0

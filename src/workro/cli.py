@@ -1859,6 +1859,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
+        if args.command in ("accept", "open-pr"):
+            # On these gates a failed ledger read is reported as corrupt_ledger, never as another refusal.
+            ledger = delivery.accept._StrictReadLedger(ledger)
         if args.command not in ("collect", "stop"):
             remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
@@ -2253,6 +2256,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             if args.planes: payload["planes"] = plane_status.plane_counts(events)
             _emit(payload)
             return 0
+    except delivery.accept.LedgerReadError:
+        if args.command == "open-pr": return _emit_result(*delivery._refuse_pr("corrupt_ledger"))
+        return _emit_result(1, {"accepted": False, "reason": "corrupt_ledger"})
     except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
         safe_msg = delivery.accept._redact_error_text(str(exc))
         print(safe_msg, file=sys.stderr)

@@ -25,6 +25,7 @@ from .accept_remote import *
 from .accept_decide import *
 
 
+@_ledger_reads_fail_closed(AcceptResult)
 def accept_worker_result(
     *,
     ledger: Ledger,
@@ -66,9 +67,12 @@ def accept_worker_result(
     - Write nodes: NEVER trust inline verdict/reviews; read already-accepted review verdicts and
       trusted audit records solely from Workro's own store via review_nodes, compare full verdict
       and audit digests against store + ledger, verify on a pinned detached snapshot, and re-read
-      worktree HEAD under ledger lock right before appending 'accept'.
+      worktree HEAD under ledger lock right before appending 'accept'. The whole decision runs under
+      the one exclusive lock of the writer attempt, so a second accept decides from what the first left.
+    - A failed ledger read returns corrupt_ledger and writes nothing.
     """
     snapshot_roots: List[str] = []
+    attempt_lock = contextlib.ExitStack()
     try:
         del worker_report  # Never trust worker self-reports (Plan §8.2, W-13).
 
@@ -102,6 +106,15 @@ def accept_worker_result(
             return _reject_early("invalid_attempt", "attempt must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
         if fence is not None and (not _is_strict_int(fence) or fence < 1):
             return _reject_early("invalid_fence", "fence must be strict int >= 1", node=clean_node, graph=graph, repo=norm_repo)
+
+        if not readonly:
+            # Evidence is read, the decision made and the result written inside the writer attempt's lock.
+            try:
+                attempt, fence = attempt_lock.enter_context(
+                    _writer_attempt_lock(ledger, node=clean_node, repo=norm_repo, graph=graph, attempt=attempt, fence=fence)
+                )
+            except OSError as exc:
+                return AcceptResult(ok=False, reason="store_write_failed", detail=str(exc))
 
         # Gate 1: Zero-trust worktree intake via pure-Python validation + engine-owned clean repo.
         intake, wt_git, clean_repo_dir, linked_snap_dir, linked_clean_home = _inspect_worktree_impl(
@@ -377,9 +390,7 @@ def accept_worker_result(
         if snap_diff_err is not None or snap_diff_sha != intake.diff_sha256:
             return _reject("diff_hash_mismatch", "pinned snapshot diff_sha256 differs from intake diff_sha256")
 
-        ledger_events, l_reason, l_detail = _safe_read_ledger_events(ledger)
-        if l_reason is not None or ledger_events is None:
-            return _reject(l_reason or "corrupt_ledger", l_detail)
+        ledger_events = ledger.read_events()
         if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
             risk = "high"
 
@@ -558,9 +569,9 @@ def accept_worker_result(
         # Recheck the pinned tip and high-risk review proof under the append lock.
         with ledger.exclusive_lock():
             re_err, re_detail = _reverify_tip_before_ledger_write()
-            if not re_err and risk == "high":
-                events, re_err, re_detail = _safe_read_ledger_events(ledger)
-                if not re_err and events is not None:
+            if not re_err:
+                events = ledger.read_events()
+                if risk == "high":
                     re_err = _accepted_review_error(
                         ledger, events, reviewer_families, node=clean_node, repo=norm_repo, base=norm_base,
                         tip=pinned_tip, diff=snap_diff_sha, writer_family=eff_writer_family,
@@ -580,15 +591,18 @@ def accept_worker_result(
                     rev_results=tuple(review_results),
                     verify_res=verify,
                 )
-            try:
-                ledger.append(accept_ev)
-            except (LedgerError, OSError) as exc:
-                return _reject(
-                    "ledger_write_failed",
-                    str(exc),
-                    rev_results=tuple(review_results),
-                    verify_res=verify,
-                )
+            # An accept that repeats the node's newest ledger event is that decision again: keep the one record.
+            recorded = _recorded_writer_accept(events, accept_ev)
+            if recorded is None:
+                try:
+                    ledger.append(accept_ev)
+                except (LedgerError, OSError) as exc:
+                    return _reject(
+                        "ledger_write_failed",
+                        str(exc),
+                        rev_results=tuple(review_results),
+                        verify_res=verify,
+                    )
 
         return AcceptResult(
             ok=True,
@@ -596,9 +610,10 @@ def accept_worker_result(
             intake=intake,
             reviews=tuple(review_results),
             verify=verify,
-            ledger_event=accept_ev,
+            ledger_event=dict(recorded) if recorded is not None else accept_ev,
             rules_digest=eff_rules_digest,
         )
     finally:
         for root in snapshot_roots:
             shutil.rmtree(root, ignore_errors=True)
+        attempt_lock.close()

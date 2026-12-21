@@ -199,6 +199,9 @@ def _review_scheduler(ledger, events):
 
     try:
         return cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None, None
+    except LedgerReadError:
+        # A failed ledger read is no statement about the reviews: the accept and open_pr entries report it.
+        raise
     except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
         return None, "insufficient_high_risk_reviews"
 
@@ -222,6 +225,8 @@ def _recorded_high_risk(ledger, events, node):
     """
     try:
         scheduler, _ = _review_scheduler(ledger, events)
+    except LedgerReadError:
+        raise
     except Exception:
         scheduler = None
     return _writer_requires_high_risk_reviews(events, node, scheduler.nodes.get(node) if scheduler else None)
