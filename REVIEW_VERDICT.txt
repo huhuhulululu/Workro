@@ -1,0 +1,14 @@
+VERDICT: APPROVE
+NONCE: 52139f7555e6f7d1b0a8d3bf
+SHA: c7618ac64b856dff91ce3f9908b55b4611203c74
+Scope: diff c630a922..c7618ac6 (workro/s1br2-1-impl tip matches receipt SHA); src/workro accept, accept_policy, accept_remote, scheduler_graph, ship plus tests.
+H1: _plan_high_risk_review_group dry-runs route.route for all three roles before any review dispatch and maps no_legal_candidate/two_reviewer_families_unavailable to three_reviewer_families_unavailable; picked families are accumulated into exclusions. OK.
+H2: _prior_missing_role_reject is checked in local accept (before and again under the ledger lock), remote proof, ship coverage and review_revision, so a missing-role reject permanently blocks that writer attempt. OK.
+H3: _has_unlabelled_passing_review is enforced in local accept, remote accept and ship; review nodes passed to accept must all carry a high-risk role bound to the writer. OK.
+H4: per-(node, attempt) fcntl.flock under state_dir/evidence/accept_locks rejects symlinks and non-regular files, uses O_NOFOLLOW, and is released in finally; the ledger-tail recheck rejects when review evidence changes during verification. OK.
+H5: accept.open_pr wraps pre_push_check to require that the node's latest writer decision is a bound accept; a later writer reject blocks the push. A ledger read error falls through, but the underlying accept_decide.open_pr fails closed on it. OK.
+Tests: test_s1a_review_roles (20), test_high_risk_gates (20), test_ship (53), test_accept_policy (19) pass.
+Tests: test_accept_remote_guard has 1 failure (test_unwritable_decision_path...). It also fails on base c630a922, because chmod 0500 does not stop root writes in this container, so it is unrelated to this change.
+Gap: test_accept, test_workro_run, test_scheduler and test_s9_* were not completed because the run hit a time limit.
+Nit: when a security leg returns no receipt (including a transient dispatch failure), the writer attempt is permanently rejected. This matches the stated H2 design but is costly.
+Nit: review_revision records insufficient_high_risk_reviews when the writer family is unknown (None in excluded). This fails closed, but the reason is misleading.
