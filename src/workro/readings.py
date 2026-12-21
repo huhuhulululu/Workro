@@ -2034,13 +2034,17 @@ def _accounts_from_gateway_snapshot(
                 nonpositive = True
         # A missing, untimed, or stale required reading stays unknown and cannot borrow another account's clock.
         state = "unknown" if bucket["blocked"] or not req_ok else ("exhausted" if nonpositive else "enough")
+        resets = bucket["resets"]
+        if bucket["blocked"] and not bucket["meta"]["paid"]:
+            # Signed-out/unhealthy/no-window subscription rows carry no live window or reset reading.
+            windows, resets = {}, []
         if bucket.get("negative_balance"):
             # A finite negative paid balance is a known fact: the row is exhausted and never routable.
             state, windows = "exhausted", {}
         built = _make_account(
             lane=lane, account=account, state=state, family=bucket["family"], group=group,
             paid=bucket["meta"]["paid"], windows=windows,
-            reset_at=_iso_utc(min(bucket["resets"])) if bucket["resets"] else None,
+            reset_at=_iso_utc(min(resets)) if resets else None,
         )
         if state != "enough":
             built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"

@@ -1431,6 +1431,11 @@ def _lane_subscription_windows(raw, windows, spec):
 def _exhausted_empty_paid(raw, windows, required):
     return raw.get("paid") is True and raw.get("state") == "exhausted" and not required and type(windows) is dict and not windows
 
+def _unknown_empty_subscription(raw, windows, allowed_keys):
+    return (isinstance(raw, dict) and raw.get("paid") is False and raw.get("state") == "unknown"
+            and type(windows) is dict
+            and all(key in allowed_keys and value is None for key, value in windows.items()))
+
 def _remaining_window(account, routing=None, readings_map=None):
     """Allow-list gate: every required window must be valid finite non-negative; optional windows may be None or valid; unknown keys rejected."""
     windows = account.get("windows")
@@ -1522,7 +1527,12 @@ def _schema_view(raw, routing, readings_map):
     if not isinstance(raw, dict) or raw.get("paid") is not False or not isinstance(raw.get("windows"), dict):
         return raw
     global_spec = _window_spec_for_account({"paid": False}, routing)
-    lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map) if global_spec else None
+    if not global_spec:
+        return raw
+    sub_allowed = {_window_storage_key(key) for key in global_spec[0] + global_spec[1]}
+    if _unknown_empty_subscription(raw, raw["windows"], sub_allowed):
+        return dict(raw, windows={})
+    lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map)
     if lane_spec is None:
         return raw
     kept = {key: value for key, value in raw["windows"].items() if value is not None or key not in lane_spec[1]}
@@ -1549,6 +1559,7 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
         return None
     account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
                      if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
+    sub_allowed = {_window_storage_key(key) for key in specs[False][0] + specs[False][1]}
     readings = []
     for raw in raw_list:
         windows = raw.get("windows") if isinstance(raw, dict) else None
@@ -1560,7 +1571,9 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
                 or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
                 or raw.get("state") not in ("enough", "exhausted", "unknown")):
             return None
-        if lane_spec is not None:
+        if _unknown_empty_subscription(raw, windows, sub_allowed):
+            kept = {}
+        elif lane_spec is not None:
             kept = _lane_subscription_windows(raw, windows, lane_spec)
             if kept is None:
                 return None
@@ -1573,8 +1586,12 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
             return None
         else:
             kept = windows
-        eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
-        if not kept and eff_state != "exhausted":
+        reset_stale = now_dt is not None and _reading_reset_stale(raw, now_dt)
+        eff_state = "unknown" if reset_stale else raw["state"]
+        if not kept and not (
+            (raw["paid"] is True and eff_state == "exhausted")
+            or (raw["paid"] is False and eff_state == "unknown" and not reset_stale)
+        ):
             return None
         readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
                                        raw["paid"], eff_state, tuple(sorted(kept.items()))))
@@ -1663,7 +1680,11 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
     if any( _norm_str(item.lane) is None or _norm_str(item.account) is None
         or _norm_str(item.group) is None or not _valid_family(item.family)
         or not _is_exact_bool(item.paid) or item.state not in ("enough", "exhausted", "unknown")
-        or type(item.windows) is not tuple or (not item.windows and not _exhausted_empty_reading(item, windows_spec))
+        or type(item.windows) is not tuple or (
+            not item.windows
+            and not _exhausted_empty_reading(item, windows_spec)
+            and not _unknown_empty_subscription_reading(item)
+        )
         or any(type(window) is not tuple or len(window) != 2
                or _norm_str(window[0]) is None or not _is_nonneg_finite_number(window[1]) for window in item.windows)
         for item in (account,) + accounts ):
@@ -1702,12 +1723,16 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
         return False
     subscriptions = [item for item in accounts if item.group == account.group and item.paid is False]
     return (set(members) == {item.account for item in subscriptions}
-            and all(item.state == "exhausted" for item in subscriptions))
+            and all(item.state == "exhausted" or _unknown_empty_subscription_reading(item)
+                    for item in subscriptions))
 
 def _exhausted_empty_reading(item, windows_spec):
     spec = windows_spec[True] if type(windows_spec) is tuple and len(windows_spec) == 2 else None
     return (item.paid is True and item.state == "exhausted" and type(spec) is tuple and len(spec) == 2
             and spec[0] == ())
+
+def _unknown_empty_subscription_reading(item):
+    return item.paid is False and item.state == "unknown" and item.windows == ()
 
 def may_egress(node, policy, stages):
     if type(node) is not NodeEgressFacts or type(policy) is not RepoPolicy or type(stages) is not StageRegister:
