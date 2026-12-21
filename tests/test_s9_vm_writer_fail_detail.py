@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stderr, redirect_stdout
+import dataclasses
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -11,10 +15,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tests.test_keyless_entry import SHIM_PATH
+from tests import test_s9_vm_writer_e2e
+from tests.test_keyless_entry import SHIM_PATH, _db_query, _read_provider_calls
 from tests.test_s9_vm_writer_shared import HANDLE, NOW, VM, VMWriterSharedTestBase
 from tests.test_vm_adapter import _synthetic_writer_value
-from workro import ledger as _ledger, remote_dispatch, vm_adapter
+from workro import ledger as _ledger, remote_dispatch, vm_adapter, vm_keyscan
 
 
 def _load_keyless_entry():
@@ -35,12 +40,14 @@ def _clean_report(**overrides):
     return report
 
 
-def _synthetic_sk_token() -> str:
-    return "sk" + "-" + "".join(chr(97 + (i * 5) % 26) for i in range(28))
-
-
-def _synthetic_gh_token() -> str:
-    return "gh" + "p_" + "".join(chr(97 + (i * 3) % 26) for i in range(28))
+def _build_split_key_and_long_stderr(key_bytes: bytes):
+    key_text = key_bytes.decode("ascii")
+    chunks = [key_text[i:i + 16] for i in range(0, len(key_text), 16)]
+    split_key = "\x1b[0m".join(chunks)
+    long_line = "a." * 65536
+    assert len(long_line) == 131072
+    stderr = f"{long_line}\n{split_key}\n"
+    return chunks, split_key, long_line, stderr
 
 
 class VMWriterFailDetailUnitTests(unittest.TestCase):
@@ -85,10 +92,10 @@ class VMWriterFailDetailUnitTests(unittest.TestCase):
         }
         self.assertEqual(_ledger.validate_event(event), event)
         scrubbed = remote_dispatch._vm_provider_text(reason)
-        self.assertTrue(scrubbed)
+        self.assertEqual(scrubbed, reason)
         _ledger._validate_scalar("reason", scrubbed, "str", None)
 
-    def test_exit_1_with_python_traceback_keeps_error_line(self) -> None:
+    def test_exit_1_with_python_traceback_yields_exact_prefix_without_stderr(self) -> None:
         tb = (
             "Traceback (most recent call last):\n"
             '  File "/tmp/work/runner.py", line 12, in <module>\n'
@@ -97,60 +104,34 @@ class VMWriterFailDetailUnitTests(unittest.TestCase):
         )
         tree, reason = self._scan({"status": "exited", "exit_code": 1, "stderr": tb})
         self.assertIsNone(tree)
-        self.assertTrue(reason.startswith("vm_writer_failed:exit=1 stderr: "), reason)
-        self.assertIn("ModuleNotFoundError: No module named 'workro'", reason)
-        self.assertNotIn("/tmp/work/runner.py", reason)
+        self.assertEqual(reason, "vm_writer_failed:exit=1")
+        self.assertNotIn("Traceback", reason)
+        self.assertNotIn("ModuleNotFoundError", reason)
+        self.assertNotIn("stderr", reason)
         self._assert_valid_ledger_reason(reason)
 
-    def test_exit_without_stderr_omits_stderr_section(self) -> None:
+    def test_exit_code_formatting_handles_int_none_and_non_int(self) -> None:
         for label, stderr_val in (("empty", ""), ("none", None), ("spaces", "  \n\t  ")):
             with self.subTest(case=label):
                 tree, reason = self._scan({"status": "exited", "exit_code": 7, "stderr": stderr_val})
                 self.assertIsNone(tree)
                 self.assertEqual(reason, "vm_writer_failed:exit=7")
                 self._assert_valid_ledger_reason(reason)
-        # Non-int bool exit_code is treated as none, never "True".
-        tree, reason = self._scan({"status": "exited", "exit_code": True, "stderr": ""})
-        self.assertIsNone(tree)
-        self.assertEqual(reason, "vm_writer_failed:exit=none")
-        self._assert_valid_ledger_reason(reason)
-
-    def test_key_shaped_tokens_never_appear_in_reason(self) -> None:
-        writer_key_text = bytes(self.key).decode("ascii")
-        writer_key_b64 = base64.b64encode(bytes(self.key)).decode("ascii")
-        sk_tok = _synthetic_sk_token()
-        gh_tok = _synthetic_gh_token()
-        bearer_tok = "Bearer " + "".join(chr(65 + (i * 11) % 26) for i in range(28))
-
-        # Case 1: actual writer key (raw or base64 variant) in stderr -> existing key-hit path triggers.
-        for label, secret_text in (("raw_writer_key", writer_key_text), ("b64_writer_key", writer_key_b64)):
-            with self.subTest(hit=label):
-                tree, reason = self._scan({"status": "exited", "exit_code": 1, "stderr": f"boom {secret_text}\n"})
+        # Non-int bool exit_code or missing exit_code is formatted as none.
+        for label, ec_kwargs in (
+            ("bool_true", {"status": "exited", "exit_code": True}),
+            ("bool_false", {"status": "killed", "exit_code": False}),
+            ("none", {"status": "exited", "exit_code": None}),
+            ("omitted", {"status": "exited"}),
+        ):
+            with self.subTest(exit_code=label):
+                result = {"stderr": "failure line\n", **ec_kwargs}
+                tree, reason = self._scan(result)
                 self.assertIsNone(tree)
-                self.assertEqual(reason, "vm_writer_key_hit_rotate_key")
-                self.assertNotIn(secret_text, reason)
-
-        # Case 2: synthetic key-shaped tokens (standalone) -> redacted to detail_redacted.
-        for label, token in (("sk", sk_tok), ("gh", gh_tok), ("bearer", bearer_tok)):
-            with self.subTest(token=label):
-                tree, reason = self._scan({"status": "exited", "exit_code": 1, "stderr": token + "\n"})
-                self.assertIsNone(tree)
-                self.assertNotIn(token, reason)
-                self.assertEqual(reason, "vm_writer_failed:exit=1 stderr: detail_redacted")
+                self.assertEqual(reason, "vm_writer_failed:exit=none")
                 self._assert_valid_ledger_reason(reason)
 
-        # Case 3: synthetic key-shaped token mixed with error text -> token never appears.
-        tree, reason = self._scan({
-            "status": "exited",
-            "exit_code": 1,
-            "stderr": f"AuthError: rejected {sk_tok}\n",
-        })
-        self.assertIsNone(tree)
-        self.assertNotIn(sk_tok, reason)
-        self.assertTrue(reason.startswith("vm_writer_failed:exit=1 stderr: "), reason)
-        self._assert_valid_ledger_reason(reason)
-
-    def test_run_flags_show_in_reason_when_set(self) -> None:
+    def test_run_flags_show_in_reason_when_set_in_order(self) -> None:
         cases = (
             ("timed_out", {"status": "timeout", "exit_code": None, "timed_out": True}, "vm_writer_failed:exit=none,timed_out"),
             ("oom_killed", {"status": "killed", "exit_code": None, "oom_killed": True}, "vm_writer_failed:exit=none,oom_killed"),
@@ -162,7 +143,7 @@ class VMWriterFailDetailUnitTests(unittest.TestCase):
             ("invalid_utf8", {"status": "exited", "exit_code": 0, "invalid_utf8": True}, "vm_writer_failed:exit=0,invalid_utf8"),
             ("ambiguous", {"status": "exited", "exit_code": 0, "ambiguous": True}, "vm_writer_failed:exit=0,ambiguous"),
             (
-                "multi_flags",
+                "multi_flags_with_stderr",
                 {
                     "status": "killed",
                     "exit_code": None,
@@ -172,7 +153,23 @@ class VMWriterFailDetailUnitTests(unittest.TestCase):
                     "signal": 9,
                     "stderr": "RuntimeError: killed\n",
                 },
-                "vm_writer_failed:exit=none,timed_out,truncated,oom_killed,signal stderr: RuntimeError: killed",
+                "vm_writer_failed:exit=none,timed_out,truncated,oom_killed,signal",
+            ),
+            (
+                "all_flags_exact_order",
+                {
+                    "status": "killed",
+                    "timed_out": True,
+                    "truncated": True,
+                    "oom_killed": True,
+                    "signal": 9,
+                    "egress_denied": True,
+                    "error": "secret-like provider detail",
+                    "invalid_utf8": True,
+                    "ambiguous": True,
+                    "stderr": "ignored stderr text\n",
+                },
+                "vm_writer_failed:exit=none,timed_out,truncated,oom_killed,signal,egress_denied,error,invalid_utf8,ambiguous",
             ),
         )
         for label, result, expected in cases:
@@ -180,49 +177,58 @@ class VMWriterFailDetailUnitTests(unittest.TestCase):
                 tree, reason = self._scan(result)
                 self.assertIsNone(tree)
                 self.assertEqual(reason, expected)
+                if result.get("exit_code") is None:
+                    self.assertTrue(reason.startswith("vm_writer_failed:exit=none"))
                 self._assert_valid_ledger_reason(reason)
 
-    def test_tail_capped_at_500_chars_plus_prefix_and_passes_ledger_validation(self) -> None:
-        long_line = " ".join(f"frame{i:03d}" for i in range(200))
-        self.assertGreater(len(long_line), 1000)
-        tree, reason = self._scan({"status": "exited", "exit_code": 2, "stderr": long_line + "\n"})
-        self.assertIsNone(tree)
-        fixed_prefix = "vm_writer_failed:exit=2 stderr: "
-        self.assertTrue(reason.startswith(fixed_prefix), reason)
-        tail = reason[len(fixed_prefix):]
-        self.assertGreater(len(tail), 0)
-        self.assertLessEqual(len(tail), 500)
-        self.assertLessEqual(len(reason), len(fixed_prefix) + 500)
-        self._assert_valid_ledger_reason(reason)
+    def test_split_synthetic_key_and_long_stderr_line_yields_exact_prefix_without_key_chunks(self) -> None:
+        key_bytes = bytes(self.key)
+        chunks, split_key, long_line, bad_stderr = _build_split_key_and_long_stderr(key_bytes)
+        self.assertEqual(len(chunks), 3)
+        self.assertTrue(all(len(chunk) == 16 for chunk in chunks))
+        self.assertEqual(len(long_line), 131072)
 
-        # Multi-line stderr: tail keeps the last lines within 500 characters.
-        many_lines = "\n".join(f"step line {i:03d} detail text" for i in range(60))
-        tree2, reason2 = self._scan({"status": "exited", "exit_code": 3, "stderr": many_lines + "\n"})
-        self.assertIsNone(tree2)
-        fixed_prefix2 = "vm_writer_failed:exit=3 stderr: "
-        self.assertTrue(reason2.startswith(fixed_prefix2), reason2)
-        tail2 = reason2[len(fixed_prefix2):]
-        self.assertLessEqual(len(tail2), 500)
-        self.assertIn("step line 059 detail text", tail2)
-        self._assert_valid_ledger_reason(reason2)
+        # Confirm the split synthetic key passes the raw matcher (reproducing finding (a)),
+        # so the failure branch itself must never copy or scrub stderr into the reason.
+        matcher = vm_keyscan._KeyMatcher(bytearray(key_bytes))
+        try:
+            self.assertFalse(matcher.matches(split_key.encode("utf-8")))
+            self.assertFalse(matcher.matches(bad_stderr.encode("utf-8")))
+        finally:
+            matcher.close()
 
-    def test_unvalidatable_or_empty_redacted_tail_falls_back_to_detail_redacted(self) -> None:
-        sk_tok = _synthetic_sk_token()
-        for label, fake_tail in (
-            ("empty", ""),
-            ("redacted_only", "[redacted]; [redacted]"),
-            ("newline_invalid_ledger", "line1\nline2"),
-            ("secret_invalid_ledger", f"leak {sk_tok}"),
-            ("bidi_format_char", "bad\u202etext"),
+        for label, result, expected in (
+            ("exit_only", {"status": "exited", "exit_code": 1, "stderr": bad_stderr}, "vm_writer_failed:exit=1"),
+            (
+                "exit_with_flags",
+                {"status": "exited", "exit_code": 1, "truncated": True, "stderr": bad_stderr},
+                "vm_writer_failed:exit=1,truncated",
+            ),
         ):
             with self.subTest(case=label):
-                with patch.object(remote_dispatch, "_scrub_stderr_tail", return_value=fake_tail):
-                    tree, reason = self._scan({"status": "exited", "exit_code": 1, "stderr": "non-empty"})
+                started = time.monotonic()
+                tree, reason = self._scan(result)
+                elapsed = time.monotonic() - started
                 self.assertIsNone(tree)
-                self.assertEqual(reason, "vm_writer_failed:exit=1 stderr: detail_redacted")
+                self.assertEqual(reason, expected)
+                self.assertLess(elapsed, 2.0, f"scan unexpectedly slow: {elapsed:.2f}s")
+                self.assertNotIn(key_bytes.decode("ascii"), reason)
+                for chunk in chunks:
+                    self.assertNotIn(chunk, reason)
                 self._assert_valid_ledger_reason(reason)
 
-    def test_other_scan_writer_return_branches_unchanged(self) -> None:
+    def test_stderr_key_hit_and_other_scan_writer_return_branches_unchanged(self) -> None:
+        writer_key_text = bytes(self.key).decode("ascii")
+        writer_key_b64 = base64.b64encode(bytes(self.key)).decode("ascii")
+
+        # Raw or base64 writer key in stderr still triggers vm_writer_key_hit_rotate_key.
+        for label, secret_text in (("raw_writer_key", writer_key_text), ("b64_writer_key", writer_key_b64)):
+            with self.subTest(hit=label):
+                tree, reason = self._scan({"status": "exited", "exit_code": 1, "stderr": f"boom {secret_text}\n"})
+                self.assertIsNone(tree)
+                self.assertEqual(reason, "vm_writer_key_hit_rotate_key")
+                self.assertNotIn(secret_text, reason)
+
         # Short key -> vm_writer_scan_unconfirmed
         tree, reason = self._scan({"status": "exited", "exit_code": 1, "stderr": "err"}, key=bytearray(b"short"))
         self.assertIsNone(tree)
@@ -237,10 +243,9 @@ class VMWriterFailDetailUnitTests(unittest.TestCase):
         self.assertEqual(reason, "vm_writer_key_hit_rotate_key")
 
         # key in output_b64 -> vm_writer_key_hit_rotate_key
-        encoded_key = base64.b64encode(bytes(self.key)).decode("ascii")
         tree, reason = self._scan(
             {"status": "exited", "exit_code": 1, "stderr": "err"},
-            report=_clean_report(output_b64=[encoded_key, ""]),
+            report=_clean_report(output_b64=[writer_key_b64, ""]),
         )
         self.assertIsNone(tree)
         self.assertEqual(reason, "vm_writer_key_hit_rotate_key")
@@ -265,7 +270,7 @@ class VMWriterFailDetailOutcomeTests(VMWriterSharedTestBase):
         self.stage = self.root / "stage"
         self.stage.mkdir(mode=0o700)
 
-    def test_record_vm_writer_outcome_receipt_carries_fail_detail_reason(self) -> None:
+    def test_record_vm_writer_outcome_receipt_carries_only_prefix(self) -> None:
         key = bytearray(_synthetic_writer_value())
         tb = (
             "Traceback (most recent call last):\n"
@@ -281,7 +286,7 @@ class VMWriterFailDetailOutcomeTests(VMWriterSharedTestBase):
             time.monotonic() + 30.0,
         )
         self.assertIsNone(tree)
-        self.assertTrue(scan_reason.startswith("vm_writer_failed:exit=1,truncated stderr: "), scan_reason)
+        self.assertEqual(scan_reason, "vm_writer_failed:exit=1,truncated")
 
         ledger = self.new_ledger()
         disp = self.record(VM)
@@ -320,59 +325,69 @@ class VMWriterFailDetailOutcomeTests(VMWriterSharedTestBase):
         for ev in events:
             self.assertEqual(_ledger.validate_event(ev), ev)
         receipt = next(ev for ev in events if ev["type"] == "receipt")
-        self.assertIn("vm_writer_failed:exit=1,truncated", receipt["reason"])
-        self.assertIn("ModuleNotFoundError: No module named 'workro'", receipt["reason"])
+        self.assertEqual(receipt["reason"], "vm_writer_failed: vm_writer_failed:exit=1,truncated")
+        self.assertNotIn("ModuleNotFoundError", receipt["reason"])
+        self.assertNotIn("Traceback", receipt["reason"])
 
-    def test_record_vm_writer_outcome_receipt_carries_redacted_detail_without_token(self) -> None:
-        key = bytearray(_synthetic_writer_value())
-        sk_tok = _synthetic_sk_token()
-        tree, scan_reason = self.ke._scan_writer_return(
-            str(self.stage),
-            {"status": "killed", "exit_code": None, "oom_killed": True, "signal": 9, "stderr": sk_tok + "\n"},
-            _clean_report(),
-            key,
-            time.monotonic() + 30.0,
-        )
-        self.assertIsNone(tree)
-        self.assertEqual(scan_reason, "vm_writer_failed:exit=none,oom_killed,signal stderr: detail_redacted")
 
-        ledger = self.new_ledger()
-        disp = self.record(VM)
-        vm_task_id = "task-1-a1-f1"
-        lease = remote_dispatch._VMWriterRunLease(
-            config_dir=self.config_dir,
-            env=dict(os.environ, PROVIDER_REPO=str(self.repo_dir)),
-            env_allowlist=vm_adapter.KEYLESS_ENV_ALLOWLIST,
-        )
-        lease.last_acquire = vm_adapter.LeaseResult("leased", handle=HANDLE)
-        lease.last_release = vm_adapter.LeaseResult("released", handle=HANDLE)
-        res = vm_adapter.VMWriterResult(
-            status="failed",
-            reason=scan_reason,
-            vm_task_id=vm_task_id,
-            released=True,
-        )
-        out = remote_dispatch._record_vm_writer_outcome(
-            res,
-            lease=lease,
-            dispatch=disp,
-            sub=disp,
-            submitted=True,
-            ledger_error=None,
-            ledger=ledger,
-            placement=VM,
-            ts=NOW,
-            vm_task_id=vm_task_id,
-            branch_out="workro/task-1",
-            spec_file=str(self.root / "spec.md"),
-        )
-        self.assertEqual(out.status, "failed")
+class VMWriterFailDetailEndToEndTests(unittest.TestCase):
+    def test_e2e_split_key_and_long_stderr_deletes_vm_clears_claim_and_emits_prefix_only(self) -> None:
+        harness = test_s9_vm_writer_e2e.VMWriterEndToEndTests()
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        self.addCleanup(harness.tearDown)
+
+        key_bytes = _synthetic_writer_value()
+        chunks, _, _, bad_stderr = _build_split_key_and_long_stderr(key_bytes)
+        harness.scenario_doc["exec_json"]["after_action_override"] = {
+            "after_action": "job-wait",
+            "rc": 0,
+            "doc": {
+                "status": "exited",
+                "exit_code": 1,
+                "stdout": json.dumps(_clean_report()),
+                "stderr": bad_stderr,
+                "duration_ms": 10,
+            },
+        }
+        (harness.bin / "case").write_text("clean", encoding="utf-8")
+        harness.provider_cfg.write_text(json.dumps(harness.scenario_doc), encoding="utf-8")
+
+        out, err = io.StringIO(), io.StringIO()
+        ledger = harness.new_ledger()
+        harness.ledger = ledger
+        rec = dataclasses.replace(harness.record(VM), owned_files=("src/app.py", "link", "src/link"))
+        with patch.dict(os.environ, harness.env), patch.object(tempfile, "tempdir", str(harness.scratch)), \
+                redirect_stdout(out), redirect_stderr(err):
+            result = harness.run_lane(
+                VM,
+                rec,
+                ledger,
+                handover=harness.handover(acceptance=["test -f src/app.py", 'test -z "$ANTHROPIC_API_KEY"']),
+                timeout_s=6,
+            )
+
+        self.assertEqual((result.status, result.reason), ("failed", "vm_writer_failed"), result)
         events = ledger.read_events()
         for ev in events:
             self.assertEqual(_ledger.validate_event(ev), ev)
         receipt = next(ev for ev in events if ev["type"] == "receipt")
-        self.assertIn("vm_writer_failed:exit=none,oom_killed,signal stderr: detail_redacted", receipt["reason"])
-        self.assertNotIn(sk_tok, receipt["reason"])
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["reason"], "vm_writer_failed: vm_writer_failed:exit=1")
+
+        # Item 5: failed receipt contains no key chunk anywhere.
+        receipt_serialized = json.dumps(receipt, sort_keys=True)
+        self.assertNotIn(key_bytes.decode("ascii"), receipt_serialized)
+        for chunk in chunks:
+            self.assertNotIn(chunk, receipt_serialized)
+
+        rows = _read_provider_calls(harness.provider_state)
+        actions = [row["argv"][1] for row in rows if len(row["argv"]) > 1]
+        self.assertIn("job-wait", actions)
+        self.assertEqual(actions[-1], "delete", actions)
+        self.assertEqual(_db_query(harness.root / "vm", "SELECT * FROM run_claim"), [])
+        self.assertEqual(_db_query(harness.root / "vm", "SELECT * FROM slot"), [])
+        harness._assert_no_push()
 
 
 if __name__ == "__main__":
