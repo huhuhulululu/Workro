@@ -76,14 +76,13 @@ def accept_worker_result(
             return AcceptResult(ok=False, reason="invalid_ledger", detail="ledger must be a workro.ledger.Ledger instance")
 
         # A review-shortfall reject is final for its writer attempt and fence, so its record is read before any
-        # check that can record a decision. A failed read changes nothing up to this flow's own first read,
-        # which then fails closed without a decision.
+        # check that can record a decision. Only a recorded reject burns an attempt: a failed read here is
+        # corrupt_ledger like every other read of this flow, with no decision and no further check.
         prior_events: Optional[List[Dict[str, Any]]] = None
         if not readonly:
             if not isinstance(ledger, _LocalDecisionLedger):
                 ledger = _LocalDecisionLedger(ledger)
-            with contextlib.suppress(_LedgerReadError):
-                prior_events = ledger.read_events()
+            prior_events = ledger.read_events()
 
         def _already_refused(writer_node: Any, writer_attempt: Any, writer_fence: Any) -> Optional[AcceptResult]:
             if prior_events is None or not _is_nonempty_str(writer_node):
@@ -138,10 +137,15 @@ def accept_worker_result(
             snapshot_roots=snapshot_roots,
         )
 
-        # Omitted ids come only from the attempt that recorded the tip under acceptance.
+        # Omitted ids come only from the attempt that recorded the tip under acceptance. Intake reports no tip
+        # when the worktree scan or the linked snapshot fails, so the lookup falls back to the tip intake pins:
+        # the recorded tip of a linked worktree, else the worktree git head.
         writer_attempt, writer_fence = attempt, fence
         if prior_events is not None and (attempt is None or fence is None):
-            tip_attempt, tip_fence = _writer_attempt_for_tip(prior_events, clean_node, intake.tip_sha)
+            accepted_tip = intake.tip_sha
+            if accepted_tip is None and wt_git is not None:
+                accepted_tip = (_normalize_git_sha(expected_tip) if wt_git.is_linked else None) or wt_git.head_sha
+            tip_attempt, tip_fence = _writer_attempt_for_tip(prior_events, clean_node, accepted_tip)
             if attempt in (None, tip_attempt) and fence in (None, tip_fence):
                 writer_attempt, writer_fence = tip_attempt, tip_fence
             refused = _already_refused(clean_node, writer_attempt, writer_fence)

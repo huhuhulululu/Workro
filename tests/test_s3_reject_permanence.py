@@ -1,11 +1,12 @@
 """A review-shortfall reject is final for the writer attempt and fence it names.
 
 Every case runs against real on-disk ledgers and real git repositories with synthetic data. Only the
-Orca worker start, the reviewer audit entry and the GitHub CLI are faked.
+Orca worker start, the reviewer audit entry, the GitHub CLI and one failing snapshot clone are faked.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,15 @@ SHORTFALL = "insufficient_high_risk_reviews"
 SECOND_DISPATCH = "ctx_synth_0002"
 # Ledger reads the base makes for the first remote decision of the two-review fixture.
 BASE_FIRST_REMOTE_DECISION_READS = 6
+# Untracked entries the worktree scan refuses, with the refusal intake reports without a tip.
+SCAN_FAILURES = (("unreadable directory", "worktree_unreadable"), ("symlink", "symlink_rejected"))
+
+
+def _failing_snapshot_clone(argv, *, cwd=None, env=None, timeout=None):
+    """Run every command for real, except that the clone of the pinned snapshot fails."""
+    if "--no-checkout" in argv:
+        return accept.CommandResult(128, "", "synthetic clone failure")
+    return accept.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
 
 
 class _ReadBudget(Ledger):
@@ -54,13 +64,31 @@ class _WriterAttemptCase(_ReviewedWriterCase):
                 for e in Ledger(self.state).read_events()
                 if e.get("node") == "impl-1" and e["type"] in ("accept", "reject") and e.get("node_type") != "review"]
 
-    def api_accept(self, *, ledger=None, worker=None, reviews=None, **ids):
+    def api_accept(self, *, ledger=None, worker=None, reviews=None, **extra):
         """The public entry; attempt and fence are omitted unless a test passes them."""
         return accept.accept_worker_result(
             ledger=ledger or Ledger(self.state), worker_path=worker or self.writer, repo=self.REPO,
             base_sha=self.base_sha, node="impl-1", risk="high", owned_files=["src/app.py"],
             review_nodes=self.reviews if reviews is None else reviews,
-            repo_policy=dict(repo=self.REPO, verify_commands=[_py("pass")]), **ids)
+            repo_policy=dict(repo=self.REPO, verify_commands=[_py("pass")]), **extra)
+
+    @contextlib.contextmanager
+    def unscannable(self, kind):
+        """An untracked entry of one SCAN_FAILURES kind in the writer worktree, removed on exit."""
+        entry = self.writer / "untracked"
+        if kind == "symlink":
+            entry.symlink_to("missing")
+        else:
+            entry.mkdir()
+            entry.chmod(0)
+        try:
+            yield
+        finally:
+            if kind == "symlink":
+                entry.unlink()
+            else:
+                entry.chmod(0o700)
+                entry.rmdir()
 
     def burn_first_attempt(self):
         """Both blind reviews pass and security is missing: the CLI accept records the shortfall reject."""
@@ -218,16 +246,107 @@ class LocalPermanenceTests(_WriterAttemptCase):
             self.assertEqual((result.ok, result.reason, result.ledger_event), (False, SHORTFALL, None))
         self.assertEqual(self.ledger_bytes(), before)
 
-    def test_unburned_attempt_keeps_its_worktree_refusal_when_the_added_read_fails(self):
+    def test_unburned_attempt_keeps_its_worktree_refusal(self):
         self.add_review("blind_primary")
         self.add_review("blind_secondary")
-        (self.writer / "untracked.txt").write_text("scratch\n", encoding="utf-8")
-        for ledger in (Ledger(self.state), _FailOneRead(self.state, 1)):
-            with self.subTest(ledger=type(ledger).__name__):
+        scratch = self.writer / "untracked.txt"
+        scratch.write_text("scratch\n", encoding="utf-8")
+        result = self.api_accept(attempt=1, fence=1)
+        self.assertEqual((result.ok, result.reason, result.event_type), (False, "dirty_worktree", "reject"))
+        self.assertEqual(self.decisions(), [("reject", "dirty_worktree", 1, 1, self.tip)])
+        scratch.unlink()
+        for kind, reason in SCAN_FAILURES:
+            with self.subTest(entry=kind), self.unscannable(kind):
                 before = self.decisions()
-                result = self.api_accept(ledger=ledger, attempt=1, fence=1)
-                self.assertEqual((result.ok, result.reason, result.event_type), (False, "dirty_worktree", "reject"))
-                self.assertEqual(self.decisions(), [*before, ("reject", "dirty_worktree", 1, 1, self.tip)])
+                result = self.api_accept()
+                self.assertEqual((result.ok, result.reason, result.event_type), (False, reason, "reject"))
+                # As on the base, the row for a failed scan carries neither ids nor a tip.
+                self.assertEqual(self.decisions(), [*before, ("reject", reason, None, None, None)])
+
+    def test_x1_failed_permanence_read_is_corrupt_ledger_and_burns_nothing(self):
+        # Attempt 1 holds a recorded shortfall reject; attempt 2 holds all three roles and no reject.
+        self.burn_first_attempt()
+        self.add_review("security")
+        burned = dict(worker=self.writer, reviews=list(self.reviews), attempt=1, fence=1)
+        worktree, runner, _ = self.start_second_attempt()
+        fresh = dict(worker=worktree, reviews=self.finish_second_attempt(worktree), attempt=2, fence=2)
+        decided = self.decisions()
+        before = self.ledger_bytes()
+        for name, call in (("burned", burned), ("fresh", fresh)):
+            scratch = call["worker"] / "untracked.txt"
+            # With the untracked file a check that records a decision comes before every other ledger read.
+            for untracked in (False, True):
+                with self.subTest(attempt=name, untracked=untracked):
+                    if untracked:
+                        scratch.write_text("scratch\n", encoding="utf-8")
+                    ledger = _FailOneRead(self.state, 1)
+                    result = self.api_accept(ledger=ledger, **call)
+                    self.assertEqual((result.ok, result.reason, result.event_type, result.ledger_event),
+                                     (False, "corrupt_ledger", None, None))
+                    self.assertEqual(ledger.reads, 1)
+                    self.assertEqual(self.ledger_bytes(), before)
+            scratch.unlink()
+        # With the error gone only a recorded reject refuses.
+        again = self.api_accept(**burned)
+        self.assertEqual((again.ok, again.reason, again.event_type, again.ledger_event), (False, SHORTFALL, None, None))
+        self.assertEqual(self.ledger_bytes(), before)
+        code, row = self.accept_cli(runner, fresh["reviews"])
+        self.assertEqual((code, row["accepted"], row["reason"]), (0, True, None), row)
+        self.assertEqual(self.decisions(), [*decided, ("accept", None, 2, 2, self.tip)])
+
+    def test_g1_default_ids_find_the_burned_attempt_when_the_worktree_scan_fails(self):
+        self.burn_first_attempt()
+        self.add_review("security")
+        before = self.ledger_bytes()
+        for kind, reason in SCAN_FAILURES:
+            with self.subTest(entry=kind), self.unscannable(kind):
+                intake = accept.inspect_worktree(self.writer, self.base_sha, ["src/app.py"], state_dir=self.state)
+                self.assertEqual((intake.ok, intake.reason, intake.tip_sha), (False, reason, None))
+                result = self.api_accept()
+                self.assertEqual((result.ok, result.reason, result.event_type, result.ledger_event),
+                                 (False, SHORTFALL, None, None))
+                self.assertEqual(self.ledger_bytes(), before)
+
+
+class LinkedWorktreePermanenceTests(_WriterAttemptCase):
+    """The writer works in a linked worktree of the registered repo; its snapshot clone fails."""
+
+    def make_runner(self, **kwargs):
+        return super().make_runner(use_git_worktree=True, **kwargs)
+
+    def linked_args(self):
+        """What a linked worktree needs at the public entry, with the failing snapshot clone."""
+        return dict(main_repo_path=self.repo_dir, expected_worktree_path=self.writer, expected_tip=self.tip,
+                    runner=_failing_snapshot_clone)
+
+    def assert_snapshot_fails_without_a_tip(self):
+        self.assertTrue((self.writer / ".git").is_file())
+        intake = accept.inspect_worktree(self.writer, self.base_sha, ["src/app.py"], state_dir=self.state,
+                                         **self.linked_args())
+        self.assertEqual((intake.ok, intake.reason, intake.tip_sha), (False, "checkout_failed", None))
+
+    def test_g1_default_ids_find_the_burned_attempt_when_the_linked_snapshot_fails(self):
+        self.burn_first_attempt()
+        self.add_review("security")
+        before = self.ledger_bytes()
+        for head_moved in (False, True):
+            with self.subTest(head_moved=head_moved):
+                if head_moved:
+                    # Intake pins the recorded tip of a linked worktree, whatever its head is by now.
+                    self.assertNotEqual(self.commit_writer(self.writer, "def answer():\n    return 43\n"), self.tip)
+                self.assert_snapshot_fails_without_a_tip()
+                result = self.api_accept(**self.linked_args())
+                self.assertEqual((result.ok, result.reason, result.event_type, result.ledger_event),
+                                 (False, SHORTFALL, None, None))
+                self.assertEqual(self.ledger_bytes(), before)
+
+    def test_unburned_linked_attempt_keeps_its_snapshot_refusal(self):
+        self.add_review("blind_primary")
+        self.add_review("blind_secondary")
+        self.assert_snapshot_fails_without_a_tip()
+        result = self.api_accept(**self.linked_args())
+        self.assertEqual((result.ok, result.reason, result.event_type), (False, "checkout_failed", "reject"))
+        self.assertEqual(self.decisions(), [("reject", "checkout_failed", None, None, None)])
 
 
 class _RemoteAttempt:
