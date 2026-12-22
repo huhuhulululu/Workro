@@ -664,6 +664,11 @@ def worker_done_from_inbox(doc: Mapping[str, Any], dispatch_id: str, limit: int)
     raise ValueError(f"worker_done for {dispatch_id} not found{suffix}")
 
 
+class _PostSeatRefused(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
 def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
     return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": reason, **extra}
 
@@ -1399,6 +1404,8 @@ def dispatch_node(
             if _dispatch_seat(locks, ledger, key, placement=target_placement, lane=exec_lane,
                               kind=kind, driver_slot=driver_slot):
                 extra["slot_holder"] = "dispatch"
+            if check_err := _recheck_under_lock():
+                raise _PostSeatRefused(check_err)
 
         cursor_config = None
         if target_placement == cursor_cloud.PLACEMENT:
@@ -1412,6 +1419,8 @@ def dispatch_node(
                 result = exec_local.execute_local(
                     validated, launch_slot=launch_slot if driver_slot is None else None, **exec_kwargs,
                 )
+        except _PostSeatRefused as exc:
+            return _refuse_dispatch(exc.reason)
         except (slots.SlotError, host_reservations.HostReservationError) as exc:
             return _refuse_dispatch_seat(exc)
         if claude_cloud_review:

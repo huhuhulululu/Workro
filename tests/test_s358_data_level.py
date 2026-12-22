@@ -997,6 +997,154 @@ class S358DataLevelTests(_S358Harness):
         self.assertEqual((rc_d, out_d["dispatched"], out_d["reason"]), (1, False, "data_level_local_only"))
         self.assertEqual(self._launches(), 0)
 
+    def test_m14_policy_tightened_during_seat_wait_refuses_and_frees_seat(self) -> None:
+        # Configure a host cap for agy_cloud so remote placement also takes a real seat in slots.take,
+        # plus a local_audit review script lane that has no later pre_submit_check inside exec_local.
+        limits_path = self.cfg_dir / "limits.json"
+        limits_doc = json.loads(limits_path.read_text(encoding="utf-8"))
+        limits_doc["hosts"] = {
+            "synth-remote": {"placements": ["agy_cloud"], "max_total": 2, "max_heavy": 2},
+        }
+        limits_path.write_text(json.dumps(limits_doc), encoding="utf-8")
+
+        audit_log = self.tmp / "audit-launch.log"
+        audit_script = self.stub_bin / "fake_audit.sh"
+        _write_exec(audit_script, f'#!/bin/sh\necho "AUDIT_LAUNCH" >> "{audit_log}"\nexit 0\n')
+        local_exec_path = self.cfg_dir / "local-exec.json"
+        le_doc = json.loads(local_exec_path.read_text(encoding="utf-8"))
+        le_doc["entries"]["review_script"] = str(audit_script)
+        le_doc["entries"]["review_reviewer"] = "claude"
+        local_exec_path.write_text(json.dumps(le_doc), encoding="utf-8")
+
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local",
+            "priority": 4, "key": "direct", "status": "live",
+            "entry": f"{audit_script} review", "submit_point": "audit_review_invoked",
+            "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan",
+        })
+        lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+        def run_with_seat_wait(
+            sd: Path, node_id: str, spec_file: Path, new_entry: dict,
+        ) -> tuple[int, dict]:
+            # Hold the real host-reservations.lock flock so slots.take genuinely waits for a seat.
+            lock_path = self.cfg_dir / host_reservations.LOCK_FILENAME
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            entered_take = threading.Event()
+            real_take = slots.take
+            result_box: dict = {}
+
+            def observing_take(*args, **kwargs):
+                entered_take.set()
+                return real_take(*args, **kwargs)
+
+            def worker() -> None:
+                buf = io.StringIO()
+                err_buf = io.StringIO()
+                with patch.dict(os.environ, self._env(), clear=True), \
+                     patch.object(slots, "take", side_effect=observing_take), \
+                     patch.object(sys, "stdout", buf), \
+                     patch.object(sys, "stderr", err_buf):
+                    rc = cli.main(["--state-dir", str(sd), "dispatch", node_id, "--spec-file", str(spec_file)])
+                lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+                result_box["rc"] = rc
+                result_box["out"] = json.loads(lines[-1]) if lines else {}
+
+            t = threading.Thread(target=worker)
+            t.start()
+            try:
+                self.assertTrue(entered_take.wait(timeout=10.0), "dispatch did not reach slots.take")
+                write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry=new_entry)
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            t.join(timeout=15.0)
+            self.assertFalse(t.is_alive(), "dispatch thread hung after lock release")
+            return result_box["rc"], result_box["out"]
+
+        # 1. Local Orca worker: policy flips to phi during seat wait.
+        with self.subTest(case="local_orca_phi"):
+            write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+            sd_local = self.tmp / "state-m14-local"
+            local_route = {
+                "placement": "local", "lane": "local-codex", "agent": "codex",
+                "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
+            }
+            spec_local = self._seed_claimed_node("m14-loc", approval="workro-run:m14", recorded_route=local_route, state_dir=sd_local)
+            self._clear_logs()
+            rc_l, out_l = run_with_seat_wait(sd_local, "m14-loc", spec_local, {"local_only": True, "repo_class": "phi"})
+            self.assertEqual((rc_l, out_l["dispatched"], out_l["reason"]), (1, False, "data_level_phi_no_model"))
+            self.assertEqual(self._launches(), 0)
+            self.assertNotIn("status", out_l, f"must refuse directly after seat wait, got {out_l}")
+            self.assertNotIn("slot_holder", out_l, f"must refuse directly after seat wait, got {out_l}")
+            orca_calls = [json.loads(ln) for ln in self.orca_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if self.orca_log.exists() else []
+            self.assertFalse(any(call[:2] == ["repo", "list"] for call in orca_calls), f"post-seat orca probe ran: {orca_calls}")
+            self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
+
+        # 2. Local audit review lane: policy flips to phi during seat wait -> zero launches, seat free.
+        with self.subTest(case="local_audit_phi"):
+            write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+            (self.repo_dir / "note.txt").write_text("m14 audit commit\n", encoding="utf-8")
+            git_env = _git_env(self.tmp)
+            subprocess.run(["git", "-C", str(self.repo_dir), "add", "note.txt"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "m14 audit"], env=git_env, check=True)
+            audit_tip = subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+            sd_audit = self.tmp / "state-m14-audit"
+            self._seed_claimed_node("m14-w", approval="workro-run:m14a", recorded_route=local_route, state_dir=sd_audit)
+            ledger.Ledger(str(sd_audit)).append_many([
+                {
+                    "type": "submit", "node": "m14-w", "graph": "m14-w", "node_type": "implement",
+                    "repo": REPO_KEY, "placement": "local_implement", "lane": "local-codex", "agent": "codex", "model": "gpt-6.2-astra",
+                    "effort": "xhigh", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+                    "status": "submitted", "state": "submitted", "sample_ref": "d-m14-w", "sha": self.base_sha,
+                    "worktree_path": str(self.repo_dir), "timestamp": 1_700_000_001.0,
+                },
+                {
+                    "type": "receipt", "node": "m14-w", "graph": "m14-w", "node_type": "implement",
+                    "repo": REPO_KEY, "placement": "local_implement", "lane": "local-codex", "agent": "codex", "model": "gpt-6.2-astra",
+                    "effort": "xhigh", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+                    "status": "completed", "state": "completed", "reason": "ok", "exit_code": 0,
+                    "sample_ref": "d-m14-w", "sha": self.base_sha, "commit": audit_tip, "timestamp": 1_700_000_002.0,
+                },
+            ])
+            audit_route = {
+                "placement": "local", "lane": "local_audit", "agent": "claude",
+                "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
+            }
+            writer_meta = {"id": "m14-w", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "m14-w"}
+            spec_audit = self._seed_claimed_node(
+                "m14-rev", kind="review", approval=None, writer_node=writer_meta,
+                review_role="blind_primary", recorded_route=audit_route, state_dir=sd_audit,
+            )
+            self._clear_logs()
+            audit_log.unlink(missing_ok=True)
+            rc_a, out_a = run_with_seat_wait(sd_audit, "m14-rev", spec_audit, {"local_only": True, "repo_class": "phi"})
+            self.assertEqual((rc_a, out_a["dispatched"], out_a["reason"]), (1, False, "data_level_phi_no_model"))
+            self.assertFalse(audit_log.exists(), "local audit worker must not launch after seat wait")
+            self.assertEqual(self._launches(), 0)
+            self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
+
+        # 3. Remote placement: policy flips to local_only during seat wait -> refused, zero launches, seat free.
+        with self.subTest(case="remote_local_only"):
+            write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+            sd_rem = self.tmp / "state-m14-remote"
+            remote_route = {
+                "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+                "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
+            }
+            spec_rem = self._seed_claimed_node("m14-rem", approval="workro-run:m14r", recorded_route=remote_route, state_dir=sd_rem)
+            self._clear_logs()
+            rc_r, out_r = run_with_seat_wait(sd_rem, "m14-rem", spec_rem, {"local_only": True, "repo_class": "normal"})
+            self.assertEqual((rc_r, out_r["dispatched"], out_r["reason"]), (1, False, "data_level_local_only"))
+            self.assertEqual(self._launches(), 0)
+            self.assertNotIn("status", out_r, f"must refuse directly after seat wait, got {out_r}")
+            self.assertNotIn("slot_holder", out_r, f"must refuse directly after seat wait, got {out_r}")
+            self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
