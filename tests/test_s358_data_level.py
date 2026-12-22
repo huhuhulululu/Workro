@@ -1,7 +1,9 @@
-"""Acceptance tests for item 358 step A2 (reduced order): M1-M12."""
+"""Acceptance tests for item 358 step A2 (reduced order): M1-M15."""
 from __future__ import annotations
 
 import copy
+import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +25,7 @@ FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake
 from tests._helpers_cli_run import SSH_STUB  # noqa: E402
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP, load_replay_fixture  # noqa: E402
-from workro import accept, cli, exec_local, ledger, orca_probe, policy, remote_dispatch, route, vm_adapter  # noqa: E402
+from workro import accept, cli, dispatch, exec_local, host_reservations, ledger, orca_probe, policy, remote_dispatch, route, slots, vm_adapter  # noqa: E402
 from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST  # noqa: E402
 
 REPO_KEY = "org-s358/synth-repo"
@@ -271,12 +274,13 @@ class _S358Harness(unittest.TestCase):
         recorded_route: dict | None = None,
         writer_node: dict | None = None,
         review_role: str | None = None,
+        repo: str = REPO_KEY,
         state_dir: Path | None = None,
     ) -> Path:
         sd = self.state_dir if state_dir is None else state_dir
         ho: dict = {
             "item_ref": node_id,
-            "repo": REPO_KEY,
+            "repo": repo,
             "acceptance": ["true"],
             "handed_at": "2026-12-22T00:00:00Z",
             "kind": kind,
@@ -905,6 +909,93 @@ class S358DataLevelTests(_S358Harness):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("data_level_phi_no_model", proc.stderr)
                 self.assertFalse(sd.exists(), f"refused {label} created state_dir {sd}")
+
+
+    def test_m13_review_handover_stricter_than_writer_holds_on_rework(self) -> None:
+        sd = self.tmp / "state-m13"
+        # Create a real writer commit on top of base_sha so rework has a valid commit.
+        (self.repo_dir / "note.txt").write_text("writer round 1\n", encoding="utf-8")
+        git_env = _git_env(self.tmp)
+        subprocess.run(["git", "-C", str(self.repo_dir), "add", "note.txt"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "writer round 1"], env=git_env, check=True)
+        writer_tip = subprocess.check_output(
+            ["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], env=git_env, text=True,
+        ).strip()
+        subprocess.run(
+            ["git", "-C", str(self.repo_dir), "push", "-q", self.bare.as_uri(), f"HEAD:refs/heads/workro/m13-impl"],
+            env=git_env, check=True,
+        )
+
+        # 1. Policy is normal: writer handover is normal, routes remote, and completes.
+        self._seed_claimed_node("m13-impl", data_level="normal", approval="workro-run:m13", state_dir=sd)
+        rc_rt1, out_rt1, _ = self._run_workro(["route", "m13-impl"], state_dir=sd)
+        self.assertEqual((rc_rt1, out_rt1["routed"], out_rt1["decision"]["placement"]), (0, True, "agy_cloud"))
+        hist = ledger.Ledger(str(sd))
+        submit_ev = {
+            "type": "submit", "node": "m13-impl", "graph": "m13-impl", "node_type": "implement",
+            "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex", "model": "gpt-6.2-astra",
+            "effort": "xhigh", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+            "status": "submitted", "state": "submitted", "sample_ref": "d-m13-w1", "sha": self.base_sha,
+            "branch": "workro/m13-impl", "timestamp": 1_700_000_001.0,
+        }
+        hist.append_many([
+            submit_ev,
+            {
+                "type": "receipt", "node": "m13-impl", "graph": "m13-impl", "node_type": "implement",
+                "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex", "model": "gpt-6.2-astra",
+                "effort": "xhigh", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+                "status": "completed", "state": "completed", "reason": "ok", "exit_code": 0,
+                "sample_ref": "d-m13-w1", "sha": self.base_sha, "commit": writer_tip,
+                "branch": "workro/m13-impl", "timestamp": 1_700_000_002.0,
+            },
+        ])
+
+        # 2. Policy tightens to local_only; review handover records local_only and rejects.
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "normal"})
+        writer_meta = {"id": "m13-impl", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "m13-impl"}
+        self._seed_claimed_node(
+            "m13-rev-1", kind="review", data_level="local_only", approval=None,
+            writer_node=writer_meta, review_role="blind_primary", state_dir=sd,
+        )
+        verdict_rel = "verdicts/m13-rev-1/verdict.json"
+        verdict_path = sd / verdict_rel
+        verdict_path.parent.mkdir(parents=True, exist_ok=True)
+        verdict_path.write_text(json.dumps({
+            "repo": REPO_KEY, "base": self.base_sha, "tip": writer_tip,
+            "diff_sha256": DIFF_SHA, "verdict": "reject: local finding",
+        }), encoding="utf-8")
+        dispatch.reject_for_rework(hist, "m13-impl", submit_ev, writer_tip, str(verdict_path), "m13-rev-1", now=1_700_000_005.0)
+
+        # 3. Policy is loosened back to normal; resume with --data-level local_only.
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        self._clear_logs()
+        proc = self._run_driver(
+            ["--task-file", str(self.task_file), "--allowed-file", "note.txt", "--verify", "true",
+             "--data-level", "local_only", "--title", "m13 rework", "--run-id", "m13"],
+            state_dir=sd,
+        )
+        self.assertNotEqual(proc.returncode, 0)  # stub orca stops after logging local launch
+        rt_evs = [ev for ev in self._events(sd) if ev.get("type") == "route" and ev.get("node") == "m13-impl"]
+        rework_routes = [ev for ev in rt_evs if ev.get("attempt", 1) >= 2]
+        self.assertTrue(rework_routes, f"expected rework route event, stderr={proc.stderr}")
+        self.assertEqual(rework_routes[-1]["placement"], "local", rework_routes)
+        self.assertFalse(self.remote_launch_log.exists(), "rework must not launch remotely")
+
+        # 4. Direct workro dispatch also refuses if a remote route is recorded for the rework claim.
+        last_claim = [ev for ev in self._events(sd) if ev.get("type") == "claim" and ev.get("node") == "m13-impl"][-1]
+        hist.append({
+            "type": "route", "node": "m13-impl", "timestamp": 1_700_000_020.0,
+            "attempt": last_claim["attempt"], "fence": last_claim["fence"],
+            "reason": "routed", "single_legal_candidate": False,
+            "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+            "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
+        })
+        spec_rw = self.tmp / "m13-rework-spec.txt"
+        spec_rw.write_text("Synthetic rework spec with local findings\n", encoding="utf-8")
+        self._clear_logs()
+        rc_d, out_d, _ = self._run_workro(["dispatch", "m13-impl", "--spec-file", str(spec_rw)], state_dir=sd)
+        self.assertEqual((rc_d, out_d["dispatched"], out_d["reason"]), (1, False, "data_level_local_only"))
+        self.assertEqual(self._launches(), 0)
 
 
 if __name__ == "__main__":
