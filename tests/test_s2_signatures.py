@@ -20,6 +20,7 @@ DEPLOY_GATE_SH = ROOT / "scripts/lib/deploy-gate.sh"
 MERGE_PR_SH = ROOT / "scripts/ops/merge-pr.sh"
 REPO = "example-org/demo"
 HEAD_A = "a" * 40
+OLD_HEAD = "9" * 40
 
 
 def _load_gate():
@@ -211,19 +212,22 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         return GATE.verify_head_signatures(repo=REPO, pr_num=7, head_sha=HEAD_A, policy=policy, statuses=statuses, **kw)
 
     def _check_all_four_refuse(self, statuses_fn, *, signers=None, ship_risk="normal",
-                               merger_user=_UNSET, merged_by=_UNSET, tier_args=()):
+                               merger_user=_UNSET, merged_by=_UNSET, tier_args=(), extra_heads=None):
+        def _status_map(head):
+            return {**(extra_heads or {}), **({head: statuses_fn(head)} if statuses_fn is not None else {})}
+
         cli = self._ship()
         cli.task = cli.evidence(7, test_ship.HEAD, ship_risk)
         if signers is not None: _write_600(cli.deploy_root / "state/deploy-main/trusted-signers", signers)
         if merger_user is not _UNSET: cli.gh_user = merger_user
-        cli.head_statuses = {test_ship.HEAD: statuses_fn(test_ship.HEAD)}
+        cli.head_statuses = _status_map(test_ship.HEAD)
         self.assertNotEqual(cli.invoke().returncode, 0)
         self.assertEqual((cli.dispatches, cli.merges), ([], []))
 
         mh = _MergePrHarness(self)
         if signers is not None: _write_600(mh.gate_state / "trusted-signers", signers)
         if merger_user is not _UNSET: mh.state["user"] = merger_user
-        mh.state["statuses_by_head"] = {mh.head: statuses_fn(mh.head)}
+        mh.state["statuses_by_head"] = _status_map(mh.head)
         cp_m, calls_m = mh.run(*tier_args)
         self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
         self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
@@ -232,7 +236,7 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         if signers is not None: _write_600(dg.gate_state / "trusted-signers", signers)
         if merged_by is not _UNSET: dg.state["merged_by"] = merged_by
         if merger_user is not _UNSET: dg.state["user"] = merger_user
-        dg.state["statuses_by_head"] = {HEAD_A: statuses_fn(HEAD_A)}
+        dg.state["statuses_by_head"] = _status_map(HEAD_A)
         self.assertEqual(dg.verify().returncode, 3)
         cp_dm, calls_dm = dg.merge()
         self.assertEqual(cp_dm.returncode, 3)
@@ -402,10 +406,12 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         with self.assertRaises(GATE.SignatureCheckError):
             self._verify(pol_on, [_st("88/review", "success", "signer"), _st("88/Blind", "failure", "signer"),
                                   _st("88/blind", "success", "signer")], caller_tier="normal", merger_login="operator")
-        # G1: U+017F (long s) folds to 's' under casefold (not lower); unconfigured 88/* also uses casefold.
+        # G1/M3: U+017F (long s) folds to 's' under casefold (not lower); unconfigured 88/* also uses casefold.
         with self.assertRaises(GATE.SignatureCheckError):
             self._verify(pol_on, [_st("88/review", "success", "signer"), _st("88/\u017f", "success", "operator"),
                                   _st("88/S", "success", "signer")], merger_login="operator")
+        self._verify(pol_on, [_st("88/review", "success", "signer"), _st("88/\u017f", "success", "signer"),
+                              _st("88/S", "success", "operator")], merger_login="operator")
 
         # (a) Unconfigured 88/x across two pages: older merger + newer signer passes; reverse refuses.
         fillers = [_st("ci/f", "success", "operator", id=500 - i) for i in range(98)]
@@ -500,9 +506,9 @@ class SharedSignatureVerifierTests(unittest.TestCase):
                 cli.head_statuses = {test_ship.HEAD: [_st("88/review", "success", "reviewer"), {"context": "88/blind", "state": "success", "creator": creator}]}
                 self.assertNotEqual(cli.invoke().returncode, 0)
                 self.assertEqual(cli.dispatches, [])
-        # Success followed by failure, older head only, normal tier with invalid 88/blind -> all four refuse.
+        # Success followed by failure, older head only (M2), normal tier with invalid 88/blind -> all four refuse.
         self._check_all_four_refuse(lambda _h: [_st("88/review", "failure", "reviewer"), _st("88/review", "success", "reviewer")])
-        self._check_all_four_refuse(lambda _h: [])
+        self._check_all_four_refuse(None, extra_heads={OLD_HEAD: [_st("88/review", "success", "reviewer")]})
         self._check_all_four_refuse(lambda _h: [_st("88/review", "success", "reviewer"), _st("88/blind", "failure", "reviewer")],
                                     ship_risk="normal", tier_args=("--tier", "normal"))
         # High tier with only 88/review -> refused before dispatch (ship, no tier line) and at merge-pr.sh --tier high.
@@ -520,10 +526,27 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self.assertEqual(dg.verify("--review-context=88/review", "--review-context=workro/review").returncode, 3)
         cp_dm, _ = dg.merge("--review-context=88/review", "--review-context=workro/review")
         self.assertEqual(cp_dm.returncode, 3); self.assertIn("deploy-gate: PR #7 tier=unknown reason=tier_not_known", cp_dm.stdout)
-        # Queued PR missing 88/review refuses before dispatch; normal-tier ship passes --tier, prints no tier line, never writes 88/*.
-        cli_q = self._ship(); cli_q.gate_tree = test_ship.BATCH
-        cli_q.head_statuses = {test_ship.QUEUED: [], test_ship.HEAD: [_st("88/review", "success", "reviewer"), _st("88/blind", "success", "reviewer")]}
-        self.assertNotEqual(cli_q.invoke(queue=True).returncode, 0); self.assertEqual(cli_q.dispatches, [])
+        # M1: batch cases (check-only, missing queued review, post-merge recovery, check-only already merged); no tier lines.
+        mail_prefix = f"gate_run={test_ship.RUN}\nmerge_commit={test_ship.SQUASH}\ntree={test_ship.TREE}\n"
+        for label, chk, want_rc, want_out, mode in (
+            ("check_only", True, 0, "would_merge\n", None), ("refuse_queued", False, 1, "", "refuse_queued"),
+            ("recover_merge", False, 0, mail_prefix, "after_merge"), ("check_only_merged", True, 0, "already_merged\n", "merged"),
+        ):
+            with self.subTest(batch=label):
+                cli_q = self._ship(); cli_q.gate_tree = test_ship.BATCH
+                if mode == "refuse_queued":
+                    cli_q.head_statuses = {test_ship.QUEUED: [], test_ship.HEAD: [_st("88/review", "success", "reviewer"), _st("88/blind", "success", "reviewer")]}
+                elif mode == "after_merge":
+                    cli_q.stop_at = "after_merge"
+                    with self.assertRaises(test_ship.Interrupted): cli_q.invoke(queue=True)
+                elif mode == "merged":
+                    self.assertEqual(cli_q.invoke(queue=True).returncode, 0)
+                res_q = cli_q.invoke(check_only=chk, queue=True)
+                self.assertEqual(res_q.returncode, want_rc, res_q.stderr)
+                if mode == "refuse_queued": self.assertEqual(cli_q.dispatches, [])
+                if mode == "after_merge": self.assertTrue(res_q.stdout.startswith(want_out), res_q.stdout)
+                else: self.assertEqual(res_q.stdout, want_out)
+                self.assertNotIn("tier=", res_q.stdout + res_q.stderr)
         cli_norm = self._ship(); cli_norm.task, cli_norm.blind = cli_norm.evidence(7, test_ship.HEAD, "normal"), None
         res_ok = cli_norm.invoke(); self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         self.assertNotIn("tier=", res_ok.stderr); self.assertEqual(cli_norm.merge_tiers, ["normal"])
