@@ -187,11 +187,16 @@ def _close_reservation_terminal(
         remote_cmd = 'PATH="$PATH:$HOME/.local/bin" ' + shlex.join(base_argv)
         argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, remote_cmd]
     env = _scrubbed_orca_env()
-    doc = _run_orca_doc(argv, runner=runner, env=env, timeout_s=timeout_s)
-    if host == "local" and worker_exited and _is_stale_terminal_reply(doc):
-        # The caller confirmed via worker-show that this exact dispatch/terminal exited; Orca now reports
-        # the handle no longer exists, so there is no terminal left to close.
-        return True
+    if host == "local" and worker_exited:
+        rc, doc = _run_orca_reply(argv, runner=runner, env=env, timeout_s=timeout_s, allowed_rcs=(0, 1))
+        if _is_stale_terminal_reply(doc):
+            # The caller confirmed via worker-show that this exact dispatch/terminal exited; Orca now reports
+            # the handle no longer exists, so there is no terminal left to close.
+            return True
+        if rc != 0:
+            return False
+    else:
+        doc = _run_orca_doc(argv, runner=runner, env=env, timeout_s=timeout_s)
     result = doc.get("result") if isinstance(doc, dict) and doc.get("ok") is True else None
     close = result.get("close") if isinstance(result, dict) else None
     return isinstance(close, dict) and close.get("handle") == terminal_handle and (
@@ -215,6 +220,12 @@ def _run_orca_json(argv, *, runner, env, timeout_s):
 
 def _run_orca_doc(argv, *, runner, env, timeout_s):
     """Run an Orca command; return its parsed JSON document only when rc is 0, else None."""
+    _, doc = _run_orca_reply(argv, runner=runner, env=env, timeout_s=timeout_s)
+    return doc
+
+
+def _run_orca_reply(argv, *, runner, env, timeout_s, allowed_rcs=(0,)):
+    """Run an Orca command; return (rc, parsed JSON) only when rc is in allowed_rcs."""
     try:
         if runner is not None:
             raw = runner(argv, cwd=None, env=env, timeout=timeout_s)
@@ -228,11 +239,11 @@ def _run_orca_doc(argv, *, runner, env, timeout_s):
                 env=env, timeout=timeout_s, check=False,
             )
             rc, stdout = proc.returncode, proc.stdout.decode("utf-8", "replace")
-        if not _is_strict_int(rc) or rc != 0 or not isinstance(stdout, str):
-            return None
-        return json.loads(stdout, object_pairs_hook=unique_object)
+        if not _is_strict_int(rc) or rc not in allowed_rcs or not isinstance(stdout, str):
+            return None, None
+        return rc, json.loads(stdout, object_pairs_hook=unique_object)
     except Exception:
-        return None
+        return None, None
 
 
 def _uses_local_worker_liveness(entry: Mapping[str, Any]) -> bool:
