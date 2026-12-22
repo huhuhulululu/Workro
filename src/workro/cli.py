@@ -457,7 +457,6 @@ def resolve_node_effective_data_level(
         if policy_err == workro_policy.POLICY_MISSING_REASON:
             if is_driver_node:
                 return None, policy_err, None
-            policy_level = "local_only"
         else:
             return None, policy_err or workro_policy.POLICY_UNREADABLE_REASON, None
     else:
@@ -465,7 +464,6 @@ def resolve_node_effective_data_level(
         if pdec.reason == workro_policy.POLICY_REPO_MISSING_REASON:
             if is_driver_node:
                 return None, pdec.reason, merged_policy
-            policy_level = "local_only"
         elif pdec.reason == workro_policy.DATA_LEVEL_NO_MODEL_REASON:
             return workro_policy.NO_MODEL_LEVEL, pdec.reason, merged_policy
         elif not pdec.ok:
