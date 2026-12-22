@@ -962,7 +962,7 @@ class S358DataLevelTests(_S358Harness):
         )
 
     def test_m11_normal_repo_normal_level_takes_base_route_single_and_batch(self) -> None:
-        # 1. Single task: normal repo + --data-level normal routes to priority-0 agy_cloud (same as base).
+        # 1. Single task: normal repo + --data-level normal routes and dispatches to priority-0 agy_cloud.
         sd_single = self.tmp / "state-m11-single"
         self._clear_logs()
         self._run_driver(
@@ -970,11 +970,17 @@ class S358DataLevelTests(_S358Harness):
              "--data-level", "normal", "--title", "m11 single", "--run-id", "m11s"],
             state_dir=sd_single,
         )
-        rt_s = [ev for ev in self._events(sd_single) if ev.get("type") == "route" and ev.get("node") == "m11s-impl"]
-        self.assertEqual(len(rt_s), 1, self._events(sd_single))
+        evs_single = self._events(sd_single)
+        rt_s = [ev for ev in evs_single if ev.get("type") == "route" and ev.get("node") == "m11s-impl"]
+        self.assertEqual(len(rt_s), 1, evs_single)
         self.assertEqual((rt_s[0]["placement"], rt_s[0]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        sub_s = [ev for ev in evs_single if ev.get("type") == "submit" and ev.get("node") == "m11s-impl"]
+        self.assertEqual(len(sub_s), 1, evs_single)
+        self.assertEqual((sub_s[0]["placement"], sub_s[0]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+        self.assertTrue(self.remote_launch_log.exists(), "single normal task must invoke remote launcher")
+        self.assertIn("ARG=m11s-impl", self.remote_launch_log.read_text(encoding="utf-8").splitlines())
 
-        # 2. Batch: two normal specs both route to priority-0 agy_cloud (same as base).
+        # 2. Batch: two normal specs both route and dispatch to priority-0 agy_cloud.
         s1 = self.tmp / "m11-b1.json"
         s2 = self.tmp / "m11-b2.json"
         s1.write_text(json.dumps({
@@ -991,10 +997,17 @@ class S358DataLevelTests(_S358Harness):
             ["--task-spec", str(s1), "--task-spec", str(s2), "--data-level", "normal", "--run-id", "m11b"],
             state_dir=sd_batch,
         )
+        evs_batch = self._events(sd_batch)
+        self.assertTrue(self.remote_launch_log.exists(), "batch normal entries must invoke remote launcher")
+        batch_launch_lines = self.remote_launch_log.read_text(encoding="utf-8").splitlines()
         for nid in ("m11b-1-impl", "m11b-2-impl"):
-            rt_b = [ev for ev in self._events(sd_batch) if ev.get("type") == "route" and ev.get("node") == nid]
+            rt_b = [ev for ev in evs_batch if ev.get("type") == "route" and ev.get("node") == nid]
             self.assertEqual(len(rt_b), 1, f"missing route for {nid}")
             self.assertEqual((rt_b[0]["placement"], rt_b[0]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+            sub_b = [ev for ev in evs_batch if ev.get("type") == "submit" and ev.get("node") == nid]
+            self.assertEqual(len(sub_b), 1, f"missing submit for {nid}: {evs_batch}")
+            self.assertEqual((sub_b[0]["placement"], sub_b[0]["lane"]), ("agy_cloud", "agy-cloud-codex"))
+            self.assertIn(f"ARG={nid}", batch_launch_lines, f"missing launcher call for {nid}")
 
     def test_m12_refused_new_run_leaves_no_state_dir_single_and_batch(self) -> None:
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "phi"})
