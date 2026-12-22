@@ -320,8 +320,8 @@ class IntakeSplitTests(unittest.TestCase):
             code = cli.main(argv, split_route_fn=self._route())
         self.assertNotEqual(code, 0)
         self.assertEqual(len(self.routed), 1)
-        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1])["kind"], "decompose_reply_required")
-        self.assertIn("fixture-lane", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1])["kind"], "missing_exec_config")
+        self.assertIn("local-exec.json", err.getvalue())
         self.assertFalse(self.out.exists())
 
     def test_reply_file_is_used_after_routing(self) -> None:

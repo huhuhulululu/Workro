@@ -25,7 +25,7 @@ from . import gateway_usage
 from . import readings, rework_writer
 from . import cursor_cloud, orca_remote, remote_dispatch
 from . import vm_adapter
-from . import intake_split
+from . import intake_split, split_worker
 from .host_reservations import unknown_submitted_nodes
 from .ledger import Ledger, LedgerError
 from . import policy as workro_policy
@@ -917,7 +917,7 @@ def _build_parser():
         "help": "Check one or more PLAN_FILE paths with workro.plan_check and return its exit code.",
     })
     _add_args(sub.add_parser("intake-handover"), ("file",))
-    _add_args(sub.add_parser("split", help="Split one goal file into validated task specs; launches nothing."), (
+    _add_args(sub.add_parser("split", help="Split one goal file into validated task specs via a read-only worker or --reply-file."), (
         "goal", (("--repo",), {"required": True}), (("--base-sha",), {"required": True}),
         (("--out",), {"required": True}), "--reply-file", "--repo-id",
         (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
@@ -1969,12 +1969,16 @@ def _run_split(args, reply_source, route_fn, runner, gateway_runner):
         route_fn = _split_route_fn(runner, gateway_runner)
     if reply_source is None:
         reply_source = (intake_split.reply_file_source(args.reply_file) if args.reply_file is not None
-                        else intake_split.no_launcher_reply_source)
+                        else split_worker.worker_reply_source(args.state_dir or _state_dir(), runner=runner))
     try:
         paths = intake_split.split_goal(args.goal, args.repo, args.base_sha, args.out, route_fn=route_fn,
                                         reply_source=reply_source, risk=args.risk, repo_id=args.repo_id)
     except intake_split.SplitRefused as exc:
         message, payload = intake_split.render_refusal(exc)
+        if exc.kind in ("scope", "plan_check", "file_overlap", "overlapping_shared_resources", "dependency_cycle") or exc.message.startswith("plan_check:"):
+            note = "parsed plan failed check; a new go run is needed"
+            message = f"{message}\n{note}"
+            payload = json.dumps({**exc.as_dict(), "note": note}, sort_keys=True)
         print(message, file=sys.stderr)
         print(payload)
         return 1
