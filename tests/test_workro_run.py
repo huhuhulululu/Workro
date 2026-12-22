@@ -144,7 +144,9 @@ if args[:2] == ["orchestration", "worker-show"]:
             raise SystemExit(0)
     cnt_path = Path(cfg["poll_dir"]) / f"{{did}}.count"
     n = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
-    cnt_path.write_text(str(n))
+    cnt_tmp = cnt_path.with_name(f"{{cnt_path.name}}.{{os.getpid()}}.tmp")
+    cnt_tmp.write_text(str(n))
+    os.replace(cnt_tmp, cnt_path)
     st = "running" if n < cfg.get("polls_until_done", 2) else cfg.get("worker_state", "succeeded")
     tid = cfg["tasks"][did]
     print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": tid, "runId": "run_synth_1", "state": st}}}}))
@@ -252,7 +254,9 @@ if fail_at and cmd == fail_at.get("cmd") and (not fail_at.get("node") or (len(ar
     cnt_path = Path({state_file!r}).with_suffix(".fail_count")
     seen = int(cnt_path.read_text(encoding="utf-8")) if cnt_path.exists() else 0
     if max_fails is None or seen < max_fails:
-        cnt_path.write_text(str(seen + 1), encoding="utf-8")
+        cnt_tmp = cnt_path.with_name(f"{{cnt_path.name}}.{{os.getpid()}}.tmp")
+        cnt_tmp.write_text(str(seen + 1), encoding="utf-8")
+        os.replace(cnt_tmp, cnt_path)
         print(json.dumps(fail_at.get("body", {{"ok": False, "reason": "injected_failure"}})))
         raise SystemExit(fail_at.get("rc", 1))
 
