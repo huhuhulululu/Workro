@@ -349,8 +349,11 @@ def _load_config_paths(
     caller_repo_path: str | os.PathLike[str] | None,
     caller_checkout_root: str | os.PathLike[str] | None,
     droot: Path,
+    *,
+    deploy_doc: dict[str, object] | None = None,
 ) -> tuple[Path, Path, Path | None, Path]:
-    deploy_doc = _read_json_object(cfg_dir / "deploy.json", "deploy.json", "engine_deploy_config_invalid")
+    if deploy_doc is None:
+        deploy_doc = _read_json_object(cfg_dir / "deploy.json", "deploy.json", "engine_deploy_config_invalid")
     if deploy_doc is None or "vendor_env_file" not in deploy_doc:
         _refuse("engine_vendor_env_missing", "deploy.json must define vendor_env_file")
     vendor_env_file = _validate_vendor_env_file(deploy_doc["vendor_env_file"])
@@ -507,6 +510,24 @@ def _create_detached_checkout(source_repo: Path, pointer: str, checkout_base: Pa
     return _verify_checkout(target, pointer, droot)
 
 
+def _resolve_launch_config(config_dir, repo_path, checkout_root, environ):
+    env = os.environ if environ is None else environ
+    cfg_dir = _resolve_config_dir(config_dir, env)
+    deploy_doc = _read_json_object(cfg_dir / "deploy.json", "deploy.json", "engine_deploy_config_invalid")
+    if deploy_doc is None or "vendor_env_file" not in deploy_doc:
+        _refuse("engine_vendor_env_missing", "deploy.json must define vendor_env_file")
+    try:
+        droot = deploy_root(cfg_dir, env)
+        if droot is None:
+            _refuse("engine_deploy_root_unset", "deploy root is unset; set WORKRO_DEPLOY_ROOT or deploy.json deploy_root")
+        pointer = read_pointer(droot)
+    except EngineStartRefused as exc:
+        _refuse(exc.reason, exc.detail)
+    if pointer is None:
+        _refuse("engine_pointer_missing", "last-deployed pointer is missing")
+    return droot, pointer, *_load_config_paths(cfg_dir, repo_path, checkout_root, droot, deploy_doc=deploy_doc)
+
+
 def prepare_engine_checkout(
     *,
     config_dir: str | os.PathLike[str] | None = None,
@@ -515,26 +536,8 @@ def prepare_engine_checkout(
     environ: Mapping[str, str] | None = None,
 ) -> EngineCheckout:
     """Create or reuse one verified clean detached checkout of the last-deployed commit."""
-    env = os.environ if environ is None else environ
-    cfg_dir = _resolve_config_dir(config_dir, env)
-    try:
-        droot = deploy_root(cfg_dir, env)
-    except EngineStartRefused as exc:
-        _refuse(exc.reason, exc.detail)
-    if droot is None:
-        _refuse(
-            "engine_deploy_root_unset",
-            "deploy root is unset; set WORKRO_DEPLOY_ROOT or deploy.json deploy_root",
-        )
-    try:
-        pointer = read_pointer(droot)
-    except EngineStartRefused as exc:
-        _refuse(exc.reason, exc.detail)
-    if pointer is None:
-        _refuse("engine_pointer_missing", "last-deployed pointer is missing")
-
-    vendor_env_file, capacity_script, resolved_repo, raw_checkout_base = _load_config_paths(
-        cfg_dir, repo_path, checkout_root, droot
+    droot, pointer, vendor_env_file, capacity_script, resolved_repo, raw_checkout_base = _resolve_launch_config(
+        config_dir, repo_path, checkout_root, environ
     )
     real_base = _ensure_checkout_base(raw_checkout_base, droot)
     target = real_base / pointer
@@ -582,6 +585,22 @@ def prepare_engine_checkout(
         except OSError:
             pass
         os.close(lock_fd)
+
+
+def check_launch_config(*, config_dir=None, repo_path=None, checkout_root=None, environ=None) -> None:
+    """Validate deploy config, paths, and vendor env file without creating a checkout."""
+    droot, pointer, vendor_env_file, _, resolved_repo, raw_base = _resolve_launch_config(config_dir, repo_path, checkout_root, environ)
+    load_vendor_env(vendor_env_file)
+    base = _resolve_candidate_realpath(raw_base)
+    target = base / pointer
+    if is_release_tree(raw_base, droot) or is_release_tree(base, droot) or is_release_tree(target, droot):
+        _refuse("engine_release_directory", "checkout_root must never be inside the deploy release directory")
+    if os.path.lexists(raw_base):
+        st = os.lstat(raw_base)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            _refuse("engine_checkout_invalid", "checkout_root must be a real directory")
+    if os.path.lexists(target): _verify_checkout(target, pointer, droot)
+    else: _validate_source_repo(resolved_repo, droot, target)
 
 
 def _build_parser() -> argparse.ArgumentParser:

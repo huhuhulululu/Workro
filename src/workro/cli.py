@@ -2030,16 +2030,53 @@ def _drive_failure_reason(stderr, rc):
     return next((line for line in reversed(lines) if "Next command:" not in line), f"workro_run_exit_{rc}" if rc else "missing_pr")
 
 
+def _workro_bin():
+    cand = Path(os.path.realpath(__file__)).parents[2] / "bin" / "workro"
+    return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else "workro"
+
+
+@contextlib.contextmanager
+def _with_env(updates):
+    saved = {k: os.environ.get(k) for k in updates}
+    os.environ.update(updates)
+    try: yield
+    finally:
+        for k, prev in saved.items():
+            if prev is None: os.environ.pop(k, None)
+            else: os.environ[k] = prev
+
+
 class _GoDeps:
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
+        self._launch, self._config_checked = None, False
         self.phases = {"handoff": self._handoff, "ship": self._ship}
 
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
-    def _handoff(self, run_dir, journal, *, deps): self._bind(journal); return entry_handoff.run(run_dir, journal, deps=deps)
+    def _check_launch_config(self):
+        if not self._config_checked:
+            try: engine_checkout.check_launch_config(config_dir=resolve_config_dir(), environ=self.env)
+            except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason) from exc
+            self._config_checked = True
+    def _prepare_launch(self, *, resume_cmd=""):
+        if self._launch is None:
+            cfg_dir = resolve_config_dir()
+            try:
+                info = engine_checkout.prepare_engine_checkout(config_dir=cfg_dir, environ=self.env)
+                launch_env = engine_checkout.build_launch_env(info, self.env)
+            except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
+            launch_env.update(WORKRO_CONFIG_DIR=str(cfg_dir), PYTHONDONTWRITEBYTECODE="1")
+            launch_env.setdefault("WORKRO_DEPLOY_ROOT", str(info.deploy_root))
+            self._launch, self._config_checked = (info, launch_env), True
+        return self._launch
+    def _handoff(self, run_dir, journal, *, deps):
+        self._bind(journal)
+        if entry_handoff._ready(self.env): self._prepare_launch()
+        else: self._check_launch_config()
+        return entry_handoff.run(run_dir, journal, deps=deps)
     def _ship(self, run_dir, journal, *, deps): self._bind(journal); return entry_ship.run(run_dir, journal, deps=deps)
     def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
     def origin(self): return notify.origin_from_env(self.env)
@@ -2048,6 +2085,7 @@ class _GoDeps:
         try: path = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir()).repos.get(repo)
         except workro_dispatch.exec_local.ExecLocalError as exc: raise entry.PhaseRefused(exc.code) from exc
         if not path or not os.path.isdir(path): raise entry.PhaseRefused("missing_repo_checkout")
+        self._check_launch_config()
         self._checkout = os.path.realpath(path); return self._checkout
     @property
     def agent(self):
@@ -2057,7 +2095,7 @@ class _GoDeps:
     def run(self, argv):
         cmd = [(_resolve_local_orca_cmd(None, self.env) if i == 0 and a == "orca" else a) for i, a in enumerate(argv)]
         return self._runner(cmd, cwd=None, env=self.env, timeout=60) if self._runner is not None else subprocess.run(cmd, capture_output=True, text=True, check=False, env=self.env, timeout=60)
-    def _prefix(self): return ["workro", "--state-dir", self._state_root]
+    def _prefix(self): return [_workro_bin(), "--state-dir", self._state_root]
     def resume_command(self, journal=None):
         run_id = journal["run"] if isinstance(journal, dict) and journal.get("run") else self._run
         return shlex.join([*self._prefix(), "go", "--resume", run_id])
@@ -2148,9 +2186,11 @@ class _GoDeps:
             entry._write_json(manifest, {"tasks": [t.get("id") for t in tasks if isinstance(t, dict)]})
             return reply
 
+        _, launch_env = self._prepare_launch(resume_cmd=retry)
         try:
-            paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn,
-                                           reply_source=reply_source, risk=risk, repo_id=repo)
+            with _with_env(launch_env):
+                paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn,
+                                               reply_source=reply_source, risk=risk, repo_id=repo)
         except intake_split.SplitRefused as exc:
             print(intake_split.render_refusal(exc)[0], file=sys.stderr)
             if exc.kind in _PARSED_SPLIT_REFUSALS or exc.message.startswith("plan_check:"):
@@ -2178,13 +2218,9 @@ class _GoDeps:
         self._bind(journal)
         if (existing := self._children_from_ledger(run, specs, journal)) is not None: return existing
         cfg_dir = resolve_config_dir()
-        try:
-            data_level, _ = intake_split._derive_split_data_level(journal["repo"])
-            info = engine_checkout.prepare_engine_checkout(config_dir=cfg_dir, environ=self.env)
-            launch_env = engine_checkout.build_launch_env(info, self.env)
+        info, launch_env = self._prepare_launch(resume_cmd=self.resume_command(journal))
+        try: data_level, _ = intake_split._derive_split_data_level(journal["repo"])
         except intake_split.SplitRefused as exc: raise entry.PhaseRefused(exc.kind, self.resume_command(journal)) from exc
-        except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason, self.resume_command(journal)) from exc
-        launch_env.update(WORKRO_CONFIG_DIR=str(cfg_dir), PYTHONDONTWRITEBYTECODE="1")
         cmd = [sys.executable, "-B", str(info.checkout / "bin" / "workro-run"), "--repo", journal["repo"],
                "--run-id", run, "--state-dir", journal["state_dir"], "--base-sha", journal["base_sha"],
                "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir), "--no-auto-merge"]
