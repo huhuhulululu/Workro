@@ -13,6 +13,12 @@ PINNED_VERIFY = ("PYTHONPATH=src python3 -B -m unittest tests.test_boundary", "p
 RESULT_KEYS = {"phase", "status", "reason", "next_command", "updates"}
 
 
+class PhaseRefused(Exception):
+    def __init__(self, reason, next_command=""):
+        super().__init__(reason)
+        self.reason, self.next_command = reason, next_command
+
+
 def exit_code(result):
     return {"done": 0, "waiting": 20}.get(result["status"], 1)
 
@@ -39,16 +45,20 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
         base = json.loads(pin.read_text())
     specs = deps.split(run_dir / journal["goal_file"], journal["repo"], journal["checkout"], base,
                        Path(journal["plan_dir"]), journal["risk"])
+    risks = ("small", "normal", "high")
+    floor = risks.index(journal["risk"])
     paths, deferred = [], []
     for spec in specs:
-        if spec.get("depends_on"):
+        if spec.get("depends_on") or spec.get("hard_deps"):
             deferred.append(spec["id"])
             continue
         dest = run_dir / f"{spec['id']}.spec.json"
         if dest.parent != run_dir or str(dest) in paths:
             raise ValueError("invalid spec path")
         commands = dict.fromkeys((*PINNED_VERIFY, *spec.get("verify", [])))
-        _write_json(dest, dict(spec, verify=list(commands)))
+        own = spec.get("risk")
+        risk = journal["risk"] if own is None else risks[max(floor, risks.index(own))]
+        _write_json(dest, dict(spec, risk=risk, verify=list(commands)))
         paths.append(str(dest))
     return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
                 updates=dict(base_sha=base, specs=paths, deferred=deferred))
@@ -56,6 +66,11 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
 
 def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
     children = deps.drive(journal["run"], journal["specs"], journal)
+    if isinstance(children, dict):
+        return children
+    if len(children) != len(journal["specs"]) or any(not child.get("pr") for child in children):
+        return dict(phase="drive", status="refused", reason="missing_pr",
+                    next_command=deps.manual_command("resume", journal), updates={})
     return dict(phase="drive", status="waiting", reason="awaiting_ship", next_command=deps.manual_command("resume", journal),
                 updates=dict(children=children, phase="ship"))
 
@@ -81,6 +96,8 @@ def _run(run_dir, journal, deps):
                               next_command=deps.manual_command(name, journal), updates={})
             else:
                 result = phase(run_dir, deepcopy(journal), deps=deps)
+        except PhaseRefused as exc:
+            result = dict(phase=name, status="refused", reason=exc.reason, next_command=exc.next_command, updates={})
         except Exception as exc:
             result = _refused(name, type(exc).__name__)
         if checkpoint:
@@ -94,10 +111,13 @@ def _run(run_dir, journal, deps):
         advance = result["status"] == "done" and name != "ship"
         if advance:
             journal["phase"] = PHASE_ORDER[PHASE_ORDER.index(name) + 1]
-        elif name == "ship" and result["status"] == "done":
-            # The journal commits completion. Ignore any receipt until that write succeeds.
-            _write_json(receipt, result)
-        _write_json(path, journal)
+        try:
+            if name == "ship" and result["status"] == "done":
+                # The journal commits completion. Ignore any receipt until that write succeeds.
+                _write_json(receipt, result)
+            _write_json(path, journal)
+        except OSError:
+            return dict(_refused(name, "entry_state_unavailable"), next_command=deps.manual_command("resume", journal))
         if checkpoint:
             checkpoint("after_write", phase=name, journal=dict(journal))
         if not advance:
@@ -107,6 +127,15 @@ def _run(run_dir, journal, deps):
 def start(requirement, repo, *, risk, state_root, deps) -> dict:
     if repo not in GO_REPOS:
         return _refused("handoff", "repo_not_enabled")
+    checkout_src = getattr(deps, "checkout", "")
+    origin_src = getattr(deps, "origin", None)
+    try:
+        checkout = checkout_src(repo) if callable(checkout_src) else (checkout_src or "")
+        origin = origin_src() if callable(origin_src) else origin_src
+    except PhaseRefused as exc:
+        return dict(phase="handoff", status="refused", reason=exc.reason, next_command=exc.next_command, updates={})
+    except Exception as exc:
+        return _refused("handoff", type(exc).__name__)
     run = secrets.token_hex(8)
     run_dir = Path(state_root).resolve() / "entry" / run
     lock = deps.lock(run_dir)
@@ -119,7 +148,7 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal = run_dir / "goal.md"
         goal.write_text(requirement, encoding="utf-8")
         goal.chmod(0o600)
-        journal = dict(run=run, repo=repo, checkout="", base_sha="", risk=risk, goal_file=goal.name, origin=None,
+        journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
                        phase="handoff", status="running", reason="", next_command="", state_dir=str(run_dir / "engine"),
                        plan_dir=str(run_dir / "plan"), specs=[], deferred=[], children=[], merges={}, hosts=[])
         _write_json(run_dir / "journal.json", journal)

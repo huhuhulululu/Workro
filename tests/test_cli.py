@@ -3976,6 +3976,14 @@ class ReleaseVerifyStoppedTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((code_vm, rows_vm[0], self.ledger_bytes(), vm_calls),
                          (1, {"released": False, "reason": "submission_live"}, before_vm, []))
 
+    def test_go_cli_flags_and_risk_default(self):
+        p = cli._build_parser()
+        self.assertEqual(p.parse_args(["go", "ship it", "--repo", "huhuhulululu/Workro"]).risk, "normal")
+        self.assertEqual(p.parse_args(["go", "--resume", "abc123"]).resume, "abc123")
+        for bad in (["go", "x", "--repo", "a/b", "--no-rework"], ["go", "x", "--repo", "a/b", "--reply-file", "f"],
+                    ["go", "--resume", "r1", "--repo", "a/b"], ["go", "only-req"]):
+            self.assertEqual(self.invoke(*bad)[0], 2, bad)
+
 
 if __name__ == "__main__":
     unittest.main()

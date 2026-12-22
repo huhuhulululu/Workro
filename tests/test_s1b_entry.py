@@ -96,7 +96,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertNotIn(GOAL, raw)
         self.assertEqual((journal["phase"], journal["deferred"]), ("ship", ["b"]))
         spec, = journal["specs"]
-        self.assertEqual(json.loads(Path(spec).read_text()), dict(id="a", verify=[*entry.PINNED_VERIFY, "echo ok"]))
+        self.assertEqual(json.loads(Path(spec).read_text()), dict(id="a", risk="normal", verify=[*entry.PINNED_VERIFY, "echo ok"]))
         child, = journal["children"]
         self.assertEqual((child["pr"], child["head"]), (1, "deadbeef"))
         end = entry.resume(run.name, state_root=self.root, deps=self.deps)
@@ -161,3 +161,36 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertIs(start(self.root, self.deps), lock.refusal)
         self.assertFalse(self.root.exists())
         self.assertIs(entry.resume("absent", state_root=self.root, deps=self.deps), lock.refusal)
+
+    def test_hard_deps_checkout_origin_and_drive_refusal(self):
+        self.deps.checkout = lambda repo: str(self.root / "wt")
+        self.deps.origin = lambda: "sess-1"
+        self.deps.phases["handoff"] = lambda run_dir, j, *, deps: dict(phase="handoff", status="done", reason="", next_command="", updates={})
+        self.deps.split = lambda *a: [{"id": "a", "verify": ["echo ok"]}, {"id": "b", "hard_deps": ["a"]}]
+        self.deps.drive = lambda run, specs, j: (_ for _ in ()).throw(entry.PhaseRefused("verify_failed", f"manual resume {run}"))
+        end = start(self.root, self.deps)
+        run = next((self.root / "entry").iterdir())
+        journal = json.loads((run / "journal.json").read_text())
+        self.assertEqual((end["phase"], end["status"], end["reason"], end["next_command"]),
+                         ("drive", "refused", "verify_failed", f"manual resume {run.name}"))
+        self.assertEqual((journal["checkout"], journal["origin"], journal["deferred"]), (str(self.root / "wt"), "sess-1", ["b"]))
+
+    def test_split_risk_floor_and_upgrade(self):
+        cases = (
+            ("high", [{"id": "a", "risk": "small"}, {"id": "b", "risk": "normal"}, {"id": "c"}], ["high", "high", "high"]),
+            ("normal", [{"id": "a", "risk": "small"}, {"id": "b", "risk": "high"}, {"id": "c"}], ["normal", "high", "normal"]),
+            ("small", [{"id": "a", "risk": "normal"}], ["normal"]),
+        )
+        for op_risk, model_specs, expected in cases:
+            with self.subTest(op_risk=op_risk), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / "state"
+                deps = EntryDeps(root)
+                deps.split = lambda *a, specs=model_specs: list(specs)
+                deps.drive = lambda run, specs, j: [dict(task=Path(s).stem, child_run=f"{run}-{i}", spec=s, pr=i, head="deadbeef",
+                                                         base_sha=j["base_sha"], risk=json.loads(Path(s).read_text())["risk"])
+                                                    for i, s in enumerate(specs, 1)]
+                end = entry.start(GOAL, entry.GO_REPOS[0], risk=op_risk, state_root=root, deps=deps)
+                self.assertEqual(end["reason"], "awaiting_ship")
+                journal = json.loads(next((root / "entry").glob("*/journal.json")).read_text())
+                self.assertEqual([json.loads(Path(s).read_text())["risk"] for s in journal["specs"]], expected)
+                self.assertEqual([c["risk"] for c in journal["children"]], expected)
