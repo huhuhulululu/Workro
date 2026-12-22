@@ -565,7 +565,7 @@ def prepare_dependency_batch(
             continue
         if not valid_vm_verify_commands(spec["verify"]):
             raise ValueError(f"{path}: invalid vm_accept verify commands")
-        if spec.get("data_level", data_level) != "normal":
+        if _effective_spec_cli_level(spec, data_level) != "normal":
             raise ValueError(f"{path}: vm_accept requires normal data_level")
         if "sha" in spec:
             if not vm_accept_sha(spec["sha"]):
@@ -573,7 +573,7 @@ def prepare_dependency_batch(
         else:
             parents = [entries[dep][2] for dep in deps[node]]
             if (len(parents) != 1 or parents[0].get("type") == "vm_accept"
-                    or parents[0].get("data_level", data_level) != "normal"):
+                    or _effective_spec_cli_level(parents[0], data_level) != "normal"):
                 raise ValueError(f"{path}: vm_accept requires a SHA or one normal implement dependency")
 
     root = None
@@ -693,6 +693,138 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
     return not failed
 
 
+def _effective_spec_cli_level(spec: Mapping[str, Any], cli_level: str) -> str:
+    from workro import policy
+
+    if type(cli_level) is not str or cli_level not in policy.VALID_DATA_LEVELS:
+        raise ValueError(f"{policy.INVALID_DATA_LEVEL_REASON}: invalid data_level {cli_level!r}")
+    if "data_level" not in spec:
+        return cli_level
+    spec_level = spec["data_level"]
+    if type(spec_level) is not str or spec_level not in policy.VALID_DATA_LEVELS:
+        raise ValueError(f"{policy.INVALID_DATA_LEVEL_REASON}: invalid data_level {spec_level!r}")
+    return policy._stricter_data_level(cli_level, spec_level)
+
+
+def _existing_run_handover_level(
+    events: Sequence[Mapping[str, Any]],
+    state_dir_path: str,
+    run_id: str,
+    *,
+    vm_accept: bool = False,
+) -> Optional[str]:
+    from workro import cli, policy
+
+    target_id = f"{run_id}-vm-accept" if vm_accept else f"{run_id}-impl"
+    levels: List[str] = []
+    for ev in events:
+        if ev.get("type") != "handover":
+            continue
+        rec = cli._handover_record(ev, state_dir_path)
+        writer_node = rec.get("writer_node")
+        if ev.get("node") == target_id or (
+            not vm_accept and isinstance(writer_node, dict) and writer_node.get("id") == target_id
+        ):
+            levels.append(cli._effective_handover_data_level(rec, ev))
+    return policy._stricter_data_level(*levels) if levels else None
+
+
+def _decide_entry_data_level(
+    policy_level: str,
+    cli_level: str,
+    existing_level: Optional[str],
+    *,
+    repo: str,
+    run_id: str,
+    label: str = "",
+    vm_accept: bool = False,
+) -> str:
+    from workro import policy
+
+    if type(cli_level) is not str or cli_level not in policy.VALID_DATA_LEVELS:
+        raise ValueError(f"{policy.INVALID_DATA_LEVEL_REASON}: invalid data_level {cli_level!r}")
+    if existing_level is not None and policy.DATA_LEVEL_RANK[cli_level] > policy.DATA_LEVEL_RANK[existing_level]:
+        raise ValueError(
+            f"{policy.RESUME_DATA_LEVEL_TIGHTER_REASON}: --data-level {cli_level!r} is stricter than "
+            f"existing handover level {existing_level!r} for run {run_id!r}; start a new run"
+        )
+    candidates = [cli_level, policy_level]
+    if existing_level is not None:
+        candidates.append(existing_level)
+    effective = policy._stricter_data_level(*candidates)
+    if effective == policy.NO_MODEL_LEVEL:
+        suffix = f" ({label})" if label else ""
+        raise ValueError(f"{policy.DATA_LEVEL_NO_MODEL_REASON}: data_level 'phi' forbids all model calls for repo {repo!r}{suffix}")
+    if vm_accept and effective != "normal":
+        prefix = f"{label}: " if label else ""
+        raise ValueError(f"{prefix}vm_accept requires normal data_level")
+    return effective
+
+
+def decide_run_data_level(
+    state_dir_path: str,
+    cfg_dir: str,
+    repo: str,
+    cli_data_level: str,
+    *,
+    run_id: str,
+) -> Tuple[str, Dict[str, Any]]:
+    """Derive effective run data level from CLI, current policy, and existing handovers without creating state_dir."""
+    from workro import cli, policy
+
+    merged, err_reason, err_msg = policy.load_repo_policy_checked(config_dir=cfg_dir)
+    if merged is None:
+        raise ValueError(f"{err_reason}: {err_msg}")
+    pdec = policy.classify_repo_policy(repo, merged)
+    if not pdec.ok:
+        raise ValueError(f"{pdec.reason}: {pdec.message}")
+    resolved_sd, events = cli._read_ledger_events_readonly(state_dir_path)
+    existing = _existing_run_handover_level(events, resolved_sd, run_id)
+    effective = _decide_entry_data_level(pdec.policy_level, cli_data_level, existing, repo=repo, run_id=run_id)
+    return effective, merged
+
+
+def preflight_batch_data_levels(
+    specs: Sequence[Tuple[int, str, Mapping[str, Any]]],
+    *,
+    batch: Optional[str],
+    state_dir_path: Optional[str],
+    cfg_dir: str,
+    repo: str,
+    cli_data_level: str,
+) -> Tuple[Dict[int, str], Dict[str, Any]]:
+    """Decide data levels for every batch entry before any state directory is created or task launched."""
+    from workro import cli, policy
+
+    merged, err_reason, err_msg = policy.load_repo_policy_checked(config_dir=cfg_dir)
+    if merged is None:
+        raise ValueError(f"{err_reason}: {err_msg}")
+    pdec = policy.classify_repo_policy(repo, merged)
+    if not pdec.ok:
+        raise ValueError(f"{pdec.reason}: {pdec.message}")
+    resolved_sd, events = (
+        cli._read_ledger_events_readonly(state_dir_path)
+        if state_dir_path is not None
+        else (None, [])
+    )
+    spec_cli_levels: Dict[int, str] = {}
+    for index, filename, spec in specs:
+        spec_cli = _effective_spec_cli_level(spec, cli_data_level)
+        rid = f"{batch}-{index}" if batch else f"entry-{index}"
+        is_vm = spec.get("type") == "vm_accept"
+        existing = (
+            _existing_run_handover_level(events, resolved_sd, rid, vm_accept=is_vm)
+            if (batch and resolved_sd is not None and events)
+            else None
+        )
+        _decide_entry_data_level(
+            pdec.policy_level, spec_cli, existing,
+            repo=repo, run_id=rid, label=filename, vm_accept=is_vm,
+        )
+        spec_cli_levels[index] = spec_cli
+    return spec_cli_levels, merged
+
+
 def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json):
     """Validate and run the batch requested by the workro-run CLI."""
     from workro import accept, dispatch, exec_local, ledger, policy, route
@@ -725,6 +857,9 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
             raise ValueError(f"{filename}: invalid est_lines")
         if "risk" in spec:
             _validate_risk(spec["risk"], _spec_error_label(filename, spec))
+    spec_cli_levels, _ = preflight_batch_data_levels(
+        specs, batch=a.run_id, state_dir_path=sd, cfg_dir=str(cfg_dir), repo=a.repo, cli_data_level=a.data_level,
+    )
     batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
     if dag:
         history = ledger.Ledger(sd)
@@ -737,6 +872,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
         try:
             if spec.get("type") == "vm_accept":
                 vm_args = argparse.Namespace(**vars(a))
+                vm_args.data_level = spec_cli_levels[index]
                 vm_args.risk = spec.get("risk", a.risk)
                 return dispatch.drive_vm_accept(entry, dag, batch, vm_args, history, run_json)
             args = argparse.Namespace(**vars(a))
@@ -748,7 +884,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
                 args.on_ci_complete = partial(record_ci_run, history, task_id, manifest_nodes[task_id])
                 args.on_base_pinned = partial(record_task_base, history, batch, task_id)
             args.base_sha = upstream_tip if upstream_tip is not None else a.base_sha
-            args.data_level = spec.get("data_level", a.data_level)
+            args.data_level = spec_cli_levels[index]
             args.risk = spec.get("risk", a.risk)
             args.implement_placement = spec.get("placement_constraint", a.implement_placement)
             args.est_lines = spec.get("est_lines")
@@ -775,17 +911,18 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
         return drive_dependency_batch(pool, worker, entries, deps, worker_cap, history, batch)
 
 
-def preflight_checkout(cfg_dir: str, repo: str, env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal", estimate=None, owned_files=None, *, run_ok, fail) -> tuple[str, str, str, str, object]:
+def preflight_checkout(cfg_dir: str, repo: str, env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal", estimate=None, owned_files=None, repo_policy=None, *, run_ok, fail) -> tuple[str, str, str, str, object]:
     from workro import accept, cli, dispatch, exec_local, orca_probe, route
 
     try:
         cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
     except exec_local.ExecLocalError as exc:
         fail(f"preflight: invalid config in {cfg_dir}: {exc}")
-    if (lanes_err := route.preflight_lanes_config(cfg_dir, repo=repo if placement is not None else None, placement_constraint=placement, data_level=data_level)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
+    rp_arg = route._UNSET if repo_policy is None else repo_policy
+    if (lanes_err := route.preflight_lanes_config(cfg_dir, repo=repo if placement is not None else None, placement_constraint=placement, data_level=data_level, repo_policy=rp_arg)) and not (retry_failed and lanes_err.startswith("rated_lane_not_live (")):
         fail(f"preflight: {lanes_err}")
     if placement is not None:
-        routing_cfg = route.load_config(config_dir=cfg_dir)
+        routing_cfg = route.load_config(config_dir=cfg_dir, _repo_policy=rp_arg)
         if "reason" in routing_cfg: fail(f"preflight: {routing_cfg['reason']}")
         node = {"type": "implement", "stage": "build", "repo": repo, "data_level": data_level, "risk": risk, "data": cli._derive_node_data(repo, data_level, routing_cfg)}
         if estimate is not None: node.update(est_lines=estimate, owned_files=owned_files)
