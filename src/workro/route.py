@@ -2160,9 +2160,11 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
           allow_single_seat_last_resort=False, review_excluded_accounts=(), static_preflight=False):
     """Route a node. A rating with last_resort true is used only to fill the second seat of a
     high-risk review when the result without last_resort ratings (R0) is
-    two_reviewer_families_unavailable, or a high-risk blind review seat routed alone because its
-    non-last_resort sibling seat is live when R0 is no_legal_candidate; every other result is
-    exactly R0. Static writer preflight checks placement eligibility without live readings."""
+    two_reviewer_families_unavailable, or when R0 is no_legal_candidate for a single high-risk
+    seat routed alone: either a blind review seat whose non-last_resort sibling seat is live, or
+    the security seat once both blind receipts are in and no blind seat took last_resort (at most
+    one seat of a revision may take last_resort); every other result is exactly R0. Static writer
+    preflight checks placement eligibility without live readings."""
     kwargs = {"excluded_lanes": excluded_lanes, "review_excluded_families": review_excluded_families,
               "required_reviewer_families": required_reviewer_families,
               "placement_constraint": placement_constraint, "inflight_by_plane": inflight_by_plane,

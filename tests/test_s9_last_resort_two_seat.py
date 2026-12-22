@@ -19,7 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import write_synthetic_repo_policy
-from workro import cli
+from workro import accept_policy, cli
 from workro import dispatch as workro_dispatch
 from workro.ledger import Ledger
 
@@ -997,6 +997,261 @@ class LastResortTwoSeatTests(unittest.TestCase):
             lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-blind_secondary", snapshot)
             self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
             self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+
+    def _seed_blind_seat(
+        self,
+        state_dir: str,
+        claim: dict,
+        *,
+        lane: str,
+        agent: str,
+        family: str,
+        model: str,
+        account: str,
+        last_resort: bool = False,
+        with_receipt: bool = True,
+        with_submit: bool = False,
+    ) -> None:
+        self._seed_primary_route_event(
+            state_dir,
+            claim,
+            lane=lane,
+            agent=agent,
+            family=family,
+            model=model,
+            account=account,
+            last_resort=last_resort,
+        )
+        if not (with_receipt or with_submit):
+            return
+        common = {
+            "node": claim["node"],
+            "attempt": claim["attempt"],
+            "fence": claim["fence"],
+            "placement": "local",
+            "lane": lane,
+            "family": family,
+            "model": model,
+            "account": account,
+            "sample_ref": f"ctx_{claim['node']}_{claim['attempt']}",
+        }
+        events = [{"type": "submit", "status": "submitted", "state": "submitted", **common}]
+        if with_receipt:
+            events.append({"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, **common})
+        Ledger(state_dir).append_many(events)
+
+    def _setup_security_seat_state(
+        self,
+        *,
+        routing: dict,
+        lanes: dict,
+        writer_family: str = "openai",
+        writer_model: str = "gpt-5.4",
+        writer_lane: str = "codex-local",
+        writer_account: str = "acct-codex-1",
+        blind_seats: tuple[dict, ...] = (
+            {"role": "blind_primary", "lane": "agy-local", "agent": "agy",
+             "family": "google", "model": "gemini-2.5-pro", "account": "acct-agy-1"},
+            {"role": "blind_secondary", "lane": "cursor-local", "agent": "cursor",
+             "family": "xai", "model": "grok-4.7", "account": "acct-cursor-1"},
+        ),
+    ) -> tuple[str, Path]:
+        state_dir, config_dir, ho_dir = self._new_case_dirs()
+        self._write_configs(config_dir, routing=routing, lanes=lanes)
+        self._seed_writer_done(
+            state_dir, config_dir, ho_dir,
+            writer_family=writer_family, writer_model=writer_model,
+            writer_lane=writer_lane, writer_account=writer_account,
+        )
+        for seat in blind_seats:
+            role = seat["role"]
+            claim = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir,
+                review_id=f"task-1-rev-{role}", role=role, writer_family=writer_family,
+            )
+            self._seed_blind_seat(state_dir, claim, **{k: v for k, v in seat.items() if k != "role"})
+        self._intake_plan_claim_review(
+            state_dir, config_dir, ho_dir,
+            review_id="task-1-rev-security", role="security", writer_family=writer_family,
+        )
+        return state_dir, config_dir
+
+    def test_security_seat_last_resort_routes_and_passes_acceptance(self) -> None:
+        """A & F: security seat takes last_resort once both blind receipts are in, and trio passes acceptance."""
+        routing, lanes, snapshot = self._background_bundle()
+        state_r0, cfg_r0 = self._setup_security_seat_state(
+            routing=_strip_last_resort_routing(routing), lanes=lanes,
+        )
+        r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
+        self.assertEqual((r0_code, r0_rows[0]["routed"], r0_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+
+        state_dir, config_dir = self._setup_security_seat_state(routing=routing, lanes=lanes)
+        code, rows, err = self._route_cli(state_dir, config_dir, "task-1-rev-security", snapshot)
+        self.assertEqual((code, rows[0].get("routed"), rows[0].get("reason")), (0, True, None), (rows, err))
+        decision = rows[0]["decision"]
+        self.assertEqual(
+            (decision["lane_id"], decision["family"], decision["model"], decision["account"]),
+            ("claude-local", "anthropic", "claude-sonnet-4-6", "acct-claude-1"),
+        )
+        self.assertIs(decision.get("last_resort"), True)
+        self.assertEqual(decision["excluded"], r0_rows[0]["excluded"])
+        ledger = Ledger(state_dir)
+        events = ledger.read_events()
+        route_ev = next(
+            ev for ev in reversed(events)
+            if ev.get("type") == "route" and ev.get("node") == "task-1-rev-security"
+        )
+        self.assertIs(json.loads(route_ev["review_plan"]).get("last_resort"), True)
+
+        families = {
+            "task-1-rev-blind_primary": "google",
+            "task-1-rev-blind_secondary": "xai",
+            "task-1-rev-security": decision["family"],
+        }
+        self.assertEqual(len(set(families.values())), 3)
+        self.assertNotIn("openai", families.values())
+        scheduler = cli._scheduler_for(events, ledger)
+        reports = {rid: {"verdict": "approve"} for rid in families}
+        self.assertIsNone(
+            accept_policy._high_risk_review_error(
+                events, scheduler, reports, families,
+                node="task-1-impl", repo=REPO, base=BASE_SHA, tip="c" * 40, diff="d" * 64,
+                writer_family="openai",
+            )
+        )
+
+    def test_security_seat_ordinary_candidate_wins_without_last_resort(self) -> None:
+        """B: when the ordinary anthropic seat is live, security takes it without last_resort."""
+        routing, lanes, snapshot = self._background_bundle()
+        for acct in snapshot["accounts"]:
+            if acct["group"] == "Claude and GPT models":
+                acct["state"] = "enough"
+                acct["windows"] = {"5h": 80, "7d": 80}
+        state_r0, cfg_r0 = self._setup_security_seat_state(
+            routing=_strip_last_resort_routing(routing), lanes=lanes,
+        )
+        r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
+        state_lr, cfg_lr = self._setup_security_seat_state(routing=routing, lanes=lanes)
+        lr_code, lr_rows, lr_err = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
+        self.assertEqual((lr_code, lr_rows[0]["routed"]), (0, True), (lr_rows, lr_err))
+        decision = lr_rows[0]["decision"]
+        self.assertEqual((decision["lane_id"], decision["family"]), ("agy-local", "anthropic"))
+        self.assertNotIn("last_resort", decision)
+        self.assertEqual(
+            (lr_code, [self._normalize_cli_row(r) for r in lr_rows]),
+            (r0_code, [self._normalize_cli_row(r) for r in r0_rows]),
+        )
+
+    def test_security_seat_blocks_last_resort_on_missing_receipt_or_blind_last_resort(self) -> None:
+        """C & D: missing blind receipt or a blind seat on last_resort keeps security equal to R0."""
+        cases = (
+            ("route_only_no_receipt", "exhausted", {"with_receipt": False, "with_submit": False}),
+            ("submit_only_no_receipt", "exhausted", {"with_receipt": False, "with_submit": True}),
+            ("blind_used_last_resort", "enough", {"last_resort": True}),
+        )
+        for label, cursor_state, extra in cases:
+            with self.subTest(label):
+                routing, lanes, snapshot = self._background_bundle(cursor_state=cursor_state)
+                blind = (
+                    {"role": "blind_primary", "lane": "agy-local", "agent": "agy",
+                     "family": "google", "model": "gemini-2.5-pro", "account": "acct-agy-1"},
+                    {"role": "blind_secondary", "lane": "cursor-local", "agent": "cursor",
+                     "family": "xai", "model": "grok-4.7", "account": "acct-cursor-1", **extra},
+                )
+                state_r0, cfg_r0 = self._setup_security_seat_state(
+                    routing=_strip_last_resort_routing(routing), lanes=lanes, blind_seats=blind,
+                )
+                state_lr, cfg_lr = self._setup_security_seat_state(
+                    routing=routing, lanes=lanes, blind_seats=blind,
+                )
+                r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
+                lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
+                self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+                self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+
+    def test_security_seat_last_resort_enforces_family_and_blind_account_exclusions(self) -> None:
+        """E & G: writer family, returned blind family, and returned blind account cannot be reused."""
+        # 1. Writer family is anthropic (same exhaustion picture as A).
+        with self.subTest("writer_family_anthropic"):
+            routing, lanes, snapshot = self._background_bundle()
+            state_r0, cfg_r0 = self._setup_security_seat_state(
+                routing=_strip_last_resort_routing(routing), lanes=lanes,
+                writer_family="anthropic", writer_model="claude-opus-4-6",
+                writer_lane="agy-local", writer_account="acct-agy-1",
+            )
+            state_lr, cfg_lr = self._setup_security_seat_state(
+                routing=routing, lanes=lanes,
+                writer_family="anthropic", writer_model="claude-opus-4-6",
+                writer_lane="agy-local", writer_account="acct-agy-1",
+            )
+            r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
+            lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
+            self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+            self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+
+        # 2. Anthropic returned on a blind seat (with no ordinary seat legal, and with ordinary xai live).
+        for cursor_state in ("exhausted", "enough"):
+            with self.subTest(blind_family_anthropic=cursor_state):
+                routing, lanes, snapshot = self._background_bundle(cursor_state=cursor_state)
+                blind = (
+                    {"role": "blind_primary", "lane": "agy-local", "agent": "agy",
+                     "family": "google", "model": "gemini-2.5-pro", "account": "acct-agy-1"},
+                    {"role": "blind_secondary", "lane": "agy-local", "agent": "agy",
+                     "family": "anthropic", "model": "claude-opus-4-6", "account": "acct-agy-2"},
+                )
+                state_r0, cfg_r0 = self._setup_security_seat_state(
+                    routing=_strip_last_resort_routing(routing), lanes=lanes, blind_seats=blind,
+                )
+                state_lr, cfg_lr = self._setup_security_seat_state(
+                    routing=routing, lanes=lanes, blind_seats=blind,
+                )
+                r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
+                lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
+                if cursor_state == "exhausted":
+                    self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+                else:
+                    self.assertEqual((lr_code, lr_rows[0]["routed"]), (0, True))
+                self.assertEqual(
+                    (lr_code, [self._normalize_cli_row(r) for r in lr_rows]),
+                    (r0_code, [self._normalize_cli_row(r) for r in r0_rows]),
+                )
+
+        # 3. Last-resort seat reuses an account from a returned blind review (with distinct-account control).
+        with self.subTest("blind_account_excluded"):
+            routing, lanes, snapshot = self._background_bundle()
+            routing["ratings"] = [
+                r for r in routing["ratings"] if r["id"] not in ("review-agy-claude", "review-claude-lr")
+            ]
+            routing["ratings"].append(
+                _rating(
+                    "review-agy-claude-lr", task_type="review", agent="agy", family="anthropic",
+                    group="Claude and GPT models", model="claude-opus-4-6", priority=3, last_resort=True,
+                )
+            )
+            for acct in snapshot["accounts"]:
+                if acct["group"] == "Claude and GPT models":
+                    acct["state"] = "enough"
+                    acct["windows"] = {"5h": 80, "7d": 80}
+            state_r0, cfg_r0 = self._setup_security_seat_state(
+                routing=_strip_last_resort_routing(routing), lanes=lanes,
+            )
+            state_lr, cfg_lr = self._setup_security_seat_state(routing=routing, lanes=lanes)
+            r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
+            lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
+            self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+            self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+
+            routing_ok = copy.deepcopy(routing)
+            routing_ok["group_members"]["Claude and GPT models"].append("acct-agy-2")
+            snap_ok = copy.deepcopy(snapshot)
+            snap_ok["accounts"].append(
+                _account("acct-agy-2", lane="agy", family="anthropic", group="Claude and GPT models", state="enough"),
+            )
+            state_ok, cfg_ok = self._setup_security_seat_state(routing=routing_ok, lanes=lanes)
+            ok_code, ok_rows, ok_err = self._route_cli(state_ok, cfg_ok, "task-1-rev-security", snap_ok)
+            self.assertEqual((ok_code, ok_rows[0].get("routed")), (0, True), (ok_rows, ok_err))
+            self.assertEqual(ok_rows[0]["decision"]["account"], "acct-agy-2")
+            self.assertIs(ok_rows[0]["decision"].get("last_resort"), True)
 
 
 if __name__ == "__main__":
