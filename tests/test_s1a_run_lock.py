@@ -1,0 +1,181 @@
+"""Process-level run exclusion with isolated driver and CLI fixtures."""
+import json
+import signal
+import subprocess
+import sys
+import time
+import unittest
+
+from tests.test_workro_run import REPO_KEY, SRC_DIR, _WorkroRunDriverBase
+from workro import engine_pin, ledger
+
+
+PAUSE_RESUME = """
+import runpy, sys
+from pathlib import Path
+from workro import rework_writer
+
+review_deadline = rework_writer.review_deadline
+def pause(*args):
+    Path('ready').touch()
+    sys.stdin.readline()
+    return review_deadline(*args)
+
+rework_writer.review_deadline = pause
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+
+
+PAUSE_AFTER_BATCH = """
+import runpy, sys
+from pathlib import Path
+
+try:
+    runpy.run_path(sys.argv.pop(1), run_name='__main__')
+except SystemExit as exc:
+    if exc.code:
+        raise
+Path('ready').touch()
+sys.stdin.readline()
+"""
+
+
+CHILD_HOLDER = r"""
+import os, subprocess, sys
+from pathlib import Path
+from workro import engine_pin
+
+run = Path(sys.argv[1])
+engine_pin.check_start('.', run, environ={})
+engine_pin.hold_run_lock(run)
+subprocess.run([sys.executable, '-c', 'pass'], close_fds=False, check=True)
+if sys.argv[2] == 'exec':
+    child = "from pathlib import Path\nPath('ready').touch()\ninput()\nprint('child finished')"
+    subprocess.run([sys.executable, '-c', child], close_fds=False, check=True)
+elif os.fork() == 0:
+    try:
+        engine_pin.hold_run_lock(run)
+    except engine_pin.EngineStartRefused as exc:
+        if exc.reason != 'run_busy':
+            raise
+    else:
+        raise AssertionError('child treated parent lock as its own')
+    Path('ready').touch()
+    sys.stdin.readline()
+    print('child finished')
+else:
+    os.wait()
+"""
+
+
+class RunLockTests(_WorkroRunDriverBase, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.run_dir = self.state_dir / "runs" / "t1"
+        self.env = self._fixture_env(PYTHONPATH=str(SRC_DIR), PYTHONDONTWRITEBYTECODE="1")
+        self.cmd = [self.driver, "--task-file", self.task_file, "--repo", REPO_KEY,
+                    "--allowed-file", "note.txt", "--verify", "true", "--data-level", "normal",
+                    "--title", "update note", "--state-dir", self.state_dir, "--run-id", "t1",
+                    "--poll-interval", "0.01", "--timeout", "30"]
+
+    def paused_process(self, script, *args):
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script, *args], cwd=self.tmp,
+                                env=self.env, text=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+
+        self.addCleanup(cleanup)
+        deadline = time.monotonic() + 75
+        while not (self.tmp / "ready").exists():
+            if proc.poll() is not None:
+                self.fail(proc.communicate(timeout=10)[1])
+            self.assertLess(time.monotonic(), deadline, "driver never reached the pause")
+            time.sleep(0.01)
+        return proc
+
+    def assertBusy(self, directory):
+        failures = []
+        with self.assertRaises(engine_pin.EngineStartRefused) as caught:
+            engine_pin.check_start(self.tmp, directory, environ={}, fail=failures.append)
+        self.assertEqual(caught.exception.reason, "run_busy")
+        self.assertEqual(failures, [f"engine start check refused: {caught.exception}"])
+
+    def test_concurrent_resumes_exclude_before_review_clock_write(self):
+        self.run_dir.mkdir(parents=True)
+        record = self.run_dir / "engine.json"
+        record.write_text(json.dumps({"commit": None, "source": "unenforced"}))
+        state = self.run_dir / "review-state.json"
+        # A later claim confirms the paused attempt ended, so resume must rewrite the clock.
+        state.write_text(json.dumps({"writer_expires": 1, "writer_expiry_attempt": 1}))
+        ledger.Ledger(str(self.state_dir)).append(
+            {"type": "claim", "status": "claimed", "node": "t1-impl", "attempt": 2, "fence": 2})
+        self._write_stubs(workro_overrides={"attempt": 2})
+        winner = self.paused_process(PAUSE_RESUME, *self.cmd)
+        paths = [self.state_dir / "ledger.jsonl", state, record]
+
+        def snapshot():
+            return [(path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) for path in paths]
+
+        before = snapshot()
+        loser = subprocess.run(self.cmd, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(loser.returncode, 1, loser.stderr)
+        self.assertIn("engine start check refused: run_busy:", loser.stderr)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(self.workro_log.exists())
+        _, stderr = winner.communicate(input="\n", timeout=45)
+        self.assertEqual(winner.returncode, 0, stderr)
+        self.assertIn("approved_tip", json.loads(state.read_text()))
+
+    def test_sigkill_frees_lock_while_forked_child_is_alive(self):
+        holder = self.paused_process(CHILD_HOLDER, self.run_dir, "fork")
+        lock = self.run_dir / "run.lock"
+        inode = lock.stat().st_ino
+        self.assertBusy(self.run_dir)
+        holder.kill()
+        self.assertEqual(holder.wait(timeout=10), -signal.SIGKILL)
+        resumed = subprocess.run(self.cmd, env=self.env, capture_output=True, text=True, timeout=45)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(lock.stat().st_ino, inode)
+        stdout, stderr = holder.communicate(input="\n", timeout=10)
+        self.assertIn("child finished", stdout, stderr)
+
+    def test_exec_child_does_not_inherit_lock_with_close_fds_disabled(self):
+        holder = self.paused_process(CHILD_HOLDER, self.run_dir, "exec")
+        self.assertBusy(self.run_dir)
+        holder.kill()
+        self.assertEqual(holder.wait(timeout=10), -signal.SIGKILL)
+        engine_pin.hold_run_lock(self.run_dir)
+        stdout, stderr = holder.communicate(input="\n", timeout=10)
+        self.assertIn("child finished", stdout, stderr)
+
+    def test_batch_keeps_both_locks_until_process_exit(self):
+        batch = self.paused_process(PAUSE_AFTER_BATCH, *self._batch_cmd({}, {}))
+        for name in ("planner-1", "planner-2"):
+            self.assertBusy(self.run_dir.parent / name)
+        _, stderr = batch.communicate(input="\n", timeout=10)
+        self.assertEqual(batch.returncode, 0, stderr)
+
+    def test_check_start_locks_before_reading_the_record(self):
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "engine.json").write_text("invalid")
+        holder = self.paused_process("""
+import fcntl, sys
+from pathlib import Path
+with (Path(sys.argv[1]) / 'run.lock').open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    Path('ready').touch()
+    sys.stdin.readline()
+""", self.run_dir)
+        self.assertBusy(self.run_dir)
+        holder.communicate(input="\n", timeout=10)
+
+    def test_early_refusal_leaves_no_new_run_directory(self):
+        result = subprocess.run([*self.cmd, "--plan-file", self.tmp / "missing"], env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertIn("plan file missing", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.run_dir.exists())

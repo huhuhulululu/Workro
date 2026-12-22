@@ -3,6 +3,8 @@
 bin/workro-run calls :func:`check_start` once per run, before any dispatch.
 It refuses, each with its own named reason, to start from:
 
+* ``run_busy`` an existing run held by another driver;
+* ``run_lock_unavailable`` a run whose lock file cannot be opened or locked;
 * ``engine_deploy_root_unavailable`` a configured deploy root that cannot be read or traversed;
 * ``engine_deploy_root_unset`` a deployment marker that cannot identify a deployed root;
 * ``engine_release_directory``  the deploy release directory (mutable; a later deploy swaps it mid-run);
@@ -26,6 +28,7 @@ checkout). Release directory detection and resume commit comparisons always appl
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import re
@@ -34,6 +37,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 
 RECORD_NAME = "engine.json"
 POINTER_PARTS = ("state", "deploy-main", "last-deployed")
@@ -43,6 +47,8 @@ _GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIREC
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_COMMON_DIR",
                  "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 _MAX_SMALL = 65536
+_RUN_LOCKS: dict[tuple[int, int], int] = {}
+_RUN_LOCK_GUARD = Lock()
 
 
 class EngineStartRefused(Exception):
@@ -54,6 +60,48 @@ class EngineStartRefused(Exception):
 
 def _refuse(reason: str, detail: str):
     raise EngineStartRefused(reason, detail)
+
+
+def _drop_inherited_locks() -> None:
+    # LOCK_UN would also release the parent's lock on the shared open file description.
+    for fd in _RUN_LOCKS.values():
+        os.close(fd)
+    _RUN_LOCKS.clear()
+    _RUN_LOCK_GUARD.release()
+
+
+# Serialize fork with acquisition so even a descriptor being opened by another batch thread
+# is accounted for in the child. Python's os.open already closes descriptors on exec.
+os.register_at_fork(before=_RUN_LOCK_GUARD.acquire, after_in_parent=_RUN_LOCK_GUARD.release,
+                    after_in_child=_drop_inherited_locks)
+
+
+def hold_run_lock(run_dir: str | os.PathLike) -> None:
+    """Keep one exclusive flock per run until the driver exits, including across batch tasks."""
+    run_dir = Path(run_dir)
+    with _RUN_LOCK_GUARD:
+        fd = None
+        try:
+            run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(run_dir / "run.lock", flags, 0o600)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                _refuse("run_lock_unavailable", "run.lock is not a regular file")
+            key = (info.st_dev, info.st_ino)
+            if key in _RUN_LOCKS:
+                return
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _refuse("run_busy", "another driver holds run.lock")
+            _RUN_LOCKS[key] = fd
+            fd = None  # Ownership passed to the process-wide registry.
+        except OSError as exc:
+            _refuse("run_lock_unavailable", f"cannot lock run.lock ({exc.strerror})")
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 def _read_regular(path: Path, label: str, reason: str, max_bytes: int = _MAX_SMALL) -> str | None:
@@ -232,7 +280,6 @@ def read_record(run_dir: Path) -> dict | None:
 
 def _write_record(run_dir: Path, doc: dict) -> bool:
     """Create engine.json once; False when another start created it first."""
-    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = (json.dumps(doc, sort_keys=True) + "\n").encode("utf-8")
     fd, temp = tempfile.mkstemp(prefix=".engine-", dir=run_dir)
     try:
@@ -286,7 +333,10 @@ def _check_start(root: Path, run_dir: Path, config_dir, pin, environ, now) -> di
         _refuse("engine_not_git_checkout", "engine tree is not the top of a git checkout")
     if enforced and (dirty := tree_dirty(root)):
         _refuse("engine_checkout_dirty", f"engine checkout is dirty: {dirty}")
-    record = read_record(run_dir)
+    existing = run_dir.exists()
+    if existing:
+        hold_run_lock(run_dir)
+    record = read_record(run_dir) if existing else None
     _check_commit(record, commit, pin)
     if record is not None:
         # The recorded commit binds a resumed run; a later deploy may have moved the pointer.
@@ -302,6 +352,8 @@ def _check_start(root: Path, run_dir: Path, config_dir, pin, environ, now) -> di
         source = "last_deployed" if pointer == commit else "explicit_pin"
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = {"commit": commit, "root": str(root), "recorded_at": stamp, "source": source}
+    if not existing:
+        hold_run_lock(run_dir)
     if not _write_record(run_dir, doc):
         doc = read_record(run_dir) or {}
         _check_commit(doc, commit, pin)
