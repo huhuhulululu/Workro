@@ -1798,10 +1798,11 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     rid = f"{batch}-{index}"
     exec_local._validate_identifier(rid, "run_id")
     cli_dl = getattr(a, "data_level", "normal")
+    has_spec_dl = "data_level" in spec
     spec_dl = spec.get("data_level")
-    if cli_dl not in policy.VALID_DATA_LEVELS or (spec_dl is not None and spec_dl not in policy.VALID_DATA_LEVELS):
+    if cli_dl not in policy.VALID_DATA_LEVELS or (has_spec_dl and spec_dl not in policy.VALID_DATA_LEVELS):
         raise ValueError(f"{rid}: vm_accept requires normal data_level")
-    if (policy._stricter_data_level(cli_dl, spec_dl) if spec_dl is not None else cli_dl) != "normal":
+    if (policy._stricter_data_level(cli_dl, spec_dl) if has_spec_dl else cli_dl) != "normal":
         raise ValueError(f"{rid}: vm_accept requires normal data_level")
     events = history.read_events()
     if "sha" in spec:
