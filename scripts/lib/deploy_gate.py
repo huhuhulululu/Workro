@@ -257,26 +257,43 @@ def read_safe_owned_file(
         return None
 
 
-def _read_regular_small(path: str, label: str, code: str, max_bytes: int = 65536):
+_DEPLOY_ROOT_GUIDANCE = "请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root"
+
+
+def _read_regular_small(
+    path: str,
+    label: str,
+    code: str,
+    max_bytes: int = 65536,
+    *,
+    guidance: str = "",
+):
     """Read a small regular file without following a final symlink. Missing returns None."""
+    suffix = f"；{guidance}" if guidance else ""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return None
-        raise SignatureCheckError(code, f"{label} unreadable ({sanitize_err(str(exc))})") from None
+        raise SignatureCheckError(
+            code, f"{label} unreadable ({sanitize_err(str(exc))}){suffix}"
+        ) from None
+    except ValueError as exc:
+        raise SignatureCheckError(
+            code, f"{label} unreadable ({sanitize_err(str(exc))}){suffix}"
+        ) from None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise SignatureCheckError(code, f"{label} is not a regular file")
+            raise SignatureCheckError(code, f"{label} is not a regular file{suffix}")
         data = os.read(fd, max_bytes + 1)
     finally:
         os.close(fd)
     if len(data) > max_bytes:
-        raise SignatureCheckError(code, f"{label} exceeds {max_bytes} bytes")
+        raise SignatureCheckError(code, f"{label} exceeds {max_bytes} bytes{suffix}")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        raise SignatureCheckError(code, f"{label} is not UTF-8") from None
+        raise SignatureCheckError(code, f"{label} is not UTF-8{suffix}") from None
 
 
 def _validated_deploy_root(value, *, strip: bool = True) -> str:
@@ -360,25 +377,35 @@ def resolve_deploy_root(environ=None) -> str:
     raw_cfg = env.get("WORKRO_CONFIG_DIR")
     config_dir = None
     if isinstance(raw_cfg, str) and raw_cfg.strip():
-        config_dir = os.path.abspath(_expand_home(raw_cfg.strip(), home))
+        config_dir = _expand_home(raw_cfg.strip(), home)
     elif isinstance(home, str) and home and os.path.isabs(home):
         config_dir = os.path.join(home, ".config", "workro")
 
     if config_dir is not None:
+        if "\0" in config_dir:
+            raise SignatureCheckError(
+                "deploy_config_invalid",
+                f"WORKRO_CONFIG_DIR 包含非法字符；{_DEPLOY_ROOT_GUIDANCE}",
+            )
         cfg_path = os.path.join(config_dir, "deploy.json")
-        text = _read_regular_small(cfg_path, "deploy.json", "deploy_config_invalid")
+        text = _read_regular_small(
+            cfg_path,
+            "deploy.json",
+            "deploy_config_invalid",
+            guidance=_DEPLOY_ROOT_GUIDANCE,
+        )
         if text is not None:
             try:
                 doc = json.loads(text)
             except ValueError:
                 raise SignatureCheckError(
                     "deploy_config_invalid",
-                    "deploy.json 不是合法 JSON；请修正 deploy.json 或设置 WORKRO_DEPLOY_ROOT",
+                    f"deploy.json 不是合法 JSON；{_DEPLOY_ROOT_GUIDANCE}",
                 ) from None
             if not isinstance(doc, dict):
                 raise SignatureCheckError(
                     "deploy_config_invalid",
-                    "deploy.json 必须是 JSON 对象；请修正 deploy.json 或设置 WORKRO_DEPLOY_ROOT",
+                    f"deploy.json 必须是 JSON 对象；{_DEPLOY_ROOT_GUIDANCE}",
                 )
             if "deploy_root" in doc:
                 return _validated_deploy_root(doc["deploy_root"])
@@ -466,6 +493,25 @@ def _validate_glob_segment(seg: str) -> bool:
             body_start = i + 1 + (1 if (i + 1 < n and seg[i + 1] in ("!", "^")) else 0)
             if j == body_start:
                 return False
+            body = seg[body_start:j]
+            if "[:" in body or "[." in body or "[=" in body:
+                return False
+            idx = 0
+            prev_was_range = False
+            while idx < len(body):
+                if idx + 2 < len(body) and body[idx + 1] == "-":
+                    if body[idx] == "-" or body[idx + 2] == "-":
+                        return False
+                    lo, hi = ord(body[idx]), ord(body[idx + 2])
+                    if lo > hi:
+                        return False
+                    idx += 3
+                    prev_was_range = True
+                else:
+                    if body[idx] == "-" and prev_was_range:
+                        return False
+                    idx += 1
+                    prev_was_range = False
             i = j + 1
         else:
             i += 1
@@ -591,7 +637,9 @@ def _path_matches_entry(rel_path: str, pat_segs: tuple, dir_only: bool) -> bool:
     if any(not seg for seg in lit_segs):
         return False
     if dir_only:
-        return _match_segments(lit_segs, pat_segs + ("*", "**"))
+        return len(lit_segs) >= 2 and any(
+            _match_segments(lit_segs[:k], pat_segs) for k in range(1, len(lit_segs))
+        )
     has_meta = any(any(ch in seg for ch in ("*", "?", "[")) for seg in pat_segs)
     if not has_meta:
         return lit_segs == pat_segs or (
@@ -854,8 +902,10 @@ def fetch_pr_changed_files(gh_bin, repo: str, pr_num, head_sha: str, pr_detail: 
             "changed_files_incomplete",
             f"PR #{pr_num} 缺少合法的 changed_files 计数（{expected!r}）",
         )
-    items = []
+    paths = []
+    seen_filenames = set()
     page = 1
+    row_idx = 0
     while True:
         ep = f"repos/{repo}/pulls/{pr_num}/files?per_page=100&page={page}"
         try:
@@ -876,111 +926,159 @@ def fetch_pr_changed_files(gh_bin, repo: str, pr_num, head_sha: str, pr_detail: 
                 "changed_files_incomplete",
                 f"PR #{pr_num} 文件列表第 {page} 页未返回 JSON 数组",
             )
-        items.extend(data)
-        if len(items) > expected:
-            raise SignatureCheckError(
-                "changed_files_incomplete",
-                f"PR #{pr_num} 文件列表条目数（{len(items)}）超过 changed_files（{expected}）",
-            )
+        for entry in data:
+            row_idx += 1
+            if not isinstance(entry, dict):
+                raise SignatureCheckError(
+                    "changed_files_incomplete", f"PR #{pr_num} 文件列表第 {row_idx} 项不是 JSON 对象"
+                )
+            filename = entry.get("filename")
+            if (
+                not isinstance(filename, str)
+                or not filename
+                or filename != filename.strip()
+                or filename.startswith("/")
+                or "\0" in filename
+            ):
+                raise SignatureCheckError(
+                    "changed_files_incomplete",
+                    f"PR #{pr_num} 文件列表第 {row_idx} 项 filename 非法：{filename!r}",
+                )
+            if filename in seen_filenames:
+                raise SignatureCheckError(
+                    "changed_files_incomplete",
+                    f"PR #{pr_num} 文件列表包含重复条目：{filename}",
+                )
+            seen_filenames.add(filename)
+            paths.append(filename)
+            prev = entry.get("previous_filename")
+            if prev is not None:
+                if (
+                    not isinstance(prev, str)
+                    or not prev
+                    or prev != prev.strip()
+                    or prev.startswith("/")
+                    or "\0" in prev
+                ):
+                    raise SignatureCheckError(
+                        "changed_files_incomplete",
+                        f"PR #{pr_num} 文件列表第 {row_idx} 项 previous_filename 非法：{prev!r}",
+                    )
+                paths.append(prev)
+            elif entry.get("status") == "renamed":
+                raise SignatureCheckError(
+                    "changed_files_incomplete",
+                    f"PR #{pr_num} 重命名条目（{filename}）缺少 previous_filename",
+                )
+            if len(seen_filenames) > expected:
+                raise SignatureCheckError(
+                    "changed_files_incomplete",
+                    f"PR #{pr_num} 文件列表去重条目数（{len(seen_filenames)}）超过 changed_files（{expected}）",
+                )
         if len(data) < 100:
             break
         page += 1
         if page > MAX_FILES_API_PAGES:
             raise SignatureCheckError(
                 "changed_files_incomplete",
-                f"PR #{pr_num} 文件列表超过分页上限（已读 {len(items)}，期望 {expected}）",
+                f"PR #{pr_num} 文件列表超过分页上限（已读 {len(seen_filenames)}，期望 {expected}）",
             )
-    if len(items) != expected:
+    if len(seen_filenames) != expected:
         raise SignatureCheckError(
             "changed_files_incomplete",
-            f"PR #{pr_num} 文件列表不完整（API 返回 {len(items)} 项，PR changed_files={expected}）",
+            f"PR #{pr_num} 文件列表不完整（API 返回 {len(seen_filenames)} 项去重文件，PR changed_files={expected}）",
         )
-    paths = []
-    for idx, entry in enumerate(items, 1):
-        if not isinstance(entry, dict):
-            raise SignatureCheckError(
-                "changed_files_incomplete", f"PR #{pr_num} 文件列表第 {idx} 项不是 JSON 对象"
-            )
-        filename = entry.get("filename")
-        if (
-            not isinstance(filename, str)
-            or not filename
-            or filename != filename.strip()
-            or filename.startswith("/")
-        ):
-            raise SignatureCheckError(
-                "changed_files_incomplete",
-                f"PR #{pr_num} 文件列表第 {idx} 项 filename 非法：{filename!r}",
-            )
-        paths.append(filename)
-        prev = entry.get("previous_filename")
-        if prev is not None:
-            if (
-                not isinstance(prev, str)
-                or not prev
-                or prev != prev.strip()
-                or prev.startswith("/")
-            ):
-                raise SignatureCheckError(
-                    "changed_files_incomplete",
-                    f"PR #{pr_num} 文件列表第 {idx} 项 previous_filename 非法：{prev!r}",
-                )
-            paths.append(prev)
-        elif entry.get("status") == "renamed":
-            raise SignatureCheckError(
-                "changed_files_incomplete",
-                f"PR #{pr_num} 重命名条目（{filename}）缺少 previous_filename",
-            )
     return paths
+
+
+_DIFF_GIT_ENV_STRIP = (
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+)
+
+
+def _run_git_isolated(repo_dir: str, *args: str) -> subprocess.CompletedProcess:
+    env = clean_git_env()
+    for k in _DIFF_GIT_ENV_STRIP:
+        env.pop(k, None)
+    for k in list(env):
+        if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(k, None)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo_dir, *args],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"执行 git 失败（{' '.join(args)}）：{sanitize_err(str(exc))}",
+        ) from None
 
 
 def git_commit_changed_files(repo_dir: str, sha: str) -> list:
     """List changed files for a merged commit against its first parent (renames yield old and new paths)."""
-    cp_parents = run_git(repo_dir, "rev-list", "--parents", "-n", "1", sha)
-    if cp_parents.returncode != 0:
+    cp_commit = _run_git_isolated(repo_dir, "cat-file", "commit", sha)
+    if cp_commit.returncode != 0:
         raise SignatureCheckError(
             "changed_files_incomplete",
-            f"无法读取提交 {sha} 的父提交：{sanitize_err(cp_parents.stderr)}",
+            f"无法读取提交 {sha} 的提交对象：{sanitize_err(cp_commit.stderr)}",
         )
-    tokens = cp_parents.stdout.strip().split()
-    if not tokens or tokens[0].lower() != sha.lower():
-        raise SignatureCheckError(
-            "changed_files_incomplete",
-            f"git rev-list --parents 返回异常：{sanitize_err(cp_parents.stdout)}",
-        )
-    for tok in tokens:
-        if not SHA_RE.fullmatch(tok):
-            raise SignatureCheckError(
-                "changed_files_incomplete", f"git rev-list --parents 包含非法 SHA：{tok}"
-            )
-    if len(tokens) == 1:
-        cp = run_git(
-            repo_dir,
-            "-c",
-            "core.quotepath=off",
-            "diff-tree",
-            "--no-commit-id",
-            "--root",
-            "-r",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            sha,
-        )
+    parents = []
+    for line in cp_commit.stdout.splitlines():
+        if line == "":
+            break
+        if line.startswith("parent "):
+            parent_sha = line[7:].strip()
+            if not SHA_RE.fullmatch(parent_sha):
+                raise SignatureCheckError(
+                    "changed_files_incomplete",
+                    f"提交 {sha} 包含非法父提交 SHA：{parent_sha}",
+                )
+            parents.append(parent_sha.lower())
+
+    diff_prefix = (
+        "-c", "core.quotepath=off",
+        "-c", "diff.ignoreSubmodules=none",
+        "-c", "diff.renames=false",
+        "-c", "diff.external=",
+        "-c", "diff.relative=false",
+        "-c", "diff.noprefix=false",
+        "-c", "diff.mnemonicPrefix=false",
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "--no-renames",
+        "--no-ext-diff",
+        "--ignore-submodules=none",
+        "--name-only",
+        "-z",
+    )
+    if not parents:
+        cp = _run_git_isolated(repo_dir, *diff_prefix, "--root", sha)
     else:
-        parent = tokens[1]
-        cp = run_git(
-            repo_dir,
-            "-c",
-            "core.quotepath=off",
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            parent,
-            sha,
-        )
+        parent = parents[0]
+        cp_check = _run_git_isolated(repo_dir, "rev-parse", "--verify", "-q", f"{parent}^{{commit}}")
+        if cp_check.returncode != 0 or cp_check.stdout.strip().lower() != parent:
+            raise SignatureCheckError(
+                "commit_parent_unavailable",
+                f"commit_parent_unavailable: 提交 {sha} 的第一父提交 {parent} 在本地仓库不可用（疑似浅克隆，拒绝使用根差异）",
+            )
+        cp = _run_git_isolated(repo_dir, *diff_prefix, parent, sha)
     if cp.returncode != 0:
         raise SignatureCheckError(
             "changed_files_incomplete",
@@ -1078,17 +1176,18 @@ def verify_head_signatures(
     if caller_tier not in (None, "small", "normal", "high"):
         raise SignatureCheckError("invalid_tier", f"非法的 tier：{caller_tier!r}", notices=policy.notices)
 
+    files = changed_files() if callable(changed_files) else changed_files
+    if files is None:
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"PR #{pr_num} 缺少变更文件列表，无法核验变更完整性",
+            notices=policy.notices,
+        )
+
     if caller_tier == "high":
         tier = "high"
         tier_reason = "caller"
     elif policy.high_tier_paths is not None:
-        files = changed_files() if callable(changed_files) else changed_files
-        if files is None:
-            raise SignatureCheckError(
-                "changed_files_incomplete",
-                f"PR #{pr_num} 缺少变更文件列表，无法评估 high-tier-paths",
-                notices=policy.notices,
-            )
         matched = match_high_tier_path(files, policy.high_tier_paths)
         if matched is not None:
             tier = "high"
@@ -1164,6 +1263,40 @@ def verify_head_signatures(
             if first_code is None:
                 first_code = code
             reasons.append(info)
+
+    if policy.trusted_signers is not None:
+        merger_low = merger_login.strip().lower()
+        checked_set = set(contexts_to_check)
+        seen_extra_88 = set()
+        for entry in statuses:
+            if not isinstance(entry, dict):
+                continue
+            ctx = entry.get("context")
+            if (
+                not isinstance(ctx, str)
+                or not ctx.startswith("88/")
+                or ctx in checked_set
+                or ctx in seen_extra_88
+            ):
+                continue
+            # GitHub returns statuses newest first; the first entry for ctx is its latest status.
+            seen_extra_88.add(ctx)
+            ok_actor, info = validate_actor(
+                entry.get("creator"),
+                policy.trusted_signers,
+                f"PR #{pr_num} head {head_low} 的 {ctx} 创建者 creator",
+                head_low,
+            )
+            if not ok_actor:
+                if first_code is None:
+                    first_code = "signature_untrusted"
+                reasons.append(info)
+            elif info == merger_low:
+                if first_code is None:
+                    first_code = "signer_matches_merger"
+                reasons.append(
+                    f"PR #{pr_num} head {head_low} 的 {ctx} 创建者（{info}）不得与合并者（{merger_low}）相同"
+                )
 
     if reasons:
         raise SignatureCheckError(
@@ -1350,6 +1483,13 @@ def cmd_verify(args) -> None:
     if not git_commit_exists(args.repo_dir, target):
         fail(f"目标提交不存在于源仓库：{target}")
 
+    try:
+        policy = load_signature_policy(args.dest_root)
+    except SignatureCheckError as exc:
+        fail(exc.message)
+    for notice in policy.notices:
+        print(f"deploy-gate: {notice}")
+
     last_sha = read_last_deployed(args.dest_root)
     if last_sha is None:
         commits = [target]
@@ -1364,13 +1504,6 @@ def cmd_verify(args) -> None:
 
     if not commits:
         sys.exit(0)
-
-    try:
-        policy = load_signature_policy(args.dest_root)
-    except SignatureCheckError as exc:
-        fail(exc.message)
-    for notice in policy.notices:
-        print(f"deploy-gate: {notice}")
 
     gh_bin = resolve_production_gh()
     for sha in commits:
