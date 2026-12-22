@@ -470,13 +470,14 @@ class Hosted:
                 raise gate.SignatureCheckError("api_failed", str(exc)) from None
 
         for task in tasks:
-            self.pull(task, queued=task != tasks[-1])
+            pr = self.pull(task, queued=task != tasks[-1])
             try:
                 gate.verify_head_signatures(
                     repo=self.repo,
                     pr_num=task.pr,
                     head_sha=task.head,
                     policy=policy,
+                    pr_detail=pr,
                     base_contexts=(gate.DEFAULT_REVIEW_CONTEXT,),
                     caller_tier="high" if task.risk == "high" else "normal",
                     merger_login=merger_login,

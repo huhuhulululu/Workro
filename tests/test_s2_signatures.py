@@ -68,6 +68,9 @@ if args[:2] == ["api", "graphql"]:
     sys.exit(0)
 assert args[0] == "api" and len(args) == 4 and args[2] == "--hostname" and bool(args[3]), args
 ep = args[1]
+overrides = state.get("responses", {{}})
+if ep in overrides:
+    print(json.dumps(overrides[ep])); sys.exit(0)
 if ep == "user":
     if state.get("user_rc", 0) != 0: sys.stderr.write("user err\\n"); sys.exit(state["user_rc"])
     print(json.dumps(state["user"])); sys.exit(0)
@@ -76,6 +79,11 @@ pr = {{"number": {pr_num}, "state": "closed" if merged else "open", "merged": me
       "base": {{"ref": "main", "repo": {{"full_name": repo}}}}, "head": {{"sha": state["head"]}},
       "merged_at": "2026-01-01T00:00:00Z" if merged else None,
       "merge_commit_sha": state.get("target") if merged else None, "merged_by": state.get("merged_by")}}
+pr["changed_files"] = state.get("changed_files", len(state.get("files", [])))
+if ep.startswith(f"repos/{{repo}}/pulls/{pr_num}/files?per_page=100&page="):
+    page = int(ep.split("page=")[-1])
+    if page == state.get("failed_files_page"): sys.exit(1)
+    print(json.dumps(state["files"][(page-1)*100:page*100])); sys.exit(0)
 if ep == f"repos/{{repo}}/pulls/{pr_num}": print(json.dumps(pr)); sys.exit(0)
 if ep == f"repos/{{repo}}/commits/{{state.get('target')}}/pulls": print(json.dumps([pr])); sys.exit(0)
 if ep.startswith(f"repos/{{repo}}/commits/") and "/statuses?" in ep:
@@ -129,7 +137,7 @@ class _MergePrHarness:
                       "statuses_by_head": {self.head: [_st("88/review", "success", "operator")]}, "head": self.head}
         _install_fake_gh(self.fake_bin / "gh", 42)
 
-    def run(self, *extra_leading, env_overrides=None, cwd=None):
+    def run(self, *extra_leading, env_overrides=None, cwd=None, batch=()):
         self.state_json.write_text(json.dumps(self.state), encoding="utf-8")
         self.calls_log.write_text("", encoding="utf-8")
         env = {"PATH": str(self.fake_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
@@ -139,7 +147,7 @@ class _MergePrHarness:
                "FAKE_GH_CALLS": str(self.calls_log), "FAKE_GH_STATE": str(self.state_json), "FAKE_REPO": REPO}
         for k, v in (env_overrides or {}).items():
             env.pop(k, None) if v is None else env.__setitem__(k, v)
-        cp = subprocess.run(["bash", str(MERGE_PR_SH), *extra_leading, "42", self.head, str(self.gate_file)],
+        cp = subprocess.run(["bash", str(MERGE_PR_SH), *extra_leading, "42", self.head, str(self.gate_file), *batch],
                             env=env, cwd=cwd, capture_output=True, text=True, timeout=60)
         return cp, [json.loads(ln) for ln in self.calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
@@ -425,9 +433,11 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self.assertEqual(dg.verify().returncode, 3)
         # G1 at deploy verify and deploy merge: newer 88/\u017f failure hides older 88/S success.
         dg.state.pop("statuses_pages_by_head", None)
-        dg.state["statuses_by_head"] = {HEAD_A: [_st("88/\u017f", "failure", "signer"), _st("88/S", "success", "signer")]}
-        self.assertEqual(dg.verify("--review-context=88/S").returncode, 3)
-        cp_g1, calls_g1 = dg.merge("--review-context=88/S")
+        dg.state["statuses_by_head"] = {HEAD_A: [_st("88/review", "success", "signer"),
+                                                _st("88/\u017f", "failure", "signer"), _st("88/S", "success", "signer")]}
+        contexts = ("--review-context=88/review", "--review-context=88/S")
+        self.assertEqual(dg.verify(*contexts).returncode, 3)
+        cp_g1, calls_g1 = dg.merge(*contexts)
         self.assertEqual(cp_g1.returncode, 3)
         self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_g1))
 

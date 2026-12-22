@@ -191,6 +191,7 @@ class DeployRootScriptTests(unittest.TestCase):
         result = gate.deploy()
         verifier = (
             "deploy-gate: trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)\n"
+            "deploy-gate: high-tier-paths absent: path tiers are off\n"
             "deploy-gate: PR #7 tier=unknown reason=tier_not_known\n"
         )
         drift = f"drift=0 {gate.env['TARGET']}\n"
@@ -231,6 +232,7 @@ class DeployRootScriptTests(unittest.TestCase):
 
         verifier = (
             "deploy-gate: trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)\n"
+            "deploy-gate: high-tier-paths absent: path tiers are off\n"
             "deploy-gate: PR #7 tier=unknown reason=tier_not_known\n"
         )
         drift = f"drift=0 {gate.env['TARGET']}\n"
