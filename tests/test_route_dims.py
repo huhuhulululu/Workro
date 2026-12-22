@@ -580,8 +580,12 @@ class WorkKindsRoutingTest(unittest.TestCase):
                 node["data_level"] = data_level
                 node["work_kinds"] = ["frontend"]
 
-                # Preferred work_kinds rating is cloud-only: must stay local via local fallback.
                 res = route(node, config, snapshot, NOW)
+                if data_level == "phi":
+                    self.assertIsNone(res["placement"])
+                    self.assertEqual(res["reason"], "data_level_phi_no_model")
+                    continue
+                # Preferred work_kinds rating is cloud-only: must stay local via local fallback.
                 self.assertEqual(res["placement"], "local")
                 self.assertEqual(res["lane_id"], "codex-local")
                 self.assertEqual(res["agent"], "codex")

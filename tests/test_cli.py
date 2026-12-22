@@ -1190,7 +1190,7 @@ class CliTests(unittest.TestCase):
         with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
             code, rows, _ = self.invoke("route", "item-1")
         self.assertEqual(code, 1)
-        self.assertEqual(rows[0]["reason"], "data_level_local_only")
+        self.assertEqual(rows[0]["reason"], "data_level_phi_no_model")
         self.assertFalse(any(event.get("type") == "route" for event in Ledger(self.state).read_events()))
 
     def test_route_refuses_unclaimed_unknown_done_and_unknown_submitted(self):

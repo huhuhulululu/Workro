@@ -17,7 +17,7 @@ from typing import Optional
 import unittest
 from unittest.mock import Mock, patch
 
-from tests.cli_harness import CliFlowMixin
+from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.replay_helpers import REPLAY_READINGS_MAP
 from workro import dispatch as workro_dispatch
 from workro import route as workro_route
@@ -463,6 +463,7 @@ def _run_cap_wave(mode: str, *, interleave: bool):
     state = root / "state"
     state.mkdir()
     (root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}), encoding="utf-8")
+    write_synthetic_repo_policy(root, "fixture")
     task = root / "task.txt"
     task.write_text("Synthetic lane cap task.\n", encoding="utf-8")
     args = ["--repo", "fixture", "--data-level", "normal", "--config-dir", str(root), "--state-dir", str(state), "--run-id", "capwave", "--base-sha", "a" * 40, "--poll-interval", "0.01", "--timeout", "2", "--scope-check-off"]

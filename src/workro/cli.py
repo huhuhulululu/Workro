@@ -28,6 +28,7 @@ from . import vm_adapter
 from . import intake_split
 from .host_reservations import unknown_submitted_nodes
 from .ledger import Ledger, LedgerError
+from . import policy as workro_policy
 from .policy import ConfigFileError, read_optional_config_object, resolve_config_dir
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
@@ -218,6 +219,19 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
         for _, filename, spec in specs:
             if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
                 raise ValueError(f"{filename}: invalid est_lines")
+        repo_decision = workro_policy.resolve_run_data_level(a.repo, config_dir=cfg_dir)
+        if not repo_decision.allow_model or repo_decision.data_level not in ("normal", "local_only"):
+            raise workro_policy.DataLevelStop(
+                repo_decision.reason or workro_policy.POLICY_UNREADABLE_REASON,
+                repo_decision.message or "repo policy refused batch",
+            )
+        for _, filename, spec in specs:
+            spec_level = workro_policy.stricter_data_level(repo_decision.data_level, spec.get("data_level", a.data_level))
+            if spec_level == workro_policy.NO_MODEL_LEVEL:
+                raise workro_policy.DataLevelStop(
+                    workro_policy.DATA_LEVEL_NO_MODEL_REASON,
+                    f"data_level 'phi' forbids all model calls for repo {a.repo!r}",
+                )
         raise ValueError(f"preflight: {orca_env_err}")
     return plan_check.run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json)
 
@@ -1761,7 +1775,29 @@ def _split_route_fn(runner, gateway_runner):
         config = load_config(config_dir=cfg_dir, enforce_launch_qualification=False)
         if not isinstance(config, dict) or "reason" in config:
             return {"reason": config.get("reason") if isinstance(config, dict) else "invalid_routing_config"}
-        node = {**node, "data_level": "normal", "data": _derive_node_data(node.get("repo"), "normal", config)}
+        if "data_level" in node:
+            derived_level = node["data_level"]
+            if derived_level is None or type(derived_level) is not str or derived_level not in workro_policy.VALID_DATA_LEVELS:
+                return {"reason": workro_policy.INVALID_DATA_LEVEL_REASON}
+            if derived_level == workro_policy.NO_MODEL_LEVEL:
+                return {"reason": workro_policy.DATA_LEVEL_NO_MODEL_REASON}
+        else:
+            pol_dec = workro_policy.derive_run_data_level(node.get("repo"), config.get("repo_policy"))
+            if not pol_dec.allow_model or pol_dec.data_level not in ("normal", "local_only"):
+                return {"reason": pol_dec.reason or workro_policy.POLICY_UNREADABLE_REASON}
+            derived_level = pol_dec.data_level
+        if derived_level == "local_only":
+            lanes_list = (config.get("lanes") or {}).get("lanes") if isinstance(config.get("lanes"), dict) else None
+            has_live_local = isinstance(lanes_list, list) and any(
+                isinstance(lane, dict)
+                and lane.get("placement") == "local"
+                and lane.get("status") == "live"
+                and not lane.get("paused")
+                for lane in lanes_list
+            )
+            if not has_live_local:
+                return {"reason": "data_level_local_only"}
+        node = {**node, "data_level": derived_level, "data": _derive_node_data(node.get("repo"), derived_level, config)}
         gateway_exec = gateway_runner if gateway_runner is not None else runner
         try:
             provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
@@ -1774,6 +1810,65 @@ def _split_route_fn(runner, gateway_runner):
         if isinstance(snapshot, dict) and "reason" in snapshot: return {"reason": snapshot["reason"]}
         return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat())
     return route_fn
+
+
+def _dispatch_data_level_refusal(ledger, events, node_id, placement_override=None):
+    """Fail closed before dispatch if effective data level is phi or violates a pinned run data level."""
+    try:
+        env_pin = workro_policy.read_env_data_level_pin()
+    except (OSError, ValueError):
+        return workro_policy.INVALID_DATA_LEVEL_REASON
+    if env_pin is not None and env_pin["data_level"] == workro_policy.NO_MODEL_LEVEL:
+        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
+    accepted = _accepted_handovers(events)
+    target_handover = None
+    target_node = None
+    for handover in reversed(accepted):
+        try:
+            nodes = _nodes_from_handover(handover, ledger.state_dir)
+        except (OSError, ValueError, KeyError, TypeError, GraphError):
+            continue
+        match = next((item for item in nodes if item.get("id") == node_id), None)
+        if match is not None:
+            target_handover = handover
+            target_node = match
+            break
+    if target_handover is None or target_node is None:
+        return None
+    repo = target_handover.get("repo")
+    if env_pin is not None and repo != env_pin["repo"]:
+        return workro_policy.INVALID_DATA_LEVEL_REASON
+    try:
+        handover_record = _handover_record(target_handover, ledger.state_dir)
+    except (OSError, ValueError, KeyError, TypeError, GraphError):
+        return None
+    levels = []
+    own_level = _effective_handover_data_level(handover_record, target_handover)
+    if type(own_level) is str and own_level in workro_policy.VALID_DATA_LEVELS:
+        levels.append(own_level)
+    for ev in events:
+        if ev.get("type") == "graph_accepted" and ev.get("node") == target_handover.get("node") and "data_level" in ev:
+            lv = ev["data_level"]
+            if type(lv) is str and lv in workro_policy.VALID_DATA_LEVELS:
+                levels.append(lv)
+    if env_pin is not None:
+        levels.append(env_pin["data_level"])
+    node_data = target_node.get("data")
+    if isinstance(node_data, dict) and node_data.get("repo_class") == "phi":
+        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
+    if any(lv == workro_policy.NO_MODEL_LEVEL for lv in levels):
+        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
+    if workro_route._policy_repo_is_phi(repo, workro_policy.load_repo_policy()):
+        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
+    if env_pin is not None and env_pin["data_level"] == "local_only":
+        if placement_override is not None:
+            err, parsed = parse_run_placement_constraint(placement_override)
+            if err is None and parsed[0] != "any" and parsed != ("host", "local") and parsed != ("placement", "local"):
+                return "data_level_local_only"
+        latest_rt = next((ev for ev in reversed(events) if ev.get("node") == node_id and ev.get("type") == "route"), None)
+        if latest_rt is not None and latest_rt.get("placement") not in (None, "local"):
+            return "data_level_local_only"
+    return None
 
 
 def _run_split(args, reply_source, route_fn, runner, gateway_runner):
@@ -2082,6 +2177,17 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     return _route_excluded(config["reason"])
                 route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=inherited_data_level)
                 if route_input is None: return _route_excluded("invalid_node")
+                try:
+                    pinned_dl = workro_policy.read_env_data_level_pin(expected_repo=route_input.get("repo"))
+                except (OSError, ValueError):
+                    return _route_excluded(workro_policy.INVALID_DATA_LEVEL_REASON)
+                if pinned_dl is not None:
+                    tightened_dl = workro_policy.stricter_data_level(route_input["data_level"], pinned_dl["data_level"])
+                    if tightened_dl != route_input["data_level"]:
+                        route_input["data_level"] = tightened_dl
+                        route_input["data"] = _derive_node_data(route_input.get("repo"), tightened_dl, config)
+                if workro_route._data_level_is_phi(route_input, config):
+                    return _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
                 codex_rewrite = route_input.get("type") == "implement" and args.codex_rewrite
@@ -2180,6 +2286,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
+            dl_refusal = _dispatch_data_level_refusal(ledger, events, args.node_id, placement_override=args.placement)
+            if dl_refusal is not None:
+                return _emit_result(1, {"dispatched": False, "dispatch_outcome": "refused", "submitted": False, "reason": dl_refusal})
             extra = {"placement_constraint": args.placement} if args.placement is not None else {}
             with _pre_submit_failures_keep_lane():
                 return _call_json(

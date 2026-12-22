@@ -15,6 +15,7 @@ REPO_ROOT = Path(os.path.realpath(str(Path(__file__).resolve().parent.parent)))
 DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 
+from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
 from tests.test_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, exec_local, ledger, orca_probe, policy, scopecheck  # noqa: E402
@@ -387,6 +388,7 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
             "entries": {"orca_cmd": "orca", "git_cmd": "git"},
         }
         (self.cfg_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
 
     def _write_stubs(self, *, repo_path: Path | None = None, workro_extra: dict | None = None) -> None:
         self.orca_state.write_text(json.dumps({
