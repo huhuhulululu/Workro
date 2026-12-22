@@ -79,6 +79,50 @@ def _confirmed_no_effects(doc: Mapping[str, Any]) -> bool:
     )
 
 
+def _key_at_depth(value: Any, key: str) -> bool:
+    if isinstance(value, Mapping):
+        if key in value:
+            return True
+        return any(_key_at_depth(v, key) for v in value.values())
+    if isinstance(value, list):
+        return any(_key_at_depth(item, key) for item in value)
+    return False
+
+
+def _effects_applied_absent(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        if "effectsApplied" in value:
+            return False
+        return all(_effects_applied_absent(v) for v in value.values())
+    if isinstance(value, list):
+        return all(_effects_applied_absent(item) for item in value)
+    return True
+
+
+def _confirmed_no_start(rc: Optional[int], stdout: str, stderr: str, retry_op: Optional[str]) -> bool:
+    if retry_op is not None:
+        return False
+    if rc != 1 or stderr:
+        return False
+    doc = _parse(stdout)
+    if not isinstance(doc, Mapping) or doc.get("ok") is not False:
+        return False
+    err = doc.get("error")
+    if not isinstance(err, Mapping):
+        return False
+    code = err.get("code")
+    if code not in ("selector_not_found", "invalid_argument"):
+        return False
+    for forbidden in ("operationId", "sessionId", "result"):
+        if _key_at_depth(doc, forbidden):
+            return False
+    if not _effects_applied_absent(doc):
+        return False
+    if _op_id(stdout, stderr):
+        return False
+    return True
+
+
 def _op_id(stdout: str, stderr: str) -> Optional[str]:
     for chunk in (stdout, stderr):
         doc = _parse(chunk)
@@ -158,6 +202,10 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
     if isinstance(doc, Mapping) and doc.get("ok") is False:
         reason = _err_code(doc) or (f"orca_launch_exit_{rc}" if rc else "orca_launch_refused")
         if _confirmed_no_effects(doc):
+            if retry_op is None:
+                _clear(path)
+            return _out("refused", reason, resume)
+        if _confirmed_no_start(rc, stdout, stderr, retry_op):
             if retry_op is None:
                 _clear(path)
             return _out("refused", reason, resume)
