@@ -295,15 +295,33 @@ class SharedSignatureVerifierTests(unittest.TestCase):
                 GATE.resolve_deploy_root({"WORKRO_CONFIG_DIR": str(base / "empty"), "HOME": str(base / "no-home")})
             self.assertEqual(unset.exception.code, "deploy_root_unset")
 
-            tilde_cfg = base / "tilde-cfg"; tilde_cfg.mkdir()
-            (tilde_cfg / "deploy.json").write_text(json.dumps({"deploy_root": "~/root"}), encoding="utf-8")
+            tilde_cfg, mid_tilde_cfg = base / "tilde-cfg", base / "mid-tilde-cfg"
+            for d, val in ((tilde_cfg, "~/root"), (mid_tilde_cfg, "/tmp/mid~root")):
+                d.mkdir()
+                (d / "deploy.json").write_text(json.dumps({"deploy_root": val}), encoding="utf-8")
             for env_case in (
-                {"WORKRO_DEPLOY_ROOT": "~/root", "HOME": str(home)}, {"WORKRO_CONFIG_DIR": "~/cfg", "HOME": str(home)},
+                {"WORKRO_DEPLOY_ROOT": "~/root", "HOME": str(home)}, {"WORKRO_DEPLOY_ROOT": "/tmp/mid~root", "HOME": str(home)},
+                {"WORKRO_CONFIG_DIR": "~/cfg", "HOME": str(home)}, {"WORKRO_CONFIG_DIR": "/tmp/mid~cfg", "HOME": str(home)},
                 {"WORKRO_CONFIG_DIR": "~user/cfg", "HOME": str(home)}, {"WORKRO_CONFIG_DIR": str(tilde_cfg), "HOME": str(home)},
+                {"WORKRO_CONFIG_DIR": str(mid_tilde_cfg), "HOME": str(home)},
+                {"WORKRO_DEPLOY_ROOT": str(r_env), "WORKRO_CONFIG_DIR": "~/cfg", "HOME": str(home)},
+                {"WORKRO_DEPLOY_ROOT": str(r_env), "WORKRO_CONFIG_DIR": "/tmp/mid~cfg", "HOME": str(home)},
             ):
                 with self.subTest(tilde=env_case), self.assertRaises(GATE.SignatureCheckError) as exc:
                     GATE.resolve_deploy_root(env_case)
                 self.assertEqual(exc.exception.code, "deploy_tilde_unsupported")
+
+            # G2: tilde anywhere in WORKRO_CONFIG_DIR (even when WORKRO_DEPLOY_ROOT is set) or WORKRO_DEPLOY_ROOT refuses at ship & merge-pr.sh.
+            mid_cfg_real = base / "cfg~mid"; mid_cfg_real.mkdir()
+            (mid_cfg_real / "denylist.txt").write_text("# empty\n", encoding="utf-8")
+            for overrides in ({"WORKRO_CONFIG_DIR": str(mid_cfg_real)}, {"WORKRO_CONFIG_DIR": "~/cfg"}, {"WORKRO_DEPLOY_ROOT": "/tmp/mid~root"}):
+                with self.subTest(g2_cli=overrides):
+                    cli_t = self._ship(); cli_t.env_overrides = overrides
+                    res_t = cli_t.invoke()
+                    self.assertNotEqual(res_t.returncode, 0); self.assertIn("deploy_tilde_unsupported", res_t.stderr)
+                    cp_t, calls_t = _MergePrHarness(self).run(env_overrides=overrides)
+                    self.assertEqual(cp_t.returncode, 9); self.assertIn("deploy_tilde_unsupported", cp_t.stdout)
+                    self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_t))
 
             # Carry-over negative case: relative HOME with valid deploy.json below it refuses at unit, ship & merge-pr.sh.
             rel_parent = base / "rel-parent"
@@ -367,13 +385,17 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self._verify(pol_on, [_st("88/review", "success", "signer", created_at="2020-01-01T00:00:00Z"),
                               _st("88/review", "failure", "operator", created_at="2026-01-01T00:00:00Z")], merger_login="operator")
 
-        # (e) Case-folding with signers vs case-sensitive base behavior without signers.
+        # (e) Casefold (not lower) with signers vs case-sensitive base behavior without signers.
         with self.assertRaises(GATE.SignatureCheckError):
             self._verify(pol_on, [_st("88/Review", "failure", "signer"), _st("88/review", "success", "signer")], merger_login="operator")
         self._verify(pol_off, [_st("88/Review", "failure", "operator"), _st("88/review", "success", "operator")])
         with self.assertRaises(GATE.SignatureCheckError):
             self._verify(pol_on, [_st("88/review", "success", "signer"), _st("88/Blind", "failure", "signer"),
                                   _st("88/blind", "success", "signer")], caller_tier="normal", merger_login="operator")
+        # G1: U+017F (long s) folds to 's' under casefold (not lower); unconfigured 88/* also uses casefold.
+        with self.assertRaises(GATE.SignatureCheckError):
+            self._verify(pol_on, [_st("88/review", "success", "signer"), _st("88/\u017f", "success", "operator"),
+                                  _st("88/S", "success", "signer")], merger_login="operator")
 
         # (a) Unconfigured 88/x across two pages: older merger + newer signer passes; reverse refuses.
         fillers = [_st("ci/f", "success", "operator", id=500 - i) for i in range(98)]
@@ -385,14 +407,33 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         dg.state["statuses_pages_by_head"] = {HEAD_A: [[_st("88/review", "success", "signer", id=600), _st("88/X", "success", "operator", id=599), *fillers],
                                                        [_st("88/x", "success", "signer", id=1)]]}
         self.assertEqual(dg.verify().returncode, 3)
+        # G1 at deploy verify and deploy merge: newer 88/\u017f failure hides older 88/S success.
+        dg.state.pop("statuses_pages_by_head", None)
+        dg.state["statuses_by_head"] = {HEAD_A: [_st("88/\u017f", "failure", "signer"), _st("88/S", "success", "signer")]}
+        self.assertEqual(dg.verify("--review-context=88/S").returncode, 3)
+        cp_g1, calls_g1 = dg.merge("--review-context=88/S")
+        self.assertEqual(cp_g1.returncode, 3)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_g1))
 
     def test_d5_a3_paginated_statuses_snapshot_consistency(self):
         """D5/A3: multi-page reads re-check page 1 id; retry once on change; refuse twice-unstable or bad id."""
         fill = lambda start, n: [_st("ci/f", "success", "operator", id=start - i) for i in range(n)]
-        # 1. One page makes no extra request.
-        calls_one = []
-        self._verify(GATE.SignaturePolicy(frozenset({"operator"})), api_json=lambda ep, _s, _l: (calls_one.append(ep), [_st("88/review", "success", "operator")])[1])
-        self.assertEqual(len(calls_one), 1)
+        # 1. Below 100 statuses makes no extra request (1 call).
+        for count in (1, 99):
+            calls_one = []
+            page_under = [_st("88/review", "success", "operator"), *fill(98, count - 1)]
+            self._verify(GATE.SignaturePolicy(frozenset({"operator"})), api_json=lambda ep, _s, _l, p=page_under: (calls_one.append(ep), p)[1])
+            self.assertEqual(len(calls_one), 1)
+        # 1b. G3: exactly 100 statuses (empty page 2) counts as one page: 2 calls, no page-1 re-check, no id needed.
+        for label, first_entry in (("int_ids", _st("88/review", "success", "operator", id=100)),
+                                   ("missing_first_id", _st("88/review", "success", "operator"))):
+            with self.subTest(exact_100=label):
+                calls_100 = []
+                p100 = [first_entry, *fill(99, 99)]
+                self._verify(GATE.SignaturePolicy(frozenset({"operator"})),
+                             api_json=lambda ep, _s, _l, p=p100: (calls_100.append(ep), [] if "&page=2" in ep else p)[1])
+                self.assertEqual(len(calls_100), 2)
+                self.assertTrue(calls_100[1].endswith("&page=2"))
         # 2. Two unchanged pages pass (3 requests).
         calls_two = []
         p1, p2 = [_st("88/review", "success", "signer", id=200), *fill(199, 99)], [_st("ci/t", "success", "operator", id=1)]
@@ -454,25 +495,35 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self._check_all_four_refuse(lambda _h: [])
         self._check_all_four_refuse(lambda _h: [_st("88/review", "success", "reviewer"), _st("88/blind", "failure", "reviewer")],
                                     ship_risk="normal", tier_args=("--tier", "normal"))
-        # High tier with only 88/review -> refused before dispatch (ship) and at merge-pr.sh --tier high.
+        # High tier with only 88/review -> refused before dispatch (ship) and at merge-pr.sh --tier high; both print caller-specific reason.
         cli = self._ship()
         cli.head_statuses = {test_ship.HEAD: [_st("88/review", "success", "reviewer")]}
-        self.assertNotEqual(cli.invoke().returncode, 0); self.assertEqual(cli.dispatches, [])
+        res_ref = cli.invoke()
+        self.assertNotEqual(res_ref.returncode, 0); self.assertEqual(cli.dispatches, [])
+        self.assertIn("workro-ship: PR #7 tier=high reason=ship_task_risk", res_ref.stderr)
         mh = _MergePrHarness(self)
         cp_m, calls_m = mh.run("--tier", "high")
-        self.assertEqual(cp_m.returncode, 9); self.assertIn("tier=high reason=caller", cp_m.stdout)
+        self.assertEqual(cp_m.returncode, 9); self.assertIn("merge-pr: PR #42 tier=high reason=merge_pr_tier_option", cp_m.stdout)
         self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
         # Two configured contexts with one missing -> deploy gate exits 3 and prints tier unknown.
         dg = _DeployGateHarness(self)
         self.assertEqual(dg.verify("--review-context=88/review", "--review-context=workro/review").returncode, 3)
         cp_dm, _ = dg.merge("--review-context=88/review", "--review-context=workro/review")
-        self.assertEqual(cp_dm.returncode, 3); self.assertIn("tier=unknown reason=tier_not_known", cp_dm.stdout)
-        # Ship normal tier requires 88/review, passes --tier, and never writes 88/* status.
-        cli_ok = self._ship()
-        cli_ok.task, cli_ok.blind = cli_ok.evidence(7, test_ship.HEAD, "normal"), None
-        self.assertEqual(cli_ok.invoke().returncode, 0)
-        self.assertEqual(cli_ok.merge_tiers, ["normal"])
-        self.assertTrue(cli_ok.statuses and all(not s["context"].startswith("88/") for s in cli_ok.statuses))
+        self.assertEqual(cp_dm.returncode, 3); self.assertIn("deploy-gate: PR #7 tier=unknown reason=tier_not_known", cp_dm.stdout)
+        # G4: ship prints tier and caller-specific reason for each PR (including queued) on success and check-only, and never writes 88/* status.
+        cli_ok = self._ship(); cli_ok.gate_tree = test_ship.BATCH
+        for res_q, expect_out in ((cli_ok.invoke(check_only=True, queue=True), "would_merge\n"), (cli_ok.invoke(queue=True), None)):
+            self.assertEqual(res_q.returncode, 0, res_q.stderr)
+            if expect_out is not None: self.assertEqual(res_q.stdout, expect_out)
+            self.assertIn("workro-ship: PR #6 tier=normal reason=ship_task_risk", res_q.stderr)
+            self.assertIn("workro-ship: PR #7 tier=high reason=ship_task_risk", res_q.stderr)
+        cli_norm = self._ship()
+        cli_norm.task, cli_norm.blind = cli_norm.evidence(7, test_ship.HEAD, "normal"), None
+        res_ok = cli_norm.invoke()
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("workro-ship: PR #7 tier=normal reason=ship_task_risk", res_ok.stderr)
+        self.assertEqual(cli_norm.merge_tiers, ["normal"])
+        self.assertTrue(cli_norm.statuses and all(not s["context"].startswith("88/") for s in cli_norm.statuses))
 
     def test_a2_trusted_signers_and_signer_differs(self):
         for cl in ("operator", "OpErAtOr"):
@@ -488,7 +539,7 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         _write_600(mh.gate_state / "trusted-signers", "signer\n")
         mh.state["statuses_by_head"] = {mh.head: [_st("88/review", "success", "signer")]}
         cp_m, calls_m = mh.run("--tier", "normal")
-        self.assertEqual(cp_m.returncode, 0, cp_m.stdout + cp_m.stderr); self.assertIn("tier=normal reason=caller", cp_m.stdout)
+        self.assertEqual(cp_m.returncode, 0, cp_m.stdout + cp_m.stderr); self.assertIn("merge-pr: PR #42 tier=normal reason=merge_pr_tier_option", cp_m.stdout)
         self.assertTrue(any(c[:2] == ["pr", "merge"] for c in calls_m))
         dg = _DeployGateHarness(self)
         _write_600(dg.gate_state / "trusted-signers", "signer\n")

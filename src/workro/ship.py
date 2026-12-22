@@ -437,6 +437,11 @@ class Hosted:
         require(pr["head"]["sha"] == task.head, "queued_head_not_open" if queued else "pr_head_mismatch")
         return pr
 
+    def _emit_stderr_once(self, line):
+        if line not in self._printed_notices:
+            self._printed_notices.add(line)
+            print(line, file=sys.stderr)
+
     def check_open(self, tasks):
         gate = _load_deploy_gate()
         try:
@@ -444,14 +449,10 @@ class Hosted:
             policy = gate.load_signature_policy(droot)
         except gate.SignatureCheckError as exc:
             for notice in exc.notices:
-                if notice not in self._printed_notices:
-                    self._printed_notices.add(notice)
-                    print(f"workro-ship: {notice}", file=sys.stderr)
+                self._emit_stderr_once(f"workro-ship: {notice}")
             raise Refused(exc.code, detail=exc.message) from None
         for notice in policy.notices:
-            if notice not in self._printed_notices:
-                self._printed_notices.add(notice)
-                print(f"workro-ship: {notice}", file=sys.stderr)
+            self._emit_stderr_once(f"workro-ship: {notice}")
 
         try:
             merger_user = self.api_endpoint("user", reason="merger_missing")
@@ -471,18 +472,22 @@ class Hosted:
         for task in tasks:
             self.pull(task, queued=task != tasks[-1])
             try:
-                gate.verify_head_signatures(
+                sig_res = gate.verify_head_signatures(
                     repo=self.repo,
                     pr_num=task.pr,
                     head_sha=task.head,
                     policy=policy,
                     base_contexts=(gate.DEFAULT_REVIEW_CONTEXT,),
                     caller_tier="high" if task.risk == "high" else "normal",
+                    caller="ship",
                     merger_login=merger_login,
                     api_json=_api_json,
                 )
             except gate.SignatureCheckError as exc:
+                if exc.tier is not None:
+                    self._emit_stderr_once(gate.format_tier_line("workro-ship", task.pr, exc.tier, exc.tier_reason))
                 raise Refused(exc.code, detail=exc.message) from None
+            self._emit_stderr_once(gate.format_tier_line("workro-ship", task.pr, sig_res.tier, sig_res.tier_reason))
 
     def status(self, head, state, reason):
         require(not CONTEXT.startswith("88/"), "status_write_failed")
