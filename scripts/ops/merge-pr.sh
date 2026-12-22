@@ -921,12 +921,19 @@ if unresolved != 0:
 if gate_mode != "pre-check":
     print(f"merge-pr: PR {pr_num} head {head}, threads {total}, unresolved 0")
 
-_check_denylist_before_merge(first_tree)
 if gate_mode == "pre-check":
+    _check_denylist_before_merge(first_tree)
     sys.exit(0)
 
 try:
     sig_deploy_root = deploy_gate.resolve_deploy_root(os.environ)
+except deploy_gate.SignatureCheckError as exc:
+    print(f"merge-pr: {exc.code}: {exc.message}")
+    sys.exit(9)
+
+_check_denylist_before_merge(first_tree)
+
+try:
     sig_policy = deploy_gate.load_signature_policy(sig_deploy_root)
 except deploy_gate.SignatureCheckError as exc:
     for sig_notice in exc.notices:
@@ -955,15 +962,16 @@ try:
         policy=sig_policy,
         base_contexts=(deploy_gate.DEFAULT_REVIEW_CONTEXT,),
         caller_tier=caller_tier or None,
+        caller="merge-pr",
         merger_login=merger_login,
         gh_bin=gh_bin,
     )
 except deploy_gate.SignatureCheckError as exc:
     if exc.tier is not None:
-        print(f"merge-pr: PR {pr_num} tier={exc.tier} reason={exc.tier_reason}")
+        print(deploy_gate.format_tier_line("merge-pr", pr_num, exc.tier, exc.tier_reason))
     print(f"merge-pr: {exc.code}: {exc.message}")
     sys.exit(9)
-print(f"merge-pr: PR {pr_num} tier={sig_result.tier} reason={sig_result.tier_reason}")
+print(deploy_gate.format_tier_line("merge-pr", pr_num, sig_result.tier, sig_result.tier_reason))
 
 
 def _read_squash_commit():
