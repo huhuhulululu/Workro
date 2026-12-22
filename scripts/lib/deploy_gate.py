@@ -31,6 +31,10 @@ MAX_REVIEW_CONTEXTS = 16
 MAX_REVIEW_CONTEXT_LEN = 255
 DEPLOY_ROOT_ENV = "WORKRO_DEPLOY_ROOT"
 MAX_STATUSES_API_PAGES = 20
+CALLER_TIER_REASONS = {
+    "ship": "ship_task_risk",
+    "merge-pr": "merge_pr_tier_option",
+}
 PRODUCTION_GH_PATHS = (
     "/opt/homebrew/bin/gh",
     "/usr/local/bin/gh",
@@ -243,8 +247,8 @@ def _validated_deploy_root(value, *, strip: bool = True) -> str:
     if not isinstance(value, str):
         raise SignatureCheckError("deploy_config_invalid", f"deploy_root 必须是字符串；{_DEPLOY_ROOT_GUIDANCE}")
     raw = value.strip() if strip else value
-    if raw.startswith("~"):
-        raise SignatureCheckError("deploy_tilde_unsupported", f"deploy_root 不支持 ~ 主目录展开（请使用绝对路径）；{_DEPLOY_ROOT_GUIDANCE}")
+    if "~" in raw:
+        raise SignatureCheckError("deploy_tilde_unsupported", f"deploy_root 不得包含 ~（请使用不含 ~ 的绝对路径）；{_DEPLOY_ROOT_GUIDANCE}")
     if not os.path.isabs(raw) or "\0" in raw:
         raise SignatureCheckError("deploy_config_invalid", f"deploy_root 必须是绝对路径；{_DEPLOY_ROOT_GUIDANCE}")
     try:
@@ -302,16 +306,17 @@ def resolve_deploy_root(environ=None) -> str:
     not absolute. For absolute paths, resolution matches engine_pin (links and '..' included).
     """
     env = os.environ if environ is None else environ
-    if DEPLOY_ROOT_ENV in env:
-        return _validated_deploy_root(env[DEPLOY_ROOT_ENV])
     raw_cfg = env.get("WORKRO_CONFIG_DIR")
+    config_dir = None
     if isinstance(raw_cfg, str) and raw_cfg.strip():
         config_dir = raw_cfg.strip()
-        if config_dir.startswith("~"):
-            raise SignatureCheckError("deploy_tilde_unsupported", f"WORKRO_CONFIG_DIR 不支持 ~ 主目录展开（请使用绝对路径）；{_DEPLOY_ROOT_GUIDANCE}")
+        if "~" in config_dir:
+            raise SignatureCheckError("deploy_tilde_unsupported", f"WORKRO_CONFIG_DIR 不得包含 ~（请使用不含 ~ 的绝对路径）；{_DEPLOY_ROOT_GUIDANCE}")
         if "\0" in config_dir:
             raise SignatureCheckError("deploy_config_invalid", f"WORKRO_CONFIG_DIR 包含非法字符；{_DEPLOY_ROOT_GUIDANCE}")
-    else:
+    if DEPLOY_ROOT_ENV in env:
+        return _validated_deploy_root(env[DEPLOY_ROOT_ENV])
+    if config_dir is None:
         config_dir = os.path.join(_require_abs_home(env, "默认配置目录"), ".config", "workro")
     text = _read_regular_small(os.path.join(config_dir, "deploy.json"), "deploy.json", "deploy_config_invalid", guidance=_DEPLOY_ROOT_GUIDANCE)
     if text is not None:
@@ -535,7 +540,11 @@ def fetch_head_statuses(gh_bin, repo: str, head_sha: str, pr_num, api_json=None)
             if len(data) < 100:
                 break
             page += 1
-        if page == 1:
+        # Exactly 100 statuses (page 1 full, page 2 empty) counts as one page:
+        # had a new status been inserted between the two reads, the last entry of
+        # page 1 would have moved to page 2, so an empty page 2 proves that
+        # nothing was inserted; no page-1 re-check or id is needed.
+        if page == 1 or (page == 2 and not data):
             return statuses
         first_id = _first_status_id(first_page, head_sha, pr_num)
         recheck_id = _first_status_id(_fetch_status_page(gh_bin, page1_ep, head_sha, pr_num, api_json=api_json), head_sha, pr_num)
@@ -559,17 +568,17 @@ def _validate_merger_login(merger_login, head_sha: str, pr_num: str, context_lab
 
 def check_review_context(statuses, context, allowlist, head_sha, pr_num, *,
                          merger_login=None, require_differs_from_merger: bool = False, case_insensitive: bool = False):
-    """单个 context：最新一条须为 success 且创建者受信任（case_insensitive 时忽略大小写折叠）。"""
-    ctx_low = context.lower() if case_insensitive else context
+    """单个 context：最新一条须为 success 且创建者受信任（case_insensitive 时按 casefold 折叠）。"""
+    ctx_key = context.casefold() if case_insensitive else context
     entries = [
         s for s in statuses
         if isinstance(s, dict) and (
-            (isinstance(s.get("context"), str) and s["context"].lower() == ctx_low)
+            (isinstance(s.get("context"), str) and s["context"].casefold() == ctx_key)
             if case_insensitive else (s.get("context") == context)
         )
     ]
-    not_success_code = ("blind_not_success" if ctx_low == BLIND_REVIEW_CONTEXT
-                        else "review_not_success" if ctx_low == DEFAULT_REVIEW_CONTEXT
+    not_success_code = ("blind_not_success" if ctx_key == BLIND_REVIEW_CONTEXT
+                        else "review_not_success" if ctx_key == DEFAULT_REVIEW_CONTEXT
                         else "signature_not_success")
     if not entries:
         return False, not_success_code, f"PR #{pr_num} head {head_sha} 缺少 {context} 状态"
@@ -589,8 +598,12 @@ def check_review_context(statuses, context, allowlist, head_sha, pr_num, *,
     return True, "", info
 
 
+def format_tier_line(tool: str, pr_num, tier: str, tier_reason: str) -> str:
+    return f"{tool}: PR #{pr_num} tier={tier} reason={tier_reason}"
+
+
 def verify_head_signatures(*, repo: str, pr_num, head_sha: str, policy: SignaturePolicy,
-                           base_contexts=(DEFAULT_REVIEW_CONTEXT,), caller_tier=None,
+                           base_contexts=(DEFAULT_REVIEW_CONTEXT,), caller_tier=None, caller=None,
                            merger_login=None, statuses=None, gh_bin=None, api_json=None) -> SignatureCheckResult:
     """Shared commit signature verifier for ship, merge-pr.sh, and deploy_gate (verify/merge)."""
     if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha.strip()):
@@ -598,9 +611,13 @@ def verify_head_signatures(*, repo: str, pr_num, head_sha: str, policy: Signatur
     head_low = head_sha.strip().lower()
     if caller_tier not in (None, "small", "normal", "high"):
         raise SignatureCheckError("invalid_tier", f"非法的 tier：{caller_tier!r}", notices=policy.notices)
-    tier, tier_reason = (("high", "caller") if caller_tier == "high"
-                         else ("normal", "caller") if caller_tier in ("normal", "small")
-                         else ("unknown", "tier_not_known"))
+    if caller not in (None, "deploy-gate", *CALLER_TIER_REASONS):
+        raise SignatureCheckError("invalid_caller", f"非法的 caller：{caller!r}", notices=policy.notices)
+    if caller_tier in ("high", "normal", "small"):
+        tier = "high" if caller_tier == "high" else "normal"
+        tier_reason = CALLER_TIER_REASONS.get(caller, "caller")
+    else:
+        tier, tier_reason = "unknown", "tier_not_known"
 
     def _err(code: str, msg: str):
         raise SignatureCheckError(code, msg, notices=policy.notices, tier=tier, tier_reason=tier_reason)
@@ -627,8 +644,8 @@ def verify_head_signatures(*, repo: str, pr_num, head_sha: str, policy: Signatur
 
     contexts_to_check = list(required)
     if policy.trusted_signers is not None:
-        if not any(c.lower() == BLIND_REVIEW_CONTEXT for c in contexts_to_check) and any(
-            isinstance(s.get("context"), str) and s["context"].lower() == BLIND_REVIEW_CONTEXT for s in statuses
+        if not any(c.casefold() == BLIND_REVIEW_CONTEXT for c in contexts_to_check) and any(
+            isinstance(s.get("context"), str) and s["context"].casefold() == BLIND_REVIEW_CONTEXT for s in statuses
         ):
             contexts_to_check.append(BLIND_REVIEW_CONTEXT)
     elif BLIND_REVIEW_CONTEXT not in contexts_to_check and any(
@@ -649,16 +666,16 @@ def verify_head_signatures(*, repo: str, pr_num, head_sha: str, policy: Signatur
             reasons.append(info)
 
     if policy.trusted_signers is not None:
-        checked_88 = {c.lower() for c in contexts_to_check if c.startswith("88/")}
+        checked_88 = {c.casefold() for c in contexts_to_check if c.startswith("88/")}
         seen_extra = set()
         for entry in statuses:
             ctx = entry.get("context")
             if not isinstance(ctx, str) or not ctx.startswith("88/"):
                 continue
-            key = ctx.lower()
+            key = ctx.casefold()
             if key in checked_88 or key in seen_extra:
                 continue
-            # GitHub returns statuses newest first; fold 88/* names case-insensitively before taking newest.
+            # GitHub returns statuses newest first; fold 88/* names with casefold before taking newest.
             seen_extra.add(key)
             ok_actor, info = validate_actor(entry.get("creator"), policy.trusted_signers, f"PR #{pr_num} head {head_low} 的 {ctx} 创建者 creator", head_low)
             if not ok_actor:
@@ -694,14 +711,15 @@ def _verify_gate_signatures(gh_bin: str, pr_num, head_sha: str, policy: Signatur
             policy=policy,
             base_contexts=REVIEW_CONTEXTS,
             caller_tier=None,
+            caller="deploy-gate",
             merger_login=merger_login,
             gh_bin=gh_bin,
         )
     except SignatureCheckError as exc:
         if exc.tier is not None:
-            print(f"deploy-gate: PR #{pr_num} tier={exc.tier} reason={exc.tier_reason}")
+            print(format_tier_line("deploy-gate", pr_num, exc.tier, exc.tier_reason))
         fail(exc.message)
-    print(f"deploy-gate: PR #{pr_num} tier={sig_res.tier} reason={sig_res.tier_reason}")
+    print(format_tier_line("deploy-gate", pr_num, sig_res.tier, sig_res.tier_reason))
 
 
 def verify_commit(gh_bin: str, sha: str, policy: SignaturePolicy) -> None:
