@@ -2177,7 +2177,6 @@ class _GoDeps:
     def ship(self, argv):
         buf, extra = io.StringIO(), []
         if "--engine" not in argv and self._checkout: extra.extend(["--engine", self._checkout])
-        if "--state-dir" not in argv: extra.extend(["--state-dir", str(Path(self._state_root) / "ship")])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(buf):
             try: rc = ship.main([*argv, *extra])
             except SystemExit as exc: rc = exc.code if isinstance(exc.code, int) else 1
@@ -2186,7 +2185,11 @@ class _GoDeps:
         try: hosts = deploy_hosts.configured_hosts()
         except (OSError, ValueError, RecursionError): return "invalid_hosts"
         return deploy_hosts.deploy_hosts(repo, commit, hosts, deploy_hosts._run_bounded, record)
-    def deploy_command(self, commit): return shlex.join(["python3", "-B", "-m", "workro.deploy_hosts", "--repo", self._repo, "--commit", commit])
+    def deploy_command(self, commit):
+        root = engine_checkout.deploy_root(resolve_config_dir(), self.env)
+        if root is None:
+            raise entry.PhaseRefused("engine_deploy_root_unset", self.resume_command())
+        return shlex.join([str(root / "scripts/deploy-host.sh"), "deploy", commit])
     def notify(self, run_dir, fields, origin, message_type):
         env = dict(self.env)
         if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd

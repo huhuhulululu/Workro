@@ -1,7 +1,7 @@
 """End-to-end and seam tests for ``workro go`` on fake orca, gh, and git remote."""
 from __future__ import annotations
 
-import contextlib, fcntl, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, fcntl, io, json, os, shlex, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -252,9 +252,20 @@ class GoEndToEndTests(unittest.TestCase):
         self.assertIn(f"--resume {run_id}", doc["next_command"])
         gh_st = json.loads((self.root / "gh-state.json").read_text()); gh_st["signed"] = True
         (self.root / "gh-state.json").write_text(json.dumps(gh_st))
+        directory = self.home / ".local/state/workro-ship" / ship.accept_core._canonical_sha256(REPO.lower())
+        with ship.ship_lock(directory, remote_head, readonly=False):
+            rc, busy, _, _ = self._go("--resume", run_id)
+        self.assertEqual((rc, busy["status"]), (1, "refused"))
+        self.assertIn("ship_busy", busy["reason"])
+        self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 0)
         rc, doc, _, err = self._go("--resume", run_id)
         self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "deploy_by_hand"), err)
-        self.assertIn("workro.deploy_hosts", doc["next_command"])
+        commit = self._git(self.remote, "rev-parse", "refs/heads/main")
+        installed = self.droot / "scripts/deploy-host.sh"
+        installed.parent.mkdir()
+        write_exec(installed, '#!/bin/sh\n[ "$1" = deploy ] && echo "$2" > "$HOME/deployed"\n')
+        subprocess.run(shlex.split(doc["next_command"]), check=True, timeout=5)
+        self.assertEqual((self.home / "deployed").read_text().strip(), commit)
         self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 1)
 
     def test_kills_refusals_hard_deps_and_disabled_repo(self):
