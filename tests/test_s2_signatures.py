@@ -602,23 +602,19 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         ref = gate.deploy(expected=3)
         self.assertIn("deploy-gate: trusted-signers absent", ref.stderr)
         self.assertIn("deploy-gate: PR #7 tier=unknown reason=tier_not_known", ref.stderr)
-        # 4. Unreadable/dir/FIFO/deeply nested deploy.json & FIFO operator files refuse without blocking.
+        # 4. Symlink/dir/FIFO/deeply nested deploy.json & FIFO operator files refuse without blocking.
         with tempfile.TemporaryDirectory() as td:
             base = Path(os.path.realpath(td))
-            for kind in ("dir", "fifo", "nested", "unreadable"):
+            for kind in ("dir", "fifo", "nested", "symlink"):
                 c = base / f"cfg-{kind}"; c.mkdir(); (c / "denylist.txt").write_text("# empty\n", encoding="utf-8"); dj = c / "deploy.json"
                 if kind == "dir": dj.mkdir()
                 elif kind == "fifo": os.mkfifo(dj)
                 elif kind == "nested": dj.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
-                else: dj.write_text("{}", encoding="utf-8"); dj.chmod(0o000)
-                if kind == "unreadable" and os.geteuid() == 0: dj.chmod(0o600); continue
-                try:
-                    cp_m, _ = _MergePrHarness(self).run(env_overrides={"WORKRO_DEPLOY_ROOT": None, "WORKRO_CONFIG_DIR": str(c)})
-                    self.assertEqual(cp_m.returncode, 9, kind); self.assertIn("deploy_config_invalid", cp_m.stdout); self.assertIn("WORKRO_DEPLOY_ROOT", cp_m.stdout)
-                    cli = self._ship(); cli.deploy_root, cli.config_dir = None, c
-                    res_s = cli.invoke(); self.assertNotEqual(res_s.returncode, 0, kind); self.assertIn("deploy_config_invalid", res_s.stderr)
-                finally:
-                    if kind == "unreadable": dj.chmod(0o600)
+                else: real = c / "real.json"; real.write_text("{}", encoding="utf-8"); os.symlink(real, dj)
+                cp_m, _ = _MergePrHarness(self).run(env_overrides={"WORKRO_DEPLOY_ROOT": None, "WORKRO_CONFIG_DIR": str(c)})
+                self.assertEqual(cp_m.returncode, 9, kind); self.assertIn("deploy_config_invalid", cp_m.stdout); self.assertIn("WORKRO_DEPLOY_ROOT", cp_m.stdout)
+                cli = self._ship(); cli.deploy_root, cli.config_dir = None, c
+                res_s = cli.invoke(); self.assertNotEqual(res_s.returncode, 0, kind); self.assertIn("deploy_config_invalid", res_s.stderr)
             for op_name in ("trusted-actors", "trusted-signers"):
                 droot = base / f"fifo-{op_name}"; _write_600(droot / "state/deploy-main/trusted-actors", "operator\n")
                 target = droot / "state/deploy-main" / op_name
