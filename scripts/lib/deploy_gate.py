@@ -243,11 +243,11 @@ def _read_regular_small(path: str, label: str, code: str, max_bytes: int = 65536
         os.close(fd)
 
 
-def _validated_deploy_root(value, *, strip: bool = True) -> str:
+def _validated_deploy_root(value, *, strip: bool = True, check_tilde: bool = True) -> str:
     if not isinstance(value, str):
         raise SignatureCheckError("deploy_config_invalid", f"deploy_root 必须是字符串；{_DEPLOY_ROOT_GUIDANCE}")
     raw = value.strip() if strip else value
-    if "~" in raw:
+    if check_tilde and "~" in raw:
         raise SignatureCheckError("deploy_tilde_unsupported", f"deploy_root 不得包含 ~（请使用不含 ~ 的绝对路径）；{_DEPLOY_ROOT_GUIDANCE}")
     if not os.path.isabs(raw) or "\0" in raw:
         raise SignatureCheckError("deploy_config_invalid", f"deploy_root 必须是绝对路径；{_DEPLOY_ROOT_GUIDANCE}")
@@ -294,7 +294,7 @@ def _marker_deploy_root(home: str):
             os.close(fd)
     except (SignatureCheckError, OSError, ValueError):
         raise SignatureCheckError(code, detail) from None
-    return _validated_deploy_root(raw, strip=False)
+    return _validated_deploy_root(raw, strip=False, check_tilde=False)
 
 
 def resolve_deploy_root(environ=None) -> str:
