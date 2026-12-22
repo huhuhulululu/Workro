@@ -424,6 +424,24 @@ def _is_workro_run_node(node, handover_record, handover_event, binding, events, 
     return False
 
 
+def _review_handover_levels_for_writer(events, state_dir, writer_node_id):
+    """Return effective data levels of review handovers whose writer_node id is writer_node_id."""
+    if not validate(writer_node_id, TEXT):
+        return []
+    levels = []
+    for ev in events:
+        if ev.get("type") != "handover":
+            continue
+        try:
+            rec = _handover_record(ev, state_dir)
+        except (OSError, ValueError, KeyError, TypeError, GraphError):
+            continue
+        writer_node = rec.get("writer_node") if isinstance(rec, dict) else None
+        if isinstance(writer_node, dict) and writer_node.get("id") == writer_node_id:
+            levels.append(_effective_handover_data_level(rec, ev))
+    return levels
+
+
 def resolve_node_effective_data_level(
     node, handover_record, handover_event, binding, events, state_dir, scheduler_nodes,
     *, config_dir=None, merged_policy=None, policy_err=None, inherited_data_level=_UNSET_LEVEL,
@@ -439,6 +457,10 @@ def resolve_node_effective_data_level(
         inherited_data_level = _review_inherited_data_level(
             node, handover_record, handover_event, binding, events, state_dir, scheduler_nodes,
         )
+    review_levels = []
+    if isinstance(node, dict) and node.get("type") == "implement":
+        writer_id = node.get("id") or (handover_event.get("node") if isinstance(handover_event, dict) else None)
+        review_levels = _review_handover_levels_for_writer(events, state_dir, writer_id)
     node_data_level = _data_restriction_level(node.get("data")) if isinstance(node, dict) else None
     node_explicit = None
     if isinstance(node, dict) and "data_level" in node:
@@ -470,7 +492,7 @@ def resolve_node_effective_data_level(
             return None, pdec.reason or workro_policy.POLICY_UNREADABLE_REASON, merged_policy
         else:
             policy_level = pdec.policy_level
-    candidates = [own_level, *(lv for lv in (inherited_data_level, node_data_level, node_explicit, policy_level) if lv is not None)]
+    candidates = [own_level, *review_levels, *(lv for lv in (inherited_data_level, node_data_level, node_explicit, policy_level) if lv is not None)]
     if isinstance(binding, dict) and "data_level" in binding:
         candidates.append(binding["data_level"])
     effective = _stricter_data_level(*candidates)
@@ -2208,7 +2230,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     return _route_excluded("invalid_routing_config")
                 if "reason" in config:
                     return _route_excluded(config["reason"])
-                route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=inherited_data_level)
+                route_inherited = eff_level if _data_restriction_level(node.get("data")) is None else inherited_data_level
+                route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=route_inherited)
                 if route_input is None: return _route_excluded("invalid_node")
                 if workro_route._data_level_is_phi(route_input, config):
                     return _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
