@@ -589,6 +589,8 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ## 10. 安全自动合并（`automerge` v1 边界与人工兜底）
 
+运行 `python -m workro.signature_request --repo OWNER/REPO --pr NUMBER --head SHA --risk RISK` 可核验已审查的 PR 头提交，风险取值为 `small`、`normal` 或 `high`。命令输出一行 JSON。`state` 为 `signed` 表示签名通过（退出码 0），`awaiting_signature` 表示等待签名（退出码 20）。等待时，命令检查当前账号是否已为该头提交留言，缺少留言才请求签名。写入未获确认时另有 `request_unconfirmed: true`，重跑会重新查询。退出码 3 表示 `rejected`（签名状态为失败或错误）、`invalid_signature`（签名者身份未通过核验）、`head_moved`（头提交已变）、`pr_not_open`（PR 已关闭或合并），或其他原样返回的拒绝码。评论仅作通知，所有门禁都独立核验签名，不读取评论。
+
 `src/workro/automerge.py`（由 `bin/workro-run` 在开出 PR 后调用）在 v1 阶段**仅允许自动合并不可执行的纯文档 PR**：
 
 - **严格白名单准入**：仅当 `merge-base(main, tip)..tip`（及合并后 `main..HEAD`）内**所有**变更文件均为普通不可执行文件（git mode `100644`），经 Unicode NFC 与 casefold 归一化后全部位于 `docs/` 下且扩展名属于 `.md`/`.txt`/`.png`/`.jpg`/`.jpeg`/`.gif`/`.svg`/`.webp`，同时排除行为输入文件（`docs/model-info.md`、`README.md`、根目录 `CLOUD_ASK.md`）与 `accept-policy.json` 中只增不减的 `high_risk_paths` 附加排除清单时，才允许自动合并。
