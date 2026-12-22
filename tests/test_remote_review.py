@@ -36,12 +36,17 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             (True, ["codex", "grok"], "normal", "agy_cloud", "google"),
             (True, ["codex"], "normal", "agy_cloud", "google"),
             (False, ["grok"], "normal", "agy_cloud", "google"),
-            (True, ["grok"], "phi", "local", "xai"),
+            (True, ["grok"], "local_only", "local", "xai"),
         ):
             with self.subTest(enabled=enabled, agents=agents, level=level):
                 config["orca_remote"] = test_orca_remote._valid_orca_dict(enabled=enabled, agents=agents)
                 decision = route.route(dict(node, data_level=level), config, snapshot, fixture.NOW)
                 self.assertEqual((decision["placement"], decision["family"]), (placement, family), decision)
+        with self.subTest(enabled=True, agents=["grok"], level="phi"):
+            config["orca_remote"] = test_orca_remote._valid_orca_dict(enabled=True, agents=["grok"])
+            decision = route.route(dict(node, data_level="phi"), config, snapshot, fixture.NOW)
+            self.assertIsNone(decision["placement"], decision)
+            self.assertEqual(decision["reason"], "data_level_phi_no_model", decision)
         # The cases above all expect agy_cloud or local, so they stay green if remote-a
         # review delivery is broken. With agy-cloud paused, grok remote-a is the winner.
         with self.subTest(enabled=True, agents=["grok"], level="normal", placement="remote-a"):
