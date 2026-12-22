@@ -286,7 +286,10 @@ if [ -n "$pr" ]; then
   python3 -I -B "$installed_gate_py" merge --repo "$repo" --dest-root "$dest_root" --pr "$pr" --match-head-commit "$reviewed" ${review_args[@]+"${review_args[@]}"}
   exit $?
 fi
-gate_err="$(deploy_gate_verify "$src" "$head" "$dest_root" --repo "$repo" ${review_args[@]+"${review_args[@]}"} 2>&1)" || refuse "${gate_err:-审阅门禁校验未通过}"
+gate_out="$(deploy_gate_verify "$src" "$head" "$dest_root" --repo "$repo" ${review_args[@]+"${review_args[@]}"} 2>&1)" || refuse "${gate_out:-审阅门禁校验未通过}"
+if [ -n "$gate_out" ]; then
+  printf '%s\n' "$gate_out"
+fi
 # TOCTOU 防护：门禁通过后、drift-check --apply 执行前立即复检 HEAD 与工作树状态
 head_after="$(g rev-parse --verify -q 'HEAD^{commit}')" || head_after=""
 head_after="$(printf '%s' "$head_after" | tr '[:upper:]' '[:lower:]')"
