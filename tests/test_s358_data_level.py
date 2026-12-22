@@ -423,20 +423,23 @@ class S358DataLevelTests(_S358Harness):
         rc_s2, out_s2, _ = self._run_workro(["route", "st-2"], state_dir=sd_st2)
         self.assertEqual((rc_s2, out_s2["reason"]), (1, "repo_policy_digest_invalid"))
 
-        # Standalone node with a recorded remote route refuses dispatch when policy or entry is missing.
+        # workro-run node with a recorded remote route refuses dispatch when policy or entry is missing.
         remote_route = {
             "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
             "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
         }
-        for label, mutate in (("missing", make_missing), ("missing_entry", make_missing_entry)):
-            with self.subTest(standalone_remote_dispatch=label):
+        for label, mutate, expected_reason in (
+            ("missing", make_missing, "repo_policy_missing"),
+            ("missing_entry", make_missing_entry, "repo_policy_missing_entry"),
+        ):
+            with self.subTest(driver_remote_dispatch=label):
                 write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
-                sd_sr = self.tmp / f"state-m2-sr-{label}"
-                spec_sr = self._seed_claimed_node(f"sr-{label}", approval="operator:manual", recorded_route=remote_route, state_dir=sd_sr)
+                sd_dr = self.tmp / f"state-m2-dr-{label}"
+                spec_dr = self._seed_claimed_node(f"dr-{label}", approval="workro-run:m2dr", recorded_route=remote_route, state_dir=sd_dr)
                 mutate()
                 self._clear_logs()
-                rc_sr, out_sr, _ = self._run_workro(["dispatch", f"sr-{label}", "--spec-file", str(spec_sr)], state_dir=sd_sr)
-                self.assertEqual((rc_sr, out_sr["dispatched"], out_sr["reason"]), (1, False, "data_level_local_only"))
+                rc_dr, out_dr, _ = self._run_workro(["dispatch", f"dr-{label}", "--spec-file", str(spec_dr)], state_dir=sd_dr)
+                self.assertEqual((rc_dr, out_dr["dispatched"], out_dr["reason"]), (1, False, expected_reason))
                 self.assertEqual(self._launches(), 0)
 
     def test_m3_recorded_local_route_then_policy_phi_stops_resume_and_direct_dispatch(self) -> None:
