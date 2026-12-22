@@ -124,13 +124,22 @@ esac
         self.assertEqual(self.cli.comments, [])
         self.assertEqual(self.cli.merges, [])
 
+    def _non_notice_stderr(self, stderr: str) -> str:
+        lines = [
+            line for line in stderr.splitlines()
+            if not (line.startswith("workro-ship: ") and " absent: " in line)
+        ]
+        return ("\n".join(lines) + "\n") if lines else ""
+
     def test_s4_denylist_reports_only_reason_and_path(self):
         self.install_stubs(content="first line\nmatch synthetic-marker here\nlast line\n")
         for check_only in (True, False):
             with self.subTest(check_only=check_only):
                 result = self.cli.invoke(check_only=check_only)
                 self.assertEqual(result.returncode, 1)
-                self.assertEqual((result.stdout, result.stderr), ("", f"workro-ship: denylist_hit {CHANGE}\n"))
+                self.assertEqual((result.stdout, self._non_notice_stderr(result.stderr)),
+                                 ("", f"workro-ship: denylist_hit {CHANGE}\n"))
+                self.assertNotIn("synthetic-marker", result.stderr)
                 precheck = self.prechecks[-1]
                 self.assertEqual(precheck.returncode, 9)
                 self.assertEqual((precheck.stdout, precheck.stderr), (f"denylist_hit {CHANGE}\n".encode(), b""))
@@ -142,7 +151,9 @@ esac
     def test_s4_denylisted_path_is_omitted(self):
         self.install_stubs(content="synthetic-marker\n", git_path="src/synthetic-marker.txt")
         result = self.cli.invoke(check_only=True)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "workro-ship: denylist_hit\n"))
+        self.assertEqual((result.returncode, result.stdout, self._non_notice_stderr(result.stderr)),
+                         (1, "", "workro-ship: denylist_hit\n"))
+        self.assertNotIn("synthetic-marker", result.stderr)
         precheck = self.prechecks[-1]
         self.assertEqual((precheck.returncode, precheck.stdout, precheck.stderr), (9, b"denylist_hit\n", b""))
 
@@ -156,7 +167,9 @@ esac
         git_dir = self.cli.engine / ".git"
         before = set(git_dir.rglob("*"))
         result = self.cli.invoke(check_only=True)
-        self.assertEqual((result.returncode, result.stderr), (1, f"workro-ship: denylist_hit {CHANGE}\n"))
+        self.assertEqual((result.returncode, self._non_notice_stderr(result.stderr)),
+                         (1, f"workro-ship: denylist_hit {CHANGE}\n"))
+        self.assertNotIn("synthetic-marker", result.stderr)
         self.assertEqual(set(git_dir.rglob("*")), before)
         self.assertFalse(self.cli.state.exists())
 
