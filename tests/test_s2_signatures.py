@@ -173,8 +173,17 @@ if args[:1] == ["api"] and args[1].startswith(f"repos/{{repo}}/pulls/42/files?")
     sys.exit(0)
 if args[:1] == ["api"] and args[1].startswith(f"repos/{{repo}}/commits/") and "/statuses?" in args[1]:
     sha = args[1].split("/commits/", 1)[1].split("/statuses?", 1)[0]
-    entries = state.get("statuses_by_head", {{}}).get(sha, [])
-    print(json.dumps(entries))
+    q = args[1].split("?", 1)[1]
+    page = 1
+    for part in q.split("&"):
+        if part.startswith("page="):
+            page = int(part.split("=", 1)[1])
+    if sha in state.get("statuses_pages_by_head", {{}}):
+        pages = state["statuses_pages_by_head"][sha]
+        print(json.dumps(pages[page - 1] if 1 <= page <= len(pages) else []))
+    else:
+        entries = state.get("statuses_by_head", {{}}).get(sha, [])
+        print(json.dumps(entries))
     sys.exit(0)
 sys.stderr.write("unexpected gh call: " + repr(args) + "\\n")
 sys.exit(1)
@@ -348,7 +357,16 @@ if ep.startswith(f"repos/{{repo}}/pulls/7/files?"):
     sys.exit(0)
 if ep.startswith(f"repos/{{repo}}/commits/") and "/statuses?" in ep:
     sha = ep.split("/commits/", 1)[1].split("/statuses?", 1)[0]
-    print(json.dumps(state.get("statuses_by_head", {{}}).get(sha, [])))
+    q = ep.split("?", 1)[1]
+    page = 1
+    for part in q.split("&"):
+        if part.startswith("page="):
+            page = int(part.split("=", 1)[1])
+    if sha in state.get("statuses_pages_by_head", {{}}):
+        pages = state["statuses_pages_by_head"][sha]
+        print(json.dumps(pages[page - 1] if 1 <= page <= len(pages) else []))
+    else:
+        print(json.dumps(state.get("statuses_by_head", {{}}).get(sha, [])))
     sys.exit(0)
 sys.stderr.write("unexpected gh call: " + repr(args) + "\\n")
 sys.exit(1)
@@ -1596,6 +1614,669 @@ class SharedSignatureVerifierTests(unittest.TestCase):
                 cp, calls = mh.run(*flags)
                 self.assertEqual(cp.returncode, 2, cp.stdout + cp.stderr)
                 self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls))
+
+    # ---- Round 3 findings (R1-R8) ----
+
+    def test_r1_newest_entry_rule_with_and_without_trusted_signers(self):
+        mod = self._load_gate_module()
+        policy_with = mod.SignaturePolicy(
+            trusted_actors=frozenset({"operator", "reviewer"}),
+            trusted_signers=frozenset({"signer", "operator"}),
+            high_tier_paths=None,
+            notices=(),
+        )
+        policy_without = mod.SignaturePolicy(
+            trusted_actors=frozenset({"operator", "reviewer"}),
+            trusted_signers=None,
+            high_tier_paths=None,
+            notices=(),
+        )
+
+        def run_verify(policy, statuses, *, api_json=None, tier="normal"):
+            return mod.verify_head_signatures(
+                repo=REPO,
+                pr_num=7,
+                head_sha=HEAD_A,
+                policy=policy,
+                base_contexts=(mod.DEFAULT_REVIEW_CONTEXT,),
+                caller_tier=tier,
+                changed_files=["README.md"],
+                merger_login="operator",
+                statuses=statuses,
+                api_json=api_json,
+            )
+
+        # 1. Older entry by merger and newer by signer passes; reverse is refused.
+        res_ok = run_verify(
+            policy_with,
+            [
+                _status("88/review", "success", "signer"),
+                _status("88/review", "success", "operator"),
+            ],
+        )
+        self.assertEqual(res_ok.tier, "normal")
+
+        with self.assertRaises(mod.SignatureCheckError) as cm_rev:
+            run_verify(
+                policy_with,
+                [
+                    _status("88/review", "success", "operator"),
+                    _status("88/review", "success", "signer"),
+                ],
+            )
+        self.assertEqual(cm_rev.exception.code, "signer_matches_merger")
+
+        # 2. Signer success followed by same signer's failure (withdrawal), pending, or error is refused.
+        for bad_state in ("failure", "pending", "error"):
+            with self.subTest(withdrawal_state=bad_state):
+                with self.assertRaises(mod.SignatureCheckError) as cm_w:
+                    run_verify(
+                        policy_with,
+                        [
+                            _status("88/review", bad_state, "signer"),
+                            _status("88/review", "success", "signer"),
+                        ],
+                    )
+                self.assertEqual(cm_w.exception.code, "review_not_success")
+
+        # 3. Newest entry creator null or malformed with valid older entry is refused (never skipped).
+        for bad_creator in (None, "signer", {}, {"login": "", "type": "User"}):
+            with self.subTest(bad_creator=bad_creator):
+                with self.assertRaises(mod.SignatureCheckError) as cm_nc:
+                    run_verify(
+                        policy_with,
+                        [
+                            {"context": "88/review", "state": "success", "creator": bad_creator},
+                            _status("88/review", "success", "signer"),
+                        ],
+                    )
+                self.assertEqual(cm_nc.exception.code, "signature_untrusted")
+
+        # 4. Non-object status list element refuses with trusted-signers, skipped without it.
+        for bad_elem in ("not-an-object", None, 42, []):
+            with self.subTest(bad_elem=bad_elem):
+                with self.assertRaises(mod.SignatureCheckError) as cm_elem:
+                    run_verify(
+                        policy_with,
+                        [bad_elem, _status("88/review", "success", "signer")],
+                    )
+                self.assertEqual(cm_elem.exception.code, "statuses_unverified")
+
+                res_base = run_verify(
+                    policy_without,
+                    [bad_elem, _status("88/review", "success", "operator")],
+                )
+                self.assertEqual(res_base.tier, "normal")
+
+        # 5. Unconfigured 88/x follows newest-entry rule both ways (and case-folded).
+        res_x_ok = run_verify(
+            policy_with,
+            [
+                _status("88/review", "success", "signer"),
+                _status("88/x", "failure", "signer"),
+                _status("88/X", "success", "operator"),
+            ],
+        )
+        self.assertEqual(res_x_ok.tier, "normal")
+
+        with self.assertRaises(mod.SignatureCheckError) as cm_x_bad:
+            run_verify(
+                policy_with,
+                [
+                    _status("88/review", "success", "signer"),
+                    _status("88/X", "success", "operator"),
+                    _status("88/x", "success", "signer"),
+                ],
+            )
+        self.assertEqual(cm_x_bad.exception.code, "signer_matches_merger")
+
+        with self.assertRaises(mod.SignatureCheckError) as cm_x_null:
+            run_verify(
+                policy_with,
+                [
+                    _status("88/review", "success", "signer"),
+                    {"context": "88/x", "state": "success", "creator": None},
+                    _status("88/x", "success", "signer"),
+                ],
+            )
+        self.assertEqual(cm_x_null.exception.code, "signature_untrusted")
+
+        # 6. Newest and older entry on two different pages (plus failed page 2 refuses).
+        def make_paged_api(page1, page2, *, fail_page2=False):
+            def _api(endpoint, _sha, _label):
+                if "page=2" in endpoint:
+                    if fail_page2:
+                        raise mod.SignatureCheckError("api_failed", "page 2 failed")
+                    return page2
+                return page1
+            return _api
+
+        fillers = [
+            {"id": 200 - i, "context": "ci/filler", "state": "success",
+             "creator": {"login": "operator", "type": "User"}}
+            for i in range(99)
+        ]
+        p1_signer = [{"id": 300, **_status("88/review", "success", "signer")}, *fillers]
+        p2_merger = [{"id": 1, **_status("88/review", "success", "operator")}]
+        self.assertEqual(
+            run_verify(policy_with, None, api_json=make_paged_api(p1_signer, p2_merger)).tier,
+            "normal",
+        )
+
+        p1_merger = [{"id": 300, **_status("88/review", "success", "operator")}, *fillers]
+        p2_signer = [{"id": 1, **_status("88/review", "success", "signer")}]
+        with self.assertRaises(mod.SignatureCheckError) as cm_p2:
+            run_verify(policy_with, None, api_json=make_paged_api(p1_merger, p2_signer))
+        self.assertEqual(cm_p2.exception.code, "signer_matches_merger")
+
+        with self.assertRaises(mod.SignatureCheckError) as cm_p2_fail:
+            run_verify(policy_with, None, api_json=make_paged_api(p1_signer, p2_merger, fail_page2=True))
+        self.assertEqual(cm_p2_fail.exception.code, "statuses_unverified")
+
+        # 7. Case-folding R1(e): later 88/Review failure hides earlier 88/review success with trusted-signers;
+        # without trusted-signers it behaves as on the base (case-sensitive, passes).
+        case_statuses_with = [
+            _status("88/Review", "failure", "signer"),
+            _status("88/review", "success", "signer"),
+        ]
+        with self.assertRaises(mod.SignatureCheckError) as cm_case:
+            run_verify(policy_with, case_statuses_with)
+        self.assertEqual(cm_case.exception.code, "review_not_success")
+
+        # Also 88/Blind failure hides earlier 88/blind success at normal tier with trusted-signers.
+        with self.assertRaises(mod.SignatureCheckError) as cm_blind_case:
+            run_verify(
+                policy_with,
+                [
+                    _status("88/review", "success", "signer"),
+                    _status("88/Blind", "failure", "signer"),
+                    _status("88/blind", "success", "signer"),
+                ],
+            )
+        self.assertEqual(cm_blind_case.exception.code, "blind_not_success")
+
+        # Without trusted-signers: case-sensitive as on base -> passes.
+        case_statuses_without = [
+            _status("88/Review", "failure", "operator"),
+            _status("88/review", "success", "operator"),
+        ]
+        self.assertEqual(run_verify(policy_without, case_statuses_without).tier, "normal")
+
+        # End-to-end check of case-folding at deploy_gate verify.
+        dg = _DeployGateHarness(self)
+        _write_mode_600(dg.gate_state / "trusted-signers", "signer\n")
+        dg.state["merged_by"] = {"login": "operator", "type": "User"}
+        dg.state["statuses_by_head"] = {HEAD_A: case_statuses_with}
+        self.assertEqual(dg.verify().returncode, 3)
+
+    def test_r2_git_commit_changed_files_preserves_crlf_bytes(self):
+        mod = self._load_gate_module()
+        dg = _DeployGateHarness(self)
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(dg.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture.invalid",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture.invalid",
+            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+        }
+        blob_sha = subprocess.run(
+            [test_ops_scripts.REAL_GIT, "-C", str(dg.src), "hash-object", "-w", "--stdin"],
+            input=b"secret\n",
+            env=git_env,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        sub_tree_input = b"100644 blob " + blob_sha.encode("ascii") + b"\ta\r\nb.py\0"
+        sub_tree = subprocess.run(
+            [test_ops_scripts.REAL_GIT, "-C", str(dg.src), "mktree", "-z"],
+            input=sub_tree_input,
+            env=git_env,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        root_tree_input = b"040000 tree " + sub_tree.encode("ascii") + b"\tsrc\0"
+        root_tree = subprocess.run(
+            [test_ops_scripts.REAL_GIT, "-C", str(dg.src), "mktree", "-z"],
+            input=root_tree_input,
+            env=git_env,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        crlf_commit = subprocess.run(
+            [test_ops_scripts.REAL_GIT, "-C", str(dg.src), "commit-tree", root_tree, "-p", dg.base_commit, "-m", "crlf path"],
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        files = mod.git_commit_changed_files(str(dg.src), crlf_commit)
+        self.assertIn("src/a\r\nb.py", files)
+        self.assertNotIn("src/a\nb.py", files)
+
+        # Pattern src/a??b.py matches 2-byte CRLF but misses 1-byte LF when newline translation corrupts names.
+        _write_mode_600(dg.gate_state / "high-tier-paths", "src/a??b.py\n")
+        dg.target_commit = crlf_commit
+        dg.state["statuses_by_head"] = {HEAD_A: [_status("88/review", "success", "operator")]}
+        cp_refuse = dg.verify()
+        self.assertEqual(cp_refuse.returncode, 3, cp_refuse.stdout + cp_refuse.stderr)
+        self.assertIn("tier=high", cp_refuse.stdout)
+        self.assertIn("blind", cp_refuse.stderr)
+
+    def test_r3_expand_home_matches_policy_and_engine_pin_for_double_slash(self):
+        from workro import engine_pin, policy
+
+        mod = self._load_gate_module()
+        td = tempfile.TemporaryDirectory(prefix="workro-r3-")
+        self.addCleanup(td.cleanup)
+        base = Path(os.path.realpath(td.name))
+
+        home = base / "home"
+        cfg = home / "cfg"
+        cfg.mkdir(parents=True)
+        droot = base / "deploy-root"
+        (droot / "state/deploy-main").mkdir(parents=True)
+        _write_mode_600(droot / "state/deploy-main/trusted-actors", "operator\nreviewer\n")
+        _write_mode_600(droot / "state/deploy-main/trusted-signers", "signer\n")
+        (cfg / "deploy.json").write_text(json.dumps({"deploy_root": str(droot)}), encoding="utf-8")
+
+        # Direct equivalence with policy.resolve_config_dir across tilde forms.
+        old_home = os.environ.get("HOME")
+        try:
+            for home_val in (str(home), str(home) + "/"):
+                os.environ["HOME"] = home_val
+                for form in ("~", "~/", "~//cfg", "~///cfg", "~/cfg", "~//cfg//sub", "~//cfg/.."):
+                    env = {"HOME": home_val, "WORKRO_CONFIG_DIR": form}
+                    expected = str(policy.resolve_config_dir(env=env))
+                    got = mod._expand_home(form, home_val)
+                    self.assertEqual(got, expected, f"home={home_val!r} form={form!r}")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+        # resolve_deploy_root with WORKRO_CONFIG_DIR="~//cfg" matches engine_pin.
+        env_dbl = {"HOME": str(home), "WORKRO_CONFIG_DIR": "~//cfg"}
+        old_home = os.environ.get("HOME")
+        try:
+            os.environ["HOME"] = str(home)
+            ep_root, ep_src = engine_pin.resolve_deploy_root(policy.resolve_config_dir(env=env_dbl), env_dbl)
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+        self.assertEqual(ep_src, "deploy.json")
+        self.assertEqual(ep_root, droot)
+        self.assertEqual(mod.resolve_deploy_root(env_dbl), str(ep_root))
+
+        # End-to-end at merge-pr.sh with WORKRO_CONFIG_DIR="~//cfg" picks droot (with trusted-signers=signer).
+        mh = _MergePrHarness(self)
+        mh_cfg = mh.home / "cfg"
+        mh_cfg.mkdir()
+        (mh_cfg / "denylist.txt").write_text("# empty\n", encoding="utf-8")
+        (mh_cfg / "deploy.json").write_text(json.dumps({"deploy_root": str(droot)}), encoding="utf-8")
+        mh.state["statuses_by_head"] = {mh.head: [_status("88/review", "success", "operator")]}
+        cp_m, calls_m = mh.run(env_overrides={"WORKRO_DEPLOY_ROOT": None, "WORKRO_CONFIG_DIR": "~//cfg"})
+        self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+        self.assertIn("signature_untrusted", cp_m.stdout)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+    def test_r4_fifo_deploy_json_and_operator_files_refuse_without_blocking(self):
+        td = tempfile.TemporaryDirectory(prefix="workro-r4-")
+        self.addCleanup(td.cleanup)
+        base = Path(os.path.realpath(td.name))
+        cfg = base / "cfg"
+        cfg.mkdir()
+        fifo_deploy = cfg / "deploy.json"
+        os.mkfifo(fifo_deploy, 0o600)
+
+        # Bound with a short timeout so blocking on a FIFO fails immediately rather than hanging.
+        probe = (
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('dg', {str(DEPLOY_GATE_PY)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "try:\n"
+            f"    mod.resolve_deploy_root({{'HOME': {str(base / 'home')!r}, 'WORKRO_CONFIG_DIR': {str(cfg)!r}}})\n"
+            "except mod.SignatureCheckError as exc:\n"
+            "    print(exc.code + ': ' + exc.message)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        cp = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        self.assertIn("deploy_config_invalid", cp.stdout)
+        self.assertIn("WORKRO_DEPLOY_ROOT", cp.stdout)
+        self.assertIn("deploy_root", cp.stdout)
+
+        # End-to-end at ship with FIFO deploy.json.
+        cli = self._ship()
+        cli.deploy_root = None
+        os.mkfifo(cli.config_dir / "deploy.json", 0o600)
+        res_s = cli.invoke()
+        self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+        self.assertIn("deploy_config_invalid", res_s.stderr)
+        self.assertIn("WORKRO_DEPLOY_ROOT", res_s.stderr)
+        self.assertIn("deploy_root", res_s.stderr)
+        self.assertEqual(cli.dispatches, [])
+
+        # End-to-end at merge-pr.sh with FIFO deploy.json (short timeout).
+        mh = _MergePrHarness(self)
+        os.mkfifo(mh.cfg / "deploy.json", 0o600)
+        mh._write_state()
+        mh.calls_log.write_text("", encoding="utf-8")
+        env = {
+            "PATH": str(mh.fake_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(mh.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "WORKRO_OPS_REPO": REPO,
+            "WORKRO_OPS_ENGINE": str(mh.engine),
+            "WORKRO_CONFIG_DIR": str(mh.cfg),
+            "FAKE_GH_CALLS": str(mh.calls_log),
+            "FAKE_GH_STATE": str(mh.state_json),
+        }
+        cp_m = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", mh.head, str(mh.gate_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+        self.assertIn("deploy_config_invalid", cp_m.stdout)
+        self.assertIn("WORKRO_DEPLOY_ROOT", cp_m.stdout)
+        self.assertIn("deploy_root", cp_m.stdout)
+
+        # Operator files (trusted-signers, high-tier-paths, trusted-actors) as FIFOs also refuse without blocking.
+        for op_name in ("trusted-signers", "high-tier-paths", "trusted-actors"):
+            with self.subTest(operator_file=op_name):
+                dg = _DeployGateHarness(self)
+                target_file = dg.gate_state / op_name
+                if target_file.exists():
+                    target_file.unlink()
+                os.mkfifo(target_file, 0o600)
+                cp_v = dg.verify()
+                self.assertEqual(cp_v.returncode, 3, cp_v.stdout + cp_v.stderr)
+
+    def test_r5_deeply_nested_deploy_json_refuses_with_f10_at_ship_and_merge_pr(self):
+        nested = "[" * 20000 + "]" * 20000
+
+        # ship
+        cli = self._ship()
+        cli.deploy_root = None
+        (cli.config_dir / "deploy.json").write_text(nested, encoding="utf-8")
+        res_s = cli.invoke()
+        self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+        self.assertIn("deploy_config_invalid", res_s.stderr)
+        self.assertIn("WORKRO_DEPLOY_ROOT", res_s.stderr)
+        self.assertIn("deploy_root", res_s.stderr)
+        self.assertEqual(cli.dispatches, [])
+
+        # merge-pr.sh
+        mh = _MergePrHarness(self)
+        (mh.cfg / "deploy.json").write_text(nested, encoding="utf-8")
+        cp_m, calls_m = mh.run(env_overrides={"WORKRO_DEPLOY_ROOT": None})
+        self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+        self.assertIn("deploy_config_invalid", cp_m.stdout)
+        self.assertIn("WORKRO_DEPLOY_ROOT", cp_m.stdout)
+        self.assertIn("deploy_root", cp_m.stdout)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+    def test_r6_load_signature_policy_prints_absent_rule_off_when_other_file_broken(self):
+        cases = (
+            ("signers_absent_paths_broken", "trusted-signers", "high-tier-paths", "/abs/bad\n", "trusted-signers absent"),
+            ("signers_broken_paths_absent", "high-tier-paths", "trusted-signers", "bad login!\n", "high-tier-paths absent"),
+        )
+        for label, absent_name, broken_name, broken_body, expected_notice in cases:
+            with self.subTest(case=label):
+                # 1. ship
+                cli = self._ship()
+                gate_state = cli.deploy_root / "state/deploy-main"
+                if (gate_state / absent_name).exists():
+                    (gate_state / absent_name).unlink()
+                _write_mode_600(gate_state / broken_name, broken_body)
+                res_s = cli.invoke()
+                self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+                self.assertIn(expected_notice, res_s.stderr)
+                self.assertEqual(cli.dispatches, [])
+
+                # 2. merge-pr.sh
+                mh = _MergePrHarness(self)
+                if (mh.gate_state / absent_name).exists():
+                    (mh.gate_state / absent_name).unlink()
+                _write_mode_600(mh.gate_state / broken_name, broken_body)
+                cp_m, calls_m = mh.run()
+                self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+                self.assertIn(expected_notice, cp_m.stdout)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+                # 3. deploy verify & 4. deploy merge
+                dg = _DeployGateHarness(self)
+                if (dg.gate_state / absent_name).exists():
+                    (dg.gate_state / absent_name).unlink()
+                _write_mode_600(dg.gate_state / broken_name, broken_body)
+                cp_v = dg.verify()
+                self.assertEqual(cp_v.returncode, 3, cp_v.stdout + cp_v.stderr)
+                self.assertIn(expected_notice, cp_v.stdout)
+                cp_dm, calls_dm = dg.merge()
+                self.assertEqual(cp_dm.returncode, 3, cp_dm.stdout + cp_dm.stderr)
+                self.assertIn(expected_notice, cp_dm.stdout)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_dm))
+
+                # 5. deploy-main.sh (deploy mode and --merge-pr mode)
+                gate = test_deploy_gate.DeployGateTest()
+                self.addCleanup(gate.doCleanups)
+                gate.setUp()
+                gate.install()
+                dm_state = gate.dest / "state/deploy-main"
+                if (dm_state / absent_name).exists():
+                    (dm_state / absent_name).unlink()
+                _write_mode_600(dm_state / broken_name, broken_body)
+                refused_deploy = gate.deploy(expected=3)
+                self.assertIn(expected_notice, refused_deploy.stderr)
+
+                refused_merge = gate.deploy(
+                    "--repo", test_deploy_gate.REPO,
+                    "--merge-pr", "7",
+                    "--match-head-commit", HEAD_A,
+                    expected=3,
+                )
+                self.assertIn(expected_notice, refused_merge.stdout + refused_merge.stderr)
+
+    def test_r7_high_tier_paths_refuses_negation_and_brace_sets(self):
+        mod = self._load_gate_module()
+        malformed = (
+            "!docs/**",
+            "!README.md",
+            "  !src/foo.py",
+            "scripts/{a,b}.sh",
+            "{src,scripts}/**",
+            "src/*.{py,sh}",
+            "src/{a..z}.py",
+            "src/{only}.py",
+            "src/{}.py",
+            "src/{unclosed.py",
+            "src/unopened}.py",
+        )
+        for pat in malformed:
+            with self.subTest(pattern=pat):
+                with self.assertRaises(mod.SignatureCheckError) as cm:
+                    mod._parse_high_tier_paths(pat + "\n", "high-tier-paths")
+                self.assertEqual(cm.exception.code, "high_tier_paths_invalid")
+
+        dg = _DeployGateHarness(self)
+        _write_mode_600(dg.gate_state / "high-tier-paths", "scripts/{a,b}.sh\n")
+        self.assertEqual(dg.verify().returncode, 3)
+
+        doc_text = (ROOT / "docs/deploy.md").read_text(encoding="utf-8")
+        self.assertIn("!", doc_text)
+        self.assertIn("{", doc_text)
+
+    def test_r8_paginated_statuses_snapshot_consistency(self):
+        mod = self._load_gate_module()
+        policy_with = mod.SignaturePolicy(
+            trusted_actors=frozenset({"operator", "reviewer"}),
+            trusted_signers=frozenset({"signer"}),
+            high_tier_paths=None,
+            notices=(),
+        )
+        policy_without = mod.SignaturePolicy(
+            trusted_actors=frozenset({"operator", "signer"}),
+            trusted_signers=None,
+            high_tier_paths=None,
+            notices=(),
+        )
+
+        def mk_filler(eid):
+            return {
+                "id": eid,
+                "context": "ci/filler",
+                "state": "success",
+                "creator": {"login": "operator", "type": "User"},
+            }
+
+        def run_with_api(policy, api_fn):
+            return mod.verify_head_signatures(
+                repo=REPO,
+                pr_num=7,
+                head_sha=HEAD_A,
+                policy=policy,
+                base_contexts=(mod.DEFAULT_REVIEW_CONTEXT,),
+                caller_tier="normal",
+                changed_files=["README.md"],
+                merger_login="operator",
+                api_json=api_fn,
+            )
+
+        def _endpoint_page(endpoint: str) -> int:
+            q = endpoint.split("?", 1)[1] if "?" in endpoint else ""
+            for part in q.split("&"):
+                if part.startswith("page="):
+                    return int(part.split("=", 1)[1])
+            return 1
+
+        # 1. Adversarial race: page 1 has signer's 88/review success; between page 1 and page 2
+        # signer posts failure and 100 filler entries arrive. Re-read is stable -> refused.
+        for label, pol in (("with_trusted_signers", policy_with), ("without_trusted_signers", policy_without)):
+            with self.subTest(race_case=label):
+                list_before = [
+                    {"id": 101, **_status("88/review", "success", "signer")},
+                    *[mk_filler(100 - i) for i in range(99)],
+                    mk_filler(1),
+                ]
+                list_after = [
+                    *[mk_filler(202 - i) for i in range(100)],
+                    {"id": 102, **_status("88/review", "failure", "signer")},
+                    *list_before,
+                ]
+                state = {"mutated": False, "calls": []}
+
+                def api_race(endpoint, _sha, _label, _state=state, _before=list_before, _after=list_after):
+                    _state["calls"].append(endpoint)
+                    page = _endpoint_page(endpoint)
+                    cur = _after if _state["mutated"] else _before
+                    res = cur[(page - 1) * 100 : page * 100]
+                    if page == 1 and not _state["mutated"]:
+                        _state["mutated"] = True
+                    return res
+
+                with self.assertRaises(mod.SignatureCheckError) as cm:
+                    run_with_api(pol, api_race)
+                self.assertEqual(cm.exception.code, "review_not_success")
+
+        # 2. Unstable twice -> refused with named reason saying to retry later.
+        for label, pol in (("with_trusted_signers", policy_with), ("without_trusted_signers", policy_without)):
+            with self.subTest(unstable_twice=label):
+                top_ids = [101, 202, 303]
+                state = {"version": 0}
+
+                def api_unstable(endpoint, _sha, _label, _state=state, _tops=top_ids):
+                    page = _endpoint_page(endpoint)
+                    if page == 1:
+                        top = _tops[min(_state["version"], len(_tops) - 1)]
+                        return [{"id": top, **_status("88/review", "success", "signer")}, *[mk_filler(i + 1) for i in range(99)]]
+                    _state["version"] += 1
+                    return [mk_filler(0)]
+
+                with self.assertRaises(mod.SignatureCheckError) as cm:
+                    run_with_api(pol, api_unstable)
+                self.assertEqual(cm.exception.code, "statuses_snapshot_unstable")
+                self.assertTrue(
+                    "retry" in cm.exception.message.lower() or "重试" in cm.exception.message,
+                    cm.exception.message,
+                )
+
+        # 3. Two pages and unchanged list -> passes (3 calls: page 1, page 2, re-check page 1).
+        for label, pol in (("with_trusted_signers", policy_with), ("without_trusted_signers", policy_without)):
+            with self.subTest(stable_two_pages=label):
+                calls = []
+                p1 = [{"id": 500, **_status("88/review", "success", "signer")}, *[mk_filler(499 - i) for i in range(99)]]
+                p2 = [mk_filler(1)]
+
+                def api_stable(endpoint, _sha, _label, _calls=calls, _p1=p1, _p2=p2):
+                    _calls.append(endpoint)
+                    return _p2 if "page=2" in endpoint else _p1
+
+                res = run_with_api(pol, api_stable)
+                self.assertEqual(res.tier, "normal")
+                self.assertEqual(len(calls), 3)
+
+        # 4. One page -> passes and asserts no extra request is made (exactly 1 call).
+        for label, pol in (("with_trusted_signers", policy_with), ("without_trusted_signers", policy_without)):
+            with self.subTest(one_page=label):
+                calls = []
+
+                def api_one(endpoint, _sha, _label, _calls=calls):
+                    _calls.append(endpoint)
+                    return [_status("88/review", "success", "signer")]
+
+                res = run_with_api(pol, api_one)
+                self.assertEqual(res.tier, "normal")
+                self.assertEqual(len(calls), 1)
+
+        # 5. R8(c): missing/non-int/bool first-entry id or failed re-check request refuses.
+        bad_first_entries = (
+            ("missing_id", _status("88/review", "success", "signer")),
+            ("bool_true_id", {"id": True, **_status("88/review", "success", "signer")}),
+            ("bool_false_id", {"id": False, **_status("88/review", "success", "signer")}),
+            ("str_id", {"id": "500", **_status("88/review", "success", "signer")}),
+            ("none_id", {"id": None, **_status("88/review", "success", "signer")}),
+        )
+        for label, first_entry in bad_first_entries:
+            with self.subTest(bad_id=label):
+                p1 = [first_entry, *[mk_filler(99 - i) for i in range(99)]]
+                p2 = [mk_filler(1)]
+                with self.assertRaises(mod.SignatureCheckError) as cm:
+                    run_with_api(
+                        policy_without,
+                        lambda ep, _s, _l, _p1=p1, _p2=p2: _p2 if "page=2" in ep else _p1,
+                    )
+                self.assertEqual(cm.exception.code, "statuses_unverified")
+
+        # Failed re-check request refuses.
+        recheck_state = {"p1_calls": 0}
+
+        def api_recheck_fail(endpoint, _sha, _label):
+            if "page=2" in endpoint:
+                return [mk_filler(1)]
+            recheck_state["p1_calls"] += 1
+            if recheck_state["p1_calls"] >= 2:
+                raise mod.SignatureCheckError("api_failed", "recheck failed")
+            return [{"id": 500, **_status("88/review", "success", "signer")}, *[mk_filler(99 - i) for i in range(99)]]
+
+        with self.assertRaises(mod.SignatureCheckError) as cm_rf:
+            run_with_api(policy_without, api_recheck_fail)
+        self.assertEqual(cm_rf.exception.code, "statuses_unverified")
 
 
 if __name__ == "__main__":

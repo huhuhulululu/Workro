@@ -443,6 +443,10 @@ class Hosted:
             droot = gate.resolve_deploy_root(self.env)
             policy = gate.load_signature_policy(droot)
         except gate.SignatureCheckError as exc:
+            for notice in exc.notices:
+                if notice not in self._printed_notices:
+                    self._printed_notices.add(notice)
+                    print(f"workro-ship: {notice}", file=sys.stderr)
             raise Refused(exc.code, detail=exc.message) from None
         for notice in policy.notices:
             if notice not in self._printed_notices:
