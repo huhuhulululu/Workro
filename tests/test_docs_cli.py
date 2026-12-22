@@ -49,6 +49,8 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _LONG_FLAG_RE = re.compile(r"(?<![A-Za-z0-9-])--[A-Za-z0-9][A-Za-z0-9_-]*")
 _SUBCOMMAND_TOKEN_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _FLOW_ARROW_RE = re.compile(r"(?:→|->)")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_WORKRO_INLINE_RE = re.compile(r"^workro\s+[a-z][a-z0-9-]*(?:\s|$)")
 
 
 class _CapturedParser(Exception):
@@ -601,6 +603,30 @@ def extract_doc_cli_refs(doc_name: str, text: str, spec: CliSpec) -> List[DocCli
     return refs
 
 
+def extract_inline_workro_refs(doc_name: str, text: str, spec: CliSpec) -> List[DocCliRef]:
+    """Inline spans that start with `workro` plus a subcommand token. Other spans are ignored."""
+    hidden = {line_no for block in extract_fenced_blocks(text) for line_no, _raw in block.lines}
+    refs: List[DocCliRef] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line_no in hidden:
+            continue
+        for match in _INLINE_CODE_RE.finditer(line):
+            span = match.group(1).strip()
+            if _WORKRO_INLINE_RE.match(span) is None:
+                continue
+            commands, _comments = _tokenize_shell_group([(line_no, span)])
+            for tokens in commands:
+                prog, nxt = _identify_program(tokens)
+                if prog == "workro" and nxt < len(tokens) and _SUBCOMMAND_TOKEN_RE.match(tokens[nxt][0]):
+                    refs.extend(_extract_workro_invocation_refs(doc_name, tokens, nxt, spec))
+    return refs
+
+
+def extract_readme_cli_refs(text: str, spec: CliSpec) -> List[DocCliRef]:
+    """Fenced blocks plus inline workro invocations from the repository-root README."""
+    return extract_doc_cli_refs("README.md", text, spec) + extract_inline_workro_refs("README.md", text, spec)
+
+
 def validate_doc_cli_refs(refs: Iterable[DocCliRef], spec: CliSpec) -> List[str]:
     """Return human-readable mismatch messages for any extracted CLI reference not in spec."""
     errors: List[str] = []
@@ -935,6 +961,44 @@ class DocsCliNegativeTests(unittest.TestCase):
         _, errors = validate_checked_docs(DOCS_DIR, drifted_spec)
         self.assertTrue(any("docs/quickstart.md:" in err and "'collect'" in err for err in errors), errors)
         self.assertTrue(any("docs/quickstart.md:" in err and "'--data-level'" in err for err in errors), errors)
+
+
+class DocsCliReadmeTests(unittest.TestCase):
+    """Repo-root README fences and inline workro invocations match the live parser."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.spec = load_cli_spec()
+
+    def _errors(self, text: str) -> List[str]:
+        return validate_doc_cli_refs(extract_readme_cli_refs(text, self.spec), self.spec)
+
+    def test_sh_fence_unknown_subcommand_names_readme(self) -> None:
+        errors = self._errors("```sh\nworkro not-a-command\n```\n")
+        self.assertEqual(errors, ["README.md:2: unknown workro subcommand 'not-a-command'"])
+
+    def test_inline_unknown_subcommand_names_readme(self) -> None:
+        errors = self._errors("Run `workro not-a-command`.\n")
+        self.assertEqual(errors, ["README.md:1: unknown workro subcommand 'not-a-command'"])
+
+    def test_inline_unknown_long_flag_names_readme(self) -> None:
+        errors = self._errors("Run `workro collect <node> --not-a-flag`.\n")
+        self.assertEqual(errors, ["README.md:1: unknown flag '--not-a-flag' for 'workro collect'"])
+
+    def test_arrow_chain_and_probe_flags_are_not_workro_invocations(self) -> None:
+        text = (
+            "`intake-handover -> plan -> next -> route -> dispatch -> collect/report -> review -> accept -> open-pr`\n"
+            "python3 scripts/probe_orca.py `--agent <name>` `--not-a-probe-flag`\n"
+        )
+        self.assertEqual(extract_readme_cli_refs(text, self.spec), [])
+
+    def test_live_readme_status_and_collect_match_parser(self) -> None:
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        refs = extract_readme_cli_refs(text, self.spec)
+        subcommands = {ref.value for ref in refs if ref.kind == "subcommand"}
+        self.assertIn("status", subcommands)
+        self.assertIn("collect", subcommands)
+        self.assertEqual(self._errors(text), [])
 
 
 if __name__ == "__main__":
