@@ -29,7 +29,7 @@ if sub == ("orchestration", "worker-start"):
     elif mode == "too_large": rp.write_bytes(b"x" * (1024 * 1024 + 1))
     elif mode == "symlink": t = ROOT / "sym-t.json"; t.write_text(json.dumps(ctrl["plan"])); os.symlink(t, rp)
     s, l, o = ("running", "live", "succeeded") if mode == "timeout" else (("failed", "exited", "failed") if mode == "worker_fail" else ("succeeded", "exited", "succeeded"))
-    st["d"][did] = {{"state": s, "liveness": l, "outcome": o, "term": term}}; st_p.write_text(json.dumps(st))
+    st["d"][did] = {{"state": s, "liveness": l, "outcome": o, "term": term}}; st.setdefault("terms", {{}})[term] = did; st_p.write_text(json.dumps(st))
     print(f"dispatchId={{did}} taskId=t_{{n}} runId=r_{{n}} state=ready agent={{flag('--agent')}} model={{flag('--model')}} terminal={{term}} workspace=proj_1::/tmp/wt")
     if mode == "recover": sys.exit(1)
 elif sub == ("orchestration", "worker-show"):
@@ -45,10 +45,14 @@ elif sub == ("orchestration", "inbox"):
     print(json.dumps({{"ok": True, "result": {{"messages": [{{"type": "worker_done", "payload": {{"dispatchId": k, "taskId": "t_1", "outcome": v["outcome"]}}}} for k, v in st["d"].items()]}}}}))
 elif sub == ("orchestration", "worker-stop"):
     (st["d"][flag("--dispatch")].update(state="stopped", liveness="exited"), st_p.write_text(json.dumps(st))) if ctrl.get("stop_confirms", True) else sys.exit(1)
-elif sub == ("orchestration", "worker-release"): st["d"][flag("--dispatch")]["released"] = True; st_p.write_text(json.dumps(st))
+elif sub == ("orchestration", "worker-release"):
+    d = st["d"][flag("--dispatch")]; d["released"] = True; st.get("terms", {{}}).pop(d["term"], None); st_p.write_text(json.dumps(st))
 elif sub == ("terminal", "close"):
     if ctrl["mode"] == "close_fail": sys.exit(1)
-    d = next((v for v in st["d"].values() if v["term"] == flag("--terminal")), None)
+    term = flag("--terminal")
+    if term not in st.get("terms", {{}}):
+        print(json.dumps({{"ok": False, "error": {{"code": "terminal_handle_stale"}}}})); sys.exit(1)
+    d = st["d"].get(st["terms"][term])
     print(json.dumps({{"ok": True, "result": {{"close": {{"handle": d["term"], "ptyKilled": True}}}}}})) if d and d["liveness"] == "exited" else sys.exit(1)
 else: sys.exit(2)
 """
@@ -101,7 +105,11 @@ class SplitWorkerTests(unittest.TestCase):
         for k, v in (("--base-branch", self.base), ("--model", "synth-model"), ("--effort", "high"), ("--repo", "id:proj_synth_1"), ("--agent", "antigravity"), ("--worktree", "new-child")): self.assertEqual(argv[argv.index(k) + 1], v)
         spec = Path(argv[argv.index("--spec-file") + 1]).read_text(encoding="utf-8")
         self.assertIn("Read only, no commit, no push", spec); self.assertIn(str(self.state), spec); self.assertEqual(self._seats(), {})
-        self.assertTrue(any(e["argv"][:2] == ["orchestration", "worker-release"] for e in self._log()))
+        subs = [e["argv"][:2] for e in self._log()]
+        self.assertIn(["orchestration", "worker-release"], subs)
+        self.assertIn(["terminal", "close"], subs)
+        self.assertLess(subs.index(["orchestration", "worker-release"]), subs.index(["terminal", "close"]))
+        self.assertEqual(json.loads((self.root / "orca-state.json").read_text(encoding="utf-8"))["terms"], {})
 
     def test_missing_worktree_entry_starts_once_with_default_mode(self) -> None:
         path = self.cfg / "local-exec.json"; doc = json.loads(path.read_text(encoding="utf-8"))
@@ -198,6 +206,21 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual(self._seats(), {})
         before = len(self._log())
         self.assertEqual((self._run(goal, out)[0], len(self._starts()), len(self._log())), (0, 1, before))
+
+    def test_resume_after_terminal_close_failed_finishes_without_second_start(self):
+        goal, out = self._case("close-resume")
+        self._set_orca("close_fail")
+        code, out_text, _ = self._run(goal, out)
+        self.assertEqual((code, self._kind(out_text), out.exists(), len(self._starts())), (1, "terminal_close_failed", False, 1))
+        self.assertEqual(self._seats(), {"local": {"local": 1}})
+        st = json.loads((self.root / "orca-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["terms"], {})
+        self.assertTrue(st["d"]["ctx_split_1"]["released"])
+        self._set_orca("ok")
+        code2, _, err2 = self._run(goal, out)
+        self.assertEqual((code2, sorted(p.name for p in out.iterdir()), self._seats(), len(self._starts())),
+                         (0, ["alpha.json", "alpha.md", "beta.json", "beta.md"], {}, 1), err2)
+        self.assertEqual(sum(e["argv"][:2] == ["orchestration", "worker-release"] for e in self._log()), 1)
 
     def test_live_seat_is_bound_when_dispatch_is_published(self):
         goal, out = self._case("live")
