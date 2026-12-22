@@ -1145,6 +1145,107 @@ class S358DataLevelTests(_S358Harness):
             self.assertNotIn("slot_holder", out_r, f"must refuse directly after seat wait, got {out_r}")
             self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
 
+    def test_m15_review_counts_writer_repo_policy_both_ways(self) -> None:
+        repo_a = REPO_KEY
+        repo_b = "org-s358/synth-repo-b"
+        repo_b_dir = self.tmp / "repo-b"
+        base_b = _init_git_repo(repo_b_dir)
+
+        local_exec_path = self.cfg_dir / "local-exec.json"
+        le_doc = json.loads(local_exec_path.read_text(encoding="utf-8"))
+        le_doc["repos"][repo_b] = str(repo_b_dir)
+        le_doc["repo_selectors"][repo_b] = f"id:{PROJ_ID}"
+        le_doc["worktree_selectors"][repo_b] = "new-top-level"
+        local_exec_path.write_text(json.dumps(le_doc), encoding="utf-8")
+
+        def write_pair_policy(entry_a: dict, entry_b: dict) -> None:
+            legacy_doc = {"repos": {repo_a: dict(entry_a), repo_b: dict(entry_b)}}
+            repo_doc = {
+                "version": 1,
+                "repos": {repo_a: dict(entry_a), repo_b: dict(entry_b)},
+                "legacy_policy_path": "legacy-policy.json",
+            }
+            repo_doc["sha256"] = policy.policy_digest(repo_doc)
+            (self.cfg_dir / "legacy-policy.json").write_text(json.dumps(legacy_doc), encoding="utf-8")
+            (self.cfg_dir / "repo-policy.json").write_text(json.dumps(repo_doc), encoding="utf-8")
+
+        normal_entry = {"local_only": False, "repo_class": "normal"}
+        phi_entry = {"local_only": True, "repo_class": "phi"}
+        local_rev_route = {
+            "placement": "local", "lane": "local-claude", "agent": "claude",
+            "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
+        }
+
+        def seed_writer_and_review(sd: Path, tag: str) -> Path:
+            write_pair_policy(normal_entry, normal_entry)
+            self._seed_claimed_node(f"w-{tag}", repo=repo_a, approval=f"workro-run:m15-{tag}", state_dir=sd)
+            ledger.Ledger(str(sd)).append_many([
+                {
+                    "type": "submit", "node": f"w-{tag}", "graph": f"w-{tag}", "node_type": "implement",
+                    "placement": "local", "lane": "local-codex", "agent": "codex", "model": "gpt-6.2-astra",
+                    "effort": "xhigh", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+                    "status": "submitted", "state": "submitted", "sample_ref": f"d-m15-{tag}", "sha": self.base_sha,
+                    "timestamp": 1_700_000_001.0,
+                },
+                {
+                    "type": "receipt", "node": f"w-{tag}", "graph": f"w-{tag}", "node_type": "implement",
+                    "placement": "local", "lane": "local-codex", "agent": "codex", "model": "gpt-6.2-astra",
+                    "effort": "xhigh", "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1,
+                    "status": "completed", "state": "completed", "reason": "ok", "exit_code": 0,
+                    "sample_ref": f"d-m15-{tag}", "sha": self.base_sha, "commit": TIP_SHA,
+                    "timestamp": 1_700_000_002.0,
+                },
+            ])
+            writer_meta = {"id": f"w-{tag}", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": f"w-{tag}"}
+            ho = {
+                "item_ref": f"r-{tag}", "repo": repo_b, "acceptance": ["true"],
+                "handed_at": "2026-12-22T00:00:00Z", "kind": "review", "data_level": "normal",
+                "base_sha": base_b, "writer_node": writer_meta, "review_role": "blind_primary",
+            }
+            ho_file = self.tmp / f"r-{tag}-ho.json"
+            ho_file.write_text(json.dumps(ho), encoding="utf-8")
+            rc, out, err = self._run_workro(["intake-handover", str(ho_file)], state_dir=sd)
+            self.assertEqual(rc, 0, f"intake failed: {out} {err}")
+            rc, out, err = self._run_workro(["plan", f"r-{tag}"], state_dir=sd)
+            self.assertEqual(rc, 0, f"plan failed: {out} {err}")
+            rc, out, err = self._run_workro(["next"], state_dir=sd)
+            self.assertEqual((rc, out.get("node")), (0, f"r-{tag}"))
+            spec_file = self.tmp / f"r-{tag}-spec.txt"
+            spec_file.write_text(f"Synthetic cross-repo review spec {tag}\n", encoding="utf-8")
+            return spec_file
+
+        # Both ways round: (writer A=phi, review B=normal) and (writer A=normal, review B=phi).
+        for label, entry_a, entry_b in (
+            ("writer_a_phi_review_b_normal", phi_entry, normal_entry),
+            ("writer_a_normal_review_b_phi", normal_entry, phi_entry),
+        ):
+            with self.subTest(case=label):
+                sd = self.tmp / f"state-m15-{label}"
+                spec_r = seed_writer_and_review(sd, label)
+                write_pair_policy(entry_a, entry_b)
+                self._clear_logs()
+
+                rc_rt, out_rt, _ = self._run_workro(["route", f"r-{label}"], state_dir=sd)
+                self.assertEqual((rc_rt, out_rt.get("routed"), out_rt.get("reason")), (1, False, "data_level_phi_no_model"))
+
+                last_claim = [ev for ev in self._events(sd) if ev.get("type") == "claim" and ev.get("node") == f"r-{label}"][-1]
+                ledger.Ledger(str(sd)).append({
+                    "type": "route", "node": f"r-{label}", "timestamp": 1_700_000_010.0,
+                    "attempt": last_claim["attempt"], "fence": last_claim["fence"],
+                    "reason": "routed", "single_legal_candidate": False, **local_rev_route,
+                })
+                rc_d, out_d, _ = self._run_workro(["dispatch", f"r-{label}", "--spec-file", str(spec_r)], state_dir=sd)
+                self.assertEqual((rc_d, out_d["dispatched"], out_d["reason"]), (1, False, "data_level_phi_no_model"))
+                self.assertEqual(self._launches(), 0)
+
+        # When both repos are normal and names differ, level stays at least local_only (as today).
+        with self.subTest(case="both_normal_different_repos_local_only"):
+            sd_n = self.tmp / "state-m15-diff-normal"
+            seed_writer_and_review(sd_n, "diff")
+            write_pair_policy(normal_entry, normal_entry)
+            rc_n, out_n, _ = self._run_workro(["route", "r-diff"], state_dir=sd_n)
+            self.assertEqual((rc_n, out_n["routed"], out_n["decision"]["placement"]), (0, True, "local"))
+
 
 if __name__ == "__main__":
     unittest.main()

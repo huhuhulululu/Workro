@@ -442,6 +442,42 @@ def _review_handover_levels_for_writer(events, state_dir, writer_node_id):
     return levels
 
 
+def _writer_repos_for_review(node, handover_record, binding, events, state_dir):
+    """Return repo names of the writer handover(s) for a review node."""
+    is_review = (isinstance(node, dict) and node.get("type") == "review") or (
+        isinstance(handover_record, dict) and handover_record.get("kind") == "review"
+    )
+    if not is_review:
+        return []
+    rec_w = handover_record.get("writer_node") if isinstance(handover_record, dict) else None
+    writer_ids = {
+        wid for wid in (
+            rec_w.get("id") if isinstance(rec_w, dict) else None,
+            binding.get("writer_node_id") if isinstance(binding, dict) else None,
+        )
+        if isinstance(wid, str) and wid.strip()
+    }
+    if not writer_ids:
+        return []
+    repos = []
+    for ev in events:
+        if ev.get("type") != "handover":
+            continue
+        matched = ev.get("node") in writer_ids
+        if not matched:
+            try:
+                wrec = _handover_record(ev, state_dir)
+            except (OSError, ValueError, KeyError, TypeError, GraphError):
+                wrec = None
+            if isinstance(wrec, dict) and isinstance(wrec.get("draft_split"), list):
+                matched = any(isinstance(r, dict) and r.get("id") in writer_ids for r in wrec["draft_split"])
+        if matched:
+            wrepo = ev.get("repo")
+            if isinstance(wrepo, str) and wrepo.strip() and wrepo not in repos:
+                repos.append(wrepo)
+    return repos
+
+
 def resolve_node_effective_data_level(
     node, handover_record, handover_event, binding, events, state_dir, scheduler_nodes,
     *, config_dir=None, merged_policy=None, policy_err=None, inherited_data_level=_UNSET_LEVEL,
@@ -474,7 +510,7 @@ def resolve_node_effective_data_level(
     )
     if merged_policy is None and policy_err is None:
         merged_policy, policy_err, _ = workro_policy.load_repo_policy_checked(config_dir=config_dir)
-    policy_level = None
+    policy_levels = []
     if merged_policy is None:
         if policy_err == workro_policy.POLICY_MISSING_REASON:
             if is_driver_node:
@@ -482,17 +518,25 @@ def resolve_node_effective_data_level(
         else:
             return None, policy_err or workro_policy.POLICY_UNREADABLE_REASON, None
     else:
-        pdec = workro_policy.classify_repo_policy(repo, merged_policy)
-        if pdec.reason == workro_policy.POLICY_REPO_MISSING_REASON:
-            if is_driver_node:
-                return None, pdec.reason, merged_policy
-        elif pdec.reason == workro_policy.DATA_LEVEL_NO_MODEL_REASON:
-            return workro_policy.NO_MODEL_LEVEL, pdec.reason, merged_policy
-        elif not pdec.ok:
-            return None, pdec.reason or workro_policy.POLICY_UNREADABLE_REASON, merged_policy
-        else:
-            policy_level = pdec.policy_level
-    candidates = [own_level, *review_levels, *(lv for lv in (inherited_data_level, node_data_level, node_explicit, policy_level) if lv is not None)]
+        repos_to_check = [repo]
+        for wrepo in _writer_repos_for_review(node, handover_record, binding, events, state_dir):
+            if wrepo not in repos_to_check:
+                repos_to_check.append(wrepo)
+        missing_err = None
+        for check_repo in repos_to_check:
+            pdec = workro_policy.classify_repo_policy(check_repo, merged_policy)
+            if pdec.reason == workro_policy.POLICY_REPO_MISSING_REASON:
+                if is_driver_node and missing_err is None:
+                    missing_err = pdec.reason
+            elif pdec.reason == workro_policy.DATA_LEVEL_NO_MODEL_REASON:
+                return workro_policy.NO_MODEL_LEVEL, pdec.reason, merged_policy
+            elif not pdec.ok:
+                return None, pdec.reason or workro_policy.POLICY_UNREADABLE_REASON, merged_policy
+            else:
+                policy_levels.append(pdec.policy_level)
+        if missing_err is not None:
+            return None, missing_err, merged_policy
+    candidates = [own_level, *review_levels, *policy_levels, *(lv for lv in (inherited_data_level, node_data_level, node_explicit) if lv is not None)]
     if isinstance(binding, dict) and "data_level" in binding:
         candidates.append(binding["data_level"])
     effective = _stricter_data_level(*candidates)
