@@ -56,7 +56,7 @@ After each deploy, run workro doctor --start-check on that host; it must report 
 
 ## 按主机部署并核验同一提交
 
-操作员在每台主机完成上述门禁安装后，从同一份独立审阅的提交安装入口。重新安装门禁会替换整个 `DEST_ROOT/scripts` 目录，每次都要随门禁重新安装 `deploy-host.sh`。
+首次安装门禁或将门禁安装到新目录时，安装步骤不包含 `deploy-host.sh`。操作员须在每台主机上从同一份独立审阅的提交单独安装该入口。
 
 ```sh
 install -m 700 "$source_tree/scripts/deploy-host.sh" "$DEST_ROOT/scripts/deploy-host.sh"
@@ -74,7 +74,7 @@ restrict,no-agent-forwarding,no-port-forwarding,no-pty,no-X11-forwarding,command
 {"hosts":[{"name":"A","transport":"local","deploy_root":"/absolute/deploy-root"},{"name":"B","transport":"ssh","alias":"route-b"}]}
 ```
 
-`name` 是用于记录的中性标签，`alias` 是操作员 SSH 配置中的别名。两者仅可使用 ASCII 字母、数字、点、下划线和连字符，首字符不能为连字符。每个标签、别名和本地部署目录只能出现一次。上述两种传输各自只接受示例所列字段。文件缺失或对象没有 `hosts` 键时，命令报告 `stops_at_merge`。空列表或无效配置会拒绝执行。
+`name` 是用于记录的中性标签，`alias` 是操作员 SSH 配置中的别名。两者仅可使用 ASCII 字母、数字、点、下划线和连字符，首字符不能为连字符。调用方须为该 SSH 别名设置 `IdentitiesOnly yes`，并用 `IdentityFile` 仅指定部署专用私钥，否则 SSH 可能先用普通密钥登录，部署专用密钥上的强制命令便不会生效，请求会交给普通 shell 执行。每个标签、别名和本地部署目录只能出现一次。上述两种传输各自只接受示例所列字段。文件缺失或对象没有 `hosts` 键时，命令报告 `stops_at_merge`。空列表或无效配置会拒绝执行。
 
 ```sh
 python3 -B -m workro.deploy_hosts --repo "$repo" --commit "$merged_sha"
@@ -82,6 +82,6 @@ python3 -B -m workro.deploy_hosts --repo "$repo" --commit "$merged_sha"
 
 每次调用前都会重读 GitHub 主干。每台主机还会核对新克隆的提交和五个已安装的文件。游标已经等于请求提交时，只复查漂移、启动检查、发布内容哈希及最终游标和锁。首台失败即停止。全部主机通过后比较发布内容的 SHA-256；`release_mismatch` 表示各主机的发布内容不一致。先前已成功的主机保留其发布版本。
 
-- `gate_reinstall_needed`：在该主机上核对入口标准错误列出的文件，独立审阅该提交，按上述门禁和入口安装步骤更新，再重新运行命令。调用方记录中只保留标签和检查结果。
+- `gate_reinstall_needed`：文件名只出现在该主机上 `deploy-host.sh` 的标准错误中，调用方不显示文件名，可在该主机上直接运行 `"$DEST_ROOT/scripts/deploy-host.sh" deploy "$merged_sha"` 查看。先备份已安装的文件，再从独立审阅过的目标提交中取出列出的每个文件，用 `install -m 700` 逐一装回 `$DEST_ROOT/scripts` 下的原相对路径（`lib/` 文件装回 `$DEST_ROOT/scripts/lib/`）。将每个装回文件的 SHA-256 与该提交中对应文件的 SHA-256 逐一比对，全部一致后在调用方重新运行部署命令。
 - `host_unconfirmed`：应答丢失、超时或无效，本次调用到此结束。重新运行同一命令；主机会按实际游标决定是否需要发布。
 - `host_busy`：等当前部署退出后重新运行。若锁遗留，先按上述中断恢复步骤核对进程、游标和发布目录。
