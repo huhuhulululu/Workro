@@ -219,6 +219,12 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
         for _, filename, spec in specs:
             if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
                 raise ValueError(f"{filename}: invalid est_lines")
+        run_id = getattr(a, "run_id", None)
+        sd = plan_check.state_dir(cfg_dir, getattr(a, "state_dir", None)) if run_id else None
+        plan_check.preflight_batch_data_levels(
+            specs, batch=run_id, state_dir_path=sd, cfg_dir=cfg_dir,
+            repo=a.repo, cli_data_level=a.data_level,
+        )
         raise ValueError(f"preflight: {orca_env_err}")
     return plan_check.run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json)
 
@@ -1847,12 +1853,28 @@ def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=N
 
 def _split_route_fn(runner, gateway_runner):
     """Route the decompose diagnose node with the existing routing; no ledger, no reservations."""
+    policy_ref = []
+
     def route_fn(node):
         cfg_dir = resolve_config_dir()
-        config = load_config(config_dir=cfg_dir, enforce_launch_qualification=False)
+        load_kw = {"config_dir": cfg_dir, "enforce_launch_qualification": False}
+        if policy_ref and load_config is workro_route.load_config:
+            load_kw["_repo_policy"] = policy_ref[0]
+        config = load_config(**load_kw)
         if not isinstance(config, dict) or "reason" in config:
             return {"reason": config.get("reason") if isinstance(config, dict) else "invalid_routing_config"}
-        node = {**node, "data_level": "normal", "data": _derive_node_data(node.get("repo"), "normal", config)}
+        if "data_level" in node:
+            derived_level = node["data_level"]
+            if type(derived_level) is not str or derived_level not in workro_policy.VALID_DATA_LEVELS:
+                return {"reason": workro_policy.INVALID_DATA_LEVEL_REASON}
+            if derived_level == workro_policy.NO_MODEL_LEVEL:
+                return {"reason": workro_policy.DATA_LEVEL_NO_MODEL_REASON}
+        else:
+            pdec = workro_policy.classify_repo_policy(node.get("repo"), config.get("repo_policy"))
+            if not pdec.ok:
+                return {"reason": pdec.reason or workro_policy.POLICY_UNREADABLE_REASON}
+            derived_level = pdec.policy_level
+        node = {**node, "data_level": derived_level, "data": _derive_node_data(node.get("repo"), derived_level, config)}
         gateway_exec = gateway_runner if gateway_runner is not None else runner
         try:
             provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
@@ -1864,6 +1886,7 @@ def _split_route_fn(runner, gateway_runner):
         snapshot = readings.snapshot(**snapshot_kwargs)
         if isinstance(snapshot, dict) and "reason" in snapshot: return {"reason": snapshot["reason"]}
         return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat())
+    route_fn._policy_ref = policy_ref
     return route_fn
 
 
