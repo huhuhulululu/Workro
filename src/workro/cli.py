@@ -2,16 +2,22 @@
 import argparse
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
+import io
 import json
 import math
 import os
+from pathlib import Path
+import shlex
 import shutil
+import stat
+import subprocess
 import tempfile
 import sys
 from datetime import datetime, timezone
 
-from . import accel_probe, delivery, plane_status
+from . import accel_probe, delivery, deploy_hosts, engine_checkout, entry, entry_handoff, entry_ship, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
@@ -921,6 +927,12 @@ def _build_parser():
         "goal", (("--repo",), {"required": True}), (("--base-sha",), {"required": True}),
         (("--out",), {"required": True}), "--reply-file", "--repo-id",
         (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
+    ))
+    _add_args(sub.add_parser("go", help="Run or resume the end-to-end delivery flow."), (
+        (("requirement",), {"nargs": "?"}),
+        "--repo",
+        (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
+        "--resume",
     ))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
@@ -1986,6 +1998,205 @@ def _run_split(args, reply_source, route_fn, runner, gateway_runner):
     return 0
 
 
+_PARSED_SPLIT_REFUSALS = frozenset({"scope", "plan_check", "data_level_policy_mismatch", "placement_constraint_policy_mismatch"})
+
+
+class _GoRunLock:
+    def __init__(self, run_dir, *, create):
+        self._fd, self.refusal, fd = None, None, None
+        if not create and not run_dir.is_dir():
+            self.refusal = entry._refused("handoff", "unknown_run"); return
+        try:
+            if create: run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(run_dir / "run.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError("not regular")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not create and not (run_dir / "journal.json").is_file():
+                os.close(fd); self.refusal = entry._refused("handoff", "unknown_run"); return
+            self._fd = fd
+        except BlockingIOError:
+            if fd is not None: os.close(fd)
+            self.refusal = entry._refused("handoff", "run_busy")
+        except OSError:
+            if fd is not None: os.close(fd)
+            self.refusal = entry._refused("handoff", "run_lock_unavailable")
+
+    def __enter__(self): return self
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            fd, self._fd = self._fd, None; os.close(fd)
+
+
+def _drive_failure_reason(stderr, rc):
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith("workro-run: "): return line[12:].strip() or "drive_failed"
+    return next((line for line in reversed(lines) if "Next command:" not in line), f"workro_run_exit_{rc}" if rc else "missing_pr")
+
+
+class _GoDeps:
+    def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
+        self.env, self._state_dir_arg, self._state_root = dict(os.environ), args.state_dir, str(Path(state_root).resolve())
+        self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
+        self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
+        self.phases = {"handoff": self._handoff, "ship": self._ship}
+
+    def _bind(self, journal):
+        self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
+    def _handoff(self, run_dir, journal, *, deps): self._bind(journal); return entry_handoff.run(run_dir, journal, deps=deps)
+    def _ship(self, run_dir, journal, *, deps): self._bind(journal); return entry_ship.run(run_dir, journal, deps=deps)
+    def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
+    def origin(self): return notify.origin_from_env(self.env)
+
+    def checkout(self, repo):
+        try: path = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir()).repos.get(repo)
+        except workro_dispatch.exec_local.ExecLocalError as exc: raise entry.PhaseRefused(exc.code) from exc
+        if not path or not os.path.isdir(path): raise entry.PhaseRefused("missing_repo_checkout")
+        self._checkout = os.path.realpath(path); return self._checkout
+
+    @property
+    def agent(self):
+        try: agents = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir()).agents
+        except workro_dispatch.exec_local.ExecLocalError: agents = {}
+        return agents.get("claude") or next(iter(agents.values()), "claude")
+
+    def run(self, argv):
+        cmd = [(_resolve_local_orca_cmd(None, self.env) if i == 0 and a == "orca" else a) for i, a in enumerate(argv)]
+        return self._runner(cmd, cwd=None, env=self.env, timeout=60) if self._runner is not None else subprocess.run(cmd, capture_output=True, text=True, check=False, env=self.env)
+
+    def _prefix(self): return ["workro", "--state-dir", self._state_dir_arg] if self._state_dir_arg else ["workro"]
+    def resume_command(self, journal=None):
+        run_id = journal["run"] if isinstance(journal, dict) and journal.get("run") else self._run
+        return shlex.join([*self._prefix(), "go", "--resume", run_id])
+    def go_command(self, repo, risk): return shlex.join([*self._prefix(), "go", "<requirement>", "--repo", repo, "--risk", risk])
+    def manual_command(self, phase, journal): return self.go_command(journal["repo"], journal["risk"]) if phase == "go" else self.resume_command(journal)
+
+    def base_sha(self, repo):
+        try:
+            cfg = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir())
+            repo_path = self._checkout or cfg.repos.get(repo)
+            if not repo_path or not os.path.isdir(repo_path): raise entry.PhaseRefused("missing_repo_checkout", self.resume_command())
+            res = subprocess.run([cfg.git_cmd, "-C", repo_path, "rev-parse", "--verify", "HEAD^{commit}"],
+                                 capture_output=True, text=True, check=False, env=delivery.accept._clean_git_env())
+        except workro_dispatch.exec_local.ExecLocalError as exc: raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
+        except OSError as exc: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command()) from exc
+        sha = res.stdout.strip().lower()
+        if res.returncode != 0 or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise entry.PhaseRefused("base_sha_unavailable", self.resume_command())
+        return sha
+
+    def _load_plan_specs(self, plan_dir, run_dir, names):
+        plan_real, run_real, specs = Path(os.path.realpath(plan_dir)), Path(os.path.realpath(run_dir)), []
+        for name in names:
+            if not isinstance(name, str) or Path(name).name != name or name in (".", ".."): return None
+            spec_path = plan_real / name
+            if spec_path.is_symlink() or not spec_path.is_file(): return None
+            try: spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError): return None
+            task_file = spec.get("task_file") if isinstance(spec, dict) else None
+            if not isinstance(spec, dict) or not isinstance(spec.get("id"), str) or not spec["id"] or not isinstance(task_file, str) or not task_file.strip(): return None
+            task_raw = plan_real / task_file
+            task_real = Path(os.path.realpath(task_raw))
+            if task_raw.is_symlink() or not task_raw.is_file() or plan_real not in task_real.parents: return None
+            spec["task_file"] = os.path.relpath(task_real, run_real); specs.append(spec)
+        return specs or None
+
+    def split(self, goal_path, repo, checkout, base_sha, plan_dir, risk):
+        plan_dir, run_dir = Path(plan_dir), Path(goal_path).parent
+        self._run, self._repo, self._checkout = run_dir.name, repo, checkout
+        marker = plan_dir / ".plan-complete.json"
+        if os.path.lexists(marker):
+            doc = None
+            if not marker.is_symlink() and marker.is_file():
+                try: doc = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError): pass
+            specs = self._load_plan_specs(plan_dir, run_dir, doc["specs"]) if isinstance(doc, dict) and doc.get("base_sha") == base_sha and isinstance(doc.get("specs"), list) else None
+            if specs is not None: return specs
+            raise entry.PhaseRefused("plan_dir_incomplete", self.resume_command())
+        route_fn = self._split_route_fn or _split_route_fn(self._runner, self._gateway_runner)
+        reply_source = self._split_reply_source or split_worker.worker_reply_source(run_dir, runner=self._runner)
+        try: paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn, reply_source=reply_source, risk=risk, repo_id=repo)
+        except intake_split.SplitRefused as exc:
+            print(intake_split.render_refusal(exc)[0], file=sys.stderr)
+            parsed = exc.kind in _PARSED_SPLIT_REFUSALS or exc.message.startswith("plan_check:")
+            raise entry.PhaseRefused(exc.kind, self.go_command(repo, risk) if parsed else self.resume_command()) from exc
+        names = [p.name for p in paths]
+        specs = self._load_plan_specs(plan_dir, run_dir, names)
+        if specs is None: raise entry.PhaseRefused("plan_dir_incomplete", self.resume_command())
+        entry._write_json(marker, {"base_sha": base_sha, "specs": names}); return specs
+
+    def _children_from_ledger(self, run, specs, journal):
+        events, children = Ledger(journal["state_dir"]).read_events(), []
+        for index, spec_path in enumerate(specs, 1):
+            child_run, impl_id = f"{run}-{index}", f"{run}-{index}-impl"
+            pr_ev = next((ev for ev in reversed(events) if ev.get("type") == "pr_opened" and ev.get("node") == impl_id and ev.get("status") == "opened"
+                          and type(ev.get("pr_number")) is int and ev["pr_number"] > 0 and isinstance(ev.get("sha"), str) and ev["sha"]), None)
+            subs = [ev for ev in events if ev.get("type") == "submit" and ev.get("node") == impl_id and ev.get("status") == "submitted"]
+            base_sha = subs[0].get("sha") if subs else None
+            if pr_ev is None or not isinstance(base_sha, str) or not base_sha: return None
+            risk = subs[-1].get("risk") or subs[0].get("risk") or pr_ev.get("risk") or journal["risk"]
+            try: task_id = json.loads(Path(spec_path).read_text(encoding="utf-8")).get("id") or Path(spec_path).stem
+            except (OSError, ValueError): task_id = Path(spec_path).stem
+            children.append(dict(task=task_id, child_run=child_run, spec=spec_path, pr=pr_ev["pr_number"], head=pr_ev["sha"], base_sha=base_sha, risk=risk))
+        return children
+
+    def drive(self, run, specs, journal):
+        self._bind(journal)
+        if (existing := self._children_from_ledger(run, specs, journal)) is not None: return existing
+        cfg_dir = resolve_config_dir()
+        try:
+            data_level, _ = intake_split._derive_split_data_level(journal["repo"])
+            info = engine_checkout.prepare_engine_checkout(config_dir=cfg_dir, environ=self.env)
+            launch_env = engine_checkout.build_launch_env(info, self.env)
+        except intake_split.SplitRefused as exc: raise entry.PhaseRefused(exc.kind, self.resume_command(journal)) from exc
+        except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason, self.resume_command(journal)) from exc
+        launch_env.update(WORKRO_CONFIG_DIR=str(cfg_dir), PYTHONDONTWRITEBYTECODE="1")
+        cmd = [sys.executable, "-B", str(info.checkout / "bin" / "workro-run"), "--repo", journal["repo"],
+               "--run-id", run, "--state-dir", journal["state_dir"], "--base-sha", journal["base_sha"],
+               "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir), "--no-auto-merge"]
+        for spec_path in specs: cmd.extend(["--task-spec", spec_path])
+        proc = subprocess.run(cmd, cwd=str(info.checkout), env=launch_env, capture_output=True, text=True, check=False)
+        children = self._children_from_ledger(run, specs, journal)
+        if children is None: raise entry.PhaseRefused(_drive_failure_reason(proc.stderr, proc.returncode), self.resume_command(journal))
+        return children
+
+    def pull(self, repo, pr):
+        try: return ship.Hosted(repo).api(f"pulls/{pr}", reason="pr_unverified")
+        except ship.Refused as exc: raise entry.PhaseRefused(str(exc), self.resume_command()) from exc
+
+    def request_signature(self, repo, pr, head, risk): return signature_request.request_signature(repo, pr, head, risk, ship.Hosted(repo))
+
+    def ship(self, argv):
+        buf, extra = io.StringIO(), []
+        if "--engine" not in argv and not self.env.get("WORKRO_OPS_ENGINE") and self._checkout: extra.extend(["--engine", self._checkout])
+        if "--state-dir" not in argv: extra.extend(["--state-dir", str(Path(self._state_root) / "ship")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(buf):
+            try: rc = ship.main([*argv, *extra])
+            except SystemExit as exc: rc = exc.code if isinstance(exc.code, int) else 1
+        return rc, buf.getvalue()
+
+    def deploy(self, repo, commit, record):
+        try: hosts = deploy_hosts.configured_hosts()
+        except (OSError, ValueError, RecursionError): return "invalid_hosts"
+        return deploy_hosts.deploy_hosts(repo, commit, hosts, deploy_hosts._run_bounded, record)
+
+    def deploy_command(self, commit): return shlex.join(["python3", "-B", "-m", "workro.deploy_hosts", "--repo", self._repo, "--commit", commit])
+
+    def notify(self, run_dir, fields, origin, message_type):
+        env = dict(self.env)
+        if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd
+        return notify.notify(run_dir, fields, origin, message_type, env=env)
+
+
+def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
+    state_root = args.state_dir or _state_dir()
+    deps = _GoDeps(args, state_root, split_reply_source, split_route_fn, runner, gateway_runner)
+    result = (entry.resume(args.resume, state_root=state_root, deps=deps) if args.resume is not None
+              else entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps))
+    _emit({"run": deps._run, **{k: result[k] for k in ("phase", "status", "reason", "next_command")}})
+    return entry.exit_code(result)
+
+
 def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, split_route_fn=None):
     parser = _build_parser()
     try:
@@ -1998,6 +2209,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             from .plan_check import main as plan_check_main
             return plan_check_main(["--", *paths])
         if args.command == "plan" and args.handover_id is None: parser.error("the following arguments are required: handover_id")
+        if args.command == "go":
+            if args.resume is not None:
+                if args.requirement is not None or args.repo is not None:
+                    parser.error("--resume cannot be combined with requirement or --repo")
+            elif not args.requirement or not args.requirement.strip() or not args.repo:
+                parser.error("go requires a requirement and --repo, or --resume")
     except _CliArgError as exc:
         print(str(exc), file=sys.stderr)
         _emit({"error": str(exc), "reason": "invalid_arguments"})
@@ -2049,6 +2266,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             return _run_occupancy(args)
         if args.command == "split":
             return _run_split(args, split_reply_source, split_route_fn, runner, gateway_runner)
+        if args.command == "go":
+            return _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner)
         if args.command == "status" and args.accel:
             return _run_status_accel(args.state_dir or _state_dir(), include_planes=args.planes)
         ledger = Ledger(args.state_dir or _state_dir())
