@@ -91,6 +91,9 @@ if args[:2] == ["pr", "merge"]:
     squash = subprocess.check_output(["git", "--git-dir", str(REM), "-c", "user.name=t", "-c", "user.email=workro-test.invalid", "commit-tree", tree, "-p", main_sha, "-m", f"merge #{{num}}"], text=True).strip()
     git("update-ref", "refs/heads/main", squash)
     upd(lambda st: (st["prs"][str(num)].update(state="closed", merged=True, merge_commit_sha=squash), st.__setitem__("merges", st["merges"] + 1))); sys.exit(0)
+if args[:2] == ["run", "list"]:
+    head = flag("--commit"); pr = upd(lambda st: next(p for p in st["prs"].values() if p["head"]["sha"] == head))
+    out([dict(databaseId=1000 + pr["number"], headSha=head, status="completed", conclusion="success", startedAt=1, updatedAt=2)])
 if args[:2] == ["run", "download"]:
     d = Path(flag("-D")); d.mkdir(parents=True, exist_ok=True); run = upd(lambda st: st["run"])
     tree = git("merge-tree", "--write-tree", run["head_sha"], run["heads"][0])
@@ -240,6 +243,8 @@ class GoEndToEndTests(unittest.TestCase):
         self.assertEqual((journal["checkout"], journal["origin"], journal["base_sha"], journal["deferred"]), (str(self.target), "origin-1", remote_head, ["beta"]))
         self.assertEqual((self._git(self.target, "rev-parse", "HEAD"), self._git(self.target, "rev-parse", "refs/heads/main")), (self.base, self.base))
         self.assertEqual(journal["children"][0]["child_run"], f"{run_id}-1")
+        metadata = json.loads((Path(journal["state_dir"]) / "run-metadata.json").read_text())
+        self.assertEqual(metadata["ci_run_map"], {"alpha": 1000 + journal["children"][0]["pr"]})
         self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 0)
         # Run lock busy refuses concurrent resume
         with (self.state / "entry" / run_id / "run.lock").open("r+") as lk:

@@ -292,8 +292,14 @@ def _run_task(a, raw_argv, batch):
             print(json.dumps(pr_doc, separators=(",", ":")))
             pr_url, branch, pr_number = pr_doc.get("pr_url", ""), pr_doc.get("branch"), pr_doc.get("pr_number")
         checked_policy()
-        if not a.no_auto_merge and (reason := plan_check.merge_and_record_ci(automerge, str(scoped_path), a.repo, a.base_branch, branch, wbase, tip, pr_url, pr_number, wrisk, git_cmd, push_url, env,
+        on_ci_complete = getattr(a, "on_ci_complete", None)
+        if a.no_auto_merge:
+            if on_ci_complete is not None:
+                plan_check.observe_pr_ci_run(repo=a.repo, head_sha=tip, pr_number=pr_number, pr_url=pr_url,
+                    on_ci_complete=on_ci_complete, env=env, timeout_s=min(plan_check.DEFAULT_PR_CI_WAIT_S, a.timeout),
+                    poll_interval_s=min(plan_check.DEFAULT_PR_CI_POLL_S, a.poll_interval))
+        elif (reason := plan_check.merge_and_record_ci(automerge, str(scoped_path), a.repo, a.base_branch, branch, wbase, tip, pr_url, pr_number, wrisk, git_cmd, push_url, env,
                 lambda tmp: plan_check.git_remote_opts(push_url, push_cred, env, tmp, (repo_path, tmp)), _merge_stop, ledger=history, node=impl_id,
-                on_ci_complete=getattr(a, "on_ci_complete", None), timeout_s=a.timeout, poll_interval_s=a.poll_interval)): fail(f"auto-merge {impl_id}: {reason}")
+                on_ci_complete=on_ci_complete, timeout_s=a.timeout, poll_interval_s=a.poll_interval)): fail(f"auto-merge {impl_id}: {reason}")
     return tip
 if __name__ == "__main__": main()
