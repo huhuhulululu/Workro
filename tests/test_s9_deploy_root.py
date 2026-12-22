@@ -191,8 +191,7 @@ class DeployRootScriptTests(unittest.TestCase):
         result = gate.deploy()
         verifier = (
             "deploy-gate: trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)\n"
-            "deploy-gate: high-tier-paths absent: path-based high-tier rule off\n"
-            "deploy-gate: PR #7 tier=normal reason=default\n"
+            "deploy-gate: PR #7 tier=unknown reason=tier_not_known\n"
         )
         drift = f"drift=0 {gate.env['TARGET']}\n"
         self.assertEqual(result.stdout, f"{verifier}{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
@@ -232,8 +231,7 @@ class DeployRootScriptTests(unittest.TestCase):
 
         verifier = (
             "deploy-gate: trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)\n"
-            "deploy-gate: high-tier-paths absent: path-based high-tier rule off\n"
-            "deploy-gate: PR #7 tier=normal reason=default\n"
+            "deploy-gate: PR #7 tier=unknown reason=tier_not_known\n"
         )
         drift = f"drift=0 {gate.env['TARGET']}\n"
         self.assertEqual(result.stdout, f"{verifier}{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
