@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh <pr-number> <head-sha> (<gate-record> | --run <run-id>) [<other-batch-head>...]
+# usage: WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<engine-checkout> merge-pr.sh [--tier normal|high] <pr-number> <head-sha> (<gate-record> | --run <run-id>) [<other-batch-head>...]
 #   Required env:
 #     WORKRO_OPS_REPO    GitHub repository slug owner/name (no default).
 #     WORKRO_OPS_ENGINE  Local engine git checkout used for fetch and merge-tree (no default).
+#   Optional leading flag:
+#     --tier normal|high Caller-declared PR tier (high requires 88/review and 88/blind;
+#                        high-tier-paths can still raise normal to high).
 #   With --pre-check-only <base-sha>, check the PR, review threads and denylist against
 #   the first merge tree using local Git objects only. Skip gate records and merging.
 #   With --run <run-id> (positive decimal GitHub Actions workflow run id), first refuses
@@ -51,6 +54,31 @@ if [ -z "${WORKRO_OPS_ENGINE:-}" ]; then
   exit 2
 fi
 
+CALLER_TIER=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tier)
+      if [ $# -lt 2 ] || [ -n "$CALLER_TIER" ]; then
+        echo "merge-pr: invalid --tier argument" >&2
+        exit 2
+      fi
+      CALLER_TIER="$2"
+      shift 2
+      ;;
+    --tier=*)
+      if [ -n "$CALLER_TIER" ]; then
+        echo "merge-pr: invalid --tier argument" >&2
+        exit 2
+      fi
+      CALLER_TIER="${1#--tier=}"
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
 N="${1:-}"
 H="${2:-}"
 G="${3:-}"
@@ -98,7 +126,7 @@ PYTHON=(python3)
 if [ "$GATE_MODE" != "file" ]; then
   PYTHON=(exec python3)
 fi
-GH_HOST="$VERIFIED_GH_HOST" "${PYTHON[@]}" -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$@" <<'PY' || exit $?
+GH_HOST="$VERIFIED_GH_HOST" "${PYTHON[@]}" -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$CALLER_TIER" ${1+"$@"} <<'PY' || exit $?
 import importlib.util
 import io
 import json
@@ -125,8 +153,8 @@ HOSTED_PYTEST_SUMMARY_RE = re.compile(
 HOSTED_LEAK_RE = re.compile(r"leak=0")
 HOSTED_SUITE_SECONDS_RE = re.compile(r"suite_seconds=(?:0|[1-9][0-9]*)")
 
-deploy_gate_py, repo, engine, pr_num, head, gate_mode, gate_arg = sys.argv[1:8]
-batch_heads = sys.argv[8:]
+deploy_gate_py, repo, engine, pr_num, head, gate_mode, gate_arg, caller_tier = sys.argv[1:9]
+batch_heads = sys.argv[9:]
 
 spec = importlib.util.spec_from_file_location("deploy_gate", deploy_gate_py)
 if spec is None or spec.loader is None:
@@ -138,6 +166,9 @@ spec.loader.exec_module(deploy_gate)
 if not deploy_gate.REPO_RE.fullmatch(repo) or ".." in repo:
     sys.stderr.write(f"merge-pr: invalid WORKRO_OPS_REPO: {repo}\n")
     sys.exit(2)
+if caller_tier and caller_tier not in ("small", "normal", "high"):
+    print(f"merge-pr: invalid tier: {caller_tier}")
+    sys.exit(9)
 if not re.fullmatch(r"[1-9][0-9]*", pr_num):
     print(f"merge-pr: invalid PR number: {pr_num}")
     sys.exit(9)
@@ -891,6 +922,61 @@ if gate_mode != "pre-check":
 _check_denylist_before_merge(first_tree)
 if gate_mode == "pre-check":
     sys.exit(0)
+
+try:
+    sig_deploy_root = deploy_gate.resolve_deploy_root(os.environ)
+    sig_policy = deploy_gate.load_signature_policy(sig_deploy_root)
+except deploy_gate.SignatureCheckError as exc:
+    print(f"merge-pr: {exc.code}: {exc.message}")
+    sys.exit(9)
+for sig_notice in sig_policy.notices:
+    print(f"merge-pr: {sig_notice}")
+
+merger_login = None
+merger_user = None
+if sig_policy.trusted_signers is not None:
+    try:
+        merger_user = deploy_gate._gh_api_json_strict(gh_bin, "user", head, "合并者")
+    except deploy_gate.SignatureCheckError as exc:
+        print(f"merge-pr: merger_missing: {exc.message}")
+        sys.exit(9)
+    if (
+        not isinstance(merger_user, dict)
+        or not isinstance(merger_user.get("login"), str)
+        or not merger_user["login"].strip()
+    ):
+        print("merge-pr: merger_missing: gh signed-in login missing")
+        sys.exit(9)
+    merger_login = merger_user["login"].strip()
+
+try:
+    sig_result = deploy_gate.verify_head_signatures(
+        repo=repo,
+        pr_num=pr_num,
+        head_sha=head,
+        policy=sig_policy,
+        base_contexts=(deploy_gate.DEFAULT_REVIEW_CONTEXT,),
+        caller_tier=caller_tier or None,
+        changed_files=lambda: deploy_gate.fetch_pr_changed_files(
+            gh_bin, repo, pr_num, head, pr
+        ),
+        merger_login=merger_login,
+        gh_bin=gh_bin,
+    )
+except deploy_gate.SignatureCheckError as exc:
+    if exc.tier is not None:
+        print(f"merge-pr: PR {pr_num} tier={exc.tier} reason={exc.tier_reason}")
+    print(f"merge-pr: {exc.code}: {exc.message}")
+    sys.exit(9)
+print(f"merge-pr: PR {pr_num} tier={sig_result.tier} reason={sig_result.tier_reason}")
+
+if sig_policy.trusted_signers is not None:
+    ok_merger, merger_info = deploy_gate.validate_actor(
+        merger_user, sig_policy.trusted_actors, "合并者", head
+    )
+    if not ok_merger:
+        print(f"merge-pr: merger_untrusted: {merger_info}")
+        sys.exit(9)
 
 
 def _read_squash_commit():
