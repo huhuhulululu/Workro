@@ -22,9 +22,18 @@ POLICY_DIGEST_INVALID_REASON = "repo_policy_digest_invalid"
 POLICY_REPO_MISSING_REASON = "repo_policy_missing_entry"
 DATA_LEVEL_NO_MODEL_REASON = "data_level_phi_no_model"
 INVALID_DATA_LEVEL_REASON = "invalid_data_level"
+DATA_LEVEL_RECORD_WRITE_FAILED_REASON = "data_level_record_write_failed"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _DATA_LEVEL_PIN_KEYS = frozenset({"version", "repo", "data_level", "repo_policy_sha256", "sha256"})
+
+
+class DataLevelRecordWriteError(OSError):
+    """Raised when the run data-level record cannot be written atomically."""
+
+    def __init__(self, message=""):
+        self.reason = DATA_LEVEL_RECORD_WRITE_FAILED_REASON
+        super().__init__(f"{self.reason}: {message}" if message else self.reason)
 
 
 class DataLevelStop(ValueError):

@@ -1229,8 +1229,11 @@ def _data_level_dispatch_block(ledger: Ledger, ctx: Mapping[str, Any], target_pl
     node, handover, events = ctx["node"], ctx["handover"], ctx["events"]
     node_id = node["id"]
     node_data = node.get("data")
-    if isinstance(node_data, Mapping) and node_data.get("repo_class") == "phi":
-        return policy.DATA_LEVEL_NO_MODEL_REASON
+    node_data_phi = isinstance(node_data, Mapping) and node_data.get("repo_class") == "phi"
+    node_data_no_model_read = isinstance(node_data, Mapping) and bool(node_data.get("no_model_read"))
+    node_data_local_only = isinstance(node_data, Mapping) and (
+        node_data.get("task_local_only") is True or node_data.get("repo_class") not in (None, "normal")
+    )
     try:
         record = handover_record_loader(handover, ledger.state_dir)
     except (OSError, ValueError, KeyError, TypeError):
@@ -1246,19 +1249,20 @@ def _data_level_dispatch_block(ledger: Ledger, ctx: Mapping[str, Any], target_pl
         inherited = cli._review_inherited_data_level(node, record, handover, binding, events, ledger.state_dir, nodes_map)
         if inherited is not None and (type(inherited) is not str or inherited not in policy.VALID_DATA_LEVELS):
             inherited = "local_only"
-    ho_level = (
-        policy.stricter_data_level(*(lv for lv in (own_level, inherited) if lv is not None))
-        if (own_level is not None or inherited is not None)
-        else None
-    )
+    ho_candidates = [lv for lv in (own_level, inherited) if lv is not None]
+    if node_data_phi:
+        ho_candidates.append(policy.NO_MODEL_LEVEL)
+    ho_level = policy.stricter_data_level(*ho_candidates) if ho_candidates else None
     repo = handover.get("repo") or node.get("repo")
     dl = plan_check.resolve_node_data_level(
         ledger.state_dir, node_id, repo=repo, handover_level=ho_level, events=events,
-        handover_record=record, handover_event=handover,
+        handover_record=record, handover_event=handover, history=ledger,
     )
     if not dl.ok:
         return dl.reason or policy.INVALID_DATA_LEVEL_REASON
-    if dl.data_level == "local_only" and target_placement != "local":
+    if node_data_no_model_read:
+        return "file_isolation_unavailable"
+    if (dl.data_level == "local_only" or node_data_local_only) and target_placement != "local":
         return "data_level_local_only"
     return None
 
@@ -1821,7 +1825,12 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     run_dir = Path(sd, "runs", rid)
     if accept._has_symlink_component(run_dir):
         raise ValueError(f"unsafe run directory for {node}")
-    op_level = policy.stricter_data_level(a.data_level, spec.get("data_level", a.data_level))
+    if "data_level" in spec and spec["data_level"] is None:
+        raise policy.DataLevelStop(policy.INVALID_DATA_LEVEL_REASON, f"{rid}: data_level must not be None")
+    raw_cli_level = getattr(a, "data_level", None)
+    raw_spec_level = spec.get("data_level") if "data_level" in spec else None
+    op_inputs = [lv for lv in (raw_cli_level, raw_spec_level) if lv is not None]
+    op_level = policy.stricter_data_level(*op_inputs) if op_inputs else None
     _, effective_level, _ = plan_check.pin_run_data_level(
         history, run_dir, cfg_dir, a.repo, op_level, run_id=rid,
     )

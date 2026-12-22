@@ -202,7 +202,9 @@ def _run_task(a, raw_argv, batch):
         nonlocal effective_data_level
         try:
             _, effective_data_level, _ = plan_check.pin_run_data_level(
-                history, run_dir, cfg_dir, a.repo, a.data_level, run_id=rid,
+                history, run_dir, cfg_dir, a.repo,
+                policy.stricter_data_level(a.data_level, effective_data_level),
+                run_id=rid,
             )
         except (OSError, ValueError, ledger.LedgerError) as exc:
             fail(str(exc))
