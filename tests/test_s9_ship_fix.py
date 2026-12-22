@@ -127,7 +127,7 @@ esac
     def _non_notice_stderr(self, stderr: str) -> str:
         lines = [
             line for line in stderr.splitlines()
-            if not (line.startswith("workro-ship: ") and (" absent: " in line or (" tier=" in line and " reason=" in line)))
+            if not (line.startswith("workro-ship: ") and " absent: " in line)
         ]
         return ("\n".join(lines) + "\n") if lines else ""
 
