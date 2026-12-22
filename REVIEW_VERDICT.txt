@@ -1,0 +1,19 @@
+VERDICT: APPROVE
+NONCE: 73799e9ae723d7a0cfdd5e4d
+SHA: 0b731cf3cd7d4af9b313adc32cdd881c84aca18f
+No blocking findings in the diff from 5a85ea2613493ffa000007e4e0b46e2ce041a7cf.
+
+Reviewed: the shared verifier in scripts/lib/deploy_gate.py and its callers (deploy-main.sh, merge-pr.sh, src/workro/ship.py), docs/deploy.md, and the test changes.
+
+Non-blocking notes:
+1. [nit] scripts/ops/merge-pr.sh:91 - the runtime usage message does not mention the new --tier option; the header comment does.
+2. [nit] scripts/ops/merge-pr.sh - tier "small" is accepted, but the header documents only normal|high. It is treated as normal, so signature strictness is unaffected.
+3. [note] scripts/lib/deploy_gate.py cmd_verify - the signature policy is now loaded before the commit list is computed, so a verify with no new commits also refuses when trusted-actors is missing or invalid. Fails closed; docs/deploy.md does not mention it.
+4. [note] merge-pr.sh without --tier, and the deploy gate always, report tier=unknown and do not require 88/blind. The deploy gate limit is documented; direct merge-pr.sh users must pass --tier high for high-risk PRs.
+
+Checks run:
+- As a non-root user with rsync installed, all passed: test_deploy_gate, test_ops_scripts, test_s2_signatures, test_s9_deploy_root, test_s9_ship_fix, test_s9_ship_main_moved, test_ship, test_boundary, test_gates, test_docs_cli, test_readme_paths, test_cli, test_policy.
+- An earlier run of the first seven files as root without rsync had 15 failures; none recurred in the run above.
+- Direct verifier probes behaved as documented: AND contexts, high tier, latest-status-wins, signer/merger separation, case folding, malformed entries, paging, snapshot recheck and page cap.
+
+Not covered: the rest of the test suite, macOS, and live GitHub API calls (tests use a fake gh).
