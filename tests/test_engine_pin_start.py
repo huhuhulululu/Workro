@@ -61,7 +61,7 @@ class _TreeBase:
         with self.assertRaises(EngineStartRefused) as ctx:
             self.start(**kwargs)
         self.assertEqual(ctx.exception.reason, reason)
-        self.assertFalse((self.run_dir / "engine.json").exists())
+        self.assertFalse(self.run_dir.exists())
 
 
 class EngineStartRefusalTests(_TreeBase, unittest.TestCase):
@@ -254,7 +254,7 @@ class EngineDriverTests(_EngineDriverBase, unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("engine_pointer_missing", proc.stderr)
         self.assertEqual(self.calls(), [])
-        self.assertFalse((self.state_dir / "runs" / "t1" / "engine.json").exists())
+        self.assertFalse((self.state_dir / "runs" / "t1").exists())
 
     def test_configured_driver_refuses_non_git_tree_before_recording(self):
         (self.engine / ".git").rename(self.tmp / "git-metadata")

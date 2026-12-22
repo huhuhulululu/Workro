@@ -167,6 +167,13 @@ def _run_task(a, raw_argv, batch):
     run_dir, impl_id, first_review_id = Path(sd, "runs", rid), f"{rid}-impl", f"{rid}-rev"
     if accept._has_symlink_component(run_dir):
         fail("run directory must be under the resolved state directory without symlink components")
+    from workro.engine_pin import EngineStartRefused, check_start, hold_run_lock  # noqa: E402
+    resuming = run_dir.exists()
+    if resuming:
+        try:
+            hold_run_lock(run_dir)
+        except EngineStartRefused as exc:
+            fail(f"engine start check refused: {exc}")
     try:
         effective_data_level, merged_repo_policy = plan_check.decide_run_data_level(
             sd, cfg_dir, a.repo, a.data_level, run_id=rid,
@@ -177,7 +184,7 @@ def _run_task(a, raw_argv, batch):
     st_cmd = [*base, "status"]
     _task.review_status_cmd = fmt_cmd(st_cmd, cfg_dir)
     review_state_path = _task.review_state_path = run_dir / "review-state.json"
-    review_state = _task.review_state = accept.load_review_state(review_state_path)
+    review_state = _task.review_state = accept.load_review_state(review_state_path) if resuming else {}
     _task.review_deadline = rework_writer.review_deadline(review_state_path, review_state, REVIEW_BUDGET_S, sd, impl_id, a.implement_placement)
     review_time_left()
     orca_cmd, git_cmd, repo_path, push_url, verify, push_cred, _ = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=effective_data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file, repo_policy=merged_repo_policy)
@@ -193,7 +200,6 @@ def _run_task(a, raw_argv, batch):
     plan_src = Path(a.plan_file) if a.plan_file else task_path
     if not plan_src.is_file(): fail(f"plan file missing: {plan_src}")
     plan_sha, now_iso = hashlib.sha256(plan_src.read_bytes()).hexdigest(), now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    from workro.engine_pin import check_start  # noqa: E402
     engine = check_start(ROOT, run_dir, cfg_dir, getattr(a, "engine_pin", None), os.environ, fail)
     if __name__ == "__main__" and engine.get("source") == "unenforced":
         print("workro-run: engine source=unenforced", file=sys.stderr)
