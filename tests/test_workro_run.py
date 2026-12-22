@@ -34,6 +34,7 @@ from tests._helpers_cli_run import (  # noqa: E402
     workro_remote,
     write_exec as _write_exec,
 )
+from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 import workro  # noqa: E402
 from workro import accept, cli, exec_local, ledger, orca_probe, schema  # noqa: E402
 
@@ -494,6 +495,7 @@ class _WorkroRunDriverBase:
         self.git_state = self.tmp / "git-state.json"
         self.git_log = self.tmp / "git.log"
         self._write_local_exec()
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
         self.remote_main_sha = self._push_remote_main()
         self._write_stubs()
 
@@ -2017,6 +2019,7 @@ class WorkroRunDagTests(unittest.TestCase):
         self.driver = runpy.run_path(str(DRIVER))["main"].__globals__
         (self.root / "limits.json").write_text(json.dumps({"local_workers": {"value": [1, 2]}}))
         (self.root / "local-exec.json").write_text(json.dumps({"repos": {REPO_KEY: str(self.root)}}))
+        write_synthetic_repo_policy(self.root, REPO_KEY)
 
     def run_batch(self, tasks, execute, expected):
         args = ["--repo", REPO_KEY, "--data-level", "normal", "--config-dir", str(self.root),

@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from tests.cli_harness import write_synthetic_repo_policy
 from workro import accept, ledger
 
 
@@ -24,6 +25,7 @@ class BatchGuardrailTests(unittest.TestCase):
         self.root = Path(os.path.realpath(temp.name))
         self.home = self.root / "home"
         self.home.mkdir()
+        write_synthetic_repo_policy(self.root, "fixture")
         self.args = ["--repo", "fixture", "--data-level", "normal", "--config-dir", str(self.root)]
 
     def run_driver(self, args):
@@ -494,6 +496,7 @@ class BatchGuardrailTests(unittest.TestCase):
         ]
         (self.root / "cfg").mkdir()
         (self.root / "cfg" / "local-exec.json").write_text("{}")
+        write_synthetic_repo_policy(self.root / "cfg", "example/synth-repo")
 
         def run_scenario(route_replies, dispatch_replies, *, complete_local=False):
             state_dir = self.root / f"state-{len(route_replies)}-{len(dispatch_replies)}-{id(route_replies)}"
@@ -597,6 +600,7 @@ class BatchGuardrailTests(unittest.TestCase):
         base_sha, tip_sha = "a" * 40, "b" * 40
         (self.root / "cfg").mkdir(exist_ok=True)
         (self.root / "cfg" / "local-exec.json").write_text("{}")
+        write_synthetic_repo_policy(self.root / "cfg", "example/synth-repo")
         dead = ("orca_worker_errored", "orca_worker_dead", "orca_worker_stopped")
         stuck = ("orca_worker_failed", "orca_worker_cancelled", "orca_worker_abandoned", "orca_worker_release_failed")
 
