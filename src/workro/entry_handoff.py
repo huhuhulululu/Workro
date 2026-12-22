@@ -17,21 +17,16 @@ _LEAD = (
 
 
 def _ready(env: Mapping[str, str]) -> bool:
-    return all(isinstance(env.get(k), str) and env[k].strip() for k in _ENV)
+    return all(isinstance(env.get(k), str) and env[k] for k in _ENV)
 
 
 def _load(path: Path) -> Optional[Dict[str, Any]]:
     try:
-        raw = path.read_bytes()
-    except OSError:
+        return _parse(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
         return None
-    if not raw or len(raw) > _MAX_BYTES:
-        return None
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return doc if isinstance(doc, dict) else None
+    except (OSError, UnicodeDecodeError):
+        return {}  # An unreadable receipt cannot rule out an earlier launch.
 
 
 def _save(path: Path, doc: Mapping[str, Any]) -> None:
@@ -63,7 +58,9 @@ def _run_out(raw: Any) -> Tuple[Optional[int], str, str]:
     if hasattr(raw, "returncode"):
         rc = getattr(raw, "returncode")
         return rc, str(getattr(raw, "stdout", "") or ""), str(getattr(raw, "stderr", "") or "")
-    return (raw[0], str(raw[1] or ""), str(raw[2] or "")) if isinstance(raw, tuple) and len(raw) >= 3 else ((raw if isinstance(raw, int) else None), "", "")
+    if isinstance(raw, tuple) and len(raw) >= 3:
+        return raw[0], str(raw[1] or ""), str(raw[2] or "")
+    return raw if isinstance(raw, int) else None, "", ""
 
 
 def _err_code(doc: Mapping[str, Any]) -> Optional[str]:
@@ -72,10 +69,12 @@ def _err_code(doc: Mapping[str, Any]) -> Optional[str]:
     return cand.strip() if isinstance(cand, str) and cand.strip() else None
 
 
-def _effects(doc: Mapping[str, Any]) -> bool:
+def _confirmed_no_effects(doc: Mapping[str, Any]) -> bool:
     err = doc.get("error")
     data = err.get("data") if isinstance(err, Mapping) else None
-    return doc.get("effectsApplied") is True or (isinstance(err, Mapping) and (err.get("effectsApplied") is True or (isinstance(data, Mapping) and data.get("effectsApplied") is True)))
+    flags = [part["effectsApplied"] for part in (doc, err, data)
+             if isinstance(part, Mapping) and "effectsApplied" in part]
+    return bool(flags) and all(flag is False for flag in flags)
 
 
 def _op_id(stdout: str, stderr: str) -> Optional[str]:
@@ -138,15 +137,13 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
         if isinstance(sid, str) and sid.strip():
             reason = f"handed_off:{sid.strip()}"
             return _out("waiting", reason, resume)
-        if handoff.get("intent") is True:
-            op = handoff.get("operation_id")
-            if isinstance(op, str) and op.strip():
-                retry_op = op.strip()
-            else:
-                return _out("refused", "handoff_start_unknown", resume)
+        op = handoff.get("operation_id")
+        if handoff.get("intent") is not True or not isinstance(op, str) or not op.strip():
+            return _out("refused", "handoff_start_unknown", resume)
+        retry_op = op.strip()
 
     argv = _argv(journal, deps.agent, prompt, retry_op)
-    if not isinstance(handoff, Mapping) or handoff.get("intent") is not True:
+    if handoff is None:
         _save(path, {"intent": True})
 
     rc, stdout, stderr = _run_out(deps.run(argv))
@@ -157,14 +154,12 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
         return _out("waiting", f"handed_off:{sid}", resume)
 
     if isinstance(doc, Mapping) and doc.get("ok") is False:
-        code = _err_code(doc) or (f"orca_launch_exit_{rc}" if rc else "orca_launch_refused")
-        if not _effects(doc):
+        reason = _err_code(doc) or (f"orca_launch_exit_{rc}" if rc else "orca_launch_refused")
+        if _confirmed_no_effects(doc):
             _clear(path)
-        elif (lost := _op_id(stdout, stderr)):
-            _save(path, {"intent": True, "operation_id": lost})
-        return _out("refused", code, resume)
-
+            return _out("refused", reason, resume)
+    else:
+        reason = "handoff_launch_failed" if rc not in (None, 0) else "handoff_launch_unparsed"
     if lost := _op_id(stdout, stderr):
         _save(path, {"intent": True, "operation_id": lost})
-    reason = "handoff_launch_failed" if rc not in (None, 0) else "handoff_launch_unparsed"
     return _out("refused", reason, resume)
