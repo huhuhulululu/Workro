@@ -45,6 +45,17 @@ class ShipTest(unittest.TestCase):
         self.engine = self.root / "checkout"
         self.engine.mkdir()
         self.state = self.root / "ship"
+        self.deploy_root = self.root / "deploy-root"
+        gate_state = self.deploy_root / "state" / "deploy-main"
+        gate_state.mkdir(parents=True)
+        actors = gate_state / "trusted-actors"
+        actors.write_text("operator\nreviewer\n", encoding="utf-8")
+        actors.chmod(0o600)
+        self.config_dir = self.root / "config"
+        self.config_dir.mkdir()
+        self.home_dir = self.root / "home"
+        self.home_dir.mkdir()
+        self.env_overrides = None
         self.task = self.evidence(7, HEAD, "high")
         self.queued = self.evidence(6, QUEUED, "normal")
         self.prs = {7: HEAD, 6: QUEUED}
@@ -52,6 +63,10 @@ class ShipTest(unittest.TestCase):
         self.merge_bases = {(MAIN, head): BASE for head in (HEAD, QUEUED, OTHER)}
         self.main = MAIN
         self.blind = "success"
+        self.review = "success"
+        self.gh_user = {"login": "operator", "type": "User"}
+        self.head_statuses = None
+        self.pr_files = None
         self.paths = [CHANGE]
         self.run = {"id": RUN, "head_sha": MAIN, "head_branch": "main", "run_attempt": 1,
                     "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
@@ -74,6 +89,7 @@ class ShipTest(unittest.TestCase):
         self.statuses = []
         self.dispatches = []
         self.merges = []
+        self.merge_tiers = []
 
     def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST):
         directory = self.root / f"evidence-{pr}"
@@ -125,7 +141,21 @@ class ShipTest(unittest.TestCase):
             path.write_text(json.dumps(self.queued), encoding="utf-8")
             args.extend(["--queued", str(path)])
         stdout, stderr = io.StringIO(), io.StringIO()
-        with patch.object(sys, "argv", args), patch.object(sys, "path", list(sys.path)), \
+        env = dict(os.environ)
+        env["HOME"] = str(self.home_dir)
+        env["WORKRO_CONFIG_DIR"] = str(self.config_dir)
+        if self.deploy_root is not None:
+            env["WORKRO_DEPLOY_ROOT"] = str(self.deploy_root)
+        else:
+            env.pop("WORKRO_DEPLOY_ROOT", None)
+        if self.env_overrides:
+            for key, val in self.env_overrides.items():
+                if val is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = val
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args), \
+                patch.object(sys, "path", list(sys.path)), \
                 patch.object(subprocess, "run", self.fake_run), redirect_stdout(stdout), redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as result:
                 runpy.run_path(str(COMMAND), run_name="__main__")
@@ -149,7 +179,11 @@ class ShipTest(unittest.TestCase):
             self.assertEqual(kwargs["env"]["WORKRO_OPS_ENGINE"], str(self.engine))
             if args[2] == "--pre-check-only":
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
-            self.merges.append(args)
+            self.assertEqual(args[:1], ["--tier"], args)
+            expected_tier = "high" if self.task["risk"] == "high" else "normal"
+            self.assertEqual(args[1], expected_tier)
+            self.merge_tiers.append(args[1])
+            self.merges.append(args[2:])
             self.calls.append("merge")
             self.interrupt("merge")
             self.merged = self.merge_result == "merged"
@@ -213,21 +247,49 @@ class ShipTest(unittest.TestCase):
             commit = {"oid": self.prs[7], "statusCheckRollup": {"contexts": contexts}}
             pr = {"headRefOid": self.prs[7], "commits": {"nodes": [{"commit": commit}]}}
             return {"data": {"node": pr}}
+        if args[1] == "user":
+            return self.gh_user
         prefix = f"repos/{REPO}/"
         self.assertTrue(args[1].startswith(prefix))
-        endpoint = args[1][len(prefix):].split("?")[0]
+        raw_endpoint = args[1][len(prefix):]
+        endpoint = raw_endpoint.split("?")[0]
         if endpoint == "git/ref/heads/main":
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.main}}
+        if endpoint.startswith("pulls/") and endpoint.endswith("/files"):
+            pr = int(endpoint.split("/")[1])
+            page = 1
+            if "?" in raw_endpoint:
+                for part in raw_endpoint.split("?", 1)[1].split("&"):
+                    if part.startswith("page="):
+                        page = int(part.split("=", 1)[1])
+            if self.pr_files and pr in self.pr_files:
+                _, pages = self.pr_files[pr]
+                return pages[page - 1] if 1 <= page <= len(pages) else []
+            return [{"filename": p, "status": "modified"} for p in self.paths] if page == 1 else []
         if endpoint.startswith("pulls/"):
             pr = int(endpoint.split("/")[1])
             merged = self.merged and pr == 7
             if merged:
                 self.calls.append("MERGED")
+            changed_files = len(self.paths)
+            if self.pr_files and pr in self.pr_files:
+                changed_files = self.pr_files[pr][0]
             return {"number": pr, "base": {"ref": "main", "repo": {"full_name": REPO}},
                     "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
-                    "state": "closed" if merged or not self.prs[pr] else "open"}
-        if endpoint == f"commits/{self.task['head']}/status":
-            return {"sha": self.task["head"], "statuses": [{"context": "88/blind", "state": self.blind}]}
+                    "state": "closed" if merged or not self.prs[pr] else "open",
+                    "changed_files": changed_files}
+        if endpoint.startswith("commits/") and endpoint.endswith("/statuses"):
+            sha = endpoint.split("/")[1]
+            if self.head_statuses is not None and sha in self.head_statuses:
+                return self.head_statuses[sha]
+            entries = []
+            if self.review is not None:
+                entries.append({"context": "88/review", "state": self.review,
+                                "creator": {"login": "reviewer", "type": "User"}})
+            if sha == self.task["head"] and self.blind is not None:
+                entries.append({"context": "88/blind", "state": self.blind,
+                                "creator": {"login": "reviewer", "type": "User"}})
+            return entries
         if endpoint.startswith("statuses/"):
             self.assertEqual(endpoint.split("/")[1], self.task["head"])
             self.assertEqual(data["context"], "workro/ship")

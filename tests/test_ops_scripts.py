@@ -164,16 +164,21 @@ if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] +
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
     }}))
     sys.exit(0)
+if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
+    print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
+    sys.exit(0)
 sys.stderr.write("unexpected gh invocation: " + repr(args) + "\\n")
 sys.exit(1)
 """,
         )
 
         cfg = self._workro_config_dir(denylist_body="# empty denylist for tests\n")
+        deploy_root = self._make_deploy_root()
         env = self._base_env(
             WORKRO_OPS_REPO=SYNTH_REPO,
             WORKRO_OPS_ENGINE=str(engine),
             WORKRO_CONFIG_DIR=str(cfg),
+            WORKRO_DEPLOY_ROOT=str(deploy_root),
             FAKE_GH_CALLS=str(calls_log),
             FAKE_ORIGIN=str(origin),
             FAKE_PR_HEAD=head_sha,
@@ -181,6 +186,15 @@ sys.exit(1)
             FAKE_THREADS_RESOLVED="yes",
         )
         return env, calls_log, head_sha, merge_tree
+
+    def _make_deploy_root(self, name: str = "deploy-root") -> Path:
+        droot = self.root / name
+        state_dir = droot / "state" / "deploy-main"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        actors = state_dir / "trusted-actors"
+        actors.write_text("operator\nreviewer\n", encoding="utf-8")
+        actors.chmod(0o600)
+        return droot
 
     def _workro_config_dir(self, *, denylist_body: str | None = "__missing__", name: str = "workro-config") -> Path:
         cfg = self.root / name
@@ -796,16 +810,21 @@ if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] +
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
     }}))
     sys.exit(0)
+if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
+    print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
+    sys.exit(0)
 sys.stderr.write("unexpected gh invocation: " + repr(args) + "\\n")
 sys.exit(1)
 """,
         )
 
         cfg = self._workro_config_dir(denylist_body="# empty denylist for tests\n")
+        deploy_root = self._make_deploy_root(name="deploy-root-batch")
         env = self._base_env(
             WORKRO_OPS_REPO=SYNTH_REPO,
             WORKRO_OPS_ENGINE=str(engine),
             WORKRO_CONFIG_DIR=str(cfg),
+            WORKRO_DEPLOY_ROOT=str(deploy_root),
             FAKE_GH_CALLS=str(calls_log),
             FAKE_ORIGIN=str(origin),
             FAKE_PR_HEAD=head1_sha,
@@ -1310,6 +1329,9 @@ if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/pulls/42":
         "base": {{"ref": "main", "repo": {{"full_name": repo}}}},
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
     }}))
+    sys.exit(0)
+if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
+    print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
     sys.exit(0)
 if args[:1] == ["api"] and args[1].startswith(f"repos/{{repo}}/git/commits/"):
     squash = json.loads(squash_file.read_text(encoding="utf-8"))
