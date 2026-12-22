@@ -17,7 +17,7 @@ import time
 from unittest import TestCase
 from unittest.mock import patch
 
-from tests.cli_harness import CliFlowMixin
+from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests._helpers_cli_run import git_identity_env, policy_docs
 from workro import accept, cli, exec_local, ledger, orca_probe, remote_dispatch, slot_hold, slots
 
@@ -221,6 +221,7 @@ class SlotHoldTests(TestCase):
         self.fixture.repo_dir.mkdir()
         self.base = self.fixture.init_synthetic_repo(self.fixture.repo_dir)
         self.fixture.write_operator_configs()
+        write_synthetic_repo_policy(self.fixture.config_dir, self.fixture.REPO)
         self.fixture.spec_file.write_text("Update src/app.py.\n")
         self.bin = self.root / "bin"
         self.bin.mkdir()

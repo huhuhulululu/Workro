@@ -96,7 +96,7 @@ class RouteTest(unittest.TestCase):
             "local": {"state": "enough"},
         }
         result = route(node, config, snapshot, "2026-12-09T00:00:00Z")
-        self.assertEqual(result["reason"], "data_level_local_only")
+        self.assertEqual(result["reason"], "data_level_phi_no_model")
 
     def test_local_only_data_level_rejects_invalid_lanes_config_shape(self):
         node = {
@@ -1544,18 +1544,18 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertEqual((res_grok["lane_id"], res_grok["agent"], res_grok["placement"]), ("grok-remote", "grok", "remote-a"))
         self.assertIn({"cand": "codex-remote/gpt-5.4", "reason": "remote_a_orca_unconfigured"}, res_grok["excluded"])
 
-        # PHI / non-normal data_level still refused on remote-a even with valid orca config
+        # PHI data_level stops before routing even with valid orca config
         phi_node = dict(node, data_level="phi")
         res_phi = route(phi_node, config, self.x["snapshot"], self.x["now"])
         self.assertIsNone(res_phi["placement"])
-        self.assertEqual(res_phi["reason"], "data_level_local_only")
+        self.assertEqual(res_phi["reason"], "data_level_phi_no_model")
 
         # Repo policy local_only still refuses remote-a even with valid orca config
         pol_cfg = copy.deepcopy(config)
         pol_cfg["repo_policy"] = {
             "version": 1,
-            "repos": {"example/repo": {"local_only": True, "repo_class": "phi"}},
-            "legacy_policy": {"repos": {"example/repo": {"local_only": True, "repo_class": "phi"}}},
+            "repos": {"example/repo": {"local_only": True, "repo_class": "normal"}},
+            "legacy_policy": {"repos": {"example/repo": {"local_only": True, "repo_class": "normal"}}},
         }
         pol_cfg["repo_policy"]["sha256"] = policy_digest(pol_cfg["repo_policy"])
         res_pol = route(node, pol_cfg, self.x["snapshot"], self.x["now"])
@@ -3322,7 +3322,7 @@ class RunPlacementConstraintTests(unittest.TestCase):
         self.assertEqual(res_unr["reason"], "no_legal_candidate")
         self.assertIn({"cand": "claude-local", "reason": "capability_unrated"}, res_unr["excluded"])
 
-        # 6. data_level local_only / phi refuses remote constraint (never falls back to local).
+        # 6. data_level local_only refuses remote constraint (never falls back to local); phi stops no-model.
         for dl in ("local_only", "phi"):
             for spec in ("remote-a", "grok-remote", "grok@remote-a"):
                 with self.subTest(data_level=dl, spec=spec):
@@ -3330,8 +3330,11 @@ class RunPlacementConstraintTests(unittest.TestCase):
                     fx_dl["node"]["data_level"] = dl
                     res_dl = route(fx_dl["node"], fx_dl["config"], fx_dl["snapshot"], fx_dl["now"], placement_constraint=spec)
                     self.assertIsNone(res_dl["placement"])
-                    self.assertEqual(res_dl["reason"], "data_level_local_only")
-                    self.assertTrue(any(e["reason"] == "data_level_local_only" for e in res_dl["excluded"]))
+                    if dl == "phi":
+                        self.assertEqual(res_dl["reason"], "data_level_phi_no_model")
+                    else:
+                        self.assertEqual(res_dl["reason"], "data_level_local_only")
+                        self.assertTrue(any(e["reason"] == "data_level_local_only" for e in res_dl["excluded"]))
 
         # 6b. data_level local_only + local forbidden lane -> lane_forbidden.
         fx_dl_forb = self._fixture()

@@ -334,17 +334,22 @@ class InvalidLanesConfigReportingTests(unittest.TestCase):
         self.assertEqual((res_local["lane_id"], res_local["placement"]), ("lane-local", "local"))
         self.assertIn({"cand": "lane-remote/model-m1", "reason": "local_only"}, res_local["excluded"])
 
-        # PHI node with valid forbidden null lane still routes locally.
-        res_phi = route(_make_node(data_level="phi"), config, snapshot, NOW)
-        self.assertEqual((res_phi["lane_id"], res_phi["placement"]), ("lane-local", "local"))
+        # local_only node with valid forbidden null lane still routes locally.
+        res_lo = route(_make_node(data_level="local_only"), config, snapshot, NOW)
+        self.assertEqual((res_lo["lane_id"], res_lo["placement"]), ("lane-local", "local"))
 
-        # PHI node with a malformed remote lane still surfaces invalid_lanes_config and never egresses.
-        bad_phi_cfg = copy.deepcopy(config)
-        bad_phi_cfg["lanes"]["lanes"][0]["entry"] = None
-        res_bad_phi = route(_make_node(data_level="phi"), bad_phi_cfg, snapshot, NOW)
-        self.assertIsNone(res_bad_phi["placement"])
-        self.assertEqual(res_bad_phi["reason"], "invalid_lanes_config")
-        self.assertIn({"cand": "lane-remote", "reason": "invalid_lanes_config"}, res_bad_phi["excluded"])
+        # PHI node stops before routing (no-model level).
+        res_phi = route(_make_node(data_level="phi"), config, snapshot, NOW)
+        self.assertIsNone(res_phi["placement"])
+        self.assertEqual(res_phi["reason"], "data_level_phi_no_model")
+
+        # local_only node with a malformed remote lane still surfaces invalid_lanes_config and never egresses.
+        bad_lo_cfg = copy.deepcopy(config)
+        bad_lo_cfg["lanes"]["lanes"][0]["entry"] = None
+        res_bad_lo = route(_make_node(data_level="local_only"), bad_lo_cfg, snapshot, NOW)
+        self.assertIsNone(res_bad_lo["placement"])
+        self.assertEqual(res_bad_lo["reason"], "invalid_lanes_config")
+        self.assertIn({"cand": "lane-remote", "reason": "invalid_lanes_config"}, res_bad_lo["excluded"])
 
     def test_duplicate_lane_ids_fail_closed_in_preflight_and_route(self):
         cases = (
@@ -395,17 +400,17 @@ class InvalidLanesConfigReportingTests(unittest.TestCase):
                     self.assertIn("invalid_lanes_config", err)
                     self.assertIn("lane-dup", err)
 
-        # PHI node with forbidden remote lane and live local lane sharing an id must still fail closed.
-        phi_lanes = [
+        # local_only node with forbidden remote lane and live local lane sharing an id must still fail closed.
+        lo_lanes = [
             _inactive_null_lane("lane-dup", status="forbidden", agent="agent-a", placement="remote-x", priority=0),
             _make_lane("lane-dup", agent="agent-a", placement="local", priority=1, status="live"),
         ]
-        phi_cfg, phi_snap = _build_env(ratings, phi_lanes, accounts)
-        res_phi = route(_make_node(data_level="phi"), phi_cfg, phi_snap, NOW)
-        self.assertIsNone(res_phi["placement"])
-        self.assertIsNone(res_phi["lane_id"])
-        self.assertEqual(res_phi["reason"], "invalid_lanes_config")
-        self.assertIn({"cand": "lane-dup", "reason": "invalid_lanes_config"}, res_phi["excluded"])
+        lo_cfg, lo_snap = _build_env(ratings, lo_lanes, accounts)
+        res_lo = route(_make_node(data_level="local_only"), lo_cfg, lo_snap, NOW)
+        self.assertIsNone(res_lo["placement"])
+        self.assertIsNone(res_lo["lane_id"])
+        self.assertEqual(res_lo["reason"], "invalid_lanes_config")
+        self.assertIn({"cand": "lane-dup", "reason": "invalid_lanes_config"}, res_lo["excluded"])
 
     def test_distinct_lane_ids_unaffected_in_preflight_and_route(self):
         ratings = [_make_rating("rate-a", agent="agent-a", family=FAM_A, group="grp-a", priority=0)]
