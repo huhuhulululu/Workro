@@ -442,12 +442,6 @@ class Hosted:
             self._printed_notices.add(line)
             print(line, file=sys.stderr)
 
-    def emit_tiers(self, tasks):
-        gate = _load_deploy_gate()
-        reason = gate.CALLER_TIER_REASONS["ship"]
-        for task in tasks:
-            self._emit_stderr_once(gate.format_tier_line("workro-ship", task.pr, "high" if task.risk == "high" else "normal", reason))
-
     def check_open(self, tasks):
         gate = _load_deploy_gate()
         try:
@@ -485,7 +479,6 @@ class Hosted:
                     policy=policy,
                     base_contexts=(gate.DEFAULT_REVIEW_CONTEXT,),
                     caller_tier="high" if task.risk == "high" else "normal",
-                    caller="ship",
                     merger_login=merger_login,
                     api_json=_api_json,
                 )
@@ -839,7 +832,6 @@ def binding_for(hosted, snapshot, main, tasks, lines):
 def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
     """Bind this invocation to main. Only a real run (retry) re-binds a stale record;
     the read-only preflight keeps checking the recorded attempt as it stands."""
-    hosted.emit_tiers(tasks)
     phase = journal.phase()
     previous = GateBinding.parse(journal.record) if journal.record is not None else None
     recovering = phase in ("merging", "complete")

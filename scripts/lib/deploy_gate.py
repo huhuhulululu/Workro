@@ -32,7 +32,6 @@ MAX_REVIEW_CONTEXT_LEN = 255
 DEPLOY_ROOT_ENV = "WORKRO_DEPLOY_ROOT"
 MAX_STATUSES_API_PAGES = 20
 CALLER_TIER_REASONS = {
-    "ship": "ship_task_risk",
     "merge-pr": "merge_pr_tier_option",
 }
 PRODUCTION_GH_PATHS = (
