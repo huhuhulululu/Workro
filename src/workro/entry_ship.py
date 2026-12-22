@@ -1,158 +1,137 @@
-"""Engine phase: ship child PRs in journal order, then deploy."""
-
-from __future__ import annotations
+"""Ship reviewed child PRs in journal order, then deploy the last merge."""
 
 import json
 from pathlib import Path
 
-from . import accept, dispatch
-from .accept_policy import HIGH_RISK_REVIEW_ROLES
+from .accept_core import _normalize_git_sha
+from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
+from .host_reservations import replay_activity
 from .ledger import Ledger
+from .plan_check import _spec_allowed_files
 
-_PHASE, _LOCAL = "ship", "ship_local.json"
+
+def _verdicts(state_dir, repo, child):
+    # workro-run names its review slots <child_run>-rev, with attempt/role/retry suffixes.
+    binding = (repo, child["base_sha"], child["head"])
+    receipts, approvals = {}, {}
+    for _, event in replay_activity(Ledger(state_dir).read_events()):
+        node, kind = event.get("node", ""), event.get("type")
+        owner, separator, suffix = node.rpartition("-rev")
+        if owner != child["child_run"] or not separator or (suffix and not suffix.startswith("-")):
+            continue
+        if kind == "receipt" and event.get("status") in ("before_submit_point", "backpressure"):
+            continue
+        if kind in ("submit", "reject", "unknown_submitted", "receipt"):
+            approvals.pop(node, None)
+            receipts.pop(node, None)
+        if kind == "receipt" and event.get("node_type") == "review" and event.get("status") == "completed":
+            if event.get("exit_code", 0) == 0 and event.get("report_path"):
+                receipts[node] = event
+        if kind != "accept":
+            continue
+        approvals.pop(node, None)
+        receipt = receipts.get(node)
+        if not receipt or any(k in event and k in receipt and receipt[k] != event[k] for k in ("repo", "attempt", "fence")):
+            continue
+        if (event.get("node_type") == "review" and event.get("status") == "accepted"
+                and (event.get("repo"), event.get("commit"), event.get("sha")) == binding):
+            approvals[node] = receipt["report_path"]
+    return list(dict.fromkeys(approvals[node] for node in sorted(approvals)))
 
 
-def _merges(journal: dict, run_dir: Path) -> dict[str, str]:
-    out = {str(k): v for k, v in (journal.get("merges") or {}).items() if isinstance(v, str)}
-    p = run_dir / _LOCAL
-    if p.is_file():
+def _deploy(run_dir, repo, commit, deps, hosts):
+    # Reserve before dispatch. An interrupted deployment has an unknown outcome.
+    receipt = run_dir / f"deploy-{commit}.json"
+    try:
+        receipt.touch(exist_ok=False)
+    except FileExistsError:
         try:
-            loc = json.loads(p.read_text(encoding="utf-8")).get("merges")
-            if isinstance(loc, dict):
-                out.update({str(k): v for k, v in loc.items() if isinstance(k, str) and isinstance(v, str)})
-        except (OSError, ValueError, RecursionError):
-            pass
-    return out
+            answers = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "deploy_unconfirmed"
+        hosts.update(answers)
+        return "ok"
 
+    def record(name, answer):
+        hosts[name] = dict(name=name, **answer)
 
-def _save(run_dir: Path, merges: dict[str, str]) -> None:
-    t = run_dir / _LOCAL
-    tmp = t.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"merges": merges}, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(t)
-
-
-def _verdicts(engine_dir: Path, base_sha: str, head: str) -> list[str]:
-    evs = Ledger(str(engine_dir)).read_events()
-    nb, nh = accept._normalize_git_sha(base_sha), accept._normalize_git_sha(head)
-    nodes = sorted({e.get("node") for e in evs if e.get("node_type") == "review" and isinstance(e.get("node"), str)})
-    paths: list[str] = []
-    for node in nodes:
-        _, rec, bad = dispatch.latest_node(evs, node)
-        if bad or rec.get("status") != "completed":
-            continue
-        rc = rec.get("exit_code")
-        if rc is not None and (type(rc) is not int or rc != 0):
-            continue
-        dec = next((e for e in reversed(evs) if e.get("node") == node and e.get("node_type") == "review" and e.get("type") in ("accept", "reject")), None)
-        if not dec or dec.get("type") != "accept" or dec.get("status") != "accepted":
-            continue
-        if accept._normalize_git_sha(dec.get("commit")) != nb or accept._normalize_git_sha(dec.get("sha")) != nh:
-            continue
-        rp = rec.get("report_path")
-        if isinstance(rp, str) and rp.strip():
-            paths.append(rp)
-    return paths
-
-
-def _head(pr: dict) -> str | None:
-    h = pr.get("head")
-    return h.get("sha") if isinstance(h, dict) else None
-
-
-def _notify_hosts(hosts: list[dict]) -> list[dict]:
-    return [
-        {"label": r["name"], "commit": r.get("commit") or "", "drift": int(bool(r.get("drift"))), "release_hash": r.get("release_sha256") or ""}
-        for r in hosts
-        if isinstance(r, dict) and isinstance(r.get("name"), str)
-    ]
+    try:
+        reason = deps.deploy(repo, commit, record)
+    except (OSError, RuntimeError):
+        return "deploy_unconfirmed"
+    if reason == "ok":
+        write_json(receipt, hosts)
+    else:
+        receipt.unlink()
+    return reason
 
 
 def run(run_dir: Path, journal: dict, *, deps) -> dict:
-    run_dir = Path(run_dir)
-    repo, origin = journal["repo"], journal.get("origin")
-    children = journal.get("children") or []
-    merges, hosts = _merges(journal, run_dir), list(journal.get("hosts") or [])
-    ctx: dict = {"pr": None, "head": None, "merge_commit": None}
+    repo, state_dir = journal["repo"], journal["state_dir"]
+    merges = dict(journal["merges"])
+    hosts = {answer["name"]: answer for answer in journal["hosts"]}
+    fields = {"phase": "ship", "repo": repo}
 
-    def done(status: str, reason: str, cmd: str = "") -> dict:
-        st = {"done": "succeeded", "waiting": "waiting", "refused": "refused"}[status]
-        fld: dict = {"phase": _PHASE, "state": st, "reason": reason, "repo": repo}
-        if ctx["pr"] is not None:
-            fld["pr"] = ctx["pr"]
-        if ctx["head"]:
-            fld["head"] = ctx["head"]
-        if ctx["merge_commit"]:
-            fld["merge_commit"] = ctx["merge_commit"]
-        nh = _notify_hosts(hosts)
-        if nh:
-            fld["hosts"] = nh
-        if status == "waiting" and cmd:
-            fld["resume_command"] = cmd
-        deps.notify(run_dir, fld, origin, "status")
-        return {"phase": _PHASE, "status": status, "reason": reason, "next_command": cmd, "updates": {"merges": dict(merges), "hosts": list(hosts)}}
-
-    last: str | None = None
-    for ch in children:
-        pr, head, key = ch["pr"], ch["head"], str(ch["pr"])
-        ctx.update(pr=pr, head=head, merge_commit=merges.get(key))
-        if key in merges:
-            last = merges[key]
-            continue
-        po = deps.pull(repo, pr)
-        ph = _head(po)
-        if po.get("merged") and ph == head and isinstance(po.get("merge_commit_sha"), str):
-            merges[key], last, ctx["merge_commit"] = po["merge_commit_sha"], po["merge_commit_sha"], po["merge_commit_sha"]
-            _save(run_dir, merges)
-            continue
-        if ph != head:
-            return done("refused", "head_moved")
-        if po.get("state") == "closed" and not po.get("merged"):
-            return done("refused", "pr_not_open")
-        sig = deps.request_signature(repo, pr, head, ch["risk"]).get("state")
-        if sig == "awaiting_signature":
-            return done("waiting", "awaiting_signature", deps.resume_command())
-        if sig != "signed":
-            return done("refused", sig or "signature_request_unverified")
+    def finish(status, reason, command=""):
+        fields.update(state="succeeded" if status == "done" else status, reason=reason, resume_command=command or None)
+        fields["hosts"] = [dict(label=h["name"], commit=h["commit"], drift=int(h["drift"]),
+                               release_hash=h["release_sha256"] or "unknown") for h in hosts.values()]
         try:
-            spec = json.loads(Path(ch["spec"]).read_text(encoding="utf-8"))
-            allow = spec["allowed_files"]
-            if not isinstance(allow, list) or not allow:
-                raise ValueError
-        except (OSError, ValueError, KeyError, RecursionError):
-            return done("refused", "invalid_spec")
-        eng = Path(ch["child_run"]) / "engine"
-        vps = _verdicts(eng, ch["base_sha"], head)
-        need = len(HIGH_RISK_REVIEW_ROLES) if ch["risk"] == "high" else 1
-        if len(vps) < need:
-            return done("refused", "missing_verdict_file")
-        argv = ["--repo", repo, "--pr", str(pr), "--head", head, "--base-sha", ch["base_sha"], "--risk", ch["risk"], "--engine-state-dir", str(eng)]
-        for a in allow:
-            argv += ["--allowed-file", a]
-        for v in vps:
-            argv += ["--verdict", v]
-        rc, tail = deps.ship(argv)
-        pa = deps.pull(repo, pr)
-        if pa.get("merged") and _head(pa) == head and isinstance(pa.get("merge_commit_sha"), str):
-            merges[key], last, ctx["merge_commit"] = pa["merge_commit_sha"], pa["merge_commit_sha"], pa["merge_commit_sha"]
-            _save(run_dir, merges)
-            continue
-        if rc == 0:
-            continue
-        t = tail.strip() if isinstance(tail, str) else ""
-        return done("refused", f"ship_refused: {t}" if t else "ship_refused")
+            deps.notify(run_dir, fields, journal["origin"], "status")
+        except Exception:
+            pass  # Notification delivery must not change the recorded phase outcome.
+        return dict(phase="ship", status=status, reason=reason, next_command=command,
+                    updates=dict(merges=merges, hosts=list(hosts.values())))
 
-    if not children:
-        return done("done", "ok")
-    if not last:
-        return done("refused", "missing_merge")
+    commit = None
+    for child in journal["children"]:
+        pr, head, risk = child["pr"], child["head"], child["risk"]
+        fields.update(pr=pr, head=head, merge_commit=None)
+        info = deps.pull(repo, pr)
+        if (info.get("head") or {}).get("sha") != head:
+            return finish("refused", "head_moved")
+        if not info.get("merged"):
+            if info.get("state") == "closed":
+                return finish("refused", "pr_not_open")
+            signature = deps.request_signature(repo, pr, head, risk).get("state")
+            if signature == "awaiting_signature":
+                return finish("waiting", signature, deps.resume_command())
+            if signature != "signed":
+                return finish("refused", signature or "signature_request_unverified")
+            try:
+                spec = json.loads(Path(child["spec"]).read_text(encoding="utf-8"))
+                allowed = _spec_allowed_files(spec, child["spec"]) if isinstance(spec, dict) else []
+                if not allowed:
+                    raise ValueError
+            except (OSError, ValueError, RecursionError):
+                return finish("refused", "invalid_spec")
+            try:
+                paths = _verdicts(state_dir, repo, child)
+            except (OSError, ValueError):
+                return finish("refused", "invalid_engine_ledger")
+            if len(paths) < (len(HIGH_RISK_REVIEW_ROLES) if risk == "high" else 1):
+                return finish("refused", "missing_verdict_file")
+            argv = ["--repo", repo, "--pr", str(pr), "--head", head, "--base-sha", child["base_sha"],
+                    "--risk", risk, "--engine-state-dir", state_dir]
+            for name in allowed:
+                argv.extend(["--allowed-file", name])
+            for path in paths:
+                argv.extend(["--verdict", path])
+            rc, output = deps.ship(argv)
+            info = deps.pull(repo, pr)
+            if not info.get("merged") or (info.get("head") or {}).get("sha") != head:
+                if rc:
+                    lines = output.rstrip().splitlines()
+                    return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
+                return finish("refused", "missing_merge")
+        commit = _normalize_git_sha(info.get("merge_commit_sha"))
+        if not commit:
+            return finish("refused", "missing_merge")
+        merges[str(pr)] = fields["merge_commit"] = commit
 
-    def record(name: str, answer: dict) -> None:
-        hosts.append({"name": name, **answer})
-
-    dr = deps.deploy(repo, last, record)
-    if dr == "ok":
-        return done("done", "ok")
-    if dr == "stops_at_merge":
-        return done("waiting", "deploy_by_hand", deps.deploy_command(last))
-    return done("refused", dr)
+    if commit is None:
+        return finish("done", "ok")
+    reason = _deploy(run_dir, repo, commit, deps, hosts)
+    if reason == "stops_at_merge":
+        return finish("waiting", "deploy_by_hand", deps.deploy_command(commit))
+    return finish("done" if reason == "ok" else "refused", reason)
