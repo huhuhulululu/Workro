@@ -66,6 +66,8 @@ class ShipTest(unittest.TestCase):
         self.review = "success"
         self.gh_user = {"login": "operator", "type": "User"}
         self.head_statuses = None
+        self.pr_files = {}
+        self.gh_requests = []
         self.paths = [CHANGE]
         self.run = {"id": RUN, "head_sha": MAIN, "head_branch": "main", "run_attempt": 1,
                     "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
@@ -225,6 +227,7 @@ class ShipTest(unittest.TestCase):
         self.fail(f"unexpected git command {args}")
 
     def gh(self, args, payload):
+        self.gh_requests.append(args)
         if args[:2] == ["run", "download"]:
             self.assertEqual(args[2], str(RUN))
             self.assertEqual(args[args.index("-n") + 1], "merge-gate-record")
@@ -255,10 +258,14 @@ class ShipTest(unittest.TestCase):
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.main}}
         if endpoint.startswith("pulls/"):
             pr = int(endpoint.split("/")[1])
+            files = self.pr_files.get(pr, [])
+            if endpoint.endswith("/files"):
+                page = int(args[1].split("&page=")[1])
+                return files[(page - 1) * 100:page * 100]
             merged = self.merged and pr == 7
             if merged:
                 self.calls.append("MERGED")
-            return {"number": pr, "base": {"ref": "main", "repo": {"full_name": REPO}},
+            return {"number": pr, "changed_files": len(files), "base": {"ref": "main", "repo": {"full_name": REPO}},
                     "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
                     "state": "closed" if merged or not self.prs[pr] else "open"}
         if endpoint.startswith("commits/") and endpoint.endswith("/statuses"):
