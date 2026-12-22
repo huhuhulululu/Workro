@@ -399,6 +399,7 @@ def _load_high_tier_paths(gate_dir):
             continue
         path = line.removesuffix("/")
         if (line != line.strip() or line.startswith("~") or any(c in line for c in "*?[]{}!\\\0")
+                or not line.isprintable()
                 or any(part in ("", ".", "..") for part in path.split("/"))):
             raise SignatureCheckError(code, f"high-tier-paths line {line_no}: invalid path")
         entries.append((line, _norm_nfc(path)))

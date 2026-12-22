@@ -152,15 +152,20 @@ class PathTierTests(unittest.TestCase):
 
     def test_m09_invalid_policy(self):
         gate = self.deploy(None)
+        gate.state["files"] = [file("protected/item")]
         path = gate.gate_state / "high-tier-paths"
         bad = ["one" + c + "two" for c in "*?[]{}!\\"]
         bad += ["/path", "~dir/path", " path", "path ", "dir//path", "dir//", "dir/./path", "dir/../path"]
-        for entry in bad:
-            with self.subTest(entry=entry):
-                fixtures._write_600(path, "good\n" + entry + "\n")
+        cases = [(entry, 2) for entry in bad]
+        cases += [("\ufeffprotected/", 1), ("\u200bprotected/", 2), ("one\rtwo", 2), ("\ufeff# comment", 1)]
+        for entry, line_no in cases:
+            with self.subTest(entry=entry, line_no=line_no):
+                lines = ["good"]
+                lines.insert(line_no - 1, entry)
+                fixtures._write_600(path, "\n".join(lines) + "\n")
                 result, _ = gate.merge()
                 self.outcome(result, "high_tier_paths_invalid")
-                self.assertIn("line 2", result.stderr)
+                self.assertIn(f"high-tier-paths line {line_no}: invalid path", result.stderr)
         for kind in ("empty", "comments", "mode", "symlink"):
             with self.subTest(kind=kind):
                 fixtures._write_600(path, {"empty": "", "comments": "# comment\n\n"}.get(kind, "good\n"))
@@ -334,3 +339,25 @@ class PathTierTests(unittest.TestCase):
         result = gate.verify()
         self.assertEqual(result.returncode, 3)
         self.assertIn("failure", result.stderr)
+
+    def test_m20_pr_changed_while_reading_files(self):
+        for field in ("head", "changed_files"):
+            with self.subTest(field=field):
+                rows = [file(str(i)) for i in range(101)]
+                cli = self.ship("normal", rows, False, PROTECTED)
+                gh = cli.gh
+
+                def change_after_last_page(args, payload):
+                    response = gh(args, payload)
+                    if args[1].endswith("/pulls/7/files?per_page=100&page=2"):
+                        if field == "head":
+                            cli.prs[7] = fixtures.OLD_HEAD
+                        else:
+                            cli.pr_files[7] = rows + [file("extra")]
+                    return response
+
+                cli.gh = change_after_last_page
+                result = cli.invoke()
+                self.outcome(result, "changed_files_incomplete")
+                self.assertIn("PR #7: PR changed while reading files", result.stderr)
+                self.assertEqual(cli.dispatches, [])
