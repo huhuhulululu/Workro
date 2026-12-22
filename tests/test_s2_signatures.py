@@ -291,9 +291,19 @@ class SharedSignatureVerifierTests(unittest.TestCase):
             self.assertEqual(GATE.resolve_deploy_root({"WORKRO_DEPLOY_ROOT": str(r_env), "WORKRO_CONFIG_DIR": str(cfg), "HOME": str(home)}), str(r_env))
             self.assertEqual(GATE.resolve_deploy_root({"WORKRO_CONFIG_DIR": str(cfg), "HOME": str(home)}), str(r_cfg))
             self.assertEqual(GATE.resolve_deploy_root({"WORKRO_CONFIG_DIR": str(base / "empty"), "HOME": str(home)}), str(r_mark))
-            with self.assertRaises(GATE.SignatureCheckError) as unset:
-                GATE.resolve_deploy_root({"WORKRO_CONFIG_DIR": str(base / "empty"), "HOME": str(base / "no-home")})
-            self.assertEqual(unset.exception.code, "deploy_root_unset")
+            # H1: absolute marker path with '~' resolves like engine_pin at ship & merge-pr.sh; relative '~' refuses.
+            r_tilde, home_t = base / "release~blue", base / "home-tilde"
+            _write_600(r_tilde / "state/deploy-main/last-deployed", HEAD_A + "\n")
+            _write_600(r_tilde / "state/deploy-main/trusted-actors", "operator\nreviewer\n")
+            _write_600(home_t / ".local/state/workro/deploy-root", str(r_tilde) + "\n")
+            self.assertEqual(GATE.resolve_deploy_root({"WORKRO_CONFIG_DIR": str(base / "empty"), "HOME": str(home_t)}), str(engine_pin.deploy_root(None, {"HOME": str(home_t)})))
+            cli_mk = self._ship(); cli_mk.deploy_root, cli_mk.home_dir = None, home_t
+            self.assertEqual((cli_mk.invoke().returncode, _MergePrHarness(self).run(env_overrides={"WORKRO_DEPLOY_ROOT": None, "HOME": str(home_t)})[0].returncode), (0, 0))
+            _write_600(home_t / ".local/state/workro/deploy-root", "~/release\n")
+            for bad_home in (base / "no-home", home_t):
+                with self.assertRaises(GATE.SignatureCheckError) as unset:
+                    GATE.resolve_deploy_root({"WORKRO_CONFIG_DIR": str(base / "empty"), "HOME": str(bad_home)})
+                self.assertEqual(unset.exception.code, "deploy_root_unset")
 
             tilde_cfg, mid_tilde_cfg = base / "tilde-cfg", base / "mid-tilde-cfg"
             for d, val in ((tilde_cfg, "~/root"), (mid_tilde_cfg, "/tmp/mid~root")):
@@ -510,19 +520,28 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self.assertEqual(dg.verify("--review-context=88/review", "--review-context=workro/review").returncode, 3)
         cp_dm, _ = dg.merge("--review-context=88/review", "--review-context=workro/review")
         self.assertEqual(cp_dm.returncode, 3); self.assertIn("deploy-gate: PR #7 tier=unknown reason=tier_not_known", cp_dm.stdout)
-        # G4: ship prints tier and caller-specific reason for each PR (including queued) on success and check-only, and never writes 88/* status.
-        cli_ok = self._ship(); cli_ok.gate_tree = test_ship.BATCH
-        for res_q, expect_out in ((cli_ok.invoke(check_only=True, queue=True), "would_merge\n"), (cli_ok.invoke(queue=True), None)):
-            self.assertEqual(res_q.returncode, 0, res_q.stderr)
-            if expect_out is not None: self.assertEqual(res_q.stdout, expect_out)
-            self.assertIn("workro-ship: PR #6 tier=normal reason=ship_task_risk", res_q.stderr)
-            self.assertIn("workro-ship: PR #7 tier=high reason=ship_task_risk", res_q.stderr)
-        cli_norm = self._ship()
-        cli_norm.task, cli_norm.blind = cli_norm.evidence(7, test_ship.HEAD, "normal"), None
-        res_ok = cli_norm.invoke()
-        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertIn("workro-ship: PR #7 tier=normal reason=ship_task_risk", res_ok.stderr)
-        self.assertEqual(cli_norm.merge_tiers, ["normal"])
+        # G4/H2: ship prints each PR's tier+reason once per call (queued included) on success, check-only, refusal, recovery & already-merged.
+        for label, chk, want_rc, want_out, mode in (
+            ("check_only", True, 0, "would_merge\n", None), ("success", False, 0, None, None),
+            ("refused_queued", False, 1, None, "refuse_queued"), ("recover_merge", False, 0, None, "after_merge"),
+            ("check_only_merged", True, 0, "already_merged\n", "merged"),
+        ):
+            with self.subTest(ship_tiers=label):
+                cli_q = self._ship(); cli_q.gate_tree = test_ship.BATCH
+                if mode == "refuse_queued": cli_q.head_statuses = {test_ship.QUEUED: [], test_ship.HEAD: [_st("88/review", "success", "reviewer"), _st("88/blind", "success", "reviewer")]}
+                elif mode == "after_merge":
+                    cli_q.stop_at = "after_merge"
+                    with self.assertRaises(test_ship.Interrupted): cli_q.invoke(queue=True)
+                elif mode == "merged": self.assertEqual(cli_q.invoke(queue=True).returncode, 0)
+                res_q = cli_q.invoke(check_only=chk, queue=True)
+                self.assertEqual(res_q.returncode, want_rc, res_q.stderr)
+                if mode == "refuse_queued": self.assertEqual(cli_q.dispatches, [])
+                if want_out is not None: self.assertEqual(res_q.stdout, want_out)
+                for line in ("workro-ship: PR #6 tier=normal reason=ship_task_risk", "workro-ship: PR #7 tier=high reason=ship_task_risk"):
+                    self.assertEqual(res_q.stderr.splitlines().count(line), 1, res_q.stderr)
+        cli_norm = self._ship(); cli_norm.task, cli_norm.blind = cli_norm.evidence(7, test_ship.HEAD, "normal"), None
+        res_ok = cli_norm.invoke(); self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("workro-ship: PR #7 tier=normal reason=ship_task_risk", res_ok.stderr); self.assertEqual(cli_norm.merge_tiers, ["normal"])
         self.assertTrue(cli_norm.statuses and all(not s["context"].startswith("88/") for s in cli_norm.statuses))
 
     def test_a2_trusted_signers_and_signer_differs(self):
