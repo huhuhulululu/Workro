@@ -375,6 +375,94 @@ sys.exit(cli.main())
                 self.assertEqual(json.loads(Path(journal["specs"][0]).read_text())["risk"], "high")
                 self.assertEqual(len(self._orca_starts()) - before, 5)  # 1 split + 1 writer + 3 high-risk reviews
 
+    def _bare_setup(self, sentinel="vendor-sentinel-9901"):
+        outside = self.root / "outside"; outside.mkdir(exist_ok=True)
+        hcfg = self.home / ".config" / "workro"
+        if hcfg.exists(): shutil.rmtree(hcfg)
+        shutil.copytree(self.cfg, hcfg)
+        (hcfg / "vendor.env").write_text(f'WORKRO_REPO_POLICY="/tmp/{sentinel}"\n', encoding="utf-8")
+        cap_log = self.root / "cap-ran.txt"
+        write_exec(hcfg / "deploy-cap.sh", f'printf "%s\\n" "${{WORKRO_REPO_POLICY:-}}" >> {shlex.quote(str(cap_log))}\n'
+                   + (self.cfg / "cap.sh").read_text(encoding="utf-8").split("\n", 1)[1])
+        write_json_docs(hcfg, {
+            "deploy.json": {**json.loads((hcfg / "deploy.json").read_text(encoding="utf-8")), "vendor_env_file": str(hcfg / "vendor.env"), "capacity_script": str(hcfg / "deploy-cap.sh")},
+            "local-exec.json": {**json.loads((hcfg / "local-exec.json").read_text(encoding="utf-8")), "entries": {"orca_cmd": "orca", "git_cmd": "git", "capacity_script": str(self.cfg / "cap.sh")}},
+        })
+        sys_path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not (Path(p) / "workro").exists())
+        return outside, hcfg, cap_log, {"HOME": str(self.home), "PATH": f"{self.bin}:{sys_path}"}
+
+    def _run_bin(self, exe, args, cwd, env, timeout=90):
+        proc = subprocess.run([str(exe), *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
+        return proc, json.loads(proc.stdout.splitlines()[-1])
+
+    def _assert_no_sentinel(self, sentinel, state_dir, *texts):
+        for text in texts: self.assertNotIn(sentinel, text)
+        for f in state_dir.rglob("*"):
+            if f.is_file(): self.assertNotIn(sentinel, f.read_text(encoding="utf-8", errors="replace"))
+
+    def test_bare_env_resume_symlink_and_pythonpath_precedence(self):
+        outside, hcfg, _, min_env = self._bare_setup()
+        link = outside / "workro-link"; link.symlink_to(ROOT_TREE / "bin" / "workro")
+        for exe in (ROOT_TREE / "bin" / "workro", link):
+            proc, doc = self._run_bin(exe, ["go", "--resume", "unknown-run-id"], outside, min_env, timeout=15)
+            self.assertEqual((proc.returncode, len(proc.stdout.splitlines()), doc["phase"], doc["status"], doc["reason"]), (1, 1, "handoff", "refused", "unknown_run"), proc.stderr)
+        decoy = self.root / "decoy-pkg"; (decoy / "workro").mkdir(parents=True)
+        (decoy / "workro" / "__init__.py").write_text('raise RuntimeError("wrong workro")\n', encoding="utf-8")
+        probe, seen = self.root / "orca-pp.py", self.root / "seen-pp.json"
+        write_exec(probe, f"#!{sys.executable}\nimport json, os\nopen({str(seen)!r}, 'w').write(json.dumps({{'pp': os.environ.get('PYTHONPATH', ''), 'cwd': os.path.realpath(os.getcwd())}}))\n"
+                          'print(json.dumps({"ok": True, "result": {"operationId": "op-1", "outcome": {"sessionId": "s-1"}}}))\n')
+        le = json.loads((hcfg / "local-exec.json").read_text(encoding="utf-8")); le["entries"]["orca_cmd"] = str(probe)
+        (hcfg / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        proc, doc = self._run_bin(ROOT_TREE / "bin" / "workro", ["go", "Check path.", "--repo", REPO], outside, {**min_env, "PYTHONPATH": str(decoy)}, timeout=15)
+        rec = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertEqual((proc.returncode, doc["status"], rec["pp"].split(os.pathsep), rec["cwd"]), (20, "waiting", [str(ROOT_TREE / "src"), str(decoy)], str(outside)), proc.stderr)
+
+    def test_bare_env_handoff_refusals_and_sentinel(self):
+        sentinel = "vendor-sentinel-9901"
+        outside, hcfg, _, min_env = self._bare_setup(sentinel)
+        proc, doc = self._run_bin(ROOT_TREE / "bin" / "workro", ["go", "Update alpha.", "--repo", REPO], outside, min_env, timeout=15)
+        self.assertEqual((proc.returncode, doc["phase"], doc["status"], (self.droot / "checkouts").exists()), (20, "handoff", "waiting", False), proc.stderr)
+        nxt = shlex.split(doc["next_command"])
+        self.assertTrue(os.path.isabs(nxt[0]) and Path(nxt[0]).name == "workro" and os.access(nxt[0], os.X_OK), nxt)
+        launches = lambda: [a for line in (self.root / "orca-log.jsonl").read_text().splitlines() if (a := json.loads(line))[:2] == ["agent", "launch"]]
+        prompt = launches()[-1][launches()[-1].index("--prompt") + 1]
+        self.assertTrue(prompt.splitlines()[-1].startswith(nxt[0]) and sentinel not in prompt)
+        other = self.root / "other"; other.mkdir()
+        proc2, doc2 = self._run_bin(nxt[0], nxt[1:], other, min_env, timeout=15)
+        self.assertEqual((proc2.returncode, doc2), (20, doc), proc2.stderr)
+        self._assert_no_sentinel(sentinel, hcfg / "state", proc.stdout, proc.stderr, proc2.stdout, proc2.stderr)
+        sess_env = {**min_env, "ORCA_AGENT_SESSION_ID": "origin-1", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "tok-1"}
+        deploy = json.loads((hcfg / "deploy.json").read_text(encoding="utf-8")); deploy.pop("vendor_env_file")
+        (hcfg / "deploy.json").write_text(json.dumps(deploy), encoding="utf-8")
+        before = len(launches())
+        for env in (min_env, sess_env):
+            p_r, d_r = self._run_bin(ROOT_TREE / "bin" / "workro", ["go", "No vendor.", "--repo", REPO], outside, env, timeout=15)
+            self.assertEqual((p_r.returncode, d_r["phase"], d_r["status"], d_r["reason"]), (1, "handoff", "refused", "engine_vendor_env_missing"), p_r.stderr)
+        (hcfg / "deploy.json").unlink()
+        p_m, d_m = self._run_bin(ROOT_TREE / "bin" / "workro", ["go", "No deploy.", "--repo", REPO], outside, sess_env, timeout=15)
+        self.assertEqual((p_m.returncode, d_m["phase"], d_m["status"], d_m["reason"], len(launches()), self._orca_starts()), (1, "handoff", "refused", "engine_vendor_env_missing", before, []), p_m.stderr)
+
+    def test_bare_env_split_copy_no_pycache_and_ship_resume(self):
+        sentinel = "vendor-sentinel-9902"
+        outside, hcfg, cap_log, min_env = self._bare_setup(sentinel)
+        sess_env = {**min_env, "ORCA_AGENT_SESSION_ID": "origin-1", "ORCA_AGENT_SESSION_SPAWN_TOKEN": "tok-1"}
+        copy_tree = self.root / "copy-tree"
+        for sub in ("bin", "catalog", "config", "scripts", "skills", "src"):
+            shutil.copytree(ROOT_TREE / sub, copy_tree / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"], prompt="Inline `beta_only` into alpha."), verify=["python3 scripts/leak_scan.py"])]})
+        p_sp, d_sp = self._run_bin(copy_tree / "bin" / "workro", ["go", "Split check.", "--repo", REPO], outside, sess_env, timeout=30)
+        self.assertEqual((p_sp.returncode, d_sp["phase"], d_sp["reason"], len(self._orca_starts())), (1, "split", "scope", 1), p_sp.stderr)
+        self.assertIn(f"/tmp/{sentinel}", cap_log.read_text(encoding="utf-8"))
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        p_go, d_go = self._run_bin(copy_tree / "bin" / "workro", ["go", "Update alpha.", "--repo", REPO], outside, sess_env, timeout=90)
+        self.assertEqual((p_go.returncode, d_go["phase"], d_go["status"], d_go["reason"]), (20, "drive", "waiting", "awaiting_ship"), p_go.stderr)
+        self.assertEqual((list(copy_tree.rglob("__pycache__")), list((self.droot / "checkouts").rglob("__pycache__"))), ([], []))
+        self._assert_no_sentinel(sentinel, hcfg / "state", p_sp.stdout, p_sp.stderr, p_go.stdout, p_go.stderr)
+        deploy = json.loads((hcfg / "deploy.json").read_text(encoding="utf-8")); deploy.pop("vendor_env_file")
+        (hcfg / "deploy.json").write_text(json.dumps(deploy), encoding="utf-8")
+        p_sh, d_sh = self._run_bin(copy_tree / "bin" / "workro", ["go", "--resume", d_go["run"]], outside, min_env, timeout=30)
+        self.assertEqual((p_sh.returncode, d_sh["phase"], d_sh["status"], d_sh["reason"]), (20, "ship", "waiting", "awaiting_signature"), p_sh.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

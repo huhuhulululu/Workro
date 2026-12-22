@@ -20,6 +20,7 @@ from workro.engine_checkout import (
     EngineCheckout,
     EngineCheckoutRefused,
     build_launch_env,
+    check_launch_config,
     load_vendor_env,
     main as checkout_main,
     prepare_engine_checkout,
@@ -592,6 +593,25 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
                 "WORKRO_SINGLE": "/opt/vendor/etc/config",
             },
         )
+
+    def test_check_launch_config_is_read_only_and_refuses_missing_deploy_json(self) -> None:
+        check_launch_config(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertFalse((self.deploy_root / "checkouts").exists())
+        (self.cfg_dir / "deploy.json").unlink()
+        for fn in (check_launch_config, prepare_engine_checkout):
+            with self.assertRaises(EngineCheckoutRefused) as ctx:
+                fn(config_dir=self.cfg_dir, environ=self.environ)
+            self.assertEqual(ctx.exception.reason, "engine_vendor_env_missing")
+        self._write_deploy_json({
+            "deploy_root": str(self.deploy_root), "engine_repo": str(self.source_repo),
+            "vendor_env_file": str(self.vendor_env_file), "capacity_script": str(self.capacity_script),
+        })
+        self.vendor_env_file.write_text(f'BAD="${_SYNTHETIC_CANARY}"\n', encoding="utf-8")
+        with self.assertRaises(EngineCheckoutRefused) as bad:
+            check_launch_config(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(bad.exception.reason, "engine_vendor_env_invalid")
+        self.assertNotIn(_SYNTHETIC_CANARY, str(bad.exception))
+        self.assertFalse((self.deploy_root / "checkouts").exists())
 
 
 if __name__ == "__main__":

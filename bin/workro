@@ -1,2 +1,16 @@
 #!/bin/sh
-exec python3 -m workro "$@"
+set -eu
+self=$0
+case "$self" in */*) ;; *) self=$(command -v -- "$self" || printf '%s\n' "./$self") ;; esac
+case "$self" in -*) self="./$self" ;; esac
+while [ -L "$self" ]; do
+  dir=$(cd -P "$(dirname "$self")" && pwd -P)
+  target=$(readlink "$self")
+  case "$target" in /*) self=$target ;; *) self="$dir/$target" ;; esac
+done
+dir=$(cd -P "$(dirname "$self")" && pwd -P)
+src=$(cd -P "$dir/.." && pwd -P)/src
+PYTHONDONTWRITEBYTECODE=1
+PYTHONPATH="$src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE PYTHONPATH
+exec python3 -B -c 'import runpy, sys; src = sys.argv.pop(1); sys.path = [src] + [p for p in sys.path if p not in ("", src)]; runpy.run_module("workro", run_name="__main__", alter_sys=True)' "$src" "$@"
