@@ -28,7 +28,8 @@ from . import vm_adapter
 from . import intake_split
 from .host_reservations import unknown_submitted_nodes
 from .ledger import Ledger, LedgerError
-from .policy import ConfigFileError, read_optional_config_object, resolve_config_dir
+from . import policy as workro_policy
+from .policy import ConfigFileError, _stricter_data_level, read_optional_config_object, resolve_config_dir
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
 from .types import VALID_FAMILIES
@@ -354,16 +355,13 @@ def _plan_content_digest(handover, nodes, record=None):
     return hashlib.sha256(payload).hexdigest()
 
 
-def _stricter_data_level(*levels):
-    if not levels: return "local_only"
-    if any(level == "phi" for level in levels): return "phi"
-    if all(level == "normal" for level in levels): return "normal"
-    return "local_only"
+_UNSET_LEVEL = object()
 
 
 def _effective_handover_data_level(record, event):
     record_level = record.get("data_level") if isinstance(record, dict) else None
-    if isinstance(event, dict) and "data_level" in event and event["data_level"] != record_level: return "local_only"
+    if isinstance(event, dict) and "data_level" in event and event["data_level"] != record_level:
+        return "phi" if "phi" in (record_level, event["data_level"]) else "local_only"
     return record_level
 
 
@@ -373,7 +371,7 @@ def _data_restriction_level(raw_data):
     if type(raw_data) is not dict or (raw_data and set(raw_data) - _NODE_DATA_KEYS): return "local_only"
     if not raw_data: return None
     repo_class = raw_data.get("repo_class")
-    if repo_class == "phi": return "phi"
+    if workro_policy._is_phi_token(repo_class): return "phi"
     if any((
         "repo_class" in raw_data and repo_class != "normal",
         "task_local_only" in raw_data and raw_data["task_local_only"] is not False,
@@ -381,6 +379,98 @@ def _data_restriction_level(raw_data):
     )):
         return "local_only"
     return None
+
+
+def _has_workro_run_approval(record):
+    src = record.get("source") if isinstance(record, dict) else None
+    appr = src.get("approval") if isinstance(src, dict) else None
+    return isinstance(appr, str) and appr.startswith("workro-run:")
+
+
+def _is_workro_run_node(node, handover_record, handover_event, binding, events, state_dir):
+    if _has_workro_run_approval(handover_record):
+        return True
+    if isinstance(handover_record, dict) and isinstance(handover_record.get("draft_split"), list):
+        nid = node.get("id") if isinstance(node, dict) else None
+        if any(isinstance(r, dict) and r.get("id") == nid and _has_workro_run_approval(r) for r in handover_record["draft_split"]):
+            return True
+    if (isinstance(node, dict) and node.get("type") == "review") or (
+        isinstance(handover_record, dict) and handover_record.get("kind") == "review"
+    ):
+        rec_w = handover_record.get("writer_node") if isinstance(handover_record, dict) else None
+        writer_id = (rec_w.get("id") if isinstance(rec_w, dict) else None) or (
+            binding.get("writer_node_id") if isinstance(binding, dict) else None
+        )
+        if isinstance(writer_id, str) and writer_id.strip():
+            for ev in events:
+                if ev.get("type") != "handover":
+                    continue
+                try:
+                    wrec = _handover_record(ev, state_dir)
+                except (OSError, ValueError, KeyError, TypeError, GraphError):
+                    continue
+                if "draft_split" in wrec:
+                    match = next((r for r in wrec["draft_split"] if isinstance(r, dict) and r.get("id") == writer_id), None)
+                    if match is not None and (_has_workro_run_approval(wrec) or _has_workro_run_approval(match)):
+                        return True
+                elif ev.get("node") == writer_id and _has_workro_run_approval(wrec):
+                    return True
+    return False
+
+
+def resolve_node_effective_data_level(
+    node, handover_record, handover_event, binding, events, state_dir, scheduler_nodes,
+    *, config_dir=None, merged_policy=None, policy_err=None, inherited_data_level=_UNSET_LEVEL,
+):
+    """Derive effective data_level for route/dispatch from own handover, writer handover, node data, and current policy."""
+    if binding is None and isinstance(handover_event, dict):
+        binding = next(
+            (ev for ev in events if ev.get("type") == "graph_accepted" and ev.get("node") == handover_event.get("node")),
+            None,
+        )
+    own_level = _effective_handover_data_level(handover_record, handover_event)
+    if inherited_data_level is _UNSET_LEVEL:
+        inherited_data_level = _review_inherited_data_level(
+            node, handover_record, handover_event, binding, events, state_dir, scheduler_nodes,
+        )
+    node_data_level = _data_restriction_level(node.get("data")) if isinstance(node, dict) else None
+    node_explicit = None
+    if isinstance(node, dict) and "data_level" in node:
+        raw_nl = node["data_level"]
+        if type(raw_nl) is not str or raw_nl not in workro_policy.VALID_DATA_LEVELS:
+            return None, workro_policy.INVALID_DATA_LEVEL_REASON, merged_policy
+        node_explicit = raw_nl
+    is_driver_node = _is_workro_run_node(node, handover_record, handover_event, binding, events, state_dir)
+    repo = (node.get("repo") if isinstance(node, dict) else None) or (
+        handover_event.get("repo") if isinstance(handover_event, dict) else None
+    )
+    if merged_policy is None and policy_err is None:
+        merged_policy, policy_err, _ = workro_policy.load_repo_policy_checked(config_dir=config_dir)
+    policy_level = None
+    if merged_policy is None:
+        if policy_err == workro_policy.POLICY_MISSING_REASON:
+            if is_driver_node:
+                return None, policy_err, None
+        else:
+            return None, policy_err or workro_policy.POLICY_UNREADABLE_REASON, None
+    else:
+        pdec = workro_policy.classify_repo_policy(repo, merged_policy)
+        if pdec.reason == workro_policy.POLICY_REPO_MISSING_REASON:
+            if is_driver_node:
+                return None, pdec.reason, merged_policy
+        elif pdec.reason == workro_policy.DATA_LEVEL_NO_MODEL_REASON:
+            return workro_policy.NO_MODEL_LEVEL, pdec.reason, merged_policy
+        elif not pdec.ok:
+            return None, pdec.reason or workro_policy.POLICY_UNREADABLE_REASON, merged_policy
+        else:
+            policy_level = pdec.policy_level
+    candidates = [lv for lv in (own_level, inherited_data_level, node_data_level, node_explicit, policy_level) if lv is not None]
+    if isinstance(binding, dict) and "data_level" in binding:
+        candidates.append(binding["data_level"])
+    effective = _stricter_data_level(*candidates) if candidates else "local_only"
+    if effective == workro_policy.NO_MODEL_LEVEL:
+        return effective, workro_policy.DATA_LEVEL_NO_MODEL_REASON, merged_policy
+    return effective, None, merged_policy
 
 
 def _writer_data_level_for_review(events, state_dir, writer_node_id, review_repo=None):
@@ -399,6 +489,7 @@ def _writer_data_level_for_review(events, state_dir, writer_node_id, review_repo
         else: matched = event.get("node") == writer_node_id
         if not matched: continue
         if review_repo is not None and event.get("repo") != review_repo:
+            levels.append(_effective_handover_data_level(record, event))
             levels.append("local_only")
             continue
         levels.append(_effective_handover_data_level(record, event))
@@ -2075,13 +2166,39 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 )
                 model_free = node.get("type") == "vm_accept"
                 cfg_dir = resolve_config_dir()
-                config = load_config(config_dir=cfg_dir, enforce_launch_qualification=False, **({"model_free": True} if model_free else {}))
+                merged_policy, policy_err, _ = workro_policy.load_repo_policy_checked(config_dir=cfg_dir)
+                eff_level, dl_err, _ = resolve_node_effective_data_level(
+                    node, handover_record, target_handover, binding, events,
+                    ledger.state_dir, scheduler.nodes, config_dir=cfg_dir,
+                    merged_policy=merged_policy, policy_err=policy_err,
+                    inherited_data_level=inherited_data_level,
+                )
+                if dl_err is not None:
+                    return _route_excluded(dl_err)
+                load_kw = {"config_dir": cfg_dir, "enforce_launch_qualification": False}
+                if model_free:
+                    load_kw["model_free"] = True
+                if load_config is workro_route.load_config:
+                    load_kw["_repo_policy"] = merged_policy
+                config = load_config(**load_kw)
                 if not isinstance(config, dict):
                     return _route_excluded("invalid_routing_config")
                 if "reason" in config:
                     return _route_excluded(config["reason"])
                 route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=inherited_data_level)
                 if route_input is None: return _route_excluded("invalid_node")
+                if eff_level is not None:
+                    tightened_dl = _stricter_data_level(route_input["data_level"], eff_level)
+                    if tightened_dl != route_input["data_level"]:
+                        route_input["data_level"] = tightened_dl
+                        merged_tight = _merge_stricter_node_data(_derive_node_data(route_input.get("repo"), tightened_dl, config), route_input.get("data") or {})
+                        if merged_tight is None:
+                            return _route_excluded("invalid_node")
+                        route_input["data"] = merged_tight
+                if workro_route._data_level_is_phi(route_input, config):
+                    return _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
+                if model_free and route_input.get("data_level") != "normal":
+                    return _route_excluded("data_level_local_only")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
                 codex_rewrite = route_input.get("type") == "implement" and args.codex_rewrite
