@@ -53,3 +53,35 @@ SRC_ROOT="$source_tree" bash "$DEST_ROOT/scripts/drift-check.sh"
 
 PR 在两种 Ubuntu Python 环境并行运行门禁、仓库边界、路由、策略及 CLI 等快速测试，单项作业上限 5 分钟。纯文档 PR 沿用泄露扫描。主干推送和手动触发继续在 Linux 和 macOS 矩阵运行全套测试，包括独立串行的驱动测试。
 After each deploy, run workro doctor --start-check on that host; it must report the start check as enforced.
+
+## 按主机部署并核验同一提交
+
+操作员在每台主机完成上述门禁安装后，从同一份独立审阅的提交安装入口。重新安装门禁会替换整个 `DEST_ROOT/scripts` 目录，每次都要随门禁重新安装 `deploy-host.sh`。
+
+```sh
+install -m 700 "$source_tree/scripts/deploy-host.sh" "$DEST_ROOT/scripts/deploy-host.sh"
+```
+
+安装部署专用公钥是操作员的独立步骤。在 `authorized_keys` 中将下例的路径替换为该主机实际的绝对路径，将 `<public-key>` 替换为已批准公钥的 Base64 部分。命令只接受 `deploy` 和 40 位小写提交 SHA。
+
+```text
+restrict,no-agent-forwarding,no-port-forwarding,no-pty,no-X11-forwarding,command="/absolute/deploy-root/scripts/deploy-host.sh" ssh-ed25519 <public-key>
+```
+
+在调用方的 `$WORKRO_CONFIG_DIR/deploy.json` 中按执行顺序配置 `hosts`。未设置配置目录时使用 `$HOME/.config/workro`。例如：
+
+```json
+{"hosts":[{"name":"A","transport":"local","deploy_root":"/absolute/deploy-root"},{"name":"B","transport":"ssh","alias":"route-b"}]}
+```
+
+`name` 是用于记录的中性标签，`alias` 是操作员 SSH 配置中的别名。两者仅可使用 ASCII 字母、数字、点、下划线和连字符，首字符不能为连字符。每个标签、别名和本地部署目录只能出现一次。上述两种传输各自只接受示例所列字段。文件缺失或对象没有 `hosts` 键时，命令报告 `stops_at_merge`。空列表或无效配置会拒绝执行。
+
+```sh
+python3 -B -m workro.deploy_hosts --repo "$repo" --commit "$merged_sha"
+```
+
+每次调用前都会重读 GitHub 主干。每台主机还会核对新克隆的提交和五个已安装的文件。游标已经等于请求提交时，只复查漂移、启动检查、发布内容哈希及最终游标和锁。首台失败即停止。全部主机通过后比较发布内容的 SHA-256；`release_mismatch` 表示各主机的发布内容不一致。先前已成功的主机保留其发布版本。
+
+- `gate_reinstall_needed`：在该主机上核对入口标准错误列出的文件，独立审阅该提交，按上述门禁和入口安装步骤更新，再重新运行命令。调用方记录中只保留标签和检查结果。
+- `host_unconfirmed`：应答丢失、超时或无效，本次调用到此结束。重新运行同一命令；主机会按实际游标决定是否需要发布。
+- `host_busy`：等当前部署退出后重新运行。若锁遗留，先按上述中断恢复步骤核对进程、游标和发布目录。
