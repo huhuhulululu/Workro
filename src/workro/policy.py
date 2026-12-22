@@ -1,14 +1,72 @@
 """Fail-closed repository placement policy, legacy union merge, and local-first config loading."""
 
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
 import os
+import re
 import stat
 from pathlib import Path
 from .schema import validate, REPO_POLICY, LEGACY_POLICY, unique_object
 
 ALLOWED_POLICY_ENTRY_KEYS = frozenset({"local_only", "repo_class", "source", "no_self_merge", "require_visual"})
+
+VALID_DATA_LEVELS = frozenset({"normal", "local_only", "phi"})
+DATA_LEVEL_RANK = {"normal": 0, "local_only": 1, "phi": 2}
+NO_MODEL_LEVEL = "phi"
+
+POLICY_MISSING_REASON = "repo_policy_missing"
+POLICY_UNREADABLE_REASON = "repo_policy_unreadable"
+POLICY_DIGEST_INVALID_REASON = "repo_policy_digest_invalid"
+POLICY_REPO_MISSING_REASON = "repo_policy_missing_entry"
+DATA_LEVEL_NO_MODEL_REASON = "data_level_phi_no_model"
+INVALID_DATA_LEVEL_REASON = "invalid_data_level"
+
+RUN_DATA_LEVEL_PATH_ENV = "WORKRO_RUN_DATA_LEVEL_PATH"
+RUN_DATA_LEVEL_SHA256_ENV = "WORKRO_RUN_DATA_LEVEL_SHA256"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class DataLevelStop(ValueError):
+    """Structured fail-closed stop when policy or data level forbids a run."""
+
+    def __init__(self, reason, message):
+        self.reason = reason
+        self.message = message
+        super().__init__(f"{reason}: {message}" if message else reason)
+
+
+@dataclass(frozen=True)
+class DataLevelDecision:
+    ok: bool
+    data_level: object
+    policy_level: object
+    policy_digest: object
+    reason: object
+    message: object
+
+    @property
+    def allow_model(self):
+        return self.ok and self.data_level in ("normal", "local_only")
+
+
+def stricter_data_level(*levels):
+    """Return the strictest valid data level among levels (normal < local_only < phi)."""
+    valid = []
+    for level in levels:
+        if type(level) is not str or level not in VALID_DATA_LEVELS:
+            raise ValueError(f"invalid data_level: {level!r}")
+        valid.append(level)
+    if not valid:
+        raise ValueError("at least one data_level is required")
+    return max(valid, key=lambda lv: DATA_LEVEL_RANK[lv])
+
+
+def _entry_is_phi(entry):
+    if not isinstance(entry, dict):
+        return False
+    return entry.get("repo_class") == "phi" or entry.get("source") == "PHI"
 
 
 def resolve_config_dir(config_dir=None, env=None):
@@ -194,12 +252,14 @@ def _valid_workro_policy(policies):
 
 
 def _entry_explicitly_allows_egress(entry):
-    """Allow-list gate: an entry permits egress ONLY when local_only is exact False, keys are allow-listed, and repo_class (if present) is exact 'normal'."""
+    """Allow-list gate: an entry permits egress ONLY when local_only is exact False, keys are allow-listed, source is not 'PHI', and repo_class (if present) is exact 'normal'."""
     if not isinstance(entry, dict):
         return False
     if any(key not in ALLOWED_POLICY_ENTRY_KEYS for key in entry):
         return False
     if entry.get("local_only") is not False:
+        return False
+    if entry.get("source") == "PHI":
         return False
     if "repo_class" in entry:
         rc = entry["repo_class"]
@@ -335,6 +395,236 @@ def load_repo_policy(config_dir=None, example_dir=None, env=None, *, settings=No
     if any(not isinstance(entry, dict) or entry.get("local_only") is not True for entry in repos.values()):
         return None
     return example
+
+
+def _validate_workro_policy_checked(local_policy):
+    """Validate repo-policy.json, distinguishing digest mismatch from unreadable/corrupt schema."""
+    if not isinstance(local_policy, dict):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: must be a JSON object"
+    try:
+        expected_sha = policy_digest(local_policy)
+    except (TypeError, ValueError):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: non-serializable content"
+    sha = local_policy.get("sha256")
+    if not isinstance(sha, str) or not sha.strip() or sha != expected_sha:
+        patched = dict(local_policy)
+        patched["sha256"] = expected_sha
+        if validate(patched, REPO_POLICY) or ("sha256" in local_policy and isinstance(local_policy.get("repos"), dict)):
+            return POLICY_DIGEST_INVALID_REASON, "repo policy digest invalid: sha256 mismatch"
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+    if not _valid_workro_policy(local_policy):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+    return None, None
+
+
+def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
+    """Read and merge operator repo policy (never example_dir) with named failure reasons."""
+    local_dir = resolve_config_dir(config_dir, env)
+    local_path = local_dir / "repo-policy.json"
+    try:
+        local_policy = read_config_object(local_path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return None, POLICY_MISSING_REASON, f"repo policy file missing: {local_path.name}"
+        return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {exc}"
+
+    err_reason, err_msg = _validate_workro_policy_checked(local_policy)
+    if err_reason is not None:
+        return None, err_reason, err_msg
+
+    if settings is None:
+        try:
+            settings = read_optional_config_object(local_dir / "config.json")
+        except ConfigFileError as exc:
+            return None, POLICY_UNREADABLE_REASON, f"repo policy settings unreadable: {exc}"
+
+    paths = []
+    if "legacy_policy_path" in local_policy:
+        raw = local_policy["legacy_policy_path"]
+        if not isinstance(raw, str) or not raw.strip():
+            return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy_policy_path"
+        paths.append(raw.strip())
+    if isinstance(settings, dict) and "legacy_repo_policy_path" in settings:
+        raw = settings["legacy_repo_policy_path"]
+        if not isinstance(raw, str) or not raw.strip():
+            return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy_repo_policy_path"
+        paths.append(raw.strip())
+
+    if not paths:
+        return None, POLICY_MISSING_REASON, "legacy repo policy file missing: legacy policy path not configured"
+    if len(set(paths)) != 1:
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: conflicting legacy policy paths"
+    name = paths[0]
+    if name == "." or any(token in name for token in ("..", "/", "\\", "\0")):
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy filename"
+
+    try:
+        legacy_policy = read_config_object(local_dir / name)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return None, POLICY_MISSING_REASON, f"legacy repo policy file missing: {name}"
+        return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {exc}"
+
+    merged = merge_repo_policies(local_policy, legacy_policy)
+    if merged is None:
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy or merge failed"
+    return merged, None, None
+
+
+def derive_run_data_level(repo, merged_policy, operator_level=None):
+    """Derive a run's effective data level from repo binding, merged policy (both tables), and operator level."""
+    if operator_level is not None and (type(operator_level) is not str or operator_level not in VALID_DATA_LEVELS):
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=None,
+            reason=INVALID_DATA_LEVEL_REASON,
+            message=f"invalid operator data_level {operator_level!r}",
+        )
+    if merged_policy is None:
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=None,
+            reason=POLICY_UNREADABLE_REASON,
+            message="repo policy unreadable: merged policy is None",
+        )
+    err_reason, err_msg = _validate_workro_policy_checked(merged_policy)
+    if err_reason is not None:
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=None,
+            reason=err_reason, message=err_msg,
+        )
+    legacy = merged_policy.get("legacy_policy")
+    if not isinstance(legacy, dict) or _extract_legacy_restrictions(legacy) is None:
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=None,
+            reason=POLICY_UNREADABLE_REASON,
+            message="repo policy unreadable: missing or invalid merged legacy policy",
+        )
+    digest = merged_policy["sha256"]
+    if type(repo) is not str or not repo.strip() or repo != repo.strip():
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=digest,
+            reason=POLICY_REPO_MISSING_REASON,
+            message=f"repo {repo!r} has no entry in repo policy; a policy entry is needed",
+        )
+
+    workro_repos = merged_policy["repos"]
+    legacy_repos = legacy.get("repos") if isinstance(legacy.get("repos"), dict) else {}
+    legacy_list = legacy.get("local_only") if isinstance(legacy.get("local_only"), list) else []
+
+    workro_entry = workro_repos.get(repo)
+    legacy_entry = legacy_repos.get(repo)
+    in_legacy_list = repo in legacy_list
+
+    if workro_entry is None and legacy_entry is None and not in_legacy_list:
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=digest,
+            reason=POLICY_REPO_MISSING_REASON,
+            message=f"repo {repo!r} has no entry in repo policy; a policy entry is needed",
+        )
+
+    if _entry_is_phi(workro_entry) or _entry_is_phi(legacy_entry):
+        policy_level = NO_MODEL_LEVEL
+    elif (
+        workro_entry is not None
+        and _entry_explicitly_allows_egress(workro_entry)
+        and legacy_entry is not None
+        and _entry_explicitly_allows_egress(legacy_entry)
+        and not in_legacy_list
+    ):
+        policy_level = "normal"
+    else:
+        policy_level = "local_only"
+
+    effective_level = (
+        stricter_data_level(policy_level, operator_level)
+        if operator_level is not None
+        else policy_level
+    )
+    if effective_level == NO_MODEL_LEVEL:
+        return DataLevelDecision(
+            ok=False,
+            data_level=NO_MODEL_LEVEL,
+            policy_level=policy_level,
+            policy_digest=digest,
+            reason=DATA_LEVEL_NO_MODEL_REASON,
+            message=f"data_level 'phi' forbids all model calls for repo {repo!r}",
+        )
+    return DataLevelDecision(
+        ok=True,
+        data_level=effective_level,
+        policy_level=policy_level,
+        policy_digest=digest,
+        reason=None,
+        message=None,
+    )
+
+
+def resolve_run_data_level(repo, *, config_dir=None, env=None, settings=None, operator_level=None):
+    """Load operator repo policy (never example_dir) and derive the run's effective data level."""
+    if operator_level is not None and (type(operator_level) is not str or operator_level not in VALID_DATA_LEVELS):
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=None,
+            reason=INVALID_DATA_LEVEL_REASON,
+            message=f"invalid operator data_level {operator_level!r}",
+        )
+    merged, err_reason, err_msg = load_repo_policy_checked(config_dir=config_dir, env=env, settings=settings)
+    if merged is None:
+        return DataLevelDecision(
+            ok=False, data_level=None, policy_level=None, policy_digest=None,
+            reason=err_reason, message=err_msg,
+        )
+    return derive_run_data_level(repo, merged, operator_level=operator_level)
+
+
+def check_data_level_pin(path, digest, *, expected_repo=None):
+    """Verify a pinned run data-level file (no symlinks, regular 0400, matching sha256)."""
+    from .accept_fs import _has_symlink_component
+
+    pin_path = Path(path)
+    if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
+        raise ValueError("data-level pin digest invalid")
+    if _has_symlink_component(pin_path):
+        raise ValueError("data-level pin path contains a symlink")
+    with open(pin_path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError("data-level pin must be a regular file")
+        payload = stream.read()
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("data-level pin digest mismatch")
+    if stat.S_IMODE(mode) != 0o400:
+        raise ValueError("data-level pin must be read-only")
+    try:
+        doc = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError("data-level pin contains invalid JSON") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("data-level pin must be a JSON object")
+    if doc.get("version") != 1:
+        raise ValueError("data-level pin has unsupported version")
+    level = doc.get("data_level")
+    if type(level) is not str or level not in VALID_DATA_LEVELS:
+        raise ValueError("data-level pin has invalid data_level")
+    repo = doc.get("repo")
+    if type(repo) is not str or not repo.strip() or repo != repo.strip():
+        raise ValueError("data-level pin has invalid repo")
+    if expected_repo is not None and repo != expected_repo:
+        raise ValueError("data-level pin repo mismatch")
+    pol_sha = doc.get("repo_policy_sha256")
+    if type(pol_sha) is not str or not _HEX64_RE.fullmatch(pol_sha):
+        raise ValueError("data-level pin has invalid repo_policy_sha256")
+    return doc
+
+
+def read_env_data_level_pin(env=None, *, expected_repo=None):
+    """Return verified run data-level pin from environment when configured, else None."""
+    environ = os.environ if env is None else env
+    raw_path = environ.get(RUN_DATA_LEVEL_PATH_ENV)
+    raw_digest = environ.get(RUN_DATA_LEVEL_SHA256_ENV)
+    if raw_path is None and raw_digest is None:
+        return None
+    if not isinstance(raw_path, str) or not raw_path.strip() or not isinstance(raw_digest, str) or not raw_digest.strip():
+        raise ValueError("incomplete run data-level pin environment")
+    return check_data_level_pin(Path(raw_path.strip()), raw_digest.strip(), expected_repo=expected_repo)
 
 
 def local_only(node, policies, legacy_policies=None, lanes_cfg=None):

@@ -1060,9 +1060,12 @@ def check_vm_suitability(
         return VMSuitabilityResult(False, "invalid_task_spec", True, ("non_mapping_task",))
 
     if isinstance(task, Mapping):
-        data_level = task.get("data_level", "normal")
-        if data_level is not None and data_level != "normal":
-            return VMSuitabilityResult(False, "vm_unsuitable_data_level", True, (f"data_level:{data_level}",))
+        if "data_level" in task:
+            data_level = task["data_level"]
+            if data_level is None:
+                return VMSuitabilityResult(False, "vm_unsuitable_data_level", True, ("data_level:None",))
+            if data_level != "normal":
+                return VMSuitabilityResult(False, "vm_unsuitable_data_level", True, (f"data_level:{data_level}",))
         data_block = task.get("data")
         if isinstance(data_block, Mapping) and data_block.get("task_local_only") is True:
             return VMSuitabilityResult(False, "vm_unsuitable_data_level", True, ("task_local_only",))

@@ -1278,7 +1278,8 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(self.invoke("plan", f"priv-{level}")[0], 0)
                 self.assertEqual(self.invoke("next")[0], 0)
                 rcode, rrows, _ = self.route_node(f"priv-{level}")
-                self.assertEqual((rcode, rrows[0]["routed"], rrows[0]["reason"]), (1, False, "data_level_local_only"))
+                expected_reason = "data_level_phi_no_model" if level == "phi" else "data_level_local_only"
+                self.assertEqual((rcode, rrows[0]["routed"], rrows[0]["reason"]), (1, False, expected_reason))
 
                 # 2. Defense-in-depth: even with a forged non-local route in ledger, dispatch refuses.
                 Ledger(self.state).append({
@@ -1289,7 +1290,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 before_bytes = self.ledger_bytes()
                 with patch.dict(os.environ, {"FAKE_LOG": str(self.fake_log)}, clear=False):
                     dcode, drows, _ = self.invoke("dispatch", f"priv-{level}", "--spec-file", str(self.spec_file))
-                self.assertEqual((dcode, drows[0]["dispatched"], drows[0]["reason"]), (1, False, "data_level_local_only"))
+                self.assertEqual((dcode, drows[0]["dispatched"], drows[0]["reason"]), (1, False, expected_reason))
                 self.assertEqual(self.ledger_bytes(), before_bytes)
                 self.assertEqual(_parse_fake_log(self.fake_log), [])
                 self.assertFalse((Path(self.state) / "specs").exists())

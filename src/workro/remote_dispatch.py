@@ -2308,6 +2308,46 @@ def _ensure_vm_pinned_base(lcfg, repo_path: str, push_url: str, base_sha: str, *
         return ok(fetched) and has_commit()
 
 
+def _derived_vm_writer_data_level(
+    dispatch: exec_local.DispatchRecord,
+    handover: Optional[Mapping[str, Any]],
+    node: Optional[Mapping[str, Any]],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    config_dir: Any = None,
+) -> Any:
+    """Derive the run's effective data_level for vm_free writer_task (no new default)."""
+    levels: List[str] = []
+    for source in (handover, node):
+        if isinstance(source, Mapping) and "data_level" in source:
+            lv = source["data_level"]
+            if type(lv) is not str or lv not in policy.VALID_DATA_LEVELS:
+                return lv
+            levels.append(lv)
+    nids = {x for x in (dispatch.node_id, handover.get("node") if isinstance(handover, Mapping) else None) if x}
+    for ev in events:
+        if ev.get("type") in ("handover", "graph_accepted") and ev.get("node") in nids and "data_level" in ev:
+            lv = ev["data_level"]
+            if type(lv) is not str or lv not in policy.VALID_DATA_LEVELS:
+                return lv
+            levels.append(lv)
+    try:
+        pinned = policy.read_env_data_level_pin(expected_repo=dispatch.target_repo_key)
+    except (OSError, ValueError):
+        return None
+    if pinned is not None:
+        levels.append(pinned["data_level"])
+    operator_level = policy.stricter_data_level(*levels) if levels else None
+    pol_decision = policy.resolve_run_data_level(
+        dispatch.target_repo_key, config_dir=config_dir, operator_level=operator_level,
+    )
+    if pol_decision.data_level is not None:
+        return pol_decision.data_level
+    if operator_level in ("local_only", "phi"):
+        return operator_level
+    return None
+
+
 def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """vm_free implement writer: the orca-remote lane steps, with a leased free VM as the worker."""
     from . import vm_writer_cmd
@@ -2348,7 +2388,11 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             suite_cmd = vm_writer_cmd.build_vm_writer_suite_cmd(verify)
         except ValueError:
             return _done(dispatch, "rejected", "invalid_verify_commands")
-        writer_task = {"type": "implement", "verify_commands": list(verify)}
+        writer_task = {
+            "type": "implement",
+            "verify_commands": list(verify),
+            "data_level": _derived_vm_writer_data_level(dispatch, handover, node, events, config_dir=config_dir),
+        }
         suitability = vm_adapter.check_vm_suitability(writer_task)
         if not suitability.suitable:
             return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
