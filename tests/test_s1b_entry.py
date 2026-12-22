@@ -1,106 +1,163 @@
-from __future__ import annotations
-import json, os, shutil, tempfile, unittest
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+
 from workro import entry
 
-_GOAL = "Deliver one small module."
-_JK = {"run","repo","checkout","base_sha","risk","goal_file","origin","phase","status","reason","next_command","state_dir","plan_dir","specs","deferred","children","merges","hosts"}
+GOAL = "Deliver one small module."
+KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs deferred children merges hosts".split())
+PHASES = ("handoff", "split", "drive", "ship")
+SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef"}})
 
-class StopLoop(Exception): pass
-
-class _Lock:
-    refusal = None
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
 
 class EntryDeps:
-    def __init__(self):
-        self.calls = {"split": 0, "drive": 0, "base_sha": 0}
-        self.stop_after = self.stop_phase = None
-        self.checkout = "/tmp/synth-checkout"
-        self.plan_specs = [{"id": "wave-a", "verify": ["echo ok"], "depends_on": []},
-                           {"id": "wave-b", "verify": ["echo ok"], "depends_on": ["wave-a"]}]
-        self.handoff_raises = self.handoff_bad = None
-        self.lock_refusal = None
-    def lock(self, _rd):
-        L = _Lock(); L.refusal = self.lock_refusal; return L
-    def base_sha(self, _r): self.calls["base_sha"] += 1; return "abc123"
-    def split(self, *a): self.calls["split"] += 1; return list(self.plan_specs)
-    def drive(self, run, specs, journal):
-        self.calls["drive"] += 1
-        return [{"task": "wave-a", "child_run": "c1", "spec": specs[0], "pr": "1", "head": "h1", "base_sha": "abc123", "risk": "normal"}]
-    def manual_command(self, phase, journal): return f"manual:{phase}"
-    def phases(self):
-        d = self
-        def handoff(run_dir, journal, *, deps):
-            if d.handoff_raises: raise d.handoff_raises
-            bad = {"phase":"handoff","status":"done","reason":"","next_command":"","updates":{"checkout":d.checkout}}
-            if d.handoff_bad: bad["extra"] = 1
-            return bad
-        return {"handoff": handoff}
-    def checkpoint(self, stage, **kw):
-        if self.stop_after == stage and (self.stop_phase is None or self.stop_phase == kw.get("phase")):
-            raise StopLoop
+    def __init__(self, root, stop=None):
+        self.log = root.parent / "calls.jsonl"
+        self.stop = stop
+        self.phases = {"handoff": self.handoff, "ship": self.ship}
 
-def _deps(): d = EntryDeps(); return SimpleNamespace(lock=d.lock, base_sha=d.base_sha, split=d.split, drive=d.drive, manual_command=d.manual_command, phases=d.phases(), checkpoint=d.checkpoint, _d=d)
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def record(self, *args):
+        with self.log.open("a") as log:
+            print(json.dumps(args, default=str), file=log)
+
+    def lock(self, run_dir):
+        return nullcontext()
+
+    def base_sha(self, repo):
+        self.record("base_sha", repo)
+        return f"{len(self.calls()):040x}"
+
+    def handoff(self, run_dir, journal, *, deps):
+        self.record("handoff", run_dir, journal)
+        return dict(phase="handoff", status="done", reason="", next_command="", updates={"checkout": str(run_dir / "checkout")})
+
+    def split(self, *args):
+        self.record("split", *args)
+        return [{"id": "a", "verify": ["echo ok", *entry.PINNED_VERIFY, "echo ok"]}, {"id": "b", "depends_on": ["a"]}]
+
+    def drive(self, run, specs, journal):
+        self.record("drive", run, specs, journal)
+        return [dict(task="a", child_run="c1", spec=specs[0], pr=1, head="deadbeef", base_sha=journal["base_sha"], risk=journal["risk"])]
+
+    def ship(self, run_dir, journal, *, deps):
+        self.record("ship", run_dir, journal)
+        if sum(call[0] == "ship" for call in self.calls()) > 2:
+            raise RuntimeError("ship loop")
+        return SHIP
+
+    def manual_command(self, phase, journal):
+        return f"manual {phase} {journal['run']}"
+
+    def checkpoint(self, stage, *, phase, **kwargs):
+        if self.stop == (stage, phase):
+            os._exit(77)
+
+
+def start(root, deps):
+    return entry.start(GOAL, entry.GO_REPOS[0], risk="normal", state_root=root, deps=deps)
+
+
+def run_until_stop(root, stage, phase):
+    root = Path(root)
+    deps = EntryDeps(root, (stage, phase))
+    start(root, deps)
+    if phase == "ship":
+        entry.resume(next((root / "entry").iterdir()).name, state_root=root, deps=deps)
+
 
 class EntryAcceptanceTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="entry-test-"))); self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
-        self.root = self.tmp / "state"; self.deps = _deps()
-    def _run(self):
-        return next(p.name for p in (self.root / "entry").iterdir())
-    def _j(self, run):
-        return json.loads((self.root / "entry" / run / "journal.json").read_text(encoding="utf-8"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "state"
+        self.deps = EntryDeps(self.root)
 
-    def test_happy_path_ends_awaiting_ship(self):
-        end = entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)
-        self.assertEqual(end["reason"], "awaiting_ship"); self.assertEqual(entry.exit_code(end), 20)
-        self.assertEqual(self.deps._d.calls, {"split": 1, "drive": 1, "base_sha": 1})
-        run = self._run(); j = self._j(run); self.assertEqual(set(j), _JK)
-        self.assertNotIn(_GOAL, (self.root / "entry" / run / "journal.json").read_text(encoding="utf-8"))
-        self.assertEqual(j["deferred"], ["wave-b"])
-        self.assertEqual(json.loads(Path(j["specs"][0]).read_text(encoding="utf-8"))["verify"][:2], list(entry.PINNED_VERIFY))
+    def test_happy_path(self):
+        result = start(self.root, self.deps)
+        run = next((self.root / "entry").iterdir())
+        raw = (run / "journal.json").read_text()
+        journal = json.loads(raw)
+        self.assertEqual((result["reason"], entry.exit_code(result)), ("awaiting_ship", 20))
+        calls = self.deps.calls()
+        self.assertEqual([c[0] for c in calls], ["handoff", "base_sha", "split", "drive"])
+        self.assertEqual(calls[-1][1:3], [run.name, journal["specs"]])
+        self.assertEqual(calls[-1][3]["reason"], "queued_after_merge")
+        self.assertEqual(result["next_command"], f"manual resume {run.name}")
+        self.assertEqual((run.stat().st_mode & 0o777, (run / "goal.md").read_text()), (0o700, GOAL))
+        self.assertEqual(set(journal), KEYS)
+        self.assertNotIn(GOAL, raw)
+        self.assertEqual((journal["phase"], journal["deferred"]), ("ship", ["b"]))
+        spec, = journal["specs"]
+        self.assertEqual(json.loads(Path(spec).read_text()), dict(id="a", verify=[*entry.PINNED_VERIFY, "echo ok"]))
+        child, = journal["children"]
+        self.assertEqual((child["pr"], child["head"]), (1, "deadbeef"))
+        end = entry.resume(run.name, state_root=self.root, deps=self.deps)
+        self.assertEqual((end, entry.exit_code(end)), (SHIP, 0))
 
-    def test_resume_repeats_split_only_before_journal_write(self):
-        d = self.deps._d; d.stop_after, d.stop_phase = "after_result", "split"
-        with self.assertRaises(StopLoop): entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)
-        run = self._run(); self.assertEqual(d.calls["split"], 1); self.assertEqual(self._j(run)["phase"], "split")
-        d.stop_after = d.stop_phase = None; entry.resume(run, state_root=self.root, deps=self.deps)
-        self.assertEqual(d.calls["split"], 2)
-
-    def test_resume_after_split_write_does_not_repeat_split(self):
-        d = self.deps._d; d.stop_after, d.stop_phase = "after_write", "split"
-        with self.assertRaises(StopLoop): entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)
-        run = self._run(); self.assertEqual(d.calls["split"], 1); self.assertEqual(self._j(run)["phase"], "drive")
-        entry.resume(run, state_root=self.root, deps=self.deps)
-        self.assertEqual(d.calls, {"split": 1, "drive": 1, "base_sha": 1})
+    def test_resume_at_each_journal_boundary(self):
+        script = "from tests.test_s1b_entry import run_until_stop; import sys; run_until_stop(*sys.argv[1:])"
+        for index, phase in enumerate(PHASES):
+            for stage in ("after_result", "after_write"):
+                with self.subTest(phase=phase, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve() / "state"
+                    deps = EntryDeps(root)
+                    process = subprocess.run([sys.executable, "-B", "-c", script, root, stage, phase], timeout=10)
+                    self.assertEqual(process.returncode, 77)
+                    run = next((root / "entry").iterdir()).name
+                    before = [c for c in deps.calls() if c[0] in PHASES]
+                    self.assertEqual([c[0] for c in before], list(PHASES[:index + 1]))
+                    end = entry.resume(run, state_root=root, deps=deps)
+                    if end["reason"] == "awaiting_ship":
+                        end = entry.resume(run, state_root=root, deps=deps)
+                    calls = deps.calls()
+                    resumed = [c for c in calls if c[0] in PHASES][len(before):]
+                    self.assertEqual([c[0] for c in resumed], list(PHASES[index + (stage == "after_write"):]))
+                    if stage == "after_result":
+                        self.assertEqual(resumed[0], before[-1])
+                    self.assertEqual(sum(c[0] == "base_sha" for c in calls), 1)
+                    self.assertEqual(end, SHIP)
+                    journal = json.loads((root / "entry" / run / "journal.json").read_text())
+                    self.assertEqual((journal["status"], journal["merges"]), ("done", SHIP["updates"]["merges"]))
 
     def test_repo_not_enabled(self):
-        end = entry.start(_GOAL, "other/Repo", risk="normal", state_root=self.root, deps=self.deps)
-        self.assertEqual(end["reason"], "repo_not_enabled"); self.assertFalse((self.root / "entry").exists())
+        end = entry.start(GOAL, "other/Repo", risk="normal", state_root=self.root, deps=self.deps)
+        self.assertEqual(end["reason"], "repo_not_enabled")
+        self.assertFalse(self.root.exists())
 
     def test_missing_phase(self):
-        entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)
-        run = self._run(); j = self._j(run); j["phase"] = "missing"
-        (self.root / "entry" / run / "journal.json").write_text(json.dumps(j), encoding="utf-8")
-        self.assertEqual(entry.resume(run, state_root=self.root, deps=self.deps)["reason"], "phase_not_installed")
+        del self.deps.phases["handoff"]
+        end = start(self.root, self.deps)
+        run = next((self.root / "entry").iterdir()).name
+        self.assertEqual((end["reason"], end["next_command"]), ("phase_not_installed", f"manual handoff {run}"))
 
-    def test_malformed_phase_result(self):
-        self.deps._d.handoff_bad = True
-        end = entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)
-        run = self._run()
-        self.assertEqual(end["reason"], "invalid_phase_result"); self.assertEqual(self._j(run)["phase"], "handoff")
+    def test_malformed_result(self):
+        def bad(run_dir, journal, *, deps):
+            self.initial = (run_dir / "journal.json").read_bytes()
+            return dict(SHIP, phase="handoff", extra=True)
+        self.deps.phases["handoff"] = bad
+        self.assertEqual(start(self.root, self.deps)["reason"], "invalid_phase_result")
+        self.assertEqual(next((self.root / "entry").glob("*/journal.json")).read_bytes(), self.initial)
 
-    def test_phase_exception(self):
-        self.deps._d.handoff_raises = RuntimeError("synthetic")
-        end = entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)
-        run = self._run()
-        self.assertEqual(end["reason"], "RuntimeError"); self.assertEqual(self._j(run)["phase"], "handoff")
+    def test_exception(self):
+        def fail(*args, **kwargs):
+            raise ValueError("synthetic")
+        self.deps.phases["handoff"] = fail
+        self.assertEqual(entry.exit_code(start(self.root, self.deps)), 1)
+        journal = json.loads(next((self.root / "entry").glob("*/journal.json")).read_text())
+        self.assertEqual((journal["phase"], journal["status"], journal["reason"]), ("handoff", "refused", "ValueError"))
 
     def test_lock_refused(self):
-        self.deps._d.lock_refusal = entry._refused("lock_busy")
-        self.assertEqual(entry.start(_GOAL, "huhuhulululu/Workro", risk="normal", state_root=self.root, deps=self.deps)["reason"], "lock_busy")
-
-if __name__ == "__main__": unittest.main()
+        lock = nullcontext()
+        lock.refusal = dict(SHIP, status="refused", reason="lock_busy", updates={})
+        self.deps.lock = lambda run_dir: lock
+        self.assertIs(start(self.root, self.deps), lock.refusal)
+        self.assertFalse(self.root.exists())
+        self.assertIs(entry.resume("absent", state_root=self.root, deps=self.deps), lock.refusal)
