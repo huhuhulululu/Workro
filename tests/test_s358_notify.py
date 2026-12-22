@@ -1,0 +1,258 @@
+"""Tests for item 358 C4 run report and origin notification."""
+
+from __future__ import annotations
+
+import inspect
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_FAKE_CLI = """#!{python}
+import json, os, sys, time
+args = sys.argv[1:]
+body = open(args[args.index("--body-file") + 1], encoding="utf-8").read() if "--body-file" in args else ""
+with open(os.environ["WORKRO_TEST_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": args, "body": body}}) + "\\n")
+mode = open(os.environ["WORKRO_TEST_MODE"], encoding="utf-8").read().strip()
+if mode == "ok":
+    sys.stdout.write(json.dumps({{"ok": True, "id": "msg-1"}}) + "\\n"); sys.exit(0)
+if mode == "error":
+    sys.stderr.write("send refused\\n"); sys.exit(2)
+if mode == "timeout":
+    time.sleep(5)
+if mode == "rubbish":
+    sys.stdout.write("not-json-rubbish\\n"); sys.exit(0)
+if mode == "bad_utf8":
+    sys.stdout.buffer.write(b"\\xff\\xfe\\x00bad"); sys.exit(0)
+sys.exit(1)
+"""
+
+
+def _fields(**extra):
+    return {"phase": "ship", "state": "succeeded", "reason": "merged_and_deployed", "repo": "example/demo", **extra}
+
+
+class NotifyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.run_dir = self.root / "run"
+        self.log_path = self.root / "calls.jsonl"
+        self.mode_path = self.root / "mode.txt"
+        self.mode_path.write_text("ok", encoding="utf-8")
+        self.cli_path = self.root / "fake-orca"
+        self.cli_path.write_text(_FAKE_CLI.format(python=sys.executable), encoding="utf-8")
+        self.cli_path.chmod(0o755)
+
+    def _env(self, *, session="caller-1", cli=None, extra=None):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "ORCA_CLI_COMMAND": str(self.cli_path if cli is None else cli),
+            "WORKRO_TEST_LOG": str(self.log_path),
+            "WORKRO_TEST_MODE": str(self.mode_path),
+        }
+        if session is not None:
+            env["ORCA_AGENT_SESSION_ID"] = session
+        if extra:
+            env.update(extra)
+        return env
+
+    def _calls(self):
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line]
+
+    def _set_mode(self, mode):
+        self.mode_path.write_text(mode, encoding="utf-8")
+
+    def test_t1_sends_once_to_origin_with_report_body(self):
+        from workro import notify
+
+        for idx, origin in enumerate(("origin-alpha-1", "origin-beta-2"), start=1):
+            run_dir = self.root / f"run-t1-{idx}"
+            self.log_path.unlink(missing_ok=True)
+            outcome = notify.notify(
+                run_dir, _fields(next_step="sign off PR #7"), origin=origin, message_type="handoff",
+                env=self._env(session="caller-9"), stdout=io.StringIO(), stderr=io.StringIO(),
+            )
+            self.assertEqual(outcome, "sent")
+            calls = self._calls()
+            self.assertEqual(len(calls), 1)
+            argv = calls[0]["argv"]
+            self.assertEqual(argv[:2], ["orchestration", "send"])
+            self.assertEqual(argv[argv.index("--to") + 1], f"orca_session_id:{origin}")
+            self.assertEqual(argv[argv.index("--type") + 1], "handoff")
+            self.assertNotIn("bot:", " ".join(argv))
+            report_text = (run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertEqual(calls[0]["body"], report_text)
+            self.assertIn("next: sign off PR #7", report_text.splitlines()[0])
+
+    def test_t2_same_session_and_no_origin_skip_send_and_print_report(self):
+        from workro import notify
+
+        for label, origin, expected in (("same", "caller-1", "same_session"), ("none", None, "no_origin"), ("malformed", "BAD_UPPER_ID", "no_origin")):
+            run_dir = self.root / f"run-t2-{label}"
+            out, err = io.StringIO(), io.StringIO()
+            outcome = notify.notify(
+                run_dir, _fields(), origin=origin, message_type="handoff",
+                env=self._env(session="caller-1"), stdout=out, stderr=err,
+            )
+            self.assertEqual(outcome, expected)
+            self.assertEqual(self._calls(), [])
+            self.assertEqual(out.getvalue(), (run_dir / "report.md").read_text(encoding="utf-8"))
+            if label == "malformed":
+                self.assertIn("origin", err.getvalue())
+                self.assertNotIn("BAD_UPPER_ID", err.getvalue())
+
+        bad_err = io.StringIO()
+        self.assertIsNone(notify.origin_from_env({"ORCA_AGENT_SESSION_ID": "Not_Valid!"}, stderr=bad_err))
+        self.assertIn("ORCA_AGENT_SESSION_ID", bad_err.getvalue())
+        self.assertNotIn("Not_Valid!", bad_err.getvalue())
+        self.assertEqual(notify.origin_from_env({"ORCA_AGENT_SESSION_ID": "a-1" + "0" * 61}), "a-1" + "0" * 61)
+        self.assertIsNone(notify.origin_from_env({"ORCA_AGENT_SESSION_ID": "a" * 65}, stderr=io.StringIO()))
+
+    def test_t3_cli_error_missing_timeout_and_rubbish(self):
+        from workro import notify
+
+        for name, mode, cli, limit, expected in (
+            ("error", "error", None, 5.0, "failed"),
+            ("missing", "ok", self.root / "does-not-exist", 5.0, "failed"),
+            ("timeout", "timeout", None, 0.3, "unknown"),
+            ("rubbish", "rubbish", None, 5.0, "unknown"),
+            ("bad_utf8", "bad_utf8", None, 5.0, "unknown"),
+        ):
+            with self.subTest(case=name):
+                run_dir = self.root / f"run-t3-{name}"
+                self._set_mode(mode)
+                outcome = notify.notify(
+                    run_dir, _fields(reason=f"case_{name}"), origin="origin-3", message_type="handoff",
+                    timeout_s=limit, env=self._env(session="caller-3", cli=cli), stdout=io.StringIO(), stderr=io.StringIO(),
+                )
+                self.assertEqual(outcome, expected)
+                self.assertTrue((run_dir / "report.md").is_file())
+
+    def test_t4_dedup_after_sent_unknown_failed_and_changed_report(self):
+        from workro import notify
+
+        env = self._env(session="caller-4")
+        fields_a, fields_b = _fields(reason="first_state"), _fields(reason="second_state")
+
+        self._set_mode("ok")
+        self.assertEqual(notify.notify(self.run_dir, fields_a, origin="origin-4", message_type="handoff", env=env), "sent")
+        self.assertEqual(notify.notify(self.run_dir, fields_a, origin="origin-4", message_type="handoff", env=env), "sent")
+        self.assertEqual(len(self._calls()), 1)
+
+        run_unk = self.root / "run-unk"
+        self.log_path.unlink(missing_ok=True)
+        self._set_mode("rubbish")
+        self.assertEqual(notify.notify(run_unk, fields_a, origin="origin-4", message_type="handoff", env=env), "unknown")
+        self.assertEqual(notify.notify(run_unk, fields_a, origin="origin-4", message_type="handoff", env=env), "unknown")
+        self.assertEqual(len(self._calls()), 1)
+
+        run_fail = self.root / "run-fail"
+        self.log_path.unlink(missing_ok=True)
+        self._set_mode("error")
+        self.assertEqual(notify.notify(run_fail, fields_a, origin="origin-4", message_type="handoff", env=env), "failed")
+        self._set_mode("ok")
+        self.assertEqual(notify.notify(run_fail, fields_a, origin="origin-4", message_type="handoff", env=env), "sent")
+        self.assertEqual(len(self._calls()), 2)
+
+        self.log_path.unlink(missing_ok=True)
+        self._set_mode("ok")
+        self.assertEqual(notify.notify(self.run_dir, fields_b, origin="origin-4", message_type="handoff", env=env), "sent")
+        self.assertEqual(len(self._calls()), 1)
+
+    def test_t5_orca_token_and_code_env_vars_never_leak(self):
+        from workro import notify
+
+        secret_keys = sorted({
+            "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_PAIRING_CODE", "ORCA_SYNTH_TOKEN", "ORCA_SYNTH_CODE",
+            *(k for k in os.environ if k.startswith("ORCA_") and ("TOKEN" in k or "CODE" in k)),
+        })
+        synthetic = {k: f"syn-marker-{idx}" for idx, k in enumerate(secret_keys, start=1)}
+        out, err = io.StringIO(), io.StringIO()
+        outcome = notify.notify(
+            self.run_dir, _fields(), origin="origin-5", message_type="handoff",
+            env=self._env(session="caller-5", extra=synthetic), stdout=out, stderr=err,
+        )
+        self.assertEqual(outcome, "sent")
+        self.assertEqual(notify.origin_from_env({"ORCA_AGENT_SESSION_ID": "origin-5", **synthetic}), "origin-5")
+        surfaces = [
+            (self.run_dir / "report.md").read_text(encoding="utf-8"),
+            (self.run_dir / "notify.json").read_text(encoding="utf-8"),
+            json.dumps(self._calls()), out.getvalue(), err.getvalue(),
+        ]
+        for val in synthetic.values():
+            for surface in surfaces:
+                self.assertNotIn(val, surface)
+
+    def test_t6_hosts_report_and_field_validation(self):
+        from workro import notify
+
+        hosts = [
+            {"label": "node-a", "commit": "1111111", "drift": 0, "release_hash": "hash-a"},
+            {"label": "node-b", "commit": "2222222", "drift": "clean", "release_hash": "hash-b"},
+        ]
+        report_path = notify.write_report(
+            self.run_dir,
+            _fields(pr=42, head="aaaa111", merge_commit="bbbb222", hosts=hosts, resume_command="workro resume --run r1", next_step="verify release"),
+        )
+        text = report_path.read_text(encoding="utf-8")
+        for needle in ("ship", "#42", "bbbb222", "node-a", "1111111", "drift=0", "hash-a", "node-b", "2222222", "drift=clean", "hash-b"):
+            self.assertIn(needle, text)
+
+        for field_name, payload in (
+            ("unexpected", _fields(unexpected="x")),
+            ("reason", _fields(reason=["not", "a", "str"])),
+            ("head", _fields(head="line1\nline2")),
+            ("extra_host", _fields(hosts=[{**hosts[0], "extra_host": "x"}])),
+        ):
+            with self.subTest(bad=field_name):
+                with self.assertRaises(ValueError) as ctx:
+                    notify.write_report(self.run_dir, payload)
+                self.assertIn(field_name, str(ctx.exception))
+                self.assertEqual(report_path.read_text(encoding="utf-8"), text)
+
+    def test_t7_atomic_replace_crash_preserves_old_report_and_mode_0600(self):
+        from workro import notify
+
+        report_path = notify.write_report(self.run_dir, _fields(reason="old_report"))
+        old_text = report_path.read_text(encoding="utf-8")
+        self.assertEqual(stat.S_IMODE(report_path.stat().st_mode), 0o600)
+
+        seen_tmp = []
+
+        def crash_replace(src, dst):
+            seen_tmp.append((Path(src).read_text(encoding="utf-8"), stat.S_IMODE(Path(src).stat().st_mode)))
+            raise OSError("simulated crash")
+
+        with mock.patch("workro.notify.os.replace", side_effect=crash_replace):
+            with self.assertRaises(OSError):
+                notify.write_report(self.run_dir, _fields(reason="new_report"))
+
+        self.assertEqual(len(seen_tmp), 1)
+        self.assertIn("new_report", seen_tmp[0][0])
+        self.assertEqual(seen_tmp[0][1], 0o600)
+        self.assertEqual(report_path.read_text(encoding="utf-8"), old_text)
+        self.assertEqual(stat.S_IMODE(report_path.stat().st_mode), 0o600)
+        self.assertEqual([p.name for p in self.run_dir.iterdir()], ["report.md"])
+
+    def test_n5_message_type_has_no_default_and_doc_warns_about_status(self):
+        from workro import notify
+
+        sig = inspect.signature(notify.notify)
+        self.assertIs(sig.parameters["message_type"].default, inspect.Parameter.empty)
+        doc = (notify.notify.__doc__ or "").lower()
+        self.assertIn("status", doc)
+        self.assertIn("wake", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()
