@@ -162,7 +162,6 @@ class _S358Harness(unittest.TestCase):
                 {"id": "agy-cloud-codex", "agent": "codex", "account_lane": "codex", "placement": "agy_cloud", "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh", "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan"},
                 {"id": "local-codex", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 2, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan"},
                 {"id": "local-claude", "agent": "claude", "account_lane": "claude", "placement": "local", "priority": 1, "key": "direct", "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan"},
-                {"id": "local-diag", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 3, "key": "direct", "status": "live", "entry": str(self.stub_bin / "orca"), "submit_point": "local_non_repo_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan"},
             ],
         }
         limits = {
@@ -447,6 +446,15 @@ class S358DataLevelTests(_S358Harness):
                 self.assertEqual(self._launches(), 0)
 
     def test_m3_recorded_local_route_then_policy_phi_stops_resume_and_direct_dispatch(self) -> None:
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "local-diag", "agent": "codex", "account_lane": "codex", "placement": "local",
+            "priority": 3, "key": "direct", "status": "live", "entry": str(self.stub_bin / "orca"),
+            "submit_point": "local_non_repo_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"],
+            "probe": "fixture", "source": "plan",
+        })
+        lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
         local_route = {
             "placement": "local", "lane": "local-codex", "agent": "codex",
             "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
@@ -538,10 +546,18 @@ class S358DataLevelTests(_S358Harness):
         self.assertEqual(rt_evs[-1]["placement"], "local")
         self.assertFalse(self.remote_launch_log.exists())
 
-        # Now loosen policy back to normal, release the prior claim, and resume with --data-level normal.
+        # Now loosen policy back to normal and bring a fresh local lane online (while priority-0 agy_cloud is also live),
+        # then resume WITHOUT release, with the claim still active and --retry-failed.
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
-        rc_rel, _, _ = self._run_workro(["release", "m5run-impl", "--reason", "retry_after_loosen"], state_dir=sd)
-        self.assertEqual(rc_rel, 0)
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "local-codex-2", "agent": "codex", "account_lane": "codex", "placement": "local",
+            "priority": 3, "key": "direct", "status": "live", "entry": "orca orchestration worker-start",
+            "submit_point": "orca_worker_start_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"],
+            "probe": "fixture", "source": "plan",
+        })
+        lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
         self._clear_logs()
         proc2 = self._run_driver(
             ["--task-file", str(self.task_file), "--allowed-file", "note.txt", "--verify", "true",
@@ -550,6 +566,8 @@ class S358DataLevelTests(_S358Harness):
         )
         self.assertNotEqual(proc2.returncode, 0)
         rt_after = [ev for ev in self._events(sd) if ev.get("type") == "route" and ev.get("node") == "m5run-impl"]
+        self.assertGreater(len(rt_after), len(rt_evs), f"expected a new route event after loosening policy, stderr={proc2.stderr}")
+        self.assertEqual(rt_after[-1]["placement"], "local", rt_after)
         self.assertTrue(all(ev["placement"] == "local" for ev in rt_after), rt_after)
         self.assertFalse(self.remote_launch_log.exists())
 
