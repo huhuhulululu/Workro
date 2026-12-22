@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,7 +53,7 @@ class EntryHandoffTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.run_dir = Path(tmp.name)
+        self.run_dir = Path(os.path.realpath(tmp.name))
         self.record = self.run_dir / "handoff.json"
         self.journal = {"checkout": _CHECKOUT, "phase": "handoff"}
         self.deps = SimpleNamespace(env={}, agent="sample-agent", resume_command=Mock(return_value=_RESUME),
@@ -160,97 +161,96 @@ class EntryHandoffTests(unittest.TestCase):
                 out = self.handoff()
                 self.assertEqual((out["status"], out["reason"]), ("refused", code))
                 self.assertFalse(self.record.exists())
-                self.assertEqual(self.handoff()["status"], "waiting")
-                self.deps.run.assert_called_with(_ARGV + ["--json"])
+                resumed = self.handoff()
+                self.assertEqual((resumed["status"], resumed["reason"]), ("waiting", "handed_off:session-1"))
+                self.assertEqual([call.args[0] for call in self.deps.run.call_args_list],
+                                 [_ARGV + ["--json"], _ARGV + ["--json"]])
+
+    def test_nested_request_id_allows_fresh_launch(self) -> None:
+        for body in (_REFUSAL_SELECTOR, _REFUSAL_INVALID):
+            with self.subTest(code=body["error"]["code"]):
+                nested_id = {**body, "details": [{"id": body["id"]}]}
+                self.deps.run.return_value = (1, json.dumps(nested_id), "")
+                self.assertEqual(self.handoff()["reason"], body["error"]["code"])
+                self.assertFalse(self.record.exists())
+
+    def assert_blocked_reply(self, reply, reason, operation_id=None) -> None:
+        self.record.unlink(missing_ok=True)
+        self.deps.run.reset_mock()
+        self.deps.run.return_value = reply
+        first = self.handoff()
+        self.assertEqual((first["status"], first["reason"]), ("refused", reason))
+        self.deps.run.assert_called_once_with(_ARGV + ["--json"])
+        expected_record = {"intent": True}
+        if operation_id is not None:
+            expected_record["operation_id"] = operation_id
+        self.assertEqual(json.loads(self.record.read_text()), expected_record)
+
+        second = self.handoff()
+        if operation_id is None:
+            self.assertEqual((second["status"], second["reason"]), ("refused", "handoff_start_unknown"))
+            self.deps.run.assert_called_once_with(_ARGV + ["--json"])
+        else:
+            self.assertEqual((second["status"], second["reason"]), ("refused", reason))
+            self.assertEqual(self.deps.run.call_count, 2)
+            self.deps.run.assert_called_with(_ARGV + ["--retry-launch", operation_id, "--json"])
+        self.assertEqual(json.loads(self.record.read_text()), expected_record)
 
     def test_b_blocked_variants_keep_record_and_block_fresh_launch(self) -> None:
-        base_sel = dict(_REFUSAL_SELECTOR)
-        base_inv = dict(_REFUSAL_INVALID)
-        # name, run return, first reason, captured operation id if any
-        cases: list[tuple[str, tuple, str, str | None]] = [
-            ("rc0", (0, json.dumps(base_sel), ""), "selector_not_found", None),
-            ("rc2", (2, json.dumps(base_sel), ""), "selector_not_found", None),
-            ("ok_true", (1, json.dumps({**base_sel, "ok": True}), ""), "handoff_launch_failed", None),
-            ("ok_missing", (1, json.dumps({k: v for k, v in base_sel.items() if k != "ok"}), ""), "handoff_launch_failed", None),
-            ("error_string", (1, json.dumps({**base_sel, "error": "selector_not_found"}), ""), "selector_not_found", None),
-            (
-                "code_case",
-                (1, json.dumps({**base_sel, "error": {**base_sel["error"], "code": "Selector_Not_Found"}}), ""),
-                "Selector_Not_Found",
-                None,
-            ),
-            (
-                "code_extra",
-                (1, json.dumps({**base_sel, "error": {**base_sel["error"], "code": "selector_not_found_extra"}}), ""),
-                "selector_not_found_extra",
-                None,
-            ),
-            ("not_json", (1, "not-json", ""), "handoff_launch_failed", None),
-            ("two_json", (1, json.dumps(base_sel) + json.dumps(base_inv), ""), "handoff_launch_failed", None),
-            ("top_operation_id", (1, json.dumps({**base_sel, "operationId": "op-top"}), ""), "selector_not_found", "op-top"),
-            (
-                "err_operation_id",
-                (1, json.dumps({**base_sel, "error": {**base_sel["error"], "operationId": "op-err"}}), ""),
-                "selector_not_found",
-                "op-err",
-            ),
-            (
-                "data_session_id",
-                (
-                    1,
-                    json.dumps(
-                        {
-                            **base_sel,
-                            "error": {
-                                **base_sel["error"],
-                                "data": {**base_sel["error"]["data"], "sessionId": "sid-deep"},
-                            },
-                        }
-                    ),
-                    "",
-                ),
-                "selector_not_found",
-                None,
-            ),
-            ("result_null", (1, json.dumps({**base_inv, "result": None}), ""), "invalid_argument", None),
-        ]
-        for label, fx in (("null", None), ("one", 1), ("str", "x"), ("true", True)):
-            cases.append((f"effects_{label}", (1, json.dumps({**base_sel, "effectsApplied": fx}), ""), "selector_not_found", None))
-        cases.append(
-            (
-                "stderr_refusal_stdout_op",
-                (1, json.dumps({"ok": True, "result": {"operationId": "op-stderr"}}), json.dumps(base_sel)),
-                "handoff_launch_failed",
-                "op-stderr",
-            )
-        )
-        cases.append(("stderr_nonempty", (1, json.dumps(base_sel), "noise"), "selector_not_found", None))
+        for body in (_REFUSAL_SELECTOR, _REFUSAL_INVALID):
+            code = body["error"]["code"]
+            stdout = json.dumps(body)
+            without_ok = body.copy()
+            del without_ok["ok"]
+            for rc in (0, 2, True, 1.0):
+                with self.subTest(code=code, exit_code=repr(rc)):
+                    self.assert_blocked_reply((rc, stdout, ""), code)
+            for wrong_code in (code.upper(), code + "_extra", code + " "):
+                changed = {**body, "error": {**body["error"], "code": wrong_code}}
+                with self.subTest(code=code, wrong_code=wrong_code):
+                    self.assert_blocked_reply((1, json.dumps(changed), ""), wrong_code.strip())
 
-        for name, first_run, first_reason, captured_op in cases:
-            with self.subTest(name=name):
-                self.record.unlink(missing_ok=True)
-                self.deps.run.reset_mock()
-                self.deps.run.side_effect = None
-                if captured_op:
-                    self.deps.run.side_effect = [first_run, (0, json.dumps(_SUCCESS), "")]
-                else:
-                    self.deps.run.return_value = first_run
-                out = self.handoff()
-                self.assertEqual(out["reason"], first_reason)
-                self.assertTrue(self.record.exists())
-                rec = json.loads(self.record.read_text())
-                if captured_op:
-                    self.assertEqual(rec, {"intent": True, "operation_id": captured_op})
-                    self.assertEqual(self.handoff()["status"], "waiting")
-                    self.assertEqual(
-                        [call.args[0] for call in self.deps.run.call_args_list],
-                        [_ARGV + ["--json"], _ARGV + ["--retry-launch", captured_op, "--json"]],
-                    )
-                else:
-                    self.assertEqual(rec, {"intent": True})
-                    out2 = self.handoff()
-                    self.assertEqual((out2["status"], out2["reason"]), ("refused", "handoff_start_unknown"))
-                    self.deps.run.assert_called_once()
+            cases = [
+                ("ok_true", json.dumps({**body, "ok": True}), "", "handoff_launch_failed", None),
+                ("ok_missing", json.dumps(without_ok), "", "handoff_launch_failed", None),
+                ("error_string", json.dumps({**body, "error": code}), "", code, None),
+                ("not_json", "truncated " + stdout, "", "handoff_launch_failed", None),
+                ("non_json_number", json.dumps({**body, "detail": float("nan")}), "", code, None),
+                ("overwritten_result", '{"detail":{"result":null},"detail":{},' + stdout[1:], "", code, None),
+                ("two_objects", stdout + "\n" + stdout, "", "handoff_launch_failed", None),
+                ("stderr_refusal", 'launch output: "operationId": "op-text"', stdout, code, "op-text"),
+                ("stderr_text", stdout, "warning", code, None),
+                ("stderr_whitespace", stdout, "\n", code, None),
+                ("stderr_uncaptured", stdout, None, code, None),
+            ]
+            for name, out, err, reason, operation_id in cases:
+                with self.subTest(code=code, variant=name):
+                    self.assert_blocked_reply((1, out, err), reason, operation_id)
+
+    def test_b_blocking_keys_at_every_location(self) -> None:
+        for body in (_REFUSAL_SELECTOR, _REFUSAL_INVALID):
+            error = body["error"]
+            code = error["code"]
+            data = error.get("data", {})
+            fields = [
+                ("operationId", None), ("operationId", "op-nested"),
+                ("sessionId", None), ("result", None),
+                ("effectsApplied", None), ("effectsApplied", 1),
+                ("effectsApplied", "false"), ("effectsApplied", True),
+            ]
+            for key, value in fields:
+                field = {key: value}
+                locations = {
+                    "top": {**body, **field},
+                    "error": {**body, "error": {**error, **field}},
+                    "error.data": {**body, "error": {**error, "data": {**data, **field}}},
+                    "deeper_object": {**body, "error": {**error, "data": {**data, "detail": field}}},
+                    "nested_list": {**body, "details": [None, [{"detail": field}]]},
+                }
+                for location, changed in locations.items():
+                    with self.subTest(code=code, location=location, key=key, value=value):
+                        operation_id = value if key == "operationId" else None
+                        self.assert_blocked_reply((1, json.dumps(changed), ""), code, operation_id)
 
     def test_c_retry_launch_refusal_keeps_recorded_operation_id(self) -> None:
         for body, code in ((_REFUSAL_SELECTOR, "selector_not_found"), (_REFUSAL_INVALID, "invalid_argument")):

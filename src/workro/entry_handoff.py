@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from .accept_core import _loads_json_strict
+
 _PHASE, _FILE = "handoff", "handoff.json"
 _ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN")
 _MAX_BYTES = 1_048_576
@@ -43,24 +45,25 @@ def _clear(path: Path) -> None:
         pass
 
 
-def _parse(text: str) -> Optional[Dict[str, Any]]:
+def _parse(text: Optional[str]) -> Optional[Dict[str, Any]]:
     blob = (text or "").strip()
     if not blob or len(blob.encode("utf-8", errors="replace")) > _MAX_BYTES:
         return None
     try:
         doc = json.loads(blob)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return doc if isinstance(doc, dict) else None
 
 
-def _run_out(raw: Any) -> Tuple[Optional[int], str, str]:
+def _run_out(raw: Any) -> Tuple[Optional[int], str, Optional[str]]:
     if hasattr(raw, "returncode"):
-        rc = getattr(raw, "returncode")
-        return rc, str(getattr(raw, "stdout", "") or ""), str(getattr(raw, "stderr", "") or "")
-    if isinstance(raw, tuple) and len(raw) >= 3:
-        return raw[0], str(raw[1] or ""), str(raw[2] or "")
-    return raw if isinstance(raw, int) else None, "", ""
+        rc, stdout, stderr = raw.returncode, getattr(raw, "stdout", ""), getattr(raw, "stderr", None)
+    elif isinstance(raw, tuple) and len(raw) >= 3:
+        rc, stdout, stderr = raw[:3]
+    else:
+        return raw if isinstance(raw, int) else None, "", None
+    return rc, str(stdout or ""), None if stderr is None else str(stderr)
 
 
 def _err_code(doc: Mapping[str, Any]) -> Optional[str]:
@@ -79,51 +82,29 @@ def _confirmed_no_effects(doc: Mapping[str, Any]) -> bool:
     )
 
 
-def _key_at_depth(value: Any, key: str) -> bool:
-    if isinstance(value, Mapping):
-        if key in value:
-            return True
-        return any(_key_at_depth(v, key) for v in value.values())
-    if isinstance(value, list):
-        return any(_key_at_depth(item, key) for item in value)
-    return False
-
-
-def _effects_applied_absent(value: Any) -> bool:
-    if isinstance(value, Mapping):
-        if "effectsApplied" in value:
-            return False
-        return all(_effects_applied_absent(v) for v in value.values())
-    if isinstance(value, list):
-        return all(_effects_applied_absent(item) for item in value)
-    return True
-
-
-def _confirmed_no_start(rc: Optional[int], stdout: str, stderr: str, retry_op: Optional[str]) -> bool:
-    if retry_op is not None:
+def _confirmed_no_start(rc: Optional[int], stdout: str, stderr: Optional[str], retry_op: Optional[str]) -> bool:
+    if retry_op is not None or type(rc) is not int or rc != 1 or stderr != "":
         return False
-    if rc != 1 or stderr:
-        return False
-    doc = _parse(stdout)
-    if not isinstance(doc, Mapping) or doc.get("ok") is not False:
+    doc, _ = _loads_json_strict(stdout)
+    if doc is None or doc.get("ok") is not False:
         return False
     err = doc.get("error")
-    if not isinstance(err, Mapping):
+    if not isinstance(err, dict) or err.get("code") not in ("selector_not_found", "invalid_argument"):
         return False
-    code = err.get("code")
-    if code not in ("selector_not_found", "invalid_argument"):
-        return False
-    for forbidden in ("operationId", "sessionId", "result"):
-        if _key_at_depth(doc, forbidden):
-            return False
-    if not _effects_applied_absent(doc):
-        return False
-    if _op_id(stdout, stderr):
-        return False
-    return True
+    forbidden_keys = {"operationId", "sessionId", "result", "effectsApplied"}
+    pending = [doc]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if not forbidden_keys.isdisjoint(value):
+                return False
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return _op_id(stdout, stderr) is None
 
 
-def _op_id(stdout: str, stderr: str) -> Optional[str]:
+def _op_id(stdout: str, stderr: Optional[str]) -> Optional[str]:
     for chunk in (stdout, stderr):
         doc = _parse(chunk)
         if isinstance(doc, Mapping):
@@ -206,8 +187,7 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
                 _clear(path)
             return _out("refused", reason, resume)
         if _confirmed_no_start(rc, stdout, stderr, retry_op):
-            if retry_op is None:
-                _clear(path)
+            _clear(path)
             return _out("refused", reason, resume)
     else:
         reason = "handoff_launch_failed" if rc not in (None, 0) else "handoff_launch_unparsed"
