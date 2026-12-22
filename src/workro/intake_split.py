@@ -138,20 +138,27 @@ def _finding_kind(message: str, exc: BaseException) -> str:
     return "plan_check"
 
 
-def _apply_repo_policy(plan: Dict[str, Any], repo: str) -> None:
+def _derive_split_data_level(repo: str, *, used_path: bool = False) -> tuple[str, Dict[str, Any]]:
+    """Derive split's effective data level from operator repo policy before routing or decompose."""
+    merged, err_reason, err_msg = policy.load_repo_policy_checked()
+    if merged is None:
+        raise SplitRefused(err_reason or policy.POLICY_UNREADABLE_REASON, err_msg or "repo policy unreadable")
+    pdec = policy.classify_repo_policy(repo, merged)
+    if not pdec.ok:
+        msg = str(pdec.message or "repo policy refused split")
+        if pdec.reason == policy.POLICY_REPO_MISSING_REASON and used_path:
+            msg = f"{msg}; pass --repo-id with the configured repository id"
+        raise SplitRefused(str(pdec.reason or policy.POLICY_UNREADABLE_REASON), msg)
+    return str(pdec.policy_level), merged
+
+
+def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[str] = None) -> None:
     """Resolve task fields from the same merged policy used for routing."""
-    merged = policy.load_repo_policy()
-    effective = route.parse_repo_policy(merged)
-    if effective is not None and dict(effective.repos).get(repo) is False:
-        data_level, placement = "normal", None
-    else:
-        # Routing keeps unknown repositories and invalid policy local as well.
-        data_level, placement = "local_only", "host:local"
-        if effective is not None:
-            entry = merged["repos"].get(repo, {})
-            legacy_entry = merged["legacy_policy"].get("repos", {}).get(repo, {})
-            if any(item.get("repo_class") == "phi" for item in (entry, legacy_entry)):
-                data_level = "phi"
+    if data_level is None:
+        data_level, _ = _derive_split_data_level(repo)
+    elif data_level == policy.NO_MODEL_LEVEL:
+        raise SplitRefused(policy.DATA_LEVEL_NO_MODEL_REASON, f"data_level 'phi' forbids all model calls for repo {repo!r}")
+    placement = None if data_level == "normal" else "host:local"
 
     _, required_placement = route.parse_run_placement_constraint(placement)
     for task in plan["tasks"]:
@@ -242,10 +249,14 @@ def split_goal(
         raise SplitRefused("invalid_arguments", f"goal file is empty: {goal_path}")
 
     node = decompose_node(repo_id if repo_id is not None else repo_path, risk=risk)
+    data_level, merged_policy = _derive_split_data_level(node["repo"], used_path=(repo_id is None))
+    node["data_level"] = data_level
+    if isinstance(getattr(route_fn, "_policy_ref", None), list):
+        route_fn._policy_ref[:] = [merged_policy]
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
     plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
-    _apply_repo_policy(plan, node["repo"])
+    _apply_repo_policy(plan, node["repo"], data_level=data_level)
     _check_plan(plan, repo_path)
     _check_scope(plan, repo_path, base_sha)
     try:
