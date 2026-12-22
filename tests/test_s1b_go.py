@@ -196,7 +196,9 @@ class GoEndToEndTests(unittest.TestCase):
         def b_ship(argv):
             a = orig_ship(argv); a.timeout, a.poll_interval = min(a.timeout, 5.0), min(a.poll_interval, 0.05); return a
         def b_sub(cmd, *a, **kw):
-            if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"): cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "60"]
+            if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "60"]
+                kw["timeout"] = 90
             return orig_sub(cmd, *a, **kw)
         for p in (mock.patch.object(ship, "parse_args", side_effect=b_ship),
                   mock.patch.object(split_worker, "worker_reply_source", side_effect=lambda *a, **kw: orig_src(*a, timeout_s=15.0, poll_s=0.05, **kw)),
@@ -204,7 +206,7 @@ class GoEndToEndTests(unittest.TestCase):
             p.start(); self.addCleanup(p.stop)
 
     def _git(self, cwd, *a):
-        return subprocess.check_output(["git", *a], cwd=cwd, env=self.git_env, text=True).strip()
+        return subprocess.check_output(["git", *a], cwd=cwd, env=self.git_env, text=True, timeout=15).strip()
 
     def _set_orca(self, plan, **extra):
         (self.root / "orca-ctrl.json").write_text(json.dumps({"repo": str(self.target), "plan": plan, **extra}), encoding="utf-8")
@@ -298,12 +300,18 @@ class GoEndToEndTests(unittest.TestCase):
         # Kill between split and journal write -> resumes with same specs & no second split worker; half-written plan_dir refused
         orig_write = entry._write_json
         class _Kill(BaseException): pass
-        split = intake_split.split_goal
-        def kill_split(*args, **kwargs):
-            split(*args, **kwargs)
-            raise _Kill()
-        with mock.patch.object(intake_split, "split_goal", side_effect=kill_split), self.assertRaises(_Kill):
-            self._go("Update alpha.", "--repo", REPO)
+        script = """import os, sys
+from workro import cli, intake_split
+split = intake_split.split_goal
+def stop_after_split(*args, **kwargs):
+    split(*args, **kwargs)
+    os._exit(77)
+intake_split.split_goal = stop_after_split
+sys.exit(cli.main())
+"""
+        stopped = subprocess.run([sys.executable, "-B", "-c", script, "go", "Update alpha.", "--repo", REPO],
+                                 timeout=25, capture_output=True, text=True)
+        self.assertEqual(stopped.returncode, 77, stopped.stderr)
         run_dir, = (self.state / "entry").iterdir()
         run_id = run_dir.name
         starts_after_split = len(self._orca_starts())
