@@ -696,7 +696,8 @@ def fetch_pr_changed_files(repo, pr_num, head_sha, pr, api_json):
 
 def commit_changed_files(repo_dir, sha):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
+               GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
 
     def git(*args, code="changed_files_incomplete"):
         try:
@@ -995,7 +996,8 @@ def cmd_verify(args) -> None:
         commits = [target]
     else:
         if not git_commit_exists(args.repo_dir, last_sha):
-            fail(f"last-deployed 记录的提交（{last_sha}）不存在于源仓库历史中")
+            reason = "deploy_history_incomplete: " if policy.high_tier_paths else ""
+            fail(f"{reason}last-deployed 记录的提交（{last_sha}）不存在于源仓库历史中")
         if not git_is_ancestor(args.repo_dir, last_sha, target):
             fail(
                 f"last-deployed（{last_sha}）不是目标提交（{target}）的祖先（疑似主干历史被改写或回退）"

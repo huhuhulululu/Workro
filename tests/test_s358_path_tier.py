@@ -216,9 +216,13 @@ class PathTierTests(unittest.TestCase):
     def test_m13_shallow(self):
         gate = self.deploy("normal.txt")
         full = gate.src
-        (gate.gate_state / "last-deployed").unlink()
+        cursor = gate.gate_state / "last-deployed"
         shallow = gate.root / "shallow"
         git(gate, "clone", "--no-local", "--depth=1", str(full), str(shallow))
+        gate.src = shallow
+        with self.subTest(cursor="missing commit"):
+            self.outcome(gate.verify(), "deploy_history_incomplete")
+        cursor.unlink()
         for directory, reason in ((shallow, "commit_parent_unavailable"), (full, "blind_not_success")):
             with self.subTest(directory=directory.name):
                 gate.src = directory
