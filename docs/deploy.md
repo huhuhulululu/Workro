@@ -31,7 +31,7 @@ SRC_ROOT="$source_tree" bash "$DEST_ROOT/scripts/drift-check.sh"
 在 `DEST_ROOT/state/deploy-main/` 下、`trusted-actors` 同级目录，可放置两个可选文件，均执行与 `trusted-actors` 相同的属主、权限 `0600` 与非符号链接普通文件校验：
 
 - `trusted-signers`：每行一个 GitHub 登录名（支持空行与 `#` 注释，禁止 `[bot]`）。文件存在时，所有 `88/*` 签名的创建者必须列在此文件中，且必须与合并账户不同（`workro-ship` 与 `merge-pr.sh` 取 `gh` 当前登录账户，部署门禁取 PR 的 `merged_by`）；全部登录名比较均不区分大小写；若合并账户或 `merged_by` 缺失则拒绝。这两条规则仅适用于 `88/*` context；其他非 `88/*` 的已配置 context 仍沿用 `trusted-actors`（便于由合并账户写入）。`trusted-actors` 仍决定谁可以合并。
-- `high-tier-paths`：每行一条仓库相对路径或通配模式（支持空行与 `#` 注释），命中任意一条即把 PR 提升为高风险级别。
+- `high-tier-paths`：每行一条仓库相对路径或通配模式（支持空行与 `#` 注释），命中任意一条即把 PR 提升为高风险级别。匹配规则如下：所有模式均锚定在仓库根目录（不得以 `/` 开头）；单个 `*` 不跨 `/` 匹配；`**` 作为独立路径段可跨零层或多层目录；不含通配符的普通路径（如 `src/workro/ship.py` 或 `scripts/lib`）同时覆盖自身及其下所有路径；以 `/` 结尾的模式仅匹配目录内文件（如 `scripts/lib/` 匹配 `scripts/lib/deploy_gate.py`，不匹配名为 `scripts/lib` 的文件）。因此，裸后缀模式（如 `*.sh`）仅匹配仓库根目录下的文件（例如 `deploy.sh`），不会匹配子目录中的 `scripts/deploy-main.sh`；如需跨目录匹配后缀，应写为 `**/*.sh`。
 
 任一可选文件缺失（`ENOENT`）时，其对应规则保持关闭（`trusted-actors` 兼作签名者名单、不强制签名者与合并者分离；不启用基于路径的高风险提升），工具会输出一行提示说明哪项规则处于关闭状态。只要文件存在，若为空、不可读、格式非法、权限非 `0600`、属主不匹配或为符号链接，一律拒绝，绝不视为缺失。`workro-ship` 与 `merge-pr.sh` 按与 `engine_pin` 相同的顺序（`WORKRO_DEPLOY_ROOT`、`$WORKRO_CONFIG_DIR/deploy.json` 中的 `deploy_root` 或部署标记）解析部署根目录；若无法解析则给出具名原因并提示应设置的变量或配置项。
 
