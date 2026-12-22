@@ -1975,8 +1975,8 @@ def _run_split(args, reply_source, route_fn, runner, gateway_runner):
                                         reply_source=reply_source, risk=args.risk, repo_id=args.repo_id)
     except intake_split.SplitRefused as exc:
         message, payload = intake_split.render_refusal(exc)
-        if exc.kind in ("scope", "plan_check", "file_overlap", "overlapping_shared_resources", "dependency_cycle") or exc.message.startswith("plan_check:"):
-            note = "parsed plan failed check; a new go run is needed"
+        if args.reply_file is None and (exc.kind == "scope" or exc.message.startswith("plan_check:")):
+            note = "The parsed plan failed validation. A new go run is needed."
             message = f"{message}\n{note}"
             payload = json.dumps({**exc.as_dict(), "note": note}, sort_keys=True)
         print(message, file=sys.stderr)

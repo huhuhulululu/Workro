@@ -23,15 +23,23 @@ if sub == ("orchestration", "worker-start"):
     st["n"] += 1; n = st["n"]; did, term = f"ctx_split_{{n}}", f"term_split_{{n}}"
     rp = Path(re.search(r"^Write the plan JSON reply to: (.+)$", Path(flag("--spec-file")).read_text(), re.M).group(1).strip())
     mode = ctrl.get("mode", "ok")
-    if mode == "ok": rp.write_text(json.dumps(ctrl["plan"]))
+    if mode in ("ok", "recover", "close_fail"): rp.write_text(json.dumps(ctrl["plan"]))
+    elif mode == "deep": rp.write_text("[" * 10000 + "0" + "]" * 10000)
     elif mode == "bad_json": rp.write_text("not json")
     elif mode == "too_large": rp.write_bytes(b"x" * (1024 * 1024 + 1))
     elif mode == "symlink": t = ROOT / "sym-t.json"; t.write_text(json.dumps(ctrl["plan"])); os.symlink(t, rp)
     s, l, o = ("running", "live", "succeeded") if mode == "timeout" else (("failed", "exited", "failed") if mode == "worker_fail" else ("succeeded", "exited", "succeeded"))
     st["d"][did] = {{"state": s, "liveness": l, "outcome": o, "term": term}}; st_p.write_text(json.dumps(st))
     print(f"dispatchId={{did}} taskId=t_{{n}} runId=r_{{n}} state=ready agent={{flag('--agent')}} model={{flag('--model')}} terminal={{term}} workspace=proj_1::/tmp/wt")
+    if mode == "recover": sys.exit(1)
 elif sub == ("orchestration", "worker-show"):
     did = flag("--dispatch"); d = st["d"][did]
+    if ctrl["mode"] == "recover":
+        d["poll"] = d.get("poll", 0) + 1
+        st_p.write_text(json.dumps(st))
+        if d["poll"] == 1: sys.exit(1)
+        if d["poll"] == 2: d.update(state="running", liveness="live")
+        else: d.update(state="completed", liveness="exited")
     print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "runId": "r_1", "taskId": "t_1", "state": d["state"], "liveness": d["liveness"], "terminal": d["term"], "stage": "settled"}}}}))
 elif sub == ("orchestration", "inbox"):
     print(json.dumps({{"ok": True, "result": {{"messages": [{{"type": "worker_done", "payload": {{"dispatchId": k, "taskId": "t_1", "outcome": v["outcome"]}}}} for k, v in st["d"].items()]}}}}))
@@ -39,6 +47,7 @@ elif sub == ("orchestration", "worker-stop"):
     (st["d"][flag("--dispatch")].update(state="stopped", liveness="exited"), st_p.write_text(json.dumps(st))) if ctrl.get("stop_confirms", True) else sys.exit(1)
 elif sub == ("orchestration", "worker-release"): st["d"][flag("--dispatch")]["released"] = True; st_p.write_text(json.dumps(st))
 elif sub == ("terminal", "close"):
+    if ctrl["mode"] == "close_fail": sys.exit(1)
     d = next((v for v in st["d"].values() if v["term"] == flag("--terminal")), None)
     print(json.dumps({{"ok": True, "result": {{"close": {{"handle": d["term"], "ptyKilled": True}}}}}})) if d and d["liveness"] == "exited" else sys.exit(1)
 else: sys.exit(2)
@@ -76,12 +85,13 @@ class SplitWorkerTests(unittest.TestCase):
     def _starts(self) -> list[dict]: return [e for e in self._log() if e["argv"][:2] == ["orchestration", "worker-start"]]
     def _kind(self, out: str) -> str: return json.loads(out.splitlines()[-1])["kind"]
     def _clock_src(self): clk = _FakeClock(); return split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=clk.sleep)
-    def _seats(self): return host_reservations.counts("local", config_dir=self.cfg)
-    def _run(self, g: Path, out_d: Path, *, route_fn=None, reply_source=None):
+    def _seats(self):
+        return host_reservations.counts("local", config_dir=self.cfg, runner=lambda *args, **kwargs: (1, ""))
+    def _run(self, g: Path, out_d: Path, *, route_fn=None, reply_source=None, extra=()):
         out, err = io.StringIO(), io.StringIO()
         argv = ["split", str(g), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(out_d), "--repo-id", "example/repo"]
         kw = {"split_route_fn": route_fn or (lambda _n: dict(_DECISION)), **({} if reply_source is None else {"split_reply_source": reply_source})}
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = cli.main(argv, **kw)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = cli.main([*argv, *extra], **kw)
         return code, out.getvalue(), err.getvalue()
 
     def test_one_goal_starts_once_takes_and_frees_seat_and_writes_specs(self) -> None:
@@ -114,7 +124,8 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual((code, self._kind(out), len(self._starts()), out_d2.exists()), (1, "data_level_phi_no_model", 0, False))
 
     def test_retry_and_unconfirmed_stop_semantics(self) -> None:
-        for mode, stop_ok, kind, retries in (("worker_fail", True, "split_worker_failed", True), ("timeout", True, "split_worker_timeout", True), ("bad_json", True, "invalid_plan_reply", True), ("timeout", False, "split_worker_timeout", False)):
+        for mode, stop_ok, kind, retries in (("worker_fail", True, "split_worker_failed", True), ("timeout", True, "split_worker_timeout", True),
+                ("bad_json", True, "invalid_plan_reply", True), ("deep", True, "invalid_plan_reply", True), ("timeout", False, "split_worker_timeout", False)):
             with self.subTest(mode=mode, stop_ok=stop_ok):
                 g, out_d = self._case(f"{mode}-{stop_ok}"); self._set_orca(mode, stop_confirms=stop_ok); before = len(self._starts())
                 code, out, _ = self._run(g, out_d, reply_source=self._clock_src())
@@ -132,5 +143,66 @@ class SplitWorkerTests(unittest.TestCase):
         g, out_d = self._case("overlap"); self._set_orca("ok", plan=overlap); before = len(self._starts()); code, out, err = self._run(g, out_d)
         self.assertEqual((code, self._kind(out), len(self._starts()), out_d.exists()), (1, "file_overlap", before + 1, False))
         self.assertIn("new go run", err); self.assertEqual((self._run(g, out_d)[0], len(self._starts())), (1, before + 1))
+        captured = self.root / "captured.json"
+        captured.write_text(json.dumps(overlap))
+        code, out, err = self._run(g, out_d, extra=("--reply-file", str(captured)))
+        self.assertEqual((code, self._kind(out)), (1, "file_overlap"))
+        self.assertNotIn("new go run", out + err)
+
+    def test_policy_must_match_at_launch(self):
+        goal, out = self._case("policy")
+        write_synthetic_repo_policy(self.cfg, "example/repo")
+        def restrict(node):
+            write_synthetic_repo_policy(self.cfg, "example/repo", entry={"local_only": True})
+            return _DECISION
+        self.assertEqual(self._kind(self._run(goal, out, route_fn=restrict)[1]), "split_policy_changed")
+        def forbid(stage, _directory):
+            if stage == "intent":
+                write_synthetic_repo_policy(self.cfg, "example/repo", entry={"local_only": True, "repo_class": "phi"})
+        source = split_worker.worker_reply_source(self.state, on_stage=forbid)
+        self.assertEqual(self._kind(self._run(goal, out, reply_source=source)[1]), "data_level_phi_no_model")
+        self.assertEqual((self._starts(), self._seats(), out.exists()), ([], {}, False))
+        restrict(None)
+        self.assertEqual(self._run(goal, out)[0], 0)
+        self.assertEqual(json.loads((out / "alpha.json").read_text())["placement_constraint"], "host:local")
+
+    def test_receipt_survives_exit_error_and_show_retries_to_completion(self):
+        goal, out = self._case("recover")
+        self._set_orca("recover")
+        code, _, err = self._run(goal, out, reply_source=self._clock_src())
+        self.assertEqual((code, len(self._starts()), self._seats()), (0, 1, {}), err)
+        self.assertFalse(any("worker-stop" in entry["argv"] for entry in self._log()))
+        remote = lambda node: dict(_DECISION, placement="remote")
+        self.assertEqual(self._kind(self._run(goal, self.root / "cached", route_fn=remote)[1]), "split_placement_not_local")
+        unmapped = lambda node: dict(_DECISION, agent="codex")
+        self.assertEqual(self._kind(self._run(*self._case("agent"), route_fn=unmapped)[1]), "agent_unconfigured")
+        self.assertEqual(len(self._starts()), 1)
+
+    def test_cleanup_and_reply_resume_after_release(self):
+        goal, out = self._case("close")
+        self._set_orca("close_fail")
+        self.assertEqual(self._kind(self._run(goal, out)[1]), "terminal_close_failed")
+        self.assertFalse(out.exists())
+        self._set_orca("ok")
+        with mock.patch.object(split_worker, "parse_plan_reply", side_effect=_SimulatedKill), self.assertRaises(_SimulatedKill):
+            self._run(goal, out)
+        self.assertEqual(self._seats(), {})
+        before = len(self._log())
+        self.assertEqual((self._run(goal, out)[0], len(self._starts()), len(self._log())), (0, 1, before))
+
+    def test_live_seat_is_bound_when_dispatch_is_published(self):
+        goal, out = self._case("live")
+        self._set_orca("timeout", stop_confirms=False)
+        save = split_worker._save_state
+        def interrupt(directory, state):
+            save(directory, state)
+            if state["status"] == "running":
+                raise _SimulatedKill
+        with mock.patch.object(split_worker, "_save_state", interrupt), self.assertRaises(_SimulatedKill):
+            self._run(goal, out)
+        self.assertEqual(self._kind(self._run(goal, out, reply_source=self._clock_src())[1]), "split_worker_timeout")
+        self._set_orca("ok")
+        self.assertEqual(self._kind(self._run(*self._case("other"))[1]), "pool_cap_reached")
+        self.assertEqual(len(self._starts()), 1)
 
 if __name__ == "__main__": unittest.main()

@@ -1,10 +1,14 @@
 """Read-only local Orca worker ReplySource for ``workro split``."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import fcntl
 from functools import partial
-import hashlib, json, os, re, time
+import hashlib
+import json
+import os
 from pathlib import Path
+import re
+import subprocess
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from workro import accept_fs, accept_policy, exec_local, host_reservations, orca_probe
@@ -14,138 +18,237 @@ from workro.slot_hold import DRIVER_SLOT_ENV
 
 DEFAULT_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 2.0, 1024 * 1024
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
-_REPLY_ERRS = {"symlink": ("split_reply_symlink", "must not be a symlink"), "too_large": ("split_reply_too_large", "exceeds 1 MiB")}
+_REPLY_ERRS = {"symlink": "split_reply_symlink", "too_large": "split_reply_too_large"}
 
-class _CollectFailed(Exception): pass
 
-def _load_state(work_dir: Path) -> Optional[Dict[str, Any]]:
+def _load_state(work_dir: Path) -> Dict[str, Any]:
     path = work_dir / "state.json"
-    if not os.path.lexists(path): return None
-    raw, err = accept_fs._read_regular_bytes_nofollow(path, max_bytes=65536, anchor_dir=work_dir, reject_dir_symlinks=True)
-    if err or raw is None: raise SplitRefused("split_state_unreadable", f"split state unreadable ({err}) in {work_dir}")
-    try: doc = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc: raise SplitRefused("split_state_unreadable", f"corrupt split state in {work_dir}: {exc}") from exc
-    if not isinstance(doc, dict) or doc.get("status") not in ("starting", "running", "finished", "closed"): raise SplitRefused("split_state_unreadable", f"invalid split state in {work_dir}")
+    if not os.path.lexists(path):
+        return {}
+    raw, err = accept_fs._read_small_regular_text(path, max_bytes=65536, anchor_dir=work_dir)
+    doc = accept_policy.parse_driver_response(raw or "")
+    if err or doc.get("status") not in ("starting", "running", "settled", "released", "finished", "closed"):
+        raise SplitRefused("split_state_unreadable", f"invalid split state in {work_dir}")
     return doc
 
+
 def _save_state(work_dir: Path, state: Mapping[str, Any]) -> None:
-    exec_local._atomic_write_bytes(str(work_dir / "state.json"), (json.dumps(state, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+    accept_policy.write_json(work_dir / "state.json", state)
+
 
 def _read_reply(work_dir: Path, reply_path: Path) -> str:
-    if not os.path.lexists(reply_path): raise SplitRefused("split_reply_missing", f"split reply missing: {reply_path}")
-    raw, err = accept_fs._read_regular_bytes_nofollow(reply_path, max_bytes=MAX_REPLY_BYTES, anchor_dir=work_dir, reject_dir_symlinks=True)
-    if err or raw is None: kind, msg = _REPLY_ERRS.get(err or "", ("split_reply_unreadable", f"unreadable ({err})")); raise SplitRefused(kind, f"split reply {msg}: {reply_path}")
-    try: return raw.decode("utf-8")
-    except UnicodeDecodeError as exc: raise SplitRefused("split_reply_unreadable", f"split reply is not UTF-8: {reply_path}") from exc
+    if not os.path.lexists(reply_path):
+        raise SplitRefused("split_reply_missing", f"split reply missing: {reply_path}")
+    text, err = accept_fs._read_small_regular_text(reply_path, max_bytes=MAX_REPLY_BYTES, anchor_dir=work_dir)
+    if err:
+        raise SplitRefused(_REPLY_ERRS.get(err, "split_reply_unreadable"), f"split reply {err}: {reply_path}")
+    return text
 
-def _settle(work_dir: Path, state: Dict[str, Any], cfg: exec_local.LocalExecConfig, cfg_dir: Path, runner, hr_run, *,
-            timeout_s: float, poll_s: float, clock, sleep, on_stage) -> str:
+
+def _wait(did, done_file, cfg, cfg_dir, runner, command, timeout_s, poll_s, clock, sleep):
+    """Return a failure code only after confirming the dispatch stopped."""
+    def show(timeout=15.0):
+        return exec_local._read_orca_worker_stopped({"sample_ref": did, "placement": "local"},
+            resolved_placement="local", runner=runner, config_dir=cfg_dir, timeout_s=timeout)
+
+    def run_ok(cmd, env, step, next_cmd, timeout):
+        if cmd[2] == "worker-show":
+            stopped, _, result = show(timeout)
+            # The collector polls through unknown status and recognizes 'stopped' for all terminal states.
+            if not stopped:
+                return "{}"
+            return json.dumps({"result": {"state": "stopped", "runId": result.get("runId")}})
+        return command(cmd, timeout) or ""
+
+    def fail(reason, next_cmd):
+        kind = "split_worker_timeout" if "timed out" in reason else "split_worker_failed"
+        raise SplitRefused(kind, reason)
+
+    try:
+        if not done_file.exists():
+            accept_policy.collect_local_review_aware(cfg.orca_cmd, did, done_file, poll_s, timeout_s,
+                exec_local._scrubbed_worker_env(), None, run_ok=run_ok, fail=fail,
+                review_time_left=lambda: None, clock=clock, sleep=sleep)
+    except SplitRefused as exc:
+        if not show()[0]:
+            command([cfg.orca_cmd, "orchestration", "worker-stop", "--environment", "local", "--dispatch", did])
+            if not show()[0]:
+                raise
+        return exc.kind
+    done = accept_policy.parse_driver_response(done_file.read_text(encoding="utf-8"))
+    if done.get("dispatchId") != did or done.get("outcome") != "succeeded":
+        return "split_worker_failed"
+    return None
+
+
+def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, sleep, on_stage) -> str:
     did = state.get("dispatch_id")
-    if not orca_probe.is_valid_dispatch_id(did): raise SplitRefused("split_state_unreadable", f"invalid dispatch id in {work_dir}")
-    reply_path, done_file, env = Path(state["reply_path"]), work_dir / f"attempt-{state['attempt']}.worker-done.json", exec_local._scrubbed_worker_env()
-    def run_cmd(argv: list[str], timeout: float = 15.0):
-        try: return exec_local._invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout)
-        except Exception: return None
-    free_seat = lambda: host_reservations.release(state["attempt_token"], state["fence"], config_dir=cfg_dir, launch_id=state.get("launch_id"), runner=hr_run)
-    def stop_and_release() -> tuple[bool, bool]:
-        sub = {"sample_ref": did, "placement": "local"}
-        stopped, _ = exec_local.verify_orca_worker_stopped(sub, resolved_placement="local", runner=runner, config_dir=cfg_dir)
-        if not stopped:
-            run_cmd([cfg.orca_cmd, "orchestration", "worker-stop", "--environment", "local", "--dispatch", did])
-            stopped, _ = exec_local.verify_orca_worker_stopped(sub, resolved_placement="local", runner=runner, config_dir=cfg_dir)
-        if not stopped: return False, False
-        rel = run_cmd(orca_probe.build_worker_release_argv(cfg.orca_cmd, did))
-        return True, bool(rel is not None and rel.returncode == 0)
-    def run_ok(cmd, call_env, step, _next_cmd, timeout=None):
-        try: res = exec_local._invoke_runner(runner, cmd, cwd=None, env=call_env, timeout=timeout)
-        except (OSError, exec_local.ExecLocalError) as exc: raise _CollectFailed(f"{step}: {exc}") from exc
-        if res.returncode != 0: raise _CollectFailed(f"{step} exited {res.returncode}")
-        return res.stdout
-    collect_err, done_doc = None, None
-    try: accept_policy.collect_local_review_aware(cfg.orca_cmd, did, done_file, poll_s, timeout_s, env, None, run_ok=run_ok,
-            fail=lambda reason, _c=None: (_ for _ in ()).throw(_CollectFailed(reason)), review_time_left=lambda: None, clock=clock, sleep=sleep)
-    except _CollectFailed as exc: collect_err = str(exc)
-    if collect_err is None:
-        try: done_doc = json.loads(done_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc: collect_err = f"worker_done unreadable: {exc}"
-    if collect_err is None and isinstance(done_doc, dict) and done_doc.get("outcome") == "succeeded":
-        rel = run_cmd(orca_probe.build_worker_release_argv(cfg.orca_cmd, did))
-        if rel is not None and rel.returncode == 0: free_seat()
-        else:
-            stopped, released = stop_and_release()
-            if stopped: free_seat()
-            if not released: raise SplitRefused("split_worker_release_failed", f"failed to release worker {did}")
-        try: reply_text = _read_reply(work_dir, reply_path); parse_plan_reply(reply_text)
-        except SplitRefused as exc: state.update(status="closed", closed_reason=exc.kind); _save_state(work_dir, state); raise
-        state["status"] = "finished"; _save_state(work_dir, state)
-        if on_stage is not None: on_stage("reply", work_dir)
-        return reply_text
-    kind = "split_worker_timeout" if (collect_err and "timed out" in collect_err.lower()) else "split_worker_failed"
-    stopped, released = stop_and_release()
-    if stopped:
-        free_seat()
-        if released: state.update(status="closed", closed_reason=kind); _save_state(work_dir, state)
-    raise SplitRefused(kind, f"{collect_err or f'worker {did} failed'} (work_dir={work_dir})")
+    if not orca_probe.is_valid_dispatch_id(did):
+        raise SplitRefused("split_state_unreadable", f"invalid dispatch id in {work_dir}")
+    env = exec_local._scrubbed_worker_env()
+
+    def command(argv, timeout=15.0):
+        try:
+            result = runner(argv, cwd=None, env=env, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired, exec_local.ExecLocalError):
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    # Checkpoint both sides of release. A released worker may disappear from worker-show.
+    if state["status"] == "running":
+        done_file = work_dir / f"attempt-{state['attempt']}.worker-done.json"
+        failure = _wait(did, done_file, cfg, cfg_dir, runner, command, timeout_s, poll_s, clock, sleep)
+        state.update(status="settled", failure=failure)
+        _save_state(work_dir, state)
+    if state["status"] == "settled":
+        if command(orca_probe.build_worker_release_argv(cfg.orca_cmd, did)) is None:
+            raise SplitRefused("split_worker_release_failed", f"failed to release worker {did}")
+        state["status"] = "released"
+        _save_state(work_dir, state)
+    ok, reason = host_reservations.release(state["attempt_token"], state["fence"], config_dir=cfg_dir,
+                                           launch_id=state["launch_id"], runner=runner)
+    if not ok and reason != "not_found":
+        raise SplitRefused(reason, f"failed to free local seat for {did}: {reason}")
+    try:
+        if state["failure"]:
+            raise SplitRefused(state["failure"], f"worker {did} did not complete successfully in {work_dir}")
+        reply = _read_reply(work_dir, Path(state["reply_path"]))
+        parse_plan_reply(reply)
+    except (SplitRefused, RecursionError) as exc:
+        refusal = exc if isinstance(exc, SplitRefused) else SplitRefused("invalid_plan_reply", "plan JSON is too deeply nested")
+        state.update(status="closed", closed_reason=refusal.kind)
+        _save_state(work_dir, state)
+        raise refusal
+    state["status"] = "finished"
+    _save_state(work_dir, state)
+    if on_stage is not None:
+        on_stage("reply", work_dir)
+    return reply
+
+
+def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, runner, launch_runner, timeout_s, on_stage):
+    repo = node["repo"]
+    repo_selector = cfg.repo_selectors.get(repo)
+    if not orca_probe.is_valid_repo_selector(repo_selector):
+        raise SplitRefused("missing_repo_selector", f"missing repo_selector for {repo!r}")
+    routed_agent = decision.get("agent")
+    orca_agent = cfg.agents.get(routed_agent) if isinstance(routed_agent, str) else None
+    if not orca_probe.is_valid_orca_agent(orca_agent):
+        raise SplitRefused("agent_unconfigured", f"no valid Orca agent for {routed_agent!r}")
+    spec_path = work_dir / f"attempt-{attempt}.spec.md"
+    reply_path = work_dir / f"attempt-{attempt}.reply.json"
+    try:
+        argv = orca_probe.build_worker_start_argv(cfg.orca_cmd, repo_selector=repo_selector, agent=orca_agent,
+            model=decision.get("launch_model") or decision.get("model"), effort=decision.get("effort"),
+            spec_file=str(spec_path), base_sha=base_sha, worktree_mode=cfg.worktree_selectors.get(repo))
+    except ValueError as exc:
+        raise SplitRefused("invalid_split_config", str(exc)) from exc
+    spec = (f"{brief.rstrip()}\n\n# Read-only worker contract\n\nRead only, no commit, no push. Do not edit repository files.\n"
+            f"Write the plan JSON reply to: {reply_path}\n")
+    exec_local._atomic_write_bytes(str(spec_path), spec.encode("utf-8"))
+    token = f"split:{work_dir.name[:16]}:{attempt}"
+    env = exec_local._scrubbed_worker_env()
+    env.pop(DRIVER_SLOT_ENV, None)
+    reserved = started = False
+    try:
+        with host_reservations.launch_guard(cfg_dir) as (launch_id, launch_fd):
+            reserved, reason = host_reservations.reserve("local", "local", token, attempt, work_dir.parent.parent,
+                config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+            if not reserved:
+                raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason}")
+            state = {"attempt": attempt, "status": "starting", "attempt_token": token, "fence": attempt,
+                     "launch_id": launch_id, "reply_path": str(reply_path), "spec_path": str(spec_path)}
+            _save_state(work_dir, state)
+            if on_stage is not None:
+                on_stage("intent", work_dir)
+            start = launch_runner or partial(exec_local.default_runner, pass_fds=(launch_fd,))
+            try:
+                level, _ = _derive_split_data_level(repo)
+                if level != node.get("data_level", level):
+                    raise SplitRefused("split_policy_changed", "Repository policy changed after routing. Retry split.")
+            except SplitRefused as exc:
+                state.update(status="closed", closed_reason=exc.kind)
+                _save_state(work_dir, state)
+                raise
+            started = True
+            try:
+                output = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=timeout_s).stdout
+            except subprocess.TimeoutExpired as exc:
+                output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+            except (OSError, exec_local.ExecLocalError) as exc:
+                raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from exc
+            receipt = orca_probe.parse_receipt_line(output)
+            if not receipt:
+                raise SplitRefused("split_start_unknown", f"split start returned no dispatch id. Inspect {work_dir}")
+            did, terminal = receipt["dispatchId"], receipt.get("terminal")
+            if not host_reservations.is_valid_terminal_handle(terminal):
+                _, _, shown = exec_local._read_orca_worker_stopped({"sample_ref": did, "placement": "local"},
+                    resolved_placement="local", runner=runner, config_dir=cfg_dir)
+                if shown and shown.get("dispatchId") == did:
+                    terminal = shown.get("terminal")
+            state.update(status="running", dispatch_id=did, terminal=terminal)
+            # Keep the launch guard through registry contention until the seat belongs to the worker.
+            if host_reservations.is_valid_terminal_handle(terminal):
+                while True:
+                    try:
+                        host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
+                        break
+                    except host_reservations.HostReservationError as exc:
+                        if exc.code != "reservation_lock_timeout":
+                            _save_state(work_dir, state)
+                            raise
+            _save_state(work_dir, state)
+    finally:
+        if reserved and not started:
+            host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+    if on_stage is not None:
+        on_stage("dispatched", work_dir)
+    return state
+
 
 def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optional[os.PathLike[str] | str] = None,
                         runner: Optional[Callable[..., Any]] = None, timeout_s: float = DEFAULT_TIMEOUT_S, poll_s: float = DEFAULT_POLL_S,
                         clock=None, sleep=None, on_stage=None) -> ReplySource:
     """Return an ``intake_split.ReplySource`` backed by one read-only local Orca worker."""
     def source(brief: str, node: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
-        repo = node.get("repo") if isinstance(node, Mapping) else None
-        if not isinstance(repo, str) or not repo.strip(): raise SplitRefused("invalid_arguments", "decompose node missing repo")
-        m = _BASE_RE.search(brief.split("\n# Goal\n", 1)[0]); base_sha = m.group(1) if m else ""
-        if not orca_probe.is_valid_base_sha(base_sha): raise SplitRefused("invalid_base_sha", "brief missing 40-hex Base commit")
-        root = Path(os.path.realpath(os.path.abspath(os.fspath(root_dir))))
-        digest = hashlib.sha256(json.dumps([repo, base_sha, brief], ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-        work_dir = root / "split-workers" / digest
-        if os.path.lexists(work_dir) and (work_dir.is_symlink() or not work_dir.is_dir()): raise SplitRefused("split_workdir_invalid", f"invalid work_dir: {work_dir}")
-        cfg_dir, active_runner, state = resolve_config_dir(config_dir), runner or exec_local.default_runner, _load_state(work_dir)
-        def load_cfg() -> exec_local.LocalExecConfig:
-            try: return exec_local.load_local_exec_config(config_dir=cfg_dir)
-            except exec_local.ExecLocalError as exc: raise SplitRefused(exc.code, str(exc)) from exc
-        mk_hr = lambda cmd: (lambda argv, *, cwd=None, env=None, timeout=None: exec_local._invoke_runner(
-            active_runner, [cmd, *argv[1:]] if argv and argv[0] == "orca" else list(argv), cwd=cwd, env=env, timeout=timeout))
-        if state is not None:
-            if state["status"] == "finished": return _read_reply(work_dir, Path(state["reply_path"]))
-            if state["status"] == "starting": raise SplitRefused("split_start_unknown", f"split start intent has no dispatch id; inspect {work_dir}")
-            if state["status"] == "running":
-                cfg = load_cfg(); return _settle(work_dir, state, cfg, cfg_dir, active_runner, mk_hr(cfg.orca_cmd), timeout_s=timeout_s, poll_s=poll_s, clock=clock, sleep=sleep, on_stage=on_stage)
         placement = decision.get("placement") if isinstance(decision, Mapping) else None
-        if placement != "local": raise SplitRefused("split_placement_not_local", f"split worker requires local placement, got {placement!r}")
-        cfg = load_cfg(); repo_selector = cfg.repo_selectors.get(repo)
-        if not orca_probe.is_valid_repo_selector(repo_selector): raise SplitRefused("missing_repo_selector", f"missing repo_selector for {repo!r}")
-        routed_agent = decision.get("agent"); orca_agent = cfg.agents.get(routed_agent) if isinstance(routed_agent, str) else None
-        if orca_agent is None and orca_probe.is_valid_orca_agent(routed_agent): orca_agent = routed_agent
-        if not orca_probe.is_valid_orca_agent(orca_agent): raise SplitRefused("agent_unconfigured", f"no valid Orca agent for {routed_agent!r}")
-        _derive_split_data_level(repo)
-        attempt = int(state["attempt"]) + 1 if state is not None else 1
-        spec_path, reply_path = work_dir / f"attempt-{attempt}.spec.md", work_dir / f"attempt-{attempt}.reply.json"
-        try: start_argv = orca_probe.build_worker_start_argv(cfg.orca_cmd, repo_selector=repo_selector, agent=orca_agent, model=decision.get("launch_model") or decision.get("model"),
-                spec_file=str(spec_path), base_sha=base_sha, worktree_mode=cfg.worktree_selectors.get(repo, orca_probe.DEFAULT_WORKTREE_MODE), effort=decision.get("effort"))
-        except ValueError as exc: raise SplitRefused("invalid_split_config", str(exc)) from exc
-        exec_local._atomic_write_bytes(str(spec_path), f"{brief.rstrip()}\n\n# Read-only worker contract\n\nRead only, no commit, no push. Do not edit repository files.\nWrite the plan JSON reply to: {reply_path}\n".encode("utf-8"))
-        hr_run, token, now_ts = mk_hr(cfg.orca_cmd), f"split:{digest[:16]}:{attempt}", time.time()
-        deadline_utc, reserved, intent_written, launch_id, new_state = datetime.fromtimestamp(now_ts + timeout_s, tz=timezone.utc).isoformat().replace("+00:00", "Z"), False, False, None, {}
+        if placement != "local":
+            raise SplitRefused("split_placement_not_local", f"split worker requires local placement, got {placement!r}")
+        repo = node.get("repo") if isinstance(node, Mapping) else None
+        if not isinstance(repo, str) or not repo.strip():
+            raise SplitRefused("invalid_arguments", "decompose node missing repo")
+        match = _BASE_RE.search(brief.split("\n# Goal\n", 1)[0])
+        if not match:
+            raise SplitRefused("invalid_base_sha", "brief missing 40-hex Base commit")
+        base_sha = match.group(1)
+        digest = hashlib.sha256(json.dumps([repo, base_sha, brief], ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        work_dir = Path(os.path.realpath(root_dir)) / "split-workers" / digest
+        if os.path.lexists(work_dir) and (work_dir.is_symlink() or not work_dir.is_dir()):
+            raise SplitRefused("split_workdir_invalid", f"invalid work_dir: {work_dir}")
+        cfg_dir = resolve_config_dir(config_dir)
+
+        def run(argv, **kwargs):
+            if argv[0] == "orca":
+                argv = [cfg.orca_cmd, *argv[1:]]
+            return exec_local._invoke_runner(runner or exec_local.default_runner, argv, **kwargs)
+
         try:
-            with host_reservations.launch_guard(cfg_dir) as (launch_id, launch_fd):
-                ok, reason = host_reservations.reserve("local", "local", token, attempt, root, config_dir=cfg_dir, now=now_ts, launch_id=launch_id, deadline_utc=deadline_utc, runner=hr_run)
-                if not ok: raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason or 'pool_cap_reached'}")
-                reserved, new_state = True, {"attempt": attempt, "status": "starting", "attempt_token": token, "fence": attempt, "launch_id": launch_id, "reply_path": str(reply_path), "spec_path": str(spec_path)}
-                _save_state(work_dir, new_state); intent_written = True
-                if on_stage is not None: on_stage("intent", work_dir)
-                start_env = {k: v for k, v in exec_local._scrubbed_worker_env().items() if k != DRIVER_SLOT_ENV}
-                try: res = exec_local._invoke_runner(runner or partial(exec_local.default_runner, pass_fds=(launch_fd,)), start_argv, cwd=None, env=start_env, timeout=timeout_s)
-                except Exception as exc: raise SplitRefused("split_start_unknown", f"split worker start failed; inspect {work_dir}: {exc}") from exc
-                receipt = orca_probe.parse_receipt_line(res.stdout); did = receipt.get("dispatchId") if receipt else None
-                if res.returncode != 0 or not orca_probe.is_valid_dispatch_id(did): raise SplitRefused("split_start_unknown", f"split worker start returned no dispatch id; inspect {work_dir}")
-                terminal = receipt.get("terminal") if receipt else None
-                new_state.update(status="running", dispatch_id=did, **({"terminal": terminal} if host_reservations.is_valid_terminal_handle(terminal) else {}))
-                _save_state(work_dir, new_state)
-                if "terminal" in new_state: host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
-        except host_reservations.HostReservationError as exc: raise SplitRefused(exc.code, str(exc)) from exc
-        finally:
-            if reserved and not intent_written: host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=hr_run)
-        if on_stage is not None: on_stage("dispatched", work_dir)
-        return _settle(work_dir, new_state, cfg, cfg_dir, active_runner, hr_run, timeout_s=timeout_s, poll_s=poll_s, clock=clock, sleep=sleep, on_stage=on_stage)
+            work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (work_dir / "split.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = _load_state(work_dir)
+                if state.get("status") == "finished":
+                    return _read_reply(work_dir, Path(state["reply_path"]))
+                if state.get("status") == "starting":
+                    raise SplitRefused("split_start_unknown", f"split start intent has no dispatch id. Inspect {work_dir}")
+                cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
+                if not state or state["status"] == "closed":
+                    state = _start(work_dir, state.get("attempt", 0) + 1, brief, base_sha, node, decision,
+                                   cfg, cfg_dir, run, runner, timeout_s, on_stage)
+                return _settle(work_dir, state, cfg, cfg_dir, run, timeout_s=timeout_s, poll_s=poll_s,
+                               clock=clock, sleep=sleep, on_stage=on_stage)
+        except (exec_local.ExecLocalError, host_reservations.HostReservationError) as exc:
+            raise SplitRefused(exc.code, str(exc)) from exc
+        except OSError as exc:
+            raise SplitRefused("split_state_unreadable", f"split state error in {work_dir}: {exc}") from exc
     return source
