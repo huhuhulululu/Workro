@@ -103,6 +103,15 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertIn("Read only, no commit, no push", spec); self.assertIn(str(self.state), spec); self.assertEqual(self._seats(), {})
         self.assertTrue(any(e["argv"][:2] == ["orchestration", "worker-release"] for e in self._log()))
 
+    def test_missing_worktree_entry_starts_once_with_default_mode(self) -> None:
+        path = self.cfg / "local-exec.json"; doc = json.loads(path.read_text(encoding="utf-8"))
+        for tag, selectors in (("absent", None), ("other", {"example/other": "new-child"})):
+            with self.subTest(tag=tag):
+                doc.pop("worktree_selectors", None); doc.update({} if selectors is None else {"worktree_selectors": selectors})
+                path.write_text(json.dumps(doc), encoding="utf-8"); before = len(self._starts()); g, out_d = self._case(tag)
+                code, _, err = self._run(g, out_d); self.assertEqual((code, len(self._starts()), self._seats()), (0, before + 1, {}), err)
+                argv = self._starts()[-1]["argv"]; self.assertEqual(argv[argv.index("--worktree") + 1], "new-top-level")
+
     def test_kill_at_three_points_makes_zero_further_starts(self) -> None:
         for stage in ("intent", "dispatched", "reply"):
             with self.subTest(stage=stage):
