@@ -4,8 +4,7 @@
 #     WORKRO_OPS_REPO    GitHub repository slug owner/name (no default).
 #     WORKRO_OPS_ENGINE  Local engine git checkout used for fetch and merge-tree (no default).
 #   Optional leading flag:
-#     --tier normal|high Caller-declared PR tier (high requires 88/review and 88/blind;
-#                        high-tier-paths can still raise normal to high).
+#     --tier normal|high Caller-declared PR tier (high requires 88/review and 88/blind).
 #   With --pre-check-only <base-sha>, check the PR, review threads and denylist against
 #   the first merge tree using local Git objects only. Skip gate records and merging.
 #   With --run <run-id> (positive decimal GitHub Actions workflow run id), first refuses
@@ -942,20 +941,11 @@ try:
 except deploy_gate.SignatureCheckError as exc:
     print(f"merge-pr: merger_missing: {exc.message}")
     sys.exit(9)
-if (
-    not isinstance(merger_user, dict)
-    or not isinstance(merger_user.get("login"), str)
-    or not merger_user["login"].strip()
-):
-    print("merge-pr: merger_missing: gh signed-in login missing")
+try:
+    merger_login = deploy_gate.validate_merger_user(merger_user, sig_policy, head)
+except deploy_gate.SignatureCheckError as exc:
+    print(f"merge-pr: {exc.code}: {exc.message}")
     sys.exit(9)
-ok_merger, merger_info = deploy_gate.validate_actor(
-    merger_user, sig_policy.trusted_actors, "合并者", head
-)
-if not ok_merger:
-    print(f"merge-pr: merger_untrusted: {merger_info}")
-    sys.exit(9)
-merger_login = merger_user["login"].strip()
 
 try:
     sig_result = deploy_gate.verify_head_signatures(
@@ -965,9 +955,6 @@ try:
         policy=sig_policy,
         base_contexts=(deploy_gate.DEFAULT_REVIEW_CONTEXT,),
         caller_tier=caller_tier or None,
-        changed_files=lambda: deploy_gate.fetch_pr_changed_files(
-            gh_bin, repo, pr_num, head, pr
-        ),
         merger_login=merger_login,
         gh_bin=gh_bin,
     )
