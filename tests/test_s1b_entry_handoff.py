@@ -102,3 +102,26 @@ class EntryHandoffTests(unittest.TestCase):
                 self.assertEqual(self.handoff()["status"], "waiting")
                 self.assertEqual([call.args[0] for call in self.deps.run.call_args_list],
                                  [_ARGV + ["--json"], _ARGV + ["--retry-launch", "op-409", "--json"]])
+
+    def test_retry_preflight_refusal_keeps_recorded_operation_id(self) -> None:
+        first = {"ok": False, "error": {"code": "operation_conflict", "operationId": "op-409",
+                                        "data": {"effectsApplied": True}}}
+        retry_refusal = {"ok": False, "error": {"code": "seat_full", "data": {"effectsApplied": False}}}
+        retry_other_id = {"ok": False, "error": {"code": "gateway_timeout", "operationId": "op-999"}}
+        self.deps.run.side_effect = [
+            (1, "", json.dumps(first)),
+            (1, json.dumps(retry_refusal), ""),
+            (1, "", json.dumps(retry_other_id)),
+            (0, json.dumps(_SUCCESS), ""),
+        ]
+        self.assertEqual(self.handoff()["reason"], "operation_conflict")
+        self.assertEqual(json.loads(self.record.read_text()), {"intent": True, "operation_id": "op-409"})
+        out = self.handoff()
+        self.assertEqual((out["status"], out["reason"]), ("refused", "seat_full"))
+        self.assertEqual(json.loads(self.record.read_text()), {"intent": True, "operation_id": "op-409"})
+        self.assertEqual(self.handoff()["reason"], "gateway_timeout")
+        self.assertEqual(json.loads(self.record.read_text()), {"intent": True, "operation_id": "op-409"})
+        self.assertEqual(self.handoff()["status"], "waiting")
+        retry_argv = _ARGV + ["--retry-launch", "op-409", "--json"]
+        self.assertEqual([call.args[0] for call in self.deps.run.call_args_list],
+                         [_ARGV + ["--json"], retry_argv, retry_argv, retry_argv])

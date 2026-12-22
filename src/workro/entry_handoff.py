@@ -72,9 +72,11 @@ def _err_code(doc: Mapping[str, Any]) -> Optional[str]:
 def _confirmed_no_effects(doc: Mapping[str, Any]) -> bool:
     err = doc.get("error")
     data = err.get("data") if isinstance(err, Mapping) else None
-    flags = [part["effectsApplied"] for part in (doc, err, data)
-             if isinstance(part, Mapping) and "effectsApplied" in part]
-    return bool(flags) and all(flag is False for flag in flags)
+    parts = [part for part in (doc, err, data, doc.get("result")) if isinstance(part, Mapping)]
+    flags = [part["effectsApplied"] for part in parts if "effectsApplied" in part]
+    return bool(flags) and all(flag is False for flag in flags) and not any(
+        part.get("effects") or part.get("residualResources") for part in parts
+    )
 
 
 def _op_id(stdout: str, stderr: str) -> Optional[str]:
@@ -156,10 +158,11 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
     if isinstance(doc, Mapping) and doc.get("ok") is False:
         reason = _err_code(doc) or (f"orca_launch_exit_{rc}" if rc else "orca_launch_refused")
         if _confirmed_no_effects(doc):
-            _clear(path)
+            if retry_op is None:
+                _clear(path)
             return _out("refused", reason, resume)
     else:
         reason = "handoff_launch_failed" if rc not in (None, 0) else "handoff_launch_unparsed"
-    if lost := _op_id(stdout, stderr):
+    if retry_op is None and (lost := _op_id(stdout, stderr)):
         _save(path, {"intent": True, "operation_id": lost})
     return _out("refused", reason, resume)
