@@ -457,18 +457,10 @@ class Hosted:
             merger_user = self.api_endpoint("user", reason="merger_missing")
         except Refused:
             raise Refused("merger_missing", detail="gh signed-in user unavailable") from None
-        if (
-            not isinstance(merger_user, dict)
-            or not isinstance(merger_user.get("login"), str)
-            or not merger_user["login"].strip()
-        ):
-            raise Refused("merger_missing", detail="gh signed-in login missing")
-        ok_merger, merger_info = gate.validate_actor(
-            merger_user, policy.trusted_actors, "合并者", tasks[-1].head
-        )
-        if not ok_merger:
-            raise Refused("merger_untrusted", detail=merger_info)
-        merger_login = merger_user["login"].strip()
+        try:
+            merger_login = gate.validate_merger_user(merger_user, policy, tasks[-1].head)
+        except gate.SignatureCheckError as exc:
+            raise Refused(exc.code, detail=exc.message) from None
 
         def _api_json(endpoint, _context_sha, _label):
             try:
@@ -477,7 +469,7 @@ class Hosted:
                 raise gate.SignatureCheckError("api_failed", str(exc)) from None
 
         for task in tasks:
-            pr = self.pull(task, queued=task != tasks[-1])
+            self.pull(task, queued=task != tasks[-1])
             try:
                 gate.verify_head_signatures(
                     repo=self.repo,
@@ -486,9 +478,6 @@ class Hosted:
                     policy=policy,
                     base_contexts=(gate.DEFAULT_REVIEW_CONTEXT,),
                     caller_tier="high" if task.risk == "high" else "normal",
-                    changed_files=lambda pr=pr, task=task: gate.fetch_pr_changed_files(
-                        None, self.repo, task.pr, task.head, pr, api_json=_api_json
-                    ),
                     merger_login=merger_login,
                     api_json=_api_json,
                 )
