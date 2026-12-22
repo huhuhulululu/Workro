@@ -1320,6 +1320,32 @@ def dispatch_node(
         ), allowed_models_by_agent=allowed_models)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
+    tightest_data_level: List[Optional[str]] = [None]
+
+    def _check_dispatch_data_level(cur: Mapping[str, Any]) -> Optional[str]:
+        from . import cli
+
+        try:
+            cur_record = handover_record_loader(cur["handover"], ledger.state_dir)
+        except (OSError, ValueError, KeyError, TypeError, _scheduler.GraphError):
+            return "malformed_handover_record"
+        eff_level, dl_err, _ = cli.resolve_node_effective_data_level(
+            cur["node"], cur_record, cur["handover"], None, cur["events"],
+            ledger.state_dir, cur["scheduler"].nodes,
+        )
+        if eff_level is not None:
+            tightest_data_level[0] = (
+                eff_level if tightest_data_level[0] is None
+                else policy._stricter_data_level(tightest_data_level[0], eff_level)
+            )
+        if dl_err is not None:
+            return dl_err
+        if tightest_data_level[0] == policy.NO_MODEL_LEVEL:
+            return policy.DATA_LEVEL_NO_MODEL_REASON
+        if tightest_data_level[0] == "local_only" and target_placement != "local":
+            return "data_level_local_only"
+        return None
+
     def _recheck_under_lock() -> Optional[str]:
         _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err: return config_err
@@ -1330,6 +1356,7 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
+        if dl_recheck_err := _check_dispatch_data_level(cur): return dl_recheck_err
         if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return "workro_inflight_cap"
         return None
 
@@ -1770,6 +1797,12 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     index, _, spec = spec_entry
     rid = f"{batch}-{index}"
     exec_local._validate_identifier(rid, "run_id")
+    cli_dl = getattr(a, "data_level", "normal")
+    spec_dl = spec.get("data_level")
+    if cli_dl not in policy.VALID_DATA_LEVELS or (spec_dl is not None and spec_dl not in policy.VALID_DATA_LEVELS):
+        raise ValueError(f"{rid}: vm_accept requires normal data_level")
+    if (policy._stricter_data_level(cli_dl, spec_dl) if spec_dl is not None else cli_dl) != "normal":
+        raise ValueError(f"{rid}: vm_accept requires normal data_level")
     events = history.read_events()
     if "sha" in spec:
         sha = vm_adapter.vm_accept_sha(spec["sha"])

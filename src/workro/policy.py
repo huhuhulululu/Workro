@@ -1,5 +1,6 @@
 """Fail-closed repository placement policy, legacy union merge, and local-first config loading."""
 
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
@@ -9,6 +10,54 @@ from pathlib import Path
 from .schema import validate, REPO_POLICY, LEGACY_POLICY, unique_object
 
 ALLOWED_POLICY_ENTRY_KEYS = frozenset({"local_only", "repo_class", "source", "no_self_merge", "require_visual"})
+VALID_DATA_LEVELS = frozenset({"normal", "local_only", "phi"})
+DATA_LEVEL_RANK = {"normal": 0, "local_only": 1, "phi": 2}
+NO_MODEL_LEVEL = "phi"
+
+POLICY_MISSING_REASON = "repo_policy_missing"
+POLICY_UNREADABLE_REASON = "repo_policy_unreadable"
+POLICY_DIGEST_INVALID_REASON = "repo_policy_digest_invalid"
+POLICY_REPO_MISSING_REASON = "repo_policy_missing_entry"
+DATA_LEVEL_NO_MODEL_REASON = "data_level_phi_no_model"
+INVALID_DATA_LEVEL_REASON = "invalid_data_level"
+RESUME_DATA_LEVEL_TIGHTER_REASON = "resume_data_level_stricter_than_existing"
+
+
+@dataclass(frozen=True)
+class DataLevelDecision:
+    ok: bool
+    policy_level: object
+    reason: object
+    message: object
+
+
+def _stricter_data_level(*levels):
+    if not levels:
+        return "local_only"
+    if any(level == "phi" for level in levels):
+        return "phi"
+    if all(level == "normal" for level in levels):
+        return "normal"
+    return "local_only"
+
+
+def _is_phi_token(value):
+    return type(value) is str and value.strip().lower() == "phi"
+
+
+def _entry_is_phi(entry):
+    return isinstance(entry, dict) and (_is_phi_token(entry.get("repo_class")) or _is_phi_token(entry.get("source")))
+
+
+def policy_repo_is_phi(repo, repo_policy, legacy_policy=None):
+    if type(repo) is not str or not repo.strip() or not isinstance(repo_policy, dict):
+        return False
+    repos = repo_policy.get("repos")
+    if isinstance(repos, dict) and _entry_is_phi(repos.get(repo)):
+        return True
+    legacy = legacy_policy if isinstance(legacy_policy, dict) else repo_policy.get("legacy_policy")
+    legacy_repos = legacy.get("repos") if isinstance(legacy, dict) else None
+    return isinstance(legacy_repos, dict) and _entry_is_phi(legacy_repos.get(repo))
 
 
 def resolve_config_dir(config_dir=None, env=None):
@@ -194,12 +243,14 @@ def _valid_workro_policy(policies):
 
 
 def _entry_explicitly_allows_egress(entry):
-    """Allow-list gate: an entry permits egress ONLY when local_only is exact False, keys are allow-listed, and repo_class (if present) is exact 'normal'."""
+    """Allow-list gate: an entry permits egress ONLY when local_only is exact False, keys are allow-listed, source is not phi (any case), and repo_class (if present) is exact 'normal'."""
     if not isinstance(entry, dict):
         return False
     if any(key not in ALLOWED_POLICY_ENTRY_KEYS for key in entry):
         return False
     if entry.get("local_only") is not False:
+        return False
+    if _is_phi_token(entry.get("source")):
         return False
     if "repo_class" in entry:
         rc = entry["repo_class"]
@@ -267,7 +318,10 @@ def merge_repo_policies(workro_policy, legacy_policy):
     merged = {key: value for key, value in workro_policy.items() if key not in ("sha256", "repos")}
     merged["repos"] = merged_repos
     merged["legacy_policy"] = legacy_policy
-    merged["sha256"] = policy_digest(merged)
+    try:
+        merged["sha256"] = policy_digest(merged)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return None
     return merged
 
 
@@ -335,6 +389,119 @@ def load_repo_policy(config_dir=None, example_dir=None, env=None, *, settings=No
     if any(not isinstance(entry, dict) or entry.get("local_only") is not True for entry in repos.values()):
         return None
     return example
+
+
+def _validate_workro_policy_checked(local_policy):
+    """Validate repo-policy.json, distinguishing digest mismatch from unreadable/invalid schema."""
+    if not isinstance(local_policy, dict):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: must be a JSON object"
+    try:
+        expected_sha = policy_digest(local_policy)
+    except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: non-serializable content"
+    sha = local_policy.get("sha256")
+    if not isinstance(sha, str) or not sha.strip() or sha != expected_sha:
+        patched = dict(local_policy)
+        patched["sha256"] = expected_sha
+        try:
+            schema_ok = validate(patched, REPO_POLICY)
+        except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
+            return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+        if schema_ok or ("sha256" in local_policy and isinstance(local_policy.get("repos"), dict)):
+            return POLICY_DIGEST_INVALID_REASON, "repo policy digest invalid: sha256 mismatch"
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+    try:
+        valid = _valid_workro_policy(local_policy)
+    except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+    if not valid:
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+    return None, None
+
+
+def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
+    """Read and merge operator repo policy (never example_dir) with named failure reasons."""
+    try:
+        local_dir = resolve_config_dir(config_dir, env)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid config directory"
+    local_path = local_dir / "repo-policy.json"
+    try:
+        local_policy = read_config_object(local_path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return None, POLICY_MISSING_REASON, f"repo policy file missing: {local_path.name}"
+        return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {local_path.name}"
+    err_reason, err_msg = _validate_workro_policy_checked(local_policy)
+    if err_reason is not None:
+        return None, err_reason, err_msg
+    if settings is None:
+        try:
+            settings = read_optional_config_object(local_dir / "config.json")
+        except ConfigFileError as exc:
+            return None, POLICY_UNREADABLE_REASON, f"repo policy settings unreadable: {exc}"
+        except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+            return None, POLICY_UNREADABLE_REASON, "repo policy settings unreadable: config.json"
+    paths = []
+    if "legacy_policy_path" in local_policy:
+        raw = local_policy["legacy_policy_path"]
+        if not isinstance(raw, str) or not raw.strip():
+            return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy_policy_path"
+        paths.append(raw.strip())
+    if isinstance(settings, dict) and "legacy_repo_policy_path" in settings:
+        raw = settings["legacy_repo_policy_path"]
+        if not isinstance(raw, str) or not raw.strip():
+            return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy_repo_policy_path"
+        paths.append(raw.strip())
+    if not paths:
+        return None, POLICY_MISSING_REASON, "legacy repo policy file missing: legacy policy path not configured"
+    if len(set(paths)) != 1:
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: conflicting legacy policy paths"
+    name = paths[0]
+    if name == "." or any(token in name for token in ("..", "/", "\\", "\0")):
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy filename"
+    try:
+        legacy_policy = read_config_object(local_dir / name)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return None, POLICY_MISSING_REASON, f"legacy repo policy file missing: {name}"
+        return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {name}"
+    merged = merge_repo_policies(local_policy, legacy_policy)
+    if merged is None:
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy or merge failed"
+    return merged, None, None
+
+
+def classify_repo_policy(repo, merged_policy):
+    """Classify repo from original entries in both policy tables (never from a merged boolean)."""
+    if merged_policy is None:
+        return DataLevelDecision(False, None, POLICY_UNREADABLE_REASON, "repo policy unreadable: merged policy is None")
+    err_reason, err_msg = _validate_workro_policy_checked(merged_policy)
+    if err_reason is not None:
+        return DataLevelDecision(False, None, err_reason, err_msg)
+    legacy = merged_policy.get("legacy_policy")
+    if not isinstance(legacy, dict) or _extract_legacy_restrictions(legacy) is None:
+        return DataLevelDecision(False, None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy")
+    if type(repo) is not str or not repo.strip() or repo != repo.strip():
+        return DataLevelDecision(False, None, POLICY_REPO_MISSING_REASON, f"repo {repo!r} has no entry in repo policy; a policy entry is needed")
+    workro_entry = merged_policy["repos"].get(repo)
+    legacy_repos = legacy.get("repos") if isinstance(legacy.get("repos"), dict) else {}
+    legacy_list = legacy.get("local_only") if isinstance(legacy.get("local_only"), list) else []
+    legacy_entry = legacy_repos.get(repo)
+    in_legacy_list = repo in legacy_list
+    if workro_entry is None and legacy_entry is None and not in_legacy_list:
+        return DataLevelDecision(False, None, POLICY_REPO_MISSING_REASON, f"repo {repo!r} has no entry in repo policy; a policy entry is needed")
+    if _entry_is_phi(workro_entry) or _entry_is_phi(legacy_entry):
+        return DataLevelDecision(False, NO_MODEL_LEVEL, DATA_LEVEL_NO_MODEL_REASON, f"data_level 'phi' forbids all model calls for repo {repo!r}")
+    if (workro_entry is not None and _entry_explicitly_allows_egress(workro_entry)
+            and legacy_entry is not None and _entry_explicitly_allows_egress(legacy_entry)
+            and not in_legacy_list):
+        return DataLevelDecision(True, "normal", None, None)
+    return DataLevelDecision(True, "local_only", None, None)
 
 
 def local_only(node, policies, legacy_policies=None, lanes_cfg=None):
