@@ -161,3 +161,16 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertIs(start(self.root, self.deps), lock.refusal)
         self.assertFalse(self.root.exists())
         self.assertIs(entry.resume("absent", state_root=self.root, deps=self.deps), lock.refusal)
+
+    def test_hard_deps_checkout_origin_and_drive_refusal(self):
+        self.deps.checkout = lambda repo: str(self.root / "wt")
+        self.deps.origin = lambda: "sess-1"
+        self.deps.phases["handoff"] = lambda run_dir, j, *, deps: dict(phase="handoff", status="done", reason="", next_command="", updates={})
+        self.deps.split = lambda *a: [{"id": "a", "verify": ["echo ok"]}, {"id": "b", "hard_deps": ["a"]}]
+        self.deps.drive = lambda run, specs, j: (_ for _ in ()).throw(entry.PhaseRefused("verify_failed", f"manual resume {run}"))
+        end = start(self.root, self.deps)
+        run = next((self.root / "entry").iterdir())
+        journal = json.loads((run / "journal.json").read_text())
+        self.assertEqual((end["phase"], end["status"], end["reason"], end["next_command"]),
+                         ("drive", "refused", "verify_failed", f"manual resume {run.name}"))
+        self.assertEqual((journal["checkout"], journal["origin"], journal["deferred"]), (str(self.root / "wt"), "sess-1", ["b"]))
