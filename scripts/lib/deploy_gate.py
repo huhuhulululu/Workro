@@ -12,6 +12,7 @@ status present on the head must be valid at any tier.
 import argparse
 from dataclasses import dataclass
 import errno
+from functools import lru_cache
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import unicodedata
 
 sys.dont_write_bytecode = True
 
@@ -125,6 +127,7 @@ class SignaturePolicy:
     trusted_actors: frozenset
     trusted_signers: object = None
     notices: tuple = ()
+    high_tier_paths: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -379,8 +382,48 @@ def _parse_login_allowlist(raw: str, name: str, path: str, code: str) -> frozens
     return frozenset(actors)
 
 
+def _norm_nfc(path):
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+@lru_cache(maxsize=None)
+def _load_high_tier_paths(gate_dir):
+    code = "high_tier_paths_invalid"
+    raw = _read_safe_owned_file(os.path.join(gate_dir, "high-tier-paths"), "high-tier-paths",
+                                exact_mode=0o600, code=code)
+    if raw is None:
+        return ()
+    entries = []
+    for line_no, line in enumerate(raw.split("\n"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        path = line.removesuffix("/")
+        if (line != line.strip() or line.startswith("~") or any(c in line for c in "*?[]{}!\\\0")
+                or any(part in ("", ".", "..") for part in path.split("/"))):
+            raise SignatureCheckError(code, f"high-tier-paths line {line_no}: invalid path")
+        entries.append((line, _norm_nfc(path)))
+    if not entries:
+        raise SignatureCheckError(code, "high-tier-paths has no entries")
+    return tuple(entries)
+
+
+def first_path_match(entries, changed_files):
+    paths = {_norm_nfc(path) for path in changed_files}
+    directories = set()
+    for path in paths:
+        while "/" in path:
+            path = path.rsplit("/", 1)[0]
+            if path in directories:
+                break
+            directories.add(path)
+    for entry, path in entries:
+        if path in paths or (entry.endswith("/") and path in directories):
+            return entry
+    return None
+
+
 def load_signature_policy(dest_root: str) -> SignaturePolicy:
-    """加载 trusted-actors 及可选文件 trusted-signers。"""
+    """Reload the actor and signer files; snapshot the optional path list once."""
     state_dir = os.path.join(dest_root, "state")
     gate_dir = os.path.join(state_dir, "deploy-main")
     actors_file = os.path.join(gate_dir, "trusted-actors")
@@ -394,16 +437,16 @@ def load_signature_policy(dest_root: str) -> SignaturePolicy:
     trusted_actors = _parse_login_allowlist(raw_actors, "trusted-actors", actors_file, "trusted_actors_invalid")
     signers_file = os.path.join(gate_dir, "trusted-signers")
     raw_signers = _read_safe_owned_file(signers_file, "trusted-signers 签名白名单文件", exact_mode=0o600, code="trusted_signers_invalid")
+    notices = []
+    signers = None
     if raw_signers is None:
-        return SignaturePolicy(
-            trusted_actors=trusted_actors,
-            trusted_signers=None,
-            notices=("trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)",),
-        )
-    return SignaturePolicy(
-        trusted_actors=trusted_actors,
-        trusted_signers=_parse_login_allowlist(raw_signers, "trusted-signers", signers_file, "trusted_signers_invalid"),
-    )
+        notices.append("trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)")
+    else:
+        signers = _parse_login_allowlist(raw_signers, "trusted-signers", signers_file, "trusted_signers_invalid")
+    paths = _load_high_tier_paths(gate_dir)
+    if not paths:
+        notices.append("high-tier-paths absent: path tiers are off")
+    return SignaturePolicy(trusted_actors, signers, tuple(notices), paths)
 
 
 def resolve_production_gh() -> str:
@@ -597,13 +640,93 @@ def check_review_context(statuses, context, allowlist, head_sha, pr_num, *,
     return True, "", info
 
 
+def fetch_pr_changed_files(repo, pr_num, head_sha, pr, api_json):
+    endpoint = f"repos/{repo}/pulls/{pr_num}"
+    expected = pr.get("changed_files")
+
+    def incomplete(detail):
+        raise SignatureCheckError("changed_files_incomplete", f"PR #{pr_num}: {detail}")
+
+    def get(url):
+        try:
+            return api_json(url, head_sha, "changed files")
+        except SignatureCheckError as exc:
+            incomplete(exc.message)
+
+    if type(expected) is not int or not 0 <= expected <= 3000:
+        incomplete("invalid or unavailable changed_files count")
+    names, paths = set(), []
+    page, count = 1, 0
+    while True:
+        rows = get(f"{endpoint}/files?per_page=100&page={page}")
+        if not isinstance(rows, list) or len(rows) > 100:
+            incomplete(f"invalid files page {page}")
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") not in (
+                    "added", "modified", "removed", "renamed", "copied", "changed", "unchanged"):
+                incomplete("invalid file status")
+            fields = ["filename"]
+            if row["status"] == "renamed" or "previous_filename" in row:
+                fields.append("previous_filename")
+            for field in fields:
+                path = row.get(field)
+                if (not isinstance(path, str) or "\0" in path
+                        or any(part in ("", ".", "..") for part in path.split("/"))):
+                    incomplete(f"invalid {field}")
+                paths.append(path)
+            if row["filename"] in names:
+                incomplete("duplicate filename")
+            names.add(row["filename"])
+        count += len(rows)
+        if len(rows) < 100 or count > expected:
+            break
+        page += 1
+    if count != expected:
+        incomplete("file count mismatch")
+    # The files endpoint is keyed by PR number, not by commit. Bind the pages
+    # to the open PR observed before the first request.
+    current = get(endpoint)
+    if (not isinstance(current, dict) or current.get("state") != "open" or current.get("merged") is not False
+            or current.get("changed_files") != expected or not isinstance(current.get("head"), dict)
+            or current["head"].get("sha") != pr["head"]["sha"] or not isinstance(current.get("base"), dict)
+            or current["base"].get("ref") != pr["base"]["ref"] or current["base"].get("sha") != pr["base"].get("sha")):
+        incomplete("PR changed while reading files")
+    return paths
+
+
+def commit_changed_files(repo_dir, sha):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+
+    def git(*args, code="changed_files_incomplete"):
+        try:
+            return subprocess.run(["git", "-C", repo_dir, *args], env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=30, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            raise SignatureCheckError(code, f"cannot read {sha} first-parent diff ({args[0]})") from None
+
+    # Read the object itself, even when Git's shallow boundary hides its parent.
+    headers = git("cat-file", "commit", sha).partition(b"\n\n")[0]
+    parent = next((line[7:].decode("ascii") for line in headers.split(b"\n") if line.startswith(b"parent ")), None)
+    revisions = ["--root", sha]
+    if parent is not None:
+        git("cat-file", "-e", parent + "^{commit}", code="commit_parent_unavailable")
+        revisions = [parent, sha]
+    raw = git("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
+              "--ignore-submodules=none", "--no-relative", "-O" + os.devnull, "--name-only", "-z", *revisions, "--")
+    if raw and not raw.endswith(b"\0"):
+        raise SignatureCheckError("changed_files_incomplete", f"truncated diff for {sha}")
+    return [name.decode("utf-8", "surrogateescape") for name in raw.split(b"\0")[:-1]]
+
+
 def format_tier_line(tool: str, pr_num, tier: str, tier_reason: str) -> str:
     return f"{tool}: PR #{pr_num} tier={tier} reason={tier_reason}"
 
 
 def verify_head_signatures(*, repo: str, pr_num, head_sha: str, policy: SignaturePolicy,
                            base_contexts=(DEFAULT_REVIEW_CONTEXT,), caller_tier=None, caller=None,
-                           merger_login=None, statuses=None, gh_bin=None, api_json=None) -> SignatureCheckResult:
+                           merger_login=None, statuses=None, gh_bin=None, api_json=None,
+                           pr_detail=None, commit=None) -> SignatureCheckResult:
     """Shared commit signature verifier for ship, merge-pr.sh, and deploy_gate (verify/merge)."""
     if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha.strip()):
         raise SignatureCheckError("invalid_head", f"非法的头提交 SHA：{head_sha!r}", notices=policy.notices)
@@ -617,6 +740,16 @@ def verify_head_signatures(*, repo: str, pr_num, head_sha: str, policy: Signatur
         tier_reason = CALLER_TIER_REASONS.get(caller, "caller")
     else:
         tier, tier_reason = "unknown", "tier_not_known"
+
+    if policy.high_tier_paths and (pr_detail is not None or commit is not None):
+        if commit is not None:
+            paths = commit_changed_files(*commit)
+        else:
+            read = api_json or (lambda ep, sha, label: _gh_api_json_strict(gh_bin, ep, sha, label))
+            paths = fetch_pr_changed_files(repo, pr_num, head_low, pr_detail, read)
+        if tier != "high":
+            match = first_path_match(policy.high_tier_paths, paths)
+            tier, tier_reason = ("high", match) if match else ("normal", "no_path_match")
 
     def _err(code: str, msg: str):
         raise SignatureCheckError(code, msg, notices=policy.notices, tier=tier, tier_reason=tier_reason)
@@ -695,13 +828,16 @@ def _load_policy_or_fail(dest_root: str) -> SignaturePolicy:
     except SignatureCheckError as exc:
         for notice in exc.notices:
             print(f"deploy-gate: {notice}", flush=True)
-        fail(exc.message)
+        fail(f"{exc.code}: {exc.message}")
     for notice in policy.notices:
         print(f"deploy-gate: {notice}", flush=True)
+    if policy.trusted_signers is not None and DEFAULT_REVIEW_CONTEXT not in (c.casefold() for c in REVIEW_CONTEXTS):
+        fail("required_review_missing: review_contexts must contain 88/review")
     return policy
 
 
-def _verify_gate_signatures(gh_bin: str, pr_num, head_sha: str, policy: SignaturePolicy, merger_login: str) -> None:
+def _verify_gate_signatures(gh_bin: str, pr_num, head_sha: str, policy: SignaturePolicy, merger_login: str,
+                            *, pr_detail=None, commit=None) -> None:
     try:
         sig_res = verify_head_signatures(
             repo=REPO,
@@ -709,7 +845,7 @@ def _verify_gate_signatures(gh_bin: str, pr_num, head_sha: str, policy: Signatur
             head_sha=head_sha,
             policy=policy,
             base_contexts=REVIEW_CONTEXTS,
-            caller_tier=None,
+            pr_detail=pr_detail, commit=commit,
             caller="deploy-gate",
             merger_login=merger_login,
             gh_bin=gh_bin,
@@ -717,11 +853,11 @@ def _verify_gate_signatures(gh_bin: str, pr_num, head_sha: str, policy: Signatur
     except SignatureCheckError as exc:
         if exc.tier is not None:
             print(format_tier_line("deploy-gate", pr_num, exc.tier, exc.tier_reason))
-        fail(exc.message)
+        fail(f"{exc.code}: {exc.message}")
     print(format_tier_line("deploy-gate", pr_num, sig_res.tier, sig_res.tier_reason))
 
 
-def verify_commit(gh_bin: str, sha: str, policy: SignaturePolicy) -> None:
+def verify_commit(gh_bin: str, sha: str, policy: SignaturePolicy, repo_dir: str) -> None:
     pulls_ep = f"repos/{REPO}/commits/{sha}/pulls"
     pulls = gh_api_json(gh_bin, pulls_ep, sha, "PR 关联")
     if not isinstance(pulls, list):
@@ -788,7 +924,7 @@ def verify_commit(gh_bin: str, sha: str, policy: SignaturePolicy) -> None:
             last_reason = mb_info
             continue
 
-        _verify_gate_signatures(gh_bin, pr_num, head_sha, policy, mb_info)
+        _verify_gate_signatures(gh_bin, pr_num, head_sha, policy, mb_info, commit=(repo_dir, sha))
         return
 
     fail(last_reason or f"提交 {sha} 未通过 {review_label()} 审阅与身份核验")
@@ -833,7 +969,7 @@ def cmd_merge(args):
             or pr.get("merged") is not False or not isinstance(pr.get("head"), dict)
             or str(pr["head"].get("sha") or "").lower() != sha):
         fail("PR 目标、状态或 --match-head-commit 不匹配")
-    _verify_gate_signatures(gh_bin, args.pr, sha, policy, merger_info)
+    _verify_gate_signatures(gh_bin, args.pr, sha, policy, merger_info, pr_detail=pr)
     try:
         subprocess.run(
             [gh_bin, "pr", "merge", args.pr, "--squash", "--match-head-commit", sha,
@@ -871,7 +1007,7 @@ def cmd_verify(args) -> None:
 
     gh_bin = resolve_production_gh()
     for sha in commits:
-        verify_commit(gh_bin, sha, policy)
+        verify_commit(gh_bin, sha, policy, args.repo_dir)
 
     sys.exit(0)
 

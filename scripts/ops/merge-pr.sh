@@ -960,6 +960,7 @@ try:
         pr_num=pr_num,
         head_sha=head,
         policy=sig_policy,
+        pr_detail=pr,
         base_contexts=(deploy_gate.DEFAULT_REVIEW_CONTEXT,),
         caller_tier=caller_tier or None,
         caller="merge-pr",
