@@ -166,24 +166,31 @@ class GoEndToEndTests(unittest.TestCase):
             p = gs / name; p.write_text(text, encoding="utf-8"); p.chmod(0o600)
         vendor = self.cfg / "vendor.env"; vendor.write_text("", encoding="utf-8"); vendor.chmod(0o600)
         (self.cfg / "denylist.txt").write_text("", encoding="utf-8")
-        cap = self.cfg / "cap.sh"; write_exec(cap, FAKE_CAPACITY_SCRIPT)
+        cap = self.cfg / "cap.sh"
+        write_exec(cap, FAKE_CAPACITY_SCRIPT
+                   + "printf 'grok     acct-b1   7 days 85%%                 可用     -                 实测/grok\\n'\n"
+                   + "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n")
         write_exec(self.bin / "orca", _FAKE_ORCA.format(py=sys.executable, src=str(ROOT_TREE / "src"), root=str(self.root), proj=PROJ_ID, repo=REPO))
         write_exec(self.bin / "gh", _FAKE_GH.format(py=sys.executable, root=str(self.root), remote=str(self.remote), repo=REPO))
         legacy, repo_pol = policy_docs(REPO, local_only=True)
-        lane = lambda lid, ag: {"id": lid, "agent": ag, "account_lane": ag, "placement": "local", "priority": 0, "key": "direct",
-                                "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked",
-                                "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "fixture"}
-        rt = lambda rid, tt, ag, fam, mod, eff: {"id": rid, "source": f"catalog/model-info.json#{mod}/{eff}", "task_type": tt, "agent": ag, "family": fam, "group": fam, "model": mod, "effort": eff, "priority": 0}
-        routing = {"ratings": [rt("diag-o", "diagnose", "codex", "openai", "gpt-6.2-sol", "high"), rt("impl-o", "implement", "codex", "openai", "gpt-6.2-astra", "xhigh"), rt("rev-c", "review", "claude", "anthropic", "claude-fable-5-2", "high")],
-                   "groups": {"openai": ["openai"], "anthropic": ["anthropic"]}, "group_members": {"openai": ["acct-a1"], "anthropic": ["acct-d1"]}}
+        lane = lambda lid, ag, **kw: {"id": lid, "agent": ag, "account_lane": ag, "placement": "local", "priority": 0, "key": "direct",
+                                      "status": "live", "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked",
+                                      "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "fixture", **kw}
+        rt = lambda rid, tt, ag, fam, mod, eff, grp=None, pri=0: {"id": rid, "source": f"catalog/model-info.json#{mod}/{eff}", "task_type": tt, "agent": ag, "family": fam, "group": grp or fam, "model": mod, "effort": eff, "priority": pri}
+        routing = {"ratings": [rt("diag-o", "diagnose", "codex", "openai", "gpt-6.2-sol", "high"), rt("impl-o", "implement", "codex", "openai", "gpt-6.2-astra", "xhigh"),
+                               rt("rev-c", "review", "claude", "anthropic", "claude-fable-5-2", "high"),
+                               rt("rev-g", "review", "grok", "xai", "grok-4.7", "high", pri=1),
+                               rt("rev-a", "review", "agy", "google", "gemini-4-neon", "high", grp="Gemini Models", pri=2)],
+                   "groups": {"openai": ["openai"], "anthropic": ["anthropic"], "xai": ["xai"], "Gemini Models": ["google"]},
+                   "group_members": {"openai": ["acct-a1"], "anthropic": ["acct-d1"], "xai": ["acct-b1"], "Gemini Models": ["acct-g1"]}}
         write_json_docs(self.cfg, {
-            "routing.json": routing, "lanes.json": {"stages": any_stages(), "lanes": [lane("local_codex", "codex"), lane("local_claude", "claude")]},
+            "routing.json": routing, "lanes.json": {"stages": any_stages(), "lanes": [lane("local_codex", "codex"), lane("local_claude", "claude"), lane("local_grok", "grok", priority=1), lane("local_agy", "agy", orca_agent="antigravity", priority=2)]},
             "limits.json": plane_limits(), "readings-map.json": readings_without_valid(),
             "legacy-policy.json": legacy, "config.json": {"legacy_repo_policy_path": "legacy-policy.json"}, "repo-policy.json": repo_pol,
             "deploy.json": {"deploy_root": str(self.droot), "engine_repo": str(self.engine_src), "vendor_env_file": str(vendor), "capacity_script": str(cap)},
             "accept-policy.json": {"repos": {REPO: {"repo": REPO, "auto_merge": True, "verify_commands": ["python3 scripts/leak_scan.py"]}}},
             "local-exec.json": {"repos": {REPO: str(self.target)}, "repo_push_urls": {REPO: self.remote.as_uri()}, "repo_selectors": {REPO: f"id:{PROJ_ID}"},
-                                "worktree_selectors": {REPO: "new-top-level"}, "agents": {"claude": "claude", "codex": "codex"}, "entries": {"orca_cmd": "orca", "git_cmd": "git"}},
+                                "worktree_selectors": {REPO: "new-top-level"}, "agents": {"claude": "claude", "codex": "codex", "grok": "grok", "agy": "antigravity"}, "entries": {"orca_cmd": "orca", "git_cmd": "git"}},
         })
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]})
         self.env_patch = mock.patch.dict(os.environ, {
@@ -355,6 +362,18 @@ sys.exit(cli.main())
         children = json.loads((self.state / "entry" / d_m["run"] / "journal.json").read_text())["children"]
         self.assertEqual([c["child_run"] for c in children], [f"{d_m['run']}-1", f"{d_m['run']}-2"])
         for c in children: self.assertTrue({"pr", "head", "base_sha", "risk", "spec", "child_run"} <= set(c))
+
+    def test_split_risk_floor_and_model_upgrade(self):
+        for op_risk, model_risk in (("high", "small"), ("normal", "high")):
+            with self.subTest(op_risk=op_risk, model_risk=model_risk):
+                before = len(self._orca_starts())
+                self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), risk=model_risk, verify=["python3 scripts/leak_scan.py"])]})
+                rc, doc, _, err = self._go("Update alpha.", "--repo", REPO, "--risk", op_risk)
+                self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
+                journal = json.loads((self.state / "entry" / doc["run"] / "journal.json").read_text())
+                self.assertEqual(journal["children"][0]["risk"], "high")
+                self.assertEqual(json.loads(Path(journal["specs"][0]).read_text())["risk"], "high")
+                self.assertEqual(len(self._orca_starts()) - before, 5)  # 1 split + 1 writer + 3 high-risk reviews
 
 
 if __name__ == "__main__":

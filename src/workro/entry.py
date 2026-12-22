@@ -45,6 +45,8 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
         base = json.loads(pin.read_text())
     specs = deps.split(run_dir / journal["goal_file"], journal["repo"], journal["checkout"], base,
                        Path(journal["plan_dir"]), journal["risk"])
+    risks = ("small", "normal", "high")
+    floor = risks.index(journal["risk"])
     paths, deferred = [], []
     for spec in specs:
         if spec.get("depends_on") or spec.get("hard_deps"):
@@ -54,7 +56,9 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
         if dest.parent != run_dir or str(dest) in paths:
             raise ValueError("invalid spec path")
         commands = dict.fromkeys((*PINNED_VERIFY, *spec.get("verify", [])))
-        _write_json(dest, dict(spec, verify=list(commands)))
+        own = spec.get("risk")
+        risk = journal["risk"] if own is None else risks[max(floor, risks.index(own))]
+        _write_json(dest, dict(spec, risk=risk, verify=list(commands)))
         paths.append(str(dest))
     return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
                 updates=dict(base_sha=base, specs=paths, deferred=deferred))
