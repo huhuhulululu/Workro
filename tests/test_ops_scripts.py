@@ -150,6 +150,9 @@ if args[:2] == ["api", "graphql"]:
         }}
     }}))
     sys.exit(0)
+if args[:1] == ["api"] and args[1] == "user":
+    print(os.environ.get("FAKE_USER_JSON", json.dumps({{"login": "operator", "type": "User"}})))
+    sys.exit(0)
 if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42/commits":
     print(os.environ.get("FAKE_PR_COMMITS_JSON", json.dumps([{{"commit": {{"message": "feature"}}}}])))
     sys.exit(0)
@@ -162,7 +165,11 @@ if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] +
         "body": os.environ.get("FAKE_PR_BODY", "synthetic pr body"),
         "base": {{"ref": "main", "repo": {{"full_name": os.environ["WORKRO_OPS_REPO"]}}}},
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
+        "changed_files": 1,
     }}))
+    sys.exit(0)
+if args[:1] == ["api"] and args[1].startswith("repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42/files?"):
+    print(json.dumps([{{"filename": "feature.txt", "status": "added"}}]))
     sys.exit(0)
 if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
     print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
@@ -796,6 +803,9 @@ if args[:2] == ["api", "graphql"]:
         }}
     }}))
     sys.exit(0)
+if args[:1] == ["api"] and args[1] == "user":
+    print(os.environ.get("FAKE_USER_JSON", json.dumps({{"login": "operator", "type": "User"}})))
+    sys.exit(0)
 if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42/commits":
     print(os.environ.get("FAKE_PR_COMMITS_JSON", json.dumps([{{"commit": {{"message": "head1"}}}}, {{"commit": {{"message": "head2"}}}}])))
     sys.exit(0)
@@ -808,7 +818,11 @@ if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] +
         "body": os.environ.get("FAKE_PR_BODY", "synthetic pr body"),
         "base": {{"ref": "main", "repo": {{"full_name": os.environ["WORKRO_OPS_REPO"]}}}},
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
+        "changed_files": 1,
     }}))
+    sys.exit(0)
+if args[:1] == ["api"] and args[1].startswith("repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42/files?"):
+    print(json.dumps([{{"filename": "feature.txt", "status": "added"}}]))
     sys.exit(0)
 if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
     print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
@@ -1314,6 +1328,9 @@ if args[:2] == ["api", "graphql"]:
         }}
     }}))
     sys.exit(0)
+if args[:1] == ["api"] and args[1] == "user":
+    print(os.environ.get("FAKE_USER_JSON", json.dumps({{"login": "operator", "type": "User"}})))
+    sys.exit(0)
 if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/pulls/42/commits":
     print(os.environ.get("FAKE_PR_COMMITS_JSON", json.dumps([{{"commit": {{"message": "feature"}}}}])))
     sys.exit(0)
@@ -1328,7 +1345,11 @@ if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/pulls/42":
         "body": os.environ.get("FAKE_PR_BODY", "synthetic pr body"),
         "base": {{"ref": "main", "repo": {{"full_name": repo}}}},
         "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
+        "changed_files": 1,
     }}))
+    sys.exit(0)
+if args[:1] == ["api"] and args[1].startswith(f"repos/{{repo}}/pulls/42/files?"):
+    print(json.dumps([{{"filename": "feature.txt", "status": "added"}}]))
     sys.exit(0)
 if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
     print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))

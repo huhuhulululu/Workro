@@ -55,22 +55,25 @@ if [ -z "${WORKRO_OPS_ENGINE:-}" ]; then
 fi
 
 CALLER_TIER=""
+CALLER_TIER_SET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --tier)
-      if [ $# -lt 2 ] || [ -n "$CALLER_TIER" ]; then
+      if [ $# -lt 2 ] || [ "$CALLER_TIER_SET" -ne 0 ] || [ -z "$2" ]; then
         echo "merge-pr: invalid --tier argument" >&2
         exit 2
       fi
       CALLER_TIER="$2"
+      CALLER_TIER_SET=1
       shift 2
       ;;
     --tier=*)
-      if [ -n "$CALLER_TIER" ]; then
+      if [ "$CALLER_TIER_SET" -ne 0 ] || [ -z "${1#--tier=}" ]; then
         echo "merge-pr: invalid --tier argument" >&2
         exit 2
       fi
       CALLER_TIER="${1#--tier=}"
+      CALLER_TIER_SET=1
       shift
       ;;
     *)
@@ -932,22 +935,25 @@ except deploy_gate.SignatureCheckError as exc:
 for sig_notice in sig_policy.notices:
     print(f"merge-pr: {sig_notice}")
 
-merger_login = None
-merger_user = None
-if sig_policy.trusted_signers is not None:
-    try:
-        merger_user = deploy_gate._gh_api_json_strict(gh_bin, "user", head, "合并者")
-    except deploy_gate.SignatureCheckError as exc:
-        print(f"merge-pr: merger_missing: {exc.message}")
-        sys.exit(9)
-    if (
-        not isinstance(merger_user, dict)
-        or not isinstance(merger_user.get("login"), str)
-        or not merger_user["login"].strip()
-    ):
-        print("merge-pr: merger_missing: gh signed-in login missing")
-        sys.exit(9)
-    merger_login = merger_user["login"].strip()
+try:
+    merger_user = deploy_gate._gh_api_json_strict(gh_bin, "user", head, "合并者")
+except deploy_gate.SignatureCheckError as exc:
+    print(f"merge-pr: merger_missing: {exc.message}")
+    sys.exit(9)
+if (
+    not isinstance(merger_user, dict)
+    or not isinstance(merger_user.get("login"), str)
+    or not merger_user["login"].strip()
+):
+    print("merge-pr: merger_missing: gh signed-in login missing")
+    sys.exit(9)
+ok_merger, merger_info = deploy_gate.validate_actor(
+    merger_user, sig_policy.trusted_actors, "合并者", head
+)
+if not ok_merger:
+    print(f"merge-pr: merger_untrusted: {merger_info}")
+    sys.exit(9)
+merger_login = merger_user["login"].strip()
 
 try:
     sig_result = deploy_gate.verify_head_signatures(
@@ -969,14 +975,6 @@ except deploy_gate.SignatureCheckError as exc:
     print(f"merge-pr: {exc.code}: {exc.message}")
     sys.exit(9)
 print(f"merge-pr: PR {pr_num} tier={sig_result.tier} reason={sig_result.tier_reason}")
-
-if sig_policy.trusted_signers is not None:
-    ok_merger, merger_info = deploy_gate.validate_actor(
-        merger_user, sig_policy.trusted_actors, "合并者", head
-    )
-    if not ok_merger:
-        print(f"merge-pr: merger_untrusted: {merger_info}")
-        sys.exit(9)
 
 
 def _read_squash_commit():
