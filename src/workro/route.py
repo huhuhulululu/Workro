@@ -13,7 +13,7 @@ from pathlib import Path
 import stat
 from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
-                     VALID_DATA_LEVELS, _entry_explicitly_allows_egress, _is_phi_token, default_catalog_path,
+                     _entry_explicitly_allows_egress, _is_phi_token, default_catalog_path,
                      load_json_config, load_repo_policy, merge_repo_policies, policy_repo_is_phi,
                      read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog)
@@ -129,10 +129,7 @@ _UNSET = object()
 
 
 def _data_level_is_invalid(node):
-    if "data_level" not in node:
-        return False
-    val = node["data_level"]
-    return type(val) is not str or val not in VALID_DATA_LEVELS
+    return "data_level" in node and node["data_level"] is None
 
 
 def _data_level_is_phi(node, config=None):

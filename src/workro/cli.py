@@ -2210,17 +2210,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     return _route_excluded(config["reason"])
                 route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=inherited_data_level)
                 if route_input is None: return _route_excluded("invalid_node")
-                if eff_level is not None:
-                    tightened_dl = _stricter_data_level(route_input["data_level"], eff_level)
-                    if tightened_dl != route_input["data_level"]:
-                        route_input["data_level"] = tightened_dl
-                        merged_tight = _merge_stricter_node_data(_derive_node_data(route_input.get("repo"), tightened_dl, config), route_input.get("data") or {})
-                        if merged_tight is None:
-                            return _route_excluded("invalid_node")
-                        route_input["data"] = merged_tight
                 if workro_route._data_level_is_phi(route_input, config):
                     return _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
-                if model_free and route_input.get("data_level") != "normal":
+                if model_free and (route_input.get("data_level") != "normal" or eff_level != "normal"):
                     return _route_excluded("data_level_local_only")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]

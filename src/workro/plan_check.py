@@ -720,12 +720,15 @@ def _existing_run_handover_level(
     for ev in events:
         if ev.get("type") != "handover":
             continue
-        rec = cli._handover_record(ev, state_dir_path)
-        writer_node = rec.get("writer_node")
-        if ev.get("node") == target_id or (
-            not vm_accept and isinstance(writer_node, dict) and writer_node.get("id") == target_id
-        ):
-            levels.append(cli._effective_handover_data_level(rec, ev))
+        if "graph" in ev:
+            rec = cli._handover_record(ev, state_dir_path)
+            writer_node = rec.get("writer_node")
+            if ev.get("node") == target_id or (
+                not vm_accept and isinstance(writer_node, dict) and writer_node.get("id") == target_id
+            ):
+                levels.append(cli._effective_handover_data_level(rec, ev))
+        elif ev.get("node") == target_id and "data_level" in ev:
+            levels.append(ev["data_level"])
     return policy._stricter_data_level(*levels) if levels else None
 
 

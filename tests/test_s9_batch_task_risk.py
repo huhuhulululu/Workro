@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 
+from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.test_workro_run import _isolated_checkout  # noqa: E402
 from workro import orca_probe, plan_check  # noqa: E402
 
@@ -228,6 +229,7 @@ class BatchTaskRiskTests(unittest.TestCase):
             json.dumps({"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_commands": ["true"]}}}),
             encoding="utf-8",
         )
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
         self.orca_state.write_text(
             json.dumps({
                 "proj_id": PROJ_ID,
