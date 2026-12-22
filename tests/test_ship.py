@@ -263,8 +263,8 @@ class ShipTest(unittest.TestCase):
                     "state": "closed" if merged or not self.prs[pr] else "open"}
         if endpoint.startswith("commits/") and endpoint.endswith("/statuses"):
             sha = endpoint.split("/")[1]
-            if self.head_statuses is not None and sha in self.head_statuses:
-                return self.head_statuses[sha]
+            if self.head_statuses is not None:
+                return self.head_statuses.get(sha, [])
             entries = []
             if self.review is not None:
                 entries.append({"context": "88/review", "state": self.review,
