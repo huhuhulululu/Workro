@@ -930,6 +930,8 @@ try:
     sig_deploy_root = deploy_gate.resolve_deploy_root(os.environ)
     sig_policy = deploy_gate.load_signature_policy(sig_deploy_root)
 except deploy_gate.SignatureCheckError as exc:
+    for sig_notice in exc.notices:
+        print(f"merge-pr: {sig_notice}")
     print(f"merge-pr: {exc.code}: {exc.message}")
     sys.exit(9)
 for sig_notice in sig_policy.notices:
