@@ -1356,7 +1356,7 @@ def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, ex
 
 def _is_restricted(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], node_id: Optional[str] = None) -> bool:
     data, nids = (node.get("data") if isinstance(node, Mapping) else None), {x for x in (node_id, handover.get("node") if isinstance(handover, Mapping) else None) if x}
-    return ((handover is not None and handover.get("data_level") != "normal") or any(e.get("type") == "graph_accepted" and e.get("node") in nids and e.get("data_level", "normal") != "normal" for e in events) or (isinstance(node, Mapping) and node.get("data_level") not in (None, "normal")) or (isinstance(data, Mapping) and (data.get("task_local_only") is True or data.get("repo_class") not in (None, "normal") or bool(data.get("no_model_read")))))
+    return ((handover is not None and handover.get("data_level") != "normal") or any(e.get("type") == "graph_accepted" and e.get("node") in nids and "data_level" in e and e["data_level"] != "normal" for e in events) or (isinstance(node, Mapping) and "data_level" in node and node["data_level"] != "normal") or (isinstance(data, Mapping) and (data.get("task_local_only") is True or data.get("repo_class") not in (None, "normal") or bool(data.get("no_model_read")))))
 def _resolve_clock_ts(now: Optional[float] = None, clock: Optional[Callable[[], float]] = None) -> float:
     if now is not None:
         return exec_local._resolve_now(now)
@@ -2308,6 +2308,59 @@ def _ensure_vm_pinned_base(lcfg, repo_path: str, push_url: str, base_sha: str, *
         return ok(fetched) and has_commit()
 
 
+def _derived_vm_writer_data_level(
+    dispatch: exec_local.DispatchRecord,
+    handover: Optional[Mapping[str, Any]],
+    node: Optional[Mapping[str, Any]],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    config_dir: Any = None,
+    state_dir: Optional[str] = None,
+) -> Any:
+    """Derive the effective data_level for vm_free writer_task from handover/node/events and current policy."""
+    from . import cli
+
+    levels: List[str] = []
+    if isinstance(handover, Mapping):
+        if "graph" in handover:
+            try:
+                lv = cli._effective_handover_data_level(cli._handover_record(handover, state_dir), handover)
+            except (OSError, ValueError, KeyError, TypeError, cli.GraphError):
+                return None
+            if type(lv) is not str or lv not in policy.VALID_DATA_LEVELS:
+                return lv
+            levels.append(lv)
+        elif "data_level" in handover:
+            lv = handover["data_level"]
+            if type(lv) is not str or lv not in policy.VALID_DATA_LEVELS:
+                return lv
+            levels.append(lv)
+    if isinstance(node, Mapping):
+        if "data_level" in node:
+            lv = node["data_level"]
+            if type(lv) is not str or lv not in policy.VALID_DATA_LEVELS:
+                return lv
+            levels.append(lv)
+        if (nd := cli._data_restriction_level(node.get("data"))) is not None:
+            levels.append(nd)
+    nids = {x for x in (dispatch.node_id, handover.get("node") if isinstance(handover, Mapping) else None) if x}
+    for ev in events:
+        if ev.get("type") in ("handover", "graph_accepted") and ev.get("node") in nids and "data_level" in ev:
+            lv = ev["data_level"]
+            if type(lv) is not str or lv not in policy.VALID_DATA_LEVELS:
+                return lv
+            levels.append(lv)
+    merged, _, _ = policy.load_repo_policy_checked(config_dir=config_dir)
+    if merged is None:
+        return policy._stricter_data_level(*levels) if any(lv in ("local_only", "phi") for lv in levels) else None
+    pdec = policy.classify_repo_policy(dispatch.target_repo_key, merged)
+    if pdec.policy_level in policy.VALID_DATA_LEVELS:
+        levels.append(pdec.policy_level)
+    else:
+        return policy._stricter_data_level(*levels) if any(lv in ("local_only", "phi") for lv in levels) else None
+    return policy._stricter_data_level(*levels)
+
+
 def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """vm_free implement writer: the orca-remote lane steps, with a leased free VM as the worker."""
     from . import vm_writer_cmd
@@ -2348,7 +2401,13 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             suite_cmd = vm_writer_cmd.build_vm_writer_suite_cmd(verify)
         except ValueError:
             return _done(dispatch, "rejected", "invalid_verify_commands")
-        writer_task = {"type": "implement", "verify_commands": list(verify)}
+        writer_task = {
+            "type": "implement",
+            "verify_commands": list(verify),
+            "data_level": _derived_vm_writer_data_level(
+                dispatch, handover, node, events, config_dir=config_dir, state_dir=ledger.state_dir,
+            ),
+        }
         suitability = vm_adapter.check_vm_suitability(writer_task)
         if not suitability.suitable:
             return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
