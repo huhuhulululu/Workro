@@ -457,6 +457,7 @@ def resolve_node_effective_data_level(
         if policy_err == workro_policy.POLICY_MISSING_REASON:
             if is_driver_node:
                 return None, policy_err, None
+            policy_level = "local_only"
         else:
             return None, policy_err or workro_policy.POLICY_UNREADABLE_REASON, None
     else:
@@ -464,16 +465,17 @@ def resolve_node_effective_data_level(
         if pdec.reason == workro_policy.POLICY_REPO_MISSING_REASON:
             if is_driver_node:
                 return None, pdec.reason, merged_policy
+            policy_level = "local_only"
         elif pdec.reason == workro_policy.DATA_LEVEL_NO_MODEL_REASON:
             return workro_policy.NO_MODEL_LEVEL, pdec.reason, merged_policy
         elif not pdec.ok:
             return None, pdec.reason or workro_policy.POLICY_UNREADABLE_REASON, merged_policy
         else:
             policy_level = pdec.policy_level
-    candidates = [lv for lv in (own_level, inherited_data_level, node_data_level, node_explicit, policy_level) if lv is not None]
+    candidates = [own_level, *(lv for lv in (inherited_data_level, node_data_level, node_explicit, policy_level) if lv is not None)]
     if isinstance(binding, dict) and "data_level" in binding:
         candidates.append(binding["data_level"])
-    effective = _stricter_data_level(*candidates) if candidates else "local_only"
+    effective = _stricter_data_level(*candidates)
     if effective == workro_policy.NO_MODEL_LEVEL:
         return effective, workro_policy.DATA_LEVEL_NO_MODEL_REASON, merged_policy
     return effective, None, merged_policy

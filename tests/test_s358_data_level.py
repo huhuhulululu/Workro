@@ -423,6 +423,22 @@ class S358DataLevelTests(_S358Harness):
         rc_s2, out_s2, _ = self._run_workro(["route", "st-2"], state_dir=sd_st2)
         self.assertEqual((rc_s2, out_s2["reason"]), (1, "repo_policy_digest_invalid"))
 
+        # Standalone node with a recorded remote route refuses dispatch when policy or entry is missing.
+        remote_route = {
+            "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+            "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
+        }
+        for label, mutate in (("missing", make_missing), ("missing_entry", make_missing_entry)):
+            with self.subTest(standalone_remote_dispatch=label):
+                write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+                sd_sr = self.tmp / f"state-m2-sr-{label}"
+                spec_sr = self._seed_claimed_node(f"sr-{label}", approval="operator:manual", recorded_route=remote_route, state_dir=sd_sr)
+                mutate()
+                self._clear_logs()
+                rc_sr, out_sr, _ = self._run_workro(["dispatch", f"sr-{label}", "--spec-file", str(spec_sr)], state_dir=sd_sr)
+                self.assertEqual((rc_sr, out_sr["dispatched"], out_sr["reason"]), (1, False, "data_level_local_only"))
+                self.assertEqual(self._launches(), 0)
+
     def test_m3_recorded_local_route_then_policy_phi_stops_resume_and_direct_dispatch(self) -> None:
         local_route = {
             "placement": "local", "lane": "local-codex", "agent": "codex",
@@ -793,12 +809,30 @@ class S358DataLevelTests(_S358Harness):
         self.assertIn("data_level", captured[0])
         self.assertEqual(captured[0]["data_level"], "normal")
 
-        # Derived level follows tightened policy as well.
-        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "normal"})
-        self.assertEqual(
-            remote_dispatch._derived_vm_writer_data_level(rec, ho, nd, [], config_dir=self.cfg_dir, state_dir=str(sd)),
-            "local_only",
-        )
+        # Derived level follows tightened policy inside _execute_vm_free_writer as well.
+        from workro import vm_writer_cmd
+        orig_suite = vm_writer_cmd.build_vm_writer_suite_cmd
+
+        def flip_to_local_only(cmds):
+            write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "normal"})
+            return orig_suite(cmds)
+
+        captured_tight: list[dict] = []
+        orig_suitability = vm_adapter.check_vm_suitability
+
+        def spy_real_suitability(task, **kw):
+            captured_tight.append(dict(task))
+            return orig_suitability(task, **kw)
+
+        with patch.object(vm_writer_cmd, "build_vm_writer_suite_cmd", side_effect=flip_to_local_only), \
+             patch.object(vm_adapter, "check_vm_suitability", side_effect=spy_real_suitability):
+            res_tight = remote_dispatch._execute_vm_free_writer(
+                rec, placement=remote_dispatch.VM_FREE_PLACEMENT, ledger=hist,
+                handover=ho, node=nd, config_dir=self.cfg_dir,
+            )
+        self.assertEqual(res_tight.reason, "vm_unsuitable_data_level")
+        self.assertEqual(len(captured_tight), 1)
+        self.assertEqual(captured_tight[0]["data_level"], "local_only")
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "phi"})
         self.assertEqual(
             remote_dispatch._derived_vm_writer_data_level(rec, ho, nd, [], config_dir=self.cfg_dir, state_dir=str(sd)),
