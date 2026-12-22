@@ -26,6 +26,36 @@ from workro.ledger import Ledger
 from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST, REMOTE_LOAD_HOST
 
 
+def write_synthetic_repo_policy(
+    config_dir: Path | str,
+    repo: str,
+    *,
+    entry: dict | None = None,
+    legacy_entry: dict | None = None,
+    extra_repos: dict | None = None,
+    legacy_name: str = "legacy-policy.json",
+) -> dict:
+    """Write a synthetic merged-valid repo-policy.json + legacy policy for tests."""
+    from workro import policy as workro_policy
+
+    cfg = Path(config_dir)
+    cfg.mkdir(parents=True, exist_ok=True)
+    main_entry = {"local_only": False, "repo_class": "normal"} if entry is None else dict(entry)
+    leg_entry = dict(main_entry) if legacy_entry is None else dict(legacy_entry)
+    repos = {repo: main_entry}
+    leg_repos = {repo: leg_entry}
+    if extra_repos:
+        for name, val in extra_repos.items():
+            repos[name] = dict(val)
+            leg_repos[name] = dict(val)
+    legacy_doc = {"repos": leg_repos}
+    repo_doc = {"version": 1, "repos": repos, "legacy_policy_path": legacy_name}
+    repo_doc["sha256"] = workro_policy.policy_digest(repo_doc)
+    (cfg / legacy_name).write_text(json.dumps(legacy_doc), encoding="utf-8")
+    (cfg / "repo-policy.json").write_text(json.dumps(repo_doc), encoding="utf-8")
+    return workro_policy.merge_repo_policies(repo_doc, legacy_doc)
+
+
 class CliFlowMixin:
     """Reusable synthetic repo + operator config + CLI runner fixture."""
 

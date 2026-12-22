@@ -12,9 +12,10 @@ import os
 from pathlib import Path
 import stat
 from .model_lineage import infer_family_from_model
-from .policy import (ConfigFileError, default_catalog_path, load_json_config, load_repo_policy, merge_repo_policies,
+from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_LEVEL_REASON,
+                     default_catalog_path, load_json_config, load_repo_policy, merge_repo_policies,
                      read_config_object, read_optional_config_object, resolve_config_dir,
-                     validate_routing_catalog, _entry_explicitly_allows_egress)
+                     validate_routing_catalog, _entry_explicitly_allows_egress, _entry_is_phi)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
 from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_placement_exec_hosts,
@@ -123,8 +124,40 @@ def remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type):
     threshold = thresholds["review" if node_type == "review" else "writer"]
     return (load is None or load >= threshold), None
 
+def _policy_repo_is_phi(repo, repo_policy, legacy_policy=None):
+    name = _norm_str(repo)
+    if name is None:
+        return False
+    for tbl in (repo_policy, legacy_policy):
+        if not isinstance(tbl, Mapping):
+            continue
+        repos = tbl.get("repos")
+        if isinstance(repos, Mapping) and _entry_is_phi(repos.get(name)):
+            return True
+        embedded = tbl.get("legacy_policy")
+        if isinstance(embedded, Mapping):
+            emb_repos = embedded.get("repos")
+            if isinstance(emb_repos, Mapping) and _entry_is_phi(emb_repos.get(name)):
+                return True
+    return False
+
+def _data_level_is_invalid(node):
+    return "data_level" in node and node["data_level"] is None
+
+def _data_level_is_phi(node, config=None):
+    if node.get("data_level") == "phi":
+        return True
+    raw_data = node.get("data")
+    if isinstance(raw_data, Mapping) and raw_data.get("repo_class") == "phi":
+        return True
+    if isinstance(config, Mapping):
+        return _policy_repo_is_phi(node.get("repo"), config.get("repo_policy"), config.get("legacy_repo_policy"))
+    return False
+
 def _data_level_requires_local_only(node):
-    return node.get("data_level", "normal") != "normal"
+    if "data_level" not in node:
+        return False
+    return node["data_level"] != "normal"
 
 def _apply_local_only_node_data(node):
     node = dict(node)
@@ -1669,7 +1702,7 @@ def parse_node_egress(node, lanes):
         value = node.get(field)
         if value is not None and value != "" and _norm_str(value) != repo:
             return None
-    if node.get("data_level") not in (None, "normal"):
+    if "data_level" in node and node["data_level"] != "normal":
         return None
     if "host_verify" in (node.get("work_kinds") or ()):
         return None
@@ -1988,6 +2021,10 @@ def _repo_egress(repo, config_dir):
 def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placement_constraint=None, data_level=None):
     """Read-only startup check of lanes, rated catalog models, live status, and repo policy."""
     cfg_dir = Path(config_dir)
+    if data_level == "phi":
+        return DATA_LEVEL_NO_MODEL_REASON
+    if repo is not None and _policy_repo_is_phi(repo, load_repo_policy(config_dir=cfg_dir)):
+        return DATA_LEVEL_NO_MODEL_REASON
     try:
         lanes_doc = read_config_object(cfg_dir / "lanes.json")
     except ConfigFileError as exc:
@@ -2007,7 +2044,7 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             res_err, matched = _resolve_run_constraint_lanes(parsed, lanes_doc.get("lanes"))
             if res_err is not None:
                 return f"{res_err} ({placement_constraint})"
-            if data_level in ("local_only", "phi") and not any(lane.get("placement") == "local" for lane in matched):
+            if data_level == "local_only" and not any(lane.get("placement") == "local" for lane in matched):
                 cands = ", ".join(f"{lane['id']}: data_level_local_only" for lane in matched)
                 return f"data_level_local_only ({cands})"
             now_dt = datetime.now(timezone.utc)
@@ -2197,6 +2234,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     raw_data = node.get("data")
     if raw_data is not None and not isinstance(raw_data, dict):
         return stop("invalid_node")
+    if _data_level_is_invalid(node):
+        return stop(INVALID_DATA_LEVEL_REASON)
+    if _data_level_is_phi(node, config if isinstance(config, Mapping) else None):
+        return stop(DATA_LEVEL_NO_MODEL_REASON)
     data_level_local_only = _data_level_requires_local_only(node)
     if data_level_local_only:
         node = _apply_local_only_node_data(node)

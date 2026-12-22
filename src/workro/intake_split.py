@@ -138,20 +138,44 @@ def _finding_kind(message: str, exc: BaseException) -> str:
     return "plan_check"
 
 
-def _apply_repo_policy(plan: Dict[str, Any], repo: str) -> None:
+def _derive_split_data_level(repo: str) -> str:
+    """Derive split's effective data level from operator repo policy before routing or decompose."""
+    decision = policy.resolve_run_data_level(repo)
+    if not decision.allow_model or decision.data_level not in ("normal", "local_only"):
+        raise SplitRefused(decision.reason or policy.POLICY_UNREADABLE_REASON, decision.message or "repo policy refused split")
+    return decision.data_level
+
+
+def _require_live_local_lane_for_split(repo: str) -> None:
+    """Refuse a local_only split before routing when lanes.json is configured without any live local lane."""
+    lanes_path = policy.resolve_config_dir() / "lanes.json"
+    if not os.path.lexists(lanes_path):
+        return
+    try:
+        lanes_doc = policy.read_config_object(lanes_path)
+    except policy.ConfigFileError as exc:
+        raise SplitRefused("invalid_lanes_config", f"lanes config unreadable: {exc}") from exc
+    lanes = lanes_doc.get("lanes")
+    if not isinstance(lanes, list):
+        raise SplitRefused("invalid_lanes_config", "lanes config missing lanes list")
+    has_live_local = any(
+        isinstance(lane, dict)
+        and lane.get("placement") == "local"
+        and lane.get("status") == "live"
+        and not lane.get("paused")
+        for lane in lanes
+    )
+    if not has_live_local:
+        raise SplitRefused("data_level_local_only", f"repo {repo!r} is local_only and has no live local lane")
+
+
+def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[str] = None) -> None:
     """Resolve task fields from the same merged policy used for routing."""
-    merged = policy.load_repo_policy()
-    effective = route.parse_repo_policy(merged)
-    if effective is not None and dict(effective.repos).get(repo) is False:
-        data_level, placement = "normal", None
-    else:
-        # Routing keeps unknown repositories and invalid policy local as well.
-        data_level, placement = "local_only", "host:local"
-        if effective is not None:
-            entry = merged["repos"].get(repo, {})
-            legacy_entry = merged["legacy_policy"].get("repos", {}).get(repo, {})
-            if any(item.get("repo_class") == "phi" for item in (entry, legacy_entry)):
-                data_level = "phi"
+    if data_level is None:
+        data_level = _derive_split_data_level(repo)
+    elif data_level == policy.NO_MODEL_LEVEL:
+        raise SplitRefused(policy.DATA_LEVEL_NO_MODEL_REASON, f"data_level 'phi' forbids all model calls for repo {repo!r}")
+    placement = None if data_level == "normal" else "host:local"
 
     _, required_placement = route.parse_run_placement_constraint(placement)
     for task in plan["tasks"]:
@@ -242,10 +266,14 @@ def split_goal(
         raise SplitRefused("invalid_arguments", f"goal file is empty: {goal_path}")
 
     node = decompose_node(repo_id if repo_id is not None else repo_path, risk=risk)
+    data_level = _derive_split_data_level(node["repo"])
+    if data_level == "local_only":
+        _require_live_local_lane_for_split(node["repo"])
+    node["data_level"] = data_level
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
     plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
-    _apply_repo_policy(plan, node["repo"])
+    _apply_repo_policy(plan, node["repo"], data_level=data_level)
     _check_plan(plan, repo_path)
     _check_scope(plan, repo_path, base_sha)
     try:

@@ -77,17 +77,17 @@ class VmFreeAcceptRouteTests(unittest.TestCase):
                 self.assertFalse({"account", "model", "family", "effort"}.intersection(res))
 
         # Restricted / local_only / unlisted repos still get zero starts on vm_free vm_accept.
-        for label, blocked_node in (
-            ("policy_local_only", make_node(node_id="vm-res", task_type="vm_accept", repo="org-a/repo-restricted")),
-            ("unlisted_repo", make_node(node_id="vm-unl", task_type="vm_accept", repo="org-a/repo-unlisted")),
-            ("data_level_local_only", make_node(node_id="vm-dl", task_type="vm_accept", repo="org-a/repo-open", data_level="local_only")),
-            ("data_level_phi", make_node(node_id="vm-phi", task_type="vm_accept", repo="org-a/repo-open", data_level="phi")),
+        for label, blocked_node, expected_reason in (
+            ("policy_local_only", make_node(node_id="vm-res", task_type="vm_accept", repo="org-a/repo-restricted"), "data_level_local_only"),
+            ("unlisted_repo", make_node(node_id="vm-unl", task_type="vm_accept", repo="org-a/repo-unlisted"), "data_level_local_only"),
+            ("data_level_local_only", make_node(node_id="vm-dl", task_type="vm_accept", repo="org-a/repo-open", data_level="local_only"), "data_level_local_only"),
+            ("data_level_phi", make_node(node_id="vm-phi", task_type="vm_accept", repo="org-a/repo-open", data_level="phi"), "data_level_phi_no_model"),
         ):
             with self.subTest(blocked_case=label):
                 res = route(blocked_node, config, {}, ROUTE_NOW, placement_constraint="vm_free")
                 self.assertIsNone(res["placement"], res)
                 self.assertIsNone(res["lane_id"], res)
-                self.assertEqual(res["reason"], "data_level_local_only", res)
+                self.assertEqual(res["reason"], expected_reason, res)
 
     def test_vm_accept_routes_to_vm_pro_vm_lane(self) -> None:
         lane = _vm_lane("vm_pro")

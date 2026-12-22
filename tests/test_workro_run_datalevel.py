@@ -18,6 +18,7 @@ SRC_DIR = REPO_ROOT / "src"
 FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 
 from tests._helpers_cli_run import SSH_STUB  # noqa: E402
+from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
 from tests.test_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, ledger, orca_probe, policy  # noqa: E402
@@ -319,6 +320,7 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
             json.dumps({"repos": {REPO_KEY: {"repo": REPO_KEY, "verify_commands": ["true"]}}}),
             encoding="utf-8",
         )
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
         self.orca_state.write_text(
             json.dumps({
                 "proj_id": PROJ_ID,
@@ -398,16 +400,25 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
             "task_file": "task.txt", "allowed_files": ["c.txt"], "verify": ["true"],
             "title": "task fallback",
         })
-        proc = self._run_specs([s1, s2, s3], data_level="normal", run_id="dl")
+        proc = self._run_specs([s1, s3], data_level="normal", run_id="dl")
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
 
-        for idx, expected in ((1, "local_only"), (2, "phi"), (3, "normal")):
+        for idx, expected in ((1, "local_only"), (2, "normal")):
             impl_ho = self._read_handover(f"dl-{idx}-impl")
             rev_ho = self._read_handover(f"dl-{idx}-rev")
             self.assertEqual(impl_ho["kind"], "implement")
             self.assertEqual(rev_ho["kind"], "review")
             self.assertEqual(impl_ho["data_level"], expected, f"dl-{idx}-impl")
             self.assertEqual(rev_ho["data_level"], expected, f"dl-{idx}-rev")
+
+        # phi spec stops with the no-model reason and zero route/dispatch/orca calls.
+        self.workro_log.unlink(missing_ok=True)
+        self.orca_log.unlink(missing_ok=True)
+        proc_phi = self._run_specs([s2], data_level="normal", run_id="dlphi")
+        self.assertNotEqual(proc_phi.returncode, 0)
+        self.assertIn("data_level_phi_no_model", proc_phi.stderr)
+        self.assertFalse(self.workro_log.exists())
+        self.assertFalse(self.orca_log.exists())
 
     def test_spec_normal_overrides_local_only_cli_default(self) -> None:
         s1 = self._write_spec("s1.json", {
