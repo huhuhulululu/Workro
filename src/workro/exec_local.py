@@ -259,6 +259,8 @@ def _execute_local_locked(
                     if recheck_rules_err is not None or verified_audit_digest is None:
                         return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
                     dispatch = replace(dispatch, rules_digest=verified_audit_digest)
+                    if pre_submit_check is not None and (check_err := pre_submit_check()) is not None:
+                        return bsub(check_err)
                     before_load = load_telemetry.sample_local_load()
                     rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
                         repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,

@@ -1427,6 +1427,107 @@ class S358DataLevelTests(_S358Harness):
         ]
         self.assertEqual(remote_rev_submits, [], f"unexpected remote submit: {remote_rev_submits}")
 
+    def test_m17_local_audit_rechecks_after_host_reservation_lock_wait(self) -> None:
+        """G2: policy flips to phi while host_reservations.reserve waits for its lock; script path refuses and cleans up."""
+        audit_log = self._setup_local_audit_lane()
+        sd = self.tmp / "state-m17"
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+        self._seed_completed_remote_writer("m17-w", sd=sd, run_id="m17", commit_tag="m17 remote writer")
+        audit_route = {
+            "placement": "local", "lane": "local_audit", "agent": "claude",
+            "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
+        }
+        writer_meta = {"id": "m17-w", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "m17-w"}
+        spec_rev = self._seed_claimed_node(
+            "m17-rev", kind="review", data_level="normal", approval=None,
+            recorded_route=audit_route, writer_node=writer_meta,
+            review_role="blind_primary", state_dir=sd,
+        )
+        self._clear_logs()
+        audit_log.unlink(missing_ok=True)
+
+        entered_reserve = threading.Event()
+        lock_held = threading.Event()
+        waiting_in_reserve = threading.Event()
+        observed_lock_wait = threading.Event()
+        created_scratches: list[str] = []
+        result_box: dict = {}
+
+        real_reserve = host_reservations.reserve
+        real_flock = host_reservations.fcntl.flock
+        real_materialize = exec_local._materialize_review_scratch
+
+        def observing_reserve(*args, **kwargs):
+            entered_reserve.set()
+            if not lock_held.wait(timeout=10.0):
+                raise AssertionError("timed out waiting for test thread to lock host_reservations")
+            waiting_in_reserve.set()
+            try:
+                return real_reserve(*args, **kwargs)
+            finally:
+                waiting_in_reserve.clear()
+
+        def observing_flock(fd, op):
+            try:
+                return real_flock(fd, op)
+            except BlockingIOError:
+                if waiting_in_reserve.is_set():
+                    observed_lock_wait.set()
+                raise
+
+        def observing_materialize(*args, **kwargs):
+            scratch_root, cwd, err = real_materialize(*args, **kwargs)
+            if scratch_root is not None:
+                created_scratches.append(scratch_root)
+            return scratch_root, cwd, err
+
+        def worker() -> None:
+            buf = io.StringIO()
+            err_buf = io.StringIO()
+            with patch.dict(os.environ, self._env(), clear=True), \
+                 patch.object(host_reservations, "reserve", side_effect=observing_reserve), \
+                 patch.object(host_reservations.fcntl, "flock", side_effect=observing_flock), \
+                 patch.object(exec_local, "_materialize_review_scratch", side_effect=observing_materialize), \
+                 patch.object(sys, "stdout", buf), \
+                 patch.object(sys, "stderr", err_buf):
+                rc = cli.main(["--state-dir", str(sd), "dispatch", "m17-rev", "--spec-file", str(spec_rev)])
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+            result_box["rc"] = rc
+            result_box["out"] = json.loads(lines[-1]) if lines else {}
+            result_box["stderr"] = err_buf.getvalue()
+
+        lock_path = self.cfg_dir / host_reservations.LOCK_FILENAME
+        lock_fd = None
+        t = threading.Thread(target=worker)
+        t.start()
+        try:
+            self.assertTrue(entered_reserve.wait(timeout=10.0), "dispatch did not reach host_reservations.reserve")
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_held.set()
+            self.assertTrue(observed_lock_wait.wait(timeout=10.0), "host_reservations.reserve did not wait on host lock")
+            write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "phi"})
+        finally:
+            lock_held.set()
+            if lock_fd is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+        t.join(timeout=15.0)
+        self.assertFalse(t.is_alive(), "dispatch thread hung after lock release")
+
+        rc, out = result_box["rc"], result_box["out"]
+        self.assertEqual((rc, out.get("dispatched"), out.get("reason")), (1, False, "data_level_phi_no_model"), out)
+        self.assertFalse(audit_log.exists(), "fake audit launcher must not run when policy flipped to phi")
+        self.assertEqual(
+            [ev for ev in self._events(sd) if ev.get("type") == "submit" and ev.get("node") == "m17-rev"],
+            [],
+            f"unexpected submit event: {self._events(sd)}",
+        )
+        self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
+        self.assertEqual(len(created_scratches), 1, "expected temporary scratch checkout to be materialized before pre_submit_check")
+        self.assertFalse(Path(created_scratches[0]).exists(), f"temporary checkout was not removed: {created_scratches[0]}")
+
 
 if __name__ == "__main__":
     unittest.main()
