@@ -259,7 +259,7 @@ class ShipMainMoved(unittest.TestCase):
         self.outcomes = ["failure"]
         self.cli.refuse("gate_failed")
         self.cli.task.update(risk="normal", verdicts=self.cli.task["verdicts"][:1])
-        self.cli.blind = "failure"
+        self.cli.blind = None
 
     def test_red_gate_retry_preserves_bound_risk_and_coverage(self):
         self.downgrade_after_red_gate()
