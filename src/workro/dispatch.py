@@ -664,6 +664,11 @@ def worker_done_from_inbox(doc: Mapping[str, Any], dispatch_id: str, limit: int)
     raise ValueError(f"worker_done for {dispatch_id} not found{suffix}")
 
 
+class _PostSeatRefused(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
 def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
     return 1, {"dispatched": False, "dispatch_outcome": "refused", "reason": reason, **extra}
 
@@ -1320,6 +1325,32 @@ def dispatch_node(
         ), allowed_models_by_agent=allowed_models)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
+    tightest_data_level: List[Optional[str]] = [None]
+
+    def _check_dispatch_data_level(cur: Mapping[str, Any]) -> Optional[str]:
+        from . import cli
+
+        try:
+            cur_record = handover_record_loader(cur["handover"], ledger.state_dir)
+        except (OSError, ValueError, KeyError, TypeError, _scheduler.GraphError):
+            return "malformed_handover_record"
+        eff_level, dl_err, _ = cli.resolve_node_effective_data_level(
+            cur["node"], cur_record, cur["handover"], None, cur["events"],
+            ledger.state_dir, cur["scheduler"].nodes,
+        )
+        if eff_level is not None:
+            tightest_data_level[0] = (
+                eff_level if tightest_data_level[0] is None
+                else policy._stricter_data_level(tightest_data_level[0], eff_level)
+            )
+        if dl_err is not None:
+            return dl_err
+        if tightest_data_level[0] == policy.NO_MODEL_LEVEL:
+            return policy.DATA_LEVEL_NO_MODEL_REASON
+        if tightest_data_level[0] == "local_only" and target_placement != "local":
+            return "data_level_local_only"
+        return None
+
     def _recheck_under_lock() -> Optional[str]:
         _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err: return config_err
@@ -1330,6 +1361,7 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
+        if dl_recheck_err := _check_dispatch_data_level(cur): return dl_recheck_err
         if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return "workro_inflight_cap"
         return None
 
@@ -1372,6 +1404,8 @@ def dispatch_node(
             if _dispatch_seat(locks, ledger, key, placement=target_placement, lane=exec_lane,
                               kind=kind, driver_slot=driver_slot):
                 extra["slot_holder"] = "dispatch"
+            if check_err := _recheck_under_lock():
+                raise _PostSeatRefused(check_err)
 
         cursor_config = None
         if target_placement == cursor_cloud.PLACEMENT:
@@ -1385,6 +1419,8 @@ def dispatch_node(
                 result = exec_local.execute_local(
                     validated, launch_slot=launch_slot if driver_slot is None else None, **exec_kwargs,
                 )
+        except _PostSeatRefused as exc:
+            return _refuse_dispatch(exc.reason)
         except (slots.SlotError, host_reservations.HostReservationError) as exc:
             return _refuse_dispatch_seat(exc)
         if claude_cloud_review:
@@ -1770,6 +1806,13 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     index, _, spec = spec_entry
     rid = f"{batch}-{index}"
     exec_local._validate_identifier(rid, "run_id")
+    cli_dl = getattr(a, "data_level", "normal")
+    has_spec_dl = "data_level" in spec
+    spec_dl = spec.get("data_level")
+    if cli_dl not in policy.VALID_DATA_LEVELS or (has_spec_dl and spec_dl not in policy.VALID_DATA_LEVELS):
+        raise ValueError(f"{rid}: vm_accept requires normal data_level")
+    if (policy._stricter_data_level(cli_dl, spec_dl) if has_spec_dl else cli_dl) != "normal":
+        raise ValueError(f"{rid}: vm_accept requires normal data_level")
     events = history.read_events()
     if "sha" in spec:
         sha = vm_adapter.vm_accept_sha(spec["sha"])

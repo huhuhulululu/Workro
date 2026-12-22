@@ -361,11 +361,16 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             with self.subTest(data_level=level, lanes="mixed"):
                 nid = self._prepare_review_handover(f"dl-mixed-{level}", data_level=level)
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True))
-                self.assertEqual((code, rows[0]["decision"]["placement"], rows[0]["decision"]["lane_id"]), (0, "local", "grok-local"))
+                if level == "phi":
+                    self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_phi_no_model"))
+                    self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
+                else:
+                    self.assertEqual((code, rows[0]["decision"]["placement"], rows[0]["decision"]["lane_id"]), (0, "local", "grok-local"))
             with self.subTest(data_level=level, lanes="remote_only"):
                 nid = self._prepare_review_handover(f"dl-rem-{level}", data_level=level)
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, remote_only=True))
-                self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_local_only"))
+                expected_reason = "data_level_phi_no_model" if level == "phi" else "data_level_local_only"
+                self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, expected_reason))
                 self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
 
         for bad_event_level in ("phi", None):
@@ -375,7 +380,8 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                     lambda ev, lvl=bad_event_level: ev.update(data_level=lvl) if ev.get("node") == nid else None
                 )
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, remote_only=True))
-                self.assertEqual((code, rows[0]["reason"]), (1, "data_level_local_only"))
+                expected_conflict_reason = "data_level_phi_no_model" if bad_event_level == "phi" else "data_level_local_only"
+                self.assertEqual((code, rows[0]["reason"]), (1, expected_conflict_reason))
 
     def test_cli_route_uses_estimate_and_owned_files_for_writer_tier(self) -> None:
         base = _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True)
@@ -411,13 +417,18 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                     f"split-dl-mix-{level}", [self._sample_split_impl(f"impl-mix-{level}", data=permissive)], data_level=level
                 )
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, with_implement=True))
-                self.assertEqual((code, rows[0]["decision"]["placement"], rows[0]["decision"]["lane_id"]), (0, "local", "grok-local"))
+                if level == "phi":
+                    self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_phi_no_model"))
+                    self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
+                else:
+                    self.assertEqual((code, rows[0]["decision"]["placement"], rows[0]["decision"]["lane_id"]), (0, "local", "grok-local"))
             with self.subTest(data_level=level, lanes="remote_only"):
                 nid = self._prepare_split_handover(
                     f"split-dl-rem-{level}", [self._sample_split_impl(f"impl-rem-{level}", data=permissive)], data_level=level
                 )
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True))
-                self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_local_only"))
+                expected_reason = "data_level_phi_no_model" if level == "phi" else "data_level_local_only"
+                self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, expected_reason))
                 self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
 
     def test_cli_route_local_only_repo_stays_local_only(self) -> None:
@@ -464,7 +475,10 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                     if custom_policy is not None:
                         base["config"]["repo_policy"] = custom_policy
                     code, rows, _ = self._route_with_base(nid, base)
-                    if remote_only:
+                    if label == "policy_repo_class_phi":
+                        self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_phi_no_model"))
+                        self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
+                    elif remote_only:
                         self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "no_legal_candidate"))
                         self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
                     else:
@@ -534,9 +548,12 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             with self.subTest(case=label):
                 nid = self._prepare_split_handover(f"split-{label}", [self._sample_split_impl(data=node_data)])
                 code, rows, _ = self._route_with_base(nid, _r2_base(allow_vm_enough=True, remote_only=True, with_implement=True))
-                self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "no_legal_candidate"))
-                self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
-                self.assertIn({"cand": "codex-cloud/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
+                if label == "repo_class_phi":
+                    self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_phi_no_model"))
+                else:
+                    self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "no_legal_candidate"))
+                    self.assertIn({"cand": "codex-vm/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
+                    self.assertIn({"cand": "codex-cloud/gpt-5.4", "reason": "local_only"}, rows[0]["excluded"])
 
         for label, dl, repo_name in (
             ("empty_data_phi", "phi", "example/repo"),
@@ -801,7 +818,10 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                     accepted = next(ev for ev in Ledger(self.state).read_events() if ev.get("type") == "graph_accepted" and ev.get("node") == rev_id)
                     self.assertEqual(accepted.get("data_level"), writer_level)
                     code, rows, _ = self._route_with_base(rev_id, _r2_base(allow_vm_enough=True, remote_only=remote_only))
-                    if remote_only:
+                    if writer_level == "phi":
+                        self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_phi_no_model"))
+                        self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
+                    elif remote_only:
                         self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "data_level_local_only"))
                         self.assertFalse(any(ev.get("type") == "route" for ev in Ledger(self.state).read_events()))
                     else:
@@ -830,7 +850,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
                 },
             )
             code, rows, _ = self._route_with_base("rev-split-phi", _r2_base(allow_vm_enough=True, remote_only=True))
-            self.assertEqual((code, rows[0]["reason"]), (1, "data_level_local_only"))
+            self.assertEqual((code, rows[0]["reason"]), (1, "data_level_phi_no_model"))
 
         with self.subTest(case="writer_repo_mismatch"):
             nid = self._prepare_review_handover("rev-repo-mismatch", repo="example/repo", writer_repo="phi-repo-a", writer_data_level="normal")
@@ -851,7 +871,7 @@ class CliRouteEgressTests(CliFlowMixin, unittest.TestCase):
             ncode, nrows, _ = self.invoke("next")
             self.assertEqual((ncode, nrows[0]["node"]), (0, "rev-sib-norm"))
             code, rows, _ = self._route_with_base("rev-sib-norm", _r2_base(allow_vm_enough=True, remote_only=True))
-            self.assertEqual((code, rows[0]["reason"]), (1, "data_level_local_only"))
+            self.assertEqual((code, rows[0]["reason"]), (1, "data_level_phi_no_model"))
 
     def test_cli_route_review_missing_writer_handover_stays_local_only(self) -> None:
         for remote_only in (False, True):

@@ -219,9 +219,11 @@ class CommittedRoutingScenarios(unittest.TestCase):
         result = route(node, config, snapshot, NOW, inflight_by_lane={"agy-local": 1})
         self.assertEqual(result["lane_id"], "agy-remote")
         self._assert_codex_remote_excluded(result)
-        for restricted in (_make_node(stage="verify"), _make_node(stage="build", data_level="phi"),
-                           _make_node(stage="build", data_level="local_only")):
+        for restricted in (_make_node(stage="verify"), _make_node(stage="build", data_level="local_only")):
             self.assertEqual(route(restricted, config, snapshot, NOW)["lane_id"], "agy-local")
+        phi_res = route(_make_node(stage="build", data_level="phi"), config, snapshot, NOW)
+        self.assertIsNone(phi_res["placement"])
+        self.assertEqual(phi_res["reason"], "data_level_phi_no_model")
 
     def test_plane_caps_fail_closed_at_config_load_route_and_dispatch(self):
         limits = self.docs["limits"]
@@ -502,10 +504,13 @@ class PlacementAndDataLevelScenarios(unittest.TestCase):
             route(_make_node(data_level="normal"), config, snapshot, NOW, inflight_by_lane={"lane-local": 1})["placement"],
             "remote-x",
         )
-        for level in ("phi", "restricted"):
+        for level in ("local_only", "restricted"):
             with self.subTest(data_level=level):
                 res = route(_make_node(data_level=level), config, snapshot, NOW)
                 self.assertEqual((res["placement"], res["lane_id"]), ("local", "lane-local"))
+        res_phi = route(_make_node(data_level="phi"), config, snapshot, NOW)
+        self.assertIsNone(res_phi["placement"])
+        self.assertEqual(res_phi["reason"], "data_level_phi_no_model")
 
     def test_unlisted_and_unnormalized_repo_identifiers_stay_local(self):
         """Unlisted repo, newline-tainted repo, or mismatched remote_repo never egress."""

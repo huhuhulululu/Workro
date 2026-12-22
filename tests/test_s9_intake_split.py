@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.cli_harness import write_synthetic_repo_policy
 from tests.replay_helpers import load_replay_fixture
 from workro import cli, host_reservations, intake_split, plan_check, policy, route
 
@@ -101,6 +102,12 @@ class IntakeSplitTests(unittest.TestCase):
         self.out = self.root / "out"
         self.config_dir = self.root / "config"
         self.config_dir.mkdir()
+        write_synthetic_repo_policy(
+            self.config_dir,
+            "example/repo",
+            entry={"local_only": False, "repo_class": "normal"},
+            extra_repos={str(self.repo): {"local_only": True, "repo_class": "normal"}},
+        )
         patcher = mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir), "WORKRO_STATE_DIR": str(self.root / "state")})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -188,12 +195,24 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     def test_replayed_plan_uses_legacy_policy_restriction(self) -> None:
-        self._write_repo_policy({"local_only": False}, legacy_entry={"local_only": True, "repo_class": "phi"})
+        self._write_repo_policy({"local_only": False}, legacy_entry={"local_only": True})
         code, _, err = self._replay_policy_plan(placement_constraint="local_only")
         self.assertEqual(code, 0, err)
         spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
-        self.assertEqual(spec["data_level"], "phi")
+        self.assertEqual(spec["data_level"], "local_only")
         self.assertEqual(spec["placement_constraint"], "host:local")
+
+        # Legacy repo_class=phi now yields the no-model stop before routing or reply.
+        self.out = self.root / "out-phi"
+        self.routed.clear()
+        self.calls.clear()
+        self._write_repo_policy({"local_only": False}, legacy_entry={"local_only": True, "repo_class": "phi"})
+        code_phi, out_phi, err_phi = self._replay_policy_plan()
+        self.assertEqual(code_phi, 1, err_phi)
+        self.assertEqual(json.loads(out_phi.strip().splitlines()[-1])["kind"], "data_level_phi_no_model")
+        self.assertEqual(self.routed, [])
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.out.exists())
 
     def test_s1_two_disjoint_tasks_emit_two_checked_specs(self) -> None:
         plan = {"tasks": [

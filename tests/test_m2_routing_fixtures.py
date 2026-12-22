@@ -314,7 +314,8 @@ class RestrictedRepoZeroStartsFixtureTests(_IsolatedM2FixtureMixin, unittest.Tes
                     res = route(impl_node, config, snapshot, ROUTE_NOW, placement_constraint=target_placement)
                     self.assertIsNone(res["placement"], res)
                     self.assertIsNone(res["lane_id"], res)
-                    self.assertIn(res["reason"], ("no_legal_candidate", "data_level_local_only"))
+                    expected = ("data_level_phi_no_model",) if label == "data_level_phi" else ("no_legal_candidate", "data_level_local_only")
+                    self.assertIn(res["reason"], expected)
 
         for label, vm_node in (
             ("policy_local_only", _make_node(node_id="vm-1", task_type="vm_accept", repo="org-a/repo-restricted")),
@@ -326,7 +327,7 @@ class RestrictedRepoZeroStartsFixtureTests(_IsolatedM2FixtureMixin, unittest.Tes
                 res = route(vm_node, config, snapshot, ROUTE_NOW, placement_constraint="vm_pro")
                 self.assertIsNone(res["placement"], res)
                 self.assertIsNone(res["lane_id"], res)
-                self.assertEqual(res["reason"], "data_level_local_only")
+                self.assertEqual(res["reason"], "data_level_phi_no_model" if label == "data_level_phi" else "data_level_local_only")
 
         # Preflight also blocks restricted repos pinned to cloud or VM.
         self._update_config("lanes.json", stages=[{"name": "work", "placement_constraint": "any"}], lanes=lanes)
@@ -571,7 +572,7 @@ class RestrictedRepoZeroStartsFixtureTests(_IsolatedM2FixtureMixin, unittest.Tes
                 res = route(vm_node, config, snapshot, ROUTE_NOW, placement_constraint="vm_free")
                 self.assertIsNone(res["placement"], res)
                 self.assertIsNone(res["lane_id"], res)
-                self.assertEqual(res["reason"], "data_level_local_only", res)
+                self.assertEqual(res["reason"], "data_level_phi_no_model" if label == "data_level_phi" else "data_level_local_only", res)
 
         for label, impl_node in (
             ("policy_local_only", _make_node(node_id="implf-1", repo="org-a/repo-restricted")),
@@ -583,7 +584,8 @@ class RestrictedRepoZeroStartsFixtureTests(_IsolatedM2FixtureMixin, unittest.Tes
                 res = route(impl_node, config, snapshot, ROUTE_NOW, placement_constraint="vm_free")
                 self.assertIsNone(res["placement"], res)
                 self.assertIsNone(res["lane_id"], res)
-                self.assertIn(res["reason"], ("no_legal_candidate", "data_level_local_only"), res)
+                expected = ("data_level_phi_no_model",) if label == "data_level_phi" else ("no_legal_candidate", "data_level_local_only")
+                self.assertIn(res["reason"], expected, res)
 
         # Preflight also blocks restricted repo pinned to vm_free.
         self._update_config("lanes.json", stages=[{"name": "work", "placement_constraint": "any"}], lanes=[vm_free_lane, grok_free_lane])
