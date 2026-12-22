@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Workro deploy gate. Verify first-parent PRs and the latest trusted review status.
+"""Workro deploy gate and shared commit signature verifier.
 
 Required review contexts default to 88/review and can be overridden by repeated
 --review-context=CTX arguments (from WORKRO_CONFIG_DIR/deploy.json "review_contexts").
-With several contexts, one satisfied context (latest status success, created by a
-trusted non-bot User) is enough.
+All required contexts must pass (AND): for each required context, the latest status
+on that exact head must be success and its creator an allowed non-bot User.
+High-tier PRs also require both 88/review and 88/blind; any 88/blind status present
+on the head must be valid at any tier.
 """
 
 import argparse
+from dataclasses import dataclass
 import errno
 import json
 import os
@@ -22,9 +25,13 @@ sys.dont_write_bytecode = True
 REPO = None
 BASE_BRANCH = "main"
 DEFAULT_REVIEW_CONTEXT = "88/review"
+BLIND_REVIEW_CONTEXT = "88/blind"
 REVIEW_CONTEXTS = (DEFAULT_REVIEW_CONTEXT,)
 MAX_REVIEW_CONTEXTS = 16
 MAX_REVIEW_CONTEXT_LEN = 255
+DEPLOY_ROOT_ENV = "WORKRO_DEPLOY_ROOT"
+MAX_FILES_API_PAGES = 50
+MAX_STATUSES_API_PAGES = 20
 PRODUCTION_GH_PATHS = (
     "/opt/homebrew/bin/gh",
     "/usr/local/bin/gh",
@@ -102,19 +109,131 @@ def git_first_parent_commits(repo_dir: str, base_sha: str, target_sha: str) -> l
     return commits
 
 
-def check_dir_no_symlink(path: str, label: str) -> bool:
-    """检查目录是否真实存在且非符号链接；不存在返回 False，类型异常直接拒绝。"""
+class SignatureCheckError(Exception):
+    """Structured refusal raised by the shared signature verifier and policy loaders."""
+
+    def __init__(self, code: str, message: str, *, notices=(), tier=None, tier_reason=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.notices = tuple(notices)
+        self.tier = tier
+        self.tier_reason = tier_reason
+
+
+@dataclass(frozen=True)
+class SignaturePolicy:
+    trusted_actors: frozenset
+    trusted_signers: object  # frozenset or None
+    high_tier_paths: object  # tuple of (segs_tuple, dir_only, raw_pattern) or None
+    notices: tuple
+
+
+@dataclass(frozen=True)
+class SignatureCheckResult:
+    tier: str
+    tier_reason: str
+    checked_contexts: tuple
+    notices: tuple
+
+
+def _check_dir_no_symlink(path: str, label: str, code: str = "policy_invalid") -> bool:
+    """检查目录是否真实存在且非符号链接；不存在返回 False，类型异常抛出 SignatureCheckError。"""
     try:
         st = os.lstat(path)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return False
-        fail(f"无法检查 {label}（{path}）：{sanitize_err(str(exc))}")
+        raise SignatureCheckError(code, f"无法检查 {label}（{path}）：{sanitize_err(str(exc))}") from None
     if stat.S_ISLNK(st.st_mode):
-        fail(f"{label} 不得为符号链接：{path}")
+        raise SignatureCheckError(code, f"{label} 不得为符号链接：{path}")
     if not stat.S_ISDIR(st.st_mode):
-        fail(f"{label} 不是目录：{path}")
+        raise SignatureCheckError(code, f"{label} 不是目录：{path}")
     return True
+
+
+def check_dir_no_symlink(path: str, label: str) -> bool:
+    """检查目录是否真实存在且非符号链接；不存在返回 False，类型异常直接拒绝。"""
+    try:
+        return _check_dir_no_symlink(path, label)
+    except SignatureCheckError as exc:
+        fail(exc.message)
+        return False
+
+
+def _read_safe_owned_file(
+    path: str,
+    label: str,
+    max_bytes: int = 65536,
+    require_private: bool = False,
+    exact_mode: int = None,
+    code: str = "policy_invalid",
+):
+    """安全读取属主普通文件（拒 symlink、拒非普通文件、校验属主与权限）。缺失返回 None。"""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None
+        raise SignatureCheckError(code, f"无法检查 {label}（{path}）：{sanitize_err(str(exc))}") from None
+
+    if stat.S_ISLNK(st.st_mode):
+        raise SignatureCheckError(code, f"{label} 不得为符号链接：{path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise SignatureCheckError(code, f"{label} 不是普通文件：{path}")
+    if require_private or exact_mode is not None:
+        if st.st_uid != os.getuid():
+            raise SignatureCheckError(code, f"{label} 属主不匹配当前用户：{path}")
+    if exact_mode is not None:
+        actual_mode = stat.S_IMODE(st.st_mode)
+        if actual_mode != exact_mode:
+            raise SignatureCheckError(
+                code, f"{label} 权限必须为 {exact_mode:04o}（当前 {actual_mode:04o}）：{path}"
+            )
+    elif require_private:
+        if (st.st_mode & 0o022) != 0:
+            raise SignatureCheckError(code, f"{label} 权限过宽（组或他人可写）：{path}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise SignatureCheckError(code, f"{label} 类型异常（非普通文件）：{path}")
+        if require_private or exact_mode is not None:
+            if fst.st_uid != os.getuid():
+                raise SignatureCheckError(code, f"{label} 属主不匹配当前用户：{path}")
+        if exact_mode is not None:
+            f_mode = stat.S_IMODE(fst.st_mode)
+            if f_mode != exact_mode:
+                raise SignatureCheckError(
+                    code, f"{label} 权限必须为 {exact_mode:04o}（当前 {f_mode:04o}）：{path}"
+                )
+        elif require_private:
+            if (fst.st_mode & 0o022) != 0:
+                raise SignatureCheckError(code, f"{label} 权限过宽（组或他人可写）：{path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    except SignatureCheckError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise SignatureCheckError(code, f"读取 {label} 失败（{path}）：{sanitize_err(str(exc))}") from None
+
+    if len(data) > max_bytes:
+        raise SignatureCheckError(code, f"{label} 超出大小上限（{max_bytes} 字节）：{path}")
+    return data
 
 
 def read_safe_owned_file(
@@ -126,58 +245,153 @@ def read_safe_owned_file(
 ):
     """安全读取属主普通文件（拒 symlink、拒非普通文件、校验属主与权限）。缺失返回 None。"""
     try:
-        st = os.lstat(path)
+        return _read_safe_owned_file(
+            path,
+            label,
+            max_bytes=max_bytes,
+            require_private=require_private,
+            exact_mode=exact_mode,
+        )
+    except SignatureCheckError as exc:
+        fail(exc.message)
+        return None
+
+
+def _read_regular_small(path: str, label: str, code: str, max_bytes: int = 65536):
+    """Read a small regular file without following a final symlink. Missing returns None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return None
-        fail(f"无法检查 {label}（{path}）：{sanitize_err(str(exc))}")
-
-    if stat.S_ISLNK(st.st_mode):
-        fail(f"{label} 不得为符号链接：{path}")
-    if not stat.S_ISREG(st.st_mode):
-        fail(f"{label} 不是普通文件：{path}")
-    if require_private or exact_mode is not None:
-        if st.st_uid != os.getuid():
-            fail(f"{label} 属主不匹配当前用户：{path}")
-    if exact_mode is not None:
-        actual_mode = stat.S_IMODE(st.st_mode)
-        if actual_mode != exact_mode:
-            fail(f"{label} 权限必须为 {exact_mode:04o}（当前 {actual_mode:04o}）：{path}")
-    elif require_private:
-        if (st.st_mode & 0o022) != 0:
-            fail(f"{label} 权限过宽（组或他人可写）：{path}")
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = -1
+        raise SignatureCheckError(code, f"{label} unreadable ({sanitize_err(str(exc))})") from None
     try:
-        fd = os.open(path, flags)
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            fail(f"{label} 类型异常（非普通文件）：{path}")
-        if require_private or exact_mode is not None:
-            if fst.st_uid != os.getuid():
-                fail(f"{label} 属主不匹配当前用户：{path}")
-        if exact_mode is not None:
-            f_mode = stat.S_IMODE(fst.st_mode)
-            if f_mode != exact_mode:
-                fail(f"{label} 权限必须为 {exact_mode:04o}（当前 {f_mode:04o}）：{path}")
-        elif require_private:
-            if (fst.st_mode & 0o022) != 0:
-                fail(f"{label} 权限过宽（组或他人可写）：{path}")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            data = fh.read(max_bytes + 1)
-    except (OSError, UnicodeDecodeError) as exc:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        fail(f"读取 {label} 失败（{path}）：{sanitize_err(str(exc))}")
-
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SignatureCheckError(code, f"{label} is not a regular file")
+        data = os.read(fd, max_bytes + 1)
+    finally:
+        os.close(fd)
     if len(data) > max_bytes:
-        fail(f"{label} 超出大小上限（{max_bytes} 字节）：{path}")
-    return data
+        raise SignatureCheckError(code, f"{label} exceeds {max_bytes} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SignatureCheckError(code, f"{label} is not UTF-8") from None
+
+
+def _validated_deploy_root(value, *, strip: bool = True) -> str:
+    if not isinstance(value, str):
+        raise SignatureCheckError(
+            "deploy_config_invalid",
+            "deploy_root 必须是字符串；请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root",
+        )
+    raw = value.strip() if strip else value
+    if not os.path.isabs(raw) or "\0" in raw:
+        raise SignatureCheckError(
+            "deploy_config_invalid",
+            "deploy_root 必须是绝对路径；请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root",
+        )
+    try:
+        mode = os.stat(raw).st_mode
+    except OSError as exc:
+        raise SignatureCheckError(
+            "deploy_root_unavailable",
+            f"部署根目录无法访问（{exc.strerror}）；请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root",
+        ) from None
+    if (
+        not stat.S_ISDIR(mode)
+        or not (mode & 0o444)
+        or not (mode & 0o111)
+        or not os.access(raw, os.R_OK | os.X_OK)
+    ):
+        raise SignatureCheckError(
+            "deploy_root_unavailable",
+            "部署根目录必须是可读取、可进入的目录；请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root",
+        )
+    return os.path.realpath(raw)
+
+
+def _marker_deploy_root(home: str):
+    marker = os.path.join(home, ".local", "state", "workro", "deploy-root")
+    code = "deploy_root_unset"
+    detail = "部署标记无效或缺少 last-deployed；请设置 WORKRO_DEPLOY_ROOT 或 deploy.json 中的 deploy_root"
+    try:
+        mode = os.lstat(marker).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise SignatureCheckError(code, detail) from None
+    if not stat.S_ISREG(mode) or not (mode & 0o444):
+        raise SignatureCheckError(code, detail)
+    try:
+        text = _read_regular_small(marker, "deploy-root", code)
+        raw = (text or "")[:-1] if (text or "").endswith("\n") else (text or "")
+        if not os.path.isabs(raw) or any(c in raw for c in "\0\n\r"):
+            raise SignatureCheckError(code, detail)
+        pointer = os.path.join(raw, "state", "deploy-main", "last-deployed")
+        pmode = os.lstat(pointer).st_mode
+        if not stat.S_ISREG(pmode) or not (pmode & 0o444):
+            raise SignatureCheckError(code, detail)
+        fd = os.open(pointer, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.read(fd, 1)
+        finally:
+            os.close(fd)
+    except (SignatureCheckError, OSError, ValueError):
+        raise SignatureCheckError(code, detail) from None
+    return _validated_deploy_root(raw, strip=False)
+
+
+def _expand_home(raw: str, home) -> str:
+    if raw == "~" and isinstance(home, str) and home:
+        return home
+    if raw.startswith("~/") and isinstance(home, str) and home:
+        return os.path.join(home, raw[2:])
+    return os.path.expanduser(raw)
+
+
+def resolve_deploy_root(environ=None) -> str:
+    """Resolve deploy root the same way engine_pin does; refuse with a named reason if unset."""
+    env = os.environ if environ is None else environ
+    if DEPLOY_ROOT_ENV in env:
+        return _validated_deploy_root(env[DEPLOY_ROOT_ENV])
+
+    home = env.get("HOME")
+    raw_cfg = env.get("WORKRO_CONFIG_DIR")
+    config_dir = None
+    if isinstance(raw_cfg, str) and raw_cfg.strip():
+        config_dir = os.path.abspath(_expand_home(raw_cfg.strip(), home))
+    elif isinstance(home, str) and home and os.path.isabs(home):
+        config_dir = os.path.join(home, ".config", "workro")
+
+    if config_dir is not None:
+        cfg_path = os.path.join(config_dir, "deploy.json")
+        text = _read_regular_small(cfg_path, "deploy.json", "deploy_config_invalid")
+        if text is not None:
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                raise SignatureCheckError(
+                    "deploy_config_invalid",
+                    "deploy.json 不是合法 JSON；请修正 deploy.json 或设置 WORKRO_DEPLOY_ROOT",
+                ) from None
+            if not isinstance(doc, dict):
+                raise SignatureCheckError(
+                    "deploy_config_invalid",
+                    "deploy.json 必须是 JSON 对象；请修正 deploy.json 或设置 WORKRO_DEPLOY_ROOT",
+                )
+            if "deploy_root" in doc:
+                return _validated_deploy_root(doc["deploy_root"])
+
+    if isinstance(home, str) and home and os.path.isabs(home):
+        root = _marker_deploy_root(home)
+        if root is not None:
+            return root
+
+    raise SignatureCheckError(
+        "deploy_root_unset",
+        "无法解析部署根目录；请设置 WORKRO_DEPLOY_ROOT 或 WORKRO_CONFIG_DIR/deploy.json 中的 deploy_root",
+    )
 
 
 def resolve_cursor(dest_root: str):
@@ -211,37 +425,282 @@ def read_last_deployed(dest_root: str):
     return raw.lower()
 
 
-def read_trusted_actors(dest_root: str) -> frozenset:
-    """读取信任白名单：仅允许经 DEST_ROOT/state/deploy-main/trusted-actors 配置。"""
-    state_dir = os.path.join(dest_root, "state")
-    gate_dir = os.path.join(state_dir, "deploy-main")
-    allow_file = os.path.join(gate_dir, "trusted-actors")
-
-    if not check_dir_no_symlink(state_dir, "部署状态目录 state"):
-        fail("缺少 trusted-actors 白名单")
-    if not check_dir_no_symlink(gate_dir, "部署门禁状态目录 deploy-main"):
-        fail("缺少 trusted-actors 白名单")
-
-    raw = read_safe_owned_file(
-        allow_file, "trusted-actors 白名单文件", max_bytes=65536, exact_mode=0o600
-    )
-    if raw is None:
-        fail("缺少 trusted-actors 白名单")
-
+def _parse_login_allowlist(raw: str, name: str, path: str, code: str) -> frozenset:
     actors = set()
     for lineno, line in enumerate(raw.splitlines(), 1):
         entry = line.strip()
         if not entry or entry.startswith("#"):
             continue
         if entry.lower().endswith("[bot]"):
-            fail(f"trusted-actors 第 {lineno} 行禁止配置 [bot] 账户（{entry}）：{allow_file}")
+            raise SignatureCheckError(
+                code, f"{name} 第 {lineno} 行禁止配置 [bot] 账户（{entry}）：{path}"
+            )
         if not LOGIN_RE.match(entry):
-            fail(f"trusted-actors 第 {lineno} 行包含非法 GitHub 登录名（{entry}）：{allow_file}")
+            raise SignatureCheckError(
+                code, f"{name} 第 {lineno} 行包含非法 GitHub 登录名（{entry}）：{path}"
+            )
         actors.add(entry.lower())
-
     if not actors:
-        fail(f"trusted-actors 白名单文件无有效账户条目：{allow_file}")
+        raise SignatureCheckError(code, f"{name} 白名单文件无有效账户条目：{path}")
     return frozenset(actors)
+
+
+def _validate_glob_segment(seg: str) -> bool:
+    if not seg or seg in (".", ".."):
+        return False
+    if "**" in seg and seg != "**":
+        return False
+    i = 0
+    n = len(seg)
+    while i < n:
+        if seg[i] == "[":
+            j = i + 1
+            if j < n and seg[j] in ("!", "^"):
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            while j < n and seg[j] != "]":
+                j += 1
+            if j >= n:
+                return False
+            body_start = i + 1 + (1 if (i + 1 < n and seg[i + 1] in ("!", "^")) else 0)
+            if j == body_start:
+                return False
+            i = j + 1
+        else:
+            i += 1
+    return True
+
+
+def _parse_high_tier_paths(raw: str, path: str) -> tuple:
+    patterns = []
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in entry) or "\\" in entry:
+            raise SignatureCheckError(
+                "high_tier_paths_invalid",
+                f"high-tier-paths 第 {lineno} 行包含非法字符（{entry!r}）：{path}",
+            )
+        if entry.startswith("/"):
+            raise SignatureCheckError(
+                "high_tier_paths_invalid",
+                f"high-tier-paths 第 {lineno} 行不得以 / 开头（{entry}）：{path}",
+            )
+        dir_only = entry.endswith("/")
+        trimmed = entry[:-1] if dir_only else entry
+        if not trimmed or trimmed.endswith("/"):
+            raise SignatureCheckError(
+                "high_tier_paths_invalid",
+                f"high-tier-paths 第 {lineno} 行路径模式非法（{entry}）：{path}",
+            )
+        segs = tuple(trimmed.split("/"))
+        if not all(_validate_glob_segment(seg) for seg in segs):
+            raise SignatureCheckError(
+                "high_tier_paths_invalid",
+                f"high-tier-paths 第 {lineno} 行路径模式非法（{entry}）：{path}",
+            )
+        patterns.append((segs, dir_only, entry))
+    if not patterns:
+        raise SignatureCheckError(
+            "high_tier_paths_invalid",
+            f"high-tier-paths 文件无有效路径模式：{path}",
+        )
+    return tuple(patterns)
+
+
+def _segment_matches_glob(literal_seg: str, pattern_seg: str) -> bool:
+    n_l, n_p = len(literal_seg), len(pattern_seg)
+    memo = {}
+
+    def dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == n_l and j == n_p:
+            res = True
+        elif j < n_p and pattern_seg[j] == "*":
+            res = dp(i, j + 1) or (i < n_l and dp(i + 1, j))
+        elif i < n_l and j < n_p and pattern_seg[j] == "?":
+            res = dp(i + 1, j + 1)
+        elif i < n_l and j < n_p and pattern_seg[j] == "[":
+            k = j + 1
+            neg = False
+            if k < n_p and pattern_seg[k] in ("!", "^"):
+                neg = True
+                k += 1
+            if k < n_p and pattern_seg[k] == "]":
+                k += 1
+            while k < n_p and pattern_seg[k] != "]":
+                k += 1
+            if k >= n_p:
+                res = literal_seg[i] == "[" and dp(i + 1, j + 1)
+            else:
+                body = pattern_seg[j + 1 + (1 if neg else 0) : k]
+                chars = set()
+                idx = 0
+                while idx < len(body):
+                    if idx + 2 < len(body) and body[idx + 1] == "-":
+                        lo, hi = ord(body[idx]), ord(body[idx + 2])
+                        if lo <= hi:
+                            for code_pt in range(lo, hi + 1):
+                                chars.add(chr(code_pt))
+                        idx += 3
+                    else:
+                        chars.add(body[idx])
+                        idx += 1
+                matched = (literal_seg[i] not in chars) if neg else (literal_seg[i] in chars)
+                res = matched and dp(i + 1, k + 1)
+        elif i < n_l and j < n_p:
+            res = literal_seg[i] == pattern_seg[j] and dp(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return dp(0, 0)
+
+
+def _match_segments(lit_segs: tuple, pat_segs: tuple) -> bool:
+    n1, n2 = len(lit_segs), len(pat_segs)
+    memo = {}
+
+    def dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == n1 and j == n2:
+            res = True
+        elif j < n2 and pat_segs[j] == "**":
+            res = dp(i, j + 1) or (i < n1 and dp(i + 1, j))
+        elif i < n1 and j < n2:
+            res = _segment_matches_glob(lit_segs[i], pat_segs[j]) and dp(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return dp(0, 0)
+
+
+def _path_matches_entry(rel_path: str, pat_segs: tuple, dir_only: bool) -> bool:
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/"):
+        return False
+    lit_segs = tuple(rel_path.split("/"))
+    if any(not seg for seg in lit_segs):
+        return False
+    if dir_only:
+        return _match_segments(lit_segs, pat_segs + ("*", "**"))
+    has_meta = any(any(ch in seg for ch in ("*", "?", "[")) for seg in pat_segs)
+    if not has_meta:
+        return lit_segs == pat_segs or (
+            len(lit_segs) > len(pat_segs) and lit_segs[: len(pat_segs)] == pat_segs
+        )
+    if pat_segs[-1] == "**" and len(pat_segs) > 1:
+        return _match_segments(lit_segs, pat_segs[:-1] + ("*", "**"))
+    return _match_segments(lit_segs, pat_segs)
+
+
+def match_high_tier_path(changed_files, high_tier_paths):
+    """Return the first changed file path matching high_tier_paths, or None."""
+    if not high_tier_paths:
+        return None
+    for rel_path in changed_files:
+        for pat_segs, dir_only, _raw in high_tier_paths:
+            if _path_matches_entry(rel_path, pat_segs, dir_only):
+                return rel_path
+    return None
+
+
+def load_signature_policy(dest_root: str) -> SignaturePolicy:
+    """加载 trusted-actors 及两个可选文件 trusted-signers、high-tier-paths。"""
+    state_dir = os.path.join(dest_root, "state")
+    gate_dir = os.path.join(state_dir, "deploy-main")
+    actors_file = os.path.join(gate_dir, "trusted-actors")
+    signers_file = os.path.join(gate_dir, "trusted-signers")
+    paths_file = os.path.join(gate_dir, "high-tier-paths")
+
+    if not _check_dir_no_symlink(state_dir, "部署状态目录 state", code="trusted_actors_invalid"):
+        raise SignatureCheckError("trusted_actors_invalid", "缺少 trusted-actors 白名单")
+    if not _check_dir_no_symlink(gate_dir, "部署门禁状态目录 deploy-main", code="trusted_actors_invalid"):
+        raise SignatureCheckError("trusted_actors_invalid", "缺少 trusted-actors 白名单")
+
+    raw_actors = _read_safe_owned_file(
+        actors_file,
+        "trusted-actors 白名单文件",
+        max_bytes=65536,
+        exact_mode=0o600,
+        code="trusted_actors_invalid",
+    )
+    if raw_actors is None:
+        raise SignatureCheckError("trusted_actors_invalid", "缺少 trusted-actors 白名单")
+    trusted_actors = _parse_login_allowlist(
+        raw_actors, "trusted-actors", actors_file, "trusted_actors_invalid"
+    )
+
+    notices = []
+    raw_signers = _read_safe_owned_file(
+        signers_file,
+        "trusted-signers 签名白名单文件",
+        max_bytes=65536,
+        exact_mode=0o600,
+        code="trusted_signers_invalid",
+    )
+    if raw_signers is None:
+        trusted_signers = None
+        notices.append(
+            "trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)"
+        )
+    else:
+        trusted_signers = _parse_login_allowlist(
+            raw_signers, "trusted-signers", signers_file, "trusted_signers_invalid"
+        )
+
+    raw_paths = _read_safe_owned_file(
+        paths_file,
+        "high-tier-paths 高风险路径文件",
+        max_bytes=65536,
+        exact_mode=0o600,
+        code="high_tier_paths_invalid",
+    )
+    if raw_paths is None:
+        high_tier_paths = None
+        notices.append("high-tier-paths absent: path-based high-tier rule off")
+    else:
+        high_tier_paths = _parse_high_tier_paths(raw_paths, paths_file)
+
+    return SignaturePolicy(
+        trusted_actors=trusted_actors,
+        trusted_signers=trusted_signers,
+        high_tier_paths=high_tier_paths,
+        notices=tuple(notices),
+    )
+
+
+def read_trusted_actors(dest_root: str) -> frozenset:
+    """读取信任白名单：仅允许经 DEST_ROOT/state/deploy-main/trusted-actors 配置。"""
+    try:
+        state_dir = os.path.join(dest_root, "state")
+        gate_dir = os.path.join(state_dir, "deploy-main")
+        allow_file = os.path.join(gate_dir, "trusted-actors")
+        if not _check_dir_no_symlink(state_dir, "部署状态目录 state", code="trusted_actors_invalid"):
+            raise SignatureCheckError("trusted_actors_invalid", "缺少 trusted-actors 白名单")
+        if not _check_dir_no_symlink(gate_dir, "部署门禁状态目录 deploy-main", code="trusted_actors_invalid"):
+            raise SignatureCheckError("trusted_actors_invalid", "缺少 trusted-actors 白名单")
+        raw = _read_safe_owned_file(
+            allow_file,
+            "trusted-actors 白名单文件",
+            max_bytes=65536,
+            exact_mode=0o600,
+            code="trusted_actors_invalid",
+        )
+        if raw is None:
+            raise SignatureCheckError("trusted_actors_invalid", "缺少 trusted-actors 白名单")
+        return _parse_login_allowlist(raw, "trusted-actors", allow_file, "trusted_actors_invalid")
+    except SignatureCheckError as exc:
+        fail(exc.message)
+        return frozenset()
 
 
 def resolve_production_gh() -> str:
@@ -255,7 +714,7 @@ def resolve_production_gh() -> str:
     return ""
 
 
-def gh_api_json(gh_bin: str, endpoint: str, context_sha: str, label: str):
+def _gh_api_json_strict(gh_bin: str, endpoint: str, context_sha: str, label: str):
     try:
         cp = subprocess.run(
             [gh_bin, "api", endpoint, "--hostname", "github.com"],
@@ -266,21 +725,46 @@ def gh_api_json(gh_bin: str, endpoint: str, context_sha: str, label: str):
             timeout=GH_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        fail(f"提交 {context_sha} 的 {label} 查询超时（gh api {endpoint}）")
+        raise SignatureCheckError(
+            "api_failed", f"提交 {context_sha} 的 {label} 查询超时（gh api {endpoint}）"
+        ) from None
     except OSError as exc:
-        fail(f"提交 {context_sha} 无法执行 gh（{label}）：{sanitize_err(str(exc))}")
+        raise SignatureCheckError(
+            "api_failed", f"提交 {context_sha} 无法执行 gh（{label}）：{sanitize_err(str(exc))}"
+        ) from None
 
     if cp.returncode != 0:
         err_msg = sanitize_err(cp.stderr or cp.stdout)
         low = err_msg.lower()
         if "rate limit" in low or "http 429" in low or "secondary rate" in low:
-            fail(f"提交 {context_sha} 的 {label} 遇 GitHub API 限流：{err_msg}")
-        fail(f"提交 {context_sha} 的 {label} 查询失败（gh api rc={cp.returncode}）：{err_msg or '未知错误'}")
+            raise SignatureCheckError(
+                "api_failed", f"提交 {context_sha} 的 {label} 遇 GitHub API 限流：{err_msg}"
+            )
+        raise SignatureCheckError(
+            "api_failed",
+            f"提交 {context_sha} 的 {label} 查询失败（gh api rc={cp.returncode}）：{err_msg or '未知错误'}",
+        )
 
     try:
         return json.loads(cp.stdout)
     except ValueError as exc:
-        fail(f"提交 {context_sha} 的 {label} 返回非法 JSON：{sanitize_err(str(exc))}")
+        raise SignatureCheckError(
+            "api_failed", f"提交 {context_sha} 的 {label} 返回非法 JSON：{sanitize_err(str(exc))}"
+        ) from None
+
+
+def gh_api_json(gh_bin: str, endpoint: str, context_sha: str, label: str):
+    try:
+        return _gh_api_json_strict(gh_bin, endpoint, context_sha, label)
+    except SignatureCheckError as exc:
+        fail(exc.message)
+        return None
+
+
+def _call_api_json(gh_bin, endpoint: str, context_sha: str, label: str, api_json=None):
+    if api_json is not None:
+        return api_json(endpoint, context_sha, label)
+    return _gh_api_json_strict(gh_bin, endpoint, context_sha, label)
 
 
 def validate_actor(actor, allowlist: frozenset, role_label: str, sha: str):
@@ -322,7 +806,383 @@ def valid_pr_base(pr_obj: dict) -> bool:
     return True
 
 
-def verify_commit(gh_bin: str, sha: str, allowlist: frozenset) -> None:
+def fetch_head_statuses(gh_bin, repo: str, head_sha: str, pr_num, api_json=None) -> list:
+    statuses = []
+    page = 1
+    while True:
+        ep = (
+            f"repos/{repo}/commits/{head_sha}/statuses?per_page=100"
+            if page == 1
+            else f"repos/{repo}/commits/{head_sha}/statuses?per_page=100&page={page}"
+        )
+        try:
+            data = _call_api_json(
+                gh_bin,
+                ep,
+                head_sha,
+                f"PR #{pr_num} 头提交 {head_sha} statuses",
+                api_json=api_json,
+            )
+        except SignatureCheckError as exc:
+            raise SignatureCheckError("statuses_unverified", exc.message) from None
+        if not isinstance(data, list):
+            raise SignatureCheckError(
+                "statuses_unverified",
+                f"PR #{pr_num} head {head_sha} 的 statuses 接口未返回 JSON 数组",
+            )
+        statuses.extend(data)
+        if len(data) < 100:
+            break
+        page += 1
+        if page > MAX_STATUSES_API_PAGES:
+            raise SignatureCheckError(
+                "statuses_unverified",
+                f"PR #{pr_num} head {head_sha} 的 statuses 超过分页上限",
+            )
+    return statuses
+
+
+def fetch_pr_changed_files(gh_bin, repo: str, pr_num, head_sha: str, pr_detail: dict, api_json=None) -> list:
+    """Read every page of the GitHub PR files API and verify count matches pr_detail['changed_files']."""
+    if not isinstance(pr_detail, dict):
+        raise SignatureCheckError(
+            "changed_files_incomplete", f"PR #{pr_num} 缺少详情，无法核对 changed_files"
+        )
+    expected = pr_detail.get("changed_files")
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"PR #{pr_num} 缺少合法的 changed_files 计数（{expected!r}）",
+        )
+    items = []
+    page = 1
+    while True:
+        ep = f"repos/{repo}/pulls/{pr_num}/files?per_page=100&page={page}"
+        try:
+            data = _call_api_json(
+                gh_bin,
+                ep,
+                head_sha,
+                f"PR #{pr_num} changed files page {page}",
+                api_json=api_json,
+            )
+        except SignatureCheckError as exc:
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 文件列表第 {page} 页读取失败：{exc.message}",
+            ) from None
+        if not isinstance(data, list):
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 文件列表第 {page} 页未返回 JSON 数组",
+            )
+        items.extend(data)
+        if len(items) > expected:
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 文件列表条目数（{len(items)}）超过 changed_files（{expected}）",
+            )
+        if len(data) < 100:
+            break
+        page += 1
+        if page > MAX_FILES_API_PAGES:
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 文件列表超过分页上限（已读 {len(items)}，期望 {expected}）",
+            )
+    if len(items) != expected:
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"PR #{pr_num} 文件列表不完整（API 返回 {len(items)} 项，PR changed_files={expected}）",
+        )
+    paths = []
+    for idx, entry in enumerate(items, 1):
+        if not isinstance(entry, dict):
+            raise SignatureCheckError(
+                "changed_files_incomplete", f"PR #{pr_num} 文件列表第 {idx} 项不是 JSON 对象"
+            )
+        filename = entry.get("filename")
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or filename != filename.strip()
+            or filename.startswith("/")
+        ):
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 文件列表第 {idx} 项 filename 非法：{filename!r}",
+            )
+        paths.append(filename)
+        prev = entry.get("previous_filename")
+        if prev is not None:
+            if (
+                not isinstance(prev, str)
+                or not prev
+                or prev != prev.strip()
+                or prev.startswith("/")
+            ):
+                raise SignatureCheckError(
+                    "changed_files_incomplete",
+                    f"PR #{pr_num} 文件列表第 {idx} 项 previous_filename 非法：{prev!r}",
+                )
+            paths.append(prev)
+        elif entry.get("status") == "renamed":
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 重命名条目（{filename}）缺少 previous_filename",
+            )
+    return paths
+
+
+def git_commit_changed_files(repo_dir: str, sha: str) -> list:
+    """List changed files for a merged commit against its first parent (renames yield old and new paths)."""
+    cp_parents = run_git(repo_dir, "rev-list", "--parents", "-n", "1", sha)
+    if cp_parents.returncode != 0:
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"无法读取提交 {sha} 的父提交：{sanitize_err(cp_parents.stderr)}",
+        )
+    tokens = cp_parents.stdout.strip().split()
+    if not tokens or tokens[0].lower() != sha.lower():
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"git rev-list --parents 返回异常：{sanitize_err(cp_parents.stdout)}",
+        )
+    for tok in tokens:
+        if not SHA_RE.fullmatch(tok):
+            raise SignatureCheckError(
+                "changed_files_incomplete", f"git rev-list --parents 包含非法 SHA：{tok}"
+            )
+    if len(tokens) == 1:
+        cp = run_git(
+            repo_dir,
+            "-c",
+            "core.quotepath=off",
+            "diff-tree",
+            "--no-commit-id",
+            "--root",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            sha,
+        )
+    else:
+        parent = tokens[1]
+        cp = run_git(
+            repo_dir,
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            parent,
+            sha,
+        )
+    if cp.returncode != 0:
+        raise SignatureCheckError(
+            "changed_files_incomplete",
+            f"无法读取提交 {sha} 的变更文件列表：{sanitize_err(cp.stderr)}",
+        )
+    raw = cp.stdout
+    if not raw:
+        return []
+    if not raw.endswith("\0"):
+        raise SignatureCheckError(
+            "changed_files_incomplete", f"提交 {sha} 的变更文件列表输出格式异常"
+        )
+    return [p for p in raw[:-1].split("\0") if p]
+
+
+def check_review_context(
+    statuses,
+    context,
+    allowlist,
+    head_sha,
+    pr_num,
+    *,
+    merger_login=None,
+    require_differs_from_merger: bool = False,
+):
+    """单个 context：最新一条（精确匹配，区分大小写与空白）须为 success 且创建者受信任。"""
+    entries = [s for s in statuses if isinstance(s, dict) and s.get("context") == context]
+    not_success_code = (
+        "blind_not_success"
+        if context == BLIND_REVIEW_CONTEXT
+        else "review_not_success"
+        if context == DEFAULT_REVIEW_CONTEXT
+        else "signature_not_success"
+    )
+    if not entries:
+        return False, not_success_code, f"PR #{pr_num} head {head_sha} 缺少 {context} 状态"
+    # GitHub REST API 按时间倒序返回 statuses，首条即最新状态
+    latest = entries[0]
+    latest_state = latest.get("state")
+    if latest_state != "success":
+        return (
+            False,
+            not_success_code,
+            f"PR #{pr_num} head {head_sha} 的最新 {context} 状态为 "
+            f"{latest_state or '未知'}（要求 success）",
+        )
+    ok_actor, info = validate_actor(
+        latest.get("creator"),
+        allowlist,
+        f"PR #{pr_num} head {head_sha} 的 {context} 创建者 creator",
+        head_sha,
+    )
+    if not ok_actor:
+        return False, "signature_untrusted", info
+    if require_differs_from_merger:
+        if not isinstance(merger_login, str) or not merger_login.strip():
+            return (
+                False,
+                "merger_missing",
+                f"PR #{pr_num} head {head_sha} 缺少合并者登录名，无法校验 {context} 签名者分离",
+            )
+        merger_low = merger_login.strip().lower()
+        if info == merger_low:
+            return (
+                False,
+                "signer_matches_merger",
+                f"PR #{pr_num} head {head_sha} 的 {context} 创建者（{info}）不得与合并者（{merger_low}）相同",
+            )
+    return True, "", info
+
+
+def verify_head_signatures(
+    *,
+    repo: str,
+    pr_num,
+    head_sha: str,
+    policy: SignaturePolicy,
+    base_contexts=(DEFAULT_REVIEW_CONTEXT,),
+    caller_tier=None,
+    changed_files=None,
+    merger_login=None,
+    statuses=None,
+    gh_bin=None,
+    api_json=None,
+) -> SignatureCheckResult:
+    """Shared commit signature verifier for ship, merge-pr.sh, and deploy_gate (verify/merge).
+
+    Every required context must pass (AND). For high tier, both 88/review and 88/blind
+    are required in addition to base_contexts. Any 88/blind status present on the head
+    must be valid at any tier.
+    """
+    if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha.strip()):
+        raise SignatureCheckError("invalid_head", f"非法的头提交 SHA：{head_sha!r}", notices=policy.notices)
+    head_low = head_sha.strip().lower()
+    if caller_tier not in (None, "small", "normal", "high"):
+        raise SignatureCheckError("invalid_tier", f"非法的 tier：{caller_tier!r}", notices=policy.notices)
+
+    if caller_tier == "high":
+        tier = "high"
+        tier_reason = "caller"
+    elif policy.high_tier_paths is not None:
+        files = changed_files() if callable(changed_files) else changed_files
+        if files is None:
+            raise SignatureCheckError(
+                "changed_files_incomplete",
+                f"PR #{pr_num} 缺少变更文件列表，无法评估 high-tier-paths",
+                notices=policy.notices,
+            )
+        matched = match_high_tier_path(files, policy.high_tier_paths)
+        if matched is not None:
+            tier = "high"
+            tier_reason = f"path:{matched}"
+        else:
+            tier = "normal"
+            tier_reason = "caller" if caller_tier in ("normal", "small") else "default"
+    else:
+        tier = "normal"
+        tier_reason = "caller" if caller_tier in ("normal", "small") else "default"
+
+    if policy.trusted_signers is not None:
+        if not isinstance(merger_login, str) or not merger_login.strip():
+            raise SignatureCheckError(
+                "merger_missing",
+                f"PR #{pr_num} head {head_low} 启用了 trusted-signers 但缺少合并者登录名",
+                notices=policy.notices,
+                tier=tier,
+                tier_reason=tier_reason,
+            )
+
+    required = []
+    for ctx in base_contexts:
+        if ctx not in required:
+            required.append(ctx)
+    if tier == "high":
+        for extra in (DEFAULT_REVIEW_CONTEXT, BLIND_REVIEW_CONTEXT):
+            if extra not in required:
+                required.append(extra)
+
+    if statuses is None:
+        try:
+            statuses = fetch_head_statuses(gh_bin, repo, head_low, pr_num, api_json=api_json)
+        except SignatureCheckError as exc:
+            raise SignatureCheckError(
+                exc.code,
+                exc.message,
+                notices=policy.notices,
+                tier=tier,
+                tier_reason=tier_reason,
+            ) from None
+    elif not isinstance(statuses, list):
+        raise SignatureCheckError(
+            "statuses_unverified",
+            f"PR #{pr_num} head {head_low} 的 statuses 接口未返回 JSON 数组",
+            notices=policy.notices,
+            tier=tier,
+            tier_reason=tier_reason,
+        )
+
+    contexts_to_check = list(required)
+    if BLIND_REVIEW_CONTEXT not in contexts_to_check and any(
+        isinstance(s, dict) and s.get("context") == BLIND_REVIEW_CONTEXT for s in statuses
+    ):
+        contexts_to_check.append(BLIND_REVIEW_CONTEXT)
+
+    first_code = None
+    reasons = []
+    for ctx in contexts_to_check:
+        is_88 = ctx.startswith("88/")
+        use_signers = is_88 and policy.trusted_signers is not None
+        allow = policy.trusted_signers if use_signers else policy.trusted_actors
+        ok, code, info = check_review_context(
+            statuses,
+            ctx,
+            allow,
+            head_low,
+            pr_num,
+            merger_login=merger_login,
+            require_differs_from_merger=use_signers,
+        )
+        if not ok:
+            if first_code is None:
+                first_code = code
+            reasons.append(info)
+
+    if reasons:
+        raise SignatureCheckError(
+            first_code or "signature_failed",
+            "；".join(reasons),
+            notices=policy.notices,
+            tier=tier,
+            tier_reason=tier_reason,
+        )
+
+    return SignatureCheckResult(
+        tier=tier,
+        tier_reason=tier_reason,
+        checked_contexts=tuple(contexts_to_check),
+        notices=policy.notices,
+    )
+
+
+def verify_commit(gh_bin: str, sha: str, policy: SignaturePolicy, repo_dir: str) -> None:
     pulls_ep = f"repos/{REPO}/commits/{sha}/pulls"
     pulls = gh_api_json(gh_bin, pulls_ep, sha, "PR 关联")
     if not isinstance(pulls, list):
@@ -383,20 +1243,36 @@ def verify_commit(gh_bin: str, sha: str, allowlist: frozenset) -> None:
             continue
 
         ok_mb, mb_info = validate_actor(
-            pr_detail.get("merged_by"), allowlist, f"PR #{pr_num} 合并者 merged_by", sha
+            pr_detail.get("merged_by"), policy.trusted_actors, f"PR #{pr_num} 合并者 merged_by", sha
         )
         if not ok_mb:
             last_reason = mb_info
             continue
 
-        verify_review(gh_bin, head_sha, allowlist, pr_num)
+        try:
+            sig_res = verify_head_signatures(
+                repo=REPO,
+                pr_num=pr_num,
+                head_sha=head_sha,
+                policy=policy,
+                base_contexts=REVIEW_CONTEXTS,
+                caller_tier=None,
+                changed_files=lambda: git_commit_changed_files(repo_dir, sha),
+                merger_login=mb_info,
+                gh_bin=gh_bin,
+            )
+        except SignatureCheckError as exc:
+            if exc.tier is not None:
+                print(f"deploy-gate: PR #{pr_num} tier={exc.tier} reason={exc.tier_reason}")
+            fail(exc.message)
+        print(f"deploy-gate: PR #{pr_num} tier={sig_res.tier} reason={sig_res.tier_reason}")
         return
 
     fail(last_reason or f"提交 {sha} 未通过 {review_label()} 审阅与身份核验")
 
 
 def review_label() -> str:
-    return " / ".join(REVIEW_CONTEXTS)
+    return " & ".join(REVIEW_CONTEXTS)
 
 
 def validate_review_contexts(contexts) -> tuple:
@@ -414,43 +1290,6 @@ def validate_review_contexts(contexts) -> tuple:
     return tuple(seen)
 
 
-def check_review_context(statuses, context, allowlist, head_sha, pr_num):
-    """单个 context：最新一条（精确匹配，区分大小写与空白）须为 success 且创建者受信任。"""
-    entries = [s for s in statuses if isinstance(s, dict) and s.get("context") == context]
-    if not entries:
-        return False, f"PR #{pr_num} head {head_sha} 缺少 {context} 状态"
-    # GitHub REST API 按时间倒序返回 statuses，首条即最新状态
-    latest = entries[0]
-    latest_state = latest.get("state")
-    if latest_state != "success":
-        return False, (
-            f"PR #{pr_num} head {head_sha} 的最新 {context} 状态为 "
-            f"{latest_state or '未知'}（要求 success）"
-        )
-    return validate_actor(
-        latest.get("creator"),
-        allowlist,
-        f"PR #{pr_num} head {head_sha} 的 {context} 创建者 creator",
-        head_sha,
-    )
-
-
-def verify_review(gh_bin, head_sha, allowlist, pr_num):
-    statuses_ep = f"repos/{REPO}/commits/{head_sha}/statuses?per_page=100"
-    statuses = gh_api_json(
-        gh_bin, statuses_ep, head_sha, f"PR #{pr_num} 头提交 {head_sha} 的 {review_label()} statuses"
-    )
-    if not isinstance(statuses, list):
-        fail(f"PR #{pr_num} head {head_sha} 的 statuses 接口未返回 JSON 数组")
-    reasons = []
-    for context in REVIEW_CONTEXTS:
-        ok, info = check_review_context(statuses, context, allowlist, head_sha, pr_num)
-        if ok:
-            return
-        reasons.append(info)
-    fail("；".join(reasons))
-
-
 def cmd_merge(args):
     sha = args.match_head_commit.lower()
     if not SHA_RE.fullmatch(sha) or not re.fullmatch(r"[1-9][0-9]*", args.pr):
@@ -460,18 +1299,39 @@ def cmd_merge(args):
     if os.path.realpath(__file__) != installed or read_safe_owned_file(
             os.path.join(scripts, "repository"), "repository", exact_mode=0o600) != REPO + "\n":
         fail("合并必须使用目标仓库已安装的门禁")
-    allowlist = read_trusted_actors(args.dest_root)
+    try:
+        policy = load_signature_policy(args.dest_root)
+    except SignatureCheckError as exc:
+        fail(exc.message)
+    for notice in policy.notices:
+        print(f"deploy-gate: {notice}")
     gh_bin = resolve_production_gh()
     actor = gh_api_json(gh_bin, "user", sha, "合并者")
-    trusted, reason = validate_actor(actor, allowlist, "合并者", sha)
+    trusted, merger_info = validate_actor(actor, policy.trusted_actors, "合并者", sha)
     if not trusted:
-        fail(reason)
+        fail(merger_info)
     pr = gh_api_json(gh_bin, f"repos/{REPO}/pulls/{args.pr}", sha, "PR")
     if (not isinstance(pr, dict) or not valid_pr_base(pr) or pr.get("state") != "open"
             or pr.get("merged") is not False or not isinstance(pr.get("head"), dict)
-            or pr["head"].get("sha") != sha):
+            or str(pr["head"].get("sha") or "").lower() != sha):
         fail("PR 目标、状态或 --match-head-commit 不匹配")
-    verify_review(gh_bin, sha, allowlist, args.pr)
+    try:
+        sig_res = verify_head_signatures(
+            repo=REPO,
+            pr_num=args.pr,
+            head_sha=sha,
+            policy=policy,
+            base_contexts=REVIEW_CONTEXTS,
+            caller_tier=None,
+            changed_files=lambda: fetch_pr_changed_files(gh_bin, REPO, args.pr, sha, pr),
+            merger_login=merger_info,
+            gh_bin=gh_bin,
+        )
+    except SignatureCheckError as exc:
+        if exc.tier is not None:
+            print(f"deploy-gate: PR #{args.pr} tier={exc.tier} reason={exc.tier_reason}")
+        fail(exc.message)
+    print(f"deploy-gate: PR #{args.pr} tier={sig_res.tier} reason={sig_res.tier_reason}")
     try:
         subprocess.run(
             [gh_bin, "pr", "merge", args.pr, "--squash", "--match-head-commit", sha,
@@ -505,10 +1365,16 @@ def cmd_verify(args) -> None:
     if not commits:
         sys.exit(0)
 
-    allowlist = read_trusted_actors(args.dest_root)
+    try:
+        policy = load_signature_policy(args.dest_root)
+    except SignatureCheckError as exc:
+        fail(exc.message)
+    for notice in policy.notices:
+        print(f"deploy-gate: {notice}")
+
     gh_bin = resolve_production_gh()
     for sha in commits:
-        verify_commit(gh_bin, sha, allowlist)
+        verify_commit(gh_bin, sha, policy, args.repo_dir)
 
     sys.exit(0)
 

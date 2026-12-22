@@ -1,8 +1,9 @@
 """Ship one reviewed PR using a recorded hosted merge gate.
 
-The deploy gate accepts any one listed review context and has no tier logic.
-Only workro-ship requires 88/blind for high risk. The deploy gate keeps
-88/review in its list permanently as the manual key.
+ship, merge-pr.sh and the deploy gate share the same signature verifier in
+scripts/lib/deploy_gate.py. All required contexts must pass (AND): 88/review
+for every tier, plus 88/blind for high tier (and any 88/blind status present
+on the head must be valid at any tier).
 
 Main can advance between the last read and the hosted squash. The merge
 request pins the PR head only. A server-side control is needed to close that
@@ -16,6 +17,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import errno
 import fcntl
+import importlib.util
 import json
 import math
 import os
@@ -35,8 +37,23 @@ from .model_lineage import infer_family_from_model
 
 ROOT = Path(__file__).resolve().parents[2]
 MERGE_SCRIPT = ROOT / "scripts/ops/merge-pr.sh"
+DEPLOY_GATE_SCRIPT = ROOT / "scripts/lib/deploy_gate.py"
 WORKFLOW = ".github/workflows/merge-gate.yml"
 CONTEXT = "workro/ship"
+_DEPLOY_GATE_MODULE = None
+
+
+def _load_deploy_gate():
+    global _DEPLOY_GATE_MODULE
+    if _DEPLOY_GATE_MODULE is not None:
+        return _DEPLOY_GATE_MODULE
+    require(not DEPLOY_GATE_SCRIPT.is_symlink() and DEPLOY_GATE_SCRIPT.is_file(), "deploy_gate_unavailable")
+    spec = importlib.util.spec_from_file_location("_workro_deploy_gate", str(DEPLOY_GATE_SCRIPT))
+    require(spec is not None and spec.loader is not None, "deploy_gate_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _DEPLOY_GATE_MODULE = module
+    return module
 BASE_NOT_IN_MAIN = "task_base_not_in_main"
 MERGE_BASE_MISMATCH = "task_merge_base_mismatch"
 SHA = re.compile(r"[a-f0-9]{40}")
@@ -381,10 +398,10 @@ class Hosted:
         # Reuse accept's public service host, matching the pinned merge script.
         self.host = accept_decide._validate_pr_url.__kwdefaults__["expected_host"]
         self.env.update(GH_HOST=self.host, GH_PROMPT_DISABLED="1", GIT_NO_REPLACE_OBJECTS="1")
+        self._printed_notices = set()
 
-    def api(self, endpoint, body=None, *, reason="api_failed"):
-        url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
-        args = ["gh", "api", url, "--hostname", self.host]
+    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed"):
+        args = ["gh", "api", full_endpoint, "--hostname", self.host]
         data = None
         if body is not None:
             args.extend(["--method", "POST", "--input", "-"])
@@ -395,6 +412,10 @@ class Hosted:
                               parse_constant=accept_core._reject_json_constant)
         except (ValueError, RecursionError):
             raise Refused(reason) from None
+
+    def api(self, endpoint, body=None, *, reason="api_failed"):
+        url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
+        return self.api_endpoint(url, body, reason=reason)
 
     def graphql(self, query, **variables):
         response = self.api("graphql", {"query": query, "variables": variables}, reason="checks_unverified")
@@ -417,14 +438,66 @@ class Hosted:
         return pr
 
     def check_open(self, tasks):
+        gate = _load_deploy_gate()
+        try:
+            droot = gate.resolve_deploy_root(self.env)
+            policy = gate.load_signature_policy(droot)
+        except gate.SignatureCheckError as exc:
+            raise Refused(exc.code, detail=exc.message) from None
+        for notice in policy.notices:
+            if notice not in self._printed_notices:
+                self._printed_notices.add(notice)
+                print(f"workro-ship: {notice}", file=sys.stderr)
+
+        merger_login = None
+        merger_user = None
+        if policy.trusted_signers is not None:
+            try:
+                merger_user = self.api_endpoint("user", reason="merger_missing")
+            except Refused:
+                raise Refused("merger_missing", detail="gh signed-in user unavailable") from None
+            if (
+                not isinstance(merger_user, dict)
+                or not isinstance(merger_user.get("login"), str)
+                or not merger_user["login"].strip()
+            ):
+                raise Refused("merger_missing", detail="gh signed-in login missing")
+            merger_login = merger_user["login"].strip()
+
+        def _api_json(endpoint, _context_sha, _label):
+            try:
+                return self.api_endpoint(endpoint, reason="api_failed")
+            except Refused as exc:
+                raise gate.SignatureCheckError("api_failed", str(exc)) from None
+
         for task in tasks:
-            self.pull(task, queued=task != tasks[-1])
-            if task.risk == "high":
-                status = self.api(f"commits/{task.head}/status?per_page=100")
-                blind = [s["state"] for s in status["statuses"] if s["context"] == "88/blind"]
-                require(status["sha"] == task.head and blind == ["success"], "blind_not_success")
+            pr = self.pull(task, queued=task != tasks[-1])
+            try:
+                gate.verify_head_signatures(
+                    repo=self.repo,
+                    pr_num=task.pr,
+                    head_sha=task.head,
+                    policy=policy,
+                    base_contexts=(gate.DEFAULT_REVIEW_CONTEXT,),
+                    caller_tier="high" if task.risk == "high" else "normal",
+                    changed_files=lambda pr=pr, task=task: gate.fetch_pr_changed_files(
+                        None, self.repo, task.pr, task.head, pr, api_json=_api_json
+                    ),
+                    merger_login=merger_login,
+                    api_json=_api_json,
+                )
+            except gate.SignatureCheckError as exc:
+                raise Refused(exc.code, detail=exc.message) from None
+
+        if policy.trusted_signers is not None:
+            ok_merger, merger_info = gate.validate_actor(
+                merger_user, policy.trusted_actors, "合并者", tasks[-1].head
+            )
+            if not ok_merger:
+                raise Refused("merger_untrusted", detail=merger_info)
 
     def status(self, head, state, reason):
+        require(not CONTEXT.startswith("88/"), "status_write_failed")
         body = {"context": CONTEXT, "state": state, "description": reason}
         result = self.api(f"statuses/{head}", body, reason="status_write_failed")
         require(result.get("context") == CONTEXT and result.get("state") == state, "status_write_failed")
@@ -887,8 +960,9 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     require(hosted.main_sha() == binding.main, "main_moved")
     journal.save(phase="merging", durations=durations)
     env = dict(hosted.env, WORKRO_OPS_ENGINE=snapshot.engine, WORKRO_OPS_REPO=hosted.repo)
+    tier_arg = "high" if task.risk == "high" else "normal"
     try:
-        command([str(MERGE_SCRIPT), str(task.pr), task.head, "--run", str(run_id), *binding.heads[:-1]],
+        command([str(MERGE_SCRIPT), "--tier", tier_arg, str(task.pr), task.head, "--run", str(run_id), *binding.heads[:-1]],
                 "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
     except CommandFailed as exc:
         # A signal can leave a merge child running. Retry only after a normal exit.
@@ -933,9 +1007,8 @@ def ship_lock(directory, main, *, readonly):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Ship one reviewed PR using a recorded hosted merge gate.",
-        epilog="The deploy gate accepts any one listed review context and has no tier logic. "
-               "Only workro-ship requires 88/blind for high risk. "
-               "The deploy gate keeps 88/review in its list permanently as the manual key.")
+        epilog="ship, merge-pr.sh and the deploy gate share the same signature verifier "
+               "(AND across all required contexts; high tier requires both 88/review and 88/blind).")
     parser.add_argument("--repo", required=True, metavar="OWNER/REPO")
     parser.add_argument("--engine", default=os.environ.get("WORKRO_OPS_ENGINE", str(ROOT)), help="trusted Git checkout")
     parser.add_argument("--state-dir", default=str(Path.home() / ".local/state/workro-ship"),

@@ -362,6 +362,9 @@ exec "$REAL_GIT" "$@"
         self.env["MERGED"] = "no"
         self.deploy(*args, expected=3)
         self.statuses(("--dest-root", "success", "reviewer", "User"))
+        self.deploy(*args, expected=3)
+        self.statuses(("--dest-root", "success", "reviewer", "User"),
+                      ("-review", "success", "reviewer", "User"))
         self.deploy(*args)
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         self.assertEqual(len([call for call in calls if call[0] == "pr"]), 2)
@@ -389,13 +392,16 @@ exec "$REAL_GIT" "$@"
                             ("workro/review", "success", "reviewer", "User")],
             "untrusted_and_bot": [("workro/review", "success", "stranger", "User"),
                                   ("88/review", "success", "reviewer", "Bot")],
+            "only_one_satisfied": [("88/review", "failure", "reviewer", "User"),
+                                   ("workro/review", "success", "reviewer", "User")],
+            "one_missing": [("88/review", "success", "reviewer", "User")],
         }
         for name, entries in refusals.items():
             with self.subTest(name=name):
                 self.statuses(*entries)
                 self.deploy(expected=3)
                 self.assertFalse(self.cursor.exists())
-        self.statuses(("88/review", "failure", "reviewer", "User"),
+        self.statuses(("88/review", "success", "reviewer", "User"),
                       ("workro/review", "success", "reviewer", "User"))
         self.deploy()
         self.assertEqual(self.cursor.read_text().strip(), self.env["TARGET"])
