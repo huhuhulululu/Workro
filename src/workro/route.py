@@ -351,6 +351,16 @@ def _lane_not_live(lane):
     return (lane.get("status") != "live" or any(_norm_str(lane.get(field)) is None for field in _LANE_TEXT)
             or not _valid_reject_codes(lane.get("reject_codes")))
 
+def _lane_usable_local(lane, now_dt=None):
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    return (
+        isinstance(lane, dict)
+        and lane.get("placement") == "local"
+        and not _lane_not_live(lane)
+        and not _lane_paused(lane, now_dt)
+    )
+
 def _or_reason(*checks):
     """Return the first reason whose check matches. Each check runs only after earlier ones miss."""
     for check in checks:
@@ -2260,6 +2270,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     if not isinstance(config, dict):
         config = {}
     if node_type == "vm_accept":
+        if data_level_local_only:
+            return stop("data_level_local_only")
         return _route_vm_accept(node, config, snapshot, now, run_constraint, excluded_lanes, inflight_by_lane, inflight_by_plane, stop)
 
     raw_lanes_cfg = config.get("lanes")

@@ -1102,6 +1102,8 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
                 return error
             if _inflight_cap_exceeded(fresh, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
                 return "workro_inflight_cap"
+            if error := _data_level_dispatch_block(ledger, {**ctx, "events": fresh}, lane_placement, load_record):
+                return error
             if error := _vm_accept_egress(ctx, record, lane):
                 return error
             if not ctx["scheduler"].heartbeat(node["id"], lease_seconds=budget + 30, now=now, fence=state["fence"]):
@@ -1221,6 +1223,46 @@ def _resolve_claude_cloud_review_target(
     return tip, writer_branch, None
 
 
+def _data_level_dispatch_block(ledger: Ledger, ctx: Mapping[str, Any], target_placement: str, handover_record_loader) -> Optional[str]:
+    from . import cli, plan_check
+
+    node, handover, events = ctx["node"], ctx["handover"], ctx["events"]
+    node_id = node["id"]
+    node_data = node.get("data")
+    if isinstance(node_data, Mapping) and node_data.get("repo_class") == "phi":
+        return policy.DATA_LEVEL_NO_MODEL_REASON
+    try:
+        record = handover_record_loader(handover, ledger.state_dir)
+    except (OSError, ValueError, KeyError, TypeError):
+        record = None
+    own_level = cli._effective_handover_data_level(record, handover) if isinstance(record, Mapping) else handover.get("data_level")
+    if own_level is not None and (type(own_level) is not str or own_level not in policy.VALID_DATA_LEVELS):
+        own_level = "local_only"
+    binding = next((ev for ev in events if ev.get("type") == "graph_accepted" and ev.get("node") == handover.get("node")), None)
+    inherited = None
+    if node.get("type") == "review" and isinstance(record, Mapping):
+        scheduler = ctx.get("scheduler")
+        nodes_map = scheduler.nodes if scheduler is not None else {node_id: node}
+        inherited = cli._review_inherited_data_level(node, record, handover, binding, events, ledger.state_dir, nodes_map)
+        if inherited is not None and (type(inherited) is not str or inherited not in policy.VALID_DATA_LEVELS):
+            inherited = "local_only"
+    ho_level = (
+        policy.stricter_data_level(*(lv for lv in (own_level, inherited) if lv is not None))
+        if (own_level is not None or inherited is not None)
+        else None
+    )
+    repo = handover.get("repo") or node.get("repo")
+    dl = plan_check.resolve_node_data_level(
+        ledger.state_dir, node_id, repo=repo, handover_level=ho_level, events=events,
+        handover_record=record, handover_event=handover,
+    )
+    if not dl.ok:
+        return dl.reason or policy.INVALID_DATA_LEVEL_REASON
+    if dl.data_level == "local_only" and target_placement != "local":
+        return "data_level_local_only"
+    return None
+
+
 def dispatch_node(
     *, ledger: Ledger, node_id: str, spec_file: str,
     find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
@@ -1261,6 +1303,8 @@ def dispatch_node(
         if reason := (None if model_free and target_placement in _VM_ACCEPT_PLACEMENTS
                       else route.vm_placement_refusal(target_placement, node_type)):
             return _refuse_dispatch(reason)
+        if dl_err := _data_level_dispatch_block(ledger, ctx, target_placement, handover_record_loader):
+            return _refuse_dispatch(dl_err)
         initial_fence, initial_attempt, initial_events = state["fence"], state["attempt"], ctx["events"]
         if exec_lane in failed_lanes(initial_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         if model_free:
@@ -1330,6 +1374,7 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
+        if dl_recheck_err := _data_level_dispatch_block(ledger, cur, target_placement, handover_record_loader): return dl_recheck_err
         if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return "workro_inflight_cap"
         return None
 
@@ -1765,11 +1810,23 @@ def remote_writer_ok(rec: dict, bad: bool) -> bool:
 
 def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
     """Run the model-free operator commands for a task-spec node."""
-    from . import cli
+    from . import cli, plan_check
 
     index, _, spec = spec_entry
     rid = f"{batch}-{index}"
     exec_local._validate_identifier(rid, "run_id")
+    cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
+    sd = history.state_dir
+    node = f"{rid}-vm-accept"
+    run_dir = Path(sd, "runs", rid)
+    if accept._has_symlink_component(run_dir):
+        raise ValueError(f"unsafe run directory for {node}")
+    op_level = policy.stricter_data_level(a.data_level, spec.get("data_level", a.data_level))
+    _, effective_level, _ = plan_check.pin_run_data_level(
+        history, run_dir, cfg_dir, a.repo, op_level, run_id=rid,
+    )
+    if effective_level != "normal":
+        raise policy.DataLevelStop("data_level_local_only", f"{rid}: vm_accept requires normal data_level")
     events = history.read_events()
     if "sha" in spec:
         sha = vm_adapter.vm_accept_sha(spec["sha"])
@@ -1783,8 +1840,6 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
         sha = vm_adapter.vm_accept_sha(published.get("sha"))
     if not sha:
         raise ValueError(f"{rid}: implement dependency did not publish a commit")
-    cfg_dir, sd = str(policy.resolve_config_dir(a.config_dir)), history.state_dir
-    node = f"{rid}-vm-accept"
     base = [shutil.which("workro") or str(Path(__file__).resolve().parents[2] / "bin" / "workro"), "--state-dir", sd]
     status = [*base, "status"]
     engine_src = str(Path(__file__).resolve().parents[1])

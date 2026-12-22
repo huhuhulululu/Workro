@@ -23,9 +23,8 @@ POLICY_REPO_MISSING_REASON = "repo_policy_missing_entry"
 DATA_LEVEL_NO_MODEL_REASON = "data_level_phi_no_model"
 INVALID_DATA_LEVEL_REASON = "invalid_data_level"
 
-RUN_DATA_LEVEL_PATH_ENV = "WORKRO_RUN_DATA_LEVEL_PATH"
-RUN_DATA_LEVEL_SHA256_ENV = "WORKRO_RUN_DATA_LEVEL_SHA256"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_DATA_LEVEL_PIN_KEYS = frozenset({"version", "repo", "data_level", "repo_policy_sha256", "sha256"})
 
 
 class DataLevelStop(ValueError):
@@ -327,7 +326,10 @@ def merge_repo_policies(workro_policy, legacy_policy):
     merged = {key: value for key, value in workro_policy.items() if key not in ("sha256", "repos")}
     merged["repos"] = merged_repos
     merged["legacy_policy"] = legacy_policy
-    merged["sha256"] = policy_digest(merged)
+    try:
+        merged["sha256"] = policy_digest(merged)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return None
     return merged
 
 
@@ -403,23 +405,34 @@ def _validate_workro_policy_checked(local_policy):
         return POLICY_UNREADABLE_REASON, "repo policy unreadable: must be a JSON object"
     try:
         expected_sha = policy_digest(local_policy)
-    except (TypeError, ValueError):
+    except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
         return POLICY_UNREADABLE_REASON, "repo policy unreadable: non-serializable content"
     sha = local_policy.get("sha256")
     if not isinstance(sha, str) or not sha.strip() or sha != expected_sha:
         patched = dict(local_policy)
         patched["sha256"] = expected_sha
-        if validate(patched, REPO_POLICY) or ("sha256" in local_policy and isinstance(local_policy.get("repos"), dict)):
+        try:
+            schema_ok = validate(patched, REPO_POLICY)
+        except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
+            return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+        if schema_ok or ("sha256" in local_policy and isinstance(local_policy.get("repos"), dict)):
             return POLICY_DIGEST_INVALID_REASON, "repo policy digest invalid: sha256 mismatch"
         return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
-    if not _valid_workro_policy(local_policy):
+    try:
+        valid = _valid_workro_policy(local_policy)
+    except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
+        return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
+    if not valid:
         return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
     return None, None
 
 
 def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
     """Read and merge operator repo policy (never example_dir) with named failure reasons."""
-    local_dir = resolve_config_dir(config_dir, env)
+    try:
+        local_dir = resolve_config_dir(config_dir, env)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid config directory"
     local_path = local_dir / "repo-policy.json"
     try:
         local_policy = read_config_object(local_path)
@@ -427,6 +440,8 @@ def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
         if exc.kind == "missing":
             return None, POLICY_MISSING_REASON, f"repo policy file missing: {local_path.name}"
         return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {local_path.name}"
 
     err_reason, err_msg = _validate_workro_policy_checked(local_policy)
     if err_reason is not None:
@@ -437,6 +452,8 @@ def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
             settings = read_optional_config_object(local_dir / "config.json")
         except ConfigFileError as exc:
             return None, POLICY_UNREADABLE_REASON, f"repo policy settings unreadable: {exc}"
+        except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+            return None, POLICY_UNREADABLE_REASON, "repo policy settings unreadable: config.json"
 
     paths = []
     if "legacy_policy_path" in local_policy:
@@ -464,8 +481,13 @@ def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
         if exc.kind == "missing":
             return None, POLICY_MISSING_REASON, f"legacy repo policy file missing: {name}"
         return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {exc}"
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {name}"
 
-    merged = merge_repo_policies(local_policy, legacy_policy)
+    try:
+        merged = merge_repo_policies(local_policy, legacy_policy)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, RuntimeError, OverflowError):
+        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: merge or digest failed"
     if merged is None:
         return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy or merge failed"
     return merged, None, None
@@ -492,7 +514,11 @@ def derive_run_data_level(repo, merged_policy, operator_level=None):
             reason=err_reason, message=err_msg,
         )
     legacy = merged_policy.get("legacy_policy")
-    if not isinstance(legacy, dict) or _extract_legacy_restrictions(legacy) is None:
+    try:
+        legacy_restrictions = _extract_legacy_restrictions(legacy) if isinstance(legacy, dict) else None
+    except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
+        legacy_restrictions = None
+    if not isinstance(legacy, dict) or legacy_restrictions is None:
         return DataLevelDecision(
             ok=False, data_level=None, policy_level=None, policy_digest=None,
             reason=POLICY_UNREADABLE_REASON,
@@ -575,13 +601,11 @@ def resolve_run_data_level(repo, *, config_dir=None, env=None, settings=None, op
     return derive_run_data_level(repo, merged, operator_level=operator_level)
 
 
-def check_data_level_pin(path, digest, *, expected_repo=None):
-    """Verify a pinned run data-level file (no symlinks, regular 0400, matching sha256)."""
+def check_data_level_pin(path, *, expected_repo=None):
+    """Verify a self-signed run data-level file (no symlinks, regular 0400, valid internal sha256)."""
     from .accept_fs import _has_symlink_component
 
     pin_path = Path(path)
-    if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
-        raise ValueError("data-level pin digest invalid")
     if _has_symlink_component(pin_path):
         raise ValueError("data-level pin path contains a symlink")
     with open(pin_path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
@@ -589,8 +613,6 @@ def check_data_level_pin(path, digest, *, expected_repo=None):
         if not stat.S_ISREG(mode):
             raise ValueError("data-level pin must be a regular file")
         payload = stream.read()
-    if hashlib.sha256(payload).hexdigest() != digest:
-        raise ValueError("data-level pin digest mismatch")
     if stat.S_IMODE(mode) != 0o400:
         raise ValueError("data-level pin must be read-only")
     try:
@@ -599,7 +621,9 @@ def check_data_level_pin(path, digest, *, expected_repo=None):
         raise ValueError("data-level pin contains invalid JSON") from exc
     if not isinstance(doc, dict):
         raise ValueError("data-level pin must be a JSON object")
-    if doc.get("version") != 1:
+    if set(doc.keys()) != _DATA_LEVEL_PIN_KEYS:
+        raise ValueError("data-level pin has unexpected keys")
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
         raise ValueError("data-level pin has unsupported version")
     level = doc.get("data_level")
     if type(level) is not str or level not in VALID_DATA_LEVELS:
@@ -612,19 +636,16 @@ def check_data_level_pin(path, digest, *, expected_repo=None):
     pol_sha = doc.get("repo_policy_sha256")
     if type(pol_sha) is not str or not _HEX64_RE.fullmatch(pol_sha):
         raise ValueError("data-level pin has invalid repo_policy_sha256")
+    sha = doc.get("sha256")
+    if type(sha) is not str or not _HEX64_RE.fullmatch(sha):
+        raise ValueError("data-level pin digest invalid")
+    try:
+        expected_sha = policy_digest(doc)
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+        raise ValueError("data-level pin digest invalid") from exc
+    if sha != expected_sha:
+        raise ValueError("data-level pin digest mismatch")
     return doc
-
-
-def read_env_data_level_pin(env=None, *, expected_repo=None):
-    """Return verified run data-level pin from environment when configured, else None."""
-    environ = os.environ if env is None else env
-    raw_path = environ.get(RUN_DATA_LEVEL_PATH_ENV)
-    raw_digest = environ.get(RUN_DATA_LEVEL_SHA256_ENV)
-    if raw_path is None and raw_digest is None:
-        return None
-    if not isinstance(raw_path, str) or not raw_path.strip() or not isinstance(raw_digest, str) or not raw_digest.strip():
-        raise ValueError("incomplete run data-level pin environment")
-    return check_data_level_pin(Path(raw_path.strip()), raw_digest.strip(), expected_repo=expected_repo)
 
 
 def local_only(node, policies, legacy_policies=None, lanes_cfg=None):

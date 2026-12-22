@@ -108,6 +108,17 @@ class IntakeSplitTests(unittest.TestCase):
             entry={"local_only": False, "repo_class": "normal"},
             extra_repos={str(self.repo): {"local_only": True, "repo_class": "normal"}},
         )
+        (self.config_dir / "lanes.json").write_text(
+            json.dumps({
+                "stages": [{"name": "build", "placement_constraint": "any"}],
+                "lanes": [{
+                    "id": "fixture-local", "agent": "codex", "account_lane": "codex", "placement": "local",
+                    "priority": 0, "key": "direct", "status": "live", "entry": "orca",
+                    "submit_point": "local", "reject_codes": [1], "probe": "fixture", "source": "fixture",
+                }],
+            }),
+            encoding="utf-8",
+        )
         patcher = mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir), "WORKRO_STATE_DIR": str(self.root / "state")})
         patcher.start()
         self.addCleanup(patcher.stop)
