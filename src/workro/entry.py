@@ -107,10 +107,13 @@ def _run(run_dir, journal, deps):
         advance = result["status"] == "done" and name != "ship"
         if advance:
             journal["phase"] = PHASE_ORDER[PHASE_ORDER.index(name) + 1]
-        elif name == "ship" and result["status"] == "done":
-            # The journal commits completion. Ignore any receipt until that write succeeds.
-            _write_json(receipt, result)
-        _write_json(path, journal)
+        try:
+            if name == "ship" and result["status"] == "done":
+                # The journal commits completion. Ignore any receipt until that write succeeds.
+                _write_json(receipt, result)
+            _write_json(path, journal)
+        except OSError:
+            return dict(_refused(name, "entry_state_unavailable"), next_command=deps.manual_command("resume", journal))
         if checkpoint:
             checkpoint("after_write", phase=name, journal=dict(journal))
         if not advance:

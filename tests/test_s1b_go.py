@@ -268,6 +268,24 @@ class GoEndToEndTests(unittest.TestCase):
         self.assertEqual((self.home / "deployed").read_text().strip(), commit)
         self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 1)
 
+    def test_handoff_relative_state_directory(self):
+        env = dict(os.environ, PYTHONPATH=str(ROOT_TREE / "src"), PATH=f"{ROOT_TREE / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
+        env.pop("ORCA_AGENT_SESSION_ID")
+        cmd = ["workro", "--state-dir", "state dir", "go", "Update alpha.", "--repo", REPO]
+        start = subprocess.run(cmd, cwd=self.root, env=env, text=True, capture_output=True, timeout=10)
+        first = json.loads(start.stdout.splitlines()[-1])
+        resume = subprocess.run(shlex.split(first["next_command"]), cwd=self.target, env=env, text=True, capture_output=True, timeout=10)
+        self.assertEqual((start.returncode, resume.returncode, json.loads(resume.stdout.splitlines()[-1])), (20, 20, first))
+
+    def test_goal_write_failure_returns_go_result(self):
+        script = ("import resource, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
+                  "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); from workro.cli import main; sys.exit(main())")
+        proc = subprocess.run([sys.executable, "-B", "-c", script, "go", "a" * 6144, "--repo", REPO],
+                              capture_output=True, text=True, timeout=10)
+        doc = json.loads(proc.stdout.splitlines()[-1])
+        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command"})
+        self.assertEqual((proc.returncode, doc["phase"], doc["status"], doc["reason"]), (1, "handoff", "refused", "entry_state_unavailable"))
+
     def test_kills_refusals_hard_deps_and_disabled_repo(self):
         # Disabled repo starts nothing
         rc, doc, _, _ = self._go("Nope.", "--repo", "other/Repo")

@@ -2032,7 +2032,7 @@ def _drive_failure_reason(stderr, rc):
 
 class _GoDeps:
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
-        self.env, self._state_dir_arg, self._state_root = dict(os.environ), args.state_dir, str(Path(state_root).resolve())
+        self.env, self._state_root = dict(os.environ), str(state_root)
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self.phases = {"handoff": self._handoff, "ship": self._ship}
@@ -2057,7 +2057,7 @@ class _GoDeps:
     def run(self, argv):
         cmd = [(_resolve_local_orca_cmd(None, self.env) if i == 0 and a == "orca" else a) for i, a in enumerate(argv)]
         return self._runner(cmd, cwd=None, env=self.env, timeout=60) if self._runner is not None else subprocess.run(cmd, capture_output=True, text=True, check=False, env=self.env, timeout=60)
-    def _prefix(self): return ["workro", "--state-dir", self._state_dir_arg] if self._state_dir_arg else ["workro"]
+    def _prefix(self): return ["workro", "--state-dir", self._state_root]
     def resume_command(self, journal=None):
         run_id = journal["run"] if isinstance(journal, dict) and journal.get("run") else self._run
         return shlex.join([*self._prefix(), "go", "--resume", run_id])
@@ -2221,11 +2221,16 @@ class _GoDeps:
 
 
 def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
-    state_root = args.state_dir or _state_dir()
-    deps = _GoDeps(args, state_root, split_reply_source, split_route_fn, runner, gateway_runner)
-    result = (entry.resume(args.resume, state_root=state_root, deps=deps) if args.resume is not None
-              else entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps))
-    _emit({"run": deps._run, **{k: result[k] for k in ("phase", "status", "reason", "next_command")}})
+    deps = None
+    try:
+        state_root = Path(args.state_dir or _state_dir()).resolve()
+        deps = _GoDeps(args, state_root, split_reply_source, split_route_fn, runner, gateway_runner)
+        result = (entry.resume(args.resume, state_root=state_root, deps=deps) if args.resume is not None
+                  else entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        print(delivery.accept._redact_error_text(str(exc)), file=sys.stderr)
+        result = entry._refused("handoff", "entry_state_unavailable")
+    _emit({"run": deps._run if deps else args.resume or "", **{k: result[k] for k in ("phase", "status", "reason", "next_command")}})
     return entry.exit_code(result)
 
 
