@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from typing import Any, Callable, Dict, List, Optional
+from unittest.mock import patch
 
 from workro import host_reservations
 from workro.exec_local import LANE_IMPLEMENT
@@ -115,17 +116,17 @@ class PoolStaleTerminalTests(unittest.TestCase):
 
         return runner
 
-    def _reserve(self, runner: Callable[..., Any]):
+    def _reserve(self, runner: Optional[Callable[..., Any]]):
         return reserve("local", "local", "tok-new-1", 1, self.state, cap=CAP, config_dir=self.cfg,
                        now=NOW, runner=runner)
 
-    def _release(self, runner: Callable[..., Any]):
+    def _release(self, runner: Optional[Callable[..., Any]]):
         return release(STALE["token"], 1, config_dir=self.cfg, now=NOW, runner=runner)
 
     def _entries(self) -> Dict[str, Any]:
         return json.loads(registry_path(self.cfg).read_text(encoding="utf-8"))["entries"]
 
-    def _assert_held(self, runner: Callable[..., Any]) -> None:
+    def _assert_held(self, runner: Optional[Callable[..., Any]]) -> None:
         self.assertEqual(self._reserve(runner), (False, "pool_cap_reached"))
         entries = self._entries()
         self.assertIn(STALE["token"], entries)
@@ -187,6 +188,26 @@ class PoolStaleTerminalTests(unittest.TestCase):
         for rc in (0, 1):
             with self.subTest(rc=rc):
                 self._assert_held(self._runner(close_reply=(rc, "terminal_handle_stale")))
+
+    def test_stale_close_with_non_json_constant_stays_held(self) -> None:
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                reply = '{"ok":false,"error":{"code":"terminal_handle_stale","elapsed":%s}}' % token
+                self._assert_held(self._runner(close_reply=(1, reply)))
+
+    def test_stale_close_with_invalid_utf8_stays_held(self) -> None:
+        orca = self.state / "orca"
+        reply = b'{"ok":false,"error":{"code":"terminal_handle_stale","message":"\xff"}}'
+        orca.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            "if sys.argv[1:3] == ['terminal', 'close']:\n"
+            f"    sys.stdout.buffer.write({reply!r})\n    sys.exit(1)\n"
+            f"print({_worker_show(STALE, 'exited')[1]!r})\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(orca.parent) + os.pathsep + os.environ["PATH"]):
+            self._assert_held(None)
 
     def test_close_nonzero_rc_stays_held(self) -> None:
         for rc in (-1, 2, 127):

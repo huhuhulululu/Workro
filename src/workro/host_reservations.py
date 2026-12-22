@@ -238,10 +238,10 @@ def _run_orca_reply(argv, *, runner, env, timeout_s, allowed_rcs=(0,)):
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env, timeout=timeout_s, check=False,
             )
-            rc, stdout = proc.returncode, proc.stdout.decode("utf-8", "replace")
+            rc, stdout = proc.returncode, proc.stdout.decode("utf-8")
         if not _is_strict_int(rc) or rc not in allowed_rcs or not isinstance(stdout, str):
             return None, None
-        return rc, json.loads(stdout, object_pairs_hook=unique_object)
+        return rc, json.loads(stdout, object_pairs_hook=unique_object, parse_constant=_reject_json_constant)
     except Exception:
         return None, None
 
