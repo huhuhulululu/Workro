@@ -16,7 +16,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
+from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
 from . import host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
@@ -1813,6 +1813,7 @@ def drive_vm_accept(spec_entry, dag, batch, a, history, run_json):
         raise ValueError(f"{rid}: vm_accept requires normal data_level")
     if (policy._stricter_data_level(cli_dl, spec_dl) if has_spec_dl else cli_dl) != "normal":
         raise ValueError(f"{rid}: vm_accept requires normal data_level")
+    engine_pin.hold_run_lock(Path(history.state_dir, "runs", rid))
     events = history.read_events()
     if "sha" in spec:
         sha = vm_adapter.vm_accept_sha(spec["sha"])

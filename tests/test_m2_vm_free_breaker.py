@@ -6,6 +6,8 @@ import inspect
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_dispatch import VMAcceptFixtureMixin
-from workro import dispatch as workro_dispatch
+from workro import dispatch as workro_dispatch, engine_pin
 from workro.ledger import Ledger
 from workro.vm_adapter import (
     VM_PLANE,
@@ -309,6 +311,83 @@ class VMFreeDispatchTests(_VMFreeMixin, unittest.TestCase):
                 for cmd in (route_cmds[0], dispatch_cmds[0]):
                     pos = cmd.index("--placement")
                     self.assertEqual(cmd[pos + 1], expected_placement, cmd)
+
+    def test_drive_vm_accept_run_lock_exclusion_and_same_process_reentry(self) -> None:
+        args_ns = SimpleNamespace(repo=self.REPO, risk="small", config_dir=str(self.config_dir), timeout=60)
+        spec = {
+            "id": "v-lock",
+            "type": "vm_accept",
+            "sha": "a" * 40,
+            "verify": ["echo ok"],
+        }
+        run_dir = Path(self.state, "runs", "vmlock-1")
+        holder_script = (
+            "import fcntl, os, pathlib, sys\n"
+            "d = pathlib.Path(sys.argv[1])\n"
+            "d.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
+            "fd = os.open(d / 'run.lock', os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", holder_script, str(run_dir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def cleanup() -> None:
+            if holder.poll() is None:
+                holder.kill()
+            holder.communicate(timeout=10)
+
+        self.addCleanup(cleanup)
+        self.assertEqual(holder.stdout.readline().strip(), "ready")
+
+        ledger_path = Path(self.state, "ledger.jsonl")
+
+        def ledger_snapshot():
+            return (ledger_path.exists(), ledger_path.read_bytes() if ledger_path.exists() else None)
+
+        before_ledger = ledger_snapshot()
+        recorded: list[list[str]] = []
+
+        def fake_run_json(cmd, _env, _cfg_dir, _label, _status, **_kw):
+            recorded.append(list(cmd))
+            if "next" in cmd:
+                return {"node": "vmlock-1-vm-accept"}
+            return {"ok": True}
+
+        with patch.object(engine_pin, "check_start", side_effect=AssertionError("check_start must not be called")), \
+                patch.object(self.ledger, "read_events", side_effect=AssertionError("read_events must not be called while busy")):
+            with self.assertRaises(engine_pin.EngineStartRefused) as caught:
+                workro_dispatch.drive_vm_accept(
+                    (1, "spec-lock.json", spec), ({}, {}), "vmlock", args_ns, self.ledger, fake_run_json
+                )
+        self.assertEqual(caught.exception.reason, "run_busy")
+        self.assertEqual(ledger_snapshot(), before_ledger)
+        self.assertEqual(recorded, [])
+        self.assertFalse((run_dir / "vmlock-1-vm-accept-handover.json").exists())
+
+        _, stderr = holder.communicate(input="\n", timeout=10)
+        self.assertEqual(holder.returncode, 0, stderr)
+
+        with patch.object(engine_pin, "check_start", side_effect=AssertionError("check_start must not be called")):
+            ok1 = workro_dispatch.drive_vm_accept(
+                (1, "spec-lock.json", spec), ({}, {}), "vmlock", args_ns, self.ledger, fake_run_json
+            )
+            self.assertTrue(ok1)
+            first_count = len(recorded)
+            self.assertGreater(first_count, 0)
+
+            ok2 = workro_dispatch.drive_vm_accept(
+                (1, "spec-lock.json", spec), ({}, {}), "vmlock", args_ns, self.ledger, fake_run_json
+            )
+            self.assertTrue(ok2)
+            self.assertGreater(len(recorded), first_count)
+        self.assertFalse((run_dir / "engine.json").exists())
 
 
 class VMPlaneBreakerDispatchTests(_VMFreeMixin, unittest.TestCase):
