@@ -1,5 +1,6 @@
 """Synthetic forced-command and sequential deployment checks. No external transports."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -96,12 +97,16 @@ sys.exit(int((home / "exit").read_text()) if (home / "exit").exists() else 0)
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
 
     def install(self, label="A"):
         home = self.tmp / label
+        home.mkdir()
+        scratch = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
+        self.addCleanup(scratch.cleanup)
+        write(home / "temp-dir", os.path.realpath(scratch.name))
         root = home / "dest"
         for name, data in zip(FILES, [DEPLOY, "gate\n", "gate\n", DRIFT, (ROOT / "scripts/deploy-host.sh").read_text()]):
             write(root / "scripts" / name, data, True)
@@ -124,6 +129,8 @@ class Fixture(unittest.TestCase):
         if original is not None:
             environment["SSH_ORIGINAL_COMMAND"] = original
         environment.update(env or {})
+        if original is None:
+            environment["TMPDIR"] = (home / "temp-dir").read_text()
         environment = {k: v for k, v in environment.items() if v is not None}
         result = subprocess.run([str(home / "dest/scripts/deploy-host.sh"), *args], cwd=self.tmp,
                                 capture_output=True, text=True, env=environment, timeout=20)
@@ -350,7 +357,17 @@ class DeployHostsTests(Fixture):
             self.assertRegex(value, r"^[0-9a-f]{64}$")
             return value
 
+        # Directory traversal visits top-level files before src. Verify global byte order.
+        release = a / "dest/release"
+        ordered = sorted((p for p in release.rglob("*") if p.is_file()),
+                         key=lambda p: os.fsencode(p.relative_to(release)))
+        frames = []
+        for path in ordered:
+            data = path.read_bytes()
+            frames.append(os.fsencode(path.relative_to(release)) + b"\0" + bytes([bool(path.stat().st_mode & 0o111)])
+                          + len(data).to_bytes(8, "big") + data)
         initial = digest(a)
+        self.assertEqual(initial, hashlib.sha256(b"".join(frames)).hexdigest())
         self.assertEqual(initial, digest(b))
         p = b / "dest/release/x"
         p.chmod(0o700)
@@ -379,14 +396,12 @@ class DeployHostsTests(Fixture):
 
     def test_d10_bounded_private_answers(self):
         # Exercise the default runner and the process file descriptors at the CLI boundary.
-        root = self.tmp / "private-root"
-        hosts = [dict(name="A", transport="local", deploy_root=str(root))]
+        hosts = [dict(name="A", transport="ssh", alias="route-private")]
         write(self.tmp / "deploy.json", json.dumps({"hosts": hosts}))
         write(self.tmp / "bin/gh", '#!/bin/sh\nprintf "%s\\n" ' + SHA + '\n', True)
-        write(self.tmp / "bin/ssh", "#!/bin/sh\nexit 3\n", True)
         canary = "/synthetic/private route-private synthetic-credential"
         response = self.tmp / "response"
-        write(root / "scripts/deploy-host.sh", '#!/bin/sh\necho "' + canary + '" >&2\ncat "$HOME/response"\n', True)
+        write(self.tmp / "bin/ssh", '#!/bin/sh\necho "' + canary + '" >&2\ncat "$HOME/response"\n', True)
         env = dict(HOME=str(self.tmp), WORKRO_CONFIG_DIR=str(self.tmp), PYTHONPATH=str(ROOT / "src"),
                    PATH=str(self.tmp / "bin") + os.pathsep + os.environ["PATH"])
         line = json.dumps(GOOD) + "\n"
@@ -397,7 +412,7 @@ class DeployHostsTests(Fixture):
                 proc = subprocess.run([sys.executable, "-B", "-m", "workro.deploy_hosts", "--repo", REPO,
                                        "--commit", SHA], cwd=self.tmp, env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(proc.stderr, "")
-                self.assertNotIn(str(root), proc.stdout)
+                self.assertNotIn(str(self.tmp), proc.stdout)
                 for word in canary.split(): self.assertNotIn(word, proc.stdout)
                 self.assertLess(len(proc.stdout), 4096)
                 report = json.loads(proc.stdout)
