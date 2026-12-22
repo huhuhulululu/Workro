@@ -1863,8 +1863,22 @@ def _dispatch_data_level_refusal(ledger, events, node_id, placement_override=Non
     if env_pin is not None and env_pin["data_level"] == "local_only":
         if placement_override is not None:
             err, parsed = parse_run_placement_constraint(placement_override)
-            if err is None and parsed[0] != "any" and parsed != ("host", "local") and parsed != ("placement", "local"):
-                return "data_level_local_only"
+            if err is None and parsed[0] != "any":
+                kind, val = parsed
+                if kind == "placement" and val != "local":
+                    return "data_level_local_only"
+                if kind == "agent_placement" and val[1] != "local":
+                    return "data_level_local_only"
+                if kind in ("lane", "auto") and not (kind == "auto" and val == "local"):
+                    try:
+                        lanes_doc = read_optional_config_object(resolve_config_dir() / "lanes.json")
+                    except ConfigFileError:
+                        lanes_doc = {}
+                    raw_lanes = lanes_doc.get("lanes") if isinstance(lanes_doc, dict) else None
+                    if isinstance(raw_lanes, list):
+                        res_err, matched = workro_route._resolve_run_constraint_lanes(parsed, raw_lanes)
+                        if res_err is None and matched and not any(lane.get("placement") == "local" for lane in matched):
+                            return "data_level_local_only"
         latest_rt = next((ev for ev in reversed(events) if ev.get("node") == node_id and ev.get("type") == "route"), None)
         if latest_rt is not None and latest_rt.get("placement") not in (None, "local"):
             return "data_level_local_only"

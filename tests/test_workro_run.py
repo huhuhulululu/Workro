@@ -3238,8 +3238,8 @@ class WorkroRunRealEndToEndPlacementTests(_WorkroRunRealEndToEndBase, unittest.T
             ("stopped_lane", "normal", False, "claude-stopped", ("no_legal_candidate", "lane_not_live")),
             ("unknown_host", "normal", False, "remote-z", ("unknown_placement_constraint",)),
             ("local_only_remote", "local_only", False, "remote-a", ("data_level_local_only",)),
-            ("phi_remote", "phi", False, "remote-a", ("data_level_local_only",)),
-            ("repo_local_only_remote", "normal", True, "remote-a", ("no_legal_candidate", "local_only")),
+            ("phi_remote", "phi", False, "remote-a", ("data_level_phi_no_model",)),
+            ("repo_local_only_remote", "normal", True, "remote-a", ("data_level_local_only",)),
             ("stage_local_only", "normal", False, "remote-a", ("no_legal_candidate", "local_only")),
             ("malformed_empty", "normal", False, "", ("invalid --implement-placement",)),
         )

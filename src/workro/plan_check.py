@@ -1409,7 +1409,7 @@ def _ledger_run_data_level(ledger_path: Path, run_id: str) -> Optional[str]:
         return None
     if os.path.islink(ledger_path) or not ledger_path.is_file():
         raise ValueError("ledger path must be a regular file")
-    prefix = f"{run_id}-"
+    impl_id, rev_id, rev_prefix = f"{run_id}-impl", f"{run_id}-rev", f"{run_id}-rev-"
     levels: List[str] = []
     with open(ledger_path, "r", encoding="utf-8") as fh:
         for raw in fh:
@@ -1425,7 +1425,9 @@ def _ledger_run_data_level(ledger_path: Path, run_id: str) -> Optional[str]:
             if ev.get("type") not in ("handover", "graph_accepted"):
                 continue
             node = ev.get("node")
-            if not isinstance(node, str) or (node != run_id and not node.startswith(prefix)):
+            if not isinstance(node, str) or (
+                node not in (run_id, impl_id, rev_id) and not node.startswith(rev_prefix)
+            ):
                 continue
             lv = ev.get("data_level")
             if type(lv) is str and lv in policy.VALID_DATA_LEVELS:
@@ -1517,13 +1519,27 @@ def decide_run_data_level(
             candidates.append(ledger_lv)
     effective = policy.stricter_data_level(*candidates)
     if existing is not None and effective != existing[2]["data_level"]:
-        doc = {
-            "version": 1,
-            "repo": repo,
-            "data_level": effective,
-            "repo_policy_sha256": decision.policy_digest,
-        }
-        _write_data_level_pin_files(run_dir / "data-level", doc)
+        from workro import ledger as workro_ledger
+
+        def _persist_tightened() -> None:
+            nonlocal effective
+            cur = _read_existing_data_level_pin(run_dir, repo)
+            if cur is not None:
+                effective = policy.stricter_data_level(effective, cur[2]["data_level"])
+            if cur is None or effective != cur[2]["data_level"]:
+                doc = {
+                    "version": 1,
+                    "repo": repo,
+                    "data_level": effective,
+                    "repo_policy_sha256": decision.policy_digest,
+                }
+                _write_data_level_pin_files(run_dir / "data-level", doc)
+
+        if state_dir_path is not None:
+            with workro_ledger.Ledger(state_dir_path).exclusive_lock():
+                _persist_tightened()
+        else:
+            _persist_tightened()
     if effective == policy.NO_MODEL_LEVEL:
         raise policy.DataLevelStop(
             policy.DATA_LEVEL_NO_MODEL_REASON,
