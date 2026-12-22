@@ -158,7 +158,7 @@ if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/pulls/42":
         "base": {{"ref": "main", "repo": {{"full_name": repo}}}},
         "head": {{"sha": state["head"]}},
     }}
-    if "pr_changed_files" in state and state["pr_changed_files"] is not "__omit__":
+    if "pr_changed_files" in state and state["pr_changed_files"] != "__omit__":
         pr["changed_files"] = state["pr_changed_files"]
     print(json.dumps(pr))
     sys.exit(0)
@@ -311,7 +311,7 @@ repo = os.environ["FAKE_REPO"]
 
 if args[:2] == ["pr", "merge"]:
     sys.exit(0)
-assert args[0] == "api" and args[2:] == ["--hostname", "github.com"], args
+assert args[0] == "api" and len(args) == 4 and args[2] == "--hostname" and bool(args[3]), args
 ep = args[1]
 if ep == "user":
     if state.get("user_rc", 0) != 0:
@@ -1109,6 +1109,493 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         )
         self.assertEqual(mod.match_high_tier_path(["deploy.sh"], patterns), "deploy.sh")
         self.assertEqual(mod.match_high_tier_path(["a/b/c.sh"], patterns), "a/b/c.sh")
+
+        # Bare suffix pattern matches root-level files only; ** spans directories; trailing / is dir-only.
+        bare = mod._parse_high_tier_paths("*.sh\n", "high-tier-paths")
+        self.assertEqual(mod.match_high_tier_path(["deploy.sh"], bare), "deploy.sh")
+        self.assertIsNone(mod.match_high_tier_path(["scripts/deploy-main.sh"], bare))
+
+        plain_dir = mod._parse_high_tier_paths("scripts/lib\n", "high-tier-paths")
+        self.assertEqual(mod.match_high_tier_path(["scripts/lib"], plain_dir), "scripts/lib")
+        self.assertEqual(mod.match_high_tier_path(["scripts/lib/deploy_gate.py"], plain_dir), "scripts/lib/deploy_gate.py")
+        self.assertIsNone(mod.match_high_tier_path(["scripts/library.py"], plain_dir))
+
+        any_subdir = mod._parse_high_tier_paths("**/\n", "high-tier-paths")
+        self.assertIsNone(mod.match_high_tier_path(["root.txt"], any_subdir))
+        self.assertEqual(mod.match_high_tier_path(["dir/file.txt"], any_subdir), "dir/file.txt")
+
+    # ---- Round 2 findings (F1-F10, F12, F15) ----
+
+    def _load_gate_module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_test_deploy_gate_r2", str(DEPLOY_GATE_PY))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_f1_shallow_clone_unavailable_parent_refuses_and_true_root_allowed(self):
+        # 1. Shallow clone whose merged commit deletes a protected file and whose parent is absent.
+        dg = _DeployGateHarness(self)
+        (dg.src / "scripts" / "lib").mkdir(parents=True)
+        (dg.src / "scripts/lib/protected.py").write_text("keep\n", encoding="utf-8")
+        dg.commit_all("add protected")
+        (dg.src / "scripts/lib/protected.py").unlink()
+        (dg.src / "README.md").write_text("updated\n", encoding="utf-8")
+        tip = dg.commit_all("delete protected")
+
+        shallow_dir = dg.root / "shallow"
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(dg.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+        }
+        subprocess.run(
+            [test_ops_scripts.REAL_GIT, "clone", "-q", "--depth", "1", f"file://{dg.src}", str(shallow_dir)],
+            env=git_env,
+            check=True,
+        )
+        # First deployment: remove last-deployed so cmd_verify checks `tip` directly.
+        (dg.gate_state / "last-deployed").unlink()
+        _write_mode_600(dg.gate_state / "high-tier-paths", "scripts/lib/**\n")
+        dg.src = shallow_dir
+        dg.target_commit = tip
+        dg.state["statuses_by_head"] = {HEAD_A: [_status("88/review", "success", "operator")]}
+        cp = dg.verify()
+        self.assertEqual(cp.returncode, 3, cp.stdout + cp.stderr)
+        self.assertIn("commit_parent_unavailable", cp.stderr)
+
+        # 2. A true root commit (no recorded parent) still uses the root diff cleanly.
+        dg_root = _DeployGateHarness(self)
+        true_root = dg_root.root / "true-root"
+        true_root.mkdir()
+        dg_root.src = true_root
+        dg_root._git("init", "-q", "-b", "main")
+        (true_root / "scripts" / "lib").mkdir(parents=True)
+        (true_root / "scripts/lib/protected.py").write_text("root\n", encoding="utf-8")
+        root_sha = dg_root.commit_all("true root")
+        (dg_root.gate_state / "last-deployed").unlink()
+        _write_mode_600(dg_root.gate_state / "high-tier-paths", "scripts/lib/**\n")
+        dg_root.target_commit = root_sha
+        dg_root.state["statuses_by_head"] = {HEAD_A: [_status("88/review", "success", "operator")]}
+        cp_root_refuse = dg_root.verify()
+        self.assertEqual(cp_root_refuse.returncode, 3, cp_root_refuse.stdout + cp_root_refuse.stderr)
+        self.assertIn("tier=high reason=path:scripts/lib/protected.py", cp_root_refuse.stdout)
+        dg_root.state["statuses_by_head"] = {
+            HEAD_A: [
+                _status("88/review", "success", "operator"),
+                _status("88/blind", "success", "operator"),
+            ]
+        }
+        cp_root_ok = dg_root.verify()
+        self.assertEqual(cp_root_ok.returncode, 0, cp_root_ok.stdout + cp_root_ok.stderr)
+
+    def test_f2_resolve_deploy_root_matches_engine_pin_with_symlink_parent(self):
+        from workro import engine_pin, policy
+
+        mod = self._load_gate_module()
+        td = tempfile.TemporaryDirectory(prefix="workro-f2-")
+        self.addCleanup(td.cleanup)
+        base = Path(os.path.realpath(td.name))
+
+        root_a = base / "root-a"
+        root_b = base / "root-b"
+        root_a.mkdir(mode=0o700)
+        root_b.mkdir(mode=0o700)
+        _write_mode_600(root_a / "state/deploy-main/trusted-actors", "operator\nreviewer\n")
+        _write_mode_600(root_b / "state/deploy-main/trusted-actors", "operator\nreviewer\n")
+        _write_mode_600(root_b / "state/deploy-main/trusted-signers", "signer\n")
+
+        dir_a = base / "dir-a"
+        dir_b = base / "dir-b"
+        sub_b = dir_b / "sub"
+        dir_a.mkdir()
+        sub_b.mkdir(parents=True)
+        (dir_a / "deploy.json").write_text(json.dumps({"deploy_root": str(root_a)}), encoding="utf-8")
+        (dir_b / "deploy.json").write_text(json.dumps({"deploy_root": str(root_b)}), encoding="utf-8")
+        (dir_a / "link").symlink_to(sub_b, target_is_directory=True)
+
+        cfg_with_parent = f"{dir_a}/link/.."
+        env = {"HOME": str(base / "home"), "WORKRO_CONFIG_DIR": cfg_with_parent}
+        ep_root, ep_src = engine_pin.resolve_deploy_root(policy.resolve_config_dir(env=env), env)
+        self.assertEqual(ep_src, "deploy.json")
+        self.assertEqual(ep_root, root_b)
+
+        resolved = mod.resolve_deploy_root(env)
+        self.assertEqual(resolved, str(ep_root))
+
+        # End-to-end at merge-pr.sh: must pick root_b (with trusted-signers=signer), refusing operator self-sign.
+        mh = _MergePrHarness(self)
+        (dir_a / "denylist.txt").write_text("# empty\n", encoding="utf-8")
+        (dir_b / "denylist.txt").write_text("# empty\n", encoding="utf-8")
+        mh.state["statuses_by_head"] = {mh.head: [_status("88/review", "success", "operator")]}
+        cp_m, calls_m = mh.run(env_overrides={"WORKRO_DEPLOY_ROOT": None, "WORKRO_CONFIG_DIR": cfg_with_parent})
+        self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+        self.assertIn("signature_untrusted", cp_m.stdout)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+        # End-to-end at ship: must pick root_b (with trusted-signers=signer), refusing reviewer (actors-only).
+        cli = self._ship()
+        cli.deploy_root = None
+        cli.env_overrides = {"WORKRO_CONFIG_DIR": cfg_with_parent}
+        res_s = cli.invoke()
+        self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+        self.assertIn("signature_untrusted", res_s.stderr)
+        self.assertEqual(cli.dispatches, [])
+
+    def test_f3_changed_files_completeness_checked_every_tier_with_or_without_high_tier_paths(self):
+        for with_paths in (False, True):
+            for tier in ("normal", "high"):
+                with self.subTest(with_paths=with_paths, tier=tier):
+                    statuses = [_status("88/review", "success", "reviewer")]
+                    if tier == "high":
+                        statuses.append(_status("88/blind", "success", "reviewer"))
+
+                    # ship
+                    cli = self._ship()
+                    cli.task = cli.evidence(7, test_ship.HEAD, tier)
+                    if with_paths:
+                        _write_mode_600(cli.deploy_root / "state/deploy-main/high-tier-paths", "scripts/lib/**\n")
+                    cli.head_statuses = {test_ship.HEAD: statuses}
+                    cli.pr_files = {7: (2, [[{"filename": "src/item.py", "status": "modified"}]])}
+                    res_s = cli.invoke()
+                    self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+                    self.assertIn("changed_files_incomplete", res_s.stderr)
+                    self.assertEqual(cli.dispatches, [])
+
+                    # merge-pr.sh
+                    mh = _MergePrHarness(self)
+                    if with_paths:
+                        _write_mode_600(mh.gate_state / "high-tier-paths", "scripts/lib/**\n")
+                    mh.state["pr_changed_files"] = 2
+                    mh.state["files_pages"] = [[{"filename": "feature.txt", "status": "added"}]]
+                    mh.state["statuses_by_head"] = {mh.head: statuses}
+                    cp_m, calls_m = mh.run("--tier", tier)
+                    self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+                    self.assertIn("changed_files_incomplete", cp_m.stdout)
+                    self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+        # deploy_gate merge with high-tier-paths absent also checks completeness.
+        dg = _DeployGateHarness(self)
+        dg.state["pr_changed_files"] = 2
+        dg.state["files_pages"] = [[{"filename": "normal.txt", "status": "added"}]]
+        cp_dm, calls_dm = dg.merge()
+        self.assertEqual(cp_dm.returncode, 3, cp_dm.stdout + cp_dm.stderr)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_dm))
+
+    def test_f4_overlapping_files_api_pages_duplicate_row_refused(self):
+        page1 = [{"filename": f"docs/f{i:03d}.md", "status": "modified"} for i in range(100)]
+        # Page 2 repeats docs/f099.md instead of providing a 101st distinct file.
+        page2_dup = [{"filename": "docs/f099.md", "status": "modified"}]
+
+        mh = _MergePrHarness(self)
+        mh.state["pr_changed_files"] = 101
+        mh.state["files_pages"] = [page1, page2_dup]
+        mh.state["statuses_by_head"] = {
+            mh.head: [
+                _status("88/review", "success", "operator"),
+                _status("88/blind", "success", "operator"),
+            ]
+        }
+        cp_m, calls_m = mh.run("--tier", "normal")
+        self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+        self.assertIn("changed_files_incomplete", cp_m.stdout)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+        # Single-page duplicate with matching raw count also refused at ship.
+        cli = self._ship()
+        cli.task = cli.evidence(7, test_ship.HEAD, "normal")
+        cli.head_statuses = {test_ship.HEAD: [_status("88/review", "success", "reviewer")]}
+        cli.pr_files = {
+            7: (
+                2,
+                [
+                    [
+                        {"filename": "src/item.py", "status": "modified"},
+                        {"filename": "src/item.py", "status": "modified"},
+                    ]
+                ],
+            )
+        }
+        res_s = cli.invoke()
+        self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+        self.assertIn("changed_files_incomplete", res_s.stderr)
+        self.assertEqual(cli.dispatches, [])
+
+    def test_f5_git_commit_changed_files_ignores_local_diff_config(self):
+        dg = _DeployGateHarness(self)
+        sub_sha_1 = "1" * 40
+        sub_sha_2 = "2" * 40
+        dg._git("update-index", "--add", "--cacheinfo", f"160000,{sub_sha_1},vendor/sub")
+        dg._git("commit", "-q", "-m", "add submodule gitlink")
+        dg.base_commit = dg._git("rev-parse", "HEAD")
+        _write_mode_600(dg.gate_state / "last-deployed", dg.base_commit + "\n")
+
+        dg._git("update-index", "--add", "--cacheinfo", f"160000,{sub_sha_2},vendor/sub")
+        dg._git("commit", "-q", "-m", "update submodule pointer")
+        dg.target_commit = dg._git("rev-parse", "HEAD")
+
+        # Configure hostile/misleading diff settings in repo config.
+        ext_diff = dg.root / "bad-ext-diff.sh"
+        ext_diff.write_text("#!/bin/sh\necho bad-ext-diff >&2\nexit 1\n", encoding="utf-8")
+        ext_diff.chmod(0o700)
+        dg._git("config", "diff.ignoreSubmodules", "all")
+        dg._git("config", "submodule.sub.ignore", "all")
+        dg._git("config", "diff.renames", "copies")
+        dg._git("config", "diff.external", str(ext_diff))
+        dg._git("config", "diff.relative", "true")
+
+        _write_mode_600(dg.gate_state / "high-tier-paths", "vendor/**\n")
+        dg.state["statuses_by_head"] = {HEAD_A: [_status("88/review", "success", "operator")]}
+        cp = dg.verify()
+        self.assertEqual(cp.returncode, 3, cp.stdout + cp.stderr)
+        self.assertIn("tier=high reason=path:vendor/sub", cp.stdout)
+
+        # With valid 88/blind, verify succeeds despite diff.external=/bad-ext-diff.
+        dg.state["statuses_by_head"] = {
+            HEAD_A: [
+                _status("88/review", "success", "operator"),
+                _status("88/blind", "success", "operator"),
+            ]
+        }
+        cp_ok = dg.verify()
+        self.assertEqual(cp_ok.returncode, 0, cp_ok.stdout + cp_ok.stderr)
+        self.assertIn("tier=high reason=path:vendor/sub", cp_ok.stdout)
+
+    def test_f6_merger_checked_against_trusted_actors_without_trusted_signers(self):
+        bad_mergers = (
+            ("unlisted_user", {"login": "stranger", "type": "User"}, "merger_untrusted"),
+            ("bot_type", {"login": "operator", "type": "Bot"}, "merger_untrusted"),
+            ("bot_login", {"login": "operator[bot]", "type": "User"}, "merger_untrusted"),
+            ("missing_login", {}, "merger_missing"),
+        )
+        for label, user_doc, expected_code in bad_mergers:
+            with self.subTest(case=label):
+                # ship without trusted-signers
+                cli = self._ship()
+                cli.gh_user = user_doc
+                cli.head_statuses = {
+                    test_ship.HEAD: [
+                        _status("88/review", "success", "reviewer"),
+                        _status("88/blind", "success", "reviewer"),
+                    ]
+                }
+                res_s = cli.invoke()
+                self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+                self.assertIn(expected_code, res_s.stderr)
+                self.assertEqual(cli.dispatches, [])
+
+                # merge-pr.sh without trusted-signers
+                mh = _MergePrHarness(self)
+                mh.state["user"] = user_doc
+                mh.state["statuses_by_head"] = {mh.head: [_status("88/review", "success", "reviewer")]}
+                cp_m, calls_m = mh.run("--tier", "normal")
+                self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+                self.assertIn(expected_code, cp_m.stdout)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+    def test_f7_trusted_signers_checks_every_88_status_even_unconfigured(self):
+        # 1. Deploy gate configured with non-88 context workro/review only; head also has 88/review
+        # posted by merger (operator) or by actors-only (reviewer) -> must refuse.
+        for label, bad_creator, expected_code in (
+            ("merger_posted_unconfigured_88_review", "operator", "signer_matches_merger"),
+            ("actors_only_posted_unconfigured_88_review", "reviewer", "signature_untrusted"),
+        ):
+            with self.subTest(case=label):
+                dg = _DeployGateHarness(self)
+                _write_mode_600(dg.gate_state / "trusted-signers", "signer\noperator\n" if bad_creator == "operator" else "signer\n")
+                dg.state["merged_by"] = {"login": "operator", "type": "User"}
+                dg.state["user"] = {"login": "operator", "type": "User"}
+                dg.state["statuses_by_head"] = {
+                    HEAD_A: [
+                        _status("workro/review", "success", "operator"),
+                        _status("88/review", "success", bad_creator),
+                    ]
+                }
+                cp_v = dg.verify("--review-context=workro/review")
+                self.assertEqual(cp_v.returncode, 3, cp_v.stdout + cp_v.stderr)
+                cp_m, calls_m = dg.merge("--review-context=workro/review")
+                self.assertEqual(cp_m.returncode, 3, cp_m.stdout + cp_m.stderr)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+                # Extra unconfigured 88/custom at ship and merge-pr.sh also refused.
+                cli = self._ship()
+                _write_mode_600(
+                    cli.deploy_root / "state/deploy-main/trusted-signers",
+                    "signer\noperator\n" if bad_creator == "operator" else "signer\n",
+                )
+                cli.gh_user = {"login": "operator", "type": "User"}
+                cli.head_statuses = {
+                    test_ship.HEAD: [
+                        _status("88/review", "success", "signer"),
+                        _status("88/blind", "success", "signer"),
+                        _status("88/custom", "success", bad_creator),
+                    ]
+                }
+                res_s = cli.invoke()
+                self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+                self.assertIn(expected_code, res_s.stderr)
+                self.assertEqual(cli.dispatches, [])
+
+                mh = _MergePrHarness(self)
+                _write_mode_600(
+                    mh.gate_state / "trusted-signers",
+                    "signer\noperator\n" if bad_creator == "operator" else "signer\n",
+                )
+                mh.state["user"] = {"login": "operator", "type": "User"}
+                mh.state["statuses_by_head"] = {
+                    mh.head: [
+                        _status("88/review", "success", "signer"),
+                        _status("88/custom", "success", bad_creator),
+                    ]
+                }
+                cp_mp, calls_mp = mh.run("--tier", "normal")
+                self.assertEqual(cp_mp.returncode, 9, cp_mp.stdout + cp_mp.stderr)
+                self.assertIn(expected_code, cp_mp.stdout)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_mp))
+
+        # Positive control: unconfigured 88/custom posted by listed signer != merger passes.
+        dg_ok = _DeployGateHarness(self)
+        _write_mode_600(dg_ok.gate_state / "trusted-signers", "signer\n")
+        dg_ok.state["merged_by"] = {"login": "operator", "type": "User"}
+        dg_ok.state["statuses_by_head"] = {
+            HEAD_A: [
+                _status("workro/review", "success", "operator"),
+                _status("88/custom", "success", "signer"),
+            ]
+        }
+        self.assertEqual(dg_ok.verify("--review-context=workro/review").returncode, 0)
+
+    def test_f8_cmd_verify_checks_policy_files_when_no_new_commits(self):
+        dg = _DeployGateHarness(self)
+        # Set cursor equal to target -> zero new commits.
+        _write_mode_600(dg.gate_state / "last-deployed", dg.target_commit + "\n")
+        bad_signers = dg.gate_state / "trusted-signers"
+        bad_signers.write_text("signer\n", encoding="utf-8")
+        bad_signers.chmod(0o644)
+        cp = dg.verify()
+        self.assertEqual(cp.returncode, 3, cp.stdout + cp.stderr)
+
+        # Also broken high-tier-paths with zero new commits refuses.
+        bad_signers.unlink()
+        _write_mode_600(dg.gate_state / "high-tier-paths", "/abs/not-allowed\n")
+        cp2 = dg.verify()
+        self.assertEqual(cp2.returncode, 3, cp2.stdout + cp2.stderr)
+
+        # Removing broken optional files -> zero new commits succeeds and prints rule-off notices.
+        (dg.gate_state / "high-tier-paths").unlink()
+        cp3 = dg.verify()
+        self.assertEqual(cp3.returncode, 0, cp3.stdout + cp3.stderr)
+        self.assertIn("trusted-signers absent", cp3.stdout)
+        self.assertIn("high-tier-paths absent", cp3.stdout)
+
+    def test_f9_deploy_main_prints_tier_reason_and_rule_off_lines_on_success_and_refusal(self):
+        gate = test_deploy_gate.DeployGateTest()
+        self.addCleanup(gate.doCleanups)
+        gate.setUp()
+        gate.install()
+
+        ok = gate.deploy()
+        self.assertIn("trusted-signers absent", ok.stdout)
+        self.assertIn("high-tier-paths absent", ok.stdout)
+        self.assertIn("PR #7 tier=normal reason=default", ok.stdout)
+        self.assertIn("deploy-main: apply rc=0", ok.stdout)
+        self.assertIn("deploy-main: drift rc=0", ok.stdout)
+        self.assertEqual(ok.stderr, "")
+
+        # On refusal, stderr shows the rule-off line, tier, and reason.
+        _write_mode_600(gate.dest / "state/deploy-main/high-tier-paths", "src/**\n")
+        (gate.src / "src/sample").write_text("changed\n", encoding="utf-8")
+        gate.commit()
+        refused = gate.deploy(expected=3)
+        self.assertIn("trusted-signers absent", refused.stderr)
+        self.assertIn("PR #7 tier=high reason=path:src/sample", refused.stderr)
+
+    def test_f10_unreadable_or_directory_deploy_json_gives_named_refusal_with_guidance(self):
+        for kind in ("directory", "symlink", "bad_json"):
+            with self.subTest(kind=kind):
+                # ship
+                cli = self._ship()
+                cli.deploy_root = None
+                cfg_json = cli.config_dir / "deploy.json"
+                if kind == "directory":
+                    cfg_json.mkdir()
+                elif kind == "symlink":
+                    target = cli.config_dir / "real.json"
+                    target.write_text("{}", encoding="utf-8")
+                    cfg_json.symlink_to(target)
+                else:
+                    cfg_json.write_text("{not json", encoding="utf-8")
+                res_s = cli.invoke()
+                self.assertEqual(res_s.returncode, 1, res_s.stdout + res_s.stderr)
+                self.assertIn("deploy_config_invalid", res_s.stderr)
+                self.assertIn("WORKRO_DEPLOY_ROOT", res_s.stderr)
+                self.assertIn("deploy_root", res_s.stderr)
+                self.assertEqual(cli.dispatches, [])
+
+                # merge-pr.sh
+                mh = _MergePrHarness(self)
+                m_json = mh.cfg / "deploy.json"
+                if kind == "directory":
+                    m_json.mkdir()
+                elif kind == "symlink":
+                    target = mh.cfg / "real.json"
+                    target.write_text("{}", encoding="utf-8")
+                    m_json.symlink_to(target)
+                else:
+                    m_json.write_text("{not json", encoding="utf-8")
+                cp_m, calls_m = mh.run(env_overrides={"WORKRO_DEPLOY_ROOT": None})
+                self.assertEqual(cp_m.returncode, 9, cp_m.stdout + cp_m.stderr)
+                self.assertIn("deploy_config_invalid", cp_m.stdout)
+                self.assertIn("WORKRO_DEPLOY_ROOT", cp_m.stdout)
+                self.assertIn("deploy_root", cp_m.stdout)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls_m))
+
+    def test_f12_high_tier_paths_malformed_character_ranges_refused(self):
+        mod = self._load_gate_module()
+        malformed = (
+            "src/[z-a].py",
+            "src/[9-0].py",
+            "src/[!z-a].py",
+            "src/[a-z-0].py",
+            "src/[a--].py",
+            "src/[--a].py",
+            "src/[[:alpha:]].py",
+        )
+        for pat in malformed:
+            with self.subTest(pattern=pat):
+                with self.assertRaises(mod.SignatureCheckError) as cm:
+                    mod._parse_high_tier_paths(pat + "\n", "high-tier-paths")
+                self.assertEqual(cm.exception.code, "high_tier_paths_invalid")
+
+        # End-to-end refusal with descending range at deploy gate verify.
+        dg = _DeployGateHarness(self)
+        _write_mode_600(dg.gate_state / "high-tier-paths", "src/[z-a].py\n")
+        self.assertEqual(dg.verify().returncode, 3)
+
+        # Positive control: valid character ranges parse and match.
+        valid = mod._parse_high_tier_paths("src/[a-z0-9].py\nsrc/[!0-9].py\nsrc/[-a].py\nsrc/[a-].py\n", "high-tier-paths")
+        self.assertEqual(mod.match_high_tier_path(["src/k.py"], valid), "src/k.py")
+        self.assertEqual(mod.match_high_tier_path(["src/7.py"], valid), "src/7.py")
+        self.assertEqual(mod.match_high_tier_path(["src/-.py"], valid), "src/-.py")
+
+    def test_f15_merge_pr_empty_or_repeated_tier_refused(self):
+        bad_flag_lists = (
+            ("--tier", ""),
+            ("--tier=",),
+            ("--tier", "", "--tier", "high"),
+            ("--tier", "high", "--tier", ""),
+            ("--tier=", "--tier=high"),
+            ("--tier=high", "--tier="),
+            ("--tier", "normal", "--tier", "high"),
+        )
+        for flags in bad_flag_lists:
+            with self.subTest(flags=flags):
+                mh = _MergePrHarness(self)
+                cp, calls = mh.run(*flags)
+                self.assertEqual(cp.returncode, 2, cp.stdout + cp.stderr)
+                self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls))
 
 
 if __name__ == "__main__":

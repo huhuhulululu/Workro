@@ -449,20 +449,22 @@ class Hosted:
                 self._printed_notices.add(notice)
                 print(f"workro-ship: {notice}", file=sys.stderr)
 
-        merger_login = None
-        merger_user = None
-        if policy.trusted_signers is not None:
-            try:
-                merger_user = self.api_endpoint("user", reason="merger_missing")
-            except Refused:
-                raise Refused("merger_missing", detail="gh signed-in user unavailable") from None
-            if (
-                not isinstance(merger_user, dict)
-                or not isinstance(merger_user.get("login"), str)
-                or not merger_user["login"].strip()
-            ):
-                raise Refused("merger_missing", detail="gh signed-in login missing")
-            merger_login = merger_user["login"].strip()
+        try:
+            merger_user = self.api_endpoint("user", reason="merger_missing")
+        except Refused:
+            raise Refused("merger_missing", detail="gh signed-in user unavailable") from None
+        if (
+            not isinstance(merger_user, dict)
+            or not isinstance(merger_user.get("login"), str)
+            or not merger_user["login"].strip()
+        ):
+            raise Refused("merger_missing", detail="gh signed-in login missing")
+        ok_merger, merger_info = gate.validate_actor(
+            merger_user, policy.trusted_actors, "合并者", tasks[-1].head
+        )
+        if not ok_merger:
+            raise Refused("merger_untrusted", detail=merger_info)
+        merger_login = merger_user["login"].strip()
 
         def _api_json(endpoint, _context_sha, _label):
             try:
@@ -488,13 +490,6 @@ class Hosted:
                 )
             except gate.SignatureCheckError as exc:
                 raise Refused(exc.code, detail=exc.message) from None
-
-        if policy.trusted_signers is not None:
-            ok_merger, merger_info = gate.validate_actor(
-                merger_user, policy.trusted_actors, "合并者", tasks[-1].head
-            )
-            if not ok_merger:
-                raise Refused("merger_untrusted", detail=merger_info)
 
     def status(self, head, state, reason):
         require(not CONTEXT.startswith("88/"), "status_write_failed")
