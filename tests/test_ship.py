@@ -66,7 +66,6 @@ class ShipTest(unittest.TestCase):
         self.review = "success"
         self.gh_user = {"login": "operator", "type": "User"}
         self.head_statuses = None
-        self.pr_files = None
         self.paths = [CHANGE]
         self.run = {"id": RUN, "head_sha": MAIN, "head_branch": "main", "run_attempt": 1,
                     "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
@@ -251,33 +250,17 @@ class ShipTest(unittest.TestCase):
             return self.gh_user
         prefix = f"repos/{REPO}/"
         self.assertTrue(args[1].startswith(prefix))
-        raw_endpoint = args[1][len(prefix):]
-        endpoint = raw_endpoint.split("?")[0]
+        endpoint = args[1][len(prefix):].split("?")[0]
         if endpoint == "git/ref/heads/main":
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.main}}
-        if endpoint.startswith("pulls/") and endpoint.endswith("/files"):
-            pr = int(endpoint.split("/")[1])
-            page = 1
-            if "?" in raw_endpoint:
-                for part in raw_endpoint.split("?", 1)[1].split("&"):
-                    if part.startswith("page="):
-                        page = int(part.split("=", 1)[1])
-            if self.pr_files and pr in self.pr_files:
-                _, pages = self.pr_files[pr]
-                return pages[page - 1] if 1 <= page <= len(pages) else []
-            return [{"filename": p, "status": "modified"} for p in self.paths] if page == 1 else []
         if endpoint.startswith("pulls/"):
             pr = int(endpoint.split("/")[1])
             merged = self.merged and pr == 7
             if merged:
                 self.calls.append("MERGED")
-            changed_files = len(self.paths)
-            if self.pr_files and pr in self.pr_files:
-                changed_files = self.pr_files[pr][0]
             return {"number": pr, "base": {"ref": "main", "repo": {"full_name": REPO}},
                     "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
-                    "state": "closed" if merged or not self.prs[pr] else "open",
-                    "changed_files": changed_files}
+                    "state": "closed" if merged or not self.prs[pr] else "open"}
         if endpoint.startswith("commits/") and endpoint.endswith("/statuses"):
             sha = endpoint.split("/")[1]
             if self.head_statuses is not None and sha in self.head_statuses:

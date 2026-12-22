@@ -24,7 +24,7 @@ merged = os.getenv("MERGED") == "yes"
 pr = {"number": 7, "head": {"sha": "a" * 40}, "base": {"ref": "main",
       "repo": {"full_name": os.environ["REPO"]}}, "merged": merged,
       "state": "closed" if merged else "open", "merged_at": "2026-01-01" if merged else None,
-      "merge_commit_sha": os.environ["TARGET"], "merged_by": actor, "changed_files": 1}
+      "merge_commit_sha": os.environ["TARGET"], "merged_by": actor}
 if args[:2] == ["pr", "merge"]:
     sys.exit(0)
 assert args[0] == "api" and args[2:] == ["--hostname", "github.com"]
@@ -35,8 +35,6 @@ else:
     assert endpoint.startswith("repos/" + os.environ["REPO"] + "/")
     if endpoint.endswith("/pulls/7"):
         print(json.dumps(pr))
-    elif endpoint.startswith("repos/" + os.environ["REPO"] + "/pulls/7/files?"):
-        print(json.dumps([{"filename": "bin/sample", "status": "modified"}]))
     elif endpoint.endswith("/pulls"):
         print(json.dumps([pr]))
     elif endpoint.endswith("/statuses?per_page=100") and os.getenv("STATUSES"):
