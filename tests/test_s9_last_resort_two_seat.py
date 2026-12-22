@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.cli_harness import write_synthetic_repo_policy
 from workro import cli
 from workro import dispatch as workro_dispatch
 from workro.ledger import Ledger
@@ -175,6 +176,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
             ("readings-map.json", readings_map),
         ):
             (config_dir / name).write_text(json.dumps(doc), encoding="utf-8")
+        write_synthetic_repo_policy(config_dir, REPO)
 
     def _invoke(self, state_dir: str, config_dir: Path, *args: str, extra_env: dict | None = None):
         env = {
