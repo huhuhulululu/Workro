@@ -73,6 +73,8 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
     fields = {"phase": "ship", "repo": repo}
 
     def finish(status, reason, command=""):
+        if status == "refused" and not command:
+            command = deps.resume_command()
         fields.update(state="succeeded" if status == "done" else status, reason=reason, resume_command=command or None)
         fields["hosts"] = [dict(label=h["name"], commit=h["commit"], drift=int(h["drift"]),
                                release_hash=h["release_sha256"] or "unknown") for h in hosts.values()]
@@ -129,6 +131,8 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
             return finish("refused", "missing_merge")
         merges[str(pr)] = fields["merge_commit"] = commit
 
+    if journal.get("deferred"):
+        return finish("done", "wave_merged")
     if commit is None:
         return finish("done", "ok")
     reason = _deploy(run_dir, repo, commit, deps, hosts)

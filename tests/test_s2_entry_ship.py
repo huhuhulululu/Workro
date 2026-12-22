@@ -27,7 +27,7 @@ class EntryShipTests(unittest.TestCase):
         spec = self.run_dir / "spec.json"
         spec.write_text(json.dumps({"allowed_files": ["src/a", "src/b"]}), encoding="utf-8")
         self.child = dict(task="a", child_run="c1", spec=str(spec), pr=7, base_sha=BASE, head=HEAD, risk="normal")
-        self.journal = dict(repo=REPO, state_dir=str(self.engine), children=[self.child], deferred=["later"],
+        self.journal = dict(repo=REPO, state_dir=str(self.engine), children=[self.child], deferred=[],
                             merges={}, hosts=[], origin=None)
         self.deps = Mock()
         self.deps.pull.return_value = pull()
@@ -50,6 +50,7 @@ class EntryShipTests(unittest.TestCase):
 
     def phase(self, status, reason):
         count = self.deps.notify.call_count
+        deferred = list(self.journal["deferred"])
         result = entry_ship.run(self.run_dir, self.journal, deps=self.deps)
         self.assertEqual(set(result), {"phase", "status", "reason", "next_command", "updates"})
         self.assertEqual((result["phase"], result["status"], result["reason"]), ("ship", status, reason))
@@ -58,7 +59,7 @@ class EntryShipTests(unittest.TestCase):
         directory, fields, origin, kind = self.deps.notify.call_args.args
         self.assertEqual((directory, origin, kind, fields["reason"]), (self.run_dir, None, "status", reason))
         self.assertEqual(fields["state"], "succeeded" if status == "done" else status)
-        self.assertEqual(self.journal["deferred"], ["later"])
+        self.assertEqual(self.journal["deferred"], deferred)
         return result
 
     def test_signature_resume_exact_args_and_merge_recovery(self):
@@ -160,3 +161,22 @@ class EntryShipTests(unittest.TestCase):
         self.phase("refused", "deploy_unconfirmed")
         self.phase("refused", "deploy_unconfirmed")
         self.deps.deploy.assert_called_once()
+
+    def test_deferred_skips_deploy_and_refused_child_keeps_resume(self):
+        self.journal["deferred"] = ["later"]
+        self.deps.pull.return_value = pull(MERGE)
+        res = self.phase("done", "wave_merged")
+        self.assertEqual(res["updates"]["merges"], {"7": MERGE})
+        self.deps.deploy.assert_not_called()
+        self.deps.deploy_command.assert_not_called()
+
+        self.journal["children"].append(dict(self.child, child_run="c2", task="b", pr=8))
+        for side_effect, expected in (
+            ([pull(MERGE), pull(closed=True)], "pr_not_open"),
+            ([pull(MERGE), pull()], "missing_verdict_file"),
+        ):
+            self.deps.pull.side_effect = side_effect
+            refused = self.phase("refused", expected)
+            self.assertEqual(refused["next_command"], "workro resume --run r1")
+            self.assertEqual(refused["updates"]["merges"], {"7": MERGE})
+        self.deps.deploy.assert_not_called()
