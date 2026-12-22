@@ -189,8 +189,13 @@ class DeployRootScriptTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         del gate.env["STATE"]
         result = gate.deploy()
+        verifier = (
+            "deploy-gate: trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)\n"
+            "deploy-gate: high-tier-paths absent: path-based high-tier rule off\n"
+            "deploy-gate: PR #7 tier=normal reason=default\n"
+        )
         drift = f"drift=0 {gate.env['TARGET']}\n"
-        self.assertEqual(result.stdout, f"{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
+        self.assertEqual(result.stdout, f"{verifier}{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
         self.assertEqual(result.stderr, "")
         self.assertTrue(self.marker.is_file())
         self.assertEqual(self.marker.read_text(), f"{gate.dest}\n")
@@ -225,8 +230,13 @@ class DeployRootScriptTests(unittest.TestCase):
 
         result = gate.deploy()
 
+        verifier = (
+            "deploy-gate: trusted-signers absent: signer-differs rule off (using trusted-actors for 88/*)\n"
+            "deploy-gate: high-tier-paths absent: path-based high-tier rule off\n"
+            "deploy-gate: PR #7 tier=normal reason=default\n"
+        )
         drift = f"drift=0 {gate.env['TARGET']}\n"
-        self.assertEqual(result.stdout, f"{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
+        self.assertEqual(result.stdout, f"{verifier}{drift}deploy-main: apply rc=0\n{drift}deploy-main: drift rc=0\n")
         self.assertEqual(result.stderr, "")
         self.assertEqual(gate.cursor.read_text(), f"{gate.env['TARGET']}\n")
         self.assertEqual(stat.S_IMODE(gate.cursor.stat().st_mode), 0o600)
