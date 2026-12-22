@@ -275,13 +275,20 @@ class GoEndToEndTests(unittest.TestCase):
         # Kill between split and journal write -> resumes with same specs & no second split worker; half-written plan_dir refused
         orig_write = entry._write_json
         class _Kill(BaseException): pass
-        def kill_split(path, data):
-            if path.name == "journal.json" and data.get("phase") == "drive": raise _Kill()
-            orig_write(path, data)
-        with mock.patch.object(entry, "_write_json", side_effect=kill_split), self.assertRaises(_Kill):
+        split = intake_split.split_goal
+        def kill_split(*args, **kwargs):
+            split(*args, **kwargs)
+            raise _Kill()
+        with mock.patch.object(intake_split, "split_goal", side_effect=kill_split), self.assertRaises(_Kill):
             self._go("Update alpha.", "--repo", REPO)
-        run_id = next((self.state / "entry").iterdir()).name
+        run_dir, = (self.state / "entry").iterdir()
+        run_id = run_dir.name
         starts_after_split = len(self._orca_starts())
+        prompt = run_dir / "plan/alpha.md"
+        prompt.rename(run_dir / "saved.md")
+        rc, refused, _, _ = self._go("--resume", run_id)
+        self.assertEqual((rc, refused["reason"]), (1, "plan_dir_incomplete"))
+        (run_dir / "saved.md").rename(prompt)
         # Kill between drive and journal write -> resumes without second dispatch
         def kill_drive(path, data):
             if path.name == "journal.json" and data.get("phase") == "ship": raise _Kill()
@@ -302,14 +309,13 @@ class GoEndToEndTests(unittest.TestCase):
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"], prompt="Inline `beta_only` into alpha."), verify=["python3 scripts/leak_scan.py"])]})
         rc1, d1, _, _ = self._go("Bad scope.", "--repo", REPO)
         s_count = len(self._orca_starts())
+        routing = self.cfg / "routing.json"
+        routing.rename(self.cfg / "saved.json")
         rc2, d2, _, _ = self._go("--resume", d1["run"])
-        self.assertEqual((rc1, rc2, d1["reason"], d2["reason"], len(self._orca_starts())), (1, 1, "scope", "scope", s_count))
+        (self.cfg / "saved.json").rename(routing)
+        self.assertEqual((rc1, rc2, d1, len(self._orca_starts())), (1, 1, d2, s_count))
+        self.assertEqual(d1["reason"], "scope")
         self.assertNotIn("--resume", d1["next_command"]); self.assertIn("go ", d1["next_command"])
-        # Half-written plan_dir (no completion marker) is not treated as a finished plan
-        plan_dir = self.state / "entry" / d1["run"] / "plan"
-        (plan_dir / "alpha.json").write_text('{"id":"alpha","task_file":"alpha.md"}', encoding="utf-8")
-        rc3, d3, _, _ = self._go("--resume", d1["run"])
-        self.assertEqual((rc3, d3["status"], d3["reason"]), (1, "refused", "plan_dir_incomplete"))
         # Batch of two specs gives every task its own child_run and all six child fields
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
                                   dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"])]})

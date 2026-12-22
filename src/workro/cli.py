@@ -2093,47 +2093,71 @@ class _GoDeps:
         except (OSError, subprocess.TimeoutExpired) as exc: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command()) from exc
         return sha
 
-    def _load_plan_specs(self, plan_dir, run_dir, names):
-        plan_real, run_real, specs = Path(os.path.realpath(plan_dir)), Path(os.path.realpath(run_dir)), []
+    def _read_specs(self, plan_dir, names):
+        specs = []
         for name in names:
-            if not isinstance(name, str) or Path(name).name != name or name in (".", ".."): return None
-            spec_path = plan_real / name
-            if spec_path.is_symlink() or not spec_path.is_file(): return None
-            try: spec = json.loads(spec_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError): return None
-            task_file = spec.get("task_file") if isinstance(spec, dict) else None
-            if not isinstance(spec, dict) or not isinstance(spec.get("id"), str) or not spec["id"] or not isinstance(task_file, str) or not task_file.strip(): return None
-            task_raw = plan_real / task_file
-            task_real = Path(os.path.realpath(task_raw))
-            if task_raw.is_symlink() or not task_raw.is_file() or plan_real not in task_real.parents: return None
-            spec["task_file"] = os.path.relpath(task_real, run_real); specs.append(spec)
-        return specs or None
+            if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json"):
+                raise ValueError("invalid spec name")
+            path = plan_dir / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("missing spec")
+            spec = _load_json(path)
+            prompt = path.with_suffix(".md")
+            if (not isinstance(spec, dict) or spec.get("id") != path.stem or spec.get("task_file") != prompt.name
+                    or prompt.is_symlink() or not prompt.is_file()):
+                raise ValueError("missing task prompt")
+            specs.append(dict(spec, task_file=str(prompt.relative_to(plan_dir.parent))))
+        if not specs:
+            raise ValueError("empty plan")
+        return specs
 
     def split(self, goal_path, repo, checkout, base_sha, plan_dir, risk):
         plan_dir, run_dir = Path(plan_dir), Path(goal_path).parent
-        self._run, self._repo, self._checkout = run_dir.name, repo, checkout
         marker = plan_dir / ".plan-complete.json"
-        if os.path.lexists(marker):
-            doc = None
-            if not marker.is_symlink() and marker.is_file():
-                try: doc = json.loads(marker.read_text(encoding="utf-8"))
-                except (OSError, ValueError): pass
-            specs = self._load_plan_specs(plan_dir, run_dir, doc["specs"]) if isinstance(doc, dict) and doc.get("base_sha") == base_sha and isinstance(doc.get("specs"), list) else None
-            if specs is not None: return specs
-            raise entry.PhaseRefused("plan_dir_incomplete", self.resume_command())
-        if plan_dir.is_dir() and not plan_dir.is_symlink() and any(plan_dir.iterdir()):
-            raise entry.PhaseRefused("plan_dir_incomplete", self.resume_command())
+        manifest = run_dir / "entry-plan.json"
+        retry = self.resume_command()
+        try:
+            if marker.exists():  # Completion records from earlier runs list specs in execution order.
+                doc = _load_json(marker)
+                if doc["base_sha"] != base_sha:
+                    raise ValueError("wrong plan base")
+                return self._read_specs(plan_dir, doc["specs"])
+            previous = _load_json(manifest) if manifest.exists() else {}
+            if "refusal" in previous:
+                raise entry.PhaseRefused(previous["refusal"], self.go_command(repo, risk))
+            if any(plan_dir.iterdir()):
+                ids = previous.get("tasks")
+                if ids is None:  # An earlier version may have stopped before publishing its marker.
+                    worker, = (run_dir / "split-workers").glob("*/state.json")
+                    state = split_worker._load_state(worker.parent)
+                    if state["status"] != "finished":
+                        raise ValueError("no finished reply")
+                    reply = split_worker._read_reply(worker.parent, Path(state["reply_path"]))
+                    ids = [t["id"] for t in intake_split.parse_plan_reply(reply)["tasks"]]
+                specs = self._read_specs(plan_dir, [f"{task}.json" for task in ids])
+                by_id = {spec["id"]: spec for spec in specs}
+                return [by_id[task] for wave in workro_plan_check.group_waves(specs) for task in wave]
+        except (OSError, ValueError, KeyError, TypeError, intake_split.SplitRefused) as exc:
+            raise entry.PhaseRefused("plan_dir_incomplete", retry) from exc
         route_fn = self._split_route_fn or _split_route_fn(self._runner, self._gateway_runner)
-        reply_source = self._split_reply_source or split_worker.worker_reply_source(run_dir, runner=self._runner)
-        try: paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn, reply_source=reply_source, risk=risk, repo_id=repo)
+        source = self._split_reply_source or split_worker.worker_reply_source(run_dir, runner=self._runner)
+
+        def reply_source(*args):
+            reply = source(*args)
+            tasks = intake_split.parse_plan_reply(reply)["tasks"]
+            entry._write_json(manifest, {"tasks": [t.get("id") for t in tasks if isinstance(t, dict)]})
+            return reply
+
+        try:
+            paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn,
+                                           reply_source=reply_source, risk=risk, repo_id=repo)
         except intake_split.SplitRefused as exc:
             print(intake_split.render_refusal(exc)[0], file=sys.stderr)
-            parsed = exc.kind in _PARSED_SPLIT_REFUSALS or exc.message.startswith("plan_check:")
-            raise entry.PhaseRefused(exc.kind, self.go_command(repo, risk) if parsed else self.resume_command()) from exc
-        names = [p.name for p in paths]
-        specs = self._load_plan_specs(plan_dir, run_dir, names)
-        if specs is None: raise entry.PhaseRefused("plan_dir_incomplete", self.resume_command())
-        entry._write_json(marker, {"base_sha": base_sha, "specs": names}); return specs
+            if exc.kind in _PARSED_SPLIT_REFUSALS or exc.message.startswith("plan_check:"):
+                entry._write_json(manifest, {"refusal": exc.kind})
+                raise entry.PhaseRefused(exc.kind, self.go_command(repo, risk)) from exc
+            raise entry.PhaseRefused(exc.kind, retry) from exc
+        return self._read_specs(plan_dir, [p.name for p in paths])
 
     def _children_from_ledger(self, run, specs, journal):
         events, children = Ledger(journal["state_dir"]).read_events(), []
