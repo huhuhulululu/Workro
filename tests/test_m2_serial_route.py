@@ -28,6 +28,7 @@ from tests._helpers_cli_run import (  # noqa: E402
     write_exec as _write_exec,
     write_json_docs,
 )
+from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.test_workro_run import _init_git_repo, _isolated_checkout  # noqa: E402
 from workro import orca_probe  # noqa: E402
 
@@ -418,6 +419,7 @@ class SerialBatchRouteTests(unittest.TestCase):
             json.dumps({"local_workers": {"value": [2, 3]}}),
             encoding="utf-8",
         )
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
 
     def _write_stubs(self, **workro_overrides) -> None:
         orca_cfg = {

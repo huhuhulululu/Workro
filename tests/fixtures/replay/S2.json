@@ -6,7 +6,7 @@
       "risk": "normal",
       "repo": "phi-repo-a",
       "data": {
-        "repo_class": "phi",
+        "repo_class": "local_only",
         "task_local_only": false,
         "no_model_read": []
       },
