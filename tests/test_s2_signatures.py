@@ -651,6 +651,49 @@ class SharedSignatureVerifierTests(unittest.TestCase):
             cp, calls = mh_t.run(*bad_args)
             self.assertEqual(cp.returncode, 2); self.assertEqual(calls, [])
 
+    def test_list_m_direct_verify_head_signatures_table(self):
+        """List M (M1-M13): direct table coverage of verify_head_signatures."""
+        p_on = GATE.SignaturePolicy(frozenset({"operator", "reviewer"}), frozenset({"operator", "signer"}))
+        p_only = GATE.SignaturePolicy(frozenset({"operator", "reviewer"}), frozenset({"signer"}))
+        p_off = GATE.SignaturePolicy(frozenset({"operator", "reviewer"}), None)
+        rev = _st("88/review", "success", "signer")
+        p1_n = [0]
+        fill = lambda s, n: [_st("ci/f", "success", "operator", id=s - i) for i in range(n)]
+        def m13_api(ep, _s, _l):
+            pg = int(ep.split("&page=")[1]) if "&page=" in ep else 1
+            if pg == 1:
+                p1_n[0] += 1
+                return [_st("88/review", "success", "signer", id=1000 + p1_n[0]), *fill(900, 99)]
+            return fill(800, 100) if pg == 2 else []
+        # (row, policy, head, base_contexts, tier, merger, statuses, api_json, expected_code)
+        rows = (
+            ("M1", p_on, HEAD_A, ("88/review",), None, "operator", [_st("88/review", "success", "operator"), rev], None, "signer_matches_merger"),
+            ("M2", p_only, HEAD_A, ("88/review",), None, "operator", [rev, _st("88/x", "failure", "signer")], None, None),
+            ("M3_unlisted", p_only, HEAD_A, ("88/review",), None, "operator", [rev, _st("88/x", "failure", "stranger")], None, "signature_untrusted"),
+            ("M3_no_creator", p_only, HEAD_A, ("88/review",), None, "operator", [rev, {"context": "88/x", "state": "failure"}], None, "signature_untrusted"),
+            ("M4", p_only, HEAD_A, ("workro/review",), None, "operator", [_st("workro/review", "success", "operator"), _st("88/x", "success", "stranger")], None, "signature_untrusted"),
+            ("M5", p_only, HEAD_A, ("88/review",), "high", "operator", [rev], None, "blind_not_success"),
+            ("M6_signers", p_only, HEAD_A, ("88/review",), "normal", "operator", [rev, _st("88/Blind", "failure", "signer")], None, "blind_not_success"),
+            ("M6_no_signers", p_off, HEAD_A, ("88/review",), "normal", None, [_st("88/review", "success", "operator"), _st("88/Blind", "failure", "signer")], None, None),
+            ("M7", p_only, HEAD_A, ("88/S",), None, "operator", [_st("88/S", "success", "signer")], None, None),
+            ("M8", p_only, HEAD_A, ("88/review",), None, "operator", [_st("88/review-extra", "success", "signer")], None, "review_not_success"),
+            ("M9", p_only, HEAD_A, ("88/review", "workro/review"), None, "operator", [rev, _st("Workro/Review", "success", "operator")], None, "signature_not_success"),
+            ("M10_review", p_on, HEAD_A, ("88/review",), None, "OPERATOR", [_st("88/review", "success", "operator")], None, "signer_matches_merger"),
+            ("M10_extra", p_on, HEAD_A, ("88/review",), None, "OPERATOR", [rev, _st("88/x", "success", "operator")], None, "signer_matches_merger"),
+            ("M11", p_only, "A" * 40, ("88/review",), None, "operator", [rev], None, None),
+            ("M12", p_only, HEAD_A, ("88/review",), "small", "operator", [rev], None, None),
+            ("M13", p_only, HEAD_A, ("88/review",), None, "operator", None, m13_api, "statuses_snapshot_unstable"),
+        )
+        for row, pol, head, ctxs, tier, merger, sts, api_fn, want in rows:
+            with self.subTest(row=row):
+                kw = dict(repo=REPO, pr_num=7, head_sha=head, policy=pol, base_contexts=ctxs, caller_tier=tier, merger_login=merger, statuses=sts, api_json=api_fn)
+                if want is None:
+                    self.assertIsInstance(GATE.verify_head_signatures(**kw), GATE.SignatureCheckResult)
+                else:
+                    with self.assertRaises(GATE.SignatureCheckError) as exc:
+                        GATE.verify_head_signatures(**kw)
+                    self.assertEqual(exc.exception.code, want)
+
 
 if __name__ == "__main__":
     unittest.main()
