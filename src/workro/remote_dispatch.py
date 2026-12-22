@@ -2315,8 +2315,11 @@ def _derived_vm_writer_data_level(
     events: Sequence[Mapping[str, Any]],
     *,
     config_dir: Any = None,
+    state_dir: Optional[str] = None,
 ) -> Any:
-    """Derive the run's effective data_level for vm_free writer_task (no new default)."""
+    """Derive the run's effective data_level for vm_free writer_task (no new default, no env vars)."""
+    from . import plan_check
+
     levels: List[str] = []
     for source in (handover, node):
         if isinstance(source, Mapping) and "data_level" in source:
@@ -2332,11 +2335,15 @@ def _derived_vm_writer_data_level(
                 return lv
             levels.append(lv)
     try:
-        pinned = policy.read_env_data_level_pin(expected_repo=dispatch.target_repo_key)
+        recorded_lv, _ = plan_check.read_recorded_run_data_level(
+            state_dir, dispatch.node_id, repo=dispatch.target_repo_key,
+            handover_event=handover if isinstance(handover, Mapping) else None,
+            events=events,
+        )
     except (OSError, ValueError):
         return None
-    if pinned is not None:
-        levels.append(pinned["data_level"])
+    if recorded_lv is not None:
+        levels.append(recorded_lv)
     operator_level = policy.stricter_data_level(*levels) if levels else None
     pol_decision = policy.resolve_run_data_level(
         dispatch.target_repo_key, config_dir=config_dir, operator_level=operator_level,
@@ -2391,7 +2398,9 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         writer_task = {
             "type": "implement",
             "verify_commands": list(verify),
-            "data_level": _derived_vm_writer_data_level(dispatch, handover, node, events, config_dir=config_dir),
+            "data_level": _derived_vm_writer_data_level(
+                dispatch, handover, node, events, config_dir=config_dir, state_dir=ledger.state_dir,
+            ),
         }
         suitability = vm_adapter.check_vm_suitability(writer_task)
         if not suitability.suitable:

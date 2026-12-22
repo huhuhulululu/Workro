@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 import graphlib
 import hashlib
@@ -511,6 +512,7 @@ def prepare_dependency_batch(
     *,
     checkout: Optional[str | Path | Callable[[], str | Path]] = None,
     data_level: str = "normal",
+    enforce_vm_accept_data_level: bool = True,
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when a spec declares dependencies, else None.
 
@@ -521,6 +523,7 @@ def prepare_dependency_batch(
     A checkout callback defers operator configuration lookup until a dependency
     manifest has been parsed and its edges validated.
     """
+    from workro import policy as workro_policy
     from workro.accept import path_within_owned_files
     from workro.vm_adapter import valid_vm_verify_commands, vm_accept_sha
 
@@ -565,15 +568,20 @@ def prepare_dependency_batch(
             continue
         if not valid_vm_verify_commands(spec["verify"]):
             raise ValueError(f"{path}: invalid vm_accept verify commands")
-        if spec.get("data_level", data_level) != "normal":
+        spec_dl = workro_policy.stricter_data_level(data_level, spec.get("data_level", data_level))
+        if enforce_vm_accept_data_level and spec_dl != "normal":
             raise ValueError(f"{path}: vm_accept requires normal data_level")
         if "sha" in spec:
             if not vm_accept_sha(spec["sha"]):
                 raise ValueError(f"{path}: invalid vm_accept sha")
         else:
             parents = [entries[dep][2] for dep in deps[node]]
-            if (len(parents) != 1 or parents[0].get("type") == "vm_accept"
-                    or parents[0].get("data_level", data_level) != "normal"):
+            parent_bad_dl = (
+                enforce_vm_accept_data_level
+                and len(parents) == 1
+                and workro_policy.stricter_data_level(data_level, parents[0].get("data_level", data_level)) != "normal"
+            )
+            if len(parents) != 1 or parents[0].get("type") == "vm_accept" or parent_bad_dl:
                 raise ValueError(f"{path}: vm_accept requires a SHA or one normal implement dependency")
 
     root = None
@@ -698,7 +706,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     from workro import accept, dispatch, exec_local, ledger, policy, route
 
     batch = a.run_id or f"run-{time.time_ns()}-{os.getpid()}"
-    cfg_dir = policy.resolve_config_dir(a.config_dir).resolve()
+    cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
     sd = state_dir(cfg_dir, a.state_dir)
     checkout = None
 
@@ -712,7 +720,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
 
     dag = prepare_dependency_batch(a.task_spec, a.repo, dispatch.validate_batch_specs,
                                    route.parse_run_placement_constraint, checkout=fixed_checkout,
-                                   data_level=a.data_level)
+                                   data_level=a.data_level, enforce_vm_accept_data_level=False)
     example_dir = driver.parent.parent / "config"
     if dag:
         entries, deps = dag
@@ -725,21 +733,10 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
             raise ValueError(f"{filename}: invalid est_lines")
         if "risk" in spec:
             _validate_risk(spec["risk"], _spec_error_label(filename, spec))
-    repo_decision = policy.resolve_run_data_level(a.repo, config_dir=cfg_dir)
-    if not repo_decision.allow_model or repo_decision.data_level not in ("normal", "local_only"):
-        raise policy.DataLevelStop(
-            repo_decision.reason or policy.POLICY_UNREADABLE_REASON,
-            repo_decision.message or "repo policy refused batch",
-        )
-    for _, filename, spec in specs:
-        spec_level = policy.stricter_data_level(repo_decision.data_level, spec.get("data_level", a.data_level))
-        if spec_level == policy.NO_MODEL_LEVEL:
-            raise policy.DataLevelStop(
-                policy.DATA_LEVEL_NO_MODEL_REASON,
-                f"data_level 'phi' forbids all model calls for repo {a.repo!r}",
-            )
-        if spec.get("type") == "vm_accept" and spec_level != "normal":
-            raise ValueError(f"{filename}: vm_accept requires normal data_level")
+    preflight_batch_data_levels(
+        specs, batch=batch, state_dir_path=sd, cfg_dir=cfg_dir,
+        repo=a.repo, cli_data_level=a.data_level, dag=dag,
+    )
     batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
     if dag:
         history = ledger.Ledger(sd)
@@ -750,8 +747,10 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
         rid = f"{batch}-{index}"
         cmd = batch_resume
         try:
+            task_op_level = policy.stricter_data_level(a.data_level, spec.get("data_level", a.data_level))
             if spec.get("type") == "vm_accept":
                 vm_args = argparse.Namespace(**vars(a))
+                vm_args.data_level = task_op_level
                 vm_args.risk = spec.get("risk", a.risk)
                 return dispatch.drive_vm_accept(entry, dag, batch, vm_args, history, run_json)
             args = argparse.Namespace(**vars(a))
@@ -763,7 +762,7 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
                 args.on_ci_complete = partial(record_ci_run, history, task_id, manifest_nodes[task_id])
                 args.on_base_pinned = partial(record_task_base, history, batch, task_id)
             args.base_sha = upstream_tip if upstream_tip is not None else a.base_sha
-            args.data_level = spec.get("data_level", a.data_level)
+            args.data_level = task_op_level
             args.risk = spec.get("risk", a.risk)
             args.implement_placement = spec.get("placement_constraint", a.implement_placement)
             args.est_lines = spec.get("est_lines")
@@ -1401,16 +1400,71 @@ def resolve_remote_tip(git_cmd: str, push_url: str, push_cred, branch: str, repo
     return sha if (not err and sha) else fail(f"git ls-remote {branch} failed: {accept._redact_error_text(str(det or err))}", next_ls)
 
 
-def _ledger_run_data_level(ledger_path: Path, run_id: str) -> Optional[str]:
-    """Return strictest valid data_level already recorded in ledger.jsonl for run_id, or None."""
-    from workro import policy
+_REVIEW_SUFFIX_RE = re.compile(
+    r"^-rev(?:-attempt-[1-9][0-9]*)?(?:-(?:blind_primary|blind_secondary|security))?(?:-verdict-retry)?$"
+)
+_REVIEW_NODE_RUN_ID_RE = re.compile(
+    r"^(.+)-rev(?:-attempt-[1-9][0-9]*)?(?:-(?:blind_primary|blind_secondary|security))?(?:-verdict-retry)?$"
+)
 
-    if not os.path.lexists(ledger_path):
+
+def _valid_run_id_token(token: Any) -> bool:
+    from workro import exec_local
+
+    if type(token) is not str or not token:
+        return False
+    try:
+        exec_local._validate_identifier(token, "run_id")
+    except exec_local.ExecLocalError:
+        return False
+    return True
+
+
+def _node_id_matches_run(node_id: Any, run_id: str) -> bool:
+    if type(node_id) is not str or type(run_id) is not str or not run_id:
+        return False
+    if node_id == f"{run_id}-impl" or node_id == f"{run_id}-vm-accept":
+        return True
+    return node_id.startswith(f"{run_id}-rev") and bool(_REVIEW_SUFFIX_RE.fullmatch(node_id[len(run_id):]))
+
+
+def _handover_event_doc(ev: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    raw = ev.get("graph")
+    if type(raw) is not str or not raw.lstrip().startswith("{"):
         return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _event_belongs_to_run(ev: Mapping[str, Any], run_id: str) -> bool:
+    if not isinstance(ev, Mapping) or type(run_id) is not str or not run_id:
+        return False
+    ev_type = ev.get("type")
+    if ev_type == "graph_accepted" and isinstance(ev.get("writer_node_id"), str):
+        return ev["writer_node_id"] == f"{run_id}-impl"
+    if ev_type == "handover":
+        doc = _handover_event_doc(ev)
+        if isinstance(doc, dict):
+            source = doc.get("source")
+            if isinstance(source, dict):
+                approval = source.get("approval")
+                if isinstance(approval, str) and approval.startswith("workro-run:"):
+                    return approval[len("workro-run:"):] == run_id
+            writer_node = doc.get("writer_node")
+            if isinstance(writer_node, dict) and isinstance(writer_node.get("id"), str):
+                return writer_node["id"] == f"{run_id}-impl"
+    return _node_id_matches_run(ev.get("node"), run_id)
+
+
+def _read_ledger_events_for_run_check(ledger_path: Path) -> List[Dict[str, Any]]:
+    if not os.path.lexists(ledger_path):
+        return []
     if os.path.islink(ledger_path) or not ledger_path.is_file():
         raise ValueError("ledger path must be a regular file")
-    impl_id, rev_id, rev_prefix = f"{run_id}-impl", f"{run_id}-rev", f"{run_id}-rev-"
-    levels: List[str] = []
+    events: List[Dict[str, Any]] = []
     with open(ledger_path, "r", encoding="utf-8") as fh:
         for raw in fh:
             line = raw.strip()
@@ -1420,74 +1474,236 @@ def _ledger_run_data_level(ledger_path: Path, run_id: str) -> Optional[str]:
                 ev = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(ev, dict):
-                continue
-            if ev.get("type") not in ("handover", "graph_accepted"):
-                continue
-            node = ev.get("node")
-            if not isinstance(node, str) or (
-                node not in (run_id, impl_id, rev_id) and not node.startswith(rev_prefix)
-            ):
-                continue
-            lv = ev.get("data_level")
-            if type(lv) is str and lv in policy.VALID_DATA_LEVELS:
-                levels.append(lv)
+            if isinstance(ev, dict):
+                events.append(ev)
+    return events
+
+
+def _ledger_run_data_level_from_events(events: Sequence[Mapping[str, Any]], run_id: str) -> Optional[str]:
+    from workro import policy
+
+    levels: List[str] = []
+    for ev in events:
+        if ev.get("type") not in ("handover", "graph_accepted"):
+            continue
+        if not _event_belongs_to_run(ev, run_id):
+            continue
+        lv = ev.get("data_level")
+        if type(lv) is str and lv in policy.VALID_DATA_LEVELS:
+            levels.append(lv)
+        if ev.get("type") == "handover":
+            doc = _handover_event_doc(ev)
+            if isinstance(doc, dict):
+                dlv = doc.get("data_level")
+                if type(dlv) is str and dlv in policy.VALID_DATA_LEVELS:
+                    levels.append(dlv)
     return policy.stricter_data_level(*levels) if levels else None
 
 
-def _read_existing_data_level_pin(run_dir: Path, repo: str) -> Optional[Tuple[Path, str, Dict[str, Any]]]:
-    """Read and verify an existing run_dir/data-level pin; return None only when absent."""
-    from workro import accept, dispatch, policy
+def _ledger_run_data_level(ledger_path: Path, run_id: str) -> Optional[str]:
+    """Return strictest valid data_level already recorded in ledger.jsonl for run_id's own nodes, or None."""
+    return _ledger_run_data_level_from_events(_read_ledger_events_for_run_check(ledger_path), run_id)
+
+
+def _ledger_has_run_state(ledger_path: Path, run_id: str) -> bool:
+    """Return True when ledger.jsonl already contains any event for run_id's own nodes."""
+    return any(_event_belongs_to_run(ev, run_id) for ev in _read_ledger_events_for_run_check(ledger_path))
+
+
+def run_id_for_node(
+    node_id: Any,
+    handover_record: Optional[Mapping[str, Any]] = None,
+    handover_event: Optional[Mapping[str, Any]] = None,
+    events: Sequence[Mapping[str, Any]] = (),
+) -> Optional[str]:
+    """Resolve the run_id owning node_id from handover provenance, writer binding, or canonical suffix."""
+    if isinstance(handover_record, Mapping):
+        source = handover_record.get("source")
+        if isinstance(source, Mapping):
+            approval = source.get("approval")
+            if isinstance(approval, str) and approval.startswith("workro-run:"):
+                rid = approval[len("workro-run:"):]
+                if _valid_run_id_token(rid):
+                    return rid
+
+    writer_node_id: Optional[str] = None
+    if isinstance(handover_record, Mapping):
+        writer_node = handover_record.get("writer_node")
+        if isinstance(writer_node, Mapping) and isinstance(writer_node.get("id"), str):
+            writer_node_id = writer_node["id"]
+    if writer_node_id is None and events:
+        ho_node = handover_event.get("node") if isinstance(handover_event, Mapping) else node_id
+        for ev in reversed(events):
+            if ev.get("type") == "graph_accepted" and ev.get("node") == ho_node and isinstance(ev.get("writer_node_id"), str):
+                writer_node_id = ev["writer_node_id"]
+                break
+    if writer_node_id:
+        for ev in reversed(events):
+            if ev.get("type") == "handover" and ev.get("node") == writer_node_id:
+                doc = _handover_event_doc(ev)
+                if isinstance(doc, dict):
+                    src = doc.get("source")
+                    if isinstance(src, dict):
+                        approval = src.get("approval")
+                        if isinstance(approval, str) and approval.startswith("workro-run:"):
+                            rid = approval[len("workro-run:"):]
+                            if _valid_run_id_token(rid):
+                                return rid
+                break
+        if writer_node_id.endswith("-impl"):
+            rid = writer_node_id[:-len("-impl")]
+            if _valid_run_id_token(rid):
+                return rid
+
+    if type(node_id) is str:
+        if node_id.endswith("-vm-accept"):
+            rid = node_id[:-len("-vm-accept")]
+            if _valid_run_id_token(rid):
+                return rid
+        if node_id.endswith("-impl"):
+            rid = node_id[:-len("-impl")]
+            if _valid_run_id_token(rid):
+                return rid
+        match = _REVIEW_NODE_RUN_ID_RE.fullmatch(node_id)
+        if match and _valid_run_id_token(match.group(1)):
+            return match.group(1)
+    return None
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _read_existing_data_level_pin(run_dir: Path, repo: Optional[str] = None) -> Optional[Tuple[Path, Dict[str, Any]]]:
+    """Read and verify an existing self-signed run_dir/data-level/data-level.json; return None only when absent."""
+    from workro import accept, policy
 
     directory = run_dir / "data-level"
     if not os.path.lexists(directory):
         return None
     if accept._has_symlink_component(directory):
         raise ValueError("data-level pin directory contains a symlink")
-    path, digest_path = directory / "data-level.json", directory / "sha256"
-    if accept._has_symlink_component(digest_path):
-        raise ValueError("data-level pin digest path contains a symlink")
-    digest = dispatch.read_regular_text(str(digest_path)).strip()
-    doc = policy.check_data_level_pin(path, digest, expected_repo=repo)
-    return path, digest, doc
+    path = directory / "data-level.json"
+    doc = policy.check_data_level_pin(path, expected_repo=repo)
+    return path, doc
 
 
-def _write_data_level_pin_files(directory: Path, doc: Dict[str, Any]) -> Tuple[Path, str]:
-    """Atomically write or replace data-level.json and sha256 (0400) inside directory."""
-    from workro import exec_local, policy
+def _write_data_level_pin(directory: Path, doc: Dict[str, Any]) -> Path:
+    """Atomically write or replace the self-signed data-level.json (0400) in one step."""
+    from workro import policy
 
-    path, digest_path = directory / "data-level.json", directory / "sha256"
-    payload = (json.dumps(doc, sort_keys=True) + "\n").encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()
-    digest_bytes = (digest + "\n").encode("ascii")
+    signed = {
+        "version": 1,
+        "repo": doc["repo"],
+        "data_level": doc["data_level"],
+        "repo_policy_sha256": doc["repo_policy_sha256"],
+    }
+    signed["sha256"] = policy.policy_digest(signed)
+    payload = (json.dumps(signed, sort_keys=True) + "\n").encode("utf-8")
+    path = directory / "data-level.json"
+
     if not os.path.lexists(directory):
         directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".data-level-", dir=directory.parent) as temp:
             staged = Path(temp) / "pin"
             staged.mkdir(mode=0o700)
-            for name, data in ((path.name, payload), (digest_path.name, digest_bytes)):
-                target = staged / name
-                exec_local._atomic_write_bytes(str(target), data)
-                target.chmod(0o400)
-            staged.rename(directory)
-    else:
-        for target, data in ((path, payload), (digest_path, digest_bytes)):
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}-", dir=directory)
+            target = staged / path.name
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             try:
                 with os.fdopen(fd, "wb") as stream:
-                    stream.write(data)
+                    stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.chmod(tmp_name, 0o400)
-                os.replace(tmp_name, target)
+                os.chmod(target, 0o400)
             except Exception:
                 try:
-                    os.unlink(tmp_name)
+                    os.unlink(target)
                 except OSError:
                     pass
                 raise
-    policy.check_data_level_pin(path, digest, expected_repo=doc["repo"])
-    return path, digest
+            _fsync_dir(staged)
+            staged.rename(directory)
+            _fsync_dir(directory.parent)
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(tmp_name, 0o400)
+            os.replace(tmp_name, path)
+            _fsync_dir(directory)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    policy.check_data_level_pin(path, expected_repo=signed["repo"])
+    return path
+
+
+def _decide_and_record_run_data_level(
+    run_dir: Path,
+    state_dir_path: Optional[str],
+    rid: str,
+    repo: str,
+    derived_level: str,
+    policy_digest: str,
+    *,
+    create_if_absent: bool,
+    history: Any = None,
+) -> Tuple[Optional[Path], str, str]:
+    """Compute strictest level and atomically record when creating or when existing run state tightens/lacks pin."""
+    from workro import ledger as workro_ledger, policy
+
+    def _under_lock() -> Tuple[Optional[Path], str, str]:
+        existing = _read_existing_data_level_pin(run_dir, repo)
+        ledger_path = Path(state_dir_path, "ledger.jsonl") if state_dir_path is not None else None
+        ledger_lv = _ledger_run_data_level(ledger_path, rid) if ledger_path is not None else None
+        has_state = (
+            existing is not None
+            or os.path.lexists(run_dir)
+            or (ledger_path is not None and _ledger_has_run_state(ledger_path, rid))
+        )
+        candidates = [derived_level]
+        if existing is not None:
+            candidates.append(existing[1]["data_level"])
+        if ledger_lv is not None:
+            candidates.append(ledger_lv)
+        effective = policy.stricter_data_level(*candidates)
+        if (create_if_absent and existing is None) or (
+            has_state and (existing is None or effective != existing[1]["data_level"])
+        ):
+            doc = {
+                "version": 1,
+                "repo": repo,
+                "data_level": effective,
+                "repo_policy_sha256": policy_digest,
+            }
+            pin_path = _write_data_level_pin(run_dir / "data-level", doc)
+            return pin_path, effective, policy_digest
+        if existing is not None:
+            return existing[0], effective, existing[1]["repo_policy_sha256"]
+        return None, effective, policy_digest
+
+    if history is not None:
+        with history.exclusive_lock():
+            return _under_lock()
+    if state_dir_path is not None:
+        with workro_ledger.Ledger(state_dir_path).exclusive_lock():
+            return _under_lock()
+    return _under_lock()
 
 
 def decide_run_data_level(
@@ -1499,7 +1715,7 @@ def decide_run_data_level(
     state_dir_path: Optional[str] = None,
     run_id: Optional[str] = None,
 ) -> Tuple[str, str]:
-    """Decide effective run data level before preflight/Orca/route/dispatch; fail closed on policy error or phi."""
+    """Decide effective run data level before preflight/Orca/route/dispatch; record before stopping on existing state."""
     from workro import policy
 
     decision = policy.resolve_run_data_level(repo, config_dir=cfg_dir, operator_level=operator_level)
@@ -1508,44 +1724,17 @@ def decide_run_data_level(
             decision.reason or policy.POLICY_UNREADABLE_REASON,
             decision.message or "repo policy could not decide data_level",
         )
-    candidates = [decision.data_level]
-    existing = _read_existing_data_level_pin(run_dir, repo)
-    if existing is not None:
-        candidates.append(existing[2]["data_level"])
     rid = run_id or run_dir.name
-    if state_dir_path is not None:
-        ledger_lv = _ledger_run_data_level(Path(state_dir_path, "ledger.jsonl"), rid)
-        if ledger_lv is not None:
-            candidates.append(ledger_lv)
-    effective = policy.stricter_data_level(*candidates)
-    if existing is not None and effective != existing[2]["data_level"]:
-        from workro import ledger as workro_ledger
-
-        def _persist_tightened() -> None:
-            nonlocal effective
-            cur = _read_existing_data_level_pin(run_dir, repo)
-            if cur is not None:
-                effective = policy.stricter_data_level(effective, cur[2]["data_level"])
-            if cur is None or effective != cur[2]["data_level"]:
-                doc = {
-                    "version": 1,
-                    "repo": repo,
-                    "data_level": effective,
-                    "repo_policy_sha256": decision.policy_digest,
-                }
-                _write_data_level_pin_files(run_dir / "data-level", doc)
-
-        if state_dir_path is not None:
-            with workro_ledger.Ledger(state_dir_path).exclusive_lock():
-                _persist_tightened()
-        else:
-            _persist_tightened()
+    _, effective, pol_sha = _decide_and_record_run_data_level(
+        run_dir, state_dir_path, rid, repo, decision.data_level, decision.policy_digest,
+        create_if_absent=False,
+    )
     if effective == policy.NO_MODEL_LEVEL:
         raise policy.DataLevelStop(
             policy.DATA_LEVEL_NO_MODEL_REASON,
             f"data_level 'phi' forbids all model calls for repo {repo!r}",
         )
-    return effective, (existing[2]["repo_policy_sha256"] if (existing is not None and effective == existing[2]["data_level"]) else decision.policy_digest)
+    return effective, pol_sha
 
 
 def pin_run_data_level(
@@ -1556,7 +1745,7 @@ def pin_run_data_level(
     operator_level: str,
     *,
     run_id: Optional[str] = None,
-) -> Tuple[Path, str, str, str]:
+) -> Tuple[Path, str, str]:
     """Persist (once per run) or monotonically tighten the run's decided data level and merged policy digest."""
     from workro import policy
 
@@ -1567,42 +1756,195 @@ def pin_run_data_level(
             decision.message or "repo policy could not decide data_level",
         )
     rid = run_id or run_dir.name
-    with history.exclusive_lock():
-        existing = _read_existing_data_level_pin(run_dir, repo)
-        ledger_lv = _ledger_run_data_level(Path(history.state_dir, "ledger.jsonl"), rid)
-        candidates = [decision.data_level]
-        if existing is not None:
-            candidates.append(existing[2]["data_level"])
-        if ledger_lv is not None:
-            candidates.append(ledger_lv)
-        effective = policy.stricter_data_level(*candidates)
-        if existing is None:
-            doc = {
-                "version": 1,
-                "repo": repo,
-                "data_level": effective,
-                "repo_policy_sha256": decision.policy_digest,
-            }
-            path, digest = _write_data_level_pin_files(run_dir / "data-level", doc)
-            pol_sha = decision.policy_digest
-        elif effective != existing[2]["data_level"]:
-            doc = {
-                "version": 1,
-                "repo": repo,
-                "data_level": effective,
-                "repo_policy_sha256": decision.policy_digest,
-            }
-            path, digest = _write_data_level_pin_files(run_dir / "data-level", doc)
-            pol_sha = decision.policy_digest
-        else:
-            path, digest, persisted = existing
-            pol_sha = persisted["repo_policy_sha256"]
+    pin_path, effective, pol_sha = _decide_and_record_run_data_level(
+        run_dir, history.state_dir, rid, repo, decision.data_level, decision.policy_digest,
+        create_if_absent=True, history=history,
+    )
+    assert pin_path is not None
     if effective == policy.NO_MODEL_LEVEL:
         raise policy.DataLevelStop(
             policy.DATA_LEVEL_NO_MODEL_REASON,
             f"data_level 'phi' forbids all model calls for repo {repo!r}",
         )
-    return path, digest, effective, pol_sha
+    return pin_path, effective, pol_sha
+
+
+def preflight_batch_data_levels(
+    specs: Sequence[Tuple[int, str, Mapping[str, Any]]],
+    *,
+    batch: Optional[str],
+    state_dir_path: Optional[str],
+    cfg_dir: str,
+    repo: str,
+    cli_data_level: str,
+    dag: Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]] = None,
+) -> Dict[int, str]:
+    """Derive strictest data level for every batch task, record existing-state runs before stopping, then enforce."""
+    from workro import accept, policy
+
+    repo_decision = policy.resolve_run_data_level(repo, config_dir=cfg_dir)
+    if repo_decision.data_level is None or repo_decision.policy_digest is None:
+        raise policy.DataLevelStop(
+            repo_decision.reason or policy.POLICY_UNREADABLE_REASON,
+            repo_decision.message or "repo policy refused batch",
+        )
+    effective_by_index: Dict[int, str] = {}
+    effective_by_id: Dict[str, str] = {}
+    phi_stop = False
+    for index, filename, spec in specs:
+        task_op = policy.stricter_data_level(cli_data_level, spec.get("data_level", cli_data_level))
+        task_derived = policy.stricter_data_level(repo_decision.data_level, task_op)
+        effective = task_derived
+        if batch and state_dir_path is not None:
+            rid = f"{batch}-{index}"
+            run_dir = Path(state_dir_path, "runs", rid)
+            if accept._has_symlink_component(run_dir):
+                raise ValueError(f"run directory must be under the resolved state directory without symlink components: {rid}")
+            _, effective, _ = _decide_and_record_run_data_level(
+                run_dir, state_dir_path, rid, repo, task_derived, repo_decision.policy_digest,
+                create_if_absent=False,
+            )
+        effective_by_index[index] = effective
+        raw_id = spec.get("id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            effective_by_id[raw_id.strip()] = effective
+        if effective == policy.NO_MODEL_LEVEL:
+            phi_stop = True
+    if phi_stop:
+        raise policy.DataLevelStop(
+            policy.DATA_LEVEL_NO_MODEL_REASON,
+            f"data_level 'phi' forbids all model calls for repo {repo!r}",
+        )
+    deps = dag[1] if dag is not None else {}
+    for index, filename, spec in specs:
+        if spec.get("type") != "vm_accept":
+            continue
+        if effective_by_index[index] != "normal":
+            raise policy.DataLevelStop("data_level_local_only", f"{filename}: vm_accept requires normal data_level")
+        if "sha" not in spec:
+            task_id = spec["id"].strip() if isinstance(spec.get("id"), str) else ""
+            parents = deps.get(task_id, ())
+            if any(effective_by_id.get(parent) != "normal" for parent in parents):
+                raise policy.DataLevelStop(
+                    "data_level_local_only",
+                    f"{filename}: vm_accept requires a SHA or one normal implement dependency",
+                )
+    return effective_by_index
+
+
+@dataclass(frozen=True)
+class NodeDataLevelResult:
+    ok: bool
+    data_level: Optional[str]
+    reason: Optional[str]
+    has_recorded_level: bool
+    policy_digest: Optional[str]
+
+
+def read_recorded_run_data_level(
+    state_dir: Optional[str],
+    node_id: str,
+    *,
+    repo: Optional[str] = None,
+    handover_record: Optional[Mapping[str, Any]] = None,
+    handover_event: Optional[Mapping[str, Any]] = None,
+    events: Sequence[Mapping[str, Any]] = (),
+) -> Tuple[Optional[str], bool]:
+    """Return (recorded_data_level, has_recorded_pin) from state_dir without environment variables.
+
+    Raises ValueError/OSError if a pin directory exists for the node's run but is invalid or tampered.
+    """
+    if not state_dir:
+        return None, False
+    rid = run_id_for_node(node_id, handover_record, handover_event, events)
+    if rid is None:
+        return None, False
+    run_dir = Path(state_dir, "runs", rid)
+    expected_repo = repo if (type(repo) is str and repo.strip()) else None
+    existing = _read_existing_data_level_pin(run_dir, expected_repo)
+    if existing is None:
+        return None, False
+    return existing[1]["data_level"], True
+
+
+def resolve_node_data_level(
+    state_dir: Optional[str],
+    node_id: str,
+    *,
+    repo: Optional[str],
+    handover_level: Optional[str],
+    events: Sequence[Mapping[str, Any]],
+    handover_record: Optional[Mapping[str, Any]] = None,
+    handover_event: Optional[Mapping[str, Any]] = None,
+    config_dir: Any = None,
+) -> NodeDataLevelResult:
+    """Resolve effective data level for route/dispatch from state_dir, ledger, and operator policy (no env vars)."""
+    from workro import policy
+
+    if handover_level is not None and (type(handover_level) is not str or handover_level not in policy.VALID_DATA_LEVELS):
+        return NodeDataLevelResult(False, None, policy.INVALID_DATA_LEVEL_REASON, False, None)
+
+    rid = run_id_for_node(node_id, handover_record, handover_event, events)
+    recorded_level: Optional[str] = None
+    has_recorded_level = False
+    if state_dir and rid is not None:
+        try:
+            recorded_level, has_recorded_level = read_recorded_run_data_level(
+                state_dir, node_id, repo=repo,
+                handover_record=handover_record, handover_event=handover_event, events=events,
+            )
+        except (OSError, ValueError):
+            return NodeDataLevelResult(False, None, policy.INVALID_DATA_LEVEL_REASON, True, None)
+
+    node_ledger_levels: List[str] = []
+    ho_node = handover_event.get("node") if isinstance(handover_event, Mapping) else node_id
+    target_ids = {x for x in (node_id, ho_node) if isinstance(x, str) and x}
+    ev_types = ("graph_accepted",) if (handover_event is not None and handover_level is not None) else ("handover", "graph_accepted")
+    for ev in events:
+        if ev.get("type") in ev_types and ev.get("node") in target_ids and "data_level" in ev:
+            lv = ev["data_level"]
+            node_ledger_levels.append(lv if (type(lv) is str and lv in policy.VALID_DATA_LEVELS) else "local_only")
+    run_ledger_level = (
+        _ledger_run_data_level_from_events(events, rid)
+        if (rid is not None and has_recorded_level)
+        else None
+    )
+
+    policy_level: Optional[str] = None
+    pol_digest: Optional[str] = None
+    has_repo = type(repo) is str and bool(repo.strip())
+    if has_repo or has_recorded_level:
+        merged, pol_err_reason, _ = policy.load_repo_policy_checked(config_dir=config_dir)
+        if merged is None:
+            if pol_err_reason in (policy.POLICY_DIGEST_INVALID_REASON, policy.POLICY_UNREADABLE_REASON):
+                return NodeDataLevelResult(False, None, pol_err_reason, has_recorded_level, None)
+            if pol_err_reason == policy.POLICY_MISSING_REASON:
+                if has_recorded_level:
+                    return NodeDataLevelResult(False, None, policy.POLICY_MISSING_REASON, True, None)
+            else:
+                return NodeDataLevelResult(False, None, pol_err_reason or policy.POLICY_UNREADABLE_REASON, has_recorded_level, None)
+        else:
+            pol_digest = merged["sha256"]
+            pol_dec = policy.derive_run_data_level(repo, merged)
+            if pol_dec.reason == policy.POLICY_REPO_MISSING_REASON:
+                if has_recorded_level:
+                    return NodeDataLevelResult(False, None, policy.POLICY_REPO_MISSING_REASON, True, pol_digest)
+                policy_level = "local_only"
+            elif pol_dec.data_level is None:
+                return NodeDataLevelResult(
+                    False, None, pol_dec.reason or policy.POLICY_UNREADABLE_REASON, has_recorded_level, pol_digest,
+                )
+            else:
+                policy_level = pol_dec.data_level
+
+    candidates = [
+        lv for lv in (handover_level, recorded_level, run_ledger_level, *node_ledger_levels, policy_level)
+        if lv is not None
+    ]
+    effective = policy.stricter_data_level(*candidates) if candidates else None
+    if effective == policy.NO_MODEL_LEVEL:
+        return NodeDataLevelResult(False, policy.NO_MODEL_LEVEL, policy.DATA_LEVEL_NO_MODEL_REASON, has_recorded_level, pol_digest)
+    return NodeDataLevelResult(True, effective, None, has_recorded_level, pol_digest)
 
 
 def check_policy_pin(path, digest):
@@ -1634,10 +1976,14 @@ def accept_config(cfg_dir, policy_path, resume, fail, *, include_repo_policy):
             accept.write_json(Path(scoped, "local-exec.json"), local_exec)
             repo_path = Path(cfg_dir, "repo-policy.json")
             if include_repo_policy and os.path.lexists(repo_path):
+                merged, err_reason, err_msg = policy.load_repo_policy_checked(config_dir=cfg_dir)
+                if merged is None:
+                    raise policy.DataLevelStop(
+                        err_reason or policy.POLICY_UNREADABLE_REASON,
+                        err_msg or "repo policy unreadable",
+                    )
                 repo_doc = policy.read_config_object(repo_path)
                 settings = policy.read_optional_config_object(Path(cfg_dir, "config.json"))
-                if policy.load_repo_policy(config_dir=cfg_dir, settings=settings) is None:
-                    raise ValueError("invalid_repo_policy")
                 legacy_name = (repo_doc.get("legacy_policy_path") or settings["legacy_repo_policy_path"]).strip()
                 if legacy_name not in ("config.json", "local-exec.json", "repo-policy.json"):
                     legacy_doc = policy.read_config_object(Path(cfg_dir, legacy_name))

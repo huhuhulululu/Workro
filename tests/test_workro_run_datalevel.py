@@ -432,8 +432,9 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
         proc = self._run_specs([s1, s2], data_level="local_only", run_id="revdl")
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
 
-        self.assertEqual(self._read_handover("revdl-1-impl")["data_level"], "normal")
-        self.assertEqual(self._read_handover("revdl-1-rev")["data_level"], "normal")
+        # F2: a task spec saying "normal" never loosens the command-line --data-level local_only.
+        self.assertEqual(self._read_handover("revdl-1-impl")["data_level"], "local_only")
+        self.assertEqual(self._read_handover("revdl-1-rev")["data_level"], "local_only")
         self.assertEqual(self._read_handover("revdl-2-impl")["data_level"], "local_only")
         self.assertEqual(self._read_handover("revdl-2-rev")["data_level"], "local_only")
 

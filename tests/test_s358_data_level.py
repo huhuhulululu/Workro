@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,8 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
+REAL_WORKRO_BIN = REPO_ROOT / "bin" / "workro"
+REAL_DRIVER_BIN = REPO_ROOT / "bin" / "workro-run"
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import load_replay_fixture  # noqa: E402
@@ -30,6 +33,7 @@ from tests.test_workro_run import (  # noqa: E402
 )
 from workro import (  # noqa: E402
     cli,
+    dispatch,
     exec_local,
     intake_split,
     ledger,
@@ -330,7 +334,7 @@ class SplitDataLevelBoundaryTests(unittest.TestCase):
         self.assertEqual(replies, [])
         self.assertFalse(self.out.exists())
 
-        # Also refused inside _split_route_fn before route_node when lanes.json is absent on disk and load_config is mocked.
+        # Also refused before routing when lanes.json is absent on disk (named reason, router not called).
         (self.config_dir / "lanes.json").unlink()
         with patch.object(cli, "load_config", return_value=config), \
                 patch.object(cli.keyallow, "make_key_allow_provider", return_value=object()), \
@@ -338,13 +342,14 @@ class SplitDataLevelBoundaryTests(unittest.TestCase):
                 patch.object(cli, "route_node", wraps=cli.route_node) as route_spy2:
             code2, payload2, _, replies2 = self._run_split(route_fn=None)
         self.assertEqual(code2, 1)
-        self.assertIn("data_level_local_only", payload2["finding"])
+        self.assertEqual(payload2["kind"], "lanes_config_missing")
         self.assertEqual(route_spy2.call_count, 0)
         self.assertEqual(replies2, [])
 
     def test_split_decompose_node_uses_derived_local_only_not_hardcoded_normal(self) -> None:
         write_synthetic_repo_policy(self.config_dir, "example/repo", entry={"local_only": True, "repo_class": "normal"})
         config, snapshot = _diagnose_fixture(include_local=True)
+        (self.config_dir / "lanes.json").write_text(json.dumps(config["lanes"]), encoding="utf-8")
         seen_nodes = []
 
         def spy_route(node, *args, **kwargs):
@@ -390,6 +395,92 @@ class SplitDataLevelBoundaryTests(unittest.TestCase):
         self.assertEqual(payload_d["kind"], policy.POLICY_DIGEST_INVALID_REASON)
         self.assertEqual(routed, [])
         self.assertEqual(replies_d, [])
+
+
+    def test_f8_split_local_lane_check_uses_router_usability_and_refuses_absent_lanes(self) -> None:
+        write_synthetic_repo_policy(self.config_dir, "example/repo", entry={"local_only": True, "repo_class": "normal"})
+        config, _ = _diagnose_fixture(include_local=True)
+        local_only_lanes = copy.deepcopy(config["lanes"])
+        local_only_lanes["lanes"] = [
+            lane for lane in local_only_lanes["lanes"] if lane.get("placement") == "local"
+        ]
+        self.assertTrue(local_only_lanes["lanes"])
+
+        # 1. Local lane with paused_until in the future does not count; router is never called.
+        future_lanes = copy.deepcopy(local_only_lanes)
+        for lane in future_lanes["lanes"]:
+            lane["paused_until"] = "2099-01-01T00:00:00Z"
+        (self.config_dir / "lanes.json").write_text(json.dumps(future_lanes), encoding="utf-8")
+        routed = []
+        code, payload, _, replies = self._run_split(
+            route_fn=lambda node: routed.append(node) or {"placement": "local"},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["kind"], "data_level_local_only")
+        self.assertEqual(routed, [])
+        self.assertEqual(replies, [])
+
+        # 2. Absent lanes.json gives a named reason and never calls the router.
+        (self.config_dir / "lanes.json").unlink()
+        code_miss, payload_miss, _, replies_miss = self._run_split(
+            route_fn=lambda node: routed.append(node) or {"placement": "local"},
+        )
+        self.assertEqual(code_miss, 1)
+        self.assertEqual(payload_miss["kind"], "lanes_config_missing")
+        self.assertEqual(routed, [])
+        self.assertEqual(replies_miss, [])
+
+        # 3. Control: local lane with paused_until in the past is usable and reaches the router.
+        past_lanes = copy.deepcopy(local_only_lanes)
+        for lane in past_lanes["lanes"]:
+            lane["paused_until"] = "2020-01-01T00:00:00Z"
+        (self.config_dir / "lanes.json").write_text(json.dumps(past_lanes), encoding="utf-8")
+        code_ok, payload_ok, err_ok, _ = self._run_split(
+            route_fn=lambda node: routed.append(node) or {"placement": "local", "lane_id": "grok-local"},
+        )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertTrue(payload_ok["ok"])
+        self.assertEqual(len(routed), 1)
+
+    def test_f9_split_policy_read_merge_digest_failures_report_named_unreadable_reason(self) -> None:
+        # 1. NaN in legacy-policy.json causes policy_digest(merged) to fail during merge/digest.
+        write_synthetic_repo_policy(self.config_dir, "example/repo")
+        (self.config_dir / "legacy-policy.json").write_text(
+            '{"repos": {"example/repo": {"local_only": false, "extra": NaN}}}',
+            encoding="utf-8",
+        )
+        routed = []
+        code_nan, payload_nan, _, replies_nan = self._run_split(
+            route_fn=lambda node: routed.append(node) or {"placement": "local"},
+        )
+        self.assertEqual(code_nan, 1)
+        self.assertEqual(payload_nan["kind"], policy.POLICY_UNREADABLE_REASON)
+        self.assertEqual(routed, [])
+        self.assertEqual(replies_nan, [])
+
+        # 2. repo-policy.json is a directory (read failure).
+        (self.config_dir / "repo-policy.json").unlink()
+        (self.config_dir / "repo-policy.json").mkdir()
+        code_dir, payload_dir, _, replies_dir = self._run_split(
+            route_fn=lambda node: routed.append(node) or {"placement": "local"},
+        )
+        self.assertEqual(code_dir, 1)
+        self.assertEqual(payload_dir["kind"], policy.POLICY_UNREADABLE_REASON)
+        self.assertEqual(routed, [])
+        self.assertEqual(replies_dir, [])
+        (self.config_dir / "repo-policy.json").rmdir()
+
+        # 3. Unexpected exception during merge_repo_policies still yields named repo_policy_unreadable.
+        write_synthetic_repo_policy(self.config_dir, "example/repo")
+        with patch.object(policy, "merge_repo_policies", side_effect=RuntimeError("boom-merge")):
+            code_m, payload_m, err_m, replies_m = self._run_split(
+                route_fn=lambda node: routed.append(node) or {"placement": "local"},
+            )
+        self.assertEqual(code_m, 1)
+        self.assertEqual(payload_m["kind"], policy.POLICY_UNREADABLE_REASON)
+        self.assertNotIn("boom-merge", err_m)
+        self.assertEqual(routed, [])
+        self.assertEqual(replies_m, [])
 
 
 class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
@@ -483,13 +574,10 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
 
         pin_dir = self.state_dir / "runs" / "lo-persist" / "data-level"
         pin_file = pin_dir / "data-level.json"
-        sha_file = pin_dir / "sha256"
         self.assertTrue(pin_file.is_file())
-        self.assertTrue(sha_file.is_file())
+        self.assertFalse((pin_dir / "sha256").exists())
         self.assertEqual(stat.S_IMODE(pin_file.stat().st_mode), 0o400)
-        self.assertEqual(stat.S_IMODE(sha_file.stat().st_mode), 0o400)
-        digest = sha_file.read_text(encoding="ascii").strip()
-        pinned = policy.check_data_level_pin(pin_file, digest, expected_repo=REPO_KEY)
+        pinned = policy.check_data_level_pin(pin_file, expected_repo=REPO_KEY)
         self.assertEqual(pinned["data_level"], "local_only")
         self.assertEqual(pinned["repo_policy_sha256"], merged["sha256"])
 
@@ -509,11 +597,7 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
         proc2 = self._run_driver(run_id="res-lo", data_level="normal")
         self.assertEqual(proc2.returncode, 0, msg=f"stderr={proc2.stderr}\nstdout={proc2.stdout}")
         pin_dir = self.state_dir / "runs" / "res-lo" / "data-level"
-        pinned = policy.check_data_level_pin(
-            pin_dir / "data-level.json",
-            (pin_dir / "sha256").read_text(encoding="ascii").strip(),
-            expected_repo=REPO_KEY,
-        )
+        pinned = policy.check_data_level_pin(pin_dir / "data-level.json", expected_repo=REPO_KEY)
         self.assertEqual(pinned["data_level"], "local_only")
         self.assertEqual(pinned["repo_policy_sha256"], merged_lo["sha256"])
         db = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
@@ -528,11 +612,7 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
         proc_op2 = self._run_driver(run_id="res-op", data_level="normal")
         self.assertEqual(proc_op2.returncode, 0, msg=f"stderr={proc_op2.stderr}\nstdout={proc_op2.stdout}")
         pin_op_dir = self.state_dir / "runs" / "res-op" / "data-level"
-        pinned_op = policy.check_data_level_pin(
-            pin_op_dir / "data-level.json",
-            (pin_op_dir / "sha256").read_text(encoding="ascii").strip(),
-            expected_repo=REPO_KEY,
-        )
+        pinned_op = policy.check_data_level_pin(pin_op_dir / "data-level.json", expected_repo=REPO_KEY)
         self.assertEqual(pinned_op["data_level"], "local_only")
         self.assertEqual(pinned_op["repo_policy_sha256"], merged_norm["sha256"])
         db2 = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
@@ -546,22 +626,14 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertNotEqual(proc1.returncode, 0)
 
         pin_dir = self.state_dir / "runs" / "res-tight" / "data-level"
-        p1 = policy.check_data_level_pin(
-            pin_dir / "data-level.json",
-            (pin_dir / "sha256").read_text(encoding="ascii").strip(),
-            expected_repo=REPO_KEY,
-        )
+        p1 = policy.check_data_level_pin(pin_dir / "data-level.json", expected_repo=REPO_KEY)
         self.assertEqual(p1["data_level"], "normal")
 
         # Tighten policy to local_only between start and resume (operator still passes normal).
         merged_lo = write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "normal"})
         proc2 = self._run_driver(run_id="res-tight", data_level="normal")
         self.assertEqual(proc2.returncode, 0, msg=f"stderr={proc2.stderr}\nstdout={proc2.stdout}")
-        p2 = policy.check_data_level_pin(
-            pin_dir / "data-level.json",
-            (pin_dir / "sha256").read_text(encoding="ascii").strip(),
-            expected_repo=REPO_KEY,
-        )
+        p2 = policy.check_data_level_pin(pin_dir / "data-level.json", expected_repo=REPO_KEY)
         self.assertEqual(p2["data_level"], "local_only")
         self.assertEqual(p2["repo_policy_sha256"], merged_lo["sha256"])
         db = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
@@ -614,11 +686,7 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(self._read_log(self.orca_log), [])
         self.assertEqual(self._read_log(self.gh_log), [])
         pin_phi_dir = self.state_dir / "runs" / "res-phi" / "data-level"
-        p_phi = policy.check_data_level_pin(
-            pin_phi_dir / "data-level.json",
-            (pin_phi_dir / "sha256").read_text(encoding="ascii").strip(),
-            expected_repo=REPO_KEY,
-        )
+        p_phi = policy.check_data_level_pin(pin_phi_dir / "data-level.json", expected_repo=REPO_KEY)
         self.assertEqual(p_phi["data_level"], "phi")
         self.assertEqual(p_phi["repo_policy_sha256"], merged_phi["sha256"])
 
@@ -684,6 +752,247 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(self._read_log(self.workro_log), [])
         self.assertEqual(self._read_log(self.orca_log), [])
         self.assertEqual(self._read_log(self.gh_log), [])
+
+
+    def test_f2_batch_spec_normal_never_loosens_cli_data_level(self) -> None:
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        spec_dir = self.state_dir.parent / "f2-specs"
+        spec_dir.mkdir()
+        task_md = spec_dir / "t1.md"
+        task_md.write_text("Synthetic batch task for F2.\n", encoding="utf-8")
+        spec_file = spec_dir / "t1.json"
+        spec_file.write_text(
+            json.dumps({
+                "id": "t1",
+                "title": "feat: batch f2",
+                "task_file": "t1.md",
+                "allowed_files": ["note.txt"],
+                "verify": ["true"],
+                "risk": "small",
+                "data_level": "normal",
+            }),
+            encoding="utf-8",
+        )
+
+        def run_batch(run_id: str, cli_level: str, extra_env: dict | None = None):
+            cmd = [
+                str(self.driver),
+                "--task-spec", str(spec_file),
+                "--repo", REPO_KEY,
+                "--data-level", cli_level,
+                "--state-dir", str(self.state_dir),
+                "--run-id", run_id,
+                "--poll-interval", "0.01",
+                "--timeout", "10",
+            ]
+            env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
+            env["HOME"] = str(self.home_dir)
+            env["TMPDIR"] = str(self.scratch_tmp)
+            env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
+            env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
+            env["PYTHONPATH"] = str(SRC_DIR)
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(cmd, env=env, text=True, capture_output=True, check=False, timeout=30)
+
+        # 1. Preflight: CLI --data-level phi with spec data_level normal MUST stop with phi, zero calls.
+        self.workro_log.unlink(missing_ok=True)
+        self.orca_log.unlink(missing_ok=True)
+        proc_phi = run_batch("f2-phi", "phi")
+        self.assertNotEqual(proc_phi.returncode, 0)
+        self.assertIn(policy.DATA_LEVEL_NO_MODEL_REASON, proc_phi.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+        self.assertEqual(self._read_log(self.orca_log), [])
+
+        # 2. Worker: CLI --data-level local_only with spec data_level normal MUST keep local_only in pin and handovers.
+        proc_lo = run_batch("f2-lo", "local_only")
+        self.assertEqual(proc_lo.returncode, 0, msg=f"stderr={proc_lo.stderr}\nstdout={proc_lo.stdout}")
+        pin_file = self.state_dir / "runs" / "f2-lo-1" / "data-level" / "data-level.json"
+        pinned = policy.check_data_level_pin(pin_file, expected_repo=REPO_KEY)
+        self.assertEqual(pinned["data_level"], "local_only")
+        db = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
+        self.assertEqual(db["handovers"]["f2-lo-1-impl"]["data_level"], "local_only")
+        self.assertEqual(db["handovers"]["f2-lo-1-rev"]["data_level"], "local_only")
+
+    def test_f4_stricter_decision_recorded_before_stop_for_batch_and_older_engine_runs(self) -> None:
+        # 1. Older-engine run with existing ledger state and NO pin yet:
+        #    resume under PHI policy creates the pin before stopping; loosening policy does not revive it.
+        old_rid = "f4-old-eng"
+        old_impl = f"{old_rid}-impl"
+        hist = ledger.Ledger(str(self.state_dir))
+        old_ho = {
+            "item_ref": old_impl, "kind": "implement", "acceptance": ["true"], "data_level": "normal",
+            "source": {"plan_sha256": "a" * 64, "approval": f"workro-run:{old_rid}"},
+            "owned_files": ["note.txt"], "base_sha": self.base_sha,
+        }
+        hist.append_many([
+            {
+                "type": "handover", "node": old_impl, "repo": REPO_KEY, "node_type": "implement",
+                "risk": "small", "timestamp": "2026-12-22T00:00:00Z", "graph": json.dumps(old_ho),
+                "acceptance": ["true"], "data_level": "normal",
+            },
+            {"type": "graph_accepted", "node": old_impl, "graph": old_impl, "data_level": "normal"},
+        ])
+        old_pin = self.state_dir / "runs" / old_rid / "data-level" / "data-level.json"
+        self.assertFalse(old_pin.exists())
+
+        merged_phi = write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "source": "PHI"})
+        self.workro_log.unlink(missing_ok=True)
+        self.orca_log.unlink(missing_ok=True)
+        proc_old_phi = self._run_driver(run_id=old_rid, data_level="normal")
+        self.assertNotEqual(proc_old_phi.returncode, 0)
+        self.assertIn(policy.DATA_LEVEL_NO_MODEL_REASON, proc_old_phi.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+        self.assertEqual(self._read_log(self.orca_log), [])
+        self.assertTrue(old_pin.is_file(), "first resume of older-engine run must create the data-level record")
+        pinned_old = policy.check_data_level_pin(old_pin, expected_repo=REPO_KEY)
+        self.assertEqual(pinned_old["data_level"], "phi")
+        self.assertEqual(pinned_old["repo_policy_sha256"], merged_phi["sha256"])
+
+        # Loosen policy back to normal and resume -> MUST stay stopped with data_level_phi_no_model!
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        proc_old_revive = self._run_driver(run_id=old_rid, data_level="normal")
+        self.assertNotEqual(proc_old_revive.returncode, 0)
+        self.assertIn(policy.DATA_LEVEL_NO_MODEL_REASON, proc_old_revive.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+
+        # 2. Batch with two existing-state runs (b4-1 already pinned at normal, b4-2 older-engine without pin):
+        #    resuming under PHI policy records phi for BOTH before stopping; loosening policy does not revive batch.
+        spec_dir = self.state_dir.parent / "f4-batch"
+        spec_dir.mkdir()
+        (spec_dir / "s1.md").write_text("Task 1 note.txt\n", encoding="utf-8")
+        (spec_dir / "s2.md").write_text("Task 2 other.txt\n", encoding="utf-8")
+        s1 = spec_dir / "s1.json"
+        s2 = spec_dir / "s2.json"
+        s1.write_text(json.dumps({
+            "id": "s1", "title": "t1", "task_file": "s1.md", "allowed_files": ["note.txt"],
+            "verify": ["true"], "risk": "small",
+        }), encoding="utf-8")
+        s2.write_text(json.dumps({
+            "id": "s2", "title": "t2", "task_file": "s2.md", "allowed_files": ["other.txt"],
+            "verify": ["true"], "risk": "small",
+        }), encoding="utf-8")
+        plan_check.pin_run_data_level(
+            hist, self.state_dir / "runs" / "b4-1", str(self.cfg_dir), REPO_KEY, "normal", run_id="b4-1",
+        )
+        (self.state_dir / "runs" / "b4-2").mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "runs" / "b4-2" / "review-state.json").write_text("{}\n", encoding="utf-8")
+
+        merged_phi2 = write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "phi"})
+        batch_cmd = [
+            str(self.driver),
+            "--task-spec", str(s1), "--task-spec", str(s2),
+            "--repo", REPO_KEY, "--data-level", "normal",
+            "--state-dir", str(self.state_dir), "--run-id", "b4",
+            "--poll-interval", "0.01", "--timeout", "10",
+        ]
+        env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
+        env["HOME"] = str(self.home_dir)
+        env["TMPDIR"] = str(self.scratch_tmp)
+        env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
+        env["PYTHONPATH"] = str(SRC_DIR)
+
+        self.workro_log.unlink(missing_ok=True)
+        proc_b_phi = subprocess.run(batch_cmd, env=env, text=True, capture_output=True, check=False, timeout=30)
+        self.assertNotEqual(proc_b_phi.returncode, 0)
+        self.assertIn(policy.DATA_LEVEL_NO_MODEL_REASON, proc_b_phi.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+        for rid in ("b4-1", "b4-2"):
+            pin = self.state_dir / "runs" / rid / "data-level" / "data-level.json"
+            self.assertTrue(pin.is_file(), f"missing pin for {rid}")
+            doc = policy.check_data_level_pin(pin, expected_repo=REPO_KEY)
+            self.assertEqual(doc["data_level"], "phi")
+            self.assertEqual(doc["repo_policy_sha256"], merged_phi2["sha256"])
+
+        # Loosen policy back to normal and resume batch -> stays stopped!
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        proc_b_revive = subprocess.run(batch_cmd, env=env, text=True, capture_output=True, check=False, timeout=30)
+        self.assertNotEqual(proc_b_revive.returncode, 0)
+        self.assertIn(policy.DATA_LEVEL_NO_MODEL_REASON, proc_b_revive.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+
+    def test_f6_run_level_isolated_from_prefix_colliding_run_ids(self) -> None:
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        hist = ledger.Ledger(str(self.state_dir))
+        hist.append_many([
+            {"type": "handover", "node": "pfx-rev-impl", "data_level": "phi"},
+            {"type": "handover", "node": "pfx-rev-2-impl", "data_level": "phi"},
+            {"type": "handover", "node": "pfx-impl-impl", "data_level": "phi"},
+            {"type": "handover", "node": "pfx-vm-accept-impl", "data_level": "phi"},
+            {"type": "handover", "node": "pfx-1-impl", "data_level": "phi"},
+        ])
+        ledger_path = self.state_dir / "ledger.jsonl"
+        self.assertIsNone(plan_check._ledger_run_data_level(ledger_path, "pfx"))
+        self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "pfx-rev"), "phi")
+        self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "pfx-rev-2"), "phi")
+        self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "pfx-impl"), "phi")
+        self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "pfx-vm-accept"), "phi")
+
+        # Real workro-run for run_id="pfx" must NOT pick up phi from prefix-colliding runs.
+        proc = self._run_driver(run_id="pfx", data_level="normal")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        pin = policy.check_data_level_pin(
+            self.state_dir / "runs" / "pfx" / "data-level" / "data-level.json",
+            expected_repo=REPO_KEY,
+        )
+        self.assertEqual(pin["data_level"], "normal")
+
+    def test_f9_workro_run_policy_read_merge_digest_failures_report_named_unreadable_reason(self) -> None:
+        # 1. NaN in legacy-policy.json breaks policy_digest(merged) during merge -> named repo_policy_unreadable.
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+        (self.cfg_dir / "legacy-policy.json").write_text(
+            f'{{"repos": {{"{REPO_KEY}": {{"local_only": false, "extra": NaN}}}}}}',
+            encoding="utf-8",
+        )
+        self.workro_log.unlink(missing_ok=True)
+        self.orca_log.unlink(missing_ok=True)
+        proc_nan = self._run_driver(run_id="f9-nan", data_level="normal")
+        self.assertNotEqual(proc_nan.returncode, 0)
+        self.assertIn(policy.POLICY_UNREADABLE_REASON, proc_nan.stderr)
+        self.assertNotIn("Out of range float values", proc_nan.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+        self.assertEqual(self._read_log(self.orca_log), [])
+
+        # 2. repo-policy.json replaced by a directory -> named repo_policy_unreadable.
+        (self.cfg_dir / "repo-policy.json").unlink()
+        (self.cfg_dir / "repo-policy.json").mkdir()
+        proc_dir = self._run_driver(run_id="f9-dir", data_level="normal")
+        self.assertNotEqual(proc_dir.returncode, 0)
+        self.assertIn(policy.POLICY_UNREADABLE_REASON, proc_dir.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+        (self.cfg_dir / "repo-policy.json").rmdir()
+
+        # 3. Any merge or digest error in decide_run_data_level and accept_config yields repo_policy_unreadable,
+        #    never bare exception text.
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+        for target_name, msg in (("merge_repo_policies", "boom-merge"), ("policy_digest", "boom-digest")):
+            with self.subTest(failing_fn=target_name):
+                with patch.object(policy, target_name, side_effect=RuntimeError(msg)):
+                    with self.assertRaises(policy.DataLevelStop) as cm:
+                        plan_check.decide_run_data_level(
+                            self.state_dir / "runs" / "f9-err", str(self.cfg_dir), REPO_KEY, "normal",
+                            state_dir_path=str(self.state_dir), run_id="f9-err",
+                        )
+                self.assertEqual(cm.exception.reason, policy.POLICY_UNREADABLE_REASON)
+                self.assertNotIn(msg, str(cm.exception))
+
+        # 4. accept_config with corrupt repo-policy.json also reports repo_policy_unreadable.
+        (self.cfg_dir / "repo-policy.json").write_text("{corrupt", encoding="utf-8")
+        pin_dir = self.state_dir / "runs" / "f9-acc" / "accept"
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        ap_path = pin_dir / "accept-policy.json"
+        ap_path.write_text('{"repos": {}}\n', encoding="utf-8")
+        failures = []
+        with self.assertRaises(RuntimeError):
+            with plan_check.accept_config(
+                str(self.cfg_dir), ap_path, "resume",
+                lambda msg, _nxt=None: (failures.append(msg), (_ for _ in ()).throw(RuntimeError(msg))),
+                include_repo_policy=True,
+            ):
+                pass
+        self.assertTrue(failures)
+        self.assertIn(policy.POLICY_UNREADABLE_REASON, failures[0])
 
 
 class RemoteDispatchVmSuitabilityDataLevelTests(CliFlowMixin, unittest.TestCase):
@@ -759,7 +1068,7 @@ class RemoteDispatchVmSuitabilityDataLevelTests(CliFlowMixin, unittest.TestCase)
         )
         hist = ledger.Ledger(self.state)
         run_dir = Path(self.state) / "runs" / "disp-lo"
-        dl_path, dl_digest, dl_level, _ = plan_check.pin_run_data_level(
+        _, dl_level, _ = plan_check.pin_run_data_level(
             hist, run_dir, str(self.config_dir), self.REPO, "normal", run_id="disp-lo",
         )
         self.assertEqual(dl_level, "local_only")
@@ -778,12 +1087,7 @@ class RemoteDispatchVmSuitabilityDataLevelTests(CliFlowMixin, unittest.TestCase)
             {"type": "route", "node": "disp-lo-impl", "placement": "local", "lane": "codex-local", "agent": "codex"},
         ])
         events = hist.read_events()
-        pin_env = {
-            "WORKRO_CONFIG_DIR": str(self.config_dir),
-            policy.RUN_DATA_LEVEL_PATH_ENV: str(dl_path),
-            policy.RUN_DATA_LEVEL_SHA256_ENV: dl_digest,
-        }
-        with patch.dict(os.environ, pin_env, clear=False):
+        with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}, clear=False):
             for allowed in ("any", "local", "host:local", "local_only", "codex@local", "lane:codex-local", "codex-local"):
                 with self.subTest(allowed_placement=allowed):
                     self.assertIsNone(
@@ -805,6 +1109,548 @@ class RemoteDispatchVmSuitabilityDataLevelTests(CliFlowMixin, unittest.TestCase)
         ledger_path = Path(self.state) / "ledger.jsonl"
         self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "mix"), "normal")
         self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "mix-1"), "phi")
+
+    def test_f7_atomic_single_step_pin_update_leaves_valid_record_on_crash(self) -> None:
+        m_norm = write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+        hist = ledger.Ledger(self.state)
+        run_dir = Path(self.state) / "runs" / "f7-atomic"
+        pin_path, lv1, _ = plan_check.pin_run_data_level(
+            hist, run_dir, str(self.config_dir), self.REPO, "normal", run_id="f7-atomic",
+        )
+        self.assertEqual(lv1, "normal")
+        self.assertFalse((pin_path.parent / "sha256").exists())
+        doc1 = policy.check_data_level_pin(pin_path, expected_repo=self.REPO)
+        self.assertEqual(doc1["data_level"], "normal")
+        self.assertEqual(doc1["repo_policy_sha256"], m_norm["sha256"])
+
+        # Tighten to local_only and simulate a crash at os.replace: old record must remain intact and valid.
+        m_lo = write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+        with patch("os.replace", side_effect=OSError("simulated crash")):
+            with self.assertRaises(OSError):
+                plan_check.pin_run_data_level(
+                    hist, run_dir, str(self.config_dir), self.REPO, "normal", run_id="f7-atomic",
+                )
+        still_valid = policy.check_data_level_pin(pin_path, expected_repo=self.REPO)
+        self.assertEqual(still_valid["data_level"], "normal")
+        self.assertEqual(still_valid["repo_policy_sha256"], m_norm["sha256"])
+
+        # Without crash, tightening replaces the record in exactly ONE os.replace call.
+        real_replace = os.replace
+        replace_calls = []
+
+        def count_replace(src, dst):
+            replace_calls.append((src, dst))
+            return real_replace(src, dst)
+
+        with patch("os.replace", side_effect=count_replace):
+            pin_path2, lv2, _ = plan_check.pin_run_data_level(
+                hist, run_dir, str(self.config_dir), self.REPO, "normal", run_id="f7-atomic",
+            )
+        self.assertEqual(lv2, "local_only")
+        self.assertEqual(len(replace_calls), 1, f"expected 1 atomic os.replace; got {replace_calls!r}")
+        doc2 = policy.check_data_level_pin(pin_path2, expected_repo=self.REPO)
+        self.assertEqual(doc2["data_level"], "local_only")
+        self.assertEqual(doc2["repo_policy_sha256"], m_lo["sha256"])
+
+
+class Round2CommandBoundaryTests(CliFlowMixin, unittest.TestCase):
+    """F1, F3, and F5 driven through real bin/workro and bin/workro-run with no data-level env vars."""
+
+    def _clean_cli_env(self, *, cfg_dir: str | None = None) -> dict:
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("WORKRO_") and not k.startswith("ORCA_")
+        }
+        env["HOME"] = str(self.root / "home")
+        Path(env["HOME"]).mkdir(exist_ok=True)
+        env["PYTHONPATH"] = str(SRC_DIR)
+        if cfg_dir is not None:
+            env["WORKRO_CONFIG_DIR"] = cfg_dir
+        return env
+
+    def _run_real_workro(self, *args: str, state_dir: str | None = None, cfg_dir: str | None = None):
+        cmd = [str(REAL_WORKRO_BIN), "--state-dir", state_dir or self.state, *args]
+        proc = subprocess.run(
+            cmd,
+            env=self._clean_cli_env(cfg_dir=cfg_dir or str(self.config_dir)),
+            text=True, capture_output=True, check=False, timeout=30,
+        )
+        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        payload = json.loads(lines[-1]) if lines else {}
+        return proc.returncode, payload, proc.stderr
+
+    def _run_printed_command(self, next_cmd_line: str):
+        tokens = shlex.split(next_cmd_line)
+        env = self._clean_cli_env()
+        idx = 0
+        while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("/"):
+            key, val = tokens[idx].split("=", 1)
+            env[key] = val
+            idx += 1
+        cmd = tokens[idx:]
+        proc = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False, timeout=30)
+        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        payload = json.loads(lines[-1]) if lines else {}
+        return proc.returncode, payload, proc.stderr, cmd, env
+
+    def _write_r2_disk_configs(self, *, remote_only: bool = False):
+        fx = copy.deepcopy(load_replay_fixture("R2"))
+        fx["snapshot"]["taken_at"] = datetime.now(timezone.utc).isoformat()
+        config = fx["config"]
+        if not any(s.get("name") == "build" for s in config["lanes"].get("stages", [])):
+            config["lanes"]["stages"].append({"name": "build", "placement_constraint": "any"})
+        for rating in list(config["routing"]["ratings"]):
+            if rating.get("task_type") == "review":
+                impl_r = copy.deepcopy(rating)
+                impl_r["id"] = "impl-" + rating["id"]
+                impl_r["task_type"] = "implement"
+                config["routing"]["ratings"].append(impl_r)
+        if remote_only:
+            config["lanes"]["lanes"] = [
+                lane for lane in config["lanes"]["lanes"] if lane.get("placement") != "local"
+            ]
+        self.write_operator_configs(
+            routing=config["routing"],
+            lanes=config["lanes"],
+            limits=config["limits"],
+        )
+        return config, fx["snapshot"]
+
+    def _seed_claimed_node(
+        self,
+        node_id: str,
+        *,
+        run_id: str | None = None,
+        placement: str | None = None,
+        lane: str | None = None,
+        model: str = "gpt-6.2-astra",
+        owned_files: list[str] | None = None,
+    ):
+        hist = ledger.Ledger(self.state)
+        ho = {
+            "item_ref": node_id,
+            "repo": self.REPO,
+            "acceptance": ["true"],
+            "risk_tier": "small",
+            "handed_at": "2026-12-22T00:00:00Z",
+            "kind": "implement",
+            "data_level": "normal",
+            "base_sha": self.base_sha,
+            "owned_files": list(owned_files) if owned_files is not None else ["src/app.py"],
+            "source": {
+                "plan_sha256": self.PLAN_SHA,
+                "approval": f"workro-run:{run_id}" if run_id else "appr-plain-cli",
+            },
+        }
+        events = [
+            {
+                "type": "handover", "node": node_id, "repo": self.REPO, "node_type": "implement",
+                "risk": "small", "timestamp": "2026-12-22T00:00:00Z", "graph": json.dumps(ho),
+                "acceptance": ["true"], "data_level": "normal",
+            },
+            {"type": "graph_accepted", "node": node_id, "graph": node_id, "data_level": "normal"},
+            {"type": "claim", "node": node_id, "attempt": 1, "fence": 1, "status": "claimed"},
+        ]
+        if placement is not None:
+            events.append({
+                "type": "route", "node": node_id, "attempt": 1, "fence": 1,
+                "placement": placement, "lane": lane or "codex-cloud",
+                "agent": "codex", "model": model, "effort": "high",
+                "account": "acct-a5", "family": "openai", "single_legal_candidate": False,
+                "reason": "routed", "timestamp": 1700000001.0,
+            })
+        hist.append_many(events)
+        return hist
+
+    def test_f1_printed_retry_command_obeys_recorded_level_without_env(self) -> None:
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+        catalog_routing = {
+            "ratings": [{
+                "id": "impl-codex", "source": "owner line", "task_type": "implement",
+                "agent": "codex", "family": "openai", "group": "openai",
+                "model": "gpt-6.2-astra", "effort": "high", "priority": 0,
+            }],
+            "groups": {"openai": ["openai"]},
+            "group_members": {"openai": ["acct-a5"]},
+            "model_tiers": {"gpt-6.2-astra": "L"},
+        }
+        catalog_lanes = {
+            "stages": [
+                {"name": "build", "placement_constraint": "any"},
+                {"name": "review", "placement_constraint": "any"},
+            ],
+            "lanes": [
+                {
+                    "id": "codex-cloud", "agent": "codex", "account_lane": "codex",
+                    "placement": "cursor_cloud", "priority": 0, "key": "direct", "status": "live",
+                    "entry": "scripts/cloud/cursor-dispatch.sh",
+                    "submit_point": "remote_dispatch_invoked",
+                    "reject_codes": [17], "probe": "fixture", "source": "fixture",
+                },
+                {
+                    "id": "codex-local", "agent": "codex", "account_lane": "codex",
+                    "placement": "local", "priority": 1, "key": "direct", "status": "live",
+                    "entry": "orca",
+                    "submit_point": "orca_worker_start_invoked",
+                    "reject_codes": [17], "probe": "fixture", "source": "fixture",
+                },
+            ],
+        }
+        from workro import orca_probe
+
+        stub_bin = self.root / "stub-bin"
+        stub_bin.mkdir(exist_ok=True)
+        orca_stub = stub_bin / "orca"
+        help_text = (
+            "Usage: orca orchestration worker-start\n"
+            + " ".join(sorted(orca_probe.REQUIRED_WORKER_START_FLAGS))
+            + "\nAgents: "
+            + ", ".join(sorted(orca_probe.VALID_ORCA_AGENTS))
+            + "\n"
+        )
+        orca_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            f"    print({help_text!r})\n"
+            "elif 'repo' in args and 'list' in args:\n"
+            f"    print(json.dumps({{'ok': True, 'result': {{'repos': [{{'id': {self.REPO_PROJECT_ID!r}, 'path': {str(self.repo_dir)!r}}}]}}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True, 'result': {}}))\n",
+            encoding="utf-8",
+        )
+        orca_stub.chmod(0o755)
+        self.write_operator_configs(routing=catalog_routing, lanes=catalog_lanes)
+        (self.config_dir / "accept-policy.json").write_text(
+            json.dumps({"repos": {self.REPO: {"repo": self.REPO, "verify_commands": ["true"]}}}),
+            encoding="utf-8",
+        )
+        (self.config_dir / "local-exec.json").write_text(
+            json.dumps({
+                "repos": {self.REPO: str(self.repo_dir)},
+                "repo_push_urls": {self.REPO: f"https://github.com/{self.REPO}.git"},
+                "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+                "entries": {"orca_cmd": str(orca_stub), "git_cmd": "git"},
+            }),
+            encoding="utf-8",
+        )
+        rid = "f1-disp"
+        node_id = f"{rid}-impl"
+        hist = self._seed_claimed_node(node_id, run_id=rid, placement="cursor_cloud", lane="codex-cloud")
+        task_file = self.root / "f1-task.md"
+        task_file.write_text("Update src/app.py only.\n", encoding="utf-8")
+
+        driver_cmd = [
+            str(REAL_DRIVER_BIN),
+            "--task-file", str(task_file),
+            "--repo", self.REPO,
+            "--allowed-file", "src/app.py",
+            "--verify", "true",
+            "--data-level", "normal",
+            "--title", "feat: f1 printed command",
+            "--state-dir", self.state,
+            "--config-dir", str(self.config_dir),
+            "--run-id", rid,
+            "--scope-check-off",
+            "--poll-interval", "0.01",
+            "--timeout", "10",
+        ]
+        proc = subprocess.run(
+            driver_cmd,
+            env=self._clean_cli_env(cfg_dir=str(self.config_dir)),
+            text=True, capture_output=True, check=False, timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        next_lines = [
+            ln.split("Next command:", 1)[1].strip()
+            for ln in proc.stderr.splitlines()
+            if ln.startswith("Next command:")
+        ]
+        self.assertTrue(next_lines, f"expected printed Next command in stderr:\n{proc.stderr}")
+        printed_dispatch_cmd = next_lines[-1]
+        self.assertIn(f"dispatch {node_id}", printed_dispatch_cmd)
+        self.assertNotIn("WORKRO_RUN_DATA_LEVEL", printed_dispatch_cmd)
+
+        # Tighten the run's recorded level to local_only, then LOOSEN repo-policy.json back to normal!
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+        plan_check.pin_run_data_level(
+            hist, Path(self.state) / "runs" / rid, str(self.config_dir), self.REPO, "normal", run_id=rid,
+        )
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+
+        # Execute the EXACT printed retry command with no extra env vars.
+        rc_lo, doc_lo, err_lo, _, run_env = self._run_printed_command(printed_dispatch_cmd)
+        self.assertNotIn("WORKRO_RUN_DATA_LEVEL_PATH", run_env)
+        self.assertEqual(rc_lo, 1, err_lo)
+        self.assertEqual(doc_lo.get("reason"), "data_level_local_only")
+        self.assertFalse(doc_lo.get("submitted", True))
+        self.assertFalse(any(ev.get("type") == "submit" for ev in hist.read_events()))
+
+        # Now tighten the same run's recorded level to phi, then LOOSEN repo-policy.json back to normal!
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "source": "PHI"})
+        with self.assertRaises(policy.DataLevelStop):
+            plan_check.pin_run_data_level(
+                hist, Path(self.state) / "runs" / rid, str(self.config_dir), self.REPO, "normal", run_id=rid,
+            )
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+
+        rc_phi, doc_phi, err_phi, _, _ = self._run_printed_command(printed_dispatch_cmd)
+        self.assertEqual(rc_phi, 1, err_phi)
+        self.assertEqual(doc_phi.get("reason"), policy.DATA_LEVEL_NO_MODEL_REASON)
+        self.assertFalse(doc_phi.get("submitted", True))
+        self.assertFalse(any(ev.get("type") == "submit" for ev in hist.read_events()))
+
+        # Printed route retry command: driver fails at route (missing readings), then after tightening
+        # run to phi (and loosening policy back to normal), running the printed workro route command
+        # refuses with data_level_phi_no_model and records no route event.
+        rid_rt = "f1-rt"
+        node_rt = f"{rid_rt}-impl"
+        self._seed_claimed_node(node_rt, run_id=rid_rt, placement=None, owned_files=["src/other.py"])
+        driver_rt_cmd = [
+            str(REAL_DRIVER_BIN),
+            "--task-file", str(task_file),
+            "--repo", self.REPO,
+            "--allowed-file", "src/other.py",
+            "--verify", "true",
+            "--data-level", "normal",
+            "--title", "feat: f1 printed route command",
+            "--state-dir", self.state,
+            "--config-dir", str(self.config_dir),
+            "--run-id", rid_rt,
+            "--scope-check-off",
+            "--poll-interval", "0.01",
+            "--timeout", "10",
+        ]
+        proc_rt = subprocess.run(
+            driver_rt_cmd,
+            env=self._clean_cli_env(cfg_dir=str(self.config_dir)),
+            text=True, capture_output=True, check=False, timeout=30,
+        )
+        self.assertNotEqual(proc_rt.returncode, 0)
+        rt_next_lines = [
+            ln.split("Next command:", 1)[1].strip()
+            for ln in proc_rt.stderr.splitlines()
+            if ln.startswith("Next command:")
+        ]
+        self.assertTrue(rt_next_lines, f"expected printed route Next command in stderr:\n{proc_rt.stderr}")
+        printed_route_cmd = rt_next_lines[-1]
+        self.assertIn(f"route {node_rt}", printed_route_cmd)
+
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "source": "PHI"})
+        with self.assertRaises(policy.DataLevelStop):
+            plan_check.pin_run_data_level(
+                hist, Path(self.state) / "runs" / rid_rt, str(self.config_dir), self.REPO, "normal", run_id=rid_rt,
+            )
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+
+        rc_rt, doc_rt, err_rt, _, _ = self._run_printed_command(printed_route_cmd)
+        self.assertEqual(rc_rt, 1, err_rt)
+        self.assertEqual(doc_rt.get("reason"), policy.DATA_LEVEL_NO_MODEL_REASON)
+        self.assertFalse(any(ev.get("type") == "route" and ev.get("node") == node_rt for ev in hist.read_events()))
+
+    def test_f3_route_and_dispatch_reread_policy_tighten_invalid_unreadable_missing(self) -> None:
+        config, snapshot = self._write_r2_disk_configs(remote_only=False)
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+
+        # 1. Policy tightened between route and dispatch -> saved remote route is refused, nothing submitted.
+        rid = "f3-run"
+        nid = f"{rid}-impl"
+        hist = self._seed_claimed_node(nid, run_id=rid, placement="cursor_cloud", lane="codex-cloud")
+        plan_check.pin_run_data_level(
+            hist, Path(self.state) / "runs" / rid, str(self.config_dir), self.REPO, "normal", run_id=rid,
+        )
+
+        # Tighten policy to local_only on disk (run pin is still normal).
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+        rc, doc, err = self._run_real_workro("dispatch", nid, "--spec-file", str(self.spec_file))
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(doc.get("reason"), "data_level_local_only")
+        self.assertFalse(doc.get("submitted", True))
+        self.assertFalse(any(ev.get("type") == "submit" for ev in hist.read_events()))
+
+        # Tighten policy to phi on disk -> both route and dispatch refuse with data_level_phi_no_model.
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "source": "PHI"})
+        rc_d_phi, doc_d_phi, _ = self._run_real_workro("dispatch", nid, "--spec-file", str(self.spec_file))
+        self.assertEqual((rc_d_phi, doc_d_phi.get("reason")), (1, policy.DATA_LEVEL_NO_MODEL_REASON))
+        rc_r_phi, doc_r_phi, _ = self._run_real_workro("route", nid)
+        self.assertEqual((rc_r_phi, doc_r_phi.get("reason")), (1, policy.DATA_LEVEL_NO_MODEL_REASON))
+
+        # 2. Policy digest invalid -> named stop in BOTH route and dispatch before any launch.
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+        pol = json.loads((self.config_dir / "repo-policy.json").read_text(encoding="utf-8"))
+        pol["sha256"] = "0" * 64
+        (self.config_dir / "repo-policy.json").write_text(json.dumps(pol), encoding="utf-8")
+        rc_r_dig, doc_r_dig, _ = self._run_real_workro("route", nid)
+        self.assertEqual((rc_r_dig, doc_r_dig.get("reason")), (1, policy.POLICY_DIGEST_INVALID_REASON))
+        rc_d_dig, doc_d_dig, _ = self._run_real_workro("dispatch", nid, "--spec-file", str(self.spec_file))
+        self.assertEqual((rc_d_dig, doc_d_dig.get("reason")), (1, policy.POLICY_DIGEST_INVALID_REASON))
+
+        # 3. Policy unreadable -> named stop in BOTH route and dispatch before any launch.
+        (self.config_dir / "repo-policy.json").write_text("{corrupt", encoding="utf-8")
+        rc_r_bad, doc_r_bad, _ = self._run_real_workro("route", nid)
+        self.assertEqual((rc_r_bad, doc_r_bad.get("reason")), (1, policy.POLICY_UNREADABLE_REASON))
+        rc_d_bad, doc_d_bad, _ = self._run_real_workro("dispatch", nid, "--spec-file", str(self.spec_file))
+        self.assertEqual((rc_d_bad, doc_d_bad.get("reason")), (1, policy.POLICY_UNREADABLE_REASON))
+
+        # 4. Policy missing: node belonging to a run with a recorded level is refused;
+        #    plain CLI node without a recorded level behaves as at the base.
+        (self.config_dir / "repo-policy.json").unlink()
+        rc_r_miss, doc_r_miss, _ = self._run_real_workro("route", nid)
+        self.assertEqual((rc_r_miss, doc_r_miss.get("reason")), (1, policy.POLICY_MISSING_REASON))
+        rc_d_miss, doc_d_miss, _ = self._run_real_workro("dispatch", nid, "--spec-file", str(self.spec_file))
+        self.assertEqual((rc_d_miss, doc_d_miss.get("reason")), (1, policy.POLICY_MISSING_REASON))
+
+        # Plain CLI node without a recorded pin: behaves as at the base (routes to local lane, not repo_policy_missing).
+        plain_nid = "plain-cli-n1"
+        self._seed_claimed_node(plain_nid, run_id=None, placement=None, owned_files=["src/other.py"])
+        out, err_io = io.StringIO(), io.StringIO()
+        with patch("workro.cli.readings.snapshot", return_value=snapshot), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_io):
+            plain_rc = cli.main(["--state-dir", self.state, "route", plain_nid])
+        plain_doc = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual(plain_rc, 0, plain_doc)
+        self.assertEqual(plain_doc["decision"]["placement"], "local")
+        self.assertIsNone(
+            cli._dispatch_data_level_refusal(hist, hist.read_events(), plain_nid)
+        )
+
+    def test_f5_vm_accept_records_level_and_obeys_f1_f3_f4(self) -> None:
+        merged_norm = write_synthetic_repo_policy(
+            self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"},
+        )
+        lanes = {
+            "stages": [{"name": "build", "placement_constraint": "any"}],
+            "lanes": [{
+                "id": "instabox-vm", "agent": "vm", "account_lane": "instabox", "placement": "vm_pro",
+                "priority": 0, "key": "none", "status": "live", "entry": "scripts/vm/instabox.sh",
+                "submit_point": "lease acquired", "reject_codes": [1], "probe": "fixture", "source": "fixture",
+            }],
+        }
+        self.write_operator_configs(lanes=lanes)
+        (self.config_dir / "accept-policy.json").write_text(
+            json.dumps({"repos": {self.REPO: {"repo": self.REPO, "verify_commands": ["true"]}}}),
+            encoding="utf-8",
+        )
+        (self.config_dir / "local-exec.json").write_text(
+            json.dumps({
+                "repos": {self.REPO: str(self.repo_dir)},
+                "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+                "orca_command": "orca",
+                "git_command": "git",
+            }),
+            encoding="utf-8",
+        )
+        spec_dir = self.root / "f5-specs"
+        spec_dir.mkdir()
+        vm_spec = {
+            "id": "v1",
+            "type": "vm_accept",
+            "sha": self.base_sha,
+            "verify": ["python3 -m unittest tests.test_a"],
+            "risk": "small",
+            "depends_on": [],
+        }
+        vm_spec_path = spec_dir / "v1.json"
+        vm_spec_path.write_text(json.dumps(vm_spec), encoding="utf-8")
+
+        batch = "f5b"
+        rid = f"{batch}-1"
+        node_id = f"{rid}-vm-accept"
+        hist = ledger.Ledger(self.state)
+
+        # Drive vm_accept through real workro commands until dispatch refuses (e.g. vm_entry_failed),
+        # leaving a saved vm_pro route in the ledger.
+        class _StopAfterRoute(RuntimeError):
+            pass
+
+        printed_dispatch_cmd = []
+
+        def fake_run_json(cmd, env, cfg_dir, step, st_cmd, **kwargs):
+            if step.startswith("dispatch "):
+                printed_dispatch_cmd.append(f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}")
+                raise _StopAfterRoute()
+            proc = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False, timeout=30)
+            self.assertEqual(proc.returncode, 0, f"{step} failed: stdout={proc.stdout}\nstderr={proc.stderr}")
+            return json.loads(proc.stdout.strip().splitlines()[-1])
+
+        vm_args = type("Args", (), {
+            "repo": self.REPO, "config_dir": str(self.config_dir), "data_level": "normal",
+            "risk": "small", "timeout": 10.0,
+        })()
+        with self.assertRaises(_StopAfterRoute):
+            dispatch.drive_vm_accept((1, str(vm_spec_path), vm_spec), None, batch, vm_args, hist, fake_run_json)
+
+        # 1. Recorded pin exists with data_level="normal" and merged policy digest.
+        pin_file = Path(self.state) / "runs" / rid / "data-level" / "data-level.json"
+        self.assertTrue(pin_file.is_file(), "vm_accept must record runs/<rid>/data-level/data-level.json")
+        pin_doc = policy.check_data_level_pin(pin_file, expected_repo=self.REPO)
+        self.assertEqual(pin_doc["data_level"], "normal")
+        self.assertEqual(pin_doc["repo_policy_sha256"], merged_norm["sha256"])
+        self.assertTrue(printed_dispatch_cmd)
+
+        # 2. F3 on vm_accept: policy tightened to local_only -> saved vm_pro route refused by dispatch.
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+        rc_lo, doc_lo, err_lo, _, _ = self._run_printed_command(printed_dispatch_cmd[0])
+        self.assertEqual((rc_lo, doc_lo.get("reason")), (1, "data_level_local_only"), err_lo)
+
+        # F3: policy digest invalid -> refused in route and dispatch.
+        pol = json.loads((self.config_dir / "repo-policy.json").read_text(encoding="utf-8"))
+        pol["sha256"] = "0" * 64
+        (self.config_dir / "repo-policy.json").write_text(json.dumps(pol), encoding="utf-8")
+        rc_dig_r, doc_dig_r, _ = self._run_real_workro("route", node_id, "--placement", "vm_pro")
+        self.assertEqual((rc_dig_r, doc_dig_r.get("reason")), (1, policy.POLICY_DIGEST_INVALID_REASON))
+        rc_dig_d, doc_dig_d, _, _, _ = self._run_printed_command(printed_dispatch_cmd[0])
+        self.assertEqual((rc_dig_d, doc_dig_d.get("reason")), (1, policy.POLICY_DIGEST_INVALID_REASON))
+
+        # F3: policy file missing on recorded vm_accept run -> refused with repo_policy_missing.
+        (self.config_dir / "repo-policy.json").unlink()
+        rc_m_r, doc_m_r, _ = self._run_real_workro("route", node_id, "--placement", "vm_pro")
+        self.assertEqual((rc_m_r, doc_m_r.get("reason")), (1, policy.POLICY_MISSING_REASON))
+        rc_m_d, doc_m_d, _, _, _ = self._run_printed_command(printed_dispatch_cmd[0])
+        self.assertEqual((rc_m_d, doc_m_d.get("reason")), (1, policy.POLICY_MISSING_REASON))
+
+        # 3. F4 + F1 on vm_accept: tighten policy to local_only and resume batch via real bin/workro-run ->
+        #    records local_only before stopping; loosening policy back to normal keeps BOTH batch resume AND
+        #    printed retry command refused with data_level_local_only!
+        merged_lo = write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+        batch_cmd = [
+            str(REAL_DRIVER_BIN),
+            "--task-spec", str(vm_spec_path),
+            "--repo", self.REPO,
+            "--data-level", "normal",
+            "--state-dir", self.state,
+            "--config-dir", str(self.config_dir),
+            "--run-id", batch,
+            "--poll-interval", "0.01",
+            "--timeout", "10",
+        ]
+        proc_f4 = subprocess.run(
+            batch_cmd, env=self._clean_cli_env(cfg_dir=str(self.config_dir)),
+            text=True, capture_output=True, check=False, timeout=30,
+        )
+        self.assertNotEqual(proc_f4.returncode, 0)
+        self.assertIn("data_level_local_only", proc_f4.stderr)
+        pin_lo = policy.check_data_level_pin(pin_file, expected_repo=self.REPO)
+        self.assertEqual(pin_lo["data_level"], "local_only")
+        self.assertEqual(pin_lo["repo_policy_sha256"], merged_lo["sha256"])
+
+        # Loosen policy back to normal: batch resume AND printed retry dispatch/route commands stay refused!
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": False, "repo_class": "normal"})
+        proc_revive = subprocess.run(
+            batch_cmd, env=self._clean_cli_env(cfg_dir=str(self.config_dir)),
+            text=True, capture_output=True, check=False, timeout=30,
+        )
+        self.assertNotEqual(proc_revive.returncode, 0)
+        self.assertIn("data_level_local_only", proc_revive.stderr)
+
+        rc_f1_d, doc_f1_d, err_f1_d, _, _ = self._run_printed_command(printed_dispatch_cmd[0])
+        self.assertEqual((rc_f1_d, doc_f1_d.get("reason")), (1, "data_level_local_only"), err_f1_d)
+        self.assertFalse(doc_f1_d.get("submitted", True))
+
+        rc_f1_r, doc_f1_r, _ = self._run_real_workro("route", node_id, "--placement", "vm_pro")
+        self.assertEqual((rc_f1_r, doc_f1_r.get("reason")), (1, "data_level_local_only"))
+        self.assertFalse(any(ev.get("type") == "submit" for ev in hist.read_events()))
 
 
 if __name__ == "__main__":

@@ -201,13 +201,11 @@ def _run_task(a, raw_argv, batch):
     def refresh_data_level():
         nonlocal effective_data_level
         try:
-            dl_path, dl_digest, effective_data_level, _ = plan_check.pin_run_data_level(
+            _, effective_data_level, _ = plan_check.pin_run_data_level(
                 history, run_dir, cfg_dir, a.repo, a.data_level, run_id=rid,
             )
         except (OSError, ValueError, ledger.LedgerError) as exc:
             fail(str(exc))
-        env[policy.RUN_DATA_LEVEL_PATH_ENV] = str(dl_path)
-        env[policy.RUN_DATA_LEVEL_SHA256_ENV] = dl_digest
         return effective_data_level
     refresh_data_level()
     try:

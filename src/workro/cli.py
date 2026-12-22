@@ -208,7 +208,7 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
         dag = plan_check.prepare_dependency_batch(
             a.task_spec, a.repo, workro_dispatch.validate_batch_specs,
             parse_run_placement_constraint, checkout=fixed_checkout,
-            data_level=a.data_level,
+            data_level=a.data_level, enforce_vm_accept_data_level=False,
         )
         example_dir = driver.parent.parent / "config"
         if dag:
@@ -219,19 +219,11 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
         for _, filename, spec in specs:
             if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
                 raise ValueError(f"{filename}: invalid est_lines")
-        repo_decision = workro_policy.resolve_run_data_level(a.repo, config_dir=cfg_dir)
-        if not repo_decision.allow_model or repo_decision.data_level not in ("normal", "local_only"):
-            raise workro_policy.DataLevelStop(
-                repo_decision.reason or workro_policy.POLICY_UNREADABLE_REASON,
-                repo_decision.message or "repo policy refused batch",
-            )
-        for _, filename, spec in specs:
-            spec_level = workro_policy.stricter_data_level(repo_decision.data_level, spec.get("data_level", a.data_level))
-            if spec_level == workro_policy.NO_MODEL_LEVEL:
-                raise workro_policy.DataLevelStop(
-                    workro_policy.DATA_LEVEL_NO_MODEL_REASON,
-                    f"data_level 'phi' forbids all model calls for repo {a.repo!r}",
-                )
+        sd = plan_check.state_dir(cfg_dir, a.state_dir) if a.run_id else None
+        plan_check.preflight_batch_data_levels(
+            specs, batch=a.run_id, state_dir_path=sd, cfg_dir=cfg_dir,
+            repo=a.repo, cli_data_level=a.data_level, dag=dag,
+        )
         raise ValueError(f"preflight: {orca_env_err}")
     return plan_check.run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json)
 
@@ -1787,15 +1779,11 @@ def _split_route_fn(runner, gateway_runner):
                 return {"reason": pol_dec.reason or workro_policy.POLICY_UNREADABLE_REASON}
             derived_level = pol_dec.data_level
         if derived_level == "local_only":
-            lanes_list = (config.get("lanes") or {}).get("lanes") if isinstance(config.get("lanes"), dict) else None
-            has_live_local = isinstance(lanes_list, list) and any(
-                isinstance(lane, dict)
-                and lane.get("placement") == "local"
-                and lane.get("status") == "live"
-                and not lane.get("paused")
-                for lane in lanes_list
-            )
-            if not has_live_local:
+            lanes_cfg = config.get("lanes")
+            if not workro_route._valid_lanes_config(lanes_cfg):
+                return {"reason": "invalid_lanes_config"}
+            now_dt = datetime.now(timezone.utc)
+            if not any(workro_route._lane_usable_local(lane, now_dt) for lane in lanes_cfg["lanes"]):
                 return {"reason": "data_level_local_only"}
         node = {**node, "data_level": derived_level, "data": _derive_node_data(node.get("repo"), derived_level, config)}
         gateway_exec = gateway_runner if gateway_runner is not None else runner
@@ -1812,14 +1800,10 @@ def _split_route_fn(runner, gateway_runner):
     return route_fn
 
 
-def _dispatch_data_level_refusal(ledger, events, node_id, placement_override=None):
-    """Fail closed before dispatch if effective data level is phi or violates a pinned run data level."""
-    try:
-        env_pin = workro_policy.read_env_data_level_pin()
-    except (OSError, ValueError):
-        return workro_policy.INVALID_DATA_LEVEL_REASON
-    if env_pin is not None and env_pin["data_level"] == workro_policy.NO_MODEL_LEVEL:
-        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
+def _dispatch_data_level_refusal(ledger, events, node_id, placement_override=None, lane_override=None):
+    """Fail closed before dispatch from state_dir, ledger, and operator policy (no env vars)."""
+    from . import plan_check
+
     accepted = _accepted_handovers(events)
     target_handover = None
     target_node = None
@@ -1835,32 +1819,41 @@ def _dispatch_data_level_refusal(ledger, events, node_id, placement_override=Non
             break
     if target_handover is None or target_node is None:
         return None
-    repo = target_handover.get("repo")
-    if env_pin is not None and repo != env_pin["repo"]:
-        return workro_policy.INVALID_DATA_LEVEL_REASON
+    node_data = target_node.get("data")
+    if isinstance(node_data, dict) and node_data.get("repo_class") == "phi":
+        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
     try:
         handover_record = _handover_record(target_handover, ledger.state_dir)
     except (OSError, ValueError, KeyError, TypeError, GraphError):
         return None
-    levels = []
+    binding = next(
+        (ev for ev in events if ev.get("type") == "graph_accepted" and ev.get("node") == target_handover.get("node")),
+        None,
+    )
     own_level = _effective_handover_data_level(handover_record, target_handover)
-    if type(own_level) is str and own_level in workro_policy.VALID_DATA_LEVELS:
-        levels.append(own_level)
-    for ev in events:
-        if ev.get("type") == "graph_accepted" and ev.get("node") == target_handover.get("node") and "data_level" in ev:
-            lv = ev["data_level"]
-            if type(lv) is str and lv in workro_policy.VALID_DATA_LEVELS:
-                levels.append(lv)
-    if env_pin is not None:
-        levels.append(env_pin["data_level"])
-    node_data = target_node.get("data")
-    if isinstance(node_data, dict) and node_data.get("repo_class") == "phi":
-        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
-    if any(lv == workro_policy.NO_MODEL_LEVEL for lv in levels):
-        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
-    if workro_route._policy_repo_is_phi(repo, workro_policy.load_repo_policy()):
-        return workro_policy.DATA_LEVEL_NO_MODEL_REASON
-    if env_pin is not None and env_pin["data_level"] == "local_only":
+    inherited = None
+    if target_node.get("type") == "review":
+        try:
+            scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
+            nodes_map = scheduler.nodes
+        except (OSError, ValueError, KeyError, TypeError, GraphError):
+            nodes_map = {node_id: target_node}
+        inherited = _review_inherited_data_level(
+            target_node, handover_record, target_handover, binding, events, ledger.state_dir, nodes_map,
+        )
+    ho_level = (
+        _stricter_data_level(*(lv for lv in (own_level, inherited) if lv is not None))
+        if (own_level is not None or inherited is not None)
+        else None
+    )
+    repo = target_handover.get("repo") or target_node.get("repo")
+    dl = plan_check.resolve_node_data_level(
+        ledger.state_dir, node_id, repo=repo, handover_level=ho_level, events=events,
+        handover_record=handover_record, handover_event=target_handover,
+    )
+    if not dl.ok:
+        return dl.reason or workro_policy.INVALID_DATA_LEVEL_REASON
+    if dl.data_level == "local_only":
         if placement_override is not None:
             err, parsed = parse_run_placement_constraint(placement_override)
             if err is None and parsed[0] != "any":
@@ -1879,7 +1872,30 @@ def _dispatch_data_level_refusal(ledger, events, node_id, placement_override=Non
                         res_err, matched = workro_route._resolve_run_constraint_lanes(parsed, raw_lanes)
                         if res_err is None and matched and not any(lane.get("placement") == "local" for lane in matched):
                             return "data_level_local_only"
-        latest_rt = next((ev for ev in reversed(events) if ev.get("node") == node_id and ev.get("type") == "route"), None)
+        if lane_override is not None:
+            try:
+                lanes_doc = read_optional_config_object(resolve_config_dir() / "lanes.json")
+            except ConfigFileError:
+                lanes_doc = {}
+            raw_lanes = lanes_doc.get("lanes") if isinstance(lanes_doc, dict) else None
+            if isinstance(raw_lanes, list):
+                matched_lane = next((lane for lane in raw_lanes if isinstance(lane, dict) and lane.get("id") == lane_override), None)
+                if matched_lane is not None and matched_lane.get("placement") != "local":
+                    return "data_level_local_only"
+        claim_idx = next(
+            (
+                i for i in range(len(events) - 1, -1, -1)
+                if events[i].get("node") == node_id
+                and events[i].get("type") == "claim"
+                and events[i].get("status") not in ("heartbeat", "write_ahead")
+                and events[i].get("state") != "write_ahead"
+            ),
+            -1,
+        )
+        route_slice = events[claim_idx + 1:] if claim_idx >= 0 else events
+        latest_rt = next((ev for ev in reversed(route_slice) if ev.get("node") == node_id and ev.get("type") == "route"), None)
+        if latest_rt is None and claim_idx >= 0:
+            latest_rt = next((ev for ev in reversed(events) if ev.get("node") == node_id and ev.get("type") == "route"), None)
         if latest_rt is not None and latest_rt.get("placement") not in (None, "local"):
             return "data_level_local_only"
     return None
@@ -2184,6 +2200,22 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 )
                 model_free = node.get("type") == "vm_accept"
                 cfg_dir = resolve_config_dir()
+                from . import plan_check
+                own_dl = _effective_handover_data_level(handover_record, target_handover)
+                ho_dl = (
+                    _stricter_data_level(*(lv for lv in (own_dl, inherited_data_level) if lv is not None))
+                    if (own_dl is not None or inherited_data_level is not None)
+                    else None
+                )
+                dl_res = plan_check.resolve_node_data_level(
+                    ledger.state_dir, args.node_id,
+                    repo=target_handover.get("repo") or node.get("repo"),
+                    handover_level=ho_dl, events=events,
+                    handover_record=handover_record, handover_event=target_handover,
+                    config_dir=cfg_dir,
+                )
+                if not dl_res.ok:
+                    return _route_excluded(dl_res.reason or workro_policy.INVALID_DATA_LEVEL_REASON)
                 config = load_config(config_dir=cfg_dir, enforce_launch_qualification=False, **({"model_free": True} if model_free else {}))
                 if not isinstance(config, dict):
                     return _route_excluded("invalid_routing_config")
@@ -2191,17 +2223,15 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     return _route_excluded(config["reason"])
                 route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=inherited_data_level)
                 if route_input is None: return _route_excluded("invalid_node")
-                try:
-                    pinned_dl = workro_policy.read_env_data_level_pin(expected_repo=route_input.get("repo"))
-                except (OSError, ValueError):
-                    return _route_excluded(workro_policy.INVALID_DATA_LEVEL_REASON)
-                if pinned_dl is not None:
-                    tightened_dl = workro_policy.stricter_data_level(route_input["data_level"], pinned_dl["data_level"])
+                if dl_res.data_level is not None:
+                    tightened_dl = workro_policy.stricter_data_level(route_input["data_level"], dl_res.data_level)
                     if tightened_dl != route_input["data_level"]:
                         route_input["data_level"] = tightened_dl
                         route_input["data"] = _derive_node_data(route_input.get("repo"), tightened_dl, config)
                 if workro_route._data_level_is_phi(route_input, config):
                     return _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
+                if model_free and route_input.get("data_level") != "normal":
+                    return _route_excluded("data_level_local_only")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
                 codex_rewrite = route_input.get("type") == "implement" and args.codex_rewrite
@@ -2300,7 +2330,10 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
-            dl_refusal = _dispatch_data_level_refusal(ledger, events, args.node_id, placement_override=args.placement)
+            dl_refusal = _dispatch_data_level_refusal(
+                ledger, events, args.node_id,
+                placement_override=args.placement, lane_override=args.lane,
+            )
             if dl_refusal is not None:
                 return _emit_result(1, {"dispatched": False, "dispatch_outcome": "refused", "submitted": False, "reason": dl_refusal})
             extra = {"placement_constraint": args.placement} if args.placement is not None else {}

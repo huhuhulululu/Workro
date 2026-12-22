@@ -17,6 +17,7 @@ never reads or writes the host reservation registry.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -140,31 +141,28 @@ def _finding_kind(message: str, exc: BaseException) -> str:
 
 def _derive_split_data_level(repo: str) -> str:
     """Derive split's effective data level from operator repo policy before routing or decompose."""
-    decision = policy.resolve_run_data_level(repo)
+    try:
+        decision = policy.resolve_run_data_level(repo)
+    except Exception as exc:
+        raise SplitRefused(policy.POLICY_UNREADABLE_REASON, "repo policy unreadable") from exc
     if not decision.allow_model or decision.data_level not in ("normal", "local_only"):
         raise SplitRefused(decision.reason or policy.POLICY_UNREADABLE_REASON, decision.message or "repo policy refused split")
     return decision.data_level
 
 
 def _require_live_local_lane_for_split(repo: str) -> None:
-    """Refuse a local_only split before routing when lanes.json is configured without any live local lane."""
+    """Refuse a local_only split before routing unless lanes.json defines a usable live local lane."""
     lanes_path = policy.resolve_config_dir() / "lanes.json"
-    if not os.path.lexists(lanes_path):
-        return
     try:
         lanes_doc = policy.read_config_object(lanes_path)
     except policy.ConfigFileError as exc:
+        if exc.kind == "missing":
+            raise SplitRefused("lanes_config_missing", f"lanes config missing: {lanes_path.name}") from exc
         raise SplitRefused("invalid_lanes_config", f"lanes config unreadable: {exc}") from exc
-    lanes = lanes_doc.get("lanes")
-    if not isinstance(lanes, list):
-        raise SplitRefused("invalid_lanes_config", "lanes config missing lanes list")
-    has_live_local = any(
-        isinstance(lane, dict)
-        and lane.get("placement") == "local"
-        and lane.get("status") == "live"
-        and not lane.get("paused")
-        for lane in lanes
-    )
+    if not route._valid_lanes_config(lanes_doc):
+        raise SplitRefused("invalid_lanes_config", "lanes config is invalid")
+    now_dt = datetime.now(timezone.utc)
+    has_live_local = any(route._lane_usable_local(lane, now_dt) for lane in lanes_doc["lanes"])
     if not has_live_local:
         raise SplitRefused("data_level_local_only", f"repo {repo!r} is local_only and has no live local lane")
 
