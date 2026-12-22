@@ -1356,7 +1356,7 @@ def _check_remote_worktree(cfg: Mapping[str, Any], timeout: float, runner, *, ex
 
 def _is_restricted(handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], node_id: Optional[str] = None) -> bool:
     data, nids = (node.get("data") if isinstance(node, Mapping) else None), {x for x in (node_id, handover.get("node") if isinstance(handover, Mapping) else None) if x}
-    return ((handover is not None and handover.get("data_level") != "normal") or any(e.get("type") == "graph_accepted" and e.get("node") in nids and e.get("data_level", "normal") != "normal" for e in events) or (isinstance(node, Mapping) and node.get("data_level") not in (None, "normal")) or (isinstance(data, Mapping) and (data.get("task_local_only") is True or data.get("repo_class") not in (None, "normal") or bool(data.get("no_model_read")))))
+    return ((handover is not None and handover.get("data_level") != "normal") or any(e.get("type") == "graph_accepted" and e.get("node") in nids and "data_level" in e and e["data_level"] != "normal" for e in events) or (isinstance(node, Mapping) and "data_level" in node and node["data_level"] != "normal") or (isinstance(data, Mapping) and (data.get("task_local_only") is True or data.get("repo_class") not in (None, "normal") or bool(data.get("no_model_read")))))
 def _resolve_clock_ts(now: Optional[float] = None, clock: Optional[Callable[[], float]] = None) -> float:
     if now is not None:
         return exec_local._resolve_now(now)

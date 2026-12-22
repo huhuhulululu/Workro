@@ -33,6 +33,7 @@ from workro import (  # noqa: E402
     exec_local,
     intake_split,
     ledger,
+    plan_check,
     policy,
     remote_dispatch,
     route,
@@ -518,6 +519,25 @@ class WorkroRunDataLevelAndResumeTests(_WorkroRunDriverBase, unittest.TestCase):
         db = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
         self.assertEqual(db["handovers"]["res-lo-rev"]["data_level"], "local_only")
 
+        # 2. Start on a normal repo with operator local_only, then resume with operator normal -> keeps local_only.
+        self.workro_state.with_suffix(".fail_count").unlink(missing_ok=True)
+        merged_norm = write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        self._write_stubs(workro_overrides={"fail_at": {"cmd": "route", "node": "res-op-rev", "fail_times": 1}})
+        proc_op1 = self._run_driver(run_id="res-op", data_level="local_only")
+        self.assertNotEqual(proc_op1.returncode, 0)
+        proc_op2 = self._run_driver(run_id="res-op", data_level="normal")
+        self.assertEqual(proc_op2.returncode, 0, msg=f"stderr={proc_op2.stderr}\nstdout={proc_op2.stdout}")
+        pin_op_dir = self.state_dir / "runs" / "res-op" / "data-level"
+        pinned_op = policy.check_data_level_pin(
+            pin_op_dir / "data-level.json",
+            (pin_op_dir / "sha256").read_text(encoding="ascii").strip(),
+            expected_repo=REPO_KEY,
+        )
+        self.assertEqual(pinned_op["data_level"], "local_only")
+        self.assertEqual(pinned_op["repo_policy_sha256"], merged_norm["sha256"])
+        db2 = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))
+        self.assertEqual(db2["handovers"]["res-op-rev"]["data_level"], "local_only")
+
     def test_policy_tightened_between_start_and_resume_stops_disallowed_calls(self) -> None:
         # Start normal, fail at report on impl so review has not started yet.
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
@@ -716,6 +736,75 @@ class RemoteDispatchVmSuitabilityDataLevelTests(CliFlowMixin, unittest.TestCase)
         self.assertEqual(seen_tasks[0].get("data_level"), "local_only")
         self.assertEqual((res.status, res.reason), ("rejected", "vm_unsuitable_data_level"))
         self.assertEqual(hist.read_events(), [])
+
+    def test_dispatch_local_only_pin_allows_local_constraints_and_refuses_remote(self) -> None:
+        write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+        (self.config_dir / "lanes.json").write_text(
+            json.dumps({
+                "stages": [{"name": "build", "placement_constraint": "any"}],
+                "lanes": [
+                    {
+                        "id": "codex-local", "agent": "codex", "account_lane": "codex", "placement": "local",
+                        "priority": 0, "key": "direct", "status": "live", "entry": "orca",
+                        "submit_point": "local", "reject_codes": [1], "probe": "fixture", "source": "fixture",
+                    },
+                    {
+                        "id": "agy-remote", "agent": "agy", "account_lane": "agy", "placement": "remote-a",
+                        "priority": 1, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh",
+                        "submit_point": "remote_dispatch_invoked", "reject_codes": [17], "probe": "fixture", "source": "fixture",
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        hist = ledger.Ledger(self.state)
+        run_dir = Path(self.state) / "runs" / "disp-lo"
+        dl_path, dl_digest, dl_level, _ = plan_check.pin_run_data_level(
+            hist, run_dir, str(self.config_dir), self.REPO, "normal", run_id="disp-lo",
+        )
+        self.assertEqual(dl_level, "local_only")
+        ho_doc = {
+            "item_ref": "disp-lo-impl", "kind": "implement", "acceptance": ["true"], "data_level": "local_only",
+            "source": {"plan_sha256": "a" * 64, "approval": "workro-run:disp-lo"},
+            "owned_files": ["src/app.py"], "base_sha": self.base_sha,
+        }
+        hist.append_many([
+            {
+                "type": "handover", "node": "disp-lo-impl", "repo": self.REPO, "node_type": "implement",
+                "risk": "small", "timestamp": "2026-12-22T00:00:00Z", "graph": json.dumps(ho_doc),
+                "acceptance": ["true"], "data_level": "local_only",
+            },
+            {"type": "graph_accepted", "node": "disp-lo-impl", "graph": "disp-lo-impl", "data_level": "local_only"},
+            {"type": "route", "node": "disp-lo-impl", "placement": "local", "lane": "codex-local", "agent": "codex"},
+        ])
+        events = hist.read_events()
+        pin_env = {
+            "WORKRO_CONFIG_DIR": str(self.config_dir),
+            policy.RUN_DATA_LEVEL_PATH_ENV: str(dl_path),
+            policy.RUN_DATA_LEVEL_SHA256_ENV: dl_digest,
+        }
+        with patch.dict(os.environ, pin_env, clear=False):
+            for allowed in ("any", "local", "host:local", "local_only", "codex@local", "lane:codex-local", "codex-local"):
+                with self.subTest(allowed_placement=allowed):
+                    self.assertIsNone(
+                        cli._dispatch_data_level_refusal(hist, events, "disp-lo-impl", placement_override=allowed)
+                    )
+            for refused in ("remote-a", "host:remote-a", "agy@remote-a", "lane:agy-remote", "agy-remote"):
+                with self.subTest(refused_placement=refused):
+                    self.assertEqual(
+                        cli._dispatch_data_level_refusal(hist, events, "disp-lo-impl", placement_override=refused),
+                        "data_level_local_only",
+                    )
+
+    def test_ledger_run_data_level_does_not_collide_across_run_id_prefixes(self) -> None:
+        hist = ledger.Ledger(self.state)
+        hist.append_many([
+            {"type": "handover", "node": "mix-1-impl", "data_level": "phi"},
+            {"type": "handover", "node": "mix-impl", "data_level": "normal"},
+        ])
+        ledger_path = Path(self.state) / "ledger.jsonl"
+        self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "mix"), "normal")
+        self.assertEqual(plan_check._ledger_run_data_level(ledger_path, "mix-1"), "phi")
 
 
 if __name__ == "__main__":
