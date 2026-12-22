@@ -484,7 +484,9 @@ class Hosted:
                     api_json=_api_json,
                 )
             except gate.SignatureCheckError as exc:
-                raise Refused(exc.code, detail=exc.message) from None
+                refusal = Refused(exc.code, detail=exc.message)
+                refusal.tier = exc.tier
+                raise refusal from None
 
     def status(self, head, state, reason):
         require(not CONTEXT.startswith("88/"), "status_write_failed")
