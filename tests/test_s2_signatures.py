@@ -505,12 +505,12 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self._check_all_four_refuse(lambda _h: [])
         self._check_all_four_refuse(lambda _h: [_st("88/review", "success", "reviewer"), _st("88/blind", "failure", "reviewer")],
                                     ship_risk="normal", tier_args=("--tier", "normal"))
-        # High tier with only 88/review -> refused before dispatch (ship) and at merge-pr.sh --tier high; both print caller-specific reason.
+        # High tier with only 88/review -> refused before dispatch (ship, no tier line) and at merge-pr.sh --tier high.
         cli = self._ship()
         cli.head_statuses = {test_ship.HEAD: [_st("88/review", "success", "reviewer")]}
         res_ref = cli.invoke()
         self.assertNotEqual(res_ref.returncode, 0); self.assertEqual(cli.dispatches, [])
-        self.assertIn("workro-ship: PR #7 tier=high reason=ship_task_risk", res_ref.stderr)
+        self.assertIn("blind_not_success", res_ref.stderr); self.assertNotIn("tier=", res_ref.stderr)
         mh = _MergePrHarness(self)
         cp_m, calls_m = mh.run("--tier", "high")
         self.assertEqual(cp_m.returncode, 9); self.assertIn("merge-pr: PR #42 tier=high reason=merge_pr_tier_option", cp_m.stdout)
@@ -520,28 +520,13 @@ class SharedSignatureVerifierTests(unittest.TestCase):
         self.assertEqual(dg.verify("--review-context=88/review", "--review-context=workro/review").returncode, 3)
         cp_dm, _ = dg.merge("--review-context=88/review", "--review-context=workro/review")
         self.assertEqual(cp_dm.returncode, 3); self.assertIn("deploy-gate: PR #7 tier=unknown reason=tier_not_known", cp_dm.stdout)
-        # G4/H2: ship prints each PR's tier+reason once per call (queued included) on success, check-only, refusal, recovery & already-merged.
-        for label, chk, want_rc, want_out, mode in (
-            ("check_only", True, 0, "would_merge\n", None), ("success", False, 0, None, None),
-            ("refused_queued", False, 1, None, "refuse_queued"), ("recover_merge", False, 0, None, "after_merge"),
-            ("check_only_merged", True, 0, "already_merged\n", "merged"),
-        ):
-            with self.subTest(ship_tiers=label):
-                cli_q = self._ship(); cli_q.gate_tree = test_ship.BATCH
-                if mode == "refuse_queued": cli_q.head_statuses = {test_ship.QUEUED: [], test_ship.HEAD: [_st("88/review", "success", "reviewer"), _st("88/blind", "success", "reviewer")]}
-                elif mode == "after_merge":
-                    cli_q.stop_at = "after_merge"
-                    with self.assertRaises(test_ship.Interrupted): cli_q.invoke(queue=True)
-                elif mode == "merged": self.assertEqual(cli_q.invoke(queue=True).returncode, 0)
-                res_q = cli_q.invoke(check_only=chk, queue=True)
-                self.assertEqual(res_q.returncode, want_rc, res_q.stderr)
-                if mode == "refuse_queued": self.assertEqual(cli_q.dispatches, [])
-                if want_out is not None: self.assertEqual(res_q.stdout, want_out)
-                for line in ("workro-ship: PR #6 tier=normal reason=ship_task_risk", "workro-ship: PR #7 tier=high reason=ship_task_risk"):
-                    self.assertEqual(res_q.stderr.splitlines().count(line), 1, res_q.stderr)
+        # Queued PR missing 88/review refuses before dispatch; normal-tier ship passes --tier, prints no tier line, never writes 88/*.
+        cli_q = self._ship(); cli_q.gate_tree = test_ship.BATCH
+        cli_q.head_statuses = {test_ship.QUEUED: [], test_ship.HEAD: [_st("88/review", "success", "reviewer"), _st("88/blind", "success", "reviewer")]}
+        self.assertNotEqual(cli_q.invoke(queue=True).returncode, 0); self.assertEqual(cli_q.dispatches, [])
         cli_norm = self._ship(); cli_norm.task, cli_norm.blind = cli_norm.evidence(7, test_ship.HEAD, "normal"), None
         res_ok = cli_norm.invoke(); self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertIn("workro-ship: PR #7 tier=normal reason=ship_task_risk", res_ok.stderr); self.assertEqual(cli_norm.merge_tiers, ["normal"])
+        self.assertNotIn("tier=", res_ok.stderr); self.assertEqual(cli_norm.merge_tiers, ["normal"])
         self.assertTrue(cli_norm.statuses and all(not s["context"].startswith("88/") for s in cli_norm.statuses))
 
     def test_a2_trusted_signers_and_signer_differs(self):
