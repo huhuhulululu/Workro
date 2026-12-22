@@ -131,6 +131,8 @@ class _S358Harness(unittest.TestCase):
         self.state_dir = self.tmp / "state"
         self.stub_bin = self.tmp / "bin"
         self.stub_bin.mkdir()
+        self.scratch_tmp = self.tmp / "scratch-tmp"
+        self.scratch_tmp.mkdir(mode=0o700)
         self.orca_log = self.tmp / "orca.log"
         self.orca_launch_log = self.tmp / "orca-launch.log"
         self.remote_launch_log = self.tmp / "remote-launch.log"
@@ -214,6 +216,7 @@ class _S358Harness(unittest.TestCase):
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
         env["HOME"] = str(self.tmp)
+        env["TMPDIR"] = str(self.scratch_tmp)
         env["PATH"] = f"{self.stub_bin}{os.pathsep}{REPO_ROOT / 'bin'}{os.pathsep}{env.get('PATH', '')}"
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         env["WORKRO_CAPACITY_SCRIPT"] = str(self.cap_script)
@@ -274,6 +277,7 @@ class _S358Harness(unittest.TestCase):
         writer_node: dict | None = None,
         review_role: str | None = None,
         repo: str = REPO_KEY,
+        risk_tier: str = "small",
         state_dir: Path | None = None,
     ) -> Path:
         sd = self.state_dir if state_dir is None else state_dir
@@ -286,8 +290,8 @@ class _S358Harness(unittest.TestCase):
             "data_level": data_level,
             "base_sha": self.base_sha,
         }
-        if kind != "review":
-            ho["risk_tier"] = "small"
+        if kind != "review" or risk_tier != "small":
+            ho["risk_tier"] = risk_tier
         if kind == "implement":
             ho["owned_files"] = ["note.txt"]
             ho["source"] = {"plan_sha256": "a" * 64, "approval": approval or "operator:manual"}
@@ -320,6 +324,99 @@ class _S358Harness(unittest.TestCase):
         spec_file = self.tmp / f"{node_id}-spec.txt"
         spec_file.write_text(f"Synthetic spec for {node_id}\n", encoding="utf-8")
         return spec_file
+
+    def _setup_local_audit_lane(self) -> Path:
+        """Configure a live local_audit script lane whose fake launcher logs and writes a valid approve verdict."""
+        audit_log = self.tmp / "audit-launch.log"
+        audit_script = self.stub_bin / "fake_audit.sh"
+        _write_exec(
+            audit_script,
+            (
+                "#!/bin/sh\n"
+                f'echo "AUDIT_LAUNCH" >> "{audit_log}"\n'
+                'ff=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = "--findings-file" ]; then\n'
+                '    ff="$2"\n'
+                '    shift 2\n'
+                '    continue\n'
+                '  fi\n'
+                '  shift\n'
+                'done\n'
+                'if [ -n "$ff" ]; then\n'
+                '  printf \'{"verdict":"approve","findings":[]}\\n\' > "$ff"\n'
+                'fi\n'
+                "exit 0\n"
+            ),
+        )
+        local_exec_path = self.cfg_dir / "local-exec.json"
+        le_doc = json.loads(local_exec_path.read_text(encoding="utf-8"))
+        le_doc["entries"]["review_script"] = str(audit_script)
+        le_doc["entries"]["review_reviewer"] = "claude"
+        local_exec_path.write_text(json.dumps(le_doc), encoding="utf-8")
+
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        if not any(ln.get("id") == "local_audit" for ln in lanes_doc["lanes"]):
+            lanes_doc["lanes"].append({
+                "id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local",
+                "priority": 4, "key": "direct", "status": "live",
+                "entry": f"{audit_script} review", "submit_point": "audit_review_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan",
+            })
+            lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
+        return audit_log
+
+    def _seed_completed_remote_writer(
+        self,
+        writer_id: str,
+        *,
+        sd: Path,
+        run_id: str,
+        risk_tier: str = "small",
+        commit_tag: str = "remote writer commit",
+    ) -> tuple[str, str]:
+        """Create a real pushed writer commit and record its completed remote submit/receipt with feature == graph."""
+        (self.repo_dir / "note.txt").write_text(f"{commit_tag}\n", encoding="utf-8")
+        git_env = _git_env(self.tmp)
+        subprocess.run(["git", "-C", str(self.repo_dir), "add", "note.txt"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", commit_tag], env=git_env, check=True)
+        writer_tip = subprocess.check_output(
+            ["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], env=git_env, text=True,
+        ).strip()
+        branch = f"workro/{writer_id}"
+        subprocess.run(
+            ["git", "-C", str(self.repo_dir), "push", "-q", self.bare.as_uri(), f"HEAD:refs/heads/{branch}"],
+            env=git_env,
+            check=True,
+        )
+        remote_route = {
+            "placement": "agy_cloud", "lane": "agy-cloud-codex", "agent": "codex",
+            "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1", "family": "openai",
+        }
+        self._seed_claimed_node(
+            writer_id, data_level="normal", approval=f"workro-run:{run_id}",
+            recorded_route=remote_route, risk_tier=risk_tier, state_dir=sd,
+        )
+        ledger.Ledger(str(sd)).append_many([
+            {
+                "type": "submit", "node": writer_id, "graph": writer_id, "feature": writer_id,
+                "node_type": "implement", "repo": REPO_KEY, "placement": "agy_cloud", "lane": "agy-cloud-codex",
+                "agent": "codex", "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1",
+                "family": "openai", "attempt": 1, "fence": 1, "status": "submitted", "state": "submitted",
+                "sample_ref": f"d-{writer_id}", "sha": self.base_sha, "branch": branch,
+                "risk": risk_tier, "timestamp": 1_700_000_001.0,
+            },
+            {
+                "type": "receipt", "node": writer_id, "graph": writer_id, "feature": writer_id,
+                "node_type": "implement", "repo": REPO_KEY, "placement": "agy_cloud", "lane": "agy-cloud-codex",
+                "agent": "codex", "model": "gpt-6.2-astra", "effort": "xhigh", "account": "acct-a1",
+                "family": "openai", "attempt": 1, "fence": 1, "status": "completed", "state": "completed",
+                "reason": "ok", "exit_code": 0, "sample_ref": f"d-{writer_id}", "sha": self.base_sha,
+                "commit": writer_tip, "branch": branch, "timestamp": 1_700_000_002.0,
+            },
+        ])
+        return writer_tip, branch
 
 
 class S358DataLevelTests(_S358Harness):
@@ -1263,6 +1360,72 @@ class S358DataLevelTests(_S358Harness):
             write_pair_policy(normal_entry, normal_entry)
             rc_n, out_n, _ = self._run_workro(["route", "r-diff"], state_dir=sd_n)
             self.assertEqual((rc_n, out_n["routed"], out_n["decision"]["placement"]), (0, True, "local"))
+
+    def test_m16_review_takes_sibling_review_handover_levels(self) -> None:
+        """G1: high-risk blind_primary with recorded remote route inherits local_only from blind_secondary."""
+        audit_log = self._setup_local_audit_lane()
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "agy-cloud-claude", "agent": "claude", "account_lane": "claude", "placement": "agy_cloud",
+            "priority": 0, "key": "direct", "status": "live", "entry": "scripts/cloud/agy-dispatch.sh",
+            "submit_point": "remote_dispatch_invoked", "reject_codes": [17, "REJECTED_PREFLIGHT"],
+            "probe": "fixture", "source": "plan",
+        })
+        lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
+
+        sd = self.tmp / "state-m16"
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+        # 1. High-risk run starts at normal with a completed remote writer.
+        self._seed_completed_remote_writer("m16-impl", sd=sd, run_id="m16", risk_tier="high", commit_tag="m16 remote writer")
+        writer_meta = {"id": "m16-impl", "type": "implement", "risk": "high", "actual_family": "openai", "mainline": "m16-impl"}
+        # First blind review has a normal handover and a recorded remote route, not dispatched yet.
+        remote_rev_route = {
+            "placement": "agy_cloud", "lane": "agy-cloud-claude", "agent": "claude",
+            "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
+        }
+        self._seed_claimed_node(
+            "m16-rev-blind_primary", kind="review", data_level="normal", approval=None,
+            recorded_route=remote_rev_route, writer_node=writer_meta,
+            review_role="blind_primary", risk_tier="high", state_dir=sd,
+        )
+
+        # 2. Policy becomes local_only; second blind review records local_only and completes locally via live local_audit.
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": True, "repo_class": "normal"})
+        audit_route = {
+            "placement": "local", "lane": "local_audit", "agent": "claude",
+            "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
+        }
+        spec_sec = self._seed_claimed_node(
+            "m16-rev-blind_secondary", kind="review", data_level="local_only", approval=None,
+            recorded_route=audit_route, writer_node=writer_meta,
+            review_role="blind_secondary", risk_tier="high", state_dir=sd,
+        )
+        audit_log.unlink(missing_ok=True)
+        rc_sec, out_sec, err_sec = self._run_workro(
+            ["dispatch", "m16-rev-blind_secondary", "--spec-file", str(spec_sec)], state_dir=sd,
+        )
+        self.assertEqual((rc_sec, out_sec.get("dispatched"), out_sec.get("status")), (0, True, "completed"), f"{out_sec} {err_sec}")
+        self.assertTrue(audit_log.exists(), "blind_secondary must complete through live local_audit launcher")
+
+        # 3. Policy is loosened back to normal and run is resumed with --data-level local_only.
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
+        self._clear_logs()
+        proc = self._run_driver(
+            ["--task-file", str(self.task_file), "--allowed-file", "note.txt", "--verify", "true",
+             "--risk", "high", "--data-level", "local_only", "--title", "m16 high risk", "--run-id", "m16"],
+            state_dir=sd,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("data_level_local_only", proc.stderr, proc.stderr)
+        self.assertFalse(self.remote_launch_log.exists(), "blind_primary must not launch remotely")
+        remote_rev_submits = [
+            ev for ev in self._events(sd)
+            if ev.get("type") == "submit"
+            and ev.get("node") == "m16-rev-blind_primary"
+            and ev.get("placement") != "local"
+        ]
+        self.assertEqual(remote_rev_submits, [], f"unexpected remote submit: {remote_rev_submits}")
 
 
 if __name__ == "__main__":

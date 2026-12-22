@@ -497,6 +497,14 @@ def resolve_node_effective_data_level(
     if isinstance(node, dict) and node.get("type") == "implement":
         writer_id = node.get("id") or (handover_event.get("node") if isinstance(handover_event, dict) else None)
         review_levels = _review_handover_levels_for_writer(events, state_dir, writer_id)
+    elif isinstance(node, dict) and node.get("type") == "review":
+        rec_w = handover_record.get("writer_node") if isinstance(handover_record, dict) else None
+        writer_id = (
+            (binding.get("writer_node_id") if isinstance(binding, dict) else None)
+            or (rec_w.get("id") if isinstance(rec_w, dict) else None)
+            or node.get("review_of")
+        )
+        review_levels = _review_handover_levels_for_writer(events, state_dir, writer_id)
     node_data_level = _data_restriction_level(node.get("data")) if isinstance(node, dict) else None
     node_explicit = None
     if isinstance(node, dict) and "data_level" in node:
