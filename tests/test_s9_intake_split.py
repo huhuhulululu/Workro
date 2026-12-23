@@ -571,5 +571,69 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertEqual(sorted(payload_ip.keys()), ["finding", "kind", "ok"])
 
 
+class ParseOrderTests(unittest.TestCase):
+    REPO_ID = "example/repo"
+    LINES = ("This is one task. Do not split it.", "Tier: normal. Repo: example/repo.",
+             "Allowed files: src/a.py, docs/b c.md", "Verify: make a", "Verify: make b", "Body text.")
+
+    def _parse(self, *lines, risk="normal", repo_id=REPO_ID):
+        return intake_split.parse_order("\n".join(lines).encode("utf-8"), repo_id=repo_id, risk=risk)
+
+    def _swap(self, old, *new):
+        at = self.LINES.index(old)
+        return (*self.LINES[:at], *new, *self.LINES[at + 1:])
+
+    def test_complete_forms(self):
+        task, = self._parse(*self.LINES)["tasks"]
+        self.assertEqual(task, {
+            "id": "order", "title": self.LINES[0], "task_prompt": "\n".join(self.LINES), "risk": "normal",
+            "allowed_files": ["src/a.py", "docs/b c.md"], "verify": ["make a", "make b"], "depends_on": [],
+        })
+        two = self._swap(self.LINES[1], "Repo: example/repo.", "body", "Tier: normal.")
+        self.assertEqual(self._parse(*two)["tasks"][0]["risk"], "normal")
+        high = self._swap(self.LINES[1], "Tier: high. Repo: example/repo.")
+        self.assertEqual(self._parse(*high, risk="high")["tasks"][0]["risk"], "high")
+        self.assertEqual(self._parse("", "  First line\t", *self.LINES)["tasks"][0]["title"], "First line")
+        self.assertEqual(self._parse(*self.LINES, "Title:  New name ")["tasks"][0]["title"], "New name")
+        for size, lines in (("0", ""), ("40", ""), ("40", ", tests included.")):
+            self.assertEqual(self._parse(*self.LINES, f"Size: about {size} lines{lines}")["tasks"][0]["est_lines"], int(size))
+        # Only a line that begins with a prefix is an order line, and only a line feed ends a line.
+        kept = self._parse(*self.LINES, " Verify: x", "body\r", "a\u2028Verify:", "a\x0cTier: x", "tier: x")
+        self.assertEqual(kept["tasks"][0]["verify"], ["make a", "make b"])
+
+    def test_other_forms_go_to_the_model(self):
+        one, tier, files, verify = self.LINES[:4]
+        cases = {
+            **{f"missing {line}": self._swap(line) for line in (one, tier, files)},
+            **{f"doubled {line}": (*self.LINES, line) for line in (one, tier, files, verify)},
+            "no verify": (one, tier, files),
+            "both tier shapes": (*self.LINES, "Tier: normal."), "both repo shapes": (*self.LINES, "Repo: example/repo."),
+            "tier without repo": self._swap(tier, "Tier: normal."), "repo without tier": self._swap(tier, "Repo: example/repo."),
+            "doubled title": (*self.LINES, "Title: a", "Title: a"),
+            "doubled size": (*self.LINES, "Size: about 1 lines", "Size: about 1 lines"),
+        }
+        others = {
+            one: (one + " ", one + "\r", "This is one task."),
+            tier: (tier + "\r", tier[:-1], "Tier: small. Repo: example/repo.", "Tier: Normal. Repo: example/repo.",
+                   "Tier: high. Repo: example/repo.", "Tier: normal. Repo: example/other.", "Tier:normal. Repo: example/repo."),
+            files: ("Allowed files:", "Allowed files: ", "Allowed files: a,b", "Allowed files: a, ", "Allowed files: a, , b",
+                    "Allowed files: a,  b", "Allowed files:  a", "Allowed files: a ", "Allowed files: a\r"),
+            verify: ("Verify:", "Verify: ", "Verify:  make", "Verify: make ", "Verify: make\r", "Verify: \t"),
+        }
+        cases.update({f"other {line!r}": self._swap(old, line) for old, new in others.items() for line in new})
+        cases.update({f"extra {line!r}": (*self.LINES, line, "tail") for line in (
+            "Title:", "Title:  ", "Title: a\r", "Size: 40", "Size: about 040 lines", "Size: about +4 lines", "Size: about 4 line",
+            "Size: about -4 lines", "Size: about \u0664 lines", "Size: about 4 lines\r", f"Size: about {'9' * 5000} lines")})
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self._parse(*lines))
+        self.assertIsNone(self._parse(*self.LINES, risk="high"))
+        self.assertIsNone(self._parse(*self._swap(tier, "Tier: small. Repo: example/repo."), risk="small"))
+        for repo_id in ("repo", "a/b/c", "/b", "a/", "a b/c"):
+            with self.subTest(repo_id=repo_id):
+                self.assertIsNone(self._parse(*self._swap(tier, f"Tier: normal. Repo: {repo_id}."), repo_id=repo_id))
+        self.assertIsNone(intake_split.parse_order(b"\xff\n" + "\n".join(self.LINES).encode(), repo_id=self.REPO_ID, risk="normal"))
+
+
 if __name__ == "__main__":
     unittest.main()
