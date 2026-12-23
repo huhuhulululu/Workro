@@ -271,6 +271,12 @@ def save_db():
     db_path.write_text(json.dumps(db), encoding="utf-8")
 
 def append_ledger(ev):
+    # Recorded identity overrides per node kind and event type; None drops the field.
+    role = "review" if "-rev" in ev["node"] else "implement"
+    for key, value in cfg.get("recorded", {{}}).get(role + "_" + ev["type"], {{}}).items():
+        ev[key] = value
+        if value is None:
+            del ev[key]
     lp = Path(state_dir) / "ledger.jsonl"
     lp.parent.mkdir(parents=True, exist_ok=True)
     with lp.open("a", encoding="utf-8") as fh:
@@ -313,6 +319,9 @@ elif cmd == "route":
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
+    if "implement_route" in cfg.get("recorded", {{}}) and not is_rev:
+        route_att = db.get("attempts", {{}}).get(nid, 1)
+        append_ledger({{"type": "route", "node": nid, "attempt": route_att, "fence": route_att, "placement": placement}})
     db["routed"][nid] = {{"placement": placement, "family": family}}
     save_db()
     print(json.dumps({{"routed": True, "decision": {{"placement": placement, "family": family, "agent": "agy", "model": "m1", "lane_id": "l1"}}}}))
@@ -1432,6 +1441,8 @@ class WorkroRunDriverFlowTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(workro_calls[-1][0], "dispatch")
         self.assertFalse(any(c[0] == "report" for c in workro_calls))
 
+
+class WorkroRunDriverRemoteAndPreflightTests(_WorkroRunDriverBase, unittest.TestCase):
     def test_remote_writer_local_review_happy_path(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         tip = self._init_remote_branch("workro/remote-t1")
@@ -1509,8 +1520,6 @@ class WorkroRunDriverFlowTests(_WorkroRunDriverBase, unittest.TestCase):
         guard_evs = [e for e in ledger.Ledger(str(self.state_dir)).read_events() if e.get("node") == "t1-impl" and e["type"] in ("accept", "reject")]
         self.assertEqual([(e["type"], e["reason"], e["commit"], e["sha"]) for e in guard_evs], [("accept", "remote_accept_ok", self.base_sha, tip)])
 
-
-class WorkroRunDriverRemoteAndPreflightTests(_WorkroRunDriverBase, unittest.TestCase):
     def test_remote_writer_out_of_scope_refused_before_pr(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         tip = self._init_remote_branch("workro/remote-oos", extra_files={"extra.txt": "not allowed\n"})
@@ -2012,6 +2021,164 @@ def _depends_on(*producers):
             for producer in producers
         ],
     }
+
+
+class ChinesePrBodyTests(_WorkroRunDriverBase, unittest.TestCase):
+    """The pull request body the driver opens with, on the remote and the local writer path."""
+
+    TITLE = "feat: synthetic note update"
+    BRANCH = "workro/remote-t1"
+    WRITER = {"family": "fam-a", "model": "model-a"}
+    REVIEWER = {"family": "fam-b", "model": "model-b"}
+
+    def _remote_stubs(self, recorded, **overrides):
+        self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
+        tip = self._init_remote_branch(self.BRANCH)
+        self._write_stubs(workro_overrides=workro_remote(
+            remote_branch=self.BRANCH, tip_sha=tip, recorded=recorded, **overrides))
+        return tip
+
+    def _created(self, proc, log=None):
+        """The title and body of the one pull request the driver created."""
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        (call,) = [c for c in self._read_log(log or self.gh_log) if c["argv"][:2] == ["pr", "create"]]
+        return call["argv"][call["argv"].index("--title") + 1], call["body"]
+
+    def _expected(self, tip, writer, reviewer):
+        return "\n".join((
+            f"变更：{self.TITLE}", f"仓库：{REPO_KEY}", f"基线：main {self.base_sha}", f"分支：{self.BRANCH}", f"提交：{tip}",
+            f"作者：{writer}", f"审查：未记录 {reviewer} approve {'c' * 64}",
+        ))
+
+    def test_remote_body_has_every_label_and_recorded_identities(self):
+        tip = self._remote_stubs({"implement_receipt": self.WRITER, "review_receipt": self.REVIEWER})
+        title, body = self._created(self._run_driver())
+        self.assertEqual(title, self.TITLE)
+        self.assertEqual(body, self._expected(tip, "fam-a/model-a", "fam-b/model-b"))
+
+    def test_field_missing_from_the_receipt_comes_from_the_submit(self):
+        tip = self._remote_stubs({
+            "implement_submit": {"family": "fam-other", "model": "model-submit"}, "implement_receipt": {"family": "fam-a"},
+            "review_submit": self.REVIEWER, "review_receipt": {"family": None},
+        })
+        _, body = self._created(self._run_driver())
+        self.assertEqual(body, self._expected(tip, "fam-a/model-submit", "fam-b/model-b"))
+
+    def test_rework_body_names_the_accepted_attempt(self):
+        rejected_tip = self._init_remote_branch("workro/remote-first")
+        verdict = self.state_dir / "reports" / "t1-rev" / "attempt-1.json"
+        verdict.parent.mkdir(parents=True)
+        verdict.write_text(json.dumps({"repo": REPO_KEY, "base": self.base_sha, "tip": rejected_tip,
+                                       "diff_sha256": "d" * 64, "verdict": "reject: fix note.txt"}))
+        first = {"node": "t1-impl", "attempt": 1, "fence": 1}
+        run = dict(first, node_type="implement", placement="remote", branch="workro/remote-first", sha=self.base_sha,
+                   family="fam-first", model="model-first", sample_ref="ctx_first")
+        ledger.Ledger(str(self.state_dir)).append_many([
+            {"type": "claim", **first, "status": "claimed"},
+            {"type": "route", **first, "placement": "remote"},
+            {"type": "submit", **run, "status": "submitted", "risk": "small"},
+            {"type": "receipt", **run, "status": "completed", "commit": rejected_tip, "exit_code": 0},
+            {"type": "reject", **first, "reason": "review_rework", "commit": rejected_tip, "sample_ref": "t1-rev",
+             "report_path": "reports/t1-rev/attempt-1.json"},
+        ])
+        tip = self._remote_stubs(
+            {"implement_route": {"family": "fam-wish", "model": "model-wish"}, "implement_submit": {"family": "fam-second"},
+             "implement_receipt": {"family": "fam-second", "model": "model-second"}, "review_receipt": self.REVIEWER},
+            supported=None, remote_async=True, track_attempts=True, attempt_base=1)
+        review_state = self.state_dir / "runs" / "t1" / "review-state.json"
+        review_state.parent.mkdir(parents=True)
+        review_state.write_text(json.dumps({"writer_attempt": 1, "started": time.time()}))
+        _, body = self._created(self._run_driver())
+        self.assertEqual(body, self._expected(tip, "fam-second/model-second", "fam-b/model-b"))
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertEqual([e["attempt"] for e in events if e["type"] == "accept"], [2])
+        self.assertIn("fam-wish", [e.get("family") for e in events if e["type"] == "route"])
+
+    def test_high_risk_body_lists_the_three_roles_in_order(self):
+        # High-risk opening needs real plan and review records, so this one drives the real CLI over stub workers.
+        stack = WorkroRunRealEndToEndTests("test_f4_high_risk_remote_driver_opens_after_three_role_reviews")
+        stack.setUp()
+        self.addCleanup(stack.doCleanups)
+        branch = "workro/high-impl"
+        tip = stack._setup_high_risk_stack(branch)
+        orca_doc = json.loads(stack.orca_state.read_text())
+        stack.orca_state.write_text(json.dumps(dict(orca_doc, decisions=["approve"] * 3)))
+        proc = stack._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
+        _, body = self._created(proc, stack.gh_log)
+        diff = orca_doc["diff_sha256"]
+        self.assertEqual(body.splitlines()[5:], [
+            "作者：openai/gpt-6.2-astra",
+            f"审查：blind_primary anthropic/claude-fable-5-2 approve {diff}",
+            f"审查：blind_secondary xai/grok-4.7 approve {diff}",
+            f"审查：security google/gemini-4-neon approve {diff}",
+        ])
+        for hidden in ("acct-", "ctx_e2e", "agy_cloud", "local_audit", "high-rev", str(stack.tmp)):
+            self.assertNotIn(hidden, body)
+
+    def test_missing_model_is_unrecorded_even_when_the_route_and_launch_name_one(self):
+        tip = self._remote_stubs({
+            "implement_route": {"family": "fam-wish", "model": "model-wish"},
+            "implement_submit": {"launch_model": "model-launch"}, "implement_receipt": {"launch_model": "model-launch"},
+            "review_submit": {"family": None}, "review_receipt": {"family": None},
+        }, review_family="fam-b")
+        _, body = self._created(self._run_driver())
+        self.assertEqual(body, self._expected(tip, "fam-a/未记录", "未记录/未记录"))
+
+    def test_explicit_body_is_the_whole_remote_body(self):
+        body_file = self.tmp / "given.md"
+        body_file.write_text("  file body\n\n第二行\n", encoding="utf-8")
+        self._remote_stubs({})
+        for run_id, flags, expected in (
+            ("s1", ["--body", "string body\n"], "string body\n"),
+            ("s2", ["--body-file", str(body_file)], "  file body\n\n第二行\n"),
+            ("s3", ["--body", "string body", "--body-file", str(body_file)], "  file body\n\n第二行\n"),
+        ):
+            with self.subTest(flags=flags):
+                self.gh_log.unlink(missing_ok=True)
+                shutil.rmtree(self.state_dir, ignore_errors=True)
+                title, body = self._created(self._run_driver(["--run-id", run_id, "--title", "计划：原样标题", *flags]))
+                self.assertEqual((title, body), ("计划：原样标题", expected))
+
+    def test_local_open_gets_only_the_body_flags_that_were_given(self):
+        body_file = self.tmp / "given.md"
+        body_file.write_text("file body\n", encoding="utf-8")
+        for run_id, flags in (("l1", []), ("l2", ["--body", "string body"]), ("l3", ["--body-file", str(body_file)])):
+            with self.subTest(flags=flags):
+                shutil.rmtree(self.state_dir, ignore_errors=True)
+                shutil.rmtree(self.poll_dir)
+                self.poll_dir.mkdir()
+                self._write_stubs()
+                proc = self._run_driver(["--run-id", run_id, *flags])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self._read_log(self.workro_log)[-1],
+                                 ["open-pr", f"{run_id}-impl", "--title", self.TITLE, "--base", "main", *flags])
+
+    def test_unusable_body_or_a_shared_batch_body_stops_before_any_dispatch(self):
+        for flags in (["--body", " "], ["--body-file", str(self.tmp / "absent.md")]):
+            with self.subTest(flags=flags):
+                proc = self._run_driver(flags)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("invalid --body or --body-file", proc.stderr)
+        batch = subprocess.run([*self._batch_cmd({}), "--body", "one body"], env=self._fixture_env(), text=True, capture_output=True)
+        self.assertEqual(batch.returncode, 2)
+        self.assertIn("--task-spec cannot be combined", batch.stderr)
+        self.assertFalse(self.workro_log.exists())
+
+    def test_body_leaves_out_private_run_details(self):
+        private = {"lane": "placeholder-lane", "account": "placeholder-account", "placement": "placeholder-host",
+                   "sample_ref": "placeholder-session"}
+        tip = self._remote_stubs({
+            "implement_submit": private, "implement_receipt": {**private, **self.WRITER},
+            "review_receipt": {"lane": "placeholder-lane", "account": "placeholder-account", **self.REVIEWER},
+        })
+        _, body = self._created(self._run_driver())
+        self.assertEqual(body, self._expected(tip, "fam-a/model-a", "fam-b/model-b"))
+        stored = (self.state_dir / "ledger.jsonl").read_text(encoding="utf-8")
+        for value in private.values():
+            self.assertIn(value, stored)
+            self.assertNotIn(value, body)
+        for hidden in ("t1-impl", "t1-rev", "ctx_synth", str(self.tmp)):
+            self.assertNotIn(hidden, body)
 
 
 class WorkroRunDagTests(unittest.TestCase):
