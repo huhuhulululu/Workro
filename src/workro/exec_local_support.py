@@ -1306,8 +1306,7 @@ def _unmaterialized_task(result: Mapping[str, Any], dispatch_id: str) -> Optiona
         return None
     resource = projection.get("resource")
     if (dispatch.get("id") != dispatch_id or worker.get("dispatchId") != dispatch_id
-            or projection.get("dispatchId") != dispatch_id or _dispatch_field(result, "dispatchId") != dispatch_id
-            or dispatch.get("dispatchId", dispatch_id) != dispatch_id or dispatch.get("status") != "failed"
+            or projection.get("dispatchId") != dispatch_id or dispatch.get("status") != "failed"
             or worker.get("state") != "failed" or worker.get("stage") not in ("worktree_create", "released")
             or worker.get("effects") != [] or worker.get("residualResources") != []
             or not isinstance(resource, Mapping) or resource.get("state") != "absent"
@@ -1317,10 +1316,18 @@ def _unmaterialized_task(result: Mapping[str, Any], dispatch_id: str) -> Optiona
                         (worker, ("agentTerminalHandle", "worktreeId")), (result, ("terminal", "terminalResource"))):
         if any(key not in block or block[key] is not None for key in keys):
             return None
-    if (any(block.get(key) is not None for block in (result, dispatch, worker, projection, resource)
-            for key in ("agentTerminalHandle", "worktreeId", "terminal", "terminalResource"))
-            or _shown_worktree_ids(result) or result.get("state", "failed") != "failed"):
+    if result.get("state", "failed") != "failed":
         return None
+    blocks = [result]
+    while blocks:
+        block = blocks.pop()
+        if isinstance(block, Mapping):
+            if (block.get("dispatchId", dispatch_id) != dispatch_id or block.get("worktreeId") is not None
+                    or block.get("agentTerminalHandle") is not None):
+                return None
+            blocks.extend(block.values())
+        elif isinstance(block, list):
+            blocks.extend(block)
     return _dispatch_field(result, "taskId")
 
 
@@ -1671,6 +1678,10 @@ def confirm_orca_operator_stop(
         other_rows.extend(row for row in rows if row.get("dispatchId") != dispatch_id
                           and row.get("terminalState") != _RELEASED_TERMINAL_STATE)
         before = lookups.count
+        # Only the ids survive a snapshot. Each known absence needs another budgeted full show,
+        # even on the final read where discovering a new sparse identity would require a fourth list.
+        recheck = set(lookups.unmaterialized)
+        lookups.unmaterialized.clear()
         for row in other_rows:
             other_dispatch = _canon(row.get("dispatchId"))
             other_task = _canon(row.get("taskId"))
@@ -1680,20 +1691,28 @@ def confirm_orca_operator_stop(
                 return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
             if other_dispatch is None:
                 return STOP_UNCONFIRMED, _IDENTITY_MISSING
-            if other_task is None or not other_handles or other_worktree is None:
-                identity, reason = lookups.resolve(row, final_read=read_number > _WORKER_LIST_READS)
+            if other_dispatch in recheck or other_task is None or not other_handles or other_worktree is None:
+                final_read = read_number > _WORKER_LIST_READS and other_dispatch not in recheck
+                identity, reason = lookups.resolve(row, final_read=final_read)
                 if identity is None:
                     return STOP_UNCONFIRMED, reason
                 task, handle, worktree = identity
                 if task in task_ids or handle in handles or worktree in worktrees:
                     return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
-                if handle is None and (other_handles or other_worktree or row.get("taskId") not in (None, task)
-                                       or row.get("workerState") not in (None, "failed")
-                                       or row.get("dispatchStatus") not in (None, "failed")):
+                if other_dispatch in recheck and handle is not None:
                     return STOP_UNCONFIRMED, _IDENTITY_MISSING
+                if handle is None:
+                    projection = row.get("projection")
+                    projected = projection.get("resource") if isinstance(projection, Mapping) else None
+                    if (other_task != task or row.get("agentTerminalHandle") is not None or row.get("terminal") is not None
+                            or any(isinstance(res, Mapping) and res.get("worktreeId") is not None
+                                   for res in (row, row.get("resource"), projected))
+                            or row.get("workerState") not in (None, "failed")
+                            or row.get("dispatchStatus") not in (None, "failed")):
+                        return STOP_UNCONFIRMED, _IDENTITY_MISSING
         if lookups.expired():
             return STOP_UNCONFIRMED, _IDENTITY_BUDGET_EXCEEDED
-        if read_number >= _WORKER_LIST_READS and lookups.count == before:
+        if read_number >= _WORKER_LIST_READS and lookups.count - before == len(recheck):
             break
     if remote:
         if not process_states:

@@ -113,7 +113,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
     def test_unmaterialized_dispatch_allows_stop(self):
         orca = self._open_unmaterialized()
         self._assert_released(self._stop(orca))
-        self.assertEqual([argv[6:] for argv in _lookups(orca)], [["ctx_sparse0", "--json", "--full"]])
+        self.assertEqual([argv[6:] for argv in _lookups(orca)], [["ctx_sparse0", "--json", "--full"]] * 2)
 
     def test_unmaterialized_dispatch_requires_complete_fresh_proof(self):
         orca = self._open_unmaterialized()
@@ -129,7 +129,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
                                 "worktreeId": [missing, "wt_x"], "agentTerminalHandle": [missing, "term_x"],
                                 "effects": [[1], {}], "residualResources": [missing, [1], None]}),
             (result["projection"], {"dispatchId": ["ctx_other"], "resource": [missing]}),
-            (result["projection"]["resource"], {"state": ["present"], "reason": ["other"]}),
+            (result["projection"]["resource"], {"state": ["present"], "reason": ["other"], "worktreeId": ["wt_x"]}),
         ):
             for field, values in changes.items():
                 for value in values:
@@ -142,6 +142,37 @@ class StopIdentityTests(successor._StopSuccessorCase):
                         self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
                         self.assertEqual(self._seats(), 1)
         self._assert_released(self._release(orca))
+
+    def test_unmaterialized_dispatch_gaining_resources_on_reread_blocks_stop(self):
+        orca = self._open_unmaterialized()
+        _stopped(orca)
+        for change in ({"agentTerminalHandle": "term_x"}, {"resource": {"worktreeId": "wt_x"}},
+                       {"projection": {"resource": {"worktreeId": "wt_x"}}}, {"taskId": None}):
+            with self.subTest(change=change), patch.dict(orca.others[0]):
+                orca.read_index = 0
+                def change_row(o, read, offset):
+                    if read == 1:
+                        o.others[0].update(change)
+
+                orca.on_list_page = change_row
+                code, rows, _ = self._release(orca)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(orca.read_index, 2)
+                self.assertEqual(self._seats(), 1)
+
+    def test_unmaterialized_dispatch_proof_must_hold_on_final_read(self):
+        orca = self._open_unmaterialized(2)
+        new_row = orca.others.pop()
+        def change_snapshot(o, read, offset):
+            if read == 1:
+                o.others.append(new_row)
+            if read == 3:
+                o.origins["ctx_sparse0"]["partial"] = True
+
+        orca.on_list_page = change_snapshot
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
+        self.assertEqual([argv[6] for argv in _lookups(orca)], ["ctx_sparse0", "ctx_sparse0", "ctx_sparse1", "ctx_sparse0"])
 
     def test_unmaterialized_dispatch_with_same_task_blocks_stop(self):
         orca = self._open_unmaterialized()
@@ -157,9 +188,9 @@ class StopIdentityTests(successor._StopSuccessorCase):
         code, rows, _ = self._stop(orca)
         self._assert_unconfirmed(code, rows, "orca_worker_list_identity_lookup_budget_exceeded")
         self.assertEqual(len(_lookups(orca)), 3)
-        orca.others.pop()
+        del orca.others[1:]
         self._assert_released(self._release(orca))
-        self.assertEqual(_lookups(orca)[:3], _lookups(orca)[3:])
+        self.assertEqual(_lookups(orca)[3:], [_lookups(orca)[0]] * 2)
 
     def _seats(self) -> int:
         if self.ENV == successor.LOCAL_ENV:
