@@ -1,0 +1,13 @@
+VERDICT: APPROVE
+NONCE: fa7e06534e60f0f9ad5ef266
+SHA: 8b845dfad385b2967a0bc62d63f4976a490fe749
+No blocking findings. The task text and the original goal agree; only the two allowed files change.
+
+Checked: only worker-show is treated differently; other commands go through run_ok. The 120 s window starts at the first failure and only a good answer resets it. Overall, review leg and review time budgets keep their present results. No missing observation dispatches, stops or releases anything.
+
+NOTE 1 (bin/workro-run, pause in collect_local): the pause is cut at the 120 s window and no call follows. With a non-default --poll-interval of 120 or more, one failed worker-show ends the wait without a second question (reproduced: running, failure, succeeded at interval 120 ends the driver). The default of 10 s is not affected, and the goal sets the 120 s bound.
+NOTE 2 (bin/workro-run, dispatch_gone): some wordings are not recognised, e.g. "No dispatch found for <id>" or "Dispatch <id> was not found in environment local". They end after 120 s instead of at once. The code dispatch_not_found and the common wordings end at once. The real Orca wording could not be checked here.
+NOTE 3 (bin/workro-run, run in collect_local): an exit 0 answer with ok true but no state now counts as missing and ends after 120 s; before, it was polled until the overall budget.
+NOTE 4: the diff is 262 added lines against a target of about 200.
+
+Tests run, all passed: tests.test_run_local_poll_missing (14), tests.test_workro_run_guardrails, tests.test_s9_slot_hold, tests.test_s9_collect_deadline, tests.test_workro_run_datalevel, and all 136 cases of tests.test_s9_review_leg_deadline, tests.test_workro_run_intake and tests.test_workro_run, run one case per process. The full suite and a real Orca were not run.
