@@ -1835,6 +1835,28 @@ def _local_capacity_ok(snapshot, config, fresh):
             return False
     return True
 
+def _local_busy(snapshot, config, fresh):
+    """True when a fresh, well-formed local reading meets or exceeds a positive worker or process cap."""
+    from .readings import _parse_local_workers
+
+    local_info = snapshot.get("local")
+    if not fresh or not isinstance(local_info, dict) or local_info.get("state") not in ("enough", "exhausted"):
+        return False
+    workers, procs = local_info.get("active_workers"), local_info.get("external_procs")
+    if any(type(count) is not int or count < 0 for count in (workers, procs)):
+        return False
+    _, worker_cap, workers_ok = _parse_local_workers(config["limits"])
+    proc_cap = _limit_number(config, "external_procs")
+    if not workers_ok or proc_cap is None or proc_cap <= 0:
+        return False
+    return workers >= worker_cap or procs >= proc_cap
+
+def _local_exclusion(snapshot, config, fresh, node_type):
+    """Reason local lanes are excluded, or None. Only a writer waits out a busy machine by name."""
+    if _local_capacity_ok(snapshot, config, fresh):
+        return None
+    return "local_busy" if node_type == "implement" and _local_busy(snapshot, config, fresh) else "local_capacity"
+
 def _is_agy_claude(rating, lane, account):
     return rating.get("agent") == "claude" and ( lane.get("id") == "agy-claude" or lane.get("account_lane") == "agy"
         or account.get("lane") == "agy" )
@@ -2423,7 +2445,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     freshness = _limit_number(config, "freshness_s")
     fresh = bool( now_dt is not None and taken_dt is not None and freshness is not None
         and 0 <= (now_dt - taken_dt).total_seconds() <= freshness )
-    local_ok = _local_capacity_ok(snapshot, config, fresh)
+    local_reason = _local_exclusion(snapshot, config, fresh, node_type)
     remote_host_blocked, error = remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type)
     placement_hosts, valid = parse_placement_exec_hosts(limits)
     if error or not valid:
@@ -2588,7 +2610,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     lambda: "agy_claude_5h_threshold" if (
                         node_type == "review" and _is_agy_claude(rating, lane, account)
                         and not _agy_claude_5h_ok(account, config)) else None,
-                    lambda: "local_capacity" if lane.get("placement") == "local" and not local_ok else None,
+                    lambda: local_reason if lane.get("placement") == "local" else None,
                     lambda: "agy_claude_5h_threshold" if (
                         _is_agy_claude(rating, lane, account) and not _agy_claude_5h_ok(account, config)) else None,
                 )
