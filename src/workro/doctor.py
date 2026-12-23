@@ -149,16 +149,26 @@ def _check_lane_inflight_cap_keys(
     return findings
 
 
-def _rating_efforts(rating: Mapping[str, Any]) -> Tuple[str, ...]:
-    """Efforts explicitly named on the rating (string effort only).
-
-    Risk-mapped effort objects are chosen per task at route time; doctor does not
-    expand them into findings."""
+def _rating_efforts(rating: Mapping[str, Any], *, norm_model: str) -> Tuple[str, ...]:
+    """Efforts the rating names or the router could choose for a task using this rating."""
     effort = rating.get("effort")
-    if not isinstance(effort, str):
+    source = rating.get("source")
+    if isinstance(effort, str):
+        resolved, _source = route._resolve_rating_effort(effort, "normal")
+        return (resolved,) if resolved is not None else ()
+    if not isinstance(effort, dict):
         return ()
-    resolved, _source = route._resolve_rating_effort(effort, "normal")
-    return (resolved,) if resolved is not None else ()
+    seen: set[str] = set()
+    ordered: List[str] = []
+    for risk in route._ROUTE_RISK_TO_EFFORT:
+        resolved, _source_effort = route._resolve_rating_effort(effort, risk)
+        if resolved is None or resolved in seen:
+            continue
+        if not route.is_allowed_rating_source(source, norm_model, resolved):
+            continue
+        seen.add(resolved)
+        ordered.append(resolved)
+    return tuple(ordered)
 
 
 def _check_rating_efforts_in_model_table(
@@ -190,7 +200,7 @@ def _check_rating_efforts_in_model_table(
         if by_effort is None:
             continue
         task_type = route._norm_str(rating.get("task_type")) or "?"
-        for effort in _rating_efforts(rating):
+        for effort in _rating_efforts(rating, norm_model=norm_model):
             if effort in by_effort:
                 continue
             findings.append(

@@ -1240,6 +1240,61 @@ class DoctorConfigSlipFindingsTest(unittest.TestCase):
         fixed = doctor.run_doctor(config_dir=self.cfg_dir)
         self.assertFalse(any(f["check"] == "rated_effort_not_in_catalog" for f in fixed["findings"]))
 
+    def test_risk_mapped_effort_missing_from_catalog_warns_exit_0(self) -> None:
+        routing = _clean_routing()
+        routing["ratings"] = [
+            {
+                "id": "impl-cursor-xhigh",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "cursor",
+                "family": "cursor",
+                "group": "cursor",
+                "model": "composer-2.5",
+                "effort": {"small": "xhigh", "normal": "xhigh", "high": "xhigh"},
+                "priority": 0,
+            }
+        ]
+        lanes = {
+            **_clean_lanes(),
+            "lanes": [_lane("cursor-local", "cursor", "local", status="live")],
+        }
+        self._write_files(routing, lanes, _clean_limits())
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(result["ok"], result)
+        matches = [f for f in result["findings"] if f["check"] == "rated_effort_not_in_catalog"]
+        self.assertEqual(len(matches), 1)
+        self.assertIn("implement", matches[0]["detail"])
+        self.assertIn("composer-2.5", matches[0]["detail"])
+        self.assertIn("xhigh", matches[0]["detail"])
+
+    def test_catalog_sourced_object_effort_skips_unsourced_risk_values(self) -> None:
+        routing = _clean_routing()
+        routing["ratings"] = [
+            {
+                "id": "implement-cursor",
+                "source": "catalog/model-info.json#composer-2.5/high",
+                "task_type": "implement",
+                "agent": "cursor",
+                "family": "cursor",
+                "group": "cursor",
+                "model": "composer-2.5",
+                "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
+                "priority": 0,
+            }
+        ]
+        lanes = {
+            **_clean_lanes(),
+            "lanes": [_lane("cursor-local", "cursor", "local", status="live")],
+        }
+        self._write_files(routing, lanes, _clean_limits())
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(
+            any(f["check"] == "rated_effort_not_in_catalog" for f in result["findings"]),
+            result["findings"],
+        )
+
     def test_unknown_model_rating_skips_effort_finding(self) -> None:
         routing = _clean_routing()
         routing["ratings"] = [
