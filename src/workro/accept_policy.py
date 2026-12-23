@@ -1317,6 +1317,36 @@ def review_go_goal_block(state_dir: str) -> str:
     )
 
 
+def _review_task_text_path(state_dir: str, review: str, attempt: int) -> Path:
+    from .exec_local_support import _safe_segment
+
+    return Path(state_dir, "review-task-texts", _safe_segment(review), f"attempt-{attempt}.json")
+
+
+def _review_spec_digest(spec_text: str) -> str:
+    """Digest a review spec as dispatch reads it back: universal newlines, outer padding removed."""
+    return hashlib.sha256(spec_text.replace("\r\n", "\n").replace("\r", "\n").strip().encode("utf-8")).hexdigest()
+
+
+def save_review_task_text(state_dir: str, review: str, attempt: int, spec_text: str, task_text: str) -> None:
+    """Store the exact task text of one review spec, bound to that spec, for the cloud prompt."""
+    write_json(_review_task_text_path(state_dir, review, attempt),
+               {"spec_sha256": _review_spec_digest(spec_text), "task_text": task_text})
+
+
+def load_review_task_text(state_dir: str, review: str, attempt: int, spec_text: str) -> Optional[str]:
+    """Return the exact task text stored for this review spec, or None when there is no matching copy."""
+    from .accept_fs import _read_small_regular_text
+
+    raw, _ = _read_small_regular_text(_review_task_text_path(state_dir, review, attempt),
+                                      max_bytes=16 * 1048576, anchor_dir=Path(state_dir))
+    doc, _ = _loads_json_strict(raw)
+    if not isinstance(doc, dict) or doc.get("spec_sha256") != _review_spec_digest(spec_text):
+        return None
+    task_text = doc.get("task_text")
+    return task_text if isinstance(task_text, str) else None
+
+
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
                     goal, allowed_files, verify_commands, drive, budget,
@@ -1365,7 +1395,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         def spec(attempt, placement):
             path = exec_local.verdict_path_for(state_dir, review, review, attempt)
             spec_target = f"{target} in {writer_worktree}" if writer_worktree and placement == "local" else target
-            return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
+            text = (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
                     f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
                     f"Task acceptance instructions:\n{goal}\n"
                     f"{goal_comparison}"
@@ -1373,6 +1403,11 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                     "The harness runs these automatically after approval. "
                     "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
                     + "\n".join(verify_commands) + "\n")
+            if goal_comparison and placement != "local":
+                # Without a copy, a cloud dispatch refuses with review_task_text_unavailable; other reviewers do not need it.
+                with suppress(OSError, ValueError):
+                    save_review_task_text(state_dir, review, attempt, text, goal)
+            return text
 
         try:
             # The route reserves the primary family before the secondary chooses its own.

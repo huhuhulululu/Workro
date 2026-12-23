@@ -1520,6 +1520,11 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                     dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False,
                     reason=str(exc) or "review_goal_unreadable",
                 ), out_info
+            if review_goal_block and dispatch.review_task_text is None:
+                return exec_local._result_from_dispatch(
+                    dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False,
+                    reason="review_task_text_unavailable",
+                ), out_info
         claude_acceptance: Tuple[str, ...] = ()
         if claude:
             if claude_writer:
@@ -1584,7 +1589,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             if review_spec is not None:
                 prompt_text = compose_cloud_review_prompt(repo=dispatch.target_repo_key, base=eff_b, branch_to_review=review_spec["branch_to_review"], receipt_sha=review_spec["receipt_sha"], nonce=out_info["nonce"], verdict_file=review_spec["verdict_file"])
                 if review_goal_block:
-                    task_section = _extract_task_acceptance_section(dispatch.spec_text)
+                    task_section = f"Task acceptance instructions:\n{dispatch.review_task_text}\n"
                     prompt_text = f"{prompt_text}\n{task_section}{review_goal_block}{_CLOUD_REVIEW_GOAL_REJECT_SENTENCE}"
             else:
                 prompt_text = _compose_prompt(dispatch, handover, node, events)
@@ -1920,28 +1925,10 @@ def review_branch_name(node_id: str, nonce: str) -> str:
     if len(branch) > REVIEW_BRANCH_MAX_LEN or _has_bad_prompt_chars(branch) or not accept._is_valid_branch_name(branch) or exec_local._contains_sensitive_ledger_value(branch): raise ValueError("invalid_review_branch")
     return branch
 
-_TASK_ACCEPTANCE_HEADER = re.compile(r"^Task acceptance instructions:\r?\n", re.MULTILINE)
-_TASK_ACCEPTANCE_END = re.compile(
-    r"^(?:Original go goal|Verification commands):\r?$"
-    # dispatch._compose_spec appends this footer even when the task is the last section.
-    r"|^\n---\nnode_id: .+\ntask_id: .+\nattempt_id: [0-9]+\nbranch: .+\n?\Z",
-    re.MULTILINE,
-)
 _CLOUD_REVIEW_GOAL_REJECT_SENTENCE = (
     "A departure from the goal under this rule is a reason for VERDICT: REJECT, "
     "and the finding is written from line 4 on.\n"
 )
-
-def _extract_task_acceptance_section(spec_text: Optional[str]) -> str:
-    """Extract only the Task acceptance instructions section from a review spec."""
-    if not isinstance(spec_text, str):
-        return ""
-    header = _TASK_ACCEPTANCE_HEADER.search(spec_text)
-    if header is None:
-        return ""
-    end = _TASK_ACCEPTANCE_END.search(spec_text, header.end())
-    section = spec_text[header.start():end.start() if end else len(spec_text)]
-    return section if section.endswith("\n") else section + "\n"
 
 def compose_cloud_review_prompt(*, repo: str, base: str, branch_to_review: str, receipt_sha: str, nonce: str, verdict_file: str = DEFAULT_REVIEW_VERDICT_FILE) -> str:
     """Compose the fixed cloud review prompt containing only whitelisted fields."""

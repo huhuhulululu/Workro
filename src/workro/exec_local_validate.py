@@ -230,7 +230,7 @@ def validate_dispatch(
     if isinstance(record, DispatchRecord):
         raw = {name: getattr(record, name) for name in ("node_id", "task_id", "attempt_id", "lane", "agent", "model", "effort", "account_handle", "target_repo_key", "base_sha", "spec_text", "node_type", "family")}
         raw["owned_files"] = list(record.owned_files)
-        for name in ("fence", "risk", "tip_sha", "diff_sha256", "submit_point", "branch", "launch_model", "rules_digest"):
+        for name in ("fence", "risk", "tip_sha", "diff_sha256", "submit_point", "branch", "launch_model", "rules_digest", "review_task_text"):
             val = getattr(record, name)
             if val is not None:
                 raw[name] = val
@@ -381,6 +381,14 @@ def validate_dispatch(
     if _contains_secret_shape(spec_text):
         raise ExecLocalError("spec_text must not contain credentials or secret tokens", code="secret_in_spec_text")
 
+    # Kept byte for byte: an empty or padded task text is still the complete text.
+    review_task_text = raw.get("review_task_text")
+    if review_task_text is not None:
+        if node_type != "review" or not isinstance(review_task_text, str) or "\x00" in review_task_text:
+            raise ExecLocalError("review_task_text must be a string on a review node", code="invalid_review_task_text")
+        if _contains_secret_shape(review_task_text):
+            raise ExecLocalError("review_task_text must not contain credentials or secret tokens", code="secret_in_spec_text")
+
     fence = raw.get("fence")
     if fence is not None and (not _is_strict_int(fence) or fence < 1):
         raise ExecLocalError("fence must be a positive integer >= 1", code="invalid_fence")
@@ -424,7 +432,7 @@ def validate_dispatch(
         effort=effort, account_handle=account_handle, target_repo_key=target_repo_key, base_sha=base_sha,
         owned_files=owned_files, spec_text=spec_text, node_type=node_type, family=family, fence=fence,
         risk=risk, tip_sha=tip_sha, diff_sha256=diff_sha256, submit_point=submit_point, branch=branch,
-        launch_model=launch_model, rules_digest=rules_digest,
+        launch_model=launch_model, rules_digest=rules_digest, review_task_text=review_task_text,
     )
 
 
