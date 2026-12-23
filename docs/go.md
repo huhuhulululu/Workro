@@ -61,7 +61,7 @@ cat "$state/entry/$run/journal.json"
 | `pr_not_open`、`head_moved` | 请控制器核对原 PR 与记录的 head。可恢复为原 head 的开放 PR 时续跑，若须更换提交则重新发单审阅。 |
 | `checks_failed:` 后跟检查名列表 | 该 PR head 上仍有未通过的检查。修复或等待检查变绿后续跑同一运行 ID。 |
 | `checks_timeout` | 检查在时限内一直是 pending。变绿后续跑。 |
-| `checks_unverified` | 未能读到检查状态。恢复托管检查后续跑。 |
+| `checks_unverified` | 在时限内未能核实 PR 或其检查状态。确认能读取该 PR 及其检查后，用同一运行 ID 续跑。 |
 | `awaiting_signature`、`invalid_signature`、`rejected` | 请审阅控制器核对签名及拒审意见。原 head 获批后，若运行已退出就续跑。需要改动提交时重新发单审阅。 |
 | `ship_refused`，后面可能跟 `:` 和一段文字 | 合并步骤拒绝了该 PR，这段文字是原因。先续跑同一运行一次；若再次出现同样的文字，告诉控制器。 |
 | `deploy_by_hand` | 执行 `next_command` 中针对该合并提交的部署命令。 |
@@ -69,4 +69,4 @@ cat "$state/entry/$run/journal.json"
 | `main_moved` | 该提交已合并，但部署前 main 已不再停在它上面，通常是后续合并抢先。请部署方逐台核对主机是否已运行包含该提交的后续 main。 |
 | `deploy_refused`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
 
-在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open`（含 `prs_open: no checks`）时交回开放 PR：记录的 head 上检查已全部为绿，或托管侧确认尚无检查；随后由产品 bot 真机验收并合并。
+在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open`（含 `prs_open: no checks`）时交回开放 PR：记录的 head 上检查已全部通过，或间隔至少 60 秒的两次读取均无检查；随后由产品 bot 真机验收并合并。

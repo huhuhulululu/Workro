@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -27,8 +26,12 @@ def link(pr):
     return f"https://example.invalid/{REPO}/pull/{pr}"
 
 
-def _green_check(name="ci"):
-    return {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+def check(name="ci", conclusion="SUCCESS", status="COMPLETED"):
+    return dict(__typename="CheckRun", name=name, status=status, conclusion=conclusion, isRequired=False)
+
+
+def context(name, state):
+    return dict(__typename="StatusContext", context=name, state=state)
 
 
 class BotRepoTests(unittest.TestCase):
@@ -41,9 +44,8 @@ class BotRepoTests(unittest.TestCase):
         self.state.mkdir()
         self.policy()
         self.calls, self.pulls, self.specs, self.main, self.reviewed = [], {}, TWO, "1" * 40, True
-        self.clock, self.pauses = [1000.0], []
-        self.check_plans = {}
-        self.check_read_errors = {}
+        self.now, self.pauses, self.checks = 0, [], {}
+        clock = mock.Mock(monotonic=lambda: self.now, sleep=self.pause)
         self.api = mock.Mock(side_effect=lambda path, *, reason: self.pulls[int(path.split("/")[1])])
         self.forbidden = {name: mock.Mock(side_effect=AssertionError(name)) for name in ("request_signature", "ship", "deploy")}
         stubs = dict(
@@ -54,67 +56,33 @@ class BotRepoTests(unittest.TestCase):
         for patch in (mock.patch.multiple(cli._GoDeps, **stubs),
                       mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0),
                       mock.patch.object(entry_ship, "_sleep", side_effect=AssertionError("sleep")),
-                      mock.patch.object(entry_bot_repo, "_monotonic", side_effect=lambda: self.clock[0]),
-                      mock.patch.object(entry_bot_repo, "_sleep", side_effect=self._pause),
-                      mock.patch.object(cli.ship, "Hosted", side_effect=self._hosted),
+                      mock.patch.object(entry_bot_repo, "time", clock), mock.patch.object(ship, "time", clock),
+                      mock.patch.dict(ship.accept_decide._validate_pr_url.__kwdefaults__, expected_host="example.invalid"),
+                      mock.patch.object(ship, "command", side_effect=self.pull_command),
+                      mock.patch.object(ship, "read_command", side_effect=self.check_command),
                       mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg), "WORKRO_STATE_DIR": str(self.state),
                                                    "ORCA_AGENT_SESSION_ID": ""})):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def _pause(self, seconds):
+    def pause(self, seconds):
         self.pauses.append(seconds)
-        self.clock[0] += seconds
+        self.now += seconds
 
-    def _checks_for(self, pr):
-        if pr in self.check_read_errors:
-            raise ship.Refused(self.check_read_errors[pr])
-        plan = self.check_plans.get(pr)
-        if callable(plan):
-            return plan()
-        if isinstance(plan, list) and plan and isinstance(plan[0], list):
-            return plan.pop(0)
-        if plan is not None:
-            return list(plan)
-        return [_green_check()]
+    def pull_command(self, argv, reason, **kwargs):
+        return json.dumps(self.api("/".join(argv[2].split("/")[-2:]), reason=reason))
 
-    def _hosted(self, repo):
-        outer = self
-
-        class HostedStub:
-            host = "example.invalid"
-            interval = None
-            deadline = None
-
-            def __init__(self, _repo):
-                self.api = outer.api
-
-            def check_contexts(self, head, pr_id):
-                pr = int(pr_id.rsplit("_", 1)[-1]) if isinstance(pr_id, str) and "_" in pr_id else None
-                if pr is None:
-                    for num, row in outer.pulls.items():
-                        if row.get("node_id") == pr_id:
-                            pr = num
-                            break
-                for check in outer._checks_for(pr):
-                    yield check
-
-            def repeat(self, read):
-                return read()
-
-            @contextmanager
-            def read_deadline(self, deadline):
-                self.deadline = deadline
-                try:
-                    yield
-                finally:
-                    self.deadline = None
-
-        return HostedStub(repo)
-
-    def set_checks(self, pr, plan):
-        self.check_plans[pr] = plan
-        self.check_read_errors.pop(pr, None)
+    def check_command(self, argv, reason, *, env, data, timeout):
+        self.assertEqual(argv[2], "graphql")
+        node_id = json.loads(data)["variables"]["prId"]
+        pr = next(pr for pr, info in self.pulls.items() if info["node_id"] == node_id)
+        checks = self.checks.get(pr, [check()])
+        if callable(checks):
+            checks = checks()
+        head = self.pulls[pr]["head"]["sha"]
+        contexts = dict(nodes=checks, pageInfo=dict(hasNextPage=False))
+        commit = dict(oid=head, statusCheckRollup=dict(contexts=contexts))
+        return json.dumps(dict(data=dict(node=dict(headRefOid=head, commits=dict(nodes=[dict(commit=commit)])))))
 
     def test_modules_import_independently(self):
         for name in ("workro.entry", "workro.entry_ship", "workro.entry_bot_repo"):
@@ -184,8 +152,7 @@ class BotRepoTests(unittest.TestCase):
         for index, spec in enumerate(specs, 1):
             pr, child_run = len(self.pulls) + 7, f"{run}-{index}"
             head, report = f"{pr:040x}", f"{child_run}.json"
-            self.pulls[pr] = {"state": "open", "merged": False, "head": {"sha": head}, "html_url": link(pr),
-                              "node_id": f"PR_kwDO_{pr}"}
+            self.pulls[pr] = dict(node_id=f"node-{pr}", state="open", merged=False, head={"sha": head}, html_url=link(pr))
             row = dict(node=f"{child_run}-rev", node_type="review", repo=journal["repo"], attempt=1, fence=1)
             if self.reviewed:
                 Ledger(journal["state_dir"]).append_many([
@@ -429,160 +396,117 @@ class BotRepoTests(unittest.TestCase):
                     self.resume("ship", "done", "prs_open")
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_all_green_including_skipped_end_at_prs_open(self):
-        self.set_checks(7, [_green_check("a"), {"__typename": "CheckRun", "name": "b", "status": "COMPLETED", "conclusion": "SKIPPED"}])
-        self.set_checks(8, [_green_check()])
+    def test_green_checks_and_duplicate_name_with_one_failure(self):
         self.begin()
+        self.checks[7] = [check(), check("skipped", "SKIPPED"), check("neutral", "NEUTRAL"), context("ci", "SUCCESS")]
+        self.checks[7].append(check("ci", "FAILURE"))
+        doc = self.resume("ship", "refused", "checks_failed:ci")
+        self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
+        self.assertEqual(self.pauses, [])
+        self.checks[7].pop()
         self.resume("ship", "done", "prs_open")
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_two_runs_same_name_one_red_refused(self):
-        dup = "dup"
-        self.set_checks(7, [
-            {"__typename": "CheckRun", "name": dup, "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"__typename": "CheckRun", "name": dup, "status": "COMPLETED", "conclusion": "FAILURE"},
-        ])
-        self.set_checks(8, [_green_check()])
+    def test_pending_checks_share_deadline_and_can_turn_green(self):
         self.begin()
-        doc = self.resume("ship", "refused", "checks_failed:dup")
+        self.checks.update({7: [context("ci", "PENDING")], 8: [context("ci", "EXPECTED")]})
+        doc = self.resume("ship", "waiting", "checks_timeout")
+        self.assertEqual(self.now, 3600)
         self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_pending_then_green_waits_and_pauses(self):
-        pending = {"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}
-        self.set_checks(7, [[pending], [_green_check()]])
-        self.set_checks(8, [_green_check()])
-        self.begin()
-        self.pauses.clear()
+        self.checks.clear()
+        self.checks[7] = lambda: [check(status="IN_PROGRESS")] if self.now == 3600 else [check()]
         self.resume("ship", "done", "prs_open")
-        self.assertTrue(self.pauses)
+        self.assertEqual((self.now, self.pauses[-1]), (3610, 10))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_pending_until_limit_reports_checks_timeout(self):
-        pending = {"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}
-        self.set_checks(7, [pending])
-        self.set_checks(8, [pending])
+    def test_optional_failures_refuse_first_wave_of_chain(self):
+        self.specs = [*TWO, {"id": "c", "depends_on": ["a", "b"]}]
         self.begin()
-        self.clock[0] = 0.0
-        self.pauses.clear()
-        with mock.patch.object(entry_bot_repo, "CHECK_WAIT_SECONDS", 25), mock.patch.object(entry_bot_repo, "CHECK_POLL_SECONDS", 10):
-            doc = self.resume("ship", "waiting", "checks_timeout")
-        self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_red_optional_run_and_status_context_refused(self):
-        self.set_checks(7, [
-            {"__typename": "CheckRun", "name": "optional", "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": False},
-            {"__typename": "StatusContext", "context": "ctx", "state": "ERROR"},
-        ])
-        self.set_checks(8, [_green_check()])
-        self.begin()
+        self.checks[8] = [check("op\n\x7f\x85\u2028\u2029tional", "FAILURE"), context("ctx", "ERROR")]
         doc = self.resume("ship", "refused", "checks_failed:ctx, optional")
         self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
         report = (self.run_dir / "report.md").read_text()
         self.assertIn("- state: refused\n", report)
         self.assertNotIn("- state: succeeded\n", report)
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_failed_reason_strips_line_breaks_from_names(self):
-        self.set_checks(7, [{"__typename": "CheckRun", "name": "bad\ncheck", "status": "COMPLETED", "conclusion": "FAILURE"}])
-        self.set_checks(8, [_green_check()])
-        self.begin()
-        self.resume("ship", "refused", "checks_failed:badcheck")
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_read_failure_once_then_success(self):
-        fails = [True]
-
-        def flaky():
-            if fails[0]:
-                fails[0] = False
-                raise ship.Refused("checks_unverified")
-            return [_green_check()]
-
-        self.set_checks(7, flaky)
-        self.set_checks(8, [_green_check()])
-        self.begin()
-        self.resume("ship", "done", "prs_open")
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_read_always_fails_reports_checks_unverified(self):
-        self.check_read_errors[7] = "checks_unverified"
-        self.check_read_errors[8] = "checks_unverified"
-        self.begin()
-        self.clock[0] = 0.0
-        with mock.patch.object(entry_bot_repo, "CHECK_WAIT_SECONDS", 5):
-            doc = self.resume("ship", "waiting", "checks_unverified")
-        self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_empty_then_green_before_sixty_seconds(self):
-        self.set_checks(7, [[], [_green_check("late")]])
-        self.set_checks(8, [_green_check()])
-        self.begin()
-        self.clock[0] = 0.0
-        self.resume("ship", "done", "prs_open")
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_empty_for_sixty_seconds_reports_no_checks(self):
-        self.set_checks(7, [])
-        self.set_checks(8, [])
-        self.begin()
-        self.clock[0] = 0.0
-        self.pauses.clear()
-        self.resume("ship", "done", "prs_open: no checks")
-        self.assertGreaterEqual(sum(self.pauses), entry_bot_repo.NO_CHECKS_CONFIRM_SECONDS)
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_wait_sees_head_moved(self):
-        self.begin()
-        self.pulls[7]["head"] = {"sha": "f" * 40}
-        self.resume("ship", "refused", "head_moved")
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_wait_sees_closed_pull_request(self):
-        self.begin()
-        self.pulls[7].update(state="closed", merged=False)
-        self.resume("ship", "refused", "pr_not_open")
-
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_wait_sees_merge_on_chain_wave(self):
-        self.specs = CHAIN
-        def merge_on_poll():
-            if not self.pulls[7].get("merged"):
-                self.merge(7)
-            return [_green_check()]
-
-        self.set_checks(7, merge_on_poll)
-        self.set_checks(8, [_green_check()])
-        self.begin()
+        self.checks[7] = [context("ctx", "FAILURE"), check("z" * 300, "FAILURE")]
+        self.resume("ship", "refused", ("checks_failed:ctx, optional, " + "z" * 300)[:300])
+        self.checks.clear()
         self.resume("ship", "waiting", "awaiting_bot_merge")
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_two_open_one_red_refused(self):
-        self.set_checks(7, [_green_check()])
-        self.set_checks(8, [{"__typename": "CheckRun", "name": "red", "status": "COMPLETED", "conclusion": "FAILURE"}])
+    def test_unreadable_checks_retry_with_a_green_sibling(self):
         self.begin()
-        self.resume("ship", "refused", "checks_failed:red")
 
-    @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_chain_first_wave_red_not_awaiting_bot_merge(self):
-        self.specs = CHAIN
-        self.set_checks(7, [{"__typename": "CheckRun", "name": "red", "status": "COMPLETED", "conclusion": "FAILURE"}])
-        self.set_checks(8, [_green_check()])
-        self.begin()
-        doc = self.resume("ship", "refused", "checks_failed:red")
+        def missing():
+            raise ship.ReadFailed("checks_unverified", "network")
+
+        self.checks[7] = missing
+        doc = self.resume("ship", "waiting", "checks_unverified")
         self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
-        self.assertNotEqual(doc["reason"], "awaiting_bot_merge")
+        self.assertEqual(self.now, 3600)
+        self.checks[7] = lambda: missing() if self.now == 3600 else [check()]
+        self.resume("ship", "done", "prs_open")
+        self.assertEqual((self.now, self.pauses[-1]), (3610, 10))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
-    def test_pr_checks_resume_after_failure_with_green_checks(self):
-        self.set_checks(7, [{"__typename": "CheckRun", "name": "red", "status": "COMPLETED", "conclusion": "FAILURE"}])
-        self.set_checks(8, [_green_check()])
+    def test_lost_pull_read_during_poll(self):
         self.begin()
-        self.resume("ship", "refused", "checks_failed:red")
-        self.set_checks(7, [_green_check()])
+        get_pull = self.api.side_effect
+
+        def pull(path, *, reason):
+            if path == "pulls/7" and self.now == 10:
+                raise ship.Refused("pr_unverified")
+            return get_pull(path, reason=reason)
+
+        self.api.side_effect = pull
+        self.checks[7] = lambda: [check(status="QUEUED")] if self.now < 30 else [check()]
         self.resume("ship", "done", "prs_open")
+        self.assertEqual(self.pauses, [10] * 3)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_empty_checks_need_confirmation(self):
+        self.begin()
+        self.checks[7] = lambda: [] if not self.now else [check("late", "FAILURE")]
+        self.resume("ship", "refused", "checks_failed:late")
+        self.assertEqual(self.now, 10)
+        self.checks[7] = []
+        self.resume("ship", "done", "prs_open")
+        self.assertEqual(self.now, 70)
+        self.pulls.clear()
+        self.begin()
+        self.checks[8] = []
+        self.resume("ship", "done", "prs_open: no checks")
+        self.assertEqual(self.now, 130)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_head_moves_or_closes_while_pending(self):
+        for state, reason in (("open", "head_moved"), ("closed", "pr_not_open")):
+            with self.subTest(state=state):
+                self.now = 0
+                self.pulls.clear()
+                self.begin()
+
+                def move():
+                    if self.now:
+                        self.pulls[7].update(state=state, head={"sha": "f" * 40})
+                    return [check(status="QUEUED")]
+
+                self.checks[7] = move
+                self.resume("ship", "refused", reason)
+                self.assertEqual(self.now, 10)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_merge_during_wait_records_commit_and_counts_only_open_checks(self):
+        self.begin()
+
+        def merging():
+            if self.now:
+                self.merge(7)
+            return [check(status="QUEUED")]
+
+        self.checks.update({7: merging, 8: []})
+        self.resume("ship", "done", "prs_open: no checks")
+        self.assertEqual((self.now, self.journal()["merges"]), (60, {"7": self.main}))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_only_workflow_specs_get_pinned_verify(self):
