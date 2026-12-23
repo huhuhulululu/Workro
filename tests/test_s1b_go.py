@@ -1399,6 +1399,7 @@ sys.exit(cli.main())
         self.assertIn("slot ended with the driver", err_wb)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
+    @mock.patch.dict(os.environ, WORKRO_CI_OBSERVE="ONCE")
     def test_go_in_progress_ci_does_not_sleep(self):
         self._set_orca({"tasks": [
             dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
@@ -1465,7 +1466,7 @@ sys.exit(cli.main())
         ]
         self.assertEqual(cmd, expected_cmd)
         self.assertEqual(kw["env"].get("WORKRO_CI_OBSERVE"), "once")
-        self.assertTrue(cached_envs and all("WORKRO_CI_OBSERVE" not in env for env in cached_envs))
+        self.assertEqual({env.get("WORKRO_CI_OBSERVE") for env in cached_envs}, {"ONCE"})
         self.assertIn("workro: ci_run_map not recorded for ", err)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
