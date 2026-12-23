@@ -33,6 +33,7 @@ import uuid
 from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store
 from .ledger import Ledger, resolve_state_dir
 from .model_lineage import infer_family_from_model
+from .remote_dispatch import MISSING_READ_REASON, read_past_missing
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +84,13 @@ class CommandFailed(Refused):
     def __init__(self, reason, result):
         super().__init__(reason)
         self.result = result
+
+
+class ReadFailed(Refused):
+    """A read without a usable answer. The detail is a fixed word, never text of the answer."""
+
+    def __init__(self, reason, kind):
+        super().__init__(reason, detail=kind)
 
 
 def require(condition, reason):
@@ -260,17 +268,103 @@ def command(argv, reason, *, env, data=None, timeout=90, pass_fds=()):
         raise Refused(reason) from None
 
 
+READ_TIMEOUT = 90
+# Kinds that another read cannot change. Every other kind is worth a repeat.
+FINAL_KINDS = ("refused_credentials", "not_found", "invalid_request")
+HTTP_CODE = re.compile(r"\bHTTP (\d{3})\b|returned error: (\d{3})")
+FAILURE_TEXT = (
+    ("refused_credentials", r"gh auth login|authentication (?:failed|required)|bad credentials|could not read (?:username|password)"
+                            r"|permission denied|access denied|host key verification failed"),
+    ("not_found", r"not our ref|couldn't find remote ref|repository .*not found"),
+    ("invalid_request", r"does not appear to be a git repository"),
+    ("timeout", r"timed? ?out|deadline exceeded"),
+    ("network", r"error connecting|dial tcp|connection|could not resolve|no such host|network|\beof\b|\btls\b|\bssl\b"
+                r"|rpc failed|hung up"),
+    ("unreadable", r"invalid character|unexpected end of json"),
+)
+
+
+def failure_kind(result):
+    """Name the failure of gh or git from its exit status and the error text it printed."""
+    text = result.stderr.decode("utf-8", errors="replace")
+    match = HTTP_CODE.search(text)
+    code, text = int(match[1] or match[2]) if match else 0, text.lower()
+    if code == 429 or "rate limit" in text or "abuse detection" in text:
+        return "rate_limit"
+    if code >= 500:
+        return "server_error"
+    if code >= 400:
+        return {401: "refused_credentials", 403: "refused_credentials", 407: "refused_credentials",
+                404: "not_found", 410: "not_found", 408: "timeout"}.get(code, "invalid_request")
+    if result.returncode == 4:  # gh reports a missing sign-in with this status.
+        return "refused_credentials"
+    return next((kind for kind, pattern in FAILURE_TEXT if re.search(pattern, text)), "no_answer")
+
+
+def graphql_kind(errors):
+    """Name the failure of an answered query. One final error makes the whole answer final."""
+    kinds = []
+    for error in errors if isinstance(errors, list) else [errors]:
+        error = error if isinstance(error, dict) else {}
+        extensions = error.get("extensions")
+        code = extensions.get("code") if isinstance(extensions, dict) else None
+        kind = str(error.get("type") or code or "").lower()
+        text = str(error.get("message") or "").lower()
+        if kind.startswith("rate_limit") or (not kind and "rate limit" in text):
+            kinds.append("rate_limit")
+        elif kind in ("forbidden", "insufficient_scopes", "unauthorized"):
+            kinds.append("refused_credentials")
+        elif kind == "not_found":
+            kinds.append("not_found")
+        elif (kind in ("internal", "internal_error", "internal_server_error", "service_unavailable", "timeout")
+              or (not kind and re.search(r"something went wrong|timed? ?out|temporarily unavailable", text))):
+            kinds.append("server_error")
+        else:
+            kinds.append("invalid_request")
+    return next((kind for kind in kinds if kind in FINAL_KINDS), kinds[0])
+
+
+def graphql_errors(raw):
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return doc.get("errors") if isinstance(doc, dict) else None
+
+
+def read_command(argv, reason, *, env, data=None, timeout=READ_TIMEOUT):
+    """Run one read. A failure carries its kind."""
+    try:
+        result = subprocess.run(argv, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                                capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ReadFailed(reason, "timeout") from None
+    except OSError:
+        raise ReadFailed(reason, "no_answer") from None
+    if result.returncode != 0:
+        # gh prints the body of an answered query that holds errors, and exits with 1.
+        answered = data is not None and not HTTP_CODE.search(result.stderr.decode("utf-8", errors="replace"))
+        errors = graphql_errors(result.stdout) if answered else None
+        raise ReadFailed(reason, graphql_kind(errors) if errors else failure_kind(result))
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeError:
+        raise ReadFailed(reason, "unreadable") from None
+
+
 class Snapshot:
     """Fetch and construct temporary trees without changing the operator's checkout or refs."""
 
-    def __init__(self, engine, scratch, main, tasks):
+    def __init__(self, engine, scratch, main, tasks, repeat):
         self.engine = engine
         self.env = dict(accept_core._clean_git_env(), GIT_NO_REPLACE_OBJECTS="1")
         objects = self.git("rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
         require(os.path.isabs(objects) and os.pathsep not in objects, "invalid_checkout")
         self.env.update(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
-        self.git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
-                 "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks))
+        fetch = ["git", "-C", engine, "fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
+                 "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks)]
+        # The kind of a failure is read from the untranslated error text.
+        repeat(lambda timeout: read_command(fetch, "git_fetch_failed", env=dict(self.env, LC_ALL="C"), timeout=timeout))
         self.ranges = {task.head: self.check_ancestry(main, task) for task in tasks}
 
     def git(self, *args, reason=None, data=None):
@@ -399,23 +493,88 @@ class Hosted:
         self.host = accept_decide._validate_pr_url.__kwdefaults__["expected_host"]
         self.env.update(GH_HOST=self.host, GH_PROMPT_DISABLED="1", GIT_NO_REPLACE_OBJECTS="1")
         self._printed_notices = set()
+        # Ship sets its poll interval here. Other callers of Hosted read once.
+        self.interval = None
+        self.deadline = None
+        self.dispatched_run = None
 
-    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed"):
+    def repeat(self, read):
+        """Repeat a failed read, up to five failures in a row or the deadline of the current wait."""
+        failure = None
+
+        def attempt():
+            nonlocal failure
+            timeout = READ_TIMEOUT
+            if failure is not None and self.deadline is not None:
+                # Only a repeat is new, so only a repeat is held to the deadline.
+                timeout = min(timeout, self.deadline - time.monotonic())
+                if timeout <= 0:
+                    return None, "final"
+            try:
+                return read(timeout), None
+            except ReadFailed as exc:
+                failure = exc
+                return None, "final" if exc.detail in FINAL_KINDS else MISSING_READ_REASON
+
+        value, error = read_past_missing(attempt, pause_s=self.interval, mono=time.monotonic, slp=time.sleep,
+                                         deadline=math.inf if self.deadline is None else self.deadline)
+        if error:
+            raise failure
+        return value
+
+    @contextmanager
+    def read_deadline(self, deadline):
+        previous = self.deadline
+        self.deadline = deadline
+        try:
+            yield
+        finally:
+            self.deadline = previous
+
+    def wait(self, probe, deadline, interval, reason):
+        with self.read_deadline(deadline):
+            return wait_for(probe, deadline, interval, reason)
+
+    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", missing_head=None):
         args = ["gh", "api", full_endpoint, "--hostname", self.host]
         data = None
         if body is not None:
             args.extend(["--method", "POST", "--input", "-"])
             data = accept_core._canonical_json_bytes(body)
-        raw = command(args, reason, env=self.env, data=data)
-        try:
+
+        def parse(raw):
             return json.loads(raw, object_pairs_hook=accept_core._no_dup_object_pairs_hook,
                               parse_constant=accept_core._reject_json_constant)
+
+        def read(timeout):
+            try:
+                doc = parse(read_command(args, reason, env=self.env, data=data, timeout=timeout))
+            except ReadFailed as exc:
+                if missing_head is not None and exc.detail == "not_found":
+                    raise ReadFailed(reason, "run_not_found") from None
+                raise
+            except (ValueError, RecursionError):
+                raise ReadFailed(reason, "unreadable") from None
+            if not isinstance(doc, dict):
+                return doc
+            if full_endpoint == "graphql" and doc.get("errors"):
+                raise ReadFailed(reason, graphql_kind(doc["errors"]))
+            if missing_head is not None and missing_head(doc):
+                raise ReadFailed(reason, "empty_head")
+            return doc
+
+        # A request with a body writes, except for a query. A write is sent once.
+        if self.interval is not None and (body is None or full_endpoint == "graphql"):
+            return self.repeat(read)
+        raw = command(args, reason, env=self.env, data=data)
+        try:
+            return parse(raw)
         except (ValueError, RecursionError):
             raise Refused(reason) from None
 
-    def api(self, endpoint, body=None, *, reason="api_failed"):
+    def api(self, endpoint, body=None, *, reason="api_failed", missing_head=None):
         url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
-        return self.api_endpoint(url, body, reason=reason)
+        return self.api_endpoint(url, body, reason=reason, missing_head=missing_head)
 
     def graphql(self, query, **variables):
         response = self.api("graphql", {"query": query, "variables": variables}, reason="checks_unverified")
@@ -456,6 +615,8 @@ class Hosted:
 
         try:
             merger_user = self.api_endpoint("user", reason="merger_missing")
+        except ReadFailed:
+            raise
         except Refused:
             raise Refused("merger_missing", detail="gh signed-in user unavailable") from None
         try:
@@ -463,10 +624,14 @@ class Hosted:
         except gate.SignatureCheckError as exc:
             raise Refused(exc.code, detail=exc.message) from None
 
+        failed_kind = ""
+
         def _api_json(endpoint, _context_sha, _label):
+            nonlocal failed_kind
             try:
                 return self.api_endpoint(endpoint, reason="api_failed")
             except Refused as exc:
+                failed_kind = exc.detail
                 raise gate.SignatureCheckError("api_failed", str(exc)) from None
 
         for task in tasks:
@@ -484,7 +649,7 @@ class Hosted:
                     api_json=_api_json,
                 )
             except gate.SignatureCheckError as exc:
-                refusal = Refused(exc.code, detail=exc.message)
+                refusal = Refused(exc.code, detail=failed_kind or exc.message)
                 refusal.tier = exc.tier
                 raise refusal from None
 
@@ -500,16 +665,32 @@ class Hosted:
         response = self.api("actions/workflows/merge-gate.yml/dispatches", body, reason="dispatch_unconfirmed")
         run_id = response.get("workflow_run_id")
         require(type(run_id) is int and run_id > 0, "dispatch_unconfirmed")
+        self.dispatched_run = run_id
         return run_id
 
     def gate_run(self, endpoint, run_id, main):
-        run = self.api(endpoint, reason="run_binding_mismatch")
-        require(type(run["id"]) is int and run["id"] == run_id and run["head_sha"] == main
-                and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
-                and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
-                and run["repository"]["full_name"].lower() == self.repo.lower()
-                and run["head_repository"]["full_name"].lower() == self.repo.lower()
-                and type(run["run_attempt"]) is int, "run_binding_mismatch")
+        def bound(run, *, check_head=True):
+            return (type(run["id"]) is int and run["id"] == run_id and (not check_head or run["head_sha"] == main)
+                    and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
+                    and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
+                    and run["repository"]["full_name"].lower() == self.repo.lower()
+                    and run["head_repository"]["full_name"].lower() == self.repo.lower()
+                    and type(run["run_attempt"]) is int)
+
+        def missing_head(run):
+            if run.get("head_sha") not in (None, ""):
+                return False
+            try:
+                if bound(run, check_head=False):
+                    self.gate_result(run)  # A pending or green run can still acquire its head.
+                    return True
+            except (Refused, KeyError, TypeError, AttributeError):
+                pass  # Let ordinary validation report its original refusal.
+            return False
+
+        fresh = run_id == self.dispatched_run and endpoint == f"actions/runs/{run_id}"
+        run = self.api(endpoint, reason="run_binding_mismatch", missing_head=missing_head if fresh else None)
+        require(bound(run), "run_binding_mismatch")
         return run
 
     def gate_green(self, run_id, main, *, inspect_rerun=False):
@@ -522,6 +703,10 @@ class Hosted:
             require(first["run_attempt"] == 1, "run_binding_mismatch")
             if first["status"] == "completed" and first["conclusion"] != "success":
                 raise GateFailed()
+        return self.gate_result(run)
+
+    @staticmethod
+    def gate_result(run):
         require(run["run_attempt"] == 1, "run_binding_mismatch")
         if run["status"] != "completed":
             require(run["status"] in ("queued", "in_progress", "waiting", "pending", "requested"), "gate_failed")
@@ -845,7 +1030,7 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
             stale = retry and journal.stale(previous, main, phase)
             require(stale or previous.main == main, "main_moved")
         hosted.check_open(tasks)
-    snapshot = Snapshot(engine, scratch, basis, tasks)
+    snapshot = Snapshot(engine, scratch, basis, tasks, hosted.repeat)
     lines = validate_tasks(hosted.repo, snapshot, tasks)
     binding = binding_for(hosted, snapshot, basis, tasks, lines)
     if previous is not None:
@@ -853,7 +1038,7 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
         if stale and previous.main != main and previous.evidence != binding.evidence:
             # A new merge base can change the carried range in the evidence digest.
             # Revalidate against the old main to distinguish that from changed evidence or risk.
-            previous_snapshot = Snapshot(engine, scratch, previous.main, tasks)
+            previous_snapshot = Snapshot(engine, scratch, previous.main, tasks, hosted.repeat)
             previous_lines = validate_tasks(hosted.repo, previous_snapshot, tasks)
             comparison = replace(binding, evidence=evidence_digest(tasks, previous_lines))
         journal.match(comparison, allow_main_change=stale)
@@ -866,7 +1051,7 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
 
 def check_gate(hosted, binding, run_id, deadline, interval, *, ready=False):
     if not ready:
-        wait_for(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
+        hosted.wait(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
     hosted.check_tree(run_id, binding.tree)
 
 
@@ -895,13 +1080,14 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            with hosted.read_deadline(deadline):
+                require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         hosted.verify_merge(task, binding.main, binding.squash_tree)
         return "already_merged\n"
     if phase != "new":
         run_id = journal.find_dispatched_run(binding) if phase == "dispatching" else journal.verify_run(binding)
         check_gate(hosted, binding, run_id, deadline, interval)
-    wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
+    hosted.wait(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if phase == "commenting":
         journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
     merge_precheck(hosted, snapshot, binding, task)
@@ -917,7 +1103,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            with hosted.read_deadline(deadline):
+                require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         return journal.complete(binding, run_id, decision, journal.record["durations"])
 
     merge_precheck(hosted, snapshot, binding, task)
@@ -926,7 +1113,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     gate_ready = False
     if phase != "new":
         try:
-            gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
+            with hosted.read_deadline(deadline):
+                gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
         except GateFailed:
             # A journal written before gate outcomes were recorded can still have a known failure.
             journal.rebind(binding)
@@ -939,14 +1127,15 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
         # rereading this run (a hosted rerun has run_attempt 2 and is never accepted).
         journal.save(outcome="gate_failed")
         raise
-    durations = wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
+    durations = hosted.wait(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if journal.record["phase"] != "commented":
         journal.comment(decision)
     # Review decisions and queued heads can change while the gate is running.
     hosted.check_open(tasks)
     require(validate_tasks(hosted.repo, snapshot, tasks) == lines, "evidence_mismatch")
-    require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
-    durations = hosted.checks(task)
+    with hosted.read_deadline(deadline):
+        require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+        durations = hosted.checks(task)
     require(durations, "required_checks_changed")
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
@@ -962,8 +1151,9 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
             raise
         try:
             hosted.pull(task)
-        except (Refused, KeyError, TypeError, AttributeError):
-            pass
+        except (Refused, KeyError, TypeError, AttributeError) as failed:
+            if isinstance(failed, ReadFailed):
+                exc.detail = failed.detail
         else:
             journal.save(phase="commented")
         raise
@@ -1040,6 +1230,7 @@ def main(argv=None):
         tasks = [*(Task.parse(read_json(path, "invalid_queue"), path.parent) for path in queue), target]
         require(len({task.head for task in tasks}) == len({task.pr for task in tasks}) == len(tasks), "duplicate_queued_head")
         hosted = Hosted(args.repo)
+        hosted.interval = args.poll_interval
         main_sha = hosted.main_sha()
         directory = state / accept_core._canonical_sha256(args.repo.lower())
         require(not directory.is_symlink(), "invalid_ship_state")
