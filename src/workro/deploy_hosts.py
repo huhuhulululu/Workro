@@ -17,6 +17,7 @@ from .schema import unique_object
 LIMIT = 4096
 RETRY_DELAYS = (10, 20, 40)
 RETRY_WINDOW = 120
+RETRY_REASONS = {"deploy_refused", "main_unconfirmed", "host_unconfirmed", "host_busy", "host_error", "pointer_changed"}
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
 LABEL = re.compile(r"[a-zA-Z0-9._][a-zA-Z0-9._-]*")
@@ -135,8 +136,8 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
         return "invalid_hosts"
     hashes = set()
     for name, cmd in commands:
-        origin = clock()
-        answer = None
+        # The window opens at the first answer to be repeated. tries counts the calls of this host.
+        origin = answer = None
         tries = 0
         for delay in (None, *RETRY_DELAYS):
             if delay is not None:
@@ -145,22 +146,28 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
                 pause(delay)
                 if clock() - origin > RETRY_WINDOW:
                     break
-            main_error = _check_main(repo, commit, runner)
-            if main_error:
-                if answer is not None:
-                    record(name, dict(answer, tries=tries))
-                return main_error
-            try:
-                rc, output, error = runner(cmd, 600, LIMIT)
-            except (OSError, subprocess.SubprocessError):
-                rc, output, error = None, "", "unreadable"
-            tries += 1
-            answer = checked_answer(commit, rc, "" if error else output)
-            if answer["reason"] != "deploy_refused":
+            reason = _check_main(repo, commit, runner)
+            if reason is None:
+                started = clock()
+                # Safe to repeat: the command is the same, and the lock on the host answers host_busy.
+                try:
+                    rc, output, error = runner(cmd, 600, LIMIT)
+                except (OSError, subprocess.SubprocessError):
+                    rc, output, error = None, "", "unreadable"
+                tries += 1
+                answer = checked_answer(commit, rc, "" if error else output)
+                reason = answer["reason"]
+                if tries == 1 and origin is not None:
+                    # A failed read of main opened the window; leave out the first deployment call.
+                    origin += clock() - started
+            if reason not in RETRY_REASONS:
                 break
-        record(name, dict(answer, tries=tries))
-        if not answer["ok"]:
-            return answer["reason"]
+            if origin is None:
+                origin = clock()
+        if answer is not None:
+            record(name, dict(answer, tries=tries))
+        if reason != "ok":
+            return reason
         hashes.add(answer["release_sha256"])
     return "ok" if len(hashes) == 1 else "release_mismatch"
 
