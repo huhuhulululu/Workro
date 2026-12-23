@@ -1,5 +1,8 @@
 """Admit repos whose own bot merges, and end their ship phase at the open pull requests."""
 
+import re
+import time
+
 from . import entry, entry_ship, policy, ship
 from .accept_core import _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES
@@ -53,7 +56,29 @@ def add_links(fields, repo, children):
         fields["next_step"] = " ".join(links)
 
 
+def _clean_name(name):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", name)
+
+
+def _check_state(hosted, head, node_id, red):
+    ship.require(isinstance(node_id, str) and node_id.strip(), "checks_unverified")
+    state = "empty"
+    for check in hosted.check_contexts(head, node_id):
+        if check["__typename"] == "CheckRun":
+            pending = check["status"] != "COMPLETED"
+            if not pending and check["conclusion"] not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+                red.add(_clean_name(check["name"]))
+        else:
+            ship.require(check["__typename"] == "StatusContext", "checks_unverified")
+            pending = check["state"] in ("PENDING", "EXPECTED")
+            if not pending and check["state"] != "SUCCESS":
+                red.add(_clean_name(check["context"]))
+        state = "pending" if pending or state == "pending" else "green"
+    return state
+
+
 def run(run_dir, journal, *, deps):
+    deadline = time.monotonic() + 3600
     repo, merges = journal["repo"], dict(journal["merges"])
     _, refusal = decide(repo)
     if refusal:
@@ -74,26 +99,33 @@ def run(run_dir, journal, *, deps):
     def refuse(reason):
         return finish("refused", reason, deps.resume_command())
 
-    still_open = False
-    for child in children:
+    def inspect_pull(child):
+        nonlocal merges
         pr, head = child["pr"], child["head"]
         fields.update(pr=pr, head=head, merge_commit=None)
-        try:
-            info = pull_child(repo, child, deps)
-        except entry.PhaseRefused as exc:
-            return refuse(exc.reason)
+        info = pull_child(repo, child, deps)
         merged = info.get("merged")
         if not merged and info.get("state") != "open":
-            return refuse("pr_not_open")
+            raise entry.PhaseRefused("pr_not_open")
         if (info.get("head") or {}).get("sha") != head:
             # Discard merges observed during this pass, keeping those already recorded.
             merges = journal["merges"]
-            return refuse("head_moved")
+            raise entry.PhaseRefused("head_moved")
         if merged:
             commit = _normalize_git_sha(info.get("merge_commit_sha"))
             if not commit:
-                return refuse("missing_merge")
+                raise entry.PhaseRefused("missing_merge")
             merges[str(pr)] = fields["merge_commit"] = commit
+        else:
+            return info
+
+    open_nodes = {}
+    for child in children:
+        try:
+            info = inspect_pull(child)
+        except entry.PhaseRefused as exc:
+            return refuse(exc.reason)
+        if info is None:
             continue
         try:
             verdicts = entry_ship._verdicts(child.get("engine_state_dir") or journal["state_dir"], repo, child)
@@ -101,10 +133,62 @@ def run(run_dir, journal, *, deps):
             return refuse("invalid_engine_ledger")
         if len(verdicts) < (len(HIGH_RISK_REVIEW_ROLES) if child["risk"] == "high" else 1):
             return refuse("missing_verdict_file")
-        still_open = True
+        open_nodes[child["pr"]] = info.get("node_id")
+
+    empty_since = {}
+    states = set()
+
+    def probe():
+        states.clear()
+        failed = set()
+        for child in children:
+            pr = child["pr"]
+            if pr not in open_nodes:
+                continue
+            red = set()
+            try:
+                state = _check_state(hosted, child["head"], open_nodes[pr], red)
+            except (ship.Refused, KeyError, TypeError, IndexError, AttributeError):
+                state = "unverified"
+            if state in ("green", "pending") or red:
+                empty_since.pop(pr, None)
+            # Recheck the PR even on pr_head_mismatch, and before accepting its checks.
+            try:
+                info = inspect_pull(child)
+            except entry.PhaseRefused as exc:
+                if exc.reason != "pr_unverified":
+                    raise
+                state = "unverified"
+            else:
+                if info is None:
+                    del open_nodes[pr]
+                    continue
+                open_nodes[pr] = info.get("node_id")
+            failed.update(red)
+            if state == "empty":
+                now = time.monotonic()
+                if now - empty_since.setdefault(pr, now) < 60:
+                    state = "pending"
+            states.add(state)
+        if failed:
+            raise entry.PhaseRefused(("checks_failed:" + ", ".join(sorted(failed)))[:300])
+        if states <= {"green", "empty"}:
+            return "prs_open: no checks" if states == {"empty"} else "prs_open"
+
+    reason = "prs_open"
+    if open_nodes:
+        hosted = ship.Hosted(repo)
+        hosted.interval = 10
+        try:
+            reason = hosted.wait(probe, deadline, hosted.interval, "checks_timeout")
+        except ship.Refused:
+            reason = "checks_unverified" if "unverified" in states else "checks_timeout"
+            return finish("waiting", reason, deps.resume_command())
+        except entry.PhaseRefused as exc:
+            return refuse(exc.reason)
 
     if not journal["deferred"]:
-        return finish("done", "prs_open")
-    if still_open:
+        return finish("done", reason)
+    if open_nodes:
         return finish("waiting", "awaiting_bot_merge", deps.resume_command())
     return finish("done", "wave_merged")
