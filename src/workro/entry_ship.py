@@ -151,7 +151,8 @@ def run(
         return None
 
     def check_deadline():
-        if deadline is not None and now() >= deadline:
+        # The limit bounds waits: a pull request that has not waited itself is still read and shipped.
+        if waited and now() >= deadline:
             raise _WaitExpired
 
     def read_current(child):
@@ -167,6 +168,8 @@ def run(
 
     def wait():
         """Pause once. Return False when the limit shared by all waits of this phase is reached."""
+        nonlocal waited
+        waited = True
         remaining = deadline - now()
         if remaining <= 0:
             return False
@@ -175,6 +178,7 @@ def run(
 
     commit = None
     deadline = None
+    waited = False  # Whether the current pull request has waited in this phase.
     wait_status, wait_reason = "waiting", "awaiting_signature"
     now = _monotonic if monotonic is None else monotonic
     pause = _sleep if sleep is None else sleep
@@ -233,7 +237,7 @@ def run(
             for path in paths:
                 argv.extend(["--verdict", path])
             # Refreshing the wave and its evidence can exhaust the remaining wait.
-            if deadline is not None and now() >= deadline:
+            if waited and now() >= deadline:
                 return finish_wait()
             rc, output = deps.ship(argv)
             lines = output.rstrip().splitlines()
@@ -263,6 +267,7 @@ def run(
             return finish("refused", "missing_merge")
         merges[str(pr)] = fields["merge_commit"] = commit
         index += 1
+        waited = False
         wait_status, wait_reason = "waiting", "awaiting_signature"
 
     if journal.get("deferred"):

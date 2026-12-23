@@ -714,6 +714,40 @@ class EntryShipTests(unittest.TestCase):
                          ({"7": MERGE, "8": LAST}, [10.0], [7, 8, 8], [7, 8]))
         self.deps.deploy.assert_called_once()
 
+    def test_expired_limit_of_an_earlier_wait_stops_only_a_new_wait(self):
+        self.wave()
+        for state, busy, status, reason, shipped, merged in (
+                ("signed", 0, "done", "ok", [7, 8], [7, 8]),
+                ("merged", 0, "done", "ok", [7], [7]),
+                ("awaiting_signature", 0, "waiting", "awaiting_signature", [7], [7]),
+                ("api_failed", 0, "waiting", "api_failed", [7], [7]),
+                ("rejected", 0, "refused", "rejected", [7], [7]),
+                ("signed", 1, "refused", MOVED_REASON, [7, 8], [7])):
+            with self.subTest(state=state, busy=busy):
+                self.deps.deploy.reset_mock()
+                (self.run_dir / f"deploy-{LAST}.json").unlink(missing_ok=True)
+                w = self.world(output=MOVED, on_pause=lambda w: w.signed.update({7: "signed"}))
+                w.signed[7] = "awaiting_signature"
+                merge = self.deps.ship.side_effect
+
+                def ship(argv):
+                    answer = merge(argv)
+                    if w.shipped == [7]:  # The gate of the first pull request outlasts the limit.
+                        w.now += 20
+                        w.busy = busy
+                        if state == "merged":
+                            w.prs[8] = pull(LAST)
+                        else:
+                            w.signed[8] = state
+                    return answer
+
+                self.deps.ship.side_effect = ship
+                result = self.phase(status, reason, **w.clock)
+                self.assertEqual((w.now, w.pauses, w.shipped, w.merged), (30.0, [10.0], shipped, merged))
+                done = status == "done"
+                self.assertEqual(result["updates"]["merges"], {"7": MERGE, "8": LAST} if done else {"7": MERGE})
+                self.assertEqual([args[:2] for args, _ in self.deps.deploy.call_args_list], [(REPO, LAST)] * done)
+
     def test_killed_during_the_lock_wait_resumes_and_merges_once(self):
         self.review()
 
