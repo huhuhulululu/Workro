@@ -85,9 +85,11 @@ class RemoteDeadWriterTests(unittest.TestCase):
                     self.assertEqual(rows, [dict(row, reason=reason) if row["reason"] == "orca_worker_failed" else row
                                             for row in failed_rows])
 
-    def test_a_one_dead_state_after_another_counts(self):
-        result, _ = self.collect(state("stopped"), state("exited"))
-        self.assert_failed(result, "orca_worker_exited")
+    def test_a_different_dead_state_does_not_complete_the_consecutive_observation(self):
+        pushed = self.push()
+        result, _ = self.collect(state("stopped"), state("exited"), RUNNING, SUCCEEDED)
+        self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
+        self.assertEqual(self.verbs, ["worker-show"] * 4 + ["worker-release"])
 
     def test_b_dead_twice_with_a_commit_is_collected(self):
         pushed = self.push()
@@ -98,6 +100,33 @@ class RemoteDeadWriterTests(unittest.TestCase):
                 self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
                 self.assertEqual(rows, clean_rows)
                 self.assertEqual((self.now, self.verbs), (POLL_S, ["worker-show"] * 2 + ["worker-release"]))
+                self.assertEqual(self.reads, 1)  # The confirmed branch SHA is carried into collection.
+
+    def test_b_the_confirmed_branch_sha_is_not_reread_after_the_branch_moves(self):
+        pushed = self.push()
+        advanced_work = self.fx.root / "advance-work"
+        import subprocess
+        subprocess.run(["git", "clone", "-q", str(self.fx.bare_remote), str(advanced_work)], check=True)
+        subprocess.run(["git", "-C", str(advanced_work), "checkout", "-q", f"workro/{TASK}"], check=True)
+        (advanced_work / "src" / "app.py").write_text("print('advanced')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(advanced_work), "add", "src/app.py"], check=True)
+        subprocess.run(["git", "-C", str(advanced_work), "-c", "user.name=fixture", "-c", "user.email=fixture.invalid", "commit", "-q", "-m", "advance branch"], check=True)
+        advanced = subprocess.check_output(["git", "-C", str(advanced_work), "rev-parse", "HEAD"], text=True).strip()
+        original_git_runner = exec_local.default_runner
+        moved = False
+
+        def move_after_first_read(argv, **kwargs):
+            nonlocal moved
+            result = original_git_runner(argv, **kwargs)
+            if not moved and "ls-remote" in argv and result.returncode == 0:
+                moved = True
+                subprocess.run(["git", "-C", str(advanced_work), "push", "-q", "origin", f"HEAD:refs/heads/workro/{TASK}"], check=True)
+            return result
+
+        result, _ = self.collect(state("dead"), git=move_after_first_read)
+        self.assertNotEqual(pushed, advanced)
+        self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
+        self.assertEqual(self.reads, 1)
 
     def test_c_dead_polls_that_are_not_in_a_row_do_not_count(self):
         pushed = self.push()
@@ -108,6 +137,13 @@ class RemoteDeadWriterTests(unittest.TestCase):
                     self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
                     self.assertEqual(self.verbs, ["worker-show"] * 5 + ["worker-release"])
                     self.assertEqual(self.reads, 1)  # Only the read of the succeeded worker.
+
+    def test_c_one_dead_answer_then_running_then_succeeded_is_collected(self):
+        pushed = self.push()
+        result, _ = self.collect(state("dead"), RUNNING, SUCCEEDED)
+        self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
+        self.assertEqual(self.verbs, ["worker-show"] * 3 + ["worker-release"])
+        self.assertEqual(self.reads, 1)
 
     def test_d_an_unreadable_branch_keeps_its_reason(self):
         for git, reads in ((Result(128, "", "temporary"), remote_dispatch.MAX_MISSING_READS), (Result(0, "bad", ""), 1)):
