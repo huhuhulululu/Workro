@@ -1,0 +1,15 @@
+VERDICT: APPROVE
+NONCE: b8837539af02007d2d105278
+SHA: da8ab223e30f16bb0fab4b381b34fba29680ee48
+Task text against original goal: no departure found. No blocking findings.
+
+NOTE 1 - src/workro/route.py:2528 (_route_core): a pin to a denied place that has no configured lane (vm_free, cursor_cloud in the example configuration) is refused with unknown_placement_constraint, not placement_denied_by_policy. It is still refused and not waited for; only the reason differs.
+NOTE 2 - src/workro/policy.py (merge_repo_policies): the merge now also sets local_only true when the main entry itself does not allow egress (for example repo_class "phi" with local_only false). This also touches entries without the new key. 810 routes compared between base and head, including such entries, were identical.
+NOTE 3 - src/workro/policy.py (DENIABLE_PLACEMENTS): the placement names are a hand-kept list. A placement added to the engine later must be added here; until then naming it makes the entry local_only, which is the safe side.
+NOTE 4 - size: 908 added lines (708 in the new test file) against "about 240 lines including tests".
+
+Checks run:
+- The four Verify commands pass: 7, 32, 17 and 144 tests.
+- Probe over every subset of the six deniable placements, all task types, risks and writer families (17904 routes): no route or second reviewer on a denied placement.
+- 21 further neighbouring test modules (dispatch, route, cli, cloud review, plan check and others): 20 pass. tests.test_keyless_entry has 5 failures in two process-kill tests; the same two tests fail on the base commit in this container, so they are not from this change.
+Not run: the full suite, and any real dispatch.
