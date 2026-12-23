@@ -9,7 +9,9 @@ import stat
 from pathlib import Path
 from .schema import validate, REPO_POLICY, LEGACY_POLICY, unique_object
 
-ALLOWED_POLICY_ENTRY_KEYS = frozenset({"local_only", "repo_class", "source", "no_self_merge", "require_visual"})
+ALLOWED_POLICY_ENTRY_KEYS = frozenset({"local_only", "repo_class", "source", "no_self_merge", "require_visual", "denied_placements"})
+DENIABLE_PLACEMENTS = frozenset({"remote-a", "agy_cloud", "claude_cloud", "cursor_cloud", "vm_pro", "vm_free"})
+MAX_DENIED_PLACEMENTS = 16
 VALID_DATA_LEVELS = frozenset({"normal", "local_only", "phi"})
 DATA_LEVEL_RANK = {"normal": 0, "local_only": 1, "phi": 2}
 NO_MODEL_LEVEL = "phi"
@@ -21,6 +23,7 @@ POLICY_REPO_MISSING_REASON = "repo_policy_missing_entry"
 DATA_LEVEL_NO_MODEL_REASON = "data_level_phi_no_model"
 INVALID_DATA_LEVEL_REASON = "invalid_data_level"
 RESUME_DATA_LEVEL_TIGHTER_REASON = "resume_data_level_stricter_than_existing"
+PLACEMENT_DENIED_BY_POLICY_REASON = "placement_denied_by_policy"
 
 
 @dataclass(frozen=True)
@@ -226,8 +229,81 @@ def policy_digest(policies):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _valid_denied_placements(value):
+    if type(value) is not list or not (1 <= len(value) <= MAX_DENIED_PLACEMENTS):
+        return False
+    seen = set()
+    for item in value:
+        if type(item) is not str or item not in DENIABLE_PLACEMENTS or item in seen:
+            return False
+        seen.add(item)
+    return True
+
+
+def _entry_denied_placements(entry):
+    if not isinstance(entry, dict) or "denied_placements" not in entry:
+        return frozenset(), True
+    raw = entry["denied_placements"]
+    if not _valid_denied_placements(raw):
+        return frozenset(), False
+    return frozenset(raw), True
+
+
+def _strip_denied_placements_entry(entry):
+    if type(entry) is not dict or "denied_placements" not in entry:
+        return entry
+    return {key: value for key, value in entry.items() if key != "denied_placements"}
+
+
+def _strip_denied_placements_legacy(legacy_policy):
+    if type(legacy_policy) is not dict or type(legacy_policy.get("repos")) is not dict:
+        return legacy_policy
+    return {
+        **legacy_policy,
+        "repos": {name: _strip_denied_placements_entry(entry) for name, entry in legacy_policy["repos"].items()},
+    }
+
+
+def _strip_denied_placements_policy(policies):
+    if type(policies) is not dict:
+        return policies
+    out = dict(policies)
+    if type(out.get("repos")) is dict:
+        out["repos"] = {name: _strip_denied_placements_entry(entry) for name, entry in out["repos"].items()}
+    if "legacy_policy" in out:
+        out["legacy_policy"] = _strip_denied_placements_legacy(out["legacy_policy"])
+    return out
+
+
+def _valid_repo_policy_schema(policies):
+    return validate(_strip_denied_placements_policy(policies), REPO_POLICY)
+
+
+def _valid_legacy_policy_schema(legacy_policy):
+    return validate(_strip_denied_placements_legacy(legacy_policy), LEGACY_POLICY)
+
+
+def policy_denied_placements(repo, repo_policy, legacy_policy=None):
+    """Return the union of valid denied placements for repo across both policy tables."""
+    if type(repo) is not str or not repo.strip() or repo != repo.strip() or not isinstance(repo_policy, dict):
+        return frozenset()
+    denied = set()
+    repos = repo_policy.get("repos")
+    if isinstance(repos, dict):
+        items, ok = _entry_denied_placements(repos.get(repo))
+        if ok:
+            denied.update(items)
+    legacy = legacy_policy if isinstance(legacy_policy, dict) else repo_policy.get("legacy_policy")
+    legacy_repos = legacy.get("repos") if isinstance(legacy, dict) else None
+    if isinstance(legacy_repos, dict):
+        items, ok = _entry_denied_placements(legacy_repos.get(repo))
+        if ok:
+            denied.update(items)
+    return frozenset(denied)
+
+
 def _valid_workro_policy(policies):
-    if not validate(policies, REPO_POLICY):
+    if not _valid_repo_policy_schema(policies):
         return False
     version = policies.get("version")
     sha = policies.get("sha256")
@@ -243,10 +319,12 @@ def _valid_workro_policy(policies):
 
 
 def _entry_explicitly_allows_egress(entry):
-    """Allow-list gate: an entry permits egress ONLY when local_only is exact False, keys are allow-listed, source is not phi (any case), and repo_class (if present) is exact 'normal'."""
+    """Allow-list gate: an entry permits egress ONLY when local_only is exact False, keys are allow-listed, source is not phi (any case), denied_placements (if present) is valid, and repo_class (if present) is exact 'normal'."""
     if not isinstance(entry, dict):
         return False
     if any(key not in ALLOWED_POLICY_ENTRY_KEYS for key in entry):
+        return False
+    if "denied_placements" in entry and not _valid_denied_placements(entry["denied_placements"]):
         return False
     if entry.get("local_only") is not False:
         return False
@@ -261,7 +339,7 @@ def _entry_explicitly_allows_egress(entry):
 
 def _extract_legacy_restrictions(legacy_policy):
     """Import ONLY restrictions from legacy policy; any entry without an explicit decidable egress-allow becomes local_only."""
-    if not validate(legacy_policy, LEGACY_POLICY):
+    if not _valid_legacy_policy_schema(legacy_policy):
         return None
     has_repos = "repos" in legacy_policy
     has_list = "local_only" in legacy_policy
@@ -304,8 +382,22 @@ def merge_repo_policies(workro_policy, legacy_policy):
     for name, entry in workro_policy["repos"].items():
         if not isinstance(entry, dict):
             return None
-        merged_repos[name] = dict(entry)
-        if not isinstance(legacy_repos, dict) or not _entry_explicitly_allows_egress(legacy_repos.get(name)):
+        merged_entry = dict(entry)
+        legacy_entry = legacy_repos.get(name) if isinstance(legacy_repos, dict) else None
+        w_denied, w_ok = _entry_denied_placements(entry)
+        l_denied, l_ok = _entry_denied_placements(legacy_entry)
+        if w_ok and l_ok:
+            combined_denied = w_denied | l_denied
+            if len(combined_denied) > MAX_DENIED_PLACEMENTS:
+                restrictions = restrictions | {name}
+            elif combined_denied:
+                merged_entry["denied_placements"] = sorted(combined_denied)
+        else:
+            restrictions = restrictions | {name}
+        merged_repos[name] = merged_entry
+        if (not _entry_explicitly_allows_egress(entry)
+                or not isinstance(legacy_repos, dict)
+                or not _entry_explicitly_allows_egress(legacy_entry)):
             restrictions = restrictions | {name}
     for name in restrictions:
         existing = merged_repos.get(name)
@@ -404,7 +496,7 @@ def _validate_workro_policy_checked(local_policy):
         patched = dict(local_policy)
         patched["sha256"] = expected_sha
         try:
-            schema_ok = validate(patched, REPO_POLICY)
+            schema_ok = _valid_repo_policy_schema(patched)
         except (OSError, TypeError, ValueError, KeyError, RecursionError, RuntimeError, OverflowError):
             return POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid schema"
         if schema_ok or ("sha256" in local_policy and isinstance(local_policy.get("repos"), dict)):

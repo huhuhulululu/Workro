@@ -13,9 +13,10 @@ from pathlib import Path
 import stat
 from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
-                     _entry_explicitly_allows_egress, _is_phi_token, default_catalog_path,
-                     load_json_config, load_repo_policy, merge_repo_policies, policy_repo_is_phi,
-                     read_config_object, read_optional_config_object, resolve_config_dir,
+                     PLACEMENT_DENIED_BY_POLICY_REASON, _entry_explicitly_allows_egress, _is_phi_token,
+                     _valid_legacy_policy_schema, _valid_repo_policy_schema, default_catalog_path,
+                     load_json_config, load_repo_policy, merge_repo_policies, policy_denied_placements,
+                     policy_repo_is_phi, read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
@@ -377,12 +378,14 @@ def _or_reason(*checks):
             return reason
     return None
 
-def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remote_cfg):
+def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remote_cfg, denied_placements=frozenset()):
     placement = lane.get("placement")
     if _lane_not_live(lane):
         return "lane_not_live"
     if restricted and placement != "local":
         return "local_only"
+    if placement != "local" and placement in denied_placements:
+        return PLACEMENT_DENIED_BY_POLICY_REASON
     if not restricted and constraint.startswith("host:") and placement != constraint[5:]:
         return "placement_constraint"
     if node_type == "review" and (placement == "vm_pro" or not _review_placement_deliverable(lane, orca_remote_cfg)):
@@ -1715,6 +1718,7 @@ def _parse_accounts_by_row(rows, invalid_accounts, routing, lanes_cfg, now, read
 @dataclass(frozen=True)
 class RepoPolicy:
     repos: tuple
+    denied_placements: tuple = ()
 
 @dataclass(frozen=True)
 class StageRegister:
@@ -1729,7 +1733,7 @@ class NodeEgressFacts:
     no_model_read: tuple
 
 def parse_repo_policy(policy, legacy_policy=None):
-    if not validate(policy, REPO_POLICY) or (legacy_policy is not None and not validate(legacy_policy, LEGACY_POLICY)):
+    if not _valid_repo_policy_schema(policy) or (legacy_policy is not None and not _valid_legacy_policy_schema(legacy_policy)):
         return None
     embedded = policy.get("legacy_policy")
     if legacy_policy is not None and "legacy_policy" in policy and legacy_policy != embedded:
@@ -1739,11 +1743,21 @@ def parse_repo_policy(policy, legacy_policy=None):
     if merged is None:
         return None
     repos = []
+    denied = []
     for name, entry in merged["repos"].items():
         if _norm_str(name) is None:
             return None
         repos.append((name, not _entry_explicitly_allows_egress(entry)))
-    return RepoPolicy(tuple(sorted(repos)))
+        denied_for_repo = policy_denied_placements(name, merged, legacy)
+        if denied_for_repo:
+            denied.append((name, tuple(sorted(denied_for_repo))))
+    return RepoPolicy(tuple(sorted(repos)), tuple(sorted(denied)))
+
+def _denied_placements_for_repo(effective_policy, repo):
+    name = _norm_str(repo)
+    if effective_policy is None or name is None:
+        return frozenset()
+    return frozenset(dict(effective_policy.denied_placements).get(name, ()))
 
 def parse_stage_register(lanes):
     if not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
@@ -2107,6 +2121,10 @@ def _repo_egress(repo, config_dir, *, repo_policy=_UNSET):
     policy = parse_repo_policy(raw)
     return name, name is not None and policy is not None and dict(policy.repos).get(name) is False
 
+def _repo_denied_placements(repo, config_dir, *, repo_policy=_UNSET):
+    raw = load_repo_policy(config_dir=config_dir) if repo_policy is _UNSET else repo_policy
+    return _denied_placements_for_repo(parse_repo_policy(raw), repo)
+
 def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placement_constraint=None, data_level=None, repo_policy=_UNSET):
     """Read-only startup check of lanes, rated catalog models, live status, and repo policy."""
     cfg_dir = Path(config_dir)
@@ -2137,6 +2155,13 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             if data_level == "local_only" and not any(lane.get("placement") == "local" for lane in matched):
                 cands = ", ".join(f"{lane['id']}: data_level_local_only" for lane in matched)
                 return f"data_level_local_only ({cands})"
+            if repo is not None and not any(lane.get("placement") == "local" for lane in matched):
+                _repo_name, allows_egress = _repo_egress(repo, cfg_dir, repo_policy=loaded_policy)
+                if allows_egress:
+                    denied = _repo_denied_placements(repo, cfg_dir, repo_policy=loaded_policy)
+                    if denied and all(lane.get("placement") in denied for lane in matched):
+                        cands = ", ".join(f"{lane['id']}: {PLACEMENT_DENIED_BY_POLICY_REASON}" for lane in matched)
+                        return f"{PLACEMENT_DENIED_BY_POLICY_REASON} ({cands})"
             now_dt = datetime.now(timezone.utc)
             live_matched = [lane for lane in matched if not _lane_paused(lane, now_dt) and not _lane_not_live(lane)]
             if not live_matched:
@@ -2188,6 +2213,11 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
         if not allows_egress and rated_live and not any(lane.get("placement") == "local" for lane in rated_live):
             non_local = ", ".join(lane["id"] for lane in rated_live)
             return f"repo_local_only_no_local_lane ({repo_name or repo}: {non_local})"
+        if allows_egress and rated_live:
+            denied = _repo_denied_placements(repo, cfg_dir, repo_policy=loaded_policy)
+            if denied and all(lane.get("placement") != "local" and lane.get("placement") in denied for lane in rated_live):
+                cands = ", ".join(f"{lane['id']}: {PLACEMENT_DENIED_BY_POLICY_REASON}" for lane in rated_live)
+                return f"{PLACEMENT_DENIED_BY_POLICY_REASON} ({cands})"
     return None
 
 def _route_vm_accept(node, config, snapshot, now, constraint, excluded_lanes, lane_loads, plane_loads, stop):
@@ -2200,11 +2230,17 @@ def _route_vm_accept(node, config, snapshot, now, constraint, excluded_lanes, la
     policy = parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy"))
     if config.get("legacy_repo_policy", policy) is None or not may_egress(parse_node_egress(node, lanes), policy, parse_stage_register(lanes)):
         return stop("data_level_local_only")
+    denied_placements = _denied_placements_for_repo(policy, node.get("repo"))
     matched = lanes["lanes"]
     if constraint and constraint[0] != "any":
         error, matched = _resolve_run_constraint_lanes(constraint, matched)
         if error:
             return stop(error)
+        if denied_placements and matched and all(
+            lane.get("placement") != "local" and lane.get("placement") in denied_placements for lane in matched
+        ):
+            return stop(PLACEMENT_DENIED_BY_POLICY_REASON,
+                        [_row(lane["id"], PLACEMENT_DENIED_BY_POLICY_REASON) for lane in matched])
     limits = config.get("limits")
     lane_caps, valid = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
     plane_caps, error = _parse_plane_caps(limits)
@@ -2221,7 +2257,8 @@ def _route_vm_accept(node, config, snapshot, now, constraint, excluded_lanes, la
     excluded = []
     for lane in matched:
         lid = lane["id"]
-        reason = _placement_rule_reason(lane, restricted=False, constraint=stage, node_type="vm_accept", orca_remote_cfg=None)
+        reason = _placement_rule_reason(lane, restricted=False, constraint=stage, node_type="vm_accept",
+                                        orca_remote_cfg=None, denied_placements=denied_placements)
         if not reason:
             reason = _or_reason(
                 lambda: "invalid_vm_accept_lane" if not _vm_accept_lane(lane) else None,
@@ -2507,6 +2544,19 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     if "legacy_repo_policy" in config and config["legacy_repo_policy"] is None:
         effective_policy = None
     restricted = not may_egress( parse_node_egress(node, lanes_cfg), effective_policy, parse_stage_register(lanes_cfg) )
+    denied_placements = frozenset() if restricted else _denied_placements_for_repo(effective_policy, node.get("repo"))
+    if denied_placements and matched_lanes and all(
+        lane.get("placement") != "local" and lane.get("placement") in denied_placements
+        for lane in matched_lanes
+    ):
+        return stop(
+            PLACEMENT_DENIED_BY_POLICY_REASON,
+            [_row(lane["id"], PLACEMENT_DENIED_BY_POLICY_REASON) for lane in matched_lanes],
+        )
+    if denied_placements and constraint.startswith("host:") and constraint[5:] != "local" and constraint[5:] in denied_placements:
+        pinned = [lane for lane in (lanes_cfg.get("lanes") or ()) if isinstance(lane, dict) and lane.get("placement") == constraint[5:]]
+        rows = [_row(lane["id"], PLACEMENT_DENIED_BY_POLICY_REASON) for lane in pinned if _norm_str(lane.get("id"))]
+        return stop(PLACEMENT_DENIED_BY_POLICY_REASON, rows or [_row(constraint, PLACEMENT_DENIED_BY_POLICY_REASON)])
 
     now_dt = _time(now)
     taken_dt = _time(taken)
@@ -2541,7 +2591,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
 
     excluded, candidates, local_capacity_blocked, visited_matched_lanes = [], [], [], set()
     orca_remote_cfg = _resolve_orca_remote_config(config)
-    rule_args = {"restricted": restricted, "constraint": constraint, "node_type": node_type, "orca_remote_cfg": orca_remote_cfg}
+    rule_args = {
+        "restricted": restricted, "constraint": constraint, "node_type": node_type,
+        "orca_remote_cfg": orca_remote_cfg, "denied_placements": denied_placements,
+    }
 
     for idx, rating in enumerate(ratings):
         if not isinstance(rating, dict) or rating.get("task_type") != node_type:

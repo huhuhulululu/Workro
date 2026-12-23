@@ -6,10 +6,12 @@ import unittest
 from tests import config_test_dir
 
 from workro.policy import (
+    classify_repo_policy,
     load_catalog_models,
     load_repo_policy,
     local_only as actual_local_only,
     merge_repo_policies,
+    policy_denied_placements,
     policy_digest,
     resolve_config_dir,
     validate_routing_catalog,
@@ -309,3 +311,20 @@ class PolicyTest(unittest.TestCase):
                     bad_file.write_text(content, encoding="utf-8")
                     self.assertIsNone(load_catalog_models(bad_file))
                     self.assertIn("rated_model_not_in_catalog", validate_routing_catalog(routing, catalog_path=bad_file))
+
+    def test_denied_placements_merge_and_fail_closed(self):
+        main = make_policy({"x/y": {"local_only": False, "denied_placements": ["remote-a"]}})
+        legacy = {"repos": {"x/y": {"local_only": False, "denied_placements": ["agy_cloud"]}}}
+        merged = merge_repo_policies(main, legacy)
+        self.assertIsNotNone(merged)
+        self.assertFalse(local_only(normal_node(), merged))
+        self.assertEqual(merged["repos"]["x/y"]["denied_placements"], ["agy_cloud", "remote-a"])
+        self.assertEqual(policy_denied_placements("x/y", merged), frozenset({"remote-a", "agy_cloud"}))
+
+        for bad in ("remote-a", [], ["local"], ["remote-a", "remote-a"], ["unknown_place"], [123]):
+            with self.subTest(bad=bad):
+                bad_main = make_policy({"x/y": {"local_only": False, "denied_placements": bad}})
+                bad_merged = merge_repo_policies(bad_main, {"repos": {"x/y": {"local_only": False}}})
+                self.assertIsNotNone(bad_merged)
+                self.assertTrue(local_only(normal_node(), bad_merged))
+                self.assertEqual(classify_repo_policy("x/y", bad_merged).policy_level, "local_only")
