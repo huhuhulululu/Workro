@@ -1,4 +1,4 @@
-"""Order concurrent go runs by start time before dispatching a writer."""
+"""Order concurrent go runs by start time, after any run that already writes."""
 from __future__ import annotations
 
 import fcntl
@@ -119,6 +119,17 @@ def _self_writer_started(run_dir, journal):
     return _writer_activity(events, prefix)[0]
 
 
+def _peer_wave_still_waits(peer, journal):
+    # A later wave without a writer goes through this wait itself. Leftovers of
+    # its earlier waves must not make both runs wait for each other.
+    if journal["phase"] != "drive" or journal.get("wave", 1) == 1:
+        return False
+    try:
+        return not _self_writer_started(peer, journal)
+    except host_reservations.HostReservationError:
+        return False
+
+
 def _inspect_peer_ledgers(journal, engine_dirs):
     dirs = set(engine_dirs)
     dirs.add(Path(journal["state_dir"]))
@@ -163,7 +174,8 @@ def _pull_state(deps, repo, pr, cache, clock):
             else:
                 raise ValueError("unknown pull request state")
         except Exception:
-            state = "unreadable"
+            # A failed read does not take back an open state seen before.
+            state = "last_seen_open" if pr in cache and cache[pr][1] in ("open", "last_seen_open") else "unreadable"
             if pr not in cache or cache[pr][1] != state:
                 print(f"workro go: could not read pull request #{pr} for {repo}", file=sys.stderr)
         cache[pr] = (clock() + _PR_POLL_INTERVAL_S, state)
@@ -186,6 +198,7 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
         # Probe before reading the snapshot. A live owner may publish a PR and
         # exit during the reads. Only a subsequent observation can call it dead.
         lock = _probe_run_lock(peer)
+        younger = False
         try:
             try:
                 doc = _read_regular_json(path)
@@ -194,8 +207,9 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                     continue
                 raise
             run, repo = doc["run"], doc["repo"]
-            if run == journal["run"] or repo != journal["repo"] or (_journal_order_time(doc, path), run) >= my_order:
+            if run == journal["run"] or repo != journal["repo"]:
                 continue
+            younger = (_journal_order_time(doc, path), run) >= my_order
             files = _collect_run_files(doc)
             shared = ()
             if my_files is not None and files is not None:
@@ -205,8 +219,12 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                     continue
             sent, active, ledger_prs, unreadable = _inspect_peer_ledgers(doc, dirs)
             named, open_prs = _journal_pr_sets(doc, ledger_prs)
-            open_prs = {pr for pr in sorted(open_prs) if _pull_state(deps, repo, pr, cache, clock) != "settled"}
-            if not (open_prs or active or unreadable or lock == "unknown"):
+            ignored = ("settled", "unreadable") if younger else ("settled",)
+            open_prs = {pr for pr in sorted(open_prs) if _pull_state(deps, repo, pr, cache, clock) not in ignored}
+            if younger:
+                if not (open_prs or active or unreadable) or _peer_wave_still_waits(peer, doc):
+                    continue
+            elif not (open_prs or active or unreadable or lock == "unknown"):
                 if doc["status"] == "refused" and not sent:
                     continue
                 if lock == "not_held":
@@ -226,7 +244,11 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 details.append(f"resume={command}")
             label = "dead run" if lock == "not_held" else "run"
             blockers[run] = (shared, f"waiting for {label} {run} ({', '.join(details)})")
-        except _READ_ERRORS:
+        except Exception as exc:
+            if younger:
+                continue
+            if not isinstance(exc, _READ_ERRORS):
+                raise
             blockers[str(path)] = ((), f"waiting on unreadable journal {path}")
     return blockers
 
