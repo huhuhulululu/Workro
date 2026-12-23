@@ -158,13 +158,23 @@ class LocalReleaseStateTests(unittest.TestCase):
         self.assertIn("retained", rel_ev["reason"])
         self.assertEqual((unk_ev["type"], unk_ev["reason"]), ("unknown_submitted", rel_ev["reason"]))
 
-        # Unknown state, empty state, and ok!=true are not confirmed either.
+        # Second release exits nonzero after retained -> the reason still names the first state.
+        replies = iter([CommandResult(0, _release_json("retained")), CommandResult(1, "", "err")])
+        _, rep, events, held, calls, _, _ = self._run_report(
+            release_result=lambda _cmd: next(replies),
+            stop_result=CommandResult(0, "stopped\n"),
+            task_id="task-retained-then-nonzero",
+        )
+        self.assertEqual((rep.release_status, rep.slot_kept, held, len(calls)), ("release_failed", True, 1, 3))
+        self.assertEqual(events[-2]["reason"], "worker_release_nonzero_after_stop_first_state_retained")
+
+        # Unknown state, empty state, ok!=true with a state, and another dispatch are not confirmed either.
         for label, payload, expected_token in (
             ("other_state", _release_json("still_active"), "still_active"),
             ("empty_state", _release_json(""), "invalid_state"),
             ("ok_false_with_released", _release_json("released", ok=False), "released"),
             ("missing_ok_with_released", _release_json("released", include_ok=False), "released"),
-            ("ok_false_without_state", _release_json(state=None, ok=False), "not_ok"),
+            ("other_dispatch_without_state", _release_json(state=None, dispatch_id="ctx_other_9999"), "dispatch_mismatch"),
         ):
             with self.subTest(case=label):
                 _, rep2, events2, held2, calls2, _, _ = self._run_report(
@@ -182,6 +192,9 @@ class LocalReleaseStateTests(unittest.TestCase):
             ("text", "released\n"),
             ("empty_json", "{}"),
             ("json_no_state", _release_json(state=None)),
+            ("ok_false_only", _release_json(ok=False, include_result=False)),
+            ("ok_false_no_state", _release_json(state=None, ok=False)),
+            ("ok_null_empty_result", '{"ok":null,"result":{}}'),
         ):
             with self.subTest(legacy=label):
                 sub, rep, events, held, calls, _, _ = self._run_report(

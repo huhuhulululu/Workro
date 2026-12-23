@@ -45,8 +45,6 @@ def _check_worker_release_output(stdout: str, dispatch_id: str) -> Optional[str]
             return "dispatch_mismatch"
         raw_state = result.get("state")
     if raw_state is None:
-        if "ok" in doc and doc.get("ok") is not True:
-            return "not_ok"
         return None
     if not _is_canonical_str(raw_state):
         return "invalid_state"
@@ -629,6 +627,8 @@ def record_worker_report(
             else:
                 release_status = "release_failed"
                 release_reason = f"worker_release_{retry_err}_after_stop"
+                if retry_err in _CLEANUP_CMD_ERRORS and rel_err not in _CLEANUP_CMD_ERRORS:
+                    release_reason += f"_first_{rel_err}"
         else:
             release_rc = stop_rc
             release_status = "release_failed"
