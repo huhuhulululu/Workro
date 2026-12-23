@@ -1,13 +1,14 @@
 """A failed worker-show during a collection is a missing observation; a clear wrong answer still ends it at once."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import unittest
 
-from tests import test_remote_dispatch
+from tests import test_remote_dispatch, test_remote_review
 from tests._helpers_remote_dispatch import submit_ok
-from workro import exec_local, remote_dispatch
+from workro import accept, exec_local, remote_dispatch
 from workro.ledger import Ledger
 
 DID, NODE, TASK = "ctx_poll01", "n-poll", "t-poll"
@@ -34,17 +35,24 @@ MISSING = {
     "no_start": (FileNotFoundError(2, "synthetic"), "collect_orca_poll_entry_exec_failed", None),
     "exit_1": (Result(1, "", "synthetic failure"), "collect_orca_poll_exit_1", 1),
     "exit_1_other_error": (error("runtime_unavailable"), "collect_orca_poll_exit_1", 1),
+    "unknown_state_error": (error("runtime_error", "Unknown dispatch state"), "collect_orca_poll_exit_1", 1),
+    "missing_cache": (error("not_found", "Status cache file not found"), "collect_orca_poll_exit_1", 1),
+    "generic_not_found": (error("not_found"), "collect_orca_poll_exit_1", 1),
     "exit_1_with_state": (Result(1, SUCCEEDED.stdout, ""), "collect_orca_poll_exit_1", 1),
     "empty": (Result(0, "", ""), "collect_empty_orca_output", 0),
     "no_json": (Result(0, "synthetic banner", ""), "collect_invalid_orca_json", 0),
     "no_result": (answer({"ok": True}), "collect_invalid_worker_show_json", 0),
+    "empty_result": (answer({"ok": True, "result": {}}), "collect_dispatch_id_mismatch", 0),
+    "missing_state": (answer({"ok": True, "result": {"dispatchId": DID}}), "collect_missing_worker_state", 0),
+    "invalid_id": (state("succeeded", 123), "collect_invalid_dispatch_id", 0),
     "other_error": (error("runtime_unavailable", rc=0), "collect_orca_worker_show_error:runtime_unavailable", 0),
 }
 CLEAR_WRONG = {
     "other_dispatch": (state("succeeded", "ctx_other1"), "collect_dispatch_id_mismatch", 0),
     "other_dispatch_exit_1": (Result(1, state("succeeded", "ctx_other1").stdout, ""), "collect_orca_poll_exit_1", 1),
     "no_dispatch": (error("dispatch_not_found", rc=0), "collect_orca_worker_show_error:dispatch_not_found", 0),
-    "no_dispatch_exit_1": (error("not_found"), "collect_orca_poll_exit_1", 1),
+    "no_dispatch_exit_1": (error("not_found", "No such dispatch"), "collect_orca_poll_exit_1", 1),
+    "unknown_dispatch_named": (error("runtime_error", f"Unknown dispatch: {DID}"), "collect_orca_poll_exit_1", 1),
     "no_dispatch_message": (error("runtime_error", f"Dispatch not found: {DID}"), "collect_orca_poll_exit_1", 1),
     "no_dispatch_named": (error("runtime_error", f"dispatch {DID} does not exist"), "collect_orca_poll_exit_1", 1),
 }
@@ -64,15 +72,19 @@ class RemotePollMissingTests(unittest.TestCase):
         self.count += 1
         ledger = Ledger(str(self.fx.root / f"state-poll-{self.count}"))
         sub = submit_ok(self.fx._make_record(node_id=NODE, task_id=TASK), ledger, self.fx.config_dir, DID)
+        return self.collect_submitted(ledger, sub, reply, timeout=timeout)
+
+    def collect_submitted(self, ledger, sub, reply, *, timeout=300.0):
         self.assertEqual(sub.status, "submitted", sub)
         before = len(ledger.read_events())
-        self.now, self.verbs, self.sleeps = 0.0, [], []
+        self.now, self.verbs, self.sleeps, self.call_timeouts = 0.0, [], [], []
 
         def runner(argv, **kwargs):
             self.verbs.append(argv[2])
             if argv[2] == "worker-release":
                 return Result(0, "", "")
             self.assertEqual(argv[2], "worker-show")
+            self.call_timeouts.append(kwargs["timeout"])
             self.assertEqual(len(ledger.read_events()), before)  # Nothing is written while polling.
             step = reply(self.now, len(self.verbs))
             if isinstance(step, subprocess.TimeoutExpired):
@@ -124,14 +136,41 @@ class RemotePollMissingTests(unittest.TestCase):
                 # The first failure is seen when its call ends; a timed-out call costs poll_s more each time.
                 cost = CALL_S if kind == "timeout" else 0.0
                 self.assertEqual(self.now, cost + 120.0)
-                self.assertEqual(len(self.verbs), 1 + 120 / (POLL_S + cost))
+                self.assertEqual(len(self.verbs), 7 if kind == "timeout" else 24)
 
     def test_b_the_reason_is_that_of_the_last_failure(self):
         for last in ("exit_1", "empty"):
             with self.subTest(last=last):
                 other = "empty" if last == "exit_1" else "exit_1"
-                result, rows = self.collect(lambda now, n: RUNNING if n == 1 else MISSING[last if now >= 125 else other][0])
+                result, rows = self.collect(lambda now, n: RUNNING if n == 1 else MISSING[last if now >= 120 else other][0])
                 self.assert_unknown(result, rows, "failed", *MISSING[last][1:])
+
+    def test_missing_limit_bounds_sleep_and_prevents_another_call(self):
+        step, reason, rc = MISSING["exit_1"]
+        for interval, timeout, calls, final_pause in ((7, 122, 18, 1), (180, 300, 1, 120)):
+            with self.subTest(interval=interval):
+                self.fx._write_orca_local_exec(orca_overrides={"poll_interval_s": interval})
+                result, rows = self.collect(lambda now, n: step if now < 120 else SUCCEEDED, timeout=timeout)
+                self.assert_unknown(result, rows, "failed", reason, rc)
+                self.assertEqual((self.now, len(self.verbs), self.sleeps[-1]), (120, calls, final_pause))
+
+    def test_missing_limit_bounds_the_in_flight_call(self):
+        self.fx._write_orca_local_exec(orca_overrides={"poll_interval_s": 117})
+        exit_one, reason, rc = MISSING["exit_1"]
+        for late_success in (False, True):
+            with self.subTest(late_success=late_success):
+                def reply(now, n):
+                    if n == 1:
+                        return exit_one
+                    if late_success:
+                        self.now += 4
+                        return SUCCEEDED
+                    return MISSING["timeout"][0]
+
+                result, rows = self.collect(reply)
+                expected = (reason, rc) if late_success else MISSING["timeout"][1:]
+                self.assert_unknown(result, rows, "failed", *expected)
+                self.assertEqual(self.call_timeouts, [CALL_S, 3])
 
     def test_c_a_good_answer_starts_the_count_again(self):
         good = {
@@ -144,6 +183,33 @@ class RemotePollMissingTests(unittest.TestCase):
                 result, _ = self.collect(lambda now, n: step if now == 105 else SUCCEEDED if now > 210 else failed)
                 self.assert_collected(result)
                 self.assertEqual(self.now, 215.0)
+
+    def test_review_collects_pushed_verdict_after_a_missing_poll(self):
+        ledger = Ledger(str(self.fx.root / "state-review"))
+        writer = self.fx._make_record(node_id=NODE, task_id=TASK)
+        sub = submit_ok(writer, ledger, self.fx.config_dir, DID)
+        result, _ = self.collect_submitted(ledger, sub, lambda now, n: SUCCEEDED)
+        self.assert_collected(result)
+
+        ledger.append({"type": "graph_accepted", "node": "review", "writer_node_id": NODE})
+        record = self.fx._make_record(node_id="review", task_id="review-task", agent="grok", model="grok-4", family="xai")
+        reviewer_id = "ctx_review1"
+        review = submit_ok(dataclasses.replace(record, node_type="review", owned_files=()), ledger,
+                           self.fx.config_dir, reviewer_id)
+        self.assertEqual(review.status, "submitted", review)
+        worker = self.fx.root / f"push-work-workro_{TASK}"
+        digest, _, err = accept.compute_diff_sha256(worker, self.fx.base_sha, self.pushed)
+        self.assertIsNone(err)
+        test_remote_review.RemoteReviewTest._push_review_verdict(self.fx, worker, self.pushed, review, digest=digest)
+        verdict_commit = self.fx.git(worker, "rev-parse", "HEAD")
+
+        # A dead review worker with a published verdict is collected immediately.
+        replies = [MISSING["empty_result"][0], state("dead", reviewer_id)]
+        result, rows = self.collect_submitted(ledger, review, lambda now, n: replies[n - 1])
+        self.assertEqual((result.outcome, result.commit), ("pushed", verdict_commit))
+        self.assertEqual([row["type"] for row in rows], ["receipt", "worker_release"])
+        self.assertEqual(self.verbs, ["worker-show", "worker-show", "worker-release"])
+        self.assertEqual(self.sleeps, [POLL_S])
 
     def test_d_the_deadline_comes_first(self):
         for kind, (step, _, rc) in MISSING.items():
