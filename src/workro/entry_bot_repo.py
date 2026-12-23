@@ -30,7 +30,7 @@ def decide(repo):
     level = policy.classify_repo_policy(repo, merged)
     if not level.ok:
         return False, level.reason
-    return (True, None) if level.policy_level == "local_only" else (False, "bot_repo_level_not_enabled")
+    return (True, None) if level.policy_level in ("local_only", "normal") else (False, "bot_repo_level_not_enabled")
 
 
 def pr_links(repo, children):
@@ -82,16 +82,19 @@ def run(run_dir, journal, *, deps):
             info = pull_child(repo, child, deps)
         except entry.PhaseRefused as exc:
             return refuse(exc.reason)
-        if info.get("merged"):
+        merged = info.get("merged")
+        if not merged and info.get("state") != "open":
+            return refuse("pr_not_open")
+        if (info.get("head") or {}).get("sha") != head:
+            # Discard merges observed during this pass, keeping those already recorded.
+            merges = journal["merges"]
+            return refuse("head_moved")
+        if merged:
             commit = _normalize_git_sha(info.get("merge_commit_sha"))
             if not commit:
                 return refuse("missing_merge")
             merges[str(pr)] = fields["merge_commit"] = commit
             continue
-        if info.get("state") != "open":
-            return refuse("pr_not_open")
-        if (info.get("head") or {}).get("sha") != head:
-            return refuse("head_moved")
         try:
             verdicts = entry_ship._verdicts(child.get("engine_state_dir") or journal["state_dir"], repo, child)
         except (OSError, ValueError):
