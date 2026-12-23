@@ -1,6 +1,7 @@
 """A cloud writer that ended without a delivery gets another attempt in the same drive."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import runpy
 import shlex
 import subprocess
-from threading import Lock, current_thread, enumerate as live_threads
+from threading import Lock, Thread, current_thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -194,6 +195,14 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             return reply(1, dispatched=False, dispatch_outcome="refused", reason=script["refused"])
         route = self.events("route")[-1]
         placement, lane = route["placement"], route["lane"]
+        if lane == script.get("unlaunchable"):
+            reason = "remote_dispatch_exec_failed"
+            self.rows(dict(type="claim", status="write_ahead", state="write_ahead", placement=placement, lane=lane),
+                      dict(type="receipt", state="before_submit_point", status="submit_not_started",
+                           reason=f"before_submit_point:{reason}", placement=placement, lane=lane),
+                      dict(type="dispatch_failed", status="pre_submit_failure", reason=reason, lane=lane))
+            return reply(1, dispatched=False, submitted=False, status="before_submit_point", reason=reason,
+                         failure_class="pre_submit_failure")
         self.specs.append(Path(cmd[cmd.index("--spec-file") + 1]).read_text())
         suffix = "" if attempt == 1 else f"-attempt-{attempt}"
         self.submit = dict(type="submit", status="submitted", state="submitted", placement=placement, lane=lane, repo=self.REPO,
@@ -258,7 +267,14 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                     "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
                     "owned_files": ["note.txt"], "source": {"plan_sha256": self.PLAN_SHA, "approval": "fixture"}}
         err, self.held = io.StringIO(), None
-        with redirect_stderr(err), patch.object(slot_hold, "time", virtual):
+        slot_threads = []
+
+        def slot_thread(**kwargs):
+            thread = Thread(**kwargs)
+            slot_threads.append(thread)
+            return thread
+
+        with redirect_stderr(err), patch.object(slot_hold, "time", virtual), patch.object(slot_hold, "Thread", slot_thread):
             try:
                 return drive(NODE, handover, lambda attempt, placement: f"Fixture task.{self.revision[1]}\n")
             except SystemExit:
@@ -266,9 +282,8 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 return None
             finally:
                 # A resumed local collection takes its slot in a thread, which writes a slot file.
-                for thread in set(live_threads()) - {current_thread()}:
-                    thread.join(10)
-                    self.assertFalse(thread.is_alive())
+                for thread in slot_threads:
+                    thread.join()
                 self.stderr = err.getvalue()
                 # The end of a driver process, killed or not, frees the slots that it holds.
                 while owner._held:
@@ -313,6 +328,31 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.push()
         self.assertEqual(self.drive(stall(), DELIVERS), "claude_cloud", self.stderr)
         self.assertEqual(self.attempts(), [1, 2])
+
+    def test_closed_stall_with_a_push_stays_terminal_after_branch_deletion(self):
+        self.assertIsNone(self.drive(stall(during=lambda test: test.push(commit=True)), DELIVERS))
+        self.assert_stopped(1, STALL)
+        self.git("-C", str(self.bare), "update-ref", "-d", f"refs/heads/workro/{NODE}")
+        self.assertIsNone(self.drive())
+        self.assert_stopped(1, STALL)
+
+    def test_dispatch_after_interruption_replaces_the_branch_baseline(self):
+        self.push()
+        self.kill = ("dispatch", 1)
+        with self.assertRaises(Killed):
+            self.drive(stall(during=lambda test: test.push()), DELIVERS)
+        self.git("-C", str(self.bare), "update-ref", "-d", f"refs/heads/workro/{NODE}")
+        self.assertIsNone(self.drive())
+        self.assert_stopped(1, STALL)
+
+    def test_unreadable_baseline_supersedes_an_earlier_commit(self):
+        self.push()
+        self.kill = ("dispatch", 1)
+        with self.assertRaises(Killed):
+            self.drive(stall(during=lambda test: test.set_url(test.bare.as_uri())), DELIVERS)
+        self.set_url((self.root / "missing.git").as_uri())
+        self.assertIsNone(self.drive())
+        self.assert_stopped(1, STALL)
 
     def test_other_stalls_get_no_new_attempt(self):
         broken = lambda test: test.set_url((test.root / "missing.git").as_uri())
@@ -392,6 +432,11 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 self.assert_stopped(1, resumed)
                 self.assertNotIn("stop", [call[0] for call in self.calls])
                 self.assertEqual((self.shows, self.events("supervisor_message")), (0, []))
+
+    def test_drive_only_joins_its_own_slot_threads(self):
+        with patch.object(current_thread(), "join", side_effect=AssertionError("joined the test runner")):
+            with ThreadPoolExecutor(max_workers=1) as runner:
+                self.assertEqual(runner.submit(self.drive, cloud(), DELIVERS).result(), "claude_cloud")
 
     def test_local_question_can_be_answered_after_the_run_stopped(self):
         self.assertIsNone(self.drive(dict(LOCAL, waits=ALWAYS), DELIVERS))
@@ -535,6 +580,31 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 self.assertNotIn("stop", [call[0] for call in self.calls])
 
     # I: a kill at each point of the step.
+    def test_resume_reroutes_a_replacement_after_failure_before_launch(self):
+        second = dict(DELIVERS, unlaunchable="lane-2", lane_placements={"lane-2": "agy_cloud"})
+        for kill in (None, ("route", 3), ("dispatch", 3)):
+            with self.subTest(kill=kill):
+                self.tearDown()
+                self.setUp()
+                if kill:
+                    self.kill = kill
+                    with self.assertRaises(Killed):
+                        self.drive(cloud(), second)
+                    self.assertEqual(len(self.events("submit")), 1)
+                self.assertEqual(self.drive(cloud(), second), "claude_cloud", self.stderr)
+                self.assertEqual([(row["attempt"], row["lane"]) for row in self.events("submit")],
+                                 [(1, "lane-1"), (2, "lane-3")])
+                self.assertEqual([ev["attempt"] for ev in self.events("claim") if ev.get("status") != "write_ahead"], [1, 2])
+
+    def test_first_attempt_still_requires_retry_failed_after_pre_submit_failure(self):
+        self.kill = ("route", 2)
+        with self.assertRaises(Killed):
+            self.drive(dict(DELIVERS, unlaunchable="lane-1"))
+        self.assertIsNone(self.drive())
+        self.assertIn("failed before submit", self.stderr)
+        self.assertIn("--retry-failed", self.stderr)
+        self.assertEqual(self.events("submit"), [])
+
     def test_resume_of_last_round_after_release_before_no_delivery_marker(self):
         self.assertIsNotNone(self.drive(DELIVERS, DELIVERS, stall(), DELIVERS))
         self._reject(self.base)
