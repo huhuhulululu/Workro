@@ -1,0 +1,24 @@
+VERDICT: REJECT
+NONCE: c5d75821cdde6b06af87d06b
+SHA: e4b48723640f95e38fd7e9bd2a8c3ab210c1e7c6
+Task text vs original goal: identical, no departure.
+
+[BLOCK] src/workro/cli.py:2268 - the printed command breaks for goals that start with a dash
+Invariant: "runs in a shell as it is and passes the goal on unchanged, also with several lines, quotes, dollar signs, backticks, and a goal that starts with a dash."
+go_command puts the goal as a bare positional after "go". shlex.join protects it from the shell, not from argparse, which can still read it as an option.
+Reproducer (Python 3.13.18, GoEndToEndTests harness; start with: go --repo R --risk high -- GOAL, plan refused with "scope", then run next_command):
+- GOAL "-hide the banner on start": prints the go help and exits 0; no run starts.
+- GOAL "--risk=high is ignored by go": exit 2, argument --risk: invalid choice.
+- GOAL "-fix\nthe\nparser" (newlines, no space): exit 2, unrecognized arguments.
+"-fix the parser" works only because argparse treats an unknown dash argument containing a space as a positional.
+Fix: emit the options first, then "--", then the goal: go --repo R --risk K -- GOAL. The parser accepts this form for all three goals above.
+
+[BLOCK] src/workro/cli.py:2267 - carriage returns in the goal are changed
+Invariant: "passes the goal on unchanged, also with several lines".
+Path.read_text uses universal newlines, so CRLF and lone CR become LF.
+Reproducer: GOAL "first line\r\nsecond line". goal.md keeps the CRLF, but next_command contains "first line\nsecond line" and the new run stores a different goal.
+Fix: decode the raw bytes: path.read_bytes().decode("utf-8").
+
+[NOTE] tests/test_s1b_go.py:434 - the new test has "-not a flag" on an inner line only, so no test covers a goal that starts with a dash. It also re-runs through shlex.split and cli.main, not a shell. Add goals such as "-hide the banner" and a CRLF goal.
+
+Checks: all 36 tests of tests.test_s1b_go pass, run one test per process, 4 in parallel; the single-process Verify command was stopped before it finished, so it has no result here.
