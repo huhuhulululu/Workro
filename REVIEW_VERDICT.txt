@@ -1,0 +1,16 @@
+VERDICT: APPROVE
+NONCE: 933ab09d9ef38f246f4d3755
+SHA: d538fba1bd5fc62d8a58d436b09eb9c7ad515c25
+Task text against the original goal: no added, missing or changed requirement found. No blocking finding.
+
+Checks run: the four Verify commands pass (21, 78, 17 and 38 tests). tests.test_s9_ship_gaps and tests.test_s2_entry_ship pass. tests.test_s9_ship_fix has one failure (first note). Three extra probes with the present fakes gave the results named below. The full suite and a real hosted run were not exercised.
+
+NOTE tests/test_s9_ship_fix.py:214 - test_s5_unknown_or_changed_head_keeps_merging, case read_failed, fails: it expects merge_unverified for an open pull request at the same head in the phase merging. This is the old blocked end, the file is outside the allowed files, and the commit message names it, as the order asks. The CI will stay red until that expectation is changed.
+
+NOTE src/workro/ship.py:1120 - in the phase merging with an open pull request and a moved main, check_open is skipped in prepare and not made up for when the record is stale. Probe: signature withdrawn and main moved after the stop before the merge; a second gate and a second comment are sent before operate refuses with blind_not_success. There is no merge, so point 3 and case D hold, but the phase commented would refuse before sending the gate. Suggested: call check_open also on the stale path before the rebind is used.
+
+NOTE src/workro/ship.py:703 - gate_runs drops runs that started more than 300 seconds before the saved time, also when their name matches. Probe: a matching run listed with a start 400 seconds before the phase (a local clock that far ahead) is ignored and a second gate is sent; at 200 seconds it is taken. The margin is wider than the order asks and the effect is one surplus gate, not a wrong merge. Matching the name before the time filter would remove the case.
+
+NOTE src/workro/ship.py:979 - any unrecorded run in the window, even with a readable name for another base, keeps dispatch_unconfirmed on every later call (probe: also after a long time). Case C asks for no request here and the commit message states it, but a gate started from another state folder in that window still needs a person.
+
+NOTE src/workro/ship.py:1206 - the change from phase != "new" to run_id != hosted.dispatched_run appears to be equivalent on all present paths and is not needed. The diff is also larger than the stated size (519 added lines against about 330).
