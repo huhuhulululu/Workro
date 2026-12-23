@@ -1,0 +1,33 @@
+VERDICT: REJECT
+NONCE: 2a7f04714245f8c6ad0ac862
+SHA: da59e581c4631b4f58cd05f761cba732bee100fb
+Task text against goal: no departure found. The field name submit_time only makes the goal more precise (NOTE).
+Checks: tests.test_s9_host_occupancy passes (46 tests). Findings 1 to 5 were reproduced by calling occupancy() on temporary ledgers; the interleavings of finding 2 were forced with a patched _ledger_seats_locked.
+
+1. BLOCK src/workro/slots.py:1441, _engine_seats_for_host, the age_s assignment
+Invariant: "A row holds ... the time of the submit when it is known, the age in seconds".
+The age is computed only when _is_strict_int(submit_time) holds. The engine stamps events with float seconds (exec_local_support._resolve_now returns time.time() or float(now)), so a normal dispatched seat has no age.
+Reproducer: submit with timestamp 1700000000.5, now=1700000100. The row gives submit_time 1700000000 and age_s "unknown". The tests use only integer timestamps and do not see it.
+
+2. BLOCK src/workro/slots.py:1427 and :1432, _engine_seats_for_host, the second reads by _held_slot_metadata_locked and unsettled_submissions_locked
+Invariant: "engine_total is always the number of rows".
+engine_total comes from the first slot scan and the first ledger read; the rows come from a second probe and a second ledger read, once per host. The host lock stops new slots, but not the exit of a slot holder and not a ledger append.
+Reproducer A: one live slot, closed after _scan_slots_locked and before the second probe: engine_total 1, engine_seats [].
+Reproducer B: one ledger seat, stopped_and_released appended after _ledger_seats_locked: engine_total 1, engine_seats [].
+Count and rows must come from the same observation.
+
+3. BLOCK src/workro/slots.py:1357, _ledger_shows_worker_ended, the scan over all events
+Invariant: "Never suggest to release a live worker."
+The scan ignores the order of events and matches with observation=True, so for an entry without attempt and fence a receipt older than the current submit counts as its end.
+Reproducer: for one node without attempt/fence: submit, receipt completed exit 0, submit again. The second submit is open and counted, and next holds the release --verify-stopped command.
+
+4. BLOCK src/workro/slots.py:1359, _ledger_shows_worker_ended, only receipts are considered
+Invariant: "Only for an entry whose worker the ledger shows as ended, and whose seat is still counted, the field holds the command that settles it".
+A matching worker_release with status released is a confirmed end of the worker (_CONFIRMED_RELEASES), and without a failed receipt the seat stays counted. The function skips it.
+Reproducer: submit, then worker_release state/status released for the same attempt, fence and sample_ref. engine_total is 1 and next says that the worker may still be running.
+The test of the command uses state writer_unconfirmed with reason operator_stopped. The CLI writes operator_stopped with state failed, together with stopped_and_released, which settles the seat. So no test covers a ledger shape that the engine writes here.
+
+5. MAJOR src/workro/slots.py:1440, _engine_seats_for_host, submit_time = event.get("timestamp")
+Invariant: "the time of the submit when it is known".
+When an unknown_submitted row reopens the entry, the event is that row and not the submit.
+Reproducer: submit at T, receipt completed at T+5, release_failed at T+6, unknown_submitted at T+50, all with the same identity. The row gives submit_time T+50, although the submit at T is in the ledger; age_s is wrong by the same amount.
