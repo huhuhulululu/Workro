@@ -1,0 +1,20 @@
+VERDICT: REJECT
+NONCE: ade6d810cffce929ef4dc135
+SHA: 7618e94043802b550e65f172ff271bfd6be4c780
+
+BLOCK 1: src/workro/entry_ship.py:153 (check_deadline, called from _signature_check at 42 and 51, and at 208): a wave whose next PR is signed or merged is now stopped by the expired deadline of an earlier PR's wait.
+Invariant (goal): "Keep the change small: no refactoring, no change of behaviour outside this order." Also: "the phase waits within the limit that all its waits share". The limit bounds waits, and here nothing waits.
+Cause: deadline is set once for the phase and never cleared. After PR 1 merges, read_current for PR 2 raises _WaitExpired before it reads PR 2 at all. finish_wait then returns waiting / awaiting_signature although no signature is missing. The old guard applied only to a retry of the same PR (lock_wait_pr == pr).
+Reproducer (test helpers wave() and world(), limit 25 s, poll 10 s): PR 7 is awaiting_signature, then signed after one pause. ship for PR 7 succeeds and takes 20 s, so the clock is 30. PR 8 is signed the whole time.
+  Base 6921a31: done / ok, merged [7, 8], one deployment.
+  This head: waiting / awaiting_signature, merged [7], PR 8 not shipped, no deployment.
+  With PR 8 already merged when PR 7's ship returns: base gives done / ok and deploys; this head gives waiting / awaiting_signature and does not deploy.
+With the real values, one ship call may wait up to 3600 s for its gate, so a signature that arrives in the last hour of the 12 h limit can trigger this. The run ends half merged and undeployed although nothing is wrong, which is the kind of stop this order is meant to remove. No test covers it.
+Fix: apply the deadline only to a PR that has itself waited in this phase. Still read a later PR, and ship it if signed or continue if merged. Only a new wait must be refused after the limit. Add the reproducer as a test.
+
+NOTE 1: src/workro/entry_ship.py:207-208: with one PR, a signature read that starts before the limit and answers signed at or after it now ends as waiting with the previous reason (for example api_failed), although the last answer was signed. Base ships in that case. test_first_ship_waits_for_resume_if_the_signature_read_uses_the_deadline fixes the new result. Acceptance H ("at exactly the limit no further call is made") can support it, so this is not a separate blocker, but the reported reason is not the last answer.
+
+NOTE 2: a journal in phase dispatching without a matching run record refuses main_moved on every new call, so the phase now polls to the limit before it stops. The commit message names this case, as the order asks. No change needed here.
+
+Checked without a blocker: the task text and the original goal agree in conditions, limits and order. The three failed reads are pending and bounded. An empty reservation is deployed again and unreadable content is refused. main_moved is matched only with a nonzero return code and an exact last line. A PR merged with the bound head is not shipped again. The five main_moved places in ship.py match the commit message. Only the two allowed files changed.
+Tests: PYTHONPATH=src python3 -B -m unittest tests.test_s2_entry_ship: 40 tests, OK. The reproducer was run against base and head with a replaced clock. The full suite was not run.
