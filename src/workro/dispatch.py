@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
-from . import host_reservations
+from . import host_busy, host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
 from .slot_hold import DRIVER_SLOT_ENV, NONLOCAL_DISPATCH, Attempt, slot_key
@@ -435,7 +435,12 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
 # capacity was taken while the ledger lock was released) must not exclude the lane from a retry.
 # "lane_paused:vm_plane_breaker_open" is a VM plane breaker refusal made before any VM was acquired.
 # "pool_cap_reached" is a full host reservation pool, refused before submit; the driver waits for a slot.
-_NOT_LANE_FAILURE_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap", "lane_paused:vm_plane_breaker_open", "pool_cap_reached", "before_submit_point:pool_cap_reached"})
+_NOT_LANE_FAILURE_REASONS = frozenset({
+    "stale_fence_at_submit", "workro_inflight_cap", "lane_paused:vm_plane_breaker_open",
+    "pool_cap_reached", "before_submit_point:pool_cap_reached",
+    *host_busy.BACKPRESSURE_REASONS,
+    *(f"before_submit_point:{reason}" for reason in host_busy.BACKPRESSURE_REASONS),
+})
 
 
 def failed_lanes(events, node_id, attempt, *, fence=None):

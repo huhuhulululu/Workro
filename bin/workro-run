@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, accept_policy, automerge, cli, delivery, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
+from workro import accept, accept_policy, automerge, cli, delivery, dispatch, exec_local, host_busy, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 12 * 60
 def review_time_left():
@@ -91,8 +91,14 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     p = sh(cmd, env, cwd=cwd, timeout=timeout)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
+def _is_route_cmd(cmd: list[str]) -> bool:
+    if not cmd: return False
+    if cmd[0] == "route": return True
+    if len(cmd) > 3 and cmd[1] == "--state-dir": return cmd[3] == "route"
+    if len(cmd) > 2 and isinstance(cmd[1], str) and cmd[1].startswith("--state-dir="): return cmd[2] == "route"
+    return len(cmd) > 1 and os.path.basename(str(cmd[0])) == "workro" and cmd[1] == "route"
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None, invoke=None) -> dict:
-    deadline, started = time.monotonic() + capacity_wait, False
+    deadline, started, is_route = time.monotonic() + capacity_wait, False, _is_route_cmd(cmd)
     while True:
         if started and time.monotonic() >= deadline: break
         started, p = True, (invoke or sh)(cmd, env)
@@ -102,15 +108,16 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
             if reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{step}: {reason}")
             if reason == "report_artifact_empty": return doc
         if allow_reroute and p.returncode and (doc.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"): return doc
-        excluded = doc.get("excluded") or ()
+        excluded = doc.get("excluded") if isinstance(doc.get("excluded"), list) else ()
         ex = [i.get("reason") if isinstance(i, dict) else None for i in excluded]
         pool_cap = accept.is_pool_cap_backpressure(doc)
         neutral = reason == "no_legal_candidate" and p.returncode and rework_writer.capacity_exclusion_can_clear(excluded, cfg_dir)
         waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
-        if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
+        pause = 0.25 if waitable else (host_busy.pause_seconds(is_route, doc) if p.returncode else 0.0)
+        if not (p.returncode and capacity_wait and pause > 0 and time.monotonic() < deadline): break
         remaining = review_time_left()
         if wait_lock is not None: wait_lock.release()
-        try: time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
+        try: time.sleep(min(pause, max(0, deadline - time.monotonic()), remaining if remaining is not None else pause))
         finally:
             if wait_lock is not None: wait_lock.acquire()
         if ((allow_reroute and pool_cap) or (reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused")) and time.monotonic() < deadline: return doc
