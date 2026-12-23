@@ -1,10 +1,14 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import multiprocessing
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from workro import cli
 from workro.ledger import Ledger
 from workro.redclass import classify_failure
 from workro.scheduler import (
@@ -1516,6 +1520,293 @@ class SecuritySeatExclusionTests(unittest.TestCase):
                 (after_rework["excluded"], after_rework["live_sibling"], after_rework["sibling_last_resort"]),
                 (frozenset({"openai"}), False, False),
             )
+
+
+
+class EarlierWriterFamilyTests(unittest.TestCase):
+    """Review seats exclude every delivered writer attempt and give up as few earlier families as possible."""
+
+    MODELS = {"google": "gemini-3", "openai": "gpt-5.4", "anthropic": "claude-sonnet-4-6",
+              "xai": "grok-4", "cursor": "composer-1"}
+    SEATS = {"p": "blind_primary", "s": "blind_secondary", "sec": "security"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.reset("start")
+
+    def reset(self, name):
+        self.state = self.root / name / "state"
+        for path in (self.state, self.root / name / "cfg"):
+            path.mkdir(parents=True)
+        self.env = {"HOME": str(self.root / name), "WORKRO_CONFIG_DIR": str(self.root / name / "cfg")}
+        self.ledger = Ledger(str(self.state))
+        self.calls = []
+
+    def invoke(self, *args, target=""):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()), \
+                patch.dict(os.environ, {**self.env, "WORKRO_NEXT_NODE": target}):
+            code = cli.main(["--state-dir", str(self.state), *args])
+        return code, json.loads(out.getvalue().splitlines()[-1])
+
+    def plan(self, risk):
+        seats = self.SEATS if risk == "high" else {"p": None}
+        nodes = [{"id": "w", "type": "implement", "risk": risk, "owned_files": ["src/synth.py"],
+                  "source": {"plan_sha256": VALID_SHA, "approval": "appr-synth"}}]
+        nodes += [{"id": seat, "type": "review", "risk": risk, "hard_deps": ["w"], "review_of": "w",
+                   **({"review_role": role} if role else {})} for seat, role in seats.items()]
+        handover = self.state.parent / "handover.json"
+        handover.write_text(json.dumps({
+            "item_ref": "item-synth", "repo": "example/synth-repo", "acceptance": ["checks pass"],
+            "data_level": "normal", "risk_tier": risk, "handed_at": "2026-12-23T00:00:00Z",
+            "kind": "implement", "draft_split": nodes,
+        }))
+        self.assertEqual(self.invoke("intake-handover", str(handover))[0], 0)
+        self.assertEqual(self.invoke("plan", "item-synth")[0], 0)
+
+    def claim(self, node):
+        code, row = self.invoke("next", target=node)
+        self.assertEqual((code, row.get("node")), (0, node), row)
+        return {"node": node, "attempt": row["attempt"], "fence": row["fence"]}
+
+    def finish(self, bound, family, *, receipt=None, **submit):
+        """Append the submit of a claimed attempt and, unless receipt is False, its receipt."""
+        common = {**bound, "node_type": "implement" if bound["node"] == "w" else "review", "family": family,
+                  "model": self.MODELS[family], "sample_ref": f"ctx-{bound['node']}-{bound['fence']}"}
+        events = [{**common, "type": "submit", "status": "submitted", "state": "submitted", **submit}]
+        if receipt is not False:
+            events.append({**common, "type": "receipt", "status": "completed", "state": "completed",
+                           "exit_code": 0, "commit": "1" * 40, **(receipt or {})})
+        self.ledger.append_many([{k: v for k, v in ev.items() if v is not None} for ev in events])
+
+    def write(self, *families, risk="normal"):
+        """Plan the task and deliver one writer attempt per family; each but the last is sent to rework."""
+        self.plan(risk)
+        for idx, family in enumerate(families):
+            bound = self.claim("w")
+            self.finish(bound, family)
+            if idx < len(families) - 1:
+                self.ledger.append({**bound, "type": "reject", "reason": "review_rework"})
+
+    def route(self, seat, usable):
+        """Claim seat if needed and route it with a router that has one lane per usable family, best first."""
+        def router(node, config, snapshot, now, *, review_excluded_families=(), required_reviewer_families=None, **_):
+            self.calls.append((seat, frozenset(review_excluded_families)))
+            legal = [{"placement": "local", "lane_id": f"lane-{family}", "agent": "agy", "family": family,
+                      "model": self.MODELS[family], "effort": "high", "account": f"acct-{family}",
+                      "single_legal_candidate": False} for family in usable if family not in review_excluded_families]
+            if not legal or len(legal) < required_reviewer_families:
+                return {"reason": "two_reviewer_families_unavailable" if legal else "no_legal_candidate", "excluded": []}
+            pair = {"second_reviewer": legal[1]} if required_reviewer_families == 2 else {}
+            return {**legal[0], **pair, "excluded": []}
+
+        if not any(ev["type"] == "claim" and ev["node"] == seat for ev in self.ledger.read_events()):
+            self.claim(seat)
+        config = {"lanes": {"lanes": []}, "routing": {"ratings": []}, "repo_policy": {"repos": {"example/synth-repo": False}}}
+        with patch.object(cli, "load_config", return_value=config), patch.object(cli, "route_node", router), \
+                patch.object(cli.readings, "snapshot", return_value={"taken_at": "2026-12-23T00:00:00Z"}):
+            return self.invoke("route", seat)
+
+    def routes(self):
+        """Map each routed seat to its family and the earlier writer families its event gives up."""
+        return {ev["node"]: (ev["family"], ev.get("review_families")) for ev in self.ledger.read_events()
+                if ev["type"] == "route"}
+
+    def pool(self, *families):
+        return patch("workro.scheduler_graph.DEFAULT_CANDIDATE_FAMILIES", frozenset(families))
+
+    def return_review(self, seat):
+        event = [ev for ev in self.ledger.read_events() if ev["type"] == "route" and ev["node"] == seat][-1]
+        self.finish({key: event[key] for key in ("node", "attempt", "fence")}, event["family"])
+
+    def detail(self, seat="p"):
+        events = self.ledger.read_events()
+        return cli._scheduler_for(events, self.ledger).review_exclusion(seat, now=0)
+
+    def assert_latest_always_excluded(self, latest):
+        self.assertTrue(self.calls)
+        for seat, excluded in self.calls:
+            self.assertIn(latest, excluded, seat)
+
+    def test_a_normal_risk_second_round_excludes_both_writers(self):
+        self.write("google", "openai")
+        self.assertEqual(self.route("p", ["google", "openai", "xai"])[0], 0)
+        self.assertEqual(self.calls, [("p", {"google", "openai"})])
+        self.assertEqual(self.routes(), {"p": ("xai", None)})
+
+    def test_b_high_risk_seats_exclude_both_writers_and_each_other(self):
+        self.write("google", "openai", risk="high")
+        usable = ["google", "openai", "anthropic", "xai", "cursor"]
+        for seat in ("p", "s"):
+            self.assertEqual(self.route(seat, usable)[0], 0)
+        for seat in ("p", "s"):
+            self.return_review(seat)
+        self.assertEqual(self.route("sec", usable)[0], 0)
+        for _, excluded in self.calls:
+            self.assertLessEqual({"google", "openai"}, excluded)
+        self.assertEqual(self.routes(), {"p": ("anthropic", None), "s": ("xai", None), "sec": ("cursor", None)})
+
+    def test_c_attempts_without_a_delivered_commit_do_not_count(self):
+        cases = {
+            "no done receipt": {"receipt": False},
+            "no commit": {"receipt": {"commit": None}},
+            "failed": {"receipt": {"status": "failed", "state": "failed", "exit_code": 1}},
+            "rejected": {"receipt": {"status": "rejected", "state": "rejected", "exit_code": 1}},
+            "submit not completed": {"receipt": False, "status": "claimed", "state": "write_ahead"},
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                self.reset(name)
+                self.plan("normal")
+                bound = self.claim("w")
+                self.finish(bound, "google", **fields)
+                self.ledger.append({**bound, "type": "reject", "reason": "review_rework"})
+                self.finish(self.claim("w"), "openai")
+                self.assertEqual(self.detail()["excluded"], {"openai"})
+
+    def test_every_earlier_round_counts(self):
+        self.write("google", "xai", "google", "anthropic", "openai")
+        self.assertEqual(self.detail()["excluded"], {"google", "xai", "anthropic", "openai"})
+
+    def test_d_family_count_falls_back_to_an_earlier_writer(self):
+        self.write("google", "openai")
+        with self.pool("google", "openai"):
+            self.assertEqual(self.route("p", ["openai", "google"])[0], 0)
+        self.assertEqual(self.routes(), {"p": ("google", ["google"])})
+        self.assert_latest_always_excluded("openai")
+
+    def test_d_route_without_a_legal_lane_falls_back_to_an_earlier_writer(self):
+        self.write("google", "anthropic", "openai")
+        self.assertEqual(self.route("p", ["openai", "google"])[0], 0)
+        # One family is opened at a time, never both.
+        self.assertEqual([excluded for _, excluded in self.calls], [
+            {"google", "anthropic", "openai"}, {"google", "openai"}, {"anthropic", "openai"}])
+        self.assertEqual(self.routes(), {"p": ("google", ["google"])})
+        self.assert_latest_always_excluded("openai")
+
+    def test_e_one_free_family_fills_one_blind_seat(self):
+        usable = ["openai", "google", "anthropic", "xai"]
+        for name, pool in (("count", usable), ("route", [*usable, "cursor"])):
+            with self.subTest(name), self.pool(*pool):
+                self.reset(name)
+                self.write("google", "anthropic", "openai", risk="high")
+                detail = self.detail()
+                self.assertFalse(detail["blocked"])
+                self.assertIn("xai", detail["eligible"])
+                self.assertEqual(len(detail["eligible"]), 2)
+                for seat in ("p", "s"):
+                    self.assertEqual(self.route(seat, usable)[0], 0)
+                routes = self.routes()
+                self.assertEqual(routes["p"], ("xai", None))
+                self.assertIn(routes["s"], [("google", ["google"]), ("anthropic", ["anthropic"])])
+                self.assert_latest_always_excluded("openai")
+                plan = next(ev["review_plan"] for ev in self.ledger.read_events()
+                            if ev["type"] == "route" and ev["node"] == "p")
+                self.assertIn(json.loads(plan)["second_reviewer"]["family"], ("google", "anthropic"))
+                self.assertFalse(any({"google", "anthropic"}.isdisjoint(excluded) for _, excluded in self.calls))
+
+    def test_f_free_family_without_a_lane_is_replaced_by_the_earlier_writer(self):
+        self.write("google", "openai", risk="high")
+        with self.pool("google", "openai", "anthropic", "xai"):
+            for seat in ("p", "s"):
+                self.assertEqual(self.route(seat, ["openai", "google", "xai"])[0], 0)
+        self.assertEqual(self.routes(), {"p": ("xai", None), "s": ("google", ["google"])})
+        self.assertIn(("s", {"openai", "xai", "google"}), self.calls)
+        self.assertEqual(self.calls[-1], ("s", {"openai", "xai"}))
+        self.assert_latest_always_excluded("openai")
+
+    def test_high_risk_without_a_free_family_names_only_the_family_each_seat_took(self):
+        self.write("google", "anthropic", "openai", risk="high")
+        for seat in ("p", "s"):
+            self.assertEqual(self.route(seat, ["google", "anthropic"])[0], 0)
+        self.assertEqual(self.routes(), {"p": ("google", ["google"]), "s": ("anthropic", ["anthropic"])})
+        self.assert_latest_always_excluded("openai")
+
+    def test_fallback_after_a_failed_lane_and_not_after_backpressure(self):
+        self.write("google", "openai")
+        bound = self.claim("p")
+        self.finish(bound, "xai", receipt=False, placement="local", lane="lane-xai")
+        self.ledger.append({**bound, "type": "release", "status": "attempt_failed"})
+        self.claim("p")
+        answers = {frozenset({"google", "openai"}): "all_lanes_failed", frozenset({"openai"}): "backpressure"}
+        for first, calls in (("all_lanes_failed", 2), ("backpressure", 1)):
+            with self.subTest(first), patch.object(
+                cli.workro_dispatch, "route_after_dispatch_failures",
+                side_effect=lambda *_, review_excluded_families, **__: {
+                    "reason": first if "google" in review_excluded_families else answers[review_excluded_families]},
+            ) as routed:
+                code, row = self.route("p", [])
+                self.assertEqual((code, row["reason"], routed.call_count), (1, "backpressure", calls))
+        self.assertEqual(self.routes(), {})
+
+    def test_h_shortage_of_today_stops_with_the_reason_of_today(self):
+        for risk, pool, reason in (("normal", ["openai"], "no_eligible_reviewer_family"),
+                                   ("high", ["openai", "google"], "two_reviewer_families_unavailable")):
+            with self.subTest(risk):
+                self.reset(risk)
+                self.write("google", "openai", risk=risk)
+                self.claim("p")
+                with self.pool(*pool):
+                    code, row = self.route("p", pool)
+                self.assertEqual((code, row["reason"], self.calls), (1, reason, []))
+                self.assertEqual(self.routes(), {})
+        for risk, usable, reason in (("normal", ["openai"], "no_legal_candidate"),
+                                     ("high", ["openai", "google"], "two_reviewer_families_unavailable")):
+            with self.subTest(risk, usable=usable):
+                self.reset(f"route-{risk}")
+                self.write("google", "openai", risk=risk)
+                code, row = self.route("p", usable)
+                self.assertEqual((code, row["reason"], self.calls[-1]), (1, reason, ("p", {"openai"})))
+                self.assertEqual(self.routes(), {})
+
+    def test_i_contradictory_earlier_identity_blocks_without_fallback(self):
+        for name, fields in (("submit", {"model": "gpt-5.4"}),
+                             ("receipt", {"receipt": {"family": "xai", "model": "grok-4"}})):
+            with self.subTest(name):
+                self.reset(name)
+                self.plan("normal")
+                bound = self.claim("w")
+                self.finish(bound, "google", **fields)
+                self.ledger.append({**bound, "type": "reject", "reason": "review_rework"})
+                self.finish(self.claim("w"), "openai")
+                scheduler = cli._scheduler_for(self.ledger.read_events(), self.ledger)
+                self.assertEqual(scheduler.blocked_reviews(now=0), {"p": "contradictory_writer_family"})
+                self.ledger.append({"type": "claim", "node": "p", "node_type": "review", "attempt": 1, "fence": 9,
+                                    "status": "claimed", "lease_until": 9e9, "timestamp": 1.0})
+                code, row = self.route("p", ["xai", "anthropic"])
+                self.assertEqual((code, row["reason"], self.calls), (1, "contradictory_writer_family", []))
+                self.assertEqual(self.routes(), {})
+
+    def test_j_one_writer_family_keeps_the_route_event_of_today(self):
+        for name, writers in (("one attempt", ["openai"]), ("same family twice", ["openai", "openai"])):
+            with self.subTest(name):
+                self.reset(name)
+                self.write(*writers)
+                self.assertEqual(self.route("p", ["openai", "xai"])[0], 0)
+                self.assertEqual(self.calls, [("p", {"openai"})])
+                event = next(ev for ev in self.ledger.read_events() if ev["type"] == "route")
+                self.assertEqual(set(event), {
+                    "type", "node", "timestamp", "placement", "agent", "single_legal_candidate", "model", "effort",
+                    "account", "family", "reason", "lane", "fence", "attempt", "excluded"})
+
+    def test_k_ledger_from_before_this_change_replays_without_an_append(self):
+        self.write("google", "openai", risk="high")
+        bound = self.claim("p")
+        # The old rule sent this seat to the earlier writer family and recorded nothing about it.
+        self.ledger.append({**bound, "type": "route", "family": "google", "model": "gemini-3", "reason": "routed"})
+        before = Path(self.ledger.path).read_bytes()
+        scheduler = cli._scheduler_for(self.ledger.read_events(), self.ledger)
+        self.assertEqual({node["id"] for node in scheduler.ready(now=0)}, {"s", "sec"})
+        self.assertEqual(scheduler.blocked_reviews(now=0), {})
+        self.assertEqual(scheduler.review_exclusion("s", now=0)["excluded"], {"google", "openai"})
+        self.assertEqual(Path(self.ledger.path).read_bytes(), before)
+
+    def test_callers_without_events_keep_the_latest_writer_only(self):
+        self.write("google", "openai")
+        nodes = cli._scheduler_for(self.ledger.read_events(), self.ledger).nodes
+        self.assertEqual(resolve_review_exclusion(nodes["p"], nodes)["excluded"], {"openai"})
 
 
 if __name__ == "__main__":

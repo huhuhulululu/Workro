@@ -40,7 +40,7 @@ from .policy import ConfigFileError, _stricter_data_level, read_optional_config_
 from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
 from .types import VALID_FAMILIES
-from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage
+from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage, review_exclusion_order
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
 
 _TEXT_LIST = {"type": "list", "item": TEXT}
@@ -292,6 +292,12 @@ def _pre_submit_failures_keep_lane():
         yield
     finally:
         workro_dispatch.failed_lanes = saved
+
+
+# Refusals that an excluded earlier writer family can cause. all_lanes_failed renames the others after a failed dispatch.
+_REVIEW_FALLBACK_REASONS = frozenset({
+    "no_eligible_reviewer_family", "two_reviewer_families_unavailable", "no_legal_candidate", "all_lanes_failed",
+})
 
 
 def _same_route_event(previous, event):
@@ -2693,7 +2699,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     err_code = _family_error_code(events, writer_node_id)
                     if err_code: return _route_excluded(err_code)
                     if _writer_binding_mismatched(events, writer_node_id, binding.get("family")): return _route_excluded("writer_family_mismatch")
-                review_excluded_families = frozenset()
+                review_exclusions = [frozenset()]
+                earlier_writer_families = frozenset()
                 required_reviewer_families = None
                 allow_single_seat_last_resort = False
                 review_excluded_accounts = frozenset()
@@ -2702,7 +2709,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     if detail["blocked"]:
                         blocked = detail["reason"]
                         return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
-                    review_excluded_families = detail["excluded"]
+                    review_exclusions = review_exclusion_order(detail)
+                    earlier_writer_families = detail.get("earlier_writer_families", frozenset())
                     required_reviewer_families = detail["required_reviewer_families"]
                     allow_single_seat_last_resort = bool(detail.get("live_sibling") and not detail.get("sibling_last_resort"))
                     review_excluded_accounts = detail.get("sibling_accounts") or frozenset()
@@ -2798,11 +2806,30 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         allow_single_seat_last_resort=True,
                         review_excluded_accounts=review_excluded_accounts,
                     )
-                with _pre_submit_failures_keep_lane():
-                    result = workro_dispatch.route_after_dispatch_failures(
-                        router_fn, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
-                        node_id=args.node_id, review_excluded_families=review_excluded_families, required_reviewer_families=required_reviewer_families, **route_extra,
+
+                def route_with(excluded_families, required):
+                    # A call can append a cap wait, and the next call matches its events against the ledger.
+                    return workro_dispatch.route_after_dispatch_failures(
+                        router_fn, route_input, config, snapshot, now, events=ledger.read_events() if earlier_writer_families else events,
+                        fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
+                        review_excluded_families=excluded_families, required_reviewer_families=required, **route_extra,
                     )
+
+                with _pre_submit_failures_keep_lane():
+                    for review_excluded_families in review_exclusions:
+                        result = route_with(review_excluded_families, required_reviewer_families)
+                        given_up = earlier_writer_families - review_excluded_families
+                        if result.get("placement") or (not given_up and result.get("reason") not in _REVIEW_FALLBACK_REASONS):
+                            break
+                    if result.get("placement") and required_reviewer_families == 2 and result.get("family") in given_up:
+                        # The pair is legal. This seat takes the family free of all writers, if one is, and the sibling the other.
+                        free_seat = route_with(review_excluded_families | given_up, 1)
+                        if free_seat.get("placement"):
+                            if free_seat.get("account") != result.get("account"):
+                                free_seat = {**free_seat, "second_reviewer": {
+                                    key: value for key, value in result.items() if key not in ("second_reviewer", "excluded", "readings_at")
+                                }}
+                            result = free_seat
                 if not result.get("placement"):
                     excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                     # Receipts of attempts that failed strictly before the submit point never burn the lane.
@@ -2837,6 +2864,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 review_plan = _review_plan_from_route_result(result)
                 if review_plan is not None: event["review_plan"] = review_plan
                 if isinstance(result.get("excluded"), list): event["excluded"] = result["excluded"]
+                if node.get("type") == "review" and result["family"] in earlier_writer_families:
+                    event["review_families"] = [result["family"]]
                 if args.exclude_writer_family:
                     event.update(rework_writer.peer_route_fields(events, args.node_id, result, args.exclude_writer_family))
                 # A cap-wait poll that reaches the same decision must not append another identical route event.
