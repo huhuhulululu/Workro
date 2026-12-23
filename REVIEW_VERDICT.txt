@@ -1,0 +1,26 @@
+VERDICT: REJECT
+NONCE: 597bdd98b2a8d25d83067c2c
+SHA: 6bd0fab07af90410abe48c44e40b6261bf5659e5
+Task text versus original goal: identical in substance; no departure found.
+
+BLOCK 1 - src/workro/cli.py:2120 (_observe_peer_registry, reached from peer_state_dirs): a run whose registry is healthy and which waits for nobody is ended with awaiting_files, without a single reading.
+Invariant (goal): "no change of behaviour outside this order"; the deadline bounds the retries after a failed reading ("reads again, until the deadline of the wait"). Title: one failed reading must not end a run; here zero failed readings end it.
+Cause: _peer_wait_deadline_at is set at the first announcement (handoff) and never pauses or renews, so split, drive and ship time all consume it. The loop condition "self.wait_deadline > 0 or (announcing and first)" gives an announcement one attempt after expiry but gives a list reading none. It then raises PhaseRefused("awaiting_files").
+Reproducer (entry.start with the _GoDeps harness of the new test file, fake clock, 12 h deadline, no peers, lock always free): tasks alpha, and beta depending on alpha; ship of wave 1 advances the clock 12.5 h.
+  base 50e3c20: drive wave 1, ship 1, drive wave 2, ship 2 -> ship done.
+  head 6bd0fab: drive wave 1, ship 1 -> drive refused awaiting_files; no pause, no stderr line, no lock attempt, wave 2 never driven.
+With ship time 1 h both versions finish. This is reachable: entry_ship waits up to 12 h for a signature inside the same process, and an earlier file wait plus a drive also uses the budget.
+Suggested fix: always make the first reading of a series and return it when it succeeds; apply the shared deadline only once a reading has failed. Add a two-wave test with the clock past the deadline and a free lock.
+
+BLOCK 2 - src/workro/cli.py:2122: after the same deadline has passed, an announcement gets lock timeout min(5, 0) = 0, so one momentary contention ends the run in any later phase, including ship.
+Invariant (goal): a failure to get the lock is a missing observation; today that attempt has 5 seconds.
+Reproducer: announce, advance the clock 13 h, announce again with the lock busy once: the lock is asked with timeout 0.0 and the run is refused with awaiting_files. At base the attempt waits up to 5 s for the holder to release.
+Suggested fix: keep the default lock timeout for the first attempt of a series.
+
+NOTE - the new tests cover expiry only inside one continuous wait, never a later wave or phase, so neither block is caught.
+NOTE - size: about 490 added lines against "about 130 lines including tests".
+NOTE - commit 956af20 has Cursor-Task and Co-authored-by trailers, which the order excludes.
+
+Checks run at 6bd0fab:
+- tests.test_go_peer_list_retry: 8 passed. tests.test_s1b_wait: 22 passed.
+- tests.test_s1b_go with tests.test_s1b_bot_repo: exceeded 200 s as one command. Run one test per process: 47 of 48 passed. GoDeployCheckoutTests.test_base_sha_not_called_when_deploy_is_not_ok did not finish in 100 s; it also hangs at base in deploy_hosts.py:145, so it is not attributed to this change.
