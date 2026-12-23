@@ -793,17 +793,26 @@ def _validate_draft_split_reviews(nodes):
 
 def _writer_submission_pending(events, state_dir, writer_node_id, writer_node):
     """True while a write-ahead or an in-flight claim leaves the writer's submission unresolved."""
-    latest = next((ev for ev in reversed(events) if ev.get("node") == writer_node_id), {})
-    identity = {key: (writer_node or {}).get(key) or latest.get(key) for key in ("graph", "feature")}
+    if not isinstance(writer_node_id, str) or not writer_node_id.strip():
+        return True
+    if workro_dispatch.unresolved_write_ahead(events, writer_node_id):
+        return True
+    writer_events = [ev for ev in events if ev.get("node") == writer_node_id]
+    identity = {}
+    for key in ("graph", "feature"):
+        val = (writer_node or {}).get(key)
+        if not (isinstance(val, str) and val.strip()):
+            val = next((ev[key] for ev in reversed(writer_events) if isinstance(ev.get(key), str) and ev[key].strip()), None)
+        identity[key] = val.strip() if isinstance(val, str) else None
     task_id = workro_dispatch.node_task_id({**identity, "id": writer_node_id})
-    return workro_dispatch.unresolved_write_ahead(events, writer_node_id) or cursor_cloud.has_inflight_claim(state_dir, task_id, writer_node_id)
+    return cursor_cloud.has_inflight_claim(state_dir, task_id, writer_node_id)
 
 
 def _receipt_precedes_submit(receipt, submits):
     """True for a receipt written before the submit point, given the writer's earlier standing submits."""
     # is_before_submit_receipt also matches collect timeouts after a real submit, so it cannot decide this.
     return receipt.get("state") == "before_submit_point" or not any(
-        submit.get("attempt") == receipt.get("attempt")
+        (receipt.get("attempt") is None or submit.get("attempt") == receipt["attempt"])
         and (receipt.get("fence") is None or submit.get("fence") == receipt["fence"])
         for submit in submits
     )

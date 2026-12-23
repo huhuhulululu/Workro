@@ -1596,6 +1596,14 @@ class CliTests(unittest.TestCase):
                 self.assertTrue(cli._writer_binding_mismatched(events, "writer-1", "openai", True))
         unsent = {**self.WRITER, "type": "submit", "status": "failed", "family": "google"}
         self.assertTrue(cli._writer_binding_mismatched([unsent, *self.COMPLETED_RUN], "writer-1", "openai", False))
+        # A receipt without attempt written after a standing submit still counts (wildcard attempt).
+        no_att = {k: v for k, v in refused.items() if k != "attempt"}
+        standing = {**self.WRITER, "type": "submit", "fence": 1, "status": "submitted", "family": "openai"}
+        self.assertTrue(cli._writer_binding_mismatched([standing, no_att, *self.COMPLETED_RUN], "writer-1", "openai", False))
+        self.assertTrue(cli._writer_binding_mismatched([standing, {**no_att, "fence": 1}, *self.COMPLETED_RUN], "writer-1", "openai", False))
+        self.assertFalse(cli._writer_binding_mismatched([standing, {**no_att, "fence": 2}, *self.COMPLETED_RUN], "writer-1", "openai", False))
+        self.assertFalse(cli._writer_binding_mismatched([no_att, *self.COMPLETED_RUN], "writer-1", "openai", False))
+        self.assertTrue(cli._writer_binding_mismatched([no_att, *self.COMPLETED_RUN], "writer-1", "openai", True))
 
     def test_review_route_refuses_second_family_after_collect_timeout(self):
         cloud = {**self.WRITER, "fence": 1, "placement": "cursor_cloud", "lane": "cursor-cloud", "family": "google", "sample_ref": "synthetic-run"}
@@ -1615,9 +1623,10 @@ class CliTests(unittest.TestCase):
         self._assert_review_family_mismatch()
 
     def test_review_route_refuses_while_cloud_writer_claim_is_in_flight(self):
+        root = Path(os.path.realpath(self.tmp.name))
         for name, identity, task_id in (("node", {}, "writer-1"), ("feature", {"feature": "feature-1"}, "feature-1"),
                                         ("graph", {"graph": "graph-1", "feature": "feature-1"}, "graph-1")):
-            with self.subTest(task_id=name), patch.object(self, "state", os.path.join(self.tmp.name, f"state-{name}")):
+            with self.subTest(task_id=name), patch.object(self, "state", str(root / f"state-{name}")):
                 cloud = {"placement": "cursor_cloud", "lane": "cursor-cloud"}
                 self._claim_review_after(*({**event, **identity} for event in (
                     {**self.REFUSED_ROUTE, **cloud}, {**self.REFUSED_RECEIPT, **cloud}, *self.COMPLETED_RUN)))
@@ -1627,6 +1636,40 @@ class CliTests(unittest.TestCase):
                 self._assert_review_family_mismatch()
                 claim.unlink()
                 self._assert_review_routed()
+
+    def test_review_route_refuses_in_flight_cloud_claim_after_gateway_usage(self):
+        root = Path(os.path.realpath(self.tmp.name))
+        usage = {
+            **self.WRITER, "type": "gateway_usage", "fence": 1, "timestamp": 7,
+            "lane": "codex-local", "model": "gpt-5.4", "status": "ok",
+            "gateway_wide_scope": "gateway_wide_model_window_not_seat_proof",
+            "gateway_wide_window": {"start": 5.0, "end": 6.0},
+            "gateway_wide_counts": {"own": {"gpt-5.4": {"200": 1}}},
+        }
+        for name, identity, task_id in (
+            ("node", {}, "writer-1"),
+            ("feature", {"feature": "feature-1"}, "feature-1"),
+            ("graph", {"graph": "graph-1", "feature": "feature-1"}, "graph-1"),
+        ):
+            with self.subTest(task_id=name), patch.object(self, "state", str(root / f"state-gw-{name}")):
+                cloud = {"placement": "cursor_cloud", "lane": "cursor-cloud"}
+                self._claim_review_after(
+                    *({**event, **identity} for event in (
+                        {**self.REFUSED_ROUTE, **cloud}, {**self.REFUSED_RECEIPT, **cloud}, *self.COMPLETED_RUN)),
+                    usage,
+                )
+                claim = Path(self.state, "cursor_claims", task_id, "writer-1", "in-flight.json")
+                claim.parent.mkdir(parents=True)
+                claim.write_text("{}", encoding="utf-8")
+                self._assert_review_family_mismatch()
+                claim.unlink()
+                self._assert_review_routed()
+
+    def test_review_route_refuses_second_family_receipt_without_attempt_after_submit(self):
+        no_att_receipt = {k: v for k, v in self.REFUSED_RECEIPT.items() if k != "attempt"}
+        no_att_receipt["state"] = "retryable_failed"
+        self._claim_review_after(*self.COMPLETED_RUN, no_att_receipt)
+        self._assert_review_family_mismatch()
 
     def test_review_route_refuses_while_write_ahead_is_pending(self):
         write_ahead = {**self.WRITER, "type": "claim", "fence": 1, "placement": "agy-local", "state": "write_ahead", "status": "write_ahead"}

@@ -367,6 +367,15 @@ class LaneNamedLocalWriterStopTests(unittest.TestCase):
         self.assertFalse(self._unconfirmed("cursor_cloud", {}, attempt_failed, **remote))
         self.assertTrue(self._unconfirmed("cursor_cloud", {}, attempt_failed, state="writer_unconfirmed", **remote))
 
+    def test_remote_writer_without_lane_still_needs_attempt_release(self):
+        attempt_failed = {"type": "release", "status": "attempt_failed"}
+        for placement in ("cursor_cloud", "claude_cloud", "agy_cloud", "vm", "vm_pro", "vm_free", "remote-a"):
+            with self.subTest(placement=placement):
+                self.assertTrue(self._unconfirmed(placement, {}))
+                self.assertTrue(self._unconfirmed(placement, {}, state="writer_unconfirmed"))
+                self.assertFalse(self._unconfirmed(placement, {}, attempt_failed))
+                self.assertTrue(self._unconfirmed(placement, {}, attempt_failed, state="writer_unconfirmed"))
+
     def test_local_placement_names_keep_their_result(self):
         for placement in ("local", "local_orca_worker"):
             with self.subTest(placement=placement):

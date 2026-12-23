@@ -37,6 +37,9 @@ _HOST_ACCEPT_STAGE_NAMES = frozenset(
 )
 _MACOS_HOST_CONSTRAINTS = frozenset({"host:macos", "host:mac", "macos_host"})
 _LOCAL_WRITER_PLACEMENTS = (None, "local", "local_orca_worker")
+_KNOWN_REMOTE_WRITER_PLACEMENTS = frozenset({
+    "remote-a", "remote_a", "vm", "vm_pro", "vm_free", "agy_cloud", "cursor_cloud", "claude_cloud",
+})
 _LOCAL_PLACEMENT_CONSTRAINTS = frozenset({"any", "local_only", "local", "host:local"})
 _NON_NORMAL_DATA_LEVELS = frozenset({"phi", "local_only"})
 _ATTEMPT_RELEASE_STATUSES = ("attempt_failed", "operator_override")
@@ -213,9 +216,14 @@ def is_confirmed_released_failed_writer(event, submit, following_events):
 
 def _is_lane_named_local_submit(submit):
     """True for a local submit that recorded its lane name, not a local placement name, in placement."""
+    placement = submit.get("placement")
+    if (not isinstance(placement, str) or not placement.strip()
+            or placement in _LOCAL_WRITER_PLACEMENTS
+            or placement.strip().lower() in _KNOWN_REMOTE_WRITER_PLACEMENTS):
+        return False
     from .dispatch import placement_of  # dispatch imports this module through scheduler
 
-    return submit.get("placement") not in _LOCAL_WRITER_PLACEMENTS and placement_of({}, submit) == "local"
+    return placement_of({}, submit) == "local"
 
 def is_unconfirmed_writer_receipt(event, submit, *, following_events=()):
     if following_events and (
