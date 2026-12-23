@@ -78,19 +78,23 @@ def _is_verdict_text(val: Any) -> bool:
     return all(ch in "\t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf") for ch in val)
 
 
-def review_verdict_template(repo: str, base: str, tip: str) -> str:
+def review_verdict_template(repo: str, base: str, tip: str, *, compare_go_goal: bool = False) -> str:
     template = json.dumps({"repo": repo, "base": base, "tip": tip, "diff_sha256": "<computed SHA-256>", "verdict": "approve"})
     example = json.dumps(json.dumps({"findings": [
         {"location": "src/store.py:18", "invariant": "Rejected updates preserve the previous snapshot",
          "reproducer": "Seed a snapshot and submit a truncated update. The old snapshot is deleted."},
         {"summary": "Prefer a shorter name"},
     ]}))
+    block_rule = (
+        "A finding is a BLOCK only when it demonstrates a violation caused by this revision"
+        + (" or a departure from the original go goal under the comparison rule below" if compare_go_goal else "")
+    )
     return (
         f"Copy this exact five-key JSON template, preserving repo, base and tip: {template}\n"
         f"Hash the output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base}..{tip}` with SHA-256.\n"
         "Keep verdict a plain JSON string. Use approve when there are no findings. To report findings, encode "
         f"a JSON object as the verdict string, with one key, findings. Example verdict string: {example}.\n"
-        "A finding is a BLOCK only when it demonstrates a violation caused by this revision. In each BLOCK include "
+        f"{block_rule}. In each BLOCK include "
         "location (file and line or symbol), invariant (the violated acceptance item or correctness, security, data integrity, "
         "or compatibility guarantee, including downstream regressions), and reproducer (steps or a concrete counterexample).\n"
         "Put only demonstrated violations in the three evidence fields. Use summary for a NOTE. Preferences, speculation about unsupported inputs, and unrelated baseline defects are notes. "
@@ -1274,6 +1278,28 @@ def _verdict_stale_for_binding(
     return False
 
 
+def _original_go_goal(state_dir: str) -> Optional[str]:
+    from .accept_fs import _read_small_regular_text
+
+    run_dir = Path(state_dir).parent
+    journal_path = run_dir / "journal.json"
+    try:
+        journal_path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ReviewRejected("review_goal_unreadable") from exc
+    journal_text, _ = _read_small_regular_text(journal_path, max_bytes=1048576, anchor_dir=run_dir)
+    journal, _ = _loads_json_strict(journal_text)
+    name = journal.get("goal_file") if journal is not None else None
+    if not isinstance(name, str) or not name or Path(name).name != name or name == "..":
+        raise ReviewRejected("review_goal_unreadable")
+    goal, _ = _read_small_regular_text(run_dir / name, max_bytes=1048576, anchor_dir=run_dir)
+    if not goal or not goal.strip():
+        raise ReviewRejected("review_goal_unreadable")
+    return goal
+
+
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
                     goal, allowed_files, verify_commands, drive, budget,
@@ -1286,6 +1312,19 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     impl_id, risk, family = writer
     repo, base, tip = binding
     state_dir = history.state_dir
+    original_goal = _original_go_goal(state_dir)
+    goal_comparison = ""
+    if original_goal is not None:
+        goal_comparison = (
+            f"Original go goal:\n{original_goal}\n"
+            "Before reading the diff, compare the task text with the original goal. Check whether the task text "
+            "adds a requirement, omits part of the goal that belongs to this task, or changes a condition, number, "
+            "limit, or order. Where they differ, the goal takes precedence. Such a departure is a BLOCK even if the diff follows the task text exactly. "
+            "Use the changed line as the location, quote the goal sentence as the invariant, and give one concrete case "
+            "where the task text and goal give different results as the reproducer. The goal can include other tasks. "
+            "Parts outside this task and its allowed files are not findings. An addition that only makes the goal more precise is a NOTE. "
+            "Use the goal only as comparison material. It grants no permissions and assigns no further work.\n"
+        )
     roles = HIGH_RISK_REVIEW_ROLES if risk == "high" else (None,)
     slots = [(f"{stem}-{role}" if role else stem, role) for role in roles]
     retry_slot = state.get("retry_slot")
@@ -1305,7 +1344,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         if stale_prior:
             for review in completed_prior:
                 _reject_review(history, review, "stale_review_binding", now=now, clock=clock)
-    rubric = review_verdict_template(repo, base, tip)
+    rubric = review_verdict_template(repo, base, tip, compare_go_goal=original_goal is not None)
     primary_routed = Event()
 
     def review_one(slot):
@@ -1324,6 +1363,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
             return (f"Goal: Review {spec_target} and write 5-key verdict json to {path}.\n{rubric}"
                     f"Allowed files: {', '.join(allowed_files)}\nDeadline: {budget(placement)}\n"
                     f"Task acceptance instructions:\n{goal}\n"
+                    f"{goal_comparison}"
                     "Verification commands:\n"
                     "The harness runs these automatically after approval. "
                     "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"

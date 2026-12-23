@@ -412,21 +412,21 @@ class TestReviewPromptSpec(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         return Path(os.path.realpath(temp_dir.name))
 
-    def test_review_prompt_discourages_full_rerun_while_listing_commands_and_preserving_headers(self):
+    def capture_review_prompts(self, sd, task, *, risk="normal", stem="rev-prompt", drive_override=None):
         from workro import exec_local, ledger
 
-        root = self.temp_root()
-        sd = root / "state"
         sd.mkdir()
-        writer_wt = root / "writer-wt"
+        writer_wt = sd / "writer-wt"
         writer_wt.mkdir()
         history = ledger.Ledger(str(sd))
         state_path = sd / "review-state.json"
         captured = {}
 
-        def drive(review, _handover, spec, _on_routed):
-            captured["remote"] = spec(1, "remote")
-            captured["local"] = spec(1, "local")
+        def drive(review, _handover, spec, on_routed):
+            if on_routed:
+                on_routed()
+            for placement in ("remote", "local"):
+                captured[review, placement] = spec(1, placement)
             verdict_abs = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
             verdict_abs.parent.mkdir(parents=True, exist_ok=True)
             verdict_abs.write_text(json.dumps(verdict("approve")), encoding="utf-8")
@@ -462,21 +462,28 @@ class TestReviewPromptSpec(unittest.TestCase):
             history,
             state_path,
             {},
-            "rev-prompt",
+            stem,
             BINDING,
             "branch workro/u-fixture",
-            writer=("impl-1", "normal", "openai"),
+            writer=("impl-1", risk, "openai"),
             writer_worktree=str(writer_wt),
             handed_at="2026-12-14T10:00:00Z",
             data_level="normal",
-            goal="Verify synthetic acceptance instructions.",
+            goal=task,
             allowed_files=["src/workro/accept_policy.py", "tests/test_accept_policy.py"],
             verify_commands=verify_cmds,
-            drive=drive,
+            drive=drive if drive_override is None else drive_override,
             budget=lambda pl: "300s" if pl == "remote" else "180s",
         )
-        self.assertEqual(len(passed), 1)
+        self.assertEqual(len(passed), 3 if risk == "high" else 1)
         self.assertEqual(rejected, [])
+        return captured, writer_wt, verify_cmds
+
+    def test_review_prompt_discourages_full_rerun_while_listing_commands_and_preserving_headers(self):
+        from workro import exec_local
+
+        sd = self.temp_root() / "state"
+        captured, writer_wt, verify_cmds = self.capture_review_prompts(sd, "Verify synthetic acceptance instructions.")
 
         expected_rubric = accept.review_verdict_template(*BINDING)
         expected_verdict_path = exec_local.verdict_path_for(str(sd), "rev-prompt", "rev-prompt", 1)
@@ -495,7 +502,7 @@ class TestReviewPromptSpec(unittest.TestCase):
             ("local", f"branch workro/u-fixture in {writer_wt}", "180s"),
         ):
             with self.subTest(placement=placement):
-                prompt = captured[placement]
+                prompt = captured["rev-prompt", placement]
                 expected_head = (
                     f"Goal: Review {expected_target} and write 5-key verdict json to {expected_verdict_path}.\n"
                     f"{expected_rubric}"
@@ -506,6 +513,36 @@ class TestReviewPromptSpec(unittest.TestCase):
                 self.assertEqual(prompt[len(expected_head):], expected_tail)
                 for cmd in verify_cmds:
                     self.assertIn(cmd, prompt)
+
+    def test_go_review_prompt_includes_original_goal_and_comparison(self):
+        root = self.temp_root()
+        (root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+        task = "Use a limit of one second."
+        original = "  Record the one second run.\r\nRetain its résumé.\n"
+        (root / "goal.md").write_bytes(original.encode("utf-8"))
+        for directory, risk, stem in (("engine", "normal", "rev-prompt"),
+                                      ("engine-w2", "high", "rev-attempt-2")):
+            with self.subTest(directory=directory, risk=risk):
+                captured, _, _ = self.capture_review_prompts(root / directory, task, risk=risk, stem=stem)
+                seats = [stem] if risk == "normal" else [f"{stem}-{role}" for role in
+                                                         ("blind_primary", "blind_secondary", "security")]
+                self.assertEqual({review for review, _ in captured}, set(seats))
+                for prompt in captured.values():
+                    self.assertIn(f"Task acceptance instructions:\n{task}\nOriginal go goal:\n{original}\n", prompt)
+                    self.assertIn("Before reading the diff, compare the task text with the original goal", prompt)
+                    self.assertIn("the goal takes precedence", prompt)
+                    self.assertIn("a BLOCK even if the diff follows the task text exactly", prompt)
+
+    def test_go_review_refuses_unreadable_goal_before_dispatch(self):
+        root = self.temp_root()
+        (root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+        for index, body in enumerate((None, b"", b"\xff")):
+            with self.subTest(body=body):
+                if body is not None:
+                    (root / "goal.md").write_bytes(body)
+                with self.assertRaisesRegex(accept.ReviewRejected, "^review_goal_unreadable$"):
+                    self.capture_review_prompts(root / f"engine-{index}", "Task",
+                                                drive_override=lambda *_: self.fail("review dispatched"))
 
 
 class FakeClock:
