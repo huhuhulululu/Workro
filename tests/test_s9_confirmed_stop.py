@@ -9,8 +9,12 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
-from workro import accept, cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
+from workro import (
+    accept, cursor_cloud, dispatch, exec_local, exec_local_report, exec_local_validate,
+    host_reservations, remote_dispatch,
+)
 from workro.ledger import Ledger
+from workro.scheduler import is_unconfirmed_writer_receipt
 
 
 class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
@@ -334,3 +338,107 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
 
     def _success_output(self):
         return f"agent={self.AGENT} branch=workro/{self.NODE} url=https://example.invalid/agent\n"
+
+
+class LocalLaneWriterStopTests(unittest.TestCase):
+    """A failed local writer is stopped once its own worker_release is confirmed."""
+
+    BOUND = {"node": "impl-1", "sample_ref": "sample-1", "attempt": 1, "fence": 1}
+    LOCAL_LANES = ("agy-local", "codex-local", "claude-local", "vm")
+    ATTEMPT_FAILED = {"type": "release", "node": "impl-1", "status": "attempt_failed", "fence": 1}
+
+    def _submit(self, placement, **fields):
+        return {**self.BOUND, "type": "submit", "node_type": "implement", "status": "submitted",
+                "placement": placement, **fields}
+
+    def _receipt(self, **fields):
+        return {**self.BOUND, "type": "receipt", "state": "failed", "status": "failed", "exit_code": 1, **fields}
+
+    def _release(self, **fields):
+        return {**self.BOUND, "type": "worker_release", "status": "released", **fields}
+
+    def _unconfirmed(self, submit, receipt, *after):
+        return is_unconfirmed_writer_receipt(receipt, submit, following_events=[receipt, *after])
+
+    def _remote_names(self):
+        names = sorted({*exec_local_report._KNOWN_REMOTE_PLACEMENTS, *exec_local_validate._VM_PLACEMENTS})
+        self.assertTrue(names)
+        return names
+
+    def test_local_lane_failed_receipt_with_matching_release_is_stopped(self):
+        for placement in self.LOCAL_LANES:
+            for status in ("released", "stopped_and_released", "operator_override"):
+                with self.subTest(placement=placement, status=status):
+                    self.assertIs(self._unconfirmed(
+                        self._submit(placement), self._receipt(), self._release(status=status)), False)
+
+    def test_local_lane_failed_receipt_without_release_is_unconfirmed(self):
+        for placement in self.LOCAL_LANES:
+            with self.subTest(placement=placement):
+                self.assertIs(self._unconfirmed(self._submit(placement), self._receipt()), True)
+                self.assertIs(is_unconfirmed_writer_receipt(self._receipt(), self._submit(placement)), True)
+
+    def test_local_lane_release_must_match_and_be_confirmed(self):
+        for placement in self.LOCAL_LANES:
+            for state in ("failed", "writer_unconfirmed"):
+                for fields in ({"sample_ref": "sample-2"}, {"attempt": 2}, {"fence": 2}, {"status": "failed"}):
+                    with self.subTest(placement=placement, state=state, **{f"release_{k}": v for k, v in fields.items()}):
+                        self.assertIs(self._unconfirmed(
+                            self._submit(placement), self._receipt(state=state), self._release(**fields)), True)
+
+    def test_receipt_of_another_attempt_is_not_cleared(self):
+        for fields in ({"sample_ref": "sample-2"}, {"attempt": 2}, {"fence": 2}):
+            with self.subTest(**fields):
+                self.assertIs(self._unconfirmed(
+                    self._submit("agy-local"), self._receipt(**fields), self._release()), True)
+
+    def test_known_remote_name_with_only_worker_release_is_unconfirmed(self):
+        for placement in self._remote_names():
+            for lane in ({}, {"lane": "lane-1"}):
+                with self.subTest(placement=placement, **lane):
+                    self.assertIs(self._unconfirmed(
+                        self._submit(placement, **lane), self._receipt(), self._release()), True)
+
+    def test_unlisted_placement_with_lane_field_keeps_remote_proof(self):
+        submit = self._submit("remote-placeholder", lane="lane-1")
+        self.assertIs(self._unconfirmed(submit, self._receipt(), self._release()), True)
+        self.assertIs(self._unconfirmed(submit, self._receipt(), self._release(), self.ATTEMPT_FAILED), False)
+
+    def test_remote_placement_named_like_a_local_lane_keeps_remote_proof(self):
+        submit = self._submit("local_audit", lane="codex-vm")
+        release = self._release(status="stopped_and_released")
+        self.assertEqual(dispatch.placement_of({}, submit), "local")
+        self.assertNotIn(submit["placement"], self._remote_names())
+        for state in ("failed", "writer_unconfirmed"):
+            with self.subTest(state=state):
+                receipt = self._receipt(state=state)
+                self.assertTrue(self._unconfirmed(submit, receipt, release))
+                self.assertIs(self._unconfirmed(submit, receipt, release, self.ATTEMPT_FAILED),
+                              state == "writer_unconfirmed")
+        self.assertFalse(self._unconfirmed(self._submit("local_audit"), self._receipt(), release))
+
+    def test_writer_unconfirmed_clears_only_on_local_lane(self):
+        receipt = self._receipt(state="writer_unconfirmed")
+        for placement in ("agy-local", "local", "local_orca_worker", None):
+            with self.subTest(placement=placement):
+                self.assertIs(self._unconfirmed(self._submit(placement), receipt), True)
+                self.assertIs(self._unconfirmed(self._submit(placement), receipt, self._release()), False)
+        for placement in self._remote_names():
+            for lane in ({}, {"lane": "lane-1"}):
+                with self.subTest(placement=placement, **lane):
+                    submit = self._submit(placement, **lane)
+                    self.assertIs(self._unconfirmed(submit, receipt, self._release()), True)
+                    self.assertIs(self._unconfirmed(
+                        submit, receipt, self._release(), self.ATTEMPT_FAILED), True)
+
+    def test_needs_human_receipt_is_not_cleared_by_release(self):
+        for state in ("needs_human", "writer_unconfirmed"):
+            with self.subTest(state=state):
+                self.assertIs(self._unconfirmed(
+                    self._submit("agy-local"), self._receipt(state=state, status="needs_human", exit_code=20),
+                    self._release()), True)
+
+    def test_builtin_local_placements_need_no_release(self):
+        for placement in ("local", "local_orca_worker", None):
+            with self.subTest(placement=placement):
+                self.assertIs(self._unconfirmed(self._submit(placement), self._receipt()), False)
