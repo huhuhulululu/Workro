@@ -515,9 +515,35 @@ class DependencyBatchTests(unittest.TestCase):
 
         self.assertIsNotNone(self.prepare(first, second))
         self.validate_wave.reset_mock()
-        with self.assertRaisesRegex(ValueError, f"file_overlap.*first.*second.*{companion}"):
-            self.prepare(first, second, checkout=self.checkout)
-        self.validate_wave.assert_not_called()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNotNone(self.prepare(first, second, checkout=self.checkout))
+        self.validate_wave.assert_called_once()
+        self.assertIn(f"companion-test first: {companion}", err.getvalue())
+
+    def test_only_listed_tests_count_for_overlap_with_checkout(self) -> None:
+        shared = self.write_companion("import example.primary\n")
+        first = _spec("first", ["src/example/primary.py", shared], depends_on=[])
+        second = _spec("second", ["src/example/secondary.py", shared])
+        root = _spec("root", ["src/example/root.py"])
+        behind = [_spec(s["id"], s["allowed_files"], depends_on=["root"]) for s in (first, second)]
+        for specs in ((first, second), (root, *behind)):
+            with self.subTest(specs=len(specs)):
+                with self.assertRaisesRegex(ValueError, f"file_overlap.*first.*second.*{shared}"):
+                    self.prepare(*specs, checkout=self.checkout)
+                self.validate_wave.assert_not_called()
+
+        ordered = _spec("second", second["allowed_files"], depends_on=["first"])
+        self.assertEqual(self.prepare(first, ordered, checkout=self.checkout)[1], {"first": (), "second": ("first",)})
+
+        # The first task only reaches the test through an import; the second one lists it.
+        self.validate_wave.reset_mock()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNotNone(self.prepare(
+                _spec("first", ["src/example/primary.py"], depends_on=[]), _spec("second", [shared]),
+                checkout=self.checkout,
+            ))
+        self.validate_wave.assert_called_once()
+        self.assertIn(f"companion-test first: {shared}", err.getvalue())
 
     def test_companion_test_must_be_listed_with_explicit_checkout(self) -> None:
         companion = self.write_companion("import example.module\n")

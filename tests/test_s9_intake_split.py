@@ -16,7 +16,8 @@ from unittest import mock
 
 from tests.cli_harness import write_synthetic_repo_policy
 from tests.replay_helpers import load_replay_fixture
-from workro import cli, host_reservations, intake_split, plan_check, policy, route
+from tests.test_plan_check_emit import REAL_PAIRS, REPO_ROOT
+from workro import cli, dispatch, host_reservations, intake_split, plan_check, policy, route
 
 _GIT_READ_ONLY = frozenset({"rev-parse", "ls-tree", "ls-files", "cat-file"})
 
@@ -47,6 +48,21 @@ def _diagnose_route_fixture():
         diag["task_type"] = "diagnose"
         config["routing"]["ratings"].append(diag)
     return config, base["snapshot"]
+
+
+_CUT_SENTENCES = (
+    "Cut the goal into the smallest tasks that can each be reviewed and merged alone.",
+    "Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order.",
+    "Keep one task when a cut would make two tasks edit the same file.",
+    "A goal that says it is one task stays one task.",
+)
+_OVERLAP_SENTENCES = (
+    "Unlisted companion tests emit a non-blocking advisory warning on stderr during plan and scope checks.",
+    "Only the files a task lists in allowed_files, and its generated artifacts, count for the overlap of two tasks.",
+    "A test that a task merely reaches through an import never counts, also when another task lists that test.",
+    "Two unordered tasks that list the same file are refused as file_overlap.",
+)
+_TITLE_SENTENCE = "Each title is one short Chinese line that says what changes, with identifiers in their original form."
 
 
 _FIXTURE_FILES = {
@@ -261,6 +277,73 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertIn("file_overlap", err)
         self.assertEqual(json.loads(out.strip().splitlines()[-1])["kind"], "file_overlap")
         self.assertEqual(self._out_entries(), [])
+
+    def test_real_module_pairs_are_accepted_by_split(self) -> None:
+        self.repo = REPO_ROOT
+        base = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        for index, pair in enumerate(REAL_PAIRS):
+            with self.subTest(pair=pair):
+                self.out = self.root / f"out-pair-{index}"
+                plan = {"tasks": [_task(f"t{n}", list(files)) for n, files in enumerate(pair)]}
+                code, _, err = self._split(plan, base_sha=base, extra=["--repo-id", "example/repo"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self._out_entries(), ["t0.json", "t0.md", "t1.json", "t1.md"])
+
+    def test_listed_test_file_counts_only_between_unordered_tasks(self) -> None:
+        shared = "tests/test_pair.py"
+        self.base = self._commit_extra_file(shared, "from pkg import alpha, beta\n")
+        alpha = {**_task("alpha", ["src/pkg/alpha.py", shared]), "owned_interfaces": ["api.alpha"]}
+        beta = _task("beta", ["src/pkg/beta.py", shared])
+        root = {**_task("root", ["src/pkg/shared.py"]), "owned_interfaces": ["api.root"]}
+
+        def after(task: dict, producer: str) -> dict:
+            ref = f"api.{producer}"
+            edge = {"id": producer, "evidence": {"kind": "interface", "ref": ref}}
+            return {**task, "imports": [ref], "depends_on": [edge]}
+
+        with mock.patch.object(dispatch, "validate_batch_specs") as validate_wave:
+            for tasks in ([alpha, beta], [root, after(alpha, "root"), after(beta, "root")]):
+                with self.subTest(refused=len(tasks)):
+                    code, out, err = self._split({"tasks": tasks})
+                    self.assertEqual(code, 1, err)
+                    self.assertEqual(json.loads(out.strip().splitlines()[-1])["kind"], "file_overlap")
+                    self.assertFalse(self.out.exists())
+            validate_wave.assert_not_called()
+        listed_by_one = [_task("alpha", ["src/pkg/alpha.py"]), _task("beta", [shared])]
+        for name, tasks in (("ordered", [alpha, after(beta, "alpha")]), ("listed-by-one", listed_by_one)):
+            with self.subTest(accepted=name):
+                self.out = self.root / f"out-{name}"
+                code, _, err = self._split({"tasks": tasks})
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self._out_entries(), ["alpha.json", "alpha.md", "beta.json", "beta.md"])
+
+    def test_skill_and_empty_skill_brief_state_the_cut_rules(self) -> None:
+        goal = "Update alpha and beta. This is one task. Do not split it further."
+        skill = intake_split.load_skill_text()
+        brief = intake_split.build_brief("", goal, repo="example/repo", base_sha=self.base)
+        for sentence in _CUT_SENTENCES:
+            self.assertIn(sentence, skill)
+            self.assertIn(sentence, brief)
+        for sentence in (*_OVERLAP_SENTENCES, _TITLE_SENTENCE):
+            self.assertIn(sentence, skill)
+        self.assertNotIn("still fails hard", skill)
+        self.assertTrue(brief.endswith(f"# Goal\n\n{goal}\n"))
+        # The sentence is guidance only: a two-task reply to such a goal is not refused.
+        self.goal.write_text(goal, encoding="utf-8")
+        code, _, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"]), _task("beta", ["src/pkg/beta.py"])]})
+        self.assertEqual(code, 0, err)
+        self.assertIn(goal, self.calls[0][0])
+
+    def test_skill_example_plan_emits_with_chinese_titles(self) -> None:
+        skill = intake_split.load_skill_text()
+        docs = [json.loads(part.split("\n```", 1)[0]) for part in skill.split("```json\n")[1:]]
+        plan, = [doc for doc in docs if isinstance(doc.get("tasks"), list)]
+        self.assertEqual(len(plan_check.emit_task_specs(plan, self.out)), 2)
+        titles = ["新增独立的 config_lint 检查", "说明 config_lint.check 的用法"]
+        self.assertEqual([task["title"] for task in plan["tasks"]], titles)
+        self.assertEqual([doc["title"] for doc in docs if "tasks" not in doc], titles[:1])
+        for old in ("Add a standalone config linter", "Document the config linter"):
+            self.assertNotIn(old, skill)
 
     def test_s3_scope_finding_refuses_and_writes_nothing(self) -> None:
         plan = {"tasks": [

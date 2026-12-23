@@ -503,6 +503,11 @@ def _reject_unordered_overlaps(
             )
 
 
+def overlap_paths(allowed: Sequence[str], resources: Iterable[Tuple[str, str]]) -> List[str]:
+    """Return the paths that count for a task's overlap: listed files, then generated artifacts."""
+    return [*allowed, *sorted(name for kind, name in resources if kind == "generated_artifact")]
+
+
 def prepare_dependency_batch(
     paths: Sequence[str],
     repo: str,
@@ -517,7 +522,8 @@ def prepare_dependency_batch(
     Cycles, missing dependencies, and overlaps between tasks that are not ordered
     by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
     returns None so the flat loader can emit its usual per-file diagnostic. An
-    explicit checkout enables verify, symlink containment and companion-test checks.
+    explicit checkout enables verify and symlink containment checks and the advisory
+    for unlisted companion tests, which never count for overlap.
     A checkout callback defers operator configuration lookup until a dependency
     manifest has been parsed and its edges validated.
     """
@@ -598,8 +604,7 @@ def prepare_dependency_batch(
             resources[node] = set(extract_shared_resources(spec))
         except GraphError as exc:
             raise ValueError(f"{path}: {exc}") from exc
-        artifacts = sorted(name for kind, name in resources[node] if kind == "generated_artifact")
-        files[node] = [*allowed, *artifacts]
+        files[node] = overlap_paths(allowed, resources[node])
 
     missing_tests: Dict[str, List[str]] = {}
     if root is not None:
@@ -615,10 +620,7 @@ def prepare_dependency_batch(
                 if path_within_owned_files(source, allowed)
             )
             for test, sources in test_imports.items():
-                if sources.isdisjoint(owned_sources):
-                    continue
-                files[node].append(test)
-                if not path_within_owned_files(test, allowed):
+                if not sources.isdisjoint(owned_sources) and not path_within_owned_files(test, allowed):
                     missing_tests.setdefault(node, []).append(test)
 
     _reject_unordered_overlaps(deps, waves, files, resources)
@@ -2015,10 +2017,7 @@ def emit_task_specs(
 
     deps = {node: tuple(ids[dep] for dep in adj[idx]) for idx, node in enumerate(ids)}
     waves = [[ids[idx] for idx in wave] for wave in waves_idx]
-    files: Dict[str, List[str]] = {}
-    for node in ids:
-        artifacts = sorted(name for kind, name in resources_by_id[node] if kind == "generated_artifact")
-        files[node] = [*allowed_by_id[node], *artifacts]
+    files = {node: overlap_paths(allowed_by_id[node], resources_by_id[node]) for node in ids}
     _reject_unordered_overlaps(deps, waves, files, resources_by_id)
     conflicts = check_parallel(emitted_specs, plan=True)
     if conflicts:

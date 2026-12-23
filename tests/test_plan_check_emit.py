@@ -15,6 +15,15 @@ from workro import dispatch, plan_check, route
 from workro.scheduler_graph import GraphError
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+# Unordered (module, own test) pairs. Tests that import both modules of a pair stay unlisted.
+REAL_PAIRS = (
+    (("src/workro/split_worker.py", "tests/test_s1b_split_worker.py"), ("src/workro/entry.py", "tests/test_s1b_entry.py")),
+    (("src/workro/split_worker.py", "tests/test_s1b_split_worker.py"), ("src/workro/slots.py", "tests/test_s9_slots.py")),
+    (("src/workro/dispatch.py", "tests/test_dispatch.py"), ("src/workro/cli.py", "tests/test_cli.py")),
+)
+
+
 def _edge(producer: str, kind: str, ref: str) -> dict:
     return {"id": producer, "evidence": {"kind": kind, "ref": ref}}
 
@@ -105,7 +114,7 @@ class PlanCheckEmitTests(unittest.TestCase):
         self.assertIn("not refused", advisory)
         self.assertIn(f"companion-test alpha: {companion}", advisory)
 
-        # Shared companion test across two unordered tasks must still fail hard.
+        # A companion test that both unordered tasks only reach by import does not count.
         shared_test = self._write_companion_test(
             "test_shared_pair.py",
             "from example import left\nimport example.right\n",
@@ -121,15 +130,34 @@ class PlanCheckEmitTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.validate_wave.reset_mock()
-        with self.assertRaisesRegex(ValueError, f"file_overlap.*left.*right.*{shared_test}"):
-            plan_check.prepare_dependency_batch(
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(plan_check.prepare_dependency_batch(
                 [str(left_path), str(right_path)],
                 "example/fixture",
                 self.validate_wave,
                 route.parse_run_placement_constraint,
                 checkout=self.checkout,
-            )
-        self.validate_wave.assert_not_called()
+            ))
+        self.validate_wave.assert_called_once()
+        for node in ("left", "right"):
+            self.assertIn(f"companion-test {node}: {shared_test}", err.getvalue())
+
+    def test_real_module_pairs_pass_emit_and_batch_start(self) -> None:
+        for index, pair in enumerate(REAL_PAIRS):
+            with self.subTest(pair=pair):
+                self.validate_wave.reset_mock()
+                plan = {"tasks": [_plan_task(f"t{n}", list(files)) for n, files in enumerate(pair)]}
+                specs = plan_check.emit_task_specs(plan, self.root / f"pair-{index}", checkout=REPO_ROOT)
+                self.assertEqual([path.name for path in specs if path.is_file()], ["t0.json", "t1.json"])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    batch = plan_check.prepare_dependency_batch(
+                        [str(path) for path in specs], "example/fixture", self.validate_wave,
+                        route.parse_run_placement_constraint, checkout=REPO_ROOT,
+                    )
+                self.assertIsNotNone(batch)
+                self.assertEqual(batch[1], {"t0": (), "t1": ()})
+                self.validate_wave.assert_called_once()
 
     def test_emit_task_specs_rejects_file_overlap_hard_without_writing_files(self) -> None:
         overlap_plans = (
