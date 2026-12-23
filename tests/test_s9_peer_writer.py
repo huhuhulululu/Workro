@@ -264,7 +264,12 @@ raise SystemExit(process.returncode)
         routes = self._writer_events("route")
         self.assertEqual([(row["attempt"], row["agent"], row["family"]) for row in routes],
                          [(1, "agy", "google"), (2, "codex", "openai")])
-        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], ["--codex-rewrite"]])
+        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [
+            [],
+            ["--exclude-writer-family", "cursor", "--exclude-writer-family", "google",
+             "--exclude-writer-family", "openai", "--exclude-writer-family", "xai"],
+            ["--codex-rewrite"],
+        ])
         self.assertFalse(any(row.get("step") == "peer" for row in routes))
 
     def test_p7_blind_review_seats_exclude_peer_writer_family(self):
