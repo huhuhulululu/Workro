@@ -4,10 +4,13 @@ import sys
 
 from . import accept_policy, dispatch, ledger, policy, readings, route
 from .accept_policy import ReviewNeedsHuman
+from .types import VALID_FAMILIES
 
 
 _CAPACITY_REASONS = frozenset({"plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", "local_busy"})
 _NO_LEGAL_WRITER = frozenset({"no_legal_candidate", "all_lanes_failed", "data_level_local_only"})
+_POOL_CAP_REASONS = frozenset({"pool_cap_reached", "before_submit_point:pool_cap_reached"})
+_CLAUDE_FAMILY = "anthropic"
 _PLACEMENT_AT_STOP = "stronger_writer_placement"
 _REROUTE_REASON = "implement_placement_changed"
 EXCLUDE_WRITER_FAMILY = "--exclude-writer-family"
@@ -173,9 +176,9 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
     if placement is not None:
         cmd.extend(("--placement", placement))
 
-    def request(*flags):
+    def request(*flags, wait=True):
         response = run_json([*cmd, *flags], env, config_dir, step, status_cmd,
-                            capacity_wait=capacity_wait(), wait_lock=wait_lock)
+                            capacity_wait=capacity_wait() if wait else 0, wait_lock=wait_lock)
         return response.get("decision") or {}
 
     if not rewrite:
@@ -186,6 +189,10 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
     if rejected is not None and rejected["family"] == "openai":
         # A codex rewrite would route the rejected family again, so go straight to a peer.
         return _peer_decision(request, events, node, rejected, placement, None)
+    if not decision.get("placement") and rejected is not None and _claude_can_write(base, events, node):
+        claude = _claude_decision(request, placement)
+        if claude is not None:
+            return claude
     try:
         if not decision.get("placement"):
             decision = request("--codex-rewrite")
@@ -194,6 +201,46 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
         raise _unavailable(placement, config_dir)
     except StrongerWriterUnavailable as stronger:
         return _peer_decision(request, events, node, rejected, placement, stronger)
+
+
+def _claude_can_write(base, events, node):
+    """True when no submitted round of this node is Claude's and no dispatch refused Claude a place this round."""
+    state_dir = dict(zip(base, base[1:])).get("--state-dir")
+    if state_dir is not None:
+        try:
+            # The driver's events predate a refusal by its own last dispatch.
+            events = ledger.Ledger(state_dir).read_events()
+        except (OSError, ledger.LedgerError):
+            pass
+    routed = None
+    refused = False
+    for event in events:
+        if event.get("node") != node:
+            continue
+        kind = event.get("type")
+        if kind == "submit" and accept_policy.normalize_family(event.get("family")) == _CLAUDE_FAMILY:
+            return False
+        if kind == "reject" and event.get("reason") == "review_rework":
+            refused = False
+        elif kind == "route" and event.get("reason") == "routed":
+            routed = event.get("family")
+        elif (kind == "receipt" and event.get("state") == "before_submit_point" and routed == _CLAUDE_FAMILY
+                and event.get("reason") in _POOL_CAP_REASONS):
+            # Routing cannot see a full host pool, so asking again would wait for a Claude place.
+            refused = True
+    return not refused
+
+
+def _claude_decision(request, placement):
+    """Ask once for a Claude writer; None when there is no place for one now."""
+    flags = [flag for family in sorted(VALID_FAMILIES - {_CLAUDE_FAMILY}) for flag in (EXCLUDE_WRITER_FAMILY, family)]
+    try:
+        decision = request(*flags, wait=False)
+    except _PeerRouteRefused:
+        return None
+    if not decision.get("placement") or decision.get("family") != _CLAUDE_FAMILY:
+        raise StrongerWriterUnavailable("no peer writer available: invalid peer route", placement)
+    return decision
 
 
 def _review_round(events, node):

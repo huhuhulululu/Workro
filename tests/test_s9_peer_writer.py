@@ -264,7 +264,9 @@ raise SystemExit(process.returncode)
         routes = self._writer_events("route")
         self.assertEqual([(row["attempt"], row["agent"], row["family"]) for row in routes],
                          [(1, "agy", "google"), (2, "codex", "openai")])
-        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], ["--codex-rewrite"]])
+        # No Claude writer is configured, so the one question for it falls through to codex.
+        claude = [flag for family in ("cursor", "google", "openai", "xai") for flag in ("--exclude-writer-family", family)]
+        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], claude, ["--codex-rewrite"]])
         self.assertFalse(any(row.get("step") == "peer" for row in routes))
 
     def test_p7_blind_review_seats_exclude_peer_writer_family(self):
