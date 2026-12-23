@@ -721,6 +721,20 @@ class ShipTest(unittest.TestCase):
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.calls.count("success"), 1)
 
+    def test_s6_another_pr_at_the_same_head_cannot_rewrite_merging_state(self):
+        self.interrupt_at("after_merge")
+        merging = next(self.state.rglob(f"ship-{HEAD}.json"))
+        before = merging.read_bytes()
+
+        self.task = self.evidence(8, HEAD, "high")
+        self.prs[8] = HEAD
+        self.refuse("pr_mismatch")
+        self.assertEqual(merging.read_bytes(), before)
+
+        self.task = self.evidence(7, HEAD, "high")
+        self.assertEqual(self.success(), self.success())
+        self.assertEqual(len(self.merges), 1)
+
     def test_s7_main_moves(self):
         self.on_comment = lambda: setattr(self, "main", OTHER)
         self.refuse("main_moved")
