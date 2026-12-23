@@ -17,8 +17,8 @@ STATES = ("errored", "dead", "stopped", "exited")
 Result = exec_local.CommandResult
 
 
-def state(name, waiting=False):
-    return Result(0, json.dumps({"ok": True, "result": {"dispatchId": DID, "state": name, "waitingOnHuman": waiting}}), "")
+def state(name, waiting=False, **fields):
+    return Result(0, json.dumps({"ok": True, "result": {"dispatchId": DID, "state": name, "waitingOnHuman": waiting, **fields}}), "")
 
 
 RUNNING, SUCCEEDED, MISSING = state("running"), state("succeeded"), Result(1, "", "synthetic failure")
@@ -38,7 +38,7 @@ class RemoteDeadWriterTests(unittest.TestCase):
     def submit_writer(self, ledger):
         return submit_ok(self.fx._make_record(node_id=NODE, task_id=TASK), ledger, self.fx.config_dir, DID)
 
-    def collect(self, *steps, submit=None, git=None, before_collect=None):
+    def collect(self, *steps, submit=None, git=None, before_collect=None, timeout_s=300.0):
         """Collect with one worker-show answer per step; the last one repeats. Only the fake clock moves."""
         self.count += 1
         self.ledger = ledger = Ledger(str(self.fx.root / f"state-dead-{self.count}"))
@@ -68,20 +68,49 @@ class RemoteDeadWriterTests(unittest.TestCase):
 
         result = remote_dispatch.collect_remote(
             sub, ledger=ledger, placement="remote-a", config_dir=self.fx.config_dir, runner=runner, git_runner=git_runner,
-            now=1700000010.0, timeout_s=300.0, sleep=sleep, monotonic=lambda: self.now)
+            now=1700000010.0, timeout_s=timeout_s, sleep=sleep, monotonic=lambda: self.now)
         keys = ("type", "state", "status", "reason", "exit_code", "commit", "sample_ref", "branch", "attempt", "fence")
         return result, [{key: row.get(key) for key in keys} for row in ledger.read_events()[before:]]
 
     def assert_failed(self, result, reason):
         self.assertEqual((result.outcome, result.reason, result.exit_code, result.commit), ("failed", reason, 1, None))
 
+    def test_writer_with_unconfirmed_liveness_keeps_polling_until_delivery(self):
+        pushed = self.push()
+        _, clean_rows = self.collect(SUCCEEDED)
+        for name in STATES:
+            for fields in ({"liveness": "live"}, {"liveness": "alive"}, {"worker": {"liveness": "unverifiable"}},
+                           {"liveness": 123}, {"liveness": " dead "}, {"worker": {"liveness": []}},
+                           {"liveness": "dead", "worker": {"liveness": "live"}},
+                           {"liveness": "live", "worker": {"liveness": "dead"}},
+                           {"liveness": "dead", "worker": {"liveness": "exited"}}):
+                with self.subTest(state=name, fields=fields):
+                    result, rows = self.collect(state(name, **fields), state(name, "unknown", **fields), SUCCEEDED)
+                    self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
+                    self.assertEqual(rows, clean_rows)
+                    self.assertEqual(self.verbs, ["worker-show"] * 3 + ["worker-release"])
+
+    def test_live_writer_keeps_its_seat_through_the_collect_deadline(self):
+        timeout = 2.5 * POLL_S
+        result, rows = self.collect(state("stopped", liveness="live"), timeout_s=timeout)
+        self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"))
+        self.assertEqual((self.now, self.verbs, self.reads), (timeout, ["worker-show"] * 3, 0))
+        self.assertFalse(any(row["type"] == "receipt" for row in rows))
+
+    def test_waiting_on_human_writer_never_counts_as_dead(self):
+        result, rows = self.collect(state("dead"), state("dead", True, liveness="dead"))
+        self.assertEqual((result.outcome, result.reason), ("needs_human", "waiting_on_human"))
+        self.assertEqual((self.verbs, self.reads), (["worker-show"] * 2, 0))
+        self.assertFalse(any(row["status"] == "failed" for row in rows))
+
     def test_a_dead_twice_without_a_branch_fails_with_the_rows_of_a_failed_worker(self):
         _, failed_rows = self.collect(state("failed"))
         for name in STATES:
-            for waiting in (False, "unknown"):
-                with self.subTest(state=name, waiting=waiting):
+            for waiting, fields in ((False, {}), ("unknown", {}), (False, {"liveness": None}),
+                                    (False, {"liveness": "exited"}), ("unknown", {"worker": {"liveness": "dead"}})):
+                with self.subTest(state=name, waiting=waiting, fields=fields):
                     reason = f"orca_worker_{name}"
-                    result, rows = self.collect(state(name, waiting))
+                    result, rows = self.collect(state(name, waiting, **fields))
                     self.assert_failed(result, reason)
                     self.assertEqual(self.now, POLL_S)
                     self.assertEqual(self.verbs, ["worker-show"] * 2 + ["worker-release"])
@@ -98,12 +127,14 @@ class RemoteDeadWriterTests(unittest.TestCase):
         pushed = self.push()
         _, clean_rows = self.collect(SUCCEEDED)
         for name in STATES:
-            with self.subTest(state=name):
-                result, rows = self.collect(state(name))
-                self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
-                self.assertEqual(rows, clean_rows)
-                self.assertEqual((self.now, self.verbs), (POLL_S, ["worker-show"] * 2 + ["worker-release"]))
-                self.assertEqual(self.reads, 1)  # The confirmed branch SHA is carried into collection.
+            for fields in ({}, {"liveness": None}, {"liveness": "exited"}, {"worker": {"liveness": "dead"}},
+                           {"liveness": "dead", "worker": {"liveness": "DEAD"}}):
+                with self.subTest(state=name, fields=fields):
+                    result, rows = self.collect(state(name, **fields))
+                    self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
+                    self.assertEqual(rows, clean_rows)
+                    self.assertEqual((self.now, self.verbs), (POLL_S, ["worker-show"] * 2 + ["worker-release"]))
+                    self.assertEqual(self.reads, 1)  # The confirmed branch SHA is carried into collection.
 
     def test_b_the_confirmed_branch_sha_is_not_reread_after_the_branch_moves(self):
         pushed = self.push()
@@ -133,8 +164,8 @@ class RemoteDeadWriterTests(unittest.TestCase):
     def test_c_dead_polls_that_are_not_in_a_row_do_not_count(self):
         pushed = self.push()
         for name in STATES:
-            for between in (RUNNING, MISSING):
-                with self.subTest(state=name, between=between.returncode):
+            for between in (RUNNING, MISSING, state(name, liveness="live")):
+                with self.subTest(state=name, between=between):
                     result, _ = self.collect(state(name), between, state(name), RUNNING, SUCCEEDED)
                     self.assertEqual((result.outcome, result.commit), ("pushed", pushed), result)
                     self.assertEqual(self.verbs, ["worker-show"] * 5 + ["worker-release"])
@@ -179,15 +210,28 @@ class RemoteDeadWriterTests(unittest.TestCase):
             ledger.append_many([writer, dict(writer, type="receipt", state="completed", status="completed", exit_code=0, commit=tip),
                                 dict(type="graph_accepted", node="review", writer_node_id=NODE)])
             record = self.fx._make_record(agent="grok", model="grok-4", family="xai", node_id="review", task_id=TASK)
-            return submit_ok(dataclasses.replace(record, node_type="review", owned_files=()), ledger, self.fx.config_dir, DID)
+            sub = submit_ok(dataclasses.replace(record, node_type="review", owned_files=()), ledger, self.fx.config_dir, DID)
+            self.assertEqual(sub.branch, "workro/rev-review")
+            return sub
 
-        for name in STATES:
-            with self.subTest(state=name):
-                result, _ = self.collect(state(name), submit=submit_review)
-                # The review failover knows an exited worker by the reason of a stopped one.
-                self.assert_failed(result, "orca_worker_stopped" if name == "exited" else f"orca_worker_{name}")
-                self.assertIn(result.reason, dispatch._REVIEW_DEAD_REASONS)
-                self.assertEqual((self.now, self.verbs), (0.0, ["worker-show", "worker-release"]))
+        for name in ("errored", "dead", "stopped"):
+            for fields in ({}, {"liveness": "live"}):
+                with self.subTest(state=name, fields=fields):
+                    result, _ = self.collect(state(name, **fields), submit=submit_review)
+                    self.assert_failed(result, f"orca_worker_{name}")
+                    self.assertIn(result.reason, dispatch._REVIEW_DEAD_REASONS)
+                    self.assertEqual((self.now, self.verbs), (0.0, ["worker-show", "worker-release"]))
+
+        for has_commit in (False, True):
+            with self.subTest(state="exited", has_commit=has_commit):
+                push_review = lambda: self.fx._push_branch_commit("workro/rev-review")
+                timeout = 2.5 * POLL_S
+                result, rows = self.collect(state("exited"), state("exited", "unknown", liveness="exited"),
+                                            submit=submit_review, before_collect=push_review if has_commit else None,
+                                            timeout_s=timeout)
+                self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"))
+                self.assertEqual((self.now, self.verbs, self.reads), (timeout, ["worker-show"] * 3, 0))
+                self.assertFalse(any(row["type"] == "receipt" for row in rows))
 
 
 if __name__ == "__main__":

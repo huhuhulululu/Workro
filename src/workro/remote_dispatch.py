@@ -2790,7 +2790,8 @@ _NO_DISPATCH_TEXT_RE = re.compile(
 )
 
 
-_DEAD_WORKER_STATES = frozenset({"errored", "dead", "stopped", "exited"})
+_DEAD_REVIEW_STATES = frozenset({"errored", "dead", "stopped"})
+_DEAD_WRITER_STATES = _DEAD_REVIEW_STATES | {"exited"}
 _WRITER_DEAD_POLLS = 2  # A writer session that is just being restarted is not dead: one such answer does not count.
 
 
@@ -2924,6 +2925,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, did)
     poll, poll_rc, poll_err, timed_out, early_commit_err, early_commit_sha = None, None, None, False, None, None
     poll_deadline, dead_polls, dead_state = deadline, 0, None
+    dead_states = _DEAD_REVIEW_STATES if is_review else _DEAD_WRITER_STATES
     while True:
         rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=poll_deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
@@ -2960,10 +2962,10 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         # Workers that are already dead must not wait out collect_timeout. A pushed branch still collects; a missing one reuses the failed-receipt path.
         # waitingOnHuman "unknown" hides a dead state as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
         dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
-        dead = poll.raw_state in _DEAD_WORKER_STATES and (poll.status == "running" or dead_unknown)
+        dead = poll.raw_state in dead_states and (poll.status == "running" or dead_unknown)
         if is_review:
             dead_polls = dead_polls + 1 if dead else 0
-        elif dead:
+        elif dead and poll.liveness_allows_death:
             dead_polls = dead_polls + 1 if poll.raw_state == dead_state else 1
             dead_state = poll.raw_state
         else:
@@ -2981,9 +2983,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             if sha or sha_err == "remote_commit_not_found":
                 if not is_review:
                     early_commit_sha = sha
-                # Review failover knows an exited worker as stopped, as in the review leg guard.
-                dead_state = "stopped" if is_review and poll.raw_state == "exited" else poll.raw_state
-                poll = orca_remote.WorkerPollResult(status="done" if sha else "failed", raw_state=poll.raw_state, dispatch_id=poll.dispatch_id, task_title=poll.task_title, reason=None if sha else f"orca_worker_{dead_state}")
+                poll = orca_remote.WorkerPollResult(status="done" if sha else "failed", raw_state=poll.raw_state, dispatch_id=poll.dispatch_id, task_title=poll.task_title, reason=None if sha else f"orca_worker_{poll.raw_state}")
                 break
         contradictory_waiting = poll.status == "needs_human" and poll.raw_state in orca_remote._FAILED_STATES
         non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
