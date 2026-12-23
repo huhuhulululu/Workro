@@ -321,8 +321,9 @@ class S9CloudCleanStopC1Tests(_WorkroRunClaudeCloudBase):
     self.assertEqual(rec["status"], "failed")
     self.assertEqual(rec.get("state"), "failed")
     self.assertNotIn("claude_cloud_collect_timeout", rec["reason"])
-    impl_tail = [ev["type"] for ev in events if ev.get("node") == "cstop-impl"][-5:]
-    self.assertEqual(impl_tail, ["claim", "submit", "receipt", "worker_release", "release"])
+    impl_tail = [(ev["type"], ev.get("attempt")) for ev in events if ev.get("node") == "cstop-impl"][-6:]
+    self.assertEqual(impl_tail, [("claim", 1), ("submit", 1), ("receipt", 1), ("worker_release", 1),
+                                 ("release", 1), ("claim", 2)])
     attempts = list((Path(self.state_dir) / "claude_contracts" / "attempts").glob("*.json"))
     self.assertEqual(len(attempts), 1)
     tok = attempts[0].stem

@@ -3211,6 +3211,10 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
             self.assertEqual(ledger.validate_event(ev), ev)
         impl_events = [e for e in events if e.get("node") == "e7-impl"]
         rev_events = [e for e in events if e.get("node") == "e7-rev"]
+        # The fixture pushes the branch before the dispatch, so the driver keeps the commit it already had.
+        before = impl_events.pop(4)
+        self.assertEqual((before["type"], before["status"], before["branch"], before["reason"]),
+                         ("supervisor_message", "writer_branch_before", branch, f"pre_head:{tip_sha}"))
         self.assertEqual(
             [(e["type"], e.get("status")) for e in impl_events],
             [

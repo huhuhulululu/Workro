@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import subprocess
 import sys
+import time
 from threading import Event, Lock, Thread
 
 from . import slots
@@ -18,6 +19,13 @@ from .slots import slot_key as slot_key
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
 NONLOCAL_DISPATCH = "nonlocal"
+MAX_UNDELIVERED_RETRIES = 2
+WRITER_BRANCH_BEFORE = "writer_branch_before"
+WRITER_DELIVERY_UNPROVEN = "writer_no_delivery_unproven"
+
+
+class _WriterUndelivered(Exception):
+    """The writer attempt ended without a delivery and the order may start another."""
 
 
 @dataclass(frozen=True)
@@ -271,18 +279,103 @@ def local_rework_publication(events, node):
     return prev_sub, tip, base, wt
 
 
+def note_branch_before(history, config_dir, node, claim, repo, branch):
+    """Snapshot the branch for this dispatch, superseding any lookup before an interrupted launch.
+
+    A lookup with the same answer as the last one of this claim adds no row.
+    """
+    from . import remote_dispatch
+
+    failure = None
+    try:
+        tip, error = remote_dispatch._ls_remote_commit(repo, branch, config_dir=config_dir, git_runner=None)
+        head = "absent" if error == "remote_commit_not_found" else (tip or "unreadable")
+    except Exception:
+        head, failure = "unreadable", "branch lookup"
+    row = {"type": "supervisor_message", "node": node, "attempt": claim.get("attempt") or 1,
+           "status": WRITER_BRANCH_BEFORE, "branch": branch, "reason": f"pre_head:{head}"}
+    if claim.get("fence") is not None:
+        row["fence"] = claim["fence"]
+    try:
+        last = next((ev for ev in reversed(history.read_events())
+                     if all(ev.get(key) == row.get(key) for key in ("type", "node", "attempt", "fence", "status"))), {})
+        if (last.get("branch"), last.get("reason")) != (branch, row["reason"]):
+            history.append({**row, "timestamp": time.time()})
+    except Exception:
+        failure = "ledger access"
+    if failure:
+        print(f"workro-run: writer branch baseline unreadable ({failure})", file=sys.stderr)
+
+
+def record_undelivered(history, node, config_dir):
+    """Return why the node's stopped last attempt delivered nothing, or None when that is not shown.
+
+    The ledger alone proves it for a Claude cloud writer. For a stalled Gemini cloud writer the branch is read here.
+    A branch can change later, so the first answer is kept in the ledger. The rounds and the number of new attempts
+    are then the same after every resume.
+    """
+    from . import dispatch, remote_dispatch
+    from .accept_policy import WRITER_NO_DELIVERY, undelivered_attempts
+
+    events = history.read_events()
+    submit, _, _ = dispatch.latest_node(events, node)
+    number, fence, branch = submit.get("attempt"), submit.get("fence"), submit.get("branch")
+    known = undelivered_attempts(events, node)
+    if number in known:
+        return known[number]
+    if submit.get("placement") != "agy_cloud" or not remote_dispatch.is_valid_task_branch(branch):
+        return None
+    rows = [ev for ev in events if ev.get("node") == node and ev.get("attempt") == number and ev.get("fence") == fence]
+    if any(ev.get("type") == "supervisor_message" and ev.get("status") == WRITER_DELIVERY_UNPROVEN for ev in rows):
+        return None
+    last = lambda kind: next((ev for ev in reversed(rows) if ev.get("type") == kind), {})
+    receipt, reason = last("receipt"), remote_dispatch.REMOTE_STALL_REASON
+    if ((receipt.get("status"), receipt.get("state"), receipt.get("reason")) != ("failed", "failed", reason)
+            or receipt.get("sample_ref") != submit.get("sample_ref")
+            or last("worker_release").get("status") != "stopped_and_released" or last("release").get("status") != "attempt_failed"
+            or any(is_needs_human_receipt(ev) for ev in rows)):
+        return None
+    tip, error = remote_dispatch._ls_remote_commit(submit.get("repo"), branch, config_dir=config_dir, git_runner=None)
+    before = next((ev.get("reason") for ev in reversed(rows) if ev.get("type") == "supervisor_message"
+                   and ev.get("status") == WRITER_BRANCH_BEFORE and ev.get("branch") == branch), None)
+    undelivered = error == "remote_commit_not_found" or (not error and tip and before == f"pre_head:{tip}")
+    status = WRITER_NO_DELIVERY if undelivered else WRITER_DELIVERY_UNPROVEN
+    with history.exclusive_lock():
+        # Keep the first decision even if two readers observe different branch heads.
+        for ev in reversed(history.read_events()):
+            if (ev.get("type") == "supervisor_message" and ev.get("node") == node and ev.get("attempt") == number
+                    and ev.get("fence") == fence and ev.get("status") in (WRITER_NO_DELIVERY, WRITER_DELIVERY_UNPROVEN)):
+                return reason if ev["status"] == WRITER_NO_DELIVERY else None
+        history.append({"type": "supervisor_message", "node": node, "attempt": number, "fence": fence, "branch": branch,
+                        "status": status, "reason": reason if undelivered else (error or f"branch_sha:{tip}"), "timestamp": time.time()})
+    return reason if undelivered else None
+
+
 def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
                 impl_id, node_ref, review_state, review_state_path, review_budget_s, task, upstream_tip, batch,
                 *, batch_route_lock, review_time_left, fmt_cmd, fail, run_json, sh, run_ok, collect_local,
                 pinned_env, publish_review, publish_rework=None, writer_revision, clock):
     """Bind the driver’s route, dispatch, and collection sequence to one slot owner."""
-    from . import accept, cli, dispatch, exec_local, remote_dispatch, rework_writer, scheduler
-    from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, write_json
+    from . import accept, cli, cursor_cloud, dispatch, exec_local, remote_dispatch, rework_writer, scheduler
+    from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, undelivered_attempts, write_json
 
     holds = _DriverSlots(history, cfg_dir)
     parse_json = accept.parse_driver_response
 
+    def renewable(nid):
+        """True when the writer's last attempt delivered nothing and the order may start another."""
+        return (nid == impl_id and record_undelivered(history, nid, cfg_dir) is not None
+                and len(undelivered_attempts(history.read_events(), nid)) <= MAX_UNDELIVERED_RETRIES)
+
     def drive(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
+        while True:
+            try:
+                return drive_attempt(nid, ho, spec_fn, on_routed, _run_deadline=_run_deadline)
+            except _WriterUndelivered:
+                if writer_revision()[1]:
+                    task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
+
+    def drive_attempt(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
         review_time_left()
         base_sha, feedback = writer_revision()
         reworking = bool(feedback and nid == impl_id)
@@ -323,12 +416,23 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         if is_review and isinstance(recorded_reason, str) and recorded_reason in MALFORMED_VERDICT:
             accept.check_remote_review_binding(history, nid, recorded_reason, cfg_dir, review_time_left)
             raise MalformedVerdict(f"{nid}: {recorded_reason}")
-        if rec_ev and not a.retry_failed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
+        renewed = bool(rec_ev) and not dispatch.remote_writer_ok(rec_ev, False) and renewable(nid)
+        if rec_ev and not a.retry_failed and not renewed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
-        prefailed = any(e.get("type") == "receipt" and e.get("state") == "before_submit_point" for e in post_claim)
-        if prefailed and not sub_ev and not a.retry_failed:
-            fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
+        if renewed:
+            evs = history.read_events()  # The eligibility check may have recorded the Gemini branch decision.
+        undelivered = undelivered_attempts(evs, nid) if nid == impl_id else {}
+        last_sub = dispatch.latest_node(evs, nid)[0]
+        last_reason = undelivered.get(last_sub.get("attempt"))
+        prefailed = next((i for i in reversed(range(len(post_claim))) if post_claim[i].get("type") == "receipt"
+                          and post_claim[i].get("state") == "before_submit_point"), None)
+        if prefailed is not None and not sub_ev and not a.retry_failed:
+            # Only a replacement in the middle of its normal pre-submit reroute may continue on plain resume.
+            if not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
+                    and any(e.get("type") == "dispatch_failed" and e.get("status") == "pre_submit_failure"
+                            and e.get("fence") == evs[ci].get("fence") for e in post_claim[prefailed + 1:])):
+                fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         if pending_sub:
             placement, disp, attempt = dispatch.placement_of(rt_ev, sub_ev), {"status": "submitted", "dispatch_id": sub_ev.get("sample_ref")}, int(sub_ev.get("attempt") or (evs[ci].get("attempt") if ci >= 0 else 1) or 1)
             if on_routed: on_routed()
@@ -341,7 +445,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 claim = evs[ci]
                 attempt = int(claim.get("attempt") or 1)
             else:
-                if nid == impl_id: accept.check_writer_budget(evs, impl_id, rewrite)
+                if nid == impl_id:
+                    accept.check_writer_budget(evs, impl_id, rewrite)
                 nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
@@ -350,35 +455,70 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 attempt = int(claim.get("attempt") or 1)
             failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
-            overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
+            overrides = [*(["--base-sha", base_sha] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
+            used_branches = {e["branch"] for e in evs if e.get("node") == nid and e.get("branch")
+                             and (e.get("type") == "submit" or e.get("type") == "receipt" and e.get("commit"))}
+            task_id = last_sub.get("graph") or last_sub.get("feature") or nid
             batch_writer = batch and not is_review
             reroute_on_cap = batch_writer or is_review
             lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             capacity_left = lambda: max(0.0, deadline - clock())
+            noted_branches = set()  # A capacity wait repeats the dispatch, also through a new route. Look once per claim.
             while True:
                 if lock is not None: lock.acquire()
                 try:
-                    decision = rework_writer.writer_decision(
-                        decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
-                        run_json=run_json, capacity_wait=capacity_left, wait_lock=lock, events=evs,
-                        step=rework_writer.review_route_step(evs, impl_id, nid) if is_review else f"route {nid}",
-                    )
+                    try:
+                        decision = rework_writer.writer_decision(
+                            decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
+                            run_json=run_json, capacity_wait=capacity_left, wait_lock=lock, events=evs,
+                            step=rework_writer.review_route_step(evs, impl_id, nid) if is_review else
+                            f"route {nid}" + (f" (last attempt: {last_reason})" if last_reason else ""),
+                        )
+                    except ReviewNeedsHuman as exc:
+                        if last_reason: exc.args = (f"{exc} (last attempt: {last_reason})",)
+                        raise
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
+                    branch = dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")
+                    if undelivered:
+                        if placement != "local":
+                            number = attempt
+                            if placement in cursor_cloud._CLOUD_ROWS:
+                                number += cursor_cloud._prior_retries(history.read_events(), nid)
+                            branch = f"workro/{remote_dispatch._cloud_task(task_id, number)}"
+                        elif branch in used_branches:
+                            # Publication also accepts the node's default branch when it is still unused.
+                            branch = dispatch.default_branch_for_node(nid)
+                        if branch in used_branches:
+                            # This lane cannot use a fresh, publishable branch for the claim. Route another.
+                            history.append({"type": "dispatch_failed", "status": "pre_submit_failure", "node": nid,
+                                            "attempt": attempt, "fence": claim["fence"], "lane": decision.get("lane_id") or decision["lane"],
+                                            "reason": "writer_branch_already_used", "timestamp": time.time()})
+                            decision = {}
+                            continue
                     if on_routed: on_routed()
                     if is_review and placement != "local":
                         publish_review()
                     elif reworking and placement != "local" and publish_rework is not None:
                         publish_rework()
+                    def launch(cmd, dispatch_env):
+                        if nid == impl_id and placement == "agy_cloud":
+                            target = f"workro/{remote_dispatch._cloud_task(task_id, attempt)}"
+                            if target not in noted_branches:
+                                note_branch_before(history, cfg_dir, nid, claim, ho.get("repo"), target)
+                                noted_branches.add(target)
+                        return sh(cmd, dispatch_env)
+
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     disp = run_json(
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
+                         *(["--branch", branch] if reworking or undelivered else []),
                          *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=reroute_on_cap,
                         review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
-                        invoke=holds.dispatch(sh, nid, claim, decision, seat_kind),
+                        invoke=holds.dispatch(launch, nid, claim, decision, seat_kind),
                     )
                 finally:
                     if lock is not None: lock.release()
@@ -408,6 +548,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)
                 if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
                 if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
+            if renewable(nid): raise _WriterUndelivered
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(history.read_events(), nid)) is not None:
                 task.hook = None
