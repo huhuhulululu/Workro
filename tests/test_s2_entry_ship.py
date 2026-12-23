@@ -5,12 +5,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from workro import entry_ship, notify
+from workro import entry, entry_ship, notify
 from workro.accept_policy import HIGH_RISK_REVIEW_ROLES
 from workro.deploy_hosts import checked_answer
 from workro.ledger import Ledger
 
-REPO, BASE, HEAD, MERGE, LAST = "org/demo", "b" * 40, "c" * 40, "d" * 40, "e" * 40
+REPO, BASE, HEAD, MERGE, LAST = entry.GO_REPOS[0], "b" * 40, "c" * 40, "d" * 40, "e" * 40
 
 
 def pull(merge=None, *, head=HEAD, closed=False):

@@ -37,6 +37,16 @@ def pr_links(repo, children):
     return [child.get("pr_url") or f"https://{ship.Hosted(repo).host}/{repo}/pull/{child['pr']}" for child in children]
 
 
+def pull_child(repo, child, deps):
+    info = deps.pull(repo, child["pr"])
+    if not isinstance(info, dict):
+        raise entry.PhaseRefused("pr_unverified", deps.resume_command())
+    url = info.get("html_url")
+    if isinstance(url, str) and url.strip():
+        child["pr_url"] = url
+    return info
+
+
 def add_links(fields, repo, children):
     # The report has no link field, so its next step names the pull requests.
     if links := pr_links(repo, children):
@@ -45,6 +55,9 @@ def add_links(fields, repo, children):
 
 def run(run_dir, journal, *, deps):
     repo, merges = journal["repo"], dict(journal["merges"])
+    _, refusal = decide(repo)
+    if refusal:
+        return dict(entry._refused("ship", refusal), next_command=deps.resume_command())
     children = [dict(child) for child in journal["children"]]
     fields = {"phase": "ship", "repo": repo}
 
@@ -65,10 +78,10 @@ def run(run_dir, journal, *, deps):
     for child in children:
         pr, head = child["pr"], child["head"]
         fields.update(pr=pr, head=head, merge_commit=None)
-        info = deps.pull(repo, pr)
-        url = info.get("html_url")
-        if isinstance(url, str) and url.strip():
-            child["pr_url"] = url
+        try:
+            info = pull_child(repo, child, deps)
+        except entry.PhaseRefused as exc:
+            return refuse(exc.reason)
         if info.get("merged"):
             commit = _normalize_git_sha(info.get("merge_commit_sha"))
             if not commit:

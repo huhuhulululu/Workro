@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from . import entry_bot_repo
+from . import entry, entry_bot_repo
 from .accept_core import _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
@@ -68,9 +68,10 @@ def _deploy(run_dir, repo, commit, deps, hosts):
 
 
 def run(run_dir: Path, journal: dict, *, deps) -> dict:
-    if entry_bot_repo.decide(journal["repo"])[0]:
+    if journal["repo"] not in entry.GO_REPOS:
         return entry_bot_repo.run(run_dir, journal, deps=deps)
     repo, state_dir = journal["repo"], journal["state_dir"]
+    children = [dict(child) for child in journal["children"]]
     merges = dict(journal["merges"])
     hosts = {answer["name"]: answer for answer in journal["hosts"]}
     fields = {"phase": "ship", "repo": repo}
@@ -82,19 +83,24 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
         fields["hosts"] = [dict(label=h["name"], commit=h["commit"], drift=int(h["drift"]),
                                release_hash=h["release_sha256"] or "unknown") for h in hosts.values()]
         try:
-            entry_bot_repo.add_links(fields, repo, journal["children"])
+            entry_bot_repo.add_links(fields, repo, children)
             deps.notify(run_dir, fields, journal["origin"], "status")
         except Exception:
             pass  # Notification delivery must not change the recorded phase outcome.
-        return dict(phase="ship", status=status, reason=reason, next_command=command,
-                    updates=dict(merges=merges, hosts=list(hosts.values())))
+        updates = dict(merges=merges, hosts=list(hosts.values()))
+        if children != journal["children"]:
+            updates["children"] = children
+        return dict(phase="ship", status=status, reason=reason, next_command=command, updates=updates)
 
     commit = None
-    for child in journal["children"]:
+    for child in children:
         pr, head, risk = child["pr"], child["head"], child["risk"]
         child_state_dir = child.get("engine_state_dir") or state_dir
         fields.update(pr=pr, head=head, merge_commit=None)
-        info = deps.pull(repo, pr)
+        try:
+            info = entry_bot_repo.pull_child(repo, child, deps)
+        except entry.PhaseRefused as exc:
+            return finish("refused", exc.reason, exc.next_command)
         if (info.get("head") or {}).get("sha") != head:
             return finish("refused", "head_moved")
         if not info.get("merged"):
@@ -125,7 +131,10 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
             for path in paths:
                 argv.extend(["--verdict", path])
             rc, output = deps.ship(argv)
-            info = deps.pull(repo, pr)
+            try:
+                info = entry_bot_repo.pull_child(repo, child, deps)
+            except entry.PhaseRefused as exc:
+                return finish("refused", exc.reason, exc.next_command)
             if not info.get("merged") or (info.get("head") or {}).get("sha") != head:
                 if rc:
                     lines = output.rstrip().splitlines()

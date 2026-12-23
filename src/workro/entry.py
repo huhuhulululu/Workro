@@ -203,6 +203,9 @@ def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
 
 def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
     retry = deps.manual_command("resume", journal)
+    _, refusal = entry_bot_repo.decide(journal["repo"])
+    if refusal:
+        raise PhaseRefused(refusal, retry)
     merges = journal["merges"]
     if any(str(child.get("pr")) not in merges for child in journal["children"]):
         raise PhaseRefused("missing_merge", retry)
