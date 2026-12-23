@@ -913,6 +913,8 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
                 cmd.append("--no-rework")
             if a.scope_check_off:
                 cmd.append("--scope-check-off")
+            if a.no_auto_merge:
+                cmd.append("--no-auto-merge")
             tip = run_task(args, cmd[1:], batch=True)
             print(f"[{rid}] Next command: gh pr list --repo {shlex.quote(a.repo)}")
             return tip
