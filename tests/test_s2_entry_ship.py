@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from workro import entry_ship, notify
 from workro.accept_policy import HIGH_RISK_REVIEW_ROLES
@@ -23,6 +23,9 @@ class EntryShipTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.run_dir = Path(os.path.realpath(temp.name))
+        config = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.run_dir / "config")})
+        config.start()
+        self.addCleanup(config.stop)
         self.engine = self.run_dir / "engine"
         self.ledger = Ledger(str(self.engine))
         spec = self.run_dir / "spec.json"

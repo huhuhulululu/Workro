@@ -7,6 +7,7 @@ import secrets
 from copy import deepcopy
 from pathlib import Path
 
+from . import entry_bot_repo
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -75,7 +76,8 @@ def _spec_deps(spec: dict) -> list[str]:
     return deps
 
 
-def _write_wave_specs(run_dir: Path, specs: list[dict], risk_floor: str, existing=(), *, strip_deps: bool = False) -> list[str]:
+def _write_wave_specs(run_dir: Path, specs: list[dict], risk_floor: str, existing=(), *, strip_deps: bool = False,
+                      pinned: bool = True) -> list[str]:
     floor = _RISKS.index(risk_floor)
     seen = set(existing)
     paths = []
@@ -83,10 +85,11 @@ def _write_wave_specs(run_dir: Path, specs: list[dict], risk_floor: str, existin
         dest = run_dir / f"{spec['id']}.spec.json"
         if dest.parent != run_dir or str(dest) in seen:
             raise ValueError("invalid spec path")
-        commands = dict.fromkeys((*PINNED_VERIFY, *spec.get("verify", [])))
         own = spec.get("risk")
         risk = risk_floor if own is None else _RISKS[max(floor, _RISKS.index(own))]
-        doc = dict(spec, risk=risk, verify=list(commands))
+        doc = dict(spec, risk=risk)
+        if pinned:
+            doc["verify"] = list(dict.fromkeys((*PINNED_VERIFY, *spec.get("verify", []))))
         if strip_deps:
             doc.pop("hard_deps", None)
             if "depends_on" in spec or "hard_deps" in spec:
@@ -162,7 +165,7 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
                 ready.append(spec)
         if not ready and deferred:
             raise PhaseRefused("deferred_unstartable")
-        paths = _write_wave_specs(run_dir, ready, journal["risk"])
+        paths = _write_wave_specs(run_dir, ready, journal["risk"], pinned=journal["repo"] in GO_REPOS)
         return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
                     updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred, **engine_updates))
     except PhaseRefused as exc:
@@ -227,7 +230,8 @@ def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
     if merged_commits and (not callable(contains) or not contains(journal["repo"], new_base, merged_commits)):
         raise PhaseRefused("base_missing_merge", retry)
     try:
-        wave_specs = _write_wave_specs(run_dir, ready, journal["risk"], journal["specs"], strip_deps=True)
+        wave_specs = _write_wave_specs(run_dir, ready, journal["risk"], journal["specs"], strip_deps=True,
+                                       pinned=journal["repo"] in GO_REPOS)
     except (OSError, ValueError) as exc:
         raise PhaseRefused("plan_dir_incomplete", retry) from exc
     next_wave = journal.get("wave", 1) + 1
@@ -310,8 +314,9 @@ def _run(run_dir, journal, deps):
 
 
 def start(requirement, repo, *, risk, state_root, deps) -> dict:
-    if repo not in GO_REPOS:
-        return _refused("handoff", "repo_not_enabled")
+    _, refusal = entry_bot_repo.decide(repo)
+    if refusal:
+        return _refused("handoff", refusal)
     checkout_src = getattr(deps, "checkout", "")
     origin_src = getattr(deps, "origin", None)
     try:
@@ -349,4 +354,8 @@ def resume(run, *, state_root, deps) -> dict:
     if getattr(lock, "refusal", None) is not None:
         return lock.refusal
     with lock:
-        return _run(run_dir, json.loads((run_dir / "journal.json").read_text()), deps)
+        journal = json.loads((run_dir / "journal.json").read_text())
+        _, refusal = entry_bot_repo.decide(journal["repo"])
+        if refusal:
+            return dict(_refused(journal["phase"], refusal), next_command=deps.manual_command("resume", journal))
+        return _run(run_dir, journal, deps)

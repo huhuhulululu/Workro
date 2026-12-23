@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from . import entry_bot_repo
 from .accept_core import _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
@@ -67,6 +68,8 @@ def _deploy(run_dir, repo, commit, deps, hosts):
 
 
 def run(run_dir: Path, journal: dict, *, deps) -> dict:
+    if entry_bot_repo.decide(journal["repo"])[0]:
+        return entry_bot_repo.run(run_dir, journal, deps=deps)
     repo, state_dir = journal["repo"], journal["state_dir"]
     merges = dict(journal["merges"])
     hosts = {answer["name"]: answer for answer in journal["hosts"]}
@@ -79,6 +82,7 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
         fields["hosts"] = [dict(label=h["name"], commit=h["commit"], drift=int(h["drift"]),
                                release_hash=h["release_sha256"] or "unknown") for h in hosts.values()]
         try:
+            entry_bot_repo.add_links(fields, repo, journal["children"])
             deps.notify(run_dir, fields, journal["origin"], "status")
         except Exception:
             pass  # Notification delivery must not change the recorded phase outcome.

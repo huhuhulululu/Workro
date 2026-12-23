@@ -314,7 +314,7 @@ class GoEndToEndTests(unittest.TestCase):
         with mock.patch.object(intake_split, "split_goal", side_effect=sg_hard_deps):
             rc, doc, _, err = self._go("Update alpha module.", "--repo", REPO)
         self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
-        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command", "deferred"})
+        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command", "deferred", "prs"})
         self.assertEqual(doc["deferred"], ["beta"])
         run_id = doc["run"]; jpath = self.state / "entry" / run_id / "journal.json"; journal = json.loads(jpath.read_text())
         self.assertEqual((journal["checkout"], journal["origin"], journal["base_sha"], journal["deferred"]), (str(self.target), "origin-1", remote_head, ["beta"]))
@@ -368,14 +368,14 @@ class GoEndToEndTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-B", "-c", script, "go", "a" * 6144, "--repo", REPO],
                               capture_output=True, text=True, timeout=10)
         doc = json.loads(proc.stdout.splitlines()[-1])
-        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command", "deferred"})
+        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command", "deferred", "prs"})
         self.assertEqual((proc.returncode, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
                          (1, "handoff", "refused", "entry_state_unavailable", []))
 
     def test_kills_refusals_hard_deps_and_disabled_repo(self):
         # Disabled repo starts nothing
         rc, doc, _, _ = self._go("Nope.", "--repo", "other/Repo")
-        self.assertEqual((rc, doc["status"], doc["reason"], list(self.state.iterdir())), (1, "refused", "repo_not_enabled", []))
+        self.assertEqual((rc, doc["status"], doc["reason"], list(self.state.iterdir())), (1, "refused", "repo_policy_missing_entry", []))
         # Kill between split and journal write -> resumes with same specs & no second split worker; half-written plan_dir refused
         orig_write = entry._write_json
         class _Kill(BaseException): pass
