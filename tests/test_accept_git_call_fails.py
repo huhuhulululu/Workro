@@ -130,6 +130,20 @@ class LocalAcceptTests(_Case):
                     self.assertEqual([r["node"] for r in self._rows("accept")].count(role), 1)
                     self.assertEqual(self._rows("reject"), [])
 
+    def test_failed_fetch_removes_its_stale_ref_lock_before_retry(self):
+        def leave_ref_lock(argv, _timeout):
+            clean_repo = Path(accept_core._split_git_argv(argv)[0][2])
+            lock = clean_repo / "refs" / "heads" / "src" / "heads" / "writer.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch()
+
+        for role in ("review", "writer"):
+            with self.subTest(role=role):
+                self._before(role)
+                result = self._accept(role, FlakyGit("fetch", 1, on_fail=leave_ref_lock))
+                self.assertTrue(result.ok, result)
+                self.assertEqual((self.pauses, self._rows("reject")), ([2.0], []))
+
     def test_every_other_git_call_is_repeated_too(self):
         def half_done(argv, _timeout):
             prefix, verb, args = accept_core._split_git_argv(argv)
@@ -283,6 +297,19 @@ class RemoteAcceptTests(_Case):
                 result = self._accept(FlakyGit(verb, 1, way=way, skip=skip))
                 self.assertTrue(result.accepted, result.decision)
                 self.assertEqual((self.pauses, [r["type"] for r in self._rows()]), ([2.0], ["accept"]))
+
+    def test_failed_scratch_fetch_removes_its_stale_ref_lock_before_retry(self):
+        self._fresh()
+
+        def leave_ref_lock(argv, _timeout):
+            scratch_repo = Path(accept_core._split_git_argv(argv)[0][2])
+            lock = scratch_repo / ".git" / "refs" / "remotes" / "workro" / "target.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch()
+
+        result = self._accept(FlakyGit("fetch", 1, on_fail=leave_ref_lock))
+        self.assertTrue(result.accepted, result.decision)
+        self.assertEqual((self.pauses, [r["type"] for r in self._rows()]), ([2.0], ["accept"]))
 
     def test_three_failures_record_nothing_and_the_next_acceptance_is_good(self):
         for verb in ("fetch", "diff", "merge-base"):

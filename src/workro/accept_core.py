@@ -363,6 +363,40 @@ def _drop_partial_checkout(argv: Sequence[str]) -> None:
                 with contextlib.suppress(OSError):
                     path.unlink()
 
+def _drop_failed_fetch_locks(argv: Sequence[str]) -> None:
+    """Remove ref locks left by a failed fetch in the acceptance's own scratch repository."""
+    prefix, verb, _args = _split_git_argv(argv)
+    if verb != "fetch" or "-C" not in prefix:
+        return
+    repo = Path(prefix[prefix.index("-C") + 1])
+    dot_git = repo / ".git"
+    if dot_git.is_dir() and not dot_git.is_symlink():
+        git_dir = dot_git
+    elif dot_git.exists() or dot_git.is_symlink():
+        return
+    else:
+        git_dir = repo
+    refs = git_dir / "refs"
+    if refs.is_dir() and not refs.is_symlink():
+        for root, dirs, files in os.walk(refs, topdown=True, followlinks=False):
+            dirs[:] = [name for name in dirs if not (Path(root) / name).is_symlink()]
+            for name in files:
+                if not name.endswith(".lock"):
+                    continue
+                lock = Path(root) / name
+                try:
+                    if stat.S_ISREG(lock.lstat().st_mode):
+                        lock.unlink()
+                except OSError:
+                    pass
+    for name in ("FETCH_HEAD.lock", "packed-refs.lock", "shallow.lock"):
+        lock = git_dir / name
+        try:
+            if stat.S_ISREG(lock.lstat().st_mode):
+                lock.unlink()
+        except OSError:
+            pass
+
 class _AcceptGit:
     """Runner for the git calls of one acceptance: returns only answers, repeats the rest, then raises _GitNoAnswer.
 
@@ -406,6 +440,8 @@ class _AcceptGit:
         end = _git_clock() + limit
         res, err = _invoke_runner(self.runner, argv, cwd=cwd, env=env, timeout=limit)
         if res is None:
+            if verb == "fetch":
+                _drop_failed_fetch_locks(argv)
             raise _GitNoAnswer(kind, err or "git gave no result")
         answer = res.returncode == 0 or (verb == "merge-base" and res.returncode == 1)
         if not answer and res.returncode > 0 and verb in ("rev-parse", "merge-base"):
@@ -415,6 +451,8 @@ class _AcceptGit:
                                           timeout=max(0.001, end - _git_clock()))
                 answer = answer or (probe is not None and probe.returncode == 1)
         if not answer and not (self.answered is not None and self.answered(res)):
+            if verb == "fetch":
+                _drop_failed_fetch_locks(argv)
             raise _GitNoAnswer(kind, res.stderr.strip() or f"git {verb} ended with code {res.returncode}")
         return res.returncode, res.stdout, res.stderr
 
