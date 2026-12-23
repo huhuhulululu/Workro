@@ -9,6 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import entry_bot_repo, entry_wait, notify
+from .entry_bot_repo import add_links
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -275,24 +276,85 @@ class _HeldNotify:
         self.message = (run_dir, fields, origin, message_type)
 
 
+def _scrub_notify_fields(fields):
+    reason = notify._CTRL_RE.sub(" ", str(fields["reason"] or "")).encode("utf-8", "replace").decode("utf-8")
+    fields = dict(fields, reason=reason.strip() or "unspecified")
+    for key in ("resume_command", "next_step"):
+        try:
+            if fields.get(key) is not None:
+                notify._check_str(fields[key], key).encode("utf-8")
+        except ValueError:
+            fields = dict(fields)
+            del fields[key]
+    return fields
+
+
+def _write_wave_report(run_dir, fields):
+    try:
+        notify.write_report(run_dir, _scrub_notify_fields(fields))
+    except Exception:
+        pass
+
+
 def _send(deps, run_dir, fields, origin, message_type="handoff"):
     """Send one report to the origin. No failure here may change the outcome of the run."""
     try:
         send = getattr(deps, "notify", None)
         if not callable(send):
             return
-        # The report requires a reason, so keep the printable part of one that it would refuse.
-        reason = notify._CTRL_RE.sub(" ", str(fields["reason"] or "")).encode("utf-8", "replace").decode("utf-8")
-        fields = dict(fields, reason=reason.strip() or "unspecified")
-        for key in ("resume_command", "next_step"):
-            try:
-                if fields.get(key) is not None:
-                    notify._check_str(fields[key], key).encode("utf-8")
-            except ValueError:
-                del fields[key]
-        send(run_dir, fields, origin, message_type)
+        send(run_dir, _scrub_notify_fields(fields), origin, message_type)
     except Exception:
         pass
+
+
+def _read_notify_outcome(run_dir: Path):
+    path = run_dir / "notify.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data.get("outcome") if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _stored_ship_result(run_dir: Path, journal: dict) -> dict:
+    receipt = run_dir / "entry-ship-result.json"
+    if receipt.exists():
+        return json.loads(receipt.read_text())
+    return {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
+
+
+def _final_notify_fields(journal: dict, result: dict) -> dict:
+    fields = dict(phase=result["phase"], state="succeeded" if result["status"] == "done" else result["status"],
+                  reason=result["reason"], repo=journal["repo"], resume_command=result.get("next_command") or None)
+    children = list(journal.get("children") or [])
+    hosts = journal.get("hosts") or []
+    if hosts:
+        fields["hosts"] = [dict(label=h["name"], commit=h["commit"], drift=int(h["drift"]),
+                                release_hash=h.get("release_sha256") or "unknown") for h in hosts]
+    if children:
+        child = children[-1]
+        pr = child.get("pr")
+        if pr is not None:
+            fields["pr"] = pr
+        head = child.get("head")
+        if head:
+            fields["head"] = head
+        merge = (journal.get("merges") or {}).get(str(pr))
+        if merge:
+            fields["merge_commit"] = merge
+    try:
+        add_links(fields, journal["repo"], children)
+    except Exception:
+        pass
+    return fields
+
+
+def _retry_failed_final_notify(run_dir, journal, result, deps):
+    if _read_notify_outcome(run_dir) != "failed":
+        return
+    _send(deps, run_dir, _final_notify_fields(journal, result), journal.get("origin"))
 
 
 def _tell(run_dir, journal, result, deps):
@@ -308,9 +370,9 @@ def _run(run_dir, journal, deps, publish_start=None):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
     if journal["phase"] == "ship" and journal["status"] == "done":
-        if receipt.exists():
-            return json.loads(receipt.read_text())
-        return {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
+        result = _stored_ship_result(run_dir, journal)
+        _retry_failed_final_notify(run_dir, journal, result, deps)
+        return result
     journal.setdefault("wave", 1)
     journal.setdefault("wave_specs", list(journal.get("specs", [])))
     journal.setdefault("engine_commit", "")
@@ -374,10 +436,14 @@ def _run(run_dir, journal, deps, publish_start=None):
                 # Ship uses a done journal to replay the final receipt on resume.
                 journal["status"] = "running"
         # A refused next wave replaces the ship result. Sending both would repeat both on every resume.
-        told = name == "ship" and phase_deps.message is not None and result is phase_result
-        if told:
-            # Before the journal write: a resume of a finished run only replays the receipt.
-            _send(deps, *phase_deps.message)
+        held = name == "ship" and phase_deps.message is not None and result is phase_result
+        if held:
+            run_dir_msg, fields, origin, message_type = phase_deps.message
+            if advance:
+                _write_wave_report(run_dir_msg, fields)
+            else:
+                # Before the journal write: a resume of a finished run only replays the receipt.
+                _send(deps, run_dir_msg, fields, origin, message_type)
         try:
             if name == "ship" and result["status"] == "done" and not advance:
                 # The journal commits completion. Ignore any receipt until that write succeeds.
@@ -389,7 +455,7 @@ def _run(run_dir, journal, deps, publish_start=None):
         if checkpoint:
             checkpoint("after_write", phase=name, journal=dict(journal))
         if not advance:
-            return result if told else _tell(run_dir, journal, result, deps)
+            return result if held else _tell(run_dir, journal, result, deps)
 
 
 def start(requirement, repo, *, risk, state_root, deps) -> dict:
