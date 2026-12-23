@@ -1518,5 +1518,691 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             )
 
 
+class EarlierWriterAttemptExclusionTests(unittest.TestCase):
+    """Delivered earlier writer attempts widen review exclusion with safe fallback."""
+
+    STUB_CONFIG = {
+        "lanes": {"lanes": []},
+        "routing": {"ratings": []},
+        "repo_policy": {"repos": {"example/synth-repo": False}},
+    }
+    STUB_SNAPSHOT = {"taken_at": "2026-12-23T00:00:00Z"}
+
+    def _record_delivered_attempt(
+        self, ledger, sched, node_id, claim, *, family=None, model=None, commit=None,
+        receipt_family=None, receipt_model=None, status="completed", state=None,
+        exit_code=0, now=110.0, include_model=True, include_receipt_model=True,
+    ):
+        node = sched.nodes[node_id]
+        dispatch_id = f"ctx_synth_{node_id}_{claim['attempt']}_{claim['fence']}"
+        common = {
+            "node": node_id,
+            "node_type": node["type"],
+            "attempt": claim["attempt"],
+            "fence": claim["fence"],
+            "timestamp": now,
+            "sample_ref": dispatch_id,
+        }
+        if node.get("graph"):
+            common["graph"] = node["graph"]
+        sub_ev = {"type": "submit", **common, "state": "submitted", "status": "submitted"}
+        rec_ev = {
+            "type": "receipt", **common, "status": status, "exit_code": exit_code,
+            "state": status if state is None else state,
+        }
+        if family is not None:
+            sub_ev["family"] = family
+        if include_model and model is not None:
+            sub_ev["model"] = model
+        eff_rec_family = family if receipt_family is None else receipt_family
+        eff_rec_model = model if receipt_model is None else receipt_model
+        if eff_rec_family is not None:
+            rec_ev["family"] = eff_rec_family
+        if include_receipt_model and eff_rec_model is not None:
+            rec_ev["model"] = eff_rec_model
+        if commit is not None:
+            rec_ev["commit"] = commit
+        ledger.append_many([sub_ev, rec_ev])
+        return sub_ev, rec_ev
+
+    def _setup_cli_env(self, root):
+        cfg_dir = os.path.join(root, "cfg")
+        home_dir = os.path.join(root, "home")
+        state_dir = os.path.join(root, "state")
+        os.makedirs(cfg_dir, exist_ok=True)
+        os.makedirs(home_dir, exist_ok=True)
+        os.makedirs(state_dir, exist_ok=True)
+        return cfg_dir, home_dir, state_dir
+
+    def _invoke_cli(self, state_dir, cfg_dir, home_dir, *args, next_node=None):
+        import io
+        from unittest.mock import patch
+        from workro import cli
+
+        out, err = io.StringIO(), io.StringIO()
+        env = {
+            "HOME": home_dir,
+            "WORKRO_CONFIG_DIR": cfg_dir,
+            "WORKRO_STATE_DIR": state_dir,
+        }
+        if next_node is not None:
+            env["WORKRO_NEXT_NODE"] = next_node
+        with patch("sys.stdout", out), patch("sys.stderr", err), patch.dict(os.environ, env, clear=False):
+            if next_node is None:
+                os.environ.pop("WORKRO_NEXT_NODE", None)
+            code = cli.main(["--state-dir", state_dir, *args])
+        rows = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        return code, rows, err.getvalue()
+
+    def _intake_and_plan_draft_split(self, root, state_dir, cfg_dir, home_dir, *, risk="normal"):
+        handover_path = os.path.join(root, "handover.json")
+        review_node = {
+            "id": "rev-1",
+            "type": "review",
+            "risk": risk,
+            "hard_deps": ["w1"],
+            "review_of": "w1",
+        }
+        if risk == "high":
+            review_node["review_role"] = "blind_primary"
+        draft_split = [
+            {
+                "id": "w1",
+                "type": "implement",
+                "risk": risk,
+                "owned_files": ["src/synth.py"],
+                "source": {"plan_sha256": VALID_SHA, "approval": "appr-synth"},
+            },
+            review_node,
+        ]
+        if risk == "high":
+            draft_split.extend([
+                {
+                    "id": "rev-2",
+                    "type": "review",
+                    "risk": "high",
+                    "hard_deps": ["w1"],
+                    "review_of": "w1",
+                    "review_role": "blind_secondary",
+                },
+                {
+                    "id": "rev-sec",
+                    "type": "review",
+                    "risk": "high",
+                    "hard_deps": ["w1"],
+                    "review_of": "w1",
+                    "review_role": "security",
+                },
+            ])
+        record = {
+            "item_ref": "item-synth",
+            "repo": "example/synth-repo",
+            "acceptance": ["checks pass"],
+            "data_level": "normal",
+            "risk_tier": risk,
+            "handed_at": "2026-12-23T00:00:00Z",
+            "kind": "implement",
+            "draft_split": draft_split,
+        }
+        Path(handover_path).write_text(json.dumps(record), encoding="utf-8")
+        code, _rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "intake-handover", handover_path)
+        self.assertEqual(code, 0, err)
+        code, _rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "plan", "item-synth")
+        self.assertEqual(code, 0, err)
+
+    def _complete_cli_writer_attempt(
+        self, state_dir, cfg_dir, home_dir, *, family, model, commit, reject_after=False,
+    ):
+        code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "next", next_node="w1")
+        self.assertEqual((code, rows[0].get("node")), (0, "w1"), err)
+        attempt, fence = rows[0]["attempt"], rows[0]["fence"]
+        common = {
+            "node": "w1", "node_type": "implement", "attempt": attempt, "fence": fence,
+            "family": family, "model": model, "sample_ref": f"ctx_synth_w1_{attempt}_{fence}",
+        }
+        events = [
+            {"type": "route", "placement": "local", "lane": "stub-lane", "agent": "agy",
+             "effort": "high", "account": "acct-alpha", "single_legal_candidate": True,
+             "reason": "routed", **common},
+            {"type": "submit", "status": "submitted", "state": "submitted", **common},
+            {"type": "receipt", "status": "completed", "state": "completed",
+             "exit_code": 0, "commit": commit, **common},
+        ]
+        if reject_after:
+            events.append({
+                "type": "reject", "node": "w1", "attempt": attempt, "fence": fence,
+                "reason": "review_rework", "commit": commit,
+            })
+        Ledger(state_dir).append_many(events)
+
+    def _stub_decision(self, *, family, model, lane_id="stub-lane", account="acct-alpha"):
+        return {
+            "placement": "local",
+            "lane_id": lane_id,
+            "agent": "agy",
+            "family": family,
+            "model": model,
+            "effort": "high",
+            "account": account,
+            "single_legal_candidate": True,
+            "excluded": [],
+        }
+
+    def test_a_normal_risk_rework_excludes_both_delivered_writer_families(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            w = make_node("w1", ["src/a.py"], risk="normal")
+            r = make_node("r1", [], deps=["w1"], typ="review", risk="normal", review_of="w1")
+            sched = Scheduler([w, r], ledger)
+
+            c1 = sched.claim("w1", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c1, family="google", model="gemini-3", commit="1" * 40, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w1", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+            c2 = sched.claim("w1", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+            )
+
+            ready = sched.ready(now=30.0)
+            self.assertEqual([n["id"] for n in ready], ["r1"])
+            self.assertEqual(ready[0]["exclude_families"], ["google", "openai"])
+            self.assertEqual(ready[0]["eligible_families"], ["anthropic", "cursor", "xai"])
+            detail = sched.review_exclusion("r1", now=30.0)
+            self.assertFalse(detail["blocked"])
+            self.assertEqual(detail["excluded"], frozenset({"google", "openai"}))
+
+    def test_b_high_risk_rework_excludes_both_delivered_families_and_keeps_sibling_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            nodes = [make_node("w", ["src/a.py"], risk="high")] + [
+                make_node(nid, [], deps=["w"], typ="review", risk="high", review_of="w", review_role=role)
+                for nid, role in (("p", "blind_primary"), ("s", "blind_secondary"), ("sec", "security"))
+            ]
+            sched = Scheduler(nodes, ledger)
+
+            c1 = sched.claim("w", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w", c1, family="google", model="gemini-3", commit="1" * 40, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+            c2 = sched.claim("w", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+            )
+
+            for seat in ("p", "s", "sec"):
+                excl = sched.review_exclusion(seat, now=30.0)
+                self.assertFalse(excl["blocked"], seat)
+                self.assertEqual(excl["excluded"], frozenset({"google", "openai"}), seat)
+
+            cp = sched.claim("p", now=31.0)
+            record_bound_completion(
+                ledger, sched, "p", cp, actual={"family": "anthropic", "model": "claude-sonnet-4-6"}, now=35.0,
+            )
+            cs = sched.claim("s", now=32.0)
+            record_bound_completion(
+                ledger, sched, "s", cs, actual={"family": "xai", "model": "grok-4"}, now=36.0,
+            )
+
+            excl_p = sched.review_exclusion("p", now=40.0)
+            excl_s = sched.review_exclusion("s", now=40.0)
+            excl_sec = sched.review_exclusion("sec", now=40.0)
+            self.assertEqual(excl_p["excluded"], frozenset({"google", "openai", "xai"}))
+            self.assertEqual(excl_s["excluded"], frozenset({"google", "openai", "anthropic"}))
+            self.assertEqual(excl_sec["excluded"], frozenset({"google", "openai", "anthropic", "xai"}))
+            self.assertEqual(excl_sec["eligible"], frozenset({"cursor"}))
+            self.assertEqual(len({excl_p["excluded"], excl_s["excluded"], excl_sec["excluded"]}), 3)
+
+    def test_c_commitless_and_failed_earlier_attempts_add_no_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            w = make_node("w1", ["src/a.py"], risk="normal")
+            r = make_node("r1", [], deps=["w1"], typ="review", risk="normal", review_of="w1")
+            sched = Scheduler([w, r], ledger)
+
+            # 1. Completed earlier attempt with NO commit -> adds no family.
+            c1 = sched.claim("w1", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c1, family="google", model="gemini-3", commit=None, now=12.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w1", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+
+            # 2. Failed earlier attempt (even with bad model or commit) -> adds no family and cannot block.
+            c2 = sched.claim("w1", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c2, family="anthropic", model="gpt-5.4",
+                commit="2" * 40, status="failed", exit_code=1, now=22.0,
+            )
+
+            # 3. Unconfirmed earlier receipt (even with commit) -> adds no family and cannot block.
+            c3 = sched.claim("w1", now=30.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c3, family="xai", model="grok-4",
+                commit="3" * 40, status="completed", state="writer_unconfirmed", exit_code=0, now=32.0,
+            )
+            ledger.append({
+                "type": "release", "node": "w1", "graph": "g-1",
+                "attempt": c3["attempt"], "fence": c3["fence"], "reason": "lease_expired_stopped",
+            })
+
+            # 4. Current attempt completes as openai -> only openai is excluded.
+            c4 = sched.claim("w1", now=40.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c4, family="openai", model="gpt-5.4", commit="4" * 40, now=42.0,
+            )
+
+            ready = sched.ready(now=50.0)
+            self.assertEqual([n["id"] for n in ready], ["r1"])
+            self.assertEqual(ready[0]["exclude_families"], ["openai"])
+            excl = sched.review_exclusion("r1", now=50.0)
+            self.assertFalse(excl["blocked"])
+            self.assertEqual(excl["excluded"], frozenset({"openai"}))
+
+    def test_d_route_fallback_on_family_count_records_review_families(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            cfg_dir, home_dir, state_dir = self._setup_cli_env(root)
+            self._intake_and_plan_draft_split(root, state_dir, cfg_dir, home_dir, risk="normal")
+            self._complete_cli_writer_attempt(
+                state_dir, cfg_dir, home_dir, family="google", model="gemini-3", commit="1" * 40, reject_after=True,
+            )
+            self._complete_cli_writer_attempt(
+                state_dir, cfg_dir, home_dir, family="openai", model="gpt-5.4", commit="2" * 40, reject_after=False,
+            )
+
+            seen_excluded = []
+
+            def stub_router(node, config, snapshot, now, **kwargs):
+                excluded = frozenset(kwargs.get("review_excluded_families") or ())
+                seen_excluded.append(excluded)
+                self.assertIn("openai", excluded)
+                self.assertNotIn("google", excluded)
+                return self._stub_decision(family="google", model="gemini-3")
+
+            with patch("workro.scheduler_graph.DEFAULT_CANDIDATE_FAMILIES", frozenset({"google", "openai"})), \
+                    patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", side_effect=stub_router):
+                code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "next", next_node="rev-1")
+                self.assertEqual((code, rows[0].get("node")), (0, "rev-1"), err)
+                code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed")), (0, True), err)
+
+            self.assertEqual(seen_excluded, [frozenset({"openai"})])
+            route_events = [
+                ev for ev in Ledger(state_dir).read_events()
+                if ev.get("type") == "route" and ev.get("node") == "rev-1"
+            ]
+            self.assertEqual(len(route_events), 1)
+            self.assertEqual(route_events[0]["family"], "google")
+            self.assertEqual(route_events[0]["review_families"], ["google"])
+            self.assertNotIn("openai", route_events[0]["review_families"])
+
+        # Multi-earlier-family fallback (default 5-family pool): review_families is sorted, unique, and omits latest.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            cfg_dir, home_dir, state_dir = self._setup_cli_env(root)
+            self._intake_and_plan_draft_split(root, state_dir, cfg_dir, home_dir, risk="normal")
+            for idx, (fam, mod) in enumerate((
+                ("xai", "grok-4"),
+                ("google", "gemini-3"),
+                ("cursor", "composer-1"),
+                ("google", "gemini-3"),
+                ("anthropic", "claude-sonnet-4-6"),
+            ), start=1):
+                self._complete_cli_writer_attempt(
+                    state_dir, cfg_dir, home_dir, family=fam, model=mod, commit=f"{idx}" * 40, reject_after=True,
+                )
+            self._complete_cli_writer_attempt(
+                state_dir, cfg_dir, home_dir, family="openai", model="gpt-5.4", commit="9" * 40, reject_after=False,
+            )
+            code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "next", next_node="rev-1")
+            self.assertEqual((code, rows[0].get("node")), (0, "rev-1"), err)
+
+            # Router attempting to pick the latest writer family must be refused.
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", return_value=self._stub_decision(family="openai", model="gpt-5.4")):
+                code, rows, _ = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed"), rows[0].get("reason")), (1, False, "no_eligible_reviewer_family"))
+
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", return_value=self._stub_decision(family="google", model="gemini-3")):
+                code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed")), (0, True), err)
+
+            route_events = [
+                ev for ev in Ledger(state_dir).read_events()
+                if ev.get("type") == "route" and ev.get("node") == "rev-1"
+            ]
+            self.assertEqual(len(route_events), 1)
+            self.assertEqual(route_events[0]["review_families"], ["anthropic", "cursor", "google", "xai"])
+
+    def test_d_route_fallback_on_no_legal_lane_calls_route_twice_and_records_review_families(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            cfg_dir, home_dir, state_dir = self._setup_cli_env(root)
+            self._intake_and_plan_draft_split(root, state_dir, cfg_dir, home_dir, risk="normal")
+            self._complete_cli_writer_attempt(
+                state_dir, cfg_dir, home_dir, family="google", model="gemini-3", commit="1" * 40, reject_after=True,
+            )
+            self._complete_cli_writer_attempt(
+                state_dir, cfg_dir, home_dir, family="openai", model="gpt-5.4", commit="2" * 40, reject_after=False,
+            )
+            code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "next", next_node="rev-1")
+            self.assertEqual((code, rows[0].get("node")), (0, "rev-1"), err)
+
+            # 1. Non-no-legal-lane stop reason (e.g. backpressure) must NOT trigger a second route call.
+            bp_calls = []
+
+            def backpressure_router(node, config, snapshot, now, **kwargs):
+                bp_calls.append(frozenset(kwargs.get("review_excluded_families") or ()))
+                return {"reason": "backpressure", "excluded": [{"cand": "stub-lane", "reason": "local_capacity"}]}
+
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", side_effect=backpressure_router):
+                code, rows, _ = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed"), rows[0].get("reason")), (1, False, "backpressure"))
+            self.assertEqual(bp_calls, [frozenset({"google", "openai"})])
+            self.assertFalse(any(ev.get("type") == "route" and ev.get("node") == "rev-1" for ev in Ledger(state_dir).read_events()))
+
+            # 2. Both route calls return no_legal_candidate -> stop at 2 calls, never a 3rd, no route event.
+            both_fail_calls = []
+
+            def always_no_lane(node, config, snapshot, now, **kwargs):
+                both_fail_calls.append(frozenset(kwargs.get("review_excluded_families") or ()))
+                return {"reason": "no_legal_candidate", "excluded": [{"cand": "stub-lane", "reason": "writer_family"}]}
+
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", side_effect=always_no_lane):
+                code, rows, _ = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed"), rows[0].get("reason")), (1, False, "no_legal_candidate"))
+            self.assertEqual(both_fail_calls, [frozenset({"google", "openai"}), frozenset({"openai"})])
+            self.assertFalse(any(ev.get("type") == "route" and ev.get("node") == "rev-1" for ev in Ledger(state_dir).read_events()))
+
+            # 3. First route returns no_legal_candidate, second succeeds with earlier writer family google.
+            lane_calls = []
+
+            def fallback_router(node, config, snapshot, now, **kwargs):
+                excluded = frozenset(kwargs.get("review_excluded_families") or ())
+                lane_calls.append(excluded)
+                self.assertIn("openai", excluded)
+                if "google" in excluded:
+                    return {"reason": "no_legal_candidate", "excluded": [{"cand": "stub-lane", "reason": "writer_family"}]}
+                return self._stub_decision(family="google", model="gemini-3")
+
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", side_effect=fallback_router):
+                code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed")), (0, True), err)
+
+            self.assertEqual(lane_calls, [frozenset({"google", "openai"}), frozenset({"openai"})])
+            route_events = [
+                ev for ev in Ledger(state_dir).read_events()
+                if ev.get("type") == "route" and ev.get("node") == "rev-1"
+            ]
+            self.assertEqual(len(route_events), 1)
+            self.assertEqual(route_events[0]["family"], "google")
+            self.assertEqual(route_events[0]["review_families"], ["google"])
+            self.assertNotIn("openai", route_events[0]["review_families"])
+
+    def test_e_single_writer_attempt_route_event_has_no_review_families(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            cfg_dir, home_dir, state_dir = self._setup_cli_env(root)
+            self._intake_and_plan_draft_split(root, state_dir, cfg_dir, home_dir, risk="normal")
+            self._complete_cli_writer_attempt(
+                state_dir, cfg_dir, home_dir, family="openai", model="gpt-5.4", commit="1" * 40, reject_after=False,
+            )
+            code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "next", next_node="rev-1")
+            self.assertEqual((code, rows[0].get("node")), (0, "rev-1"), err)
+
+            calls = []
+
+            def single_no_lane(node, config, snapshot, now, **kwargs):
+                calls.append(frozenset(kwargs.get("review_excluded_families") or ()))
+                return {"reason": "no_legal_candidate", "excluded": []}
+
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", side_effect=single_no_lane):
+                code, rows, _ = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed"), rows[0].get("reason")), (1, False, "no_legal_candidate"))
+            self.assertEqual(calls, [frozenset({"openai"})])
+
+            calls.clear()
+
+            def single_router(node, config, snapshot, now, **kwargs):
+                calls.append(frozenset(kwargs.get("review_excluded_families") or ()))
+                return self._stub_decision(family="anthropic", model="claude-sonnet-4-6")
+
+            with patch("workro.cli.load_config", return_value=self.STUB_CONFIG), \
+                    patch("workro.cli.readings.snapshot", return_value=self.STUB_SNAPSHOT), \
+                    patch("workro.cli.route_node", side_effect=single_router):
+                code, rows, err = self._invoke_cli(state_dir, cfg_dir, home_dir, "route", "rev-1")
+                self.assertEqual((code, rows[0].get("routed")), (0, True), err)
+
+            self.assertEqual(calls, [frozenset({"openai"})])
+            route_events = [
+                ev for ev in Ledger(state_dir).read_events()
+                if ev.get("type") == "route" and ev.get("node") == "rev-1"
+            ]
+            self.assertEqual(len(route_events), 1)
+            self.assertNotIn("review_families", route_events[0])
+            self.assertEqual(
+                set(route_events[0].keys()),
+                {
+                    "type", "node", "timestamp", "placement", "agent", "single_legal_candidate",
+                    "model", "effort", "account", "family", "reason", "lane", "fence", "attempt", "excluded",
+                },
+            )
+
+    def test_f_replay_legacy_ledger_without_review_families_does_not_raise_or_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            w = make_node("w1", ["src/a.py"], risk="high")
+            p = make_node("p1", [], deps=["w1"], typ="review", risk="high", review_of="w1", review_role="blind_primary")
+            s = make_node("s1", [], deps=["w1"], typ="review", risk="high", review_of="w1", review_role="blind_secondary")
+            sec = make_node("sec1", [], deps=["w1"], typ="review", risk="high", review_of="w1", review_role="security")
+            ledger.append_many([
+                {
+                    "type": "claim", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": 1, "fence": 1, "timestamp": 10.0, "lease_until": 610.0, "status": "claimed",
+                },
+                {
+                    "type": "route", "node": "w1", "graph": "g-1", "attempt": 1, "fence": 1,
+                    "timestamp": 11.0, "placement": "local", "lane": "stub-lane", "agent": "codex",
+                    "model": "gpt-5.4", "effort": "high", "account": "acct-alpha", "family": "openai",
+                    "single_legal_candidate": True, "reason": "routed", "excluded": [],
+                },
+                {
+                    "type": "submit", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": 1, "fence": 1, "timestamp": 12.0, "state": "submitted", "status": "submitted",
+                    "sample_ref": "ctx_legacy_1", "family": "openai", "model": "gpt-5.4",
+                },
+                {
+                    "type": "receipt", "node": "w1", "graph": "g-1", "node_type": "implement",
+                    "attempt": 1, "fence": 1, "timestamp": 13.0, "state": "completed", "status": "completed",
+                    "exit_code": 0, "sample_ref": "ctx_legacy_1", "family": "openai", "model": "gpt-5.4",
+                },
+                {
+                    "type": "claim", "node": "p1", "graph": "g-1", "node_type": "review",
+                    "attempt": 1, "fence": 2, "timestamp": 14.0, "lease_until": 614.0, "status": "claimed",
+                },
+                {
+                    "type": "route", "node": "p1", "graph": "g-1", "attempt": 1, "fence": 2,
+                    "timestamp": 15.0, "placement": "local", "lane": "stub-lane", "agent": "claude",
+                    "model": "claude-sonnet-4-6", "effort": "high", "account": "acct-beta", "family": "anthropic",
+                    "single_legal_candidate": True, "reason": "routed", "excluded": [],
+                },
+            ])
+            before_bytes = Path(ledger.path).read_bytes()
+            sched = Scheduler([w, p, s, sec], Ledger(os.path.realpath(tmp)))
+            ready = sched.ready(now=20.0)
+            excl_s = sched.review_exclusion("s1", now=20.0)
+            excl_sec = sched.review_exclusion("sec1", now=20.0)
+            blocked = sched.blocked_reviews(now=20.0)
+            self.assertEqual({n["id"] for n in ready}, {"s1", "sec1"})
+            self.assertFalse(excl_s["blocked"])
+            self.assertEqual(excl_s["excluded"], frozenset({"openai", "anthropic"}))
+            self.assertFalse(excl_sec["blocked"])
+            self.assertEqual(excl_sec["excluded"], frozenset({"openai"}))
+            self.assertEqual(blocked, {})
+            self.assertEqual(Path(ledger.path).read_bytes(), before_bytes)
+
+    def test_earlier_delivered_attempt_contradiction_and_non_fallback_blocks(self):
+        # 1. Model and claimed family disagree on an earlier delivered attempt -> contradictory_writer_family, no fallback.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            w = make_node("w1", ["src/a.py"], risk="normal")
+            r = make_node("r1", [], deps=["w1"], typ="review", risk="normal", review_of="w1")
+            sched = Scheduler([w, r], ledger, candidate_families={"google", "openai"})
+            c1 = sched.claim("w1", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c1, family="google", model="gpt-5.4", commit="1" * 40, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w1", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+            c2 = sched.claim("w1", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+            )
+            excl = sched.review_exclusion("r1", now=30.0)
+            self.assertTrue(excl["blocked"])
+            self.assertEqual(excl["reason"], "contradictory_writer_family")
+            self.assertEqual(sched.ready(now=30.0), [])
+            self.assertEqual(sched.blocked_reviews(now=30.0), {"r1": "contradictory_writer_family"})
+
+        # 2. Submit and receipt disagree on family for an earlier delivered attempt -> contradictory_writer_family.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            w = make_node("w1", ["src/a.py"], risk="normal")
+            r = make_node("r1", [], deps=["w1"], typ="review", risk="normal", review_of="w1")
+            sched = Scheduler([w, r], ledger)
+            c1 = sched.claim("w1", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c1, family="google", model="gemini-3",
+                receipt_family="anthropic", receipt_model="claude-sonnet-4-6", commit="1" * 40, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w1", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+            c2 = sched.claim("w1", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+            )
+            excl = sched.review_exclusion("r1", now=30.0)
+            self.assertTrue(excl["blocked"])
+            self.assertEqual(excl["reason"], "contradictory_writer_family")
+
+        # 3. Missing model on an earlier delivered attempt -> unknown_writer_family, no fallback.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            w = make_node("w1", ["src/a.py"], risk="normal")
+            r = make_node("r1", [], deps=["w1"], typ="review", risk="normal", review_of="w1")
+            sched = Scheduler([w, r], ledger)
+            c1 = sched.claim("w1", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c1, family="google", model=None, commit="1" * 40,
+                include_model=False, include_receipt_model=False, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w1", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+            c2 = sched.claim("w1", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+            )
+            excl = sched.review_exclusion("r1", now=30.0)
+            self.assertTrue(excl["blocked"])
+            self.assertEqual(excl["reason"], "unknown_writer_family")
+
+        # 4. Two-family shortfall does NOT fall back; if today's exclusion is also blocked, stop with today's reason.
+        for pool, expected_excluded in (
+            ({"google", "openai", "anthropic"}, frozenset({"google", "openai"})),
+            ({"google", "openai"}, frozenset({"openai"})),
+        ):
+            with self.subTest(pool=sorted(pool)), tempfile.TemporaryDirectory() as tmp:
+                ledger = Ledger(os.path.realpath(tmp))
+                nodes = [make_node("w", ["src/a.py"], risk="high")] + [
+                    make_node(nid, [], deps=["w"], typ="review", risk="high", review_of="w", review_role=role)
+                    for nid, role in (("p", "blind_primary"), ("s", "blind_secondary"), ("sec", "security"))
+                ]
+                sched = Scheduler(nodes, ledger, candidate_families=pool)
+                c1 = sched.claim("w", now=10.0)
+                self._record_delivered_attempt(
+                    ledger, sched, "w", c1, family="google", model="gemini-3", commit="1" * 40, now=15.0,
+                )
+                ledger.append({
+                    "type": "reject", "node": "w", "graph": "g-1",
+                    "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+                })
+                c2 = sched.claim("w", now=20.0)
+                self._record_delivered_attempt(
+                    ledger, sched, "w", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+                )
+                excl_p = sched.review_exclusion("p", now=30.0)
+                self.assertTrue(excl_p["blocked"])
+                self.assertEqual(excl_p["reason"], "two_reviewer_families_unavailable")
+                self.assertEqual(excl_p["excluded"], expected_excluded)
+
+        # 5. Unverifiable sibling blocks with unverifiable_sibling_family and does NOT fall back.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            nodes = [make_node("w", ["src/a.py"], risk="high")] + [
+                make_node(nid, [], deps=["w"], typ="review", risk="high", review_of="w", review_role=role)
+                for nid, role in (("p", "blind_primary"), ("s", "blind_secondary"), ("sec", "security"))
+            ]
+            sched = Scheduler(nodes, ledger, candidate_families={"google", "openai", "anthropic"})
+            c1 = sched.claim("w", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w", c1, family="google", model="gemini-3", commit="1" * 40, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w", "graph": "g-1",
+                "attempt": c1["attempt"], "fence": c1["fence"], "reason": "review_rework",
+            })
+            c2 = sched.claim("w", now=20.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w", c2, family="openai", model="gpt-5.4", commit="2" * 40, now=25.0,
+            )
+            ledger.append({
+                "type": "claim", "node": "p", "graph": "g-1", "node_type": "review",
+                "attempt": 1, "fence": 3, "timestamp": 26.0, "lease_until": 626.0, "status": "claimed",
+            })
+            ledger.append({
+                "type": "route", "node": "p", "graph": "g-1", "attempt": 1, "fence": 3,
+                "family": "anthropic", "model": "gpt-5.4", "reason": "routed",
+            })
+            excl_s = sched.review_exclusion("s", now=30.0)
+            self.assertTrue(excl_s["blocked"])
+            self.assertEqual(excl_s["reason"], "unverifiable_sibling_family")
+
+
 if __name__ == "__main__":
     unittest.main()

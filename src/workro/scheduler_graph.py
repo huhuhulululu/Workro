@@ -833,9 +833,112 @@ def _for_current_writer_attempt(evidence, shared_writers, lineage):
             return False
     return True
 
+def _resolve_earlier_attempt_family(sub, rec):
+    sub_model = _model_of(sub)
+    sub_fam, sub_err = _resolve_claimed_and_model(sub.get("family"), sub_model, allow_family_only=False)
+    if sub_err is not None:
+        return None, sub_err
+    rec_has_model = "served_model" in rec or "model" in rec
+    rec_model = _model_of(rec) if rec_has_model else sub_model
+    rec_fam, rec_err = _resolve_claimed_and_model(rec.get("family"), rec_model, allow_family_only=False)
+    if rec_err is not None:
+        return None, rec_err
+    if sub_fam != rec_fam:
+        return None, "contradictory_writer_family"
+    return sub_fam, None
+
+def _attempt_event_matches_node(ev, nid, nodes_by_id):
+    node_graph, ev_graph = nodes_by_id[nid].get("graph"), ev.get("graph")
+    return not (node_graph and ev_graph) or node_graph == ev_graph
+
+def _current_writer_attempt_keys(events, writer_ids, lineage, upstreams):
+    eff_lineage = lineage if lineage is not None else replay_lineage(events, upstreams)
+    keys = {}
+    for wid in writer_ids:
+        row = eff_lineage.get(wid)
+        if not isinstance(row, dict):
+            continue
+        ev = row.get("receipt") or row.get("submit")
+        if isinstance(ev, dict):
+            keys[wid] = (wid, ev.get("attempt"), ev.get("fence"), ev.get("sample_ref"))
+    return keys
+
+def _collect_earlier_writer_families(events, writer_ids, nodes_by_id, lineage, upstreams):
+    if not events:
+        return set(), None
+    from .host_reservations import replay_activity
+
+    if iter(events) is events:
+        events = list(events)
+    pending, delivered = {}, {}
+    for _idx, ev in replay_activity(events):
+        nid = ev.get("node")
+        if nid not in writer_ids or not _attempt_event_matches_node(ev, nid, nodes_by_id):
+            continue
+        kind = ev.get("type")
+        if kind == "claim" and not ({ev.get("state"), ev.get("status")} & {"heartbeat", "write_ahead"}):
+            for key in [k for k in pending if k[0] == nid]:
+                pending.pop(key, None)
+            continue
+        if kind in ("reject", "release", "unknown_submitted"):
+            if kind == "release" and ev.get("status") == "ownership_released":
+                continue
+            ev_fence, ev_att = ev.get("fence"), ev.get("attempt")
+            for key in [k for k in pending if k[0] == nid]:
+                if (ev_fence is None or ev_fence == key[2]) and (ev_att is None or ev_att == key[1]):
+                    pending.pop(key, None)
+            continue
+        if kind == "submit" and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
+            if ev.get("node_type") not in (None, "implement"):
+                continue
+            att, fence, sample = ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")
+            if _is_strict_int(att) and att >= 1 and _is_strict_int(fence) and fence >= 1 and _stripped(sample) is not None:
+                key = (nid, att, fence, sample)
+                if key not in delivered:
+                    pending[key] = ev
+            continue
+        if kind == "receipt":
+            att, fence, sample = ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")
+            if not (_is_strict_int(att) and att >= 1 and _is_strict_int(fence) and fence >= 1 and _stripped(sample) is not None):
+                continue
+            key = (nid, att, fence, sample)
+            sub = pending.get(key)
+            if sub is None:
+                continue
+            verdict = classify_bound_receipt(ev, sub)
+            if verdict == "done":
+                pending.pop(key, None)
+                if _stripped(ev.get("commit")) is not None:
+                    delivered[key] = (sub, ev)
+            elif verdict in ("failed", "needs_human") or ev.get("status") == "rejected" or ev.get("state") == "rejected":
+                pending.pop(key, None)
+    current_keys = _current_writer_attempt_keys(events, writer_ids, lineage, upstreams)
+    families = set()
+    for key, (sub, rec) in delivered.items():
+        if current_keys.get(key[0]) == key:
+            continue
+        fam, err = _resolve_earlier_attempt_family(sub, rec)
+        if err is not None:
+            return None, err
+        families.add(fam)
+    return families, None
+
+def _finalize_exclusion(pool, excluded, *, needs_two, live_sibling, sibling_last_resort, sibling_accounts):
+    eligible = pool - excluded
+    if not eligible:
+        return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
+    if needs_two and len(eligible) < 2:
+        return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
+    return _exclusion_result(
+        False, None, excluded, eligible, 2 if needs_two else 1,
+        live_sibling=live_sibling,
+        sibling_last_resort=sibling_last_resort,
+        sibling_accounts=sibling_accounts,
+    )
+
 def resolve_review_exclusion(
     review_node, nodes_by_id, *, gateway_groups=None, candidate_families=None, actual_families=None,
-    ancestors=None, actual_errors=None, upstreams=None, lineage=None,
+    ancestors=None, actual_errors=None, upstreams=None, lineage=None, events=None,
 ):
     """Derive reviewer family exclusions from upstream writer actual/route state, never draft excludes."""
     pool = _candidate_pool(candidate_families)
@@ -875,6 +978,11 @@ def resolve_review_exclusion(
         writer_excluded.update(group_fams)
         if req_fam is not None:
             writer_excluded.add(req_fam)
+    earlier_families, earlier_err = _collect_earlier_writer_families(
+        events, writer_ids, nodes_by_id, lineage, upstreams,
+    )
+    if earlier_err is not None:
+        return _exclusion_result(True, earlier_err, writer_excluded)
     excluded, live_sibling = set(writer_excluded), False
     sibling_last_resort, sibling_accounts = False, set()
     if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
@@ -899,7 +1007,7 @@ def resolve_review_exclusion(
             if not usable:
                 continue
             if sibling_family is None or nid in err_map:
-                return _exclusion_result(True, "unverifiable_sibling_family", excluded)
+                return _exclusion_result(True, "unverifiable_sibling_family", excluded | earlier_families)
             live_sibling = True
             excluded.add(sibling_family)
             if lineage is not None and nid in lineage:
@@ -932,7 +1040,7 @@ def resolve_review_exclusion(
                 pending_blind = True
                 continue
             if evidence.get("family") is None or nid in err_map:
-                return _exclusion_result(True, "unverifiable_sibling_family", excluded)
+                return _exclusion_result(True, "unverifiable_sibling_family", excluded | earlier_families)
             excluded.add(evidence["family"])
             returned_blind += 1
             if evidence.get("last_resort") is True:
@@ -941,18 +1049,35 @@ def resolve_review_exclusion(
             if acct is not None:
                 sibling_accounts.add(acct)
         live_sibling = returned_blind >= 2 and not pending_blind
-    eligible = pool - excluded
-    if not eligible:
-        return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
+    earlier_extra = frozenset(earlier_families - excluded)
     needs_two = bool(high_writers and not live_sibling and review_node.get("review_role") in BLIND_REVIEW_ROLES)
-    if needs_two and len(eligible) < 2:
-        return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
-    return _exclusion_result(
-        False, None, excluded, eligible, 2 if needs_two else 1,
-        live_sibling=live_sibling,
-        sibling_last_resort=sibling_last_resort,
-        sibling_accounts=sibling_accounts,
+    today_res = _finalize_exclusion(
+        pool, excluded, needs_two=needs_two, live_sibling=live_sibling,
+        sibling_last_resort=sibling_last_resort, sibling_accounts=sibling_accounts,
     )
+    if not earlier_extra:
+        return today_res
+    wider_res = _finalize_exclusion(
+        pool, excluded | earlier_extra, needs_two=needs_two, live_sibling=live_sibling,
+        sibling_last_resort=sibling_last_resort, sibling_accounts=sibling_accounts,
+    )
+    if not wider_res["blocked"]:
+        return {
+            **wider_res,
+            "earlier_writer_families": earlier_extra,
+            "latest_only_excluded": frozenset(excluded),
+            "earlier_writer_fallback": False,
+        }
+    if wider_res["reason"] == "no_eligible_reviewer_family":
+        if not today_res["blocked"]:
+            return {
+                **today_res,
+                "earlier_writer_families": earlier_extra,
+                "latest_only_excluded": frozenset(excluded),
+                "earlier_writer_fallback": True,
+            }
+        return today_res
+    return wider_res
 def _compute_ancestors(by_id):
     color, ancestors = {}, {}
     def dfs(nid):

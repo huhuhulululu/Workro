@@ -2693,6 +2693,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 required_reviewer_families = None
                 allow_single_seat_last_resort = False
                 review_excluded_accounts = frozenset()
+                earlier_writer_fallback = False
+                earlier_writer_families = frozenset()
+                latest_only_excluded = frozenset()
                 if node.get("type") == "review":
                     detail = scheduler.review_exclusion(args.node_id, now=0)
                     if detail["blocked"]:
@@ -2702,6 +2705,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     required_reviewer_families = detail["required_reviewer_families"]
                     allow_single_seat_last_resort = bool(detail.get("live_sibling") and not detail.get("sibling_last_resort"))
                     review_excluded_accounts = detail.get("sibling_accounts") or frozenset()
+                    earlier_writer_fallback = bool(detail.get("earlier_writer_fallback"))
+                    earlier_writer_families = detail.get("earlier_writer_families") or frozenset()
+                    latest_only_excluded = detail.get("latest_only_excluded", review_excluded_families)
                 if args.placement is not None:
                     pl_err, _ = parse_run_placement_constraint(args.placement)
                     if pl_err is not None: return _route_excluded(pl_err)
@@ -2799,6 +2805,20 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         router_fn, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
                         node_id=args.node_id, review_excluded_families=review_excluded_families, required_reviewer_families=required_reviewer_families, **route_extra,
                     )
+                    if (
+                        node.get("type") == "review"
+                        and not result.get("placement")
+                        and result.get("reason") == "no_legal_candidate"
+                        and not earlier_writer_fallback
+                        and earlier_writer_families
+                        and latest_only_excluded != review_excluded_families
+                    ):
+                        review_excluded_families = latest_only_excluded
+                        earlier_writer_fallback = True
+                        result = workro_dispatch.route_after_dispatch_failures(
+                            router_fn, route_input, config, snapshot, now, events=events, fence=state["fence"], attempt=state["attempt"],
+                            node_id=args.node_id, review_excluded_families=review_excluded_families, required_reviewer_families=required_reviewer_families, **route_extra,
+                        )
                 if not result.get("placement"):
                     excluded = result.get("excluded") if isinstance(result.get("excluded"), list) else None
                     # Receipts of attempts that failed strictly before the submit point never burn the lane.
@@ -2833,6 +2853,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 review_plan = _review_plan_from_route_result(result)
                 if review_plan is not None: event["review_plan"] = review_plan
                 if isinstance(result.get("excluded"), list): event["excluded"] = result["excluded"]
+                if node.get("type") == "review" and earlier_writer_fallback and earlier_writer_families:
+                    event["review_families"] = sorted(earlier_writer_families)
                 if args.exclude_writer_family:
                     event.update(rework_writer.peer_route_fields(events, args.node_id, result, args.exclude_writer_family))
                 # A cap-wait poll that reaches the same decision must not append another identical route event.
