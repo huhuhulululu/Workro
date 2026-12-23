@@ -35,9 +35,9 @@ HOSTED_SUMMARY = (
 HOSTED_LINES = (r"[0-9a-f]{40}", HOSTED_SUMMARY, HOSTED_SUMMARY, r"leak=0", r"suite_seconds=(?:0|[1-9][0-9]*)")
 IDENTITY = ("-c", "user.name=Fixture", "-c", "user.email=fixture")
 STUB = """\
+import ast
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -49,7 +49,17 @@ count = 0
 def node_ids(path):
     if path == "tests/test_workro_run.py":
         return [f"{path}::Serial::test_one", f"{path}::Serial::test_two"] if Path(path).exists() else []
-    return [f"{path}::{name}" for name in re.findall(r"^def (test_\\w+)", Path(path).read_text(), re.M)]
+
+    def collect(body, parent):
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                yield f"{parent}::{node.name}"
+            elif isinstance(node, ast.ClassDef):
+                bases = {base.id if isinstance(base, ast.Name) else getattr(base, "attr", None) for base in node.bases}
+                if node.name.startswith("Test") or bases.intersection({"TestCase", "IsolatedAsyncioTestCase"}):
+                    yield from collect(node.body, f"{parent}::{node.name}")
+
+    return list(collect(ast.parse(Path(path).read_text(encoding="utf-8")).body, path))
 
 
 if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
@@ -120,7 +130,7 @@ class MergeGateFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        directory = Path(temporary.name)
+        directory = Path(os.path.realpath(temporary.name))
         self.repo = directory / "repo"
         self.repo.mkdir()
         self.record = directory / "record"
@@ -147,7 +157,7 @@ class MergeGateFixture(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(
-            ["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True
+            ["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True, timeout=30
         ).stdout.strip()
 
     def commit(self, name, content, parent=None):
@@ -408,6 +418,25 @@ class HostedMergeGateTests(MergeGateFixture):
         self.stamp_path.unlink()
         self.assert_red_join(head, reason="start stamp is missing")
 
+    def test_a_second_execution_of_a_part_keeps_the_join_red(self):
+        head = self.suite("alpha")
+        self.plan(head)
+        for phase in ("suite", ""):
+            with self.subTest(first_execution=phase or "passing"):
+                self.results = self.directory / (phase or "passing")
+                expected = [0] * PART_COUNT
+                expected[2] = int(phase == "suite")
+                self.assertEqual(self.parts(head, FAIL_PHASE=phase), expected)
+                original = self.read(2)
+                self.phase_log.unlink()
+
+                retry = self.hosted("part", head, WORKRO_GATE_PART="2")
+
+                self.assertNotEqual(retry.returncode, 0)
+                self.assertEqual(self.pytest_phases(), [])
+                self.assertEqual(self.read(2), original)
+                self.assert_red_join(head, reason="repeated")
+
     def test_c_another_tree_is_red_and_runs_no_pytest(self):
         head = self.suite("alpha")
         self.passing_parts(head)
@@ -415,6 +444,7 @@ class HostedMergeGateTests(MergeGateFixture):
 
         other = self.commit("other.txt", "other", head)
         self.phase_log.unlink()
+        self.results = self.directory / "wrong-tree-results"
         result = self.hosted("part", other, WORKRO_GATE_PART="2")
 
         self.assertNotEqual(result.returncode, 0)
@@ -446,8 +476,10 @@ class HostedMergeGateTests(MergeGateFixture):
             ("serial", {"SKIP_PHASE": "serial"}, "part 0 did not pass"),
         ):
             with self.subTest(name=name):
+                self.results = self.directory / name
                 self.assertEqual(self.parts(head, **extra).count(0), 6 if name == "serial" else 7)
                 self.assert_red_join(head, reason=reason)
+        self.results = self.directory / "passing-results"
         self.assertEqual(self.parts(head), [0] * PART_COUNT)
         (case,) = self.read(2)["junit"]
         # The join does not rely on the part's own verdict.
@@ -470,6 +502,7 @@ class HostedMergeGateTests(MergeGateFixture):
         self.assert_red_join(head, reason="part 2 leak scan is not clean")
 
         self.phase_log.unlink()
+        self.results = self.directory / "suite-failure-results"
         self.assertNotEqual(self.hosted("part", head, WORKRO_GATE_PART="2", FAIL_PHASE="suite").returncode, 0)
         self.assertEqual(self.pytest_phases(), ["suite", "leak"])
 
@@ -488,6 +521,40 @@ class HostedMergeGateTests(MergeGateFixture):
         part = workflow_job("part")
         self.assertEqual(part["needs"], "plan")
         self.assertNotIn("if", part)
+
+    def test_join_conflict_replaces_a_green_record_with_the_reason(self):
+        head = self.suite("alpha")
+        self.passing_parts(head)
+        self.assertEqual(self.hosted("join", head).returncode, 0)
+        first = self.commit("base.txt", "first", head)
+        second = self.commit("base.txt", "second", head)
+        self.phase_log.unlink()
+
+        result = self.hosted("join", first, second)
+
+        reason = f"merge-gate: merge failed for head {second}"
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.record.read_text(encoding="utf-8"), reason + "\n")
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(self.pytest_phases(), [])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_hosted_collection_includes_class_methods_in_the_junit_comparison(self):
+        head = self.suite("alpha")
+        path = "tests/test_balance.py"
+        head = self.commit(path, "import unittest\n\nclass TestBalance(unittest.TestCase):\n"
+                           "    def test_debit(self):\n        pass", head)
+        plan = self.plan(head)
+        self.assertIn(f"{path}::TestBalance::test_debit", plan["collected"])
+        self.assertEqual(plan["files"][path], 1)
+        (index,) = [part["index"] for part in plan["parts"] if path in part["files"]]
+        self.assertEqual(self.parts(head), [0] * PART_COUNT)
+        self.assertEqual(self.read(index)["junit"], [
+            {"classname": "tests.test_balance.TestBalance", "name": "test_debit", "skipped": False},
+        ])
+        self.assertEqual(self.hosted("join", head).returncode, 0)
+        self.changed(index, junit=[])()
+        self.assert_red_join(head, reason="not exactly its assigned tests")
 
     def test_h_an_unlisted_file_lands_once_and_the_plan_is_stable(self):
         names = ["alpha", "beta", "gamma"]

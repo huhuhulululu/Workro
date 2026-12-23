@@ -13,7 +13,11 @@ SERIAL_INDEXES=(0 1)
 script="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(basename -- "${BASH_SOURCE[0]}")"
 
 refuse_input() {
-  printf 'merge-gate: %s\n' "$1" >&2
+  join_failure="merge-gate: $1"
+  if [[ "$mode" == join ]]; then
+    exit 2  # The exit trap publishes and prints the reason.
+  fi
+  printf '%s\n' "$join_failure" >&2
   exit 2
 }
 
@@ -59,6 +63,38 @@ if [[ -z "$mode" || "$mode" == join ]]; then
   rm -f -- "$record"
 fi
 
+publish_record() {
+  record_tmp="$(mktemp "${record}.XXXXXX")"
+  cat > "$record_tmp"
+  mv -- "$record_tmp" "$record"
+  record_tmp=""
+}
+
+record_tmp="" scratch="" worktree=""
+join_failure="merge-gate: join did not finish"
+cleanup() {
+  local status=$?
+  if [[ -n "$record_tmp" ]]; then
+    rm -f -- "$record_tmp" || status=1
+  fi
+  if [[ -n "$worktree" && -e "$worktree/.git" ]]; then
+    if ! git -C "$repo" worktree remove --force "$worktree"; then
+      scratch=""  # Git still owns this directory.
+      join_failure="merge-gate: could not remove the temporary worktree"
+      status=1
+    fi
+  fi
+  if [[ -n "$scratch" ]]; then
+    rm -rf -- "$scratch" || status=1
+  fi
+  if [[ "$mode" == join && "$status" -ne 0 ]]; then
+    publish_record <<< "$join_failure"
+    printf '%s\n' "$join_failure" >&2
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
 if [[ -n "$mode" ]]; then
   require_env WORKRO_GATE_PLAN WORKRO_GATE_RUN_ID WORKRO_GATE_RUN_ATTEMPT
   plan="$(absolute "$WORKRO_GATE_PLAN")"
@@ -66,26 +102,37 @@ if [[ -n "$mode" ]]; then
   run_attempt="$WORKRO_GATE_RUN_ATTEMPT"
   if [[ "$mode" == plan ]]; then
     rm -f -- "$plan" "$plan.started"
-    require_env WORKRO_GATE_STARTED_AT
-    [[ "$WORKRO_GATE_STARTED_AT" =~ ^(0|[1-9][0-9]*)$ ]] || refuse_input "WORKRO_GATE_STARTED_AT is not an epoch"
   else
     require_env WORKRO_GATE_RESULTS
     results="$(absolute "$WORKRO_GATE_RESULTS")"
   fi
+  require_env WORKRO_GATE_STARTED_AT
+  [[ "$WORKRO_GATE_STARTED_AT" =~ ^(0|[1-9][0-9]*)$ ]] || refuse_input "WORKRO_GATE_STARTED_AT is not an epoch"
   if [[ "$mode" == part ]]; then
     require_env WORKRO_GATE_PART
     part="$WORKRO_GATE_PART"
     if [[ ! "$part" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( part >= PART_COUNT )); then
       refuse_input "WORKRO_GATE_PART is not a part index"
     fi
-    mkdir -p -- "$results"
-    rm -f -- "$results/$part.json"
   fi
   [[ "$run_id" =~ ^[0-9A-Za-z._-]+$ ]] || refuse_input "WORKRO_GATE_RUN_ID is not a run id"
   [[ "$run_attempt" =~ ^[1-9][0-9]*$ ]] || refuse_input "WORKRO_GATE_RUN_ATTEMPT is not a run attempt"
 fi
 
+if [[ "$mode" == part ]]; then
+  mkdir -p -- "$results"
+  # Claim the index before merging. A lost writer keeps its claim, and a
+  # duplicate leaves evidence that survives publication by the first writer.
+  claim="$results/$part.running"
+  if ! mkdir -- "$claim" || [[ -e "$results/$part.json" || -L "$results/$part.json" ]]; then
+    touch -- "$results/$part.repeated"
+    printf 'merge-gate: repeated part %s\n' "$part" >&2
+    exit 1
+  fi
+fi
+
 if [[ $# -lt 2 ]]; then
+  join_failure="merge-gate: expected a base SHA and at least one head SHA"
   printf 'Usage: %s <base_sha> <head_sha>...\n' "$0" >&2
   exit 2
 fi
@@ -95,12 +142,11 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.useConfigOnly GIT_CONFIG_VALUE_0
 unset EMAIL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 for sha in "$@"; do
   if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
-    printf 'merge-gate: expected a 40-hex SHA, got %q\n' "$sha" >&2
-    exit 2
+    printf -v diagnostic 'expected a 40-hex SHA, got %q' "$sha"
+    refuse_input "$diagnostic"
   fi
   if [[ "$(git cat-file -t "$sha" 2>/dev/null)" != commit ]]; then
-    printf 'merge-gate: SHA is not an available commit: %s\n' "$sha" >&2
-    exit 2
+    refuse_input "SHA is not an available commit: $sha"
   fi
 done
 base="$1"
@@ -109,21 +155,9 @@ shift
 repo="$(git rev-parse --show-toplevel)"
 scratch="$(mktemp -d)"
 worktree="$scratch/tree"
-record_tmp=""
 tree=""
 suite_rc=0 serial_rc=0 leak_rc=0
 suite_summary="" serial_summary="" leak_ran=0
-cleanup() {
-  local status=$?
-  if [[ -n "$record_tmp" ]]; then
-    rm -f -- "$record_tmp" || status=1
-  fi
-  if [[ -e "$worktree/.git" ]]; then
-    git -C "$repo" worktree remove --force "$worktree" || exit 1
-  fi
-  rm -rf -- "$scratch" || status=1
-  exit "$status"
-}
 # A cancelled part must not leave a passing result behind.
 on_signal() {
   trap '' HUP INT TERM
@@ -132,7 +166,6 @@ on_signal() {
   fi
   exit "$1"
 }
-trap cleanup EXIT
 trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
@@ -420,7 +453,10 @@ git worktree add --quiet --detach "$worktree" "$base"
 cd -- "$worktree"
 for head in "$@"; do
   if ! git -c user.name=Workro -c user.email=workro merge --no-edit "$head"; then
-    printf 'merge-gate: merge failed for head %s\n' "$head" >&2
+    join_failure="merge-gate: merge failed for head $head"
+    if [[ "$mode" != join ]]; then
+      printf '%s\n' "$join_failure" >&2
+    fi
     exit 1
   fi
 done
@@ -478,13 +514,6 @@ run_pytest() {
   return "$rc"
 }
 
-publish_record() {
-  record_tmp="$(mktemp "${record}.XXXXXX")"
-  cat > "$record_tmp"
-  mv -- "$record_tmp" "$record"
-  record_tmp=""
-}
-
 collect() {
   local rc=0
   # -rs reports a module that skips itself; it has no node ids, so it would vanish from the plan.
@@ -516,7 +545,7 @@ if [[ "$mode" == part ]]; then
   if gate_python share "$plan" "$run_id" "$run_attempt" "$tree" "$part" "$scratch"; then
     share=()
     while IFS= read -r -d '' item; do share+=("$item"); done < "$scratch/share"
-    if (( ${#share[@]} > 0 )); then
+    if [[ -s "$scratch/share" ]]; then
       if [[ -e "$scratch/share-is-serial" ]]; then
         serial_summary="$(run_pytest serial "${share[@]}")" || serial_rc=$?
       else
@@ -532,6 +561,7 @@ if [[ "$mode" == part ]]; then
     fi
   fi
   write_result "$status"
+  rmdir -- "$claim"
   [[ "$status" == passed ]]
   exit
 fi
@@ -540,13 +570,13 @@ if [[ "$mode" == join ]]; then
   join_rc=0
   gate_python join "$plan" "$run_id" "$run_attempt" "$tree" "$results" > "$scratch/verdict" || join_rc=$?
   if [[ "$join_rc" -ne 0 ]]; then
-    if [[ ! -s "$scratch/verdict" ]]; then
-      printf 'merge-gate: the join check did not finish\n' > "$scratch/verdict"
+    if [[ -s "$scratch/verdict" ]]; then
+      join_failure="$(< "$scratch/verdict")"
     fi
-    cat -- "$scratch/verdict" >&2
+    exit "$join_rc"
   fi
   publish_record < "$scratch/verdict"
-  exit "$join_rc"
+  exit 0
 fi
 
 SECONDS=0

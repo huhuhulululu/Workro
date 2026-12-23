@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
+      started_at: ${{ steps.started.outputs.started_at }}
       parts: ${{ steps.indexes.outputs.parts }}
     steps:
       - name: Record the start epoch
@@ -127,6 +128,7 @@ jobs:
           WORKRO_GATE_PLAN: ${{ runner.temp }}/merge-gate-plan/plan.json
           WORKRO_GATE_RUN_ID: ${{ github.run_id }}
           WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_STARTED_AT: ${{ needs.plan.outputs.started_at }}
           WORKRO_GATE_RESULTS: ${{ runner.temp }}/merge-gate-results
           WORKRO_GATE_PART: ${{ matrix.part }}
         run: |
@@ -154,7 +156,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: merge-gate-part-${{ github.run_attempt }}-${{ matrix.part }}
-          path: ${{ runner.temp }}/merge-gate-results/${{ matrix.part }}.json
+          path: ${{ runner.temp }}/merge-gate-results/
           if-no-files-found: error
 
   join:
@@ -198,6 +200,7 @@ jobs:
           WORKRO_GATE_PLAN: ${{ runner.temp }}/merge-gate-plan/plan.json
           WORKRO_GATE_RUN_ID: ${{ github.run_id }}
           WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_STARTED_AT: ${{ needs.plan.outputs.started_at }}
           WORKRO_GATE_RESULTS: ${{ runner.temp }}/merge-gate-results
           WORKRO_GATE_RECORD: ${{ runner.temp }}/merge-gate-record
           PLAN_RESULT: ${{ needs.plan.result }}
