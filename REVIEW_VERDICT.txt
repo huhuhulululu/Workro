@@ -1,0 +1,16 @@
+VERDICT: APPROVE
+NONCE: e44a73ade811bbe517647bd0
+SHA: 022625d13a33a00a0c339a7f325ddccb7d5888d6
+No blocking findings. The task text and the original goal are the same; no departure found.
+
+Checked by reading: goal points 1-6 and acceptance A-H against src/workro/ship.py, the workflow and the tests. The merging phase goes back to commented only under the ship lock, after the PR and heads of the journal match and a good read shows the PR open at the same head; signatures, evidence, gate, checks and main are then read again before the merge script. A second dispatch needs 60 s, two complete readings 20 s apart, and a new dispatch id. --check-only does not reach the new paths that send or write.
+
+Checks run on this commit:
+- tests.test_ship_lost_answer 22 OK; tests.test_ship + tests.test_s9_ship_main_moved 78 OK; tests.test_ship_read_retry 17 OK; tests.test_merge_gate 38 OK.
+- tests.test_s1b_bot_repo, test_s2_entry_ship, test_s9_ship_gaps, test_s358_path_tier OK; all 35 tests of tests.test_s1b_go OK, run one by one (one needed 111 s, the same on the base).
+- Two failures are also on the base in this environment and are not from this change: tests.test_ops_scripts test_d1_merge_pr_denylist_missing_or_unreadable_refuses, tests.test_s2_signatures test_earlier_closed_findings_preserved.
+
+NOTE 1: tests.test_s9_ship_fix test_s5_unknown_or_changed_head_keeps_merging (case read_failed) passes on the base and fails here. It states the old blocked end (merging with an open PR at the same head gives merge_unverified). The file is outside the allowed files and the commit message names the test, as the order asks. It stays red in the full suite until that expectation is changed.
+NOTE 2: src/workro/ship.py, dispatch_disproved, "require(complete and not runs, ...)": any gate run without a local record that started after the saved time minus 300 s prevents the proof, with no upper time limit. Example: a gate for another PR started by hand or from another machine keeps this PR at dispatch_unconfirmed until its head changes. This is the literal reading of acceptance C (another base or other heads: no request), it errs to the safe side, and the commit message says so.
+NOTE 3: a journal in dispatching that was saved before this change has no dispatching_at and stays at dispatch_unconfirmed; the runs are not listed for it. Its gate would normally have no recognisable run-name either.
+NOTE 4: the diff is 530 added lines; the order estimated about 330.
