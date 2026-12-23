@@ -1546,6 +1546,91 @@ class CliTests(unittest.TestCase):
             rows_ok[0]["decision"]["excluded"],
         )
 
+    WRITER = {"node": "writer-1", "attempt": 1}
+    REFUSED_ROUTE = {**WRITER, "type": "route", "fence": 1, "placement": "local", "lane": "agy-local", "family": "google", "single_legal_candidate": True, "reason": "routed"}
+    REFUSED_RECEIPT = {**WRITER, "type": "receipt", "placement": "agy-local", "state": "before_submit_point", "status": "backpressure", "reason": "before_submit_point:pool_cap_reached", "family": "google"}
+    COMPLETED_RUN = [
+        {**WRITER, "type": "route", "fence": 1, "placement": "local", "lane": "codex-local", "family": "openai", "single_legal_candidate": True, "reason": "routed"},
+        {**WRITER, "type": "submit", "fence": 1, "timestamp": 5, "placement": "codex-local", "family": "openai", "state": "submitted", "status": "submitted", "sample_ref": "ctx_completed"},
+        {**WRITER, "type": "receipt", "fence": 1, "timestamp": 6, "placement": "codex-local", "state": "completed", "status": "completed", "exit_code": 0, "sample_ref": "ctx_completed", "family": "openai"},
+    ]
+
+    def _claim_review_after(self, *writer_events):
+        Ledger(self.state).append_many([
+            {**self.WRITER, "type": "claim", "fence": 1, "timestamp": 1, "lease_until": 600, "status": "claimed"}, *writer_events,
+        ])
+        self.write_handover()
+        for command in (("intake-handover", self.handover), ("plan", "item-1"), ("next",)):
+            self.assertEqual(self.invoke(*command)[0], 0)
+
+    def _route_review_with_live_lanes(self):
+        config, snapshot = load_cli_config_snapshot(stamp=True)
+        config["lanes"]["lanes"] = [lane for lane in config["lanes"]["lanes"] if lane.get("id") in ("codex-local", "agy-local")]
+        with patch("workro.cli.load_config", return_value=config), patch("workro.cli.readings.snapshot", return_value=snapshot):
+            code, rows, _ = self.invoke("route", "item-1")
+        return code, rows[0]
+
+    def _assert_review_routed(self):
+        code, row = self._route_review_with_live_lanes()
+        self.assertEqual((code, row["routed"]), (0, True), row)
+        self.assertNotEqual(row["decision"]["family"], "openai")
+
+    def _assert_review_family_mismatch(self):
+        code, row = self._route_review_with_live_lanes()
+        self.assertEqual((code, row.get("reason")), (1, "writer_family_mismatch"), row)
+
+    def test_review_route_ignores_writer_receipt_before_submit_point(self):
+        self._claim_review_after(self.REFUSED_ROUTE, self.REFUSED_RECEIPT, *self.COMPLETED_RUN)
+        self._assert_review_routed()
+
+    def test_review_route_ignores_only_receipts_without_a_standing_submit(self):
+        refused = {**self.REFUSED_RECEIPT, "state": "retryable_failed"}
+        for fence, submit_fence, routed in ((None, None, True), (None, 1, False), (1, 1, False), (1, None, True)):
+            with self.subTest(fence=fence, submit_fence=submit_fence):
+                receipt = refused if fence is None else {**refused, "fence": fence}
+                submit = {**self.WRITER, "type": "submit", "status": "submitted", "family": "openai"}
+                if submit_fence is not None: submit["fence"] = submit_fence
+                earlier = [] if fence is None and submit_fence is None else [submit]
+                events = [*earlier, receipt, *self.COMPLETED_RUN]
+                self.assertEqual(cli._writer_binding_mismatched(events, "writer-1", "openai", False), not routed)
+                self.assertTrue(cli._writer_binding_mismatched(events, "writer-1", "openai", True))
+        unsent = {**self.WRITER, "type": "submit", "status": "failed", "family": "google"}
+        self.assertTrue(cli._writer_binding_mismatched([unsent, *self.COMPLETED_RUN], "writer-1", "openai", False))
+
+    def test_review_route_refuses_second_family_after_collect_timeout(self):
+        cloud = {**self.WRITER, "fence": 1, "placement": "cursor_cloud", "lane": "cursor-cloud", "family": "google", "sample_ref": "synthetic-run"}
+        self._claim_review_after(
+            {**cloud, "type": "submit", "state": "submitted", "status": "submitted"},
+            {**cloud, "type": "receipt", "state": "retryable_failed", "status": "backpressure", "reason": "cursor_cloud_collect_timeout"},
+            *self.COMPLETED_RUN,
+        )
+        self._assert_review_family_mismatch()
+
+    def test_review_route_refuses_unknown_submitted_writer(self):
+        self._claim_review_after(self.REFUSED_ROUTE, self.REFUSED_RECEIPT, *self.COMPLETED_RUN)
+        Ledger(self.state).append({**self.WRITER, "type": "unknown_submitted", "fence": 1, "placement": "codex-local", "family": "openai", "status": "unknown_submitted"})
+        self._assert_review_family_mismatch()
+
+    def test_review_route_refuses_while_cloud_writer_claim_is_in_flight(self):
+        for name, identity, task_id in (("node", {}, "writer-1"), ("feature", {"feature": "feature-1"}, "feature-1"),
+                                        ("graph", {"graph": "graph-1", "feature": "feature-1"}, "graph-1")):
+            with self.subTest(task_id=name), patch.object(self, "state", os.path.join(self.tmp.name, f"state-{name}")):
+                cloud = {"placement": "cursor_cloud", "lane": "cursor-cloud"}
+                self._claim_review_after(*({**event, **identity} for event in (
+                    {**self.REFUSED_ROUTE, **cloud}, {**self.REFUSED_RECEIPT, **cloud}, *self.COMPLETED_RUN)))
+                claim = Path(self.state, "cursor_claims", task_id, "writer-1", "in-flight.json")
+                claim.parent.mkdir(parents=True)
+                claim.write_text("{}", encoding="utf-8")
+                self._assert_review_family_mismatch()
+                claim.unlink()
+                self._assert_review_routed()
+
+    def test_review_route_refuses_while_write_ahead_is_pending(self):
+        write_ahead = {**self.WRITER, "type": "claim", "fence": 1, "placement": "agy-local", "state": "write_ahead", "status": "write_ahead"}
+        self._claim_review_after(self.REFUSED_ROUTE, write_ahead, self.REFUSED_RECEIPT, *self.COMPLETED_RUN)
+        self.assertTrue(cli.workro_dispatch.unresolved_write_ahead(Ledger(self.state).read_events(), "writer-1"))
+        self._assert_review_family_mismatch()
+
     def test_status_and_w3_stubs(self):
         self.assertEqual(self.invoke("status")[0], 0)
         self.assertEqual(self.invoke("reconcile")[0], 1)

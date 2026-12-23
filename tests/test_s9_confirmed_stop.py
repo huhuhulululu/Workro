@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
-from workro import accept, cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch
+from workro import accept, cursor_cloud, dispatch, exec_local, host_reservations, remote_dispatch, scheduler
 from workro.ledger import Ledger
 
 
@@ -334,3 +334,41 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
 
     def _success_output(self):
         return f"agent={self.AGENT} branch=workro/{self.NODE} url=https://example.invalid/agent\n"
+
+
+class LaneNamedLocalWriterStopTests(unittest.TestCase):
+    LOCAL_LANES = ("agy-local", "codex-local", "claude-local")
+
+    def _unconfirmed(self, placement, *releases, state="failed", **fields):
+        binding = {"node": "impl-1", "node_type": "implement", "attempt": 2, "fence": 3,
+                   "sample_ref": "ctx_writer", "placement": placement, **fields}
+        submit = {**binding, "type": "submit", "state": "submitted", "status": "submitted"}
+        receipt = {**binding, "type": "receipt", "state": state, "status": "failed", "exit_code": 1}
+        following = [receipt, *({**binding, "type": "worker_release", "status": "released", **row} for row in releases)]
+        return scheduler.is_unconfirmed_writer_receipt(receipt, submit, following_events=following)
+
+    def test_matching_worker_release_confirms_stop(self):
+        for lane in self.LOCAL_LANES:
+            for status in ("released", "stopped_and_released", "operator_override"):
+                for state in ("failed", "writer_unconfirmed"):
+                    with self.subTest(lane=lane, status=status, state=state):
+                        self.assertFalse(self._unconfirmed(lane, {"status": status}, state=state))
+
+    def test_missing_or_other_worker_release_stays_unconfirmed(self):
+        for lane in self.LOCAL_LANES:
+            for releases in ((), ({"sample_ref": "ctx_other"},), ({"attempt": 1},), ({"fence": 2},), ({"status": "release_failed"},)):
+                with self.subTest(lane=lane, releases=releases):
+                    self.assertTrue(self._unconfirmed(lane, *releases))
+
+    def test_remote_writer_still_needs_attempt_release(self):
+        remote = {"lane": "cursor-cloud"}
+        attempt_failed = {"type": "release", "status": "attempt_failed"}
+        self.assertTrue(self._unconfirmed("cursor_cloud", {}, **remote))
+        self.assertFalse(self._unconfirmed("cursor_cloud", {}, attempt_failed, **remote))
+        self.assertTrue(self._unconfirmed("cursor_cloud", {}, attempt_failed, state="writer_unconfirmed", **remote))
+
+    def test_local_placement_names_keep_their_result(self):
+        for placement in ("local", "local_orca_worker"):
+            with self.subTest(placement=placement):
+                self.assertFalse(self._unconfirmed(placement))
+                self.assertTrue(self._unconfirmed(placement, {}, state="writer_unconfirmed"))

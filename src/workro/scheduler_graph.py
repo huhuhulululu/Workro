@@ -36,6 +36,7 @@ _HOST_ACCEPT_STAGE_NAMES = frozenset(
     {"host_accept", "macos_accept", "macos_host_accept"}
 )
 _MACOS_HOST_CONSTRAINTS = frozenset({"host:macos", "host:mac", "macos_host"})
+_LOCAL_WRITER_PLACEMENTS = (None, "local", "local_orca_worker")
 _LOCAL_PLACEMENT_CONSTRAINTS = frozenset({"any", "local_only", "local", "host:local"})
 _NON_NORMAL_DATA_LEVELS = frozenset({"phi", "local_only"})
 _ATTEMPT_RELEASE_STATUSES = ("attempt_failed", "operator_override")
@@ -182,10 +183,10 @@ def _event_matches(ev, kind, statuses, **bound):
         return fence is None or ev.get("fence") in (None, fence)
     return fence is None or ev.get("fence") == fence
 
-def is_confirmed_released_failed_writer(event, submit, following_events):
-    """True when a non-local failed writer receipt is paired with confirmed worker_release and attempt_failed release."""
+def _has_confirmed_worker_release(event, submit, following_events):
+    """True when a failed receipt bound to submit is followed by a confirmed worker_release of the same worker."""
     if (not isinstance(event, dict) or not isinstance(submit, dict) or event.get("type") != "receipt"
-            or event.get("status") != "failed" or event.get("state") == "writer_unconfirmed"):
+            or event.get("status") != "failed"):
         return False
     sub_did = submit.get("sample_ref")
     if not (isinstance(sub_did, str) and sub_did.strip() and event.get("sample_ref") == sub_did):
@@ -195,21 +196,36 @@ def is_confirmed_released_failed_writer(event, submit, following_events):
         return False
     if sub_fence is not None and event.get("fence") != sub_fence:
         return False
-    released = any(_event_matches(
+    return any(_event_matches(
         ev, "worker_release", CONFIRMED_WORKER_RELEASE_STATUSES,
         sample=sub_did, attempt=sub_att, fence=sub_fence, check_attempt=True,
     ) for ev in following_events)
-    attempt_failed = any(_event_matches(
-        ev, "release", _ATTEMPT_RELEASE_STATUSES, fence=sub_fence, loose_fence=True,
-    ) for ev in following_events)
-    return released and attempt_failed
+
+def is_confirmed_released_failed_writer(event, submit, following_events):
+    """True when a non-local failed writer receipt is paired with confirmed worker_release and attempt_failed release."""
+    return (
+        _has_confirmed_worker_release(event, submit, following_events)
+        and event.get("state") != "writer_unconfirmed"
+        and any(_event_matches(
+            ev, "release", _ATTEMPT_RELEASE_STATUSES, fence=submit.get("fence"), loose_fence=True,
+        ) for ev in following_events)
+    )
+
+def _is_lane_named_local_submit(submit):
+    """True for a local submit that recorded its lane name, not a local placement name, in placement."""
+    from .dispatch import placement_of  # dispatch imports this module through scheduler
+
+    return submit.get("placement") not in _LOCAL_WRITER_PLACEMENTS and placement_of({}, submit) == "local"
 
 def is_unconfirmed_writer_receipt(event, submit, *, following_events=()):
-    if following_events and is_confirmed_released_failed_writer(event, submit, following_events):
+    if following_events and (
+        is_confirmed_released_failed_writer(event, submit, following_events)
+        or _has_confirmed_worker_release(event, submit, following_events) and _is_lane_named_local_submit(submit)
+    ):
         return False
     return event.get("state") == "writer_unconfirmed" or (
         submit.get("node_type") == "implement"
-        and submit.get("placement") not in (None, "local", "local_orca_worker")
+        and submit.get("placement") not in _LOCAL_WRITER_PLACEMENTS
         and (event.get("status") == "failed" or is_needs_human_receipt(event))
     )
 def _same_sample(active_submit, ev):

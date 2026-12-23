@@ -791,12 +791,33 @@ def _validate_draft_split_reviews(nodes):
         if isinstance(review_of, str) and review_of.strip() and review_of.strip() not in hard_impls: raise GraphError("draft_split review_of must reference a hard-dep implement node in the same graph", code="review_missing_writer_dep")
 
 
-def _writer_binding_mismatched(events, writer_node_id, bound_family):
+def _writer_submission_pending(events, state_dir, writer_node_id, writer_node):
+    """True while a write-ahead or an in-flight claim leaves the writer's submission unresolved."""
+    latest = next((ev for ev in reversed(events) if ev.get("node") == writer_node_id), {})
+    identity = {key: (writer_node or {}).get(key) or latest.get(key) for key in ("graph", "feature")}
+    task_id = workro_dispatch.node_task_id({**identity, "id": writer_node_id})
+    return workro_dispatch.unresolved_write_ahead(events, writer_node_id) or cursor_cloud.has_inflight_claim(state_dir, task_id, writer_node_id)
+
+
+def _receipt_precedes_submit(receipt, submits):
+    """True for a receipt written before the submit point, given the writer's earlier standing submits."""
+    # is_before_submit_receipt also matches collect timeouts after a real submit, so it cannot decide this.
+    return receipt.get("state") == "before_submit_point" or not any(
+        submit.get("attempt") == receipt.get("attempt")
+        and (receipt.get("fence") is None or submit.get("fence") == receipt["fence"])
+        for submit in submits
+    )
+
+
+def _writer_binding_mismatched(events, writer_node_id, bound_family, submission_pending):
     st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
     if st is None or st["unknown_submitted"] or st["completed_family"] != bound_family: return True
     c_att, c_fence = st["completed_attempt"], st["completed_fence"]
+    submits = []
     for ev in events:
         if ev.get("node") != writer_node_id or ev.get("type") not in ("submit", "receipt", "accept"): continue
+        if ev["type"] == "submit" and ev.get("status") == "submitted": submits.append(ev)
+        if ev["type"] == "receipt" and not submission_pending and _receipt_precedes_submit(ev, submits): continue
         if c_att is not None and ev.get("attempt") is not None and ev.get("attempt") != c_att: continue
         if c_fence is not None and ev.get("fence") is not None and ev.get("fence") != c_fence: continue
         if ev.get("family") and ev.get("family") != bound_family: return True
@@ -2553,7 +2574,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 if binding and writer_node_id:
                     err_code = _family_error_code(events, writer_node_id)
                     if err_code: return _route_excluded(err_code)
-                    if _writer_binding_mismatched(events, writer_node_id, binding.get("family")): return _route_excluded("writer_family_mismatch")
+                    pending = _writer_submission_pending(events, ledger.state_dir, writer_node_id, scheduler.nodes.get(writer_node_id))
+                    if _writer_binding_mismatched(events, writer_node_id, binding.get("family"), pending): return _route_excluded("writer_family_mismatch")
                 review_excluded_families = frozenset()
                 required_reviewer_families = None
                 allow_single_seat_last_resort = False
