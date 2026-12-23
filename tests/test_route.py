@@ -2609,7 +2609,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         )
 
     def test_implement_agy_claude_5h_keeps_local_capacity_precedence(self):
-        # Finding 1: for implement (writer) nodes, local_capacity stays ahead of agy_claude_5h_threshold as on main.
+        # Finding 1: for implement (writer) nodes, the local exclusion stays ahead of agy_claude_5h_threshold as on main.
         node, config, snapshot = self._build_env(
             node_type="implement",
             local_state="exhausted",
@@ -2656,7 +2656,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         self.assertEqual(res_full["reason"], "no_legal_candidate", res_full)
         self.assertEqual(
             res_full["excluded"],
-            [{"cand": "agy-claude/claude-sonnet-4-6/acct-agy-c1", "reason": "local_capacity"}],
+            [{"cand": "agy-claude/claude-sonnet-4-6/acct-agy-c1", "reason": "local_busy"}],
         )
 
         # Positive control: with local capacity free, implement still enforces agy_claude_5h_threshold.
@@ -2668,6 +2668,41 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
             res_free["excluded"],
             [{"cand": "agy-claude/claude-sonnet-4-6/acct-agy-c1", "reason": "agy_claude_5h_threshold"}],
         )
+
+    def test_local_busy_names_only_a_busy_implement_exclusion(self):
+        def local_row(node_type, reading):
+            node, config, snapshot = self._build_env(node_type=node_type)
+            self._pause_agy_cloud(config)
+            config["routing"]["ratings"].append(dict(
+                config["routing"]["ratings"][2], id="implement-grok", task_type="implement"))
+            snapshot["local"] = reading
+            result = route(node, config, snapshot, self.NOW)
+            rows = [row["reason"] for row in result["excluded"] if row["cand"] == "grok-local/grok-4/acct-b1"]
+            return result, rows
+
+        # The fixture caps are 3 workers and 12 processes.
+        for workers, procs, state, expected in (
+            (3, 2, "exhausted", "local_busy"),
+            (1, 12, "exhausted", "local_busy"),
+            (1, 13, "enough", "local_busy"),
+            (1, 2, "exhausted", "local_capacity"),
+            (3, 13, "unknown", "local_capacity"),
+            (True, 13, "exhausted", "local_capacity"),
+            (-1, 13, "exhausted", "local_capacity"),
+            (None, 13, "exhausted", "local_capacity"),
+            (3, None, "exhausted", "local_capacity"),
+            (3, True, "exhausted", "local_capacity"),
+        ):
+            reading = {"active_workers": workers, "external_procs": procs, "state": state}
+            with self.subTest(reading=reading):
+                result, rows = local_row("implement", reading)
+                self.assertEqual((result["reason"], rows), ("no_legal_candidate", [expected]))
+                result, rows = local_row("review", reading)
+                self.assertEqual((result["reason"], rows), ("backpressure", ["local_capacity"]))
+
+        # Counts equal to a cap stay legal while the reading says enough.
+        result, _ = local_row("implement", {"active_workers": 3, "external_procs": 12, "state": "enough"})
+        self.assertEqual(result["lane_id"], "grok-local", result)
 
     def test_bundle_assign_review_at_local_capacity_returns_backpressure(self):
         # Finding 2: bundle_assign=True on a review node still returns backpressure when local review lanes hit local_capacity.

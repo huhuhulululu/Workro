@@ -1155,7 +1155,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
     """Priority 10: local lane at in-flight cap is excluded and returns after terminal worker receipt."""
 
     def test_local_inflight_cap_excludes_local_lane_and_recovers_after_terminal_receipt(self):
-        """Local lane hits active_workers cap -> local_capacity exclusion; terminal state restores eligibility."""
+        """A writer blocked by the local worker cap becomes eligible after a terminal receipt."""
         rmap_doc = {
             "lanes": {},
             "providers": {"lane-a": provider_row("lane-a", FAM_A, "grp-a", windows=["5h", "7d"])},
@@ -1210,7 +1210,7 @@ class InFlightCapAndTerminalReceiptScenarios(unittest.TestCase):
             self.assertEqual(refused["reason"], "no_legal_candidate")
             self.assertEqual(
                 refused["excluded"],
-                [{"cand": "lane-local/model-m1/acct-a1", "reason": "local_capacity"}],
+                [{"cand": "lane-local/model-m1/acct-a1", "reason": "local_busy"}],
             )
 
             snap_after = readings.snapshot(
