@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -22,10 +23,11 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from .ledger import EVENT_TYPES
+from .ledger import EVENT_TYPES, is_append_fragment
 from .orca_probe import is_valid_dispatch_id
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _parse_local_workers
@@ -780,8 +782,11 @@ def _resolve_pool_cap(
 # ---------- Read-Only Ledger Scanning & Reconciliation ----------
 
 
-def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
-    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock."""
+def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = False) -> List[Dict[str, Any]]:
+    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock.
+
+    ``ignore_fragment`` drops a last line that an unfinished append left without its newline.
+    """
     ledger_file = os.path.join(state_dir, "ledger.jsonl")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -794,9 +799,13 @@ def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise HostReservationError("ledger.jsonl must be a regular file", code="ledger_unreadable")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        with os.fdopen(fd, "rb") as fh:
             fd = -1
-            lines = fh.readlines()
+            data = fh.read()
+        tail = data.rpartition(b"\n")[2]
+        if ignore_fragment and tail and is_append_fragment(tail):
+            data = data[:-len(tail)]
+        lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
     except (OSError, UnicodeDecodeError) as exc:
         raise HostReservationError(f"failed reading ledger: {exc}", code="ledger_unreadable") from exc
     finally:
@@ -819,6 +828,26 @@ def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
             raise HostReservationError(f"unknown ledger event type at line {lineno}", code="ledger_unreadable")
         events.append(obj)
     return events
+
+
+def _read_seat_events(state_dir: str) -> Optional[List[Dict[str, Any]]]:
+    """Read another run's ledger for a seat request; name a bad one on standard error and return None."""
+    try:
+        return _read_ledger_events_readonly(state_dir, ignore_fragment=True)
+    except HostReservationError as exc:
+        path = os.path.join(state_dir, "ledger.jsonl")
+        print(f"workro: {exc.code}, set aside for this seat request: {path}", file=sys.stderr)
+        return None
+
+
+def _state_dir_missing(state_dir: str) -> bool:
+    """True only when the folder is provably absent; one that cannot be checked is still there."""
+    try:
+        return not stat.S_ISDIR(os.stat(state_dir).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
 
 
 def _event_task_id(ev: Mapping[str, Any]) -> Optional[str]:
@@ -1201,12 +1230,22 @@ def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mappin
 
     Pool reconciliation can close a terminal and mark its reservation released.
     Only matching ledger events can settle the submission for host occupancy.
+    For a bad ledger, the registry entries of its folder stand in for the submissions.
+    The caller names no asking run here; a dispatch reads its own ledger before it asks.
     """
     doc = _read_registry_locked(cfg_fd)
     directories = set(doc["state_dirs"])
     directories.update(entry["state_dir"] for entry in doc["entries"].values())
     for state_dir in sorted(directories):
-        events = _read_ledger_events_readonly(state_dir)
+        events = _read_seat_events(state_dir)
+        if events is None:
+            for entry in doc["entries"].values():
+                if entry["state_dir"] == state_dir:
+                    yield state_dir, entry["host"], {
+                        "graph": entry.get("task_id"), "node": entry.get("node_id"),
+                        "attempt": entry.get("attempt_id"), "fence": entry["fence"],
+                    }
+            continue
         for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
             yield state_dir, attempt["placement"], attempt["event"]
 
@@ -1221,7 +1260,11 @@ def _reconcile_registry(
     terminal_closer: Optional[Callable[[str, str], bool]] = None,
     reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], Dict[str, int], bool]:
-    """Reconcile reservations and count unsettled attempts across tracked ledgers."""
+    """Reconcile reservations and count unsettled attempts across tracked ledgers.
+
+    ``extra_state_dirs`` are the folders of the asking run: a bad ledger there refuses the request.
+    Any other bad ledger is set aside, and the registry keeps all it holds for that folder.
+    """
     entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in doc["entries"].items()}
     tracked_dirs: List[str] = list(doc.get("state_dirs", []))
     released_markers: List[Dict[str, Any]] = [dict(r) for r in doc.get("released", [])]
@@ -1235,17 +1278,27 @@ def _reconcile_registry(
             dirty = True
 
     events_by_dir: Dict[str, List[Dict[str, Any]]] = {}
+    bad_dirs: Set[str] = set()
     for sd in tracked_dirs:
-        if not os.path.isdir(sd):
+        if _state_dir_missing(sd):
             # Missing directory never frees an active entry; if no entries reference it we prune below.
             events_by_dir[sd] = []
             continue
-        events_by_dir[sd] = _read_ledger_events_readonly(sd)
+        if sd in extra_state_dirs:
+            events_by_dir[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True)
+            continue
+        events = _read_seat_events(sd)
+        if events is None:
+            bad_dirs.add(sd)
+        events_by_dir[sd] = events or []
 
     # 1. Reconcile each registry entry against its own ledger.
     surviving_entries: Dict[str, Dict[str, Any]] = {}
     for token, entry in entries.items():
         sd = entry["state_dir"]
+        if sd in bad_dirs:
+            surviving_entries[token] = entry
+            continue
         updated, add_marker = _evaluate_entry_against_events(
             entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir,
             runner=runner, terminal_closer=terminal_closer, reap_report=reap_report,
@@ -1262,7 +1315,7 @@ def _reconcile_registry(
 
     # Prune nonexistent state_dirs that have no surviving entries.
     active_entry_dirs = {e["state_dir"] for e in surviving_entries.values()}
-    kept_dirs = [sd for sd in tracked_dirs if sd in active_entry_dirs or os.path.isdir(sd)]
+    kept_dirs = [sd for sd in tracked_dirs if sd in active_entry_dirs or not _state_dir_missing(sd)]
     if kept_dirs != tracked_dirs:
         dirty = True
 
@@ -1306,7 +1359,10 @@ def _reconcile_registry(
         if counted_unsettled:
             unsettled_by_dir[sd] = counted_unsettled
 
-    kept_released = [rel for ridx, rel in enumerate(released_markers) if ridx in used_release_indices]
+    kept_released = [
+        rel for ridx, rel in enumerate(released_markers)
+        if ridx in used_release_indices or rel["state_dir"] in bad_dirs
+    ]
     if kept_released != released_markers:
         dirty = True
 
@@ -1608,7 +1664,7 @@ def release(
             rel_sd = released_entry["state_dir"]
             if launch_id is None and os.path.isdir(rel_sd):
                 try:
-                    sd_events = _read_ledger_events_readonly(rel_sd)
+                    sd_events = _read_ledger_events_readonly(rel_sd, ignore_fragment=True)
                 except HostReservationError:
                     sd_events = []
                 unsettled = _extract_unsettled_ledger_attempts(sd_events)
@@ -1677,7 +1733,8 @@ def counts(
     """Read out reconciled active attempt counts as ``{host: {pool: count}}``.
 
     Fails closed by raising :class:`HostReservationError` on unreadable
-    registry, unreadable ledger, invalid arguments, or lock timeout.
+    registry, invalid arguments, or lock timeout. An unreadable ledger is set
+    aside: the registry entries of its folder still count.
     """
     if host is not None and not _is_canonical_token(host):
         raise HostReservationError("host must be a canonical non-empty string", code="invalid_reservation_input")
