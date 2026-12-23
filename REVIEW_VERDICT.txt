@@ -1,0 +1,14 @@
+VERDICT: REJECT
+NONCE: 3b07d2782e251255d45a1a49
+SHA: bc3d6020b566e76af98fe2e72fbac6030e03caa4
+1. [blocking, reproduced] src/workro/cli.py:794-799 _writer_submission_pending: the in-flight claim guard fails open.
+   When the writer is not in the review's scheduler graph, graph/feature come only from the writer's single newest ledger row. Some rows carry neither field. gateway_usage (src/workro/gateway_usage.py, base event) is one, and exec_local_report.py:410 appends it after the receipt and worker_release for codex seats when gateway_cmd is configured. node_task_id then falls back to the node id, has_inflight_claim checks the wrong directory, and pending is False.
+   Reproduction, through the `route` command: take the events of test_review_route_refuses_while_cloud_writer_claim_is_in_flight (feature and graph cases), append a schema-valid gateway_usage row for writer-1, and keep in-flight.json in place.
+   Result: HEAD routes the review (exit 0, routed true). BASE refuses it with writer_family_mismatch. Without the extra row, HEAD also refuses.
+   Impact: the second-family receipt is skipped while a cloud submission is unresolved, which is the case this guard is meant to refuse.
+   Fix: take the identity from the newest writer row that has graph or feature (or from the bound submit/receipt), refuse when it cannot be resolved, and add a test with a trailing gateway_usage row.
+2. [non-blocking, reproduced at function level] src/workro/scheduler_graph.py:214-224 _is_lane_named_local_submit: placement_of({}, submit) returns "local" for any placement when the submit has no lane.
+   A submit with placement cursor_cloud, claude_cloud or vm and no lane is therefore treated as confirmed stopped after worker_release alone, even with state writer_unconfirmed and no attempt_failed release. BASE keeps it unconfirmed. The remote submit writers reviewed do record lane, but the ledger schema does not require it, and test_remote_writer_still_needs_attempt_release always supplies one.
+   Fix: exclude known remote placements explicitly, and test a remote submit without lane.
+3. [non-blocking, reproduced at function level] src/workro/cli.py:802-809 _receipt_precedes_submit: a receipt with no attempt never matches a submit, so a second-family receipt written after a real submit is skipped. BASE counted it. Treat a missing attempt as a wildcard, as is already done for a missing fence.
+Checks: all 198 test modules were run on HEAD (Python 3.13). 14 modules failed. 13 of them fail identically on BASE. The other, tests.test_cursor_cloud, had one collect timeout under parallel load and passed 3 of 3 runs alone. tests.test_cli and tests.test_s9_confirmed_stop pass.
