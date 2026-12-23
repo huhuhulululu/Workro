@@ -21,6 +21,8 @@ Result = exec_local.CommandResult
 
 def site_of(argv):
     """The read a git command belongs to: base (main or the rework branch), rules (the fetch), own branch."""
+    if "init" in argv:
+        return "init"
     if "ls-remote" in argv:
         return "base" if argv[-1] in ("refs/heads/main", "refs/heads/workro/prior") else "own"
     return "rules" if "fetch" in argv else "commit" if "rev-parse" in argv else None
@@ -29,8 +31,9 @@ def site_of(argv):
 class Git:
     """Real local git with a fake clock. `fail` numbers the reads of `site` that get no answer, each costing `cost`."""
 
-    def __init__(self, site=None, fail=(), *, how="exit", cost=0.0, answer=None):
+    def __init__(self, site=None, fail=(), *, how="exit", cost=0.0, answer=None, durations=None):
         self.site, self.fail, self.how, self.cost, self.answer = site, fail, how, cost, answer
+        self.durations, self.calls = durations or {}, []
         self.now, self.sleeps, self.reads, self.timeouts = 50.0, [], [], []
 
     def mono(self):
@@ -44,8 +47,11 @@ class Git:
         site = site_of(argv)
         if site in ("base", "rules", "own"):
             self.reads.append(site)
+        self.calls.append((site, timeout))
+        occurrence = sum(1 for command, _ in self.calls if command == site)
+        self.now += self.durations.get((site, occurrence), 0.0)
         if site == self.site:
-            if self.reads.count(site) in self.fail:
+            if occurrence in self.fail:
                 self.now += self.cost
                 self.timeouts.append(timeout)
                 if self.how == "timeout":
@@ -53,7 +59,7 @@ class Git:
                 if self.how == "runner":
                     raise OSError("synthetic")
                 return Result(128, "", "synthetic failure")
-            if self.answer is not None and (out := self.answer(argv, self.reads.count(site))) is not None:
+            if self.answer is not None and (out := self.answer(argv, occurrence)) is not None:
                 return Result(0, out, "")
         return accept.default_runner(argv, cwd=cwd, env=env, timeout=30.0)
 
@@ -162,6 +168,37 @@ class ReadBeforeSubmitTests(unittest.TestCase):
                     self.assertEqual((git.sleeps, git.timeouts), (sleeps, timeouts))
                     self.assertLessEqual(git.now, 60.0)
 
+    def test_failed_init_refuses_without_a_fetch_or_pause(self):
+        for kind, reason in (("writer", UNREADABLE), ("review", UNREADABLE), ("rework", MOVED)):
+            with self.subTest(kind=kind):
+                git = Git("init", (1,))
+                self.assert_refused(self.dispatch(kind, git), reason)
+                self.assertEqual([command for command, _ in git.calls], ["base", "init"])
+                self.assertEqual(git.sleeps, [])
+
+    def test_later_reads_share_the_base_retry_deadline(self):
+        durations = {("base", 1): 2.0, ("base", 2): 1.0, ("rules", 1): 2.0}
+        for kind, reason in (("writer", UNREADABLE), ("review", UNREADABLE), ("rework", MOVED)):
+            with self.subTest(kind=kind):
+                git = Git("base", (1,), durations=durations)
+                self.assert_refused(self.dispatch(kind, git, timeout_s=6.0), reason)
+                self.assertEqual(git.calls, [("base", 6.0), ("base", 2.0), ("init", 1.0), ("rules", 1.0)])
+                self.assertEqual(git.sleeps, [2.0])
+
+    def test_fetch_retry_uses_time_left_after_init_and_pause(self):
+        for kind, reason in (("writer", UNREADABLE), ("review", UNREADABLE), ("rework", MOVED)):
+            with self.subTest(kind=kind):
+                git = Git("rules", (1,), durations={("init", 1): 1.5, ("rules", 2): 1.0})
+                self.assert_refused(self.dispatch(kind, git, timeout_s=4.0), reason)
+                self.assertEqual(git.calls, [("base", 4.0), ("init", 4.0), ("rules", 2.5), ("rules", 0.5)])
+                self.assertEqual(git.sleeps, [2.0])
+
+    def test_fetch_does_not_start_if_init_uses_the_remaining_time(self):
+        git = Git(durations={("init", 1): 1.0})
+        self.assert_refused(self.dispatch("writer", git, timeout_s=1.0), UNREADABLE)
+        self.assertEqual(git.calls, [("base", 1.0), ("init", 1.0)])
+        self.assertEqual(git.sleeps, [])
+
     def test_f_reads_of_the_collection_and_of_other_callers_are_as_today(self):
         for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 1, 1)):
             with self.subTest(site=site):
@@ -183,8 +220,10 @@ class ReadBeforeSubmitTests(unittest.TestCase):
                                                            poll_s=1.0, git_runner=runner, now=1700000010.0, sleep_fn=git.sleep, monotonic_fn=git.mono)
                 self.assertEqual((result.reason, len(failed), git.sleeps), (reason, reads, [1.0] * pauses))
         git = Git("rules", range(1, 99))
-        with patch.object(cursor_cloud.time, "sleep", side_effect=AssertionError("paused")):
+        with patch.object(cursor_cloud, "time", wraps=cursor_cloud.time) as clock:
+            clock.sleep.side_effect = AssertionError("paused")
             out = cursor_cloud._verify_remote_rules_digest("git", str(self.fx.bare_remote), "main", None, str(self.fx.root / "scratch"), (), git, 5.0)
+        clock.sleep.assert_not_called()
         self.assertEqual((out, git.reads), ((None, None, UNREADABLE), ["base", "rules"]))
 
 
