@@ -1097,7 +1097,6 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True, deadli
     the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
     previous = GateBinding.parse(journal.record) if journal.record is not None else None
-    merge_open = False
     if retry and phase == "merging":
         # A merge script that still runs holds the ship lock, so an open pull request means no merge was made.
         require((previous.repo, previous.pr) == (hosted.repo.lower(), tasks[-1].pr), "pr_mismatch")
@@ -1107,7 +1106,7 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True, deadli
         except (Refused, KeyError, TypeError, AttributeError):
             pass  # The recovery below reads the merge or refuses.
         else:
-            merge_open = True
+            journal.save(phase="commented")
             phase = "commented"
     recovering = phase in ("merging", "complete")
     basis = previous.main if recovering else main
@@ -1117,8 +1116,7 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True, deadli
             disproved = retry and phase == "dispatching" and journal.dispatch_disproved(previous, deadline)
             stale = disproved or (retry and journal.stale(previous, main, phase))
             require(stale or previous.main == main, "main_moved")
-        if not merge_open:
-            hosted.check_open(tasks)
+        hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks, hosted.repeat)
     lines = validate_tasks(hosted.repo, snapshot, tasks)
     binding = binding_for(hosted, snapshot, basis, tasks, lines)
@@ -1135,9 +1133,6 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True, deadli
             journal.rebind(binding)
     if not recovering:
         require(hosted.main_sha() == main, "main_moved")
-    if merge_open and not stale:
-        journal.save(phase="commented")
-        hosted.check_open(tasks)
     return snapshot, binding, lines
 
 

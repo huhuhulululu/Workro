@@ -276,6 +276,23 @@ class ShipLostAnswer(unittest.TestCase):
         self.assertIn("blind_not_success", self.ship().stderr)
         self.assertEqual((self.record()["phase"], self.sent()), ("commented", (1, 1, 0)))
 
+    def test_d_withdrawn_signature_after_main_moved_stops_before_rebind(self):
+        self.stop_before_merge()
+        self.cli.main = self.cli.parent = OTHER
+        self.cli.merge_bases[OTHER, HEAD] = BASE
+        self.cli.blind = "failure"
+        result = self.ship()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("blind_not_success", result.stderr)
+        record = self.record()
+        self.assertEqual((record["phase"], record["binding"]["main"], record["run_id"], self.sent()),
+                         ("commented", MAIN, RUN, (1, 1, 0)))
+        self.cli.blind = "success"
+        result = self.ship()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.record()["phase"], self.record()["binding"]["main"], self.record()["run_id"], self.sent()),
+                         ("complete", OTHER, RUN + 1, (2, 2, 1)))
+
     def test_e_merged_pull_request_is_recovered(self):
         self.cli.stop_at = "after_merge"
         with self.assertRaises(Interrupted):
