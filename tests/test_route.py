@@ -430,16 +430,16 @@ class RouteBoundaryTest(unittest.TestCase):
                 x = fixture("R1")
                 x["snapshot"]["accounts"][0][field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["account"], "acct-a5", result)
 
     def test_snapshot_non_dict_row_and_account_length_cap(self):
         from tests.test_replay import fixture
         x = fixture("R1")
         x["snapshot"]["accounts"].append(None)
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
         x = fixture("R1")
         x["snapshot"]["accounts"][0]["account"] = "a" * 65
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
 
     def test_account_rows_reject_non_strict_lane_and_account_tokens(self):
         for field, value in (("lane", None), ("lane", 1), ("lane", ""),
@@ -452,7 +452,7 @@ class RouteBoundaryTest(unittest.TestCase):
                 x = fixture("R1")
                 x["snapshot"]["accounts"][0][field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["account"], "acct-a5", result)
 
 
     def test_single_candidate_and_fallback(self):
@@ -863,10 +863,6 @@ class RouteBoundaryTest(unittest.TestCase):
             chosen = route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
             if expect_paid:
                 self.assertEqual(chosen["account"], "acct-paid", f"case failed: {label}")
-            elif label == "one subscription unknown with group field removed":
-                # The row is not a reading, so route stops before the paid predicate.
-                self.assertNotEqual(chosen.get("account"), "acct-paid", f"case failed: {label}")
-                self.assertEqual(chosen.get("reason"), "readings_invalid", f"case failed: {label}")
             else:
                 self._assert_paid_account_refused(sample, f"case failed: {label}")
 
@@ -4549,7 +4545,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_ok["excluded"])
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
+            tmp = Path(os.path.realpath(tmpdir))
             missing = tmp / "missing.json"
             bad_json = tmp / "corrupt.json"
             bad_json.write_text("{not valid json", encoding="utf-8")

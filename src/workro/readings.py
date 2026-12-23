@@ -467,13 +467,15 @@ def load_readings_map(readings_map_path: Optional[Path] = None) -> Dict[str, Any
     return {"lanes": lanes, "providers": providers, "valid": True}
 
 
-def _lookup_lane_required_windows(lane: str, readings_map: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
+def _lookup_lane_required_windows(
+    lane: str, readings_map: Optional[Dict[str, Any]], *, paid: bool = False,
+) -> Optional[Tuple[str, ...]]:
     lanes_cfg = _as_dict(readings_map, "lanes")
     lcfg = lanes_cfg.get(lane) if isinstance(lanes_cfg.get(lane), dict) else {}
     if "required_windows" in lcfg:
         return _window_tuple(lcfg["required_windows"])
     for spec in _as_dict(readings_map, "providers").values():
-        if isinstance(spec, dict) and spec.get("lane") == lane and spec.get("paid") is False and "required_windows" in spec:
+        if isinstance(spec, dict) and spec.get("lane") == lane and spec.get("paid") is paid and "required_windows" in spec:
             return _window_tuple(spec["required_windows"])
     return None
 

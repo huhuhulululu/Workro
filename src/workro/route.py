@@ -297,11 +297,14 @@ def _unparsed_or(raw, now_dt, op):
 
 _AGY_GROUPS = frozenset(("Gemini Models", "Claude and GPT models"))
 
+def _valid_reading_identity(row):
+    return not _reading_identity_bad(row) and type(row.get("group")) is str and type(row.get("paid")) is bool
+
 def _reading_violations(rows):
     """Return structural validity and accounts violating exact uniqueness rules."""
     by_account = {}
     for row in rows:
-        if _reading_identity_bad(row) or type(row.get("group")) is not str or type(row.get("paid")) is not bool:
+        if not _valid_reading_identity(row):
             return False, set()
         by_account.setdefault(row.get("account"), []).append(row)
     invalid = set()
@@ -321,19 +324,16 @@ def _may_be_unread_subscription(row, group):
     row_group = _norm_str(row.get("group")) if isinstance(row, dict) else None
     return row_group in (None, "unknown") or (row_group == group and row.get("paid") is not True)
 
-def _route_reading_violations(rows, paid_groups):
-    """_reading_violations, leaving out rows without a valid token or paid flag.
-
-    As before nothing is routed when no row is left, when the group of such a row cannot be read, or
-    when the row may be a subscription of a group with registered paid accounts. A garbled spelling of
-    an account that is also read properly closes that account.
-    """
-    bad = [row for row in rows if not _reading_violations([row])[0]]
-    if bad and (len(bad) == len(rows) or any(
-            _may_be_unread_subscription(row, group) for row in bad for group in (None, *paid_groups))):
-        return False, set()
-    valid, invalid = _reading_violations([row for row in rows if _reading_violations([row])[0]])
-    return valid, invalid | {row["account"].strip().lower() for row in bad if isinstance(row.get("account"), str)}
+def _route_reading_violations(rows):
+    """Check uniqueness across the snapshot, including garbled spellings of the same account."""
+    readable, garbled_names = [], set()
+    for row in rows:
+        if _valid_reading_identity(row):
+            readable.append(row)
+        elif isinstance(row, dict) and isinstance(row.get("account"), str):
+            garbled_names.add(row["account"].strip().lower())
+    _, duplicates = _reading_violations(readable)
+    return bool(readable) or not rows, duplicates | garbled_names
 
 def _is_exact_bool(value):
     return value is True or value is False
@@ -1509,6 +1509,8 @@ def _remaining_window(account, routing=None, readings_map=None):
     if not isinstance(windows, dict) or not windows or spec is None:
         return None
     required, optional = spec
+    if account.get("paid") is True and _lane_requires_balance(account.get("lane"), readings_map):
+        required += ("balance",)
     if any(key not in _window_allowed(required, optional) for key in windows):
         return None
     found = []
@@ -1520,6 +1522,25 @@ def _remaining_window(account, routing=None, readings_map=None):
             return None
         found.append(val)
     return min(found) if found else None
+
+def _lane_requires_balance(lane, readings_map):
+    from .readings import _lookup_lane_required_windows
+
+    return "balance" in (_lookup_lane_required_windows(lane, readings_map, paid=True) or ())
+
+def _valid_subscription_candidate(account, routing, readings_map):
+    """Check the subscription's own observation, independently of the paid register."""
+    groups = routing.get("groups")
+    if isinstance(groups, dict) and account["group"] in groups:
+        families = groups[account["group"]]
+        if not isinstance(families, list) or account.get("family") not in families:
+            return False
+    # Capacity uses the lane's required windows. Global subscription windows can also be observed.
+    required, optional = _routing_window_spec(routing, "subscription")
+    lane_required, _ = _window_spec_for_account(account, routing, readings_map)
+    allowed = {_window_storage_key(key) for key in required + optional + lane_required}
+    kept = _subscription_windows_without_nulls(account["windows"], allowed)
+    return kept is not None and _valid_family(account.get("family")) and validate(dict(account, windows=kept), ACCOUNT)
 
 def _trusted_group_members(routing, group):
     """Allow-list gate: return authoritative subscription members ONLY from trusted routing config."""
@@ -1594,8 +1615,8 @@ def _unknown_subscription_allowed_windows(raw, global_spec, readings_map):
         return lane_spec[0] + lane_spec[1]
     return tuple(dict.fromkeys(_window_storage_key(key) for key in global_spec[0] + global_spec[1]))
 
-def _unknown_subscription_windows(windows, allowed_keys):
-    """Validate windows on an unknown subscription row; drop None entries, return dict or None (fail closed)."""
+def _subscription_windows_without_nulls(windows, allowed_keys):
+    """Drop missing values and reject unrecognized keys or invalid observations."""
     if type(windows) is not dict:
         return None
     kept = {}
@@ -1660,7 +1681,7 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
             return None
         if raw["paid"] is False and raw["state"] == "unknown":
             allowed_keys = _unknown_subscription_allowed_windows(raw, specs[False], readings_map)
-            kept = _unknown_subscription_windows(windows, allowed_keys)
+            kept = _subscription_windows_without_nulls(windows, allowed_keys)
             if kept is None:
                 return None
         elif lane_spec is not None:
@@ -1801,8 +1822,10 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
            or any(type(part) is not tuple or any(_norm_str(name) is None for name in part)
                   for part in spec) for spec in windows_spec):
         return False
+    if _lane_requires_balance(account.lane, readings_map) and "balance" not in dict(account.windows):
+        return False
     for item in accounts:
-        if not item.windows:
+        if not item.windows or item.group != account.group or (item.paid and item != account):
             continue
         lane_spec = _lane_subscription_spec(item.lane, windows_spec[False], readings_map) if item.paid is False else None
         required, optional = lane_spec if lane_spec is not None else windows_spec[item.paid]
@@ -2456,8 +2479,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
 
     accounts = snapshot.get("accounts") if isinstance(snapshot.get("accounts"), list) else []
     paid_register = parse_paid_register(routing)
-    readings_valid, invalid_accounts = _route_reading_violations(
-        accounts, tuple(group for group, _ in paid_register.groups) if paid_register else ())
+    readings_valid, invalid_accounts = _route_reading_violations(accounts)
     if not readings_valid:
         return stop("readings_invalid")
 
@@ -2634,6 +2656,9 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     state, remaining = "unknown", None
                 elif raw_state == "enough":
                     remaining = _remaining_window(account, routing, readings_map=readings_map)
+                    if (remaining is not None and paid_val is False
+                            and not _valid_subscription_candidate(account, routing, readings_map)):
+                        remaining = None
                     state = "enough" if remaining is not None and remaining > 0 else "unknown"
                 elif raw_state == "exhausted":
                     state, remaining = "exhausted", None

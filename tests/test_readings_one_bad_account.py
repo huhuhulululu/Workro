@@ -111,6 +111,7 @@ class PaidGateTests(unittest.TestCase):
                         {"account": None}, {"lane": "BAD LANE"}, {"paid": None}):
             with self.subTest(changes=changes):
                 env = paid_env(other(**changes))
+                env[0]["routing"]["paid_accounts"]["grp-b"] = ["acct-bp1"]
                 self.assertIsNone(parse_accounts(env[1]["accounts"], env[0]["routing"], env[0]["lanes"]))
                 self.assert_paid(env)
         self.assert_paid(paid_env(other(), other(state="exhausted", windows=dict(SUB))))
@@ -122,12 +123,54 @@ class PaidGateTests(unittest.TestCase):
                 row = account("acct-p2", lane="lane-paid", family="openai", group="grp-a", paid=True)
                 self.assert_paid(paid_env(dict(row, **changes)))
 
+    def test_two_registered_paid_groups_with_one_unreadable_subscription(self):
+        sub = other(state="exhausted", windows=dict(SUB))
+        paid = other("acct-bp1", paid=True, windows={"balance": 30})
+        config, snapshot = paid_env(sub, paid)
+        routing = config["routing"]
+        routing["paid_accounts"]["grp-b"] = [paid["account"]]
+        routing["group_members"]["grp-b"] = [sub["account"]]
+        rating_b = rating("rate-b", task_type="implement", agent="agent-b", family="google", group="grp-b", model="model-m1")
+        routing["ratings"].append(rating_b)
+        sub["account"] = "BAD"
+        result = self.pick((config, snapshot))
+        self.assertEqual(result["account"], "acct-p1", result)
+        self.assertIn({"cand": "lane-other/model-m1/acct-bp1", "reason": "subscription_not_exhausted"}, result["excluded"])
+        sub.update(account="acct-o1", state="enough", windows={"5h": 50, "7d": 60})
+        snapshot["accounts"].append(other("BAD"))
+        self.assertEqual(self.pick((config, snapshot))["account"], "acct-o1")
+
     def test_paid_account_without_readable_balance_stays_shut(self):
         for windows in ({}, {"balance": None}, {"balance": -1}, {"balance": "25"}, {"balance": True}):
             with self.subTest(windows=windows):
                 env = paid_env()
                 env[1]["accounts"][2]["windows"] = windows
                 self.assert_refused(env, "capacity_unknown")
+
+    def test_out_of_spec_paid_windows_close_only_their_own_account(self):
+        sibling = account("acct-p2", lane="lane-paid", family="openai", group="grp-a", paid=True,
+                          windows={"balance": 25, "7d": 10})
+        config, snapshot = paid_env(sibling)
+        self.assert_paid((config, snapshot))
+        snapshot["accounts"][2]["state"] = "exhausted"
+        self.assertIsNone(self.pick((config, snapshot))["placement"])
+
+    def test_paid_lane_requiring_balance_cannot_use_another_window_in_its_place(self):
+        for entry in ("lanes", "providers"):
+            with self.subTest(entry=entry):
+                config, snapshot = paid_env(other(windows=None))
+                config["routing"]["account_windows"]["paid"] = {
+                    "required": [], "optional": ["5h", "7d", "30d", "balance"],
+                }
+                rmap = config["readings_map"]
+                del rmap["lanes"]["lane-paid"]
+                spec = {"paid": True, "group": "grp-a", "required_windows": ["balance"]}
+                if entry == "providers":
+                    spec.update(lane="lane-paid", family="openai")
+                rmap[entry]["lane-paid"] = spec
+                self.assert_paid((config, snapshot))
+                snapshot["accounts"][2]["windows"] = {"7d": 75}
+                self.assert_refused((config, snapshot), "capacity_unknown")
 
     def test_unreadable_subscription_of_the_group_refuses(self):
         for name, env in (("registered", paid_env(members=("acct-s1", "acct-s2", "acct-s3"))), ("extra", paid_env())):
@@ -154,16 +197,33 @@ class PaidGateTests(unittest.TestCase):
         self.assert_refused(paid_env(other(windows=None), third_sub()))
 
     def test_row_without_readable_group_refuses(self):
-        for group in ("", " grp-b ", "unknown"):
+        for group in (None, [], "", " grp-b ", "unknown"):
             for paid in (False, True):
                 with self.subTest(group=group, paid=paid):
                     self.assert_refused(paid_env(other(group=group, paid=paid)))
-        for group in (None, []):
-            with self.subTest(group=group):
-                self.assertEqual(self.pick(paid_env(other(group=group)))["reason"], "readings_invalid")
 
-    def test_garbled_token_stops_as_before_when_it_may_hide_a_subscription_of_a_paid_group(self):
-        self.assertEqual(self.pick(paid_env(third_sub(account="BAD")))["reason"], "readings_invalid")
+    def test_garbled_subscription_blocks_only_its_groups_paid_fallback(self):
+        self.assert_refused(paid_env(third_sub(account="BAD")))
+        for bad in (third_sub(account="BAD"), other(account="BAD"), None):
+            with self.subTest(row=bad):
+                config, snapshot = paid_env(sub_state="enough")
+                config["routing"]["paid_accounts"]["grp-b"] = ["acct-bp1"]
+                snapshot["accounts"].append(bad)
+                self.assertEqual(self.pick((config, snapshot))["account"], "acct-s2")
+
+    def test_unreadable_subscription_cannot_route_using_its_other_windows(self):
+        config, snapshot = paid_env(other("BAD"), sub_state="enough")
+        sub = snapshot["accounts"][1]
+        sub["windows"]["30d"] = -1
+        self.assertIsNone(parse_accounts([sub], config["routing"], config["lanes"], readings_map=config["readings_map"]))
+        self.assert_refused((config, snapshot))
+
+    def test_group_missing_from_map_keeps_its_subscription_and_paid_rules(self):
+        config, snapshot = paid_env(other("BAD"), sub_state="enough")
+        del config["routing"]["groups"]["grp-a"]
+        self.assertEqual(self.pick((config, snapshot))["account"], "acct-s2")
+        snapshot["accounts"][1].update(state="exhausted", windows=dict(SUB))
+        self.assert_refused((config, snapshot))
 
     def test_garbled_twin_closes_the_account_it_spells(self):
         config, snapshot = paid_env(other(" acct-o1 "), other())
