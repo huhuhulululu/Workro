@@ -1837,6 +1837,19 @@ def suggest_targeted_verify(
     return _suggest_targeted_verify_from_index(allowed_files, root, test_imports)
 
 
+def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
+    """Apply the same trusted verify parser the drive uses at accept preflight."""
+    from workro.accept_scope import _parse_command_sequence
+
+    for pos, cmd in enumerate(verify, start=1):
+        _, err = _parse_command_sequence([cmd])
+        if err is not None:
+            raise ValueError(
+                f"{task_id}: verify command at position {pos} rejected ({err}); "
+                "a plain command is required without pipes, redirects, shell variables, or command chains"
+            )
+
+
 def emit_task_specs(
     plan_doc: Mapping[str, Any],
     out_dir: str | os.PathLike[str],
@@ -1939,6 +1952,10 @@ def emit_task_specs(
             )
         else:
             verify = _validate_str_list(raw_verify, task_id, "verify", allow_empty=False)
+
+        # vm_accept has its own command form; the split adds no check for it.
+        if task.get("type") != "vm_accept":
+            _validate_task_verify_commands(task_id, verify)
 
         risk = _validate_risk(task["risk"], task_id)
 
