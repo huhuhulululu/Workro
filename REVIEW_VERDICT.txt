@@ -1,0 +1,15 @@
+VERDICT: REJECT
+NONCE: 2164aa54d8e899119e957206
+SHA: f40626893a1eb67a5b19cba378f293d889fd23a1
+BLOCK src/workro/deploy_hosts.py:176 - the retry window of the first host is opened anew when a later target is accepted.
+Invariant (goal 4): "A containment reading that failed counts as main_unconfirmed and is repeated within the present delays and window, not a new one." Goal 6: "Everything else stays: the delays, the window for each host".
+Cause: "origin = None" runs in the middle of the visit to host index 0 when a new target is appended, so the next failure starts another 120 s window. The comment at line 166 says the window opens once in the visit.
+Reproducer 1 (compare; fake runner and clock of tests/test_deploy_main_ahead.py):
+self.deploy([SHA, M1, M2], [(0, f"ahead {SHA}", None), UNREAD], ["dropped", "main_moved"], seconds=[0, 115])
+t=0 host A is unconfirmed and opens the window; t=10 M1 is accepted; t=125 A answers main_moved and the compare for M2 fails. The window of 120 s is over, so the result must be main_unconfirmed. Actual: a further pause of 20 s, a second compare at t=145, more host commands, result ok; pauses [10, 20].
+Reproducer 2 (host answer): self.deploy([SHA, M1], answers=["dropped", "host_busy"], seconds=[0, 115])
+Expected host_busy at t=125 with pauses [10]; actual: another repeat at t=145, result ok. With main unchanged the same timing does stop with host_busy at t=125.
+Fix: remove line 176 and add a test for this timing. With that line removed in a scratch copy, both reproducers give the expected result and the three named test modules still pass.
+NOTE the task text and the original goal agree; no departure found.
+NOTE no present test covers a window that expires after a target change within one visit, so the suite passes with and without line 176.
+NOTE checks run at this SHA: test_deploy_main_ahead 18 OK, test_deploy_hosts_retry 11 OK, test_s358_deploy_hosts 19 OK. Full suite and real hosts not run.
