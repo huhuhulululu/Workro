@@ -1,0 +1,19 @@
+VERDICT: REJECT
+NONCE: 3c87364b70813fb39e02471a
+SHA: 5f719dd80eebe3edcbb193ef783593e5ffc5b15f
+
+Task text against original goal: no departure found.
+
+BLOCK 1 - src/workro/deploy_hosts.py, deploy_hosts(), "while not host.expired(clock)" with the per-host state in attempts[] that is kept over a restart.
+Invariant (goal 3): "the hosts start again from the first one with the new target"; (goal 1/E) "The compare reading fails once, then answers: ok"; (goal 6) the window for each host stays. In the base the window only limits the repeat after a failed answer; the first reading and call of a host visit are always made. Here a deadline opened by an earlier, already resolved failure is also tested before the first reading after a restart. The time spent deploying other hosts, or this host successfully, uses it up. The host then gets no reading and no command, and the old last_retry_reason is returned as the result.
+Reproduced at this SHA with a fake runner and replaced clock; each successful host call takes 130 s (the call limit is 600 s, the window 120 s):
+  a) A answers host_busy once, then ok on the commit. Main moves before B and contains the commit. Calls: main, A(commit), main, A(commit), main, compare, end. Result: host_busy, although the last answer of A is ok. The later main is sent to no host. Expected: A and B on the later main, ok.
+  b) A is ok on the commit. Before B main has moved; the compare fails once and then answers "ahead". A is deployed on the later main. Result: main_unconfirmed, although main and the compare were confirmed; B gets no command, so the hosts are left on different releases. Expected: ok.
+With 60 s calls both cases end ok, and with 130 s calls and no transient failure the restart ends ok. So one recovered failure plus a normal move of main ends a good run, which this order is meant to prevent.
+tests/test_deploy_main_ahead.py, test_e_restart_preserves_compare_deadline, asserts outcome (b) as correct.
+Fix direction: apply the deadline only to a repeat after a failure in the current visit, or clear the pending failure once a reading or answer has succeeded, so a resolved reason is never returned. The retry count can stay bounded over restarts (at most three targets). Change that test to expect ok and add case (a).
+
+NOTE 1 - After a host answers main_moved, main is read once more, also when main is still the commit. This is one call more than today in that case. It serves goal 3 (the host clones main after the preflight) and is bounded.
+NOTE 2 - test_d_filter_handles_malformed_compare_fields starts a real jq program; it fails where jq is not installed.
+
+Checks run: the three named test modules pass (16, 11 and 19 tests). The full suite was not run. No real host or hosted service was used.
