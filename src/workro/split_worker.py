@@ -155,15 +155,12 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
     sleep = sleep or time.sleep
     wait_deadline = clock() + timeout_s
     while True:
-        with host_reservations.launch_guard(cfg_dir) as (launch_id, launch_fd):
-            reserved, reason = host_reservations.reserve("local", "local", token, attempt, work_dir.parent.parent,
-                config_dir=cfg_dir, launch_id=launch_id, runner=runner)
-            if not reserved:
-                if reason != "pool_cap_reached":
-                    raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason}")
-            else:
-                started = False
-                try:
+        reserved = started = False
+        try:
+            with host_reservations.launch_guard(cfg_dir) as (launch_id, launch_fd):
+                reserved, reason = host_reservations.reserve("local", "local", token, attempt, work_dir.parent.parent,
+                    config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+                if reserved:
                     state = {"attempt": attempt, "status": "starting", "attempt_token": token, "fence": attempt,
                              "launch_id": launch_id, "reply_path": str(reply_path), "spec_path": str(spec_path)}
                     _save_state(work_dir, state)
@@ -206,19 +203,20 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                                     _save_state(work_dir, state)
                                     raise
                     _save_state(work_dir, state)
-                finally:
-                    if reserved and not started:
-                        host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
-                if on_stage is not None:
-                    on_stage("dispatched", work_dir)
-                return state
-        now = clock()
-        if now >= wait_deadline:
+                    break
+        finally:
+            # A held launch guard makes release treat the reservation as live.
+            if reserved and not started:
+                host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+        if reason != "pool_cap_reached":
+            raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason}")
+        remaining = wait_deadline - clock()
+        if remaining <= 0:
             raise SplitRefused("pool_cap_reached", "local seat refused: pool_cap_reached")
-        remaining = wait_deadline - now
-        nap = min(poll_s, remaining) if poll_s > 0 else remaining
-        if nap > 0:
-            sleep(nap)
+        sleep(min(poll_s, remaining) if poll_s > 0 else remaining)
+    if on_stage is not None:
+        on_stage("dispatched", work_dir)
+    return state
 
 
 def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optional[os.PathLike[str] | str] = None,

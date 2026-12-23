@@ -59,9 +59,15 @@ else: sys.exit(2)
 
 class _SimulatedKill(BaseException): pass
 class _FakeClock:
-    def __init__(self) -> None: self.now = 1000.0
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
     def __call__(self) -> float: return self.now
-    def sleep(self, sec: float) -> None: self.now += sec
+
+    def sleep(self, sec: float) -> None:
+        self.sleeps.append(sec)
+        self.now += sec
 
 class SplitWorkerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -88,9 +94,18 @@ class SplitWorkerTests(unittest.TestCase):
     def _log(self) -> list[dict]: p = self.root / "orca-log.jsonl"; return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
     def _starts(self) -> list[dict]: return [e for e in self._log() if e["argv"][:2] == ["orchestration", "worker-start"]]
     def _kind(self, out: str) -> str: return json.loads(out.splitlines()[-1])["kind"]
-    def _clock_src(self): clk = _FakeClock(); return split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=clk.sleep)
+    def _clock_src(self, clock=None, *, poll_s=2.0, sleep=None, on_stage=None):
+        clock = clock or _FakeClock()
+        return split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=poll_s, clock=clock,
+                                               sleep=sleep or clock.sleep, on_stage=on_stage)
     def _seats(self):
         return host_reservations.counts("local", config_dir=self.cfg, runner=lambda *args, **kwargs: (1, ""))
+    def _entries(self):
+        # Read before counts() can reconcile an unreleased reservation away.
+        return json.loads(host_reservations.registry_path(self.cfg).read_bytes())["entries"]
+    def _occupy_seat(self):
+        result = host_reservations.reserve("local", "local", "occupied", 1, self.state, config_dir=self.cfg)
+        self.assertEqual(result, (True, None))
     def _run(self, g: Path, out_d: Path, *, route_fn=None, reply_source=None, extra=()):
         out, err = io.StringIO(), io.StringIO()
         argv = ["split", str(g), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(out_d), "--repo-id", "example/repo"]
@@ -173,11 +188,13 @@ class SplitWorkerTests(unittest.TestCase):
             write_synthetic_repo_policy(self.cfg, "example/repo", entry={"local_only": True})
             return _DECISION
         self.assertEqual(self._kind(self._run(goal, out, route_fn=restrict)[1]), "split_policy_changed")
+        self.assertEqual(self._entries(), {})
         def forbid(stage, _directory):
             if stage == "intent":
                 write_synthetic_repo_policy(self.cfg, "example/repo", entry={"local_only": True, "repo_class": "phi"})
         source = split_worker.worker_reply_source(self.state, on_stage=forbid)
         self.assertEqual(self._kind(self._run(goal, out, reply_source=source)[1]), "data_level_phi_no_model")
+        self.assertEqual(self._entries(), {})
         self.assertEqual((self._starts(), self._seats(), out.exists()), ([], {}, False))
         restrict(None)
         self.assertEqual(self._run(goal, out)[0], 0)
@@ -238,59 +255,72 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual(len(self._starts()), 1)
 
     def test_wait_polls_until_seat_then_starts_once(self) -> None:
-        clk = _FakeClock(); calls = {"n": 0}; real = host_reservations.reserve
-        def stagger(*a, **k):
-            calls["n"] += 1
-            return (False, "pool_cap_reached") if calls["n"] < 3 else real(*a, **k)
-        g, out_d = self._case("wait-free")
-        src = split_worker.worker_reply_source(self.state, timeout_s=10.0, poll_s=2.0, clock=clk, sleep=clk.sleep)
-        with mock.patch.object(host_reservations, "reserve", side_effect=stagger):
-            code, _, err = self._run(g, out_d, reply_source=src)
-        self.assertEqual(code, 0, err); self.assertEqual((len(self._starts()), calls["n"]), (1, 3)); self.assertEqual(self._seats(), {})
+        self._occupy_seat()
+        # Collection needs two more polls after the seat wait uses four of five seconds.
+        self._set_orca("recover")
+        clock = _FakeClock()
+
+        def free_after_two_polls(seconds):
+            clock.sleep(seconds)
+            if len(clock.sleeps) == 2:
+                self.assertEqual(host_reservations.release("occupied", 1, config_dir=self.cfg), (True, None))
+
+        def check_dispatch(stage, directory):
+            if stage == "dispatched":
+                self.assertEqual(clock.sleeps, [2.0, 2.0])
+                entry, = self._entries().values()
+                self.assertEqual(entry["dispatch_id"], "ctx_split_1")
+                self.assertFalse(host_reservations._launch_lock_held(self.cfg, entry["launch_id"]))
+
+        source = self._clock_src(clock, sleep=free_after_two_polls, on_stage=check_dispatch)
+        code, _, err = self._run(*self._case("wait-free"), reply_source=source)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self._starts()), 1)
+        self.assertEqual(self._entries(), {})
 
     def test_pool_cap_refused_at_deadline_not_first_ask(self) -> None:
-        clk = _FakeClock(); calls = {"n": 0}
-        def cap(*a, **k):
-            calls["n"] += 1; return False, "pool_cap_reached"
-        g, out_d = self._case("wait-full")
-        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=clk.sleep)
-        with mock.patch.object(host_reservations, "reserve", side_effect=cap):
-            code, out, _ = self._run(g, out_d, reply_source=src)
-        self.assertEqual((code, self._kind(out), len(self._starts()), self._seats()), (1, "pool_cap_reached", 0, {}))
-        self.assertGreater(calls["n"], 1); self.assertGreater(clk.now, 1000.0)
+        self._occupy_seat()
+        goal, output = self._case("wait-full")
+        for poll, sleeps in ((2.0, [2.0, 2.0, 1.0]), (0.0, [5.0]), (-1.0, [5.0])):
+            with self.subTest(poll=poll):
+                clock = _FakeClock()
+                source = self._clock_src(clock, poll_s=poll)
+                with mock.patch.object(host_reservations, "reserve", wraps=host_reservations.reserve) as reserve:
+                    code, out, _ = self._run(goal, output, reply_source=source)
+                self.assertEqual((code, self._kind(out)), (1, "pool_cap_reached"))
+                self.assertEqual(clock.sleeps, sleeps)
+                self.assertEqual(reserve.call_count, len(sleeps) + 1)
+                self.assertEqual(self._starts(), [])
+                self.assertEqual(list(self._entries()), ["occupied"])
 
     def test_kill_during_seat_wait_leaves_no_start_state(self) -> None:
-        clk = _FakeClock(); slept: list[float] = []
-        def kill_sleep(sec: float) -> None:
-            slept.append(sec); clk.now += sec; raise _SimulatedKill
-        cap = lambda *a, **k: (False, "pool_cap_reached")
-        g, out_d = self._case("wait-kill")
-        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=kill_sleep)
-        with mock.patch.object(host_reservations, "reserve", side_effect=cap), self.assertRaises(_SimulatedKill):
-            self._run(g, out_d, reply_source=src)
-        self.assertTrue(slept); self.assertEqual((len(self._starts()), self._seats()), (0, {}))
-        wd_root = self.state / "split-workers"
-        if wd_root.exists():
-            for path in wd_root.rglob("state.json"):
-                self.assertNotEqual(json.loads(path.read_text(encoding="utf-8")).get("status"), "starting")
+        self._occupy_seat()
+        goal, output = self._case("wait-kill")
+
+        def kill_sleep(seconds):
+            self.assertEqual(seconds, 2.0)
+            self.assertFalse(host_reservations._launch_lock_held(self.cfg, reserve.call_args.kwargs["launch_id"]))
+            raise _SimulatedKill
+
+        with mock.patch.object(host_reservations, "reserve", wraps=host_reservations.reserve) as reserve:
+            with self.assertRaises(_SimulatedKill):
+                self._run(goal, output, reply_source=self._clock_src(sleep=kill_sleep))
+        self.assertEqual(self._starts(), [])
+        self.assertEqual(list(self._entries()), ["occupied"])
+        self.assertEqual(host_reservations.release("occupied", 1, config_dir=self.cfg), (True, None))
+        code, _, err = self._run(goal, output, reply_source=self._clock_src())
+        self.assertEqual((code, len(self._starts())), (0, 1), err)
 
     def test_reserve_non_cap_refuses_without_wait(self) -> None:
-        clk = _FakeClock(); slept: list[float] = []
-        def track_sleep(sec: float) -> None:
-            slept.append(sec); clk.now += sec
-        g, out_d = self._case("wait-other")
-        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=track_sleep)
+        clock = _FakeClock()
         with mock.patch.object(host_reservations, "reserve", return_value=(False, "registry_unreadable")):
-            code, out, _ = self._run(g, out_d, reply_source=src)
-        self.assertEqual((code, self._kind(out), len(self._starts()), slept, clk.now), (1, "registry_unreadable", 0, [], 1000.0))
+            code, out, _ = self._run(*self._case("wait-other"), reply_source=self._clock_src(clock))
+        self.assertEqual((code, self._kind(out)), (1, "registry_unreadable"))
+        self.assertEqual((self._starts(), clock.sleeps, clock.now), ([], [], 1000.0))
 
     def test_free_seat_on_first_ask_does_not_sleep(self) -> None:
-        clk = _FakeClock(); slept: list[float] = []
-        def track_sleep(sec: float) -> None:
-            slept.append(sec); clk.now += sec
-        g, out_d = self._case("wait-immediate")
-        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=track_sleep)
-        code, _, err = self._run(g, out_d, reply_source=src)
-        self.assertEqual((code, slept), (0, []), err)
+        clock = _FakeClock()
+        code, _, err = self._run(*self._case("wait-immediate"), reply_source=self._clock_src(clock))
+        self.assertEqual((code, len(self._starts()), clock.sleeps), (0, 1, []), err)
 
 if __name__ == "__main__": unittest.main()
