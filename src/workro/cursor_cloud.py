@@ -1051,7 +1051,11 @@ def _verify_rework_base(git_cmd: str, url: str, branch: str, receipt_sha: str, s
 def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None) -> Tuple[Optional[str], Optional[str]]:
     deadline, prev_sha = mono() + timeout_s, None
     while True:
-        sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential)
+        sha, poll_err = remote_dispatch.read_past_missing(
+            lambda: _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential),
+            pause_s=poll_s, deadline=deadline, mono=mono, slp=slp,
+        )
+        if poll_err == remote_dispatch.COLLECT_READ_EXPIRED: return None, None
         if poll_err: return None, poll_err
         if sha is not None and sha == prev_sha: return sha, None
         if (rem := deadline - mono()) <= 0: return None, None
@@ -1069,9 +1073,17 @@ def _poll_cursor_branch(
     prev_sha: Optional[str] = None
     stale_set = set(stale_shas)
     pending_shas: Dict[str, Optional[str]] = {}
+    def read_head(until: float) -> Tuple[Optional[str], Optional[str]]:
+        return remote_dispatch.read_past_missing(
+            lambda: _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, until - mono())), repo_roots, push_credential=push_credential),
+            pause_s=poll_s, deadline=until, mono=mono, slp=slp,
+        )
+    def timed_out() -> Tuple[str, Optional[str], Optional[str]]:
+        return "timeout", None, (_CURSOR_FINISHED_WITHOUT_MARKER_REASON if finished_deadline is not None else None)
     while True:
         cur_deadline = finished_deadline if finished_deadline is not None else orig_deadline
-        sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, cur_deadline - mono())), repo_roots, push_credential=push_credential)
+        sha, poll_err = read_head(cur_deadline)
+        if poll_err == remote_dispatch.COLLECT_READ_EXPIRED: return timed_out()
         if poll_err: return "refused", None, poll_err
         # During the grace period the final poll can be the first to see the
         # delivery. The inspection itself verifies the fetched tip against sha.
@@ -1100,12 +1112,8 @@ def _poll_cursor_branch(
                     agent_status = status_fn()
                     if agent_status == "FINISHED":
                         if trailing_marker is not None:
-                            fresh_deadline = finished_deadline if finished_deadline is not None else orig_deadline
-                            fresh_sha, fresh_err = _poll_ls_remote(
-                                git_cmd, url, br, git_runner,
-                                min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, fresh_deadline - mono())),
-                                repo_roots, push_credential=push_credential,
-                            )
+                            fresh_sha, fresh_err = read_head(cur_deadline)
+                            if fresh_err == remote_dispatch.COLLECT_READ_EXPIRED: return timed_out()
                             if fresh_err:
                                 return "refused", None, fresh_err
                             if fresh_sha == sha:
@@ -1128,9 +1136,7 @@ def _poll_cursor_branch(
                             finished_deadline = mono() + _CURSOR_FINISHED_GRACE_S
         cur_deadline = finished_deadline if finished_deadline is not None else orig_deadline
         if (rem := cur_deadline - mono()) <= 0:
-            if finished_deadline is not None:
-                return "timeout", None, _CURSOR_FINISHED_WITHOUT_MARKER_REASON
-            return "timeout", None, None
+            return timed_out()
         prev_sha = sha
         slp(min(poll_s, rem))
 _CLAUDE_SESSION_ACTIVE = frozenset({"running", "queued", "pending", "in_progress", "starting"})
@@ -1173,17 +1179,35 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
     The local CLI can exit before the cloud writer pushes. An absent or stale branch only qualifies for
     no_delivery at the end of the polling budget.
     No receipt keeps the two consecutive observations.
+    A failed read is a missing observation: the round is repeated after the interval with prev_matched kept.
     """
     deadline, prev_matched = mono() + timeout_s, None
     stale_set = set(stale_shas)
     trailer_cache: Dict[Tuple[str, str], bool] = {}
+    # missing counts failed reads in a row. missing_lists counts the listing's own failures, because the good
+    # branch read before each listing would otherwise hide a listing that never succeeds.
+    missing = missing_lists = 0
     while True:
         phase = session_phase() if session_phase is not None else None
         cmd_t = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono()))
         sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, cmd_t, repo_roots, push_credential=push_credential)
-        if poll_err: return None, None, poll_err
-        cands, cl_err = _ls_remote_claude_branches(git_cmd, url, git_runner, cmd_t, repo_roots, push_credential=push_credential)
-        if cl_err: return None, None, cl_err
+        cands: List[Tuple[str, str]] = []
+        read_err = poll_err
+        if not poll_err:
+            missing = 0
+            cands, read_err = _ls_remote_claude_branches(git_cmd, url, git_runner, cmd_t, repo_roots, push_credential=push_credential)
+            missing_lists = missing_lists + 1 if read_err else 0
+        if read_err:
+            missing += 1
+            if read_err != remote_dispatch.MISSING_READ_REASON or max(missing, missing_lists) >= remote_dispatch.MAX_MISSING_READS:
+                return None, None, read_err
+            # The branch read of this round may still have seen the matched branch change.
+            if not poll_err and prev_matched is not None and prev_matched[0] == br and prev_matched[1] != sha:
+                prev_matched = None
+            if (rem := deadline - mono()) <= 0: return None, None, None
+            slp(min(poll_s, rem))
+            continue
+        missing = 0
         candidates: List[Tuple[str, str]] = []
         if sha is not None and sha not in stale_set:
             candidates.append((br, sha))

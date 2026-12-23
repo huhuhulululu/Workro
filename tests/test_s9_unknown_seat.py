@@ -5,10 +5,11 @@ import errno
 import json
 import os
 import shlex
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.test_s9_seat_hold import SeatHoldTests
 from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show, clean_stop_calls
@@ -149,15 +150,22 @@ class UnknownSeatTests(SeatHoldTests):
         self.assertEqual((submit["agent"], submit["placement"], submit["lane"], submit["sample_ref"]),
                          ("agy", "remote-a", "agy-remote", self.AGY_TERMINAL))
 
+        reads = []
+
         def collect_runner(argv, **kwargs):
             if argv[0] == "git" and "ls-remote" in argv:
+                reads.append(argv)
                 return exec_local.CommandResult(128, "", "fixture remote read failed")
             self.assertEqual(argv[:2], [agy_script, "wait"])
             self.assertEqual(argv[argv.index("--host") + 1], self.AGY_TARGET)
             self.assertEqual(argv[argv.index("--terminal") + 1], self.AGY_TERMINAL)
             return exec_local.CommandResult(0, "status=done commit=abcdef1\n", "")
 
-        code, rows, err = self.invoke("collect", self.node, runner=collect_runner)
+        # Only this module's clock: subprocess needs the real time.sleep.
+        clock = Mock(wraps=time, sleep=Mock())
+        with patch.object(remote_dispatch, "time", clock):
+            code, rows, err = self.invoke("collect", self.node, runner=collect_runner)
+        self.assertEqual((len(reads), clock.sleep.call_count), (5, 4))
         self.assertEqual((code, rows[0]["reason"]), (1, "collect_ls_remote_failed"), err)
         events = self.history.read_events()
         unknown = events[-1]
