@@ -9,7 +9,7 @@ from tests._helpers_cli_run import any_stages, ensure_bare, git_identity_env, pl
 from tests.test_s1b_entry import pause_after_drive
 from tests.test_s9_intake_split import _task
 from tests.test_workro_run import FAKE_CAPACITY_SCRIPT
-from workro import cli, engine_checkout, entry, entry_ship, intake_split, ship, split_worker
+from workro import cli, deploy_hosts, engine_checkout, entry, entry_ship, intake_split, ship, split_worker
 
 REPO = entry.GO_REPOS[0]
 ROOT_TREE = Path(__file__).resolve().parent.parent
@@ -1545,9 +1545,26 @@ class GoDeployCheckoutTests(GoEndToEndTests):
         write_exec(script, f"#!{sys.executable}\nimport json,sys\ncommit=sys.argv[2]\n{mark}"
                    f"print(json.dumps(dict(ok={ok}, reason={reason!r}, commit=commit, pointer=(commit if {ok} else None), drift=False, start_check_enforced=True, release_sha256={'a'*64!r})))\nraise SystemExit({code})\n")
     def _ship(self):
+        self._host_deploy_calls = []
+        now = [0.0]
+        real_dh = deploy_hosts.deploy_hosts
+
+        def fast_dh(repo, commit, hosts, runner, record, *, clock=time.monotonic, pause=time.sleep):
+            def counting_runner(cmd, timeout, limit):
+                if len(cmd) >= 2 and cmd[-2] == "deploy":
+                    self._host_deploy_calls.append(commit)
+                return runner(cmd, timeout, limit)
+
+            def fast_pause(seconds):
+                now[0] += seconds
+
+            return real_dh(repo, commit, hosts, counting_runner, record, clock=lambda: now[0], pause=fast_pause)
+
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]})
         def sign(_seconds): self._sign(next(pr["head"]["sha"] for pr in self._gh_state()["prs"].values() if not pr["merged"]))
-        with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 10.0), mock.patch.object(entry_ship, "_sleep", side_effect=sign):
+        with mock.patch.object(deploy_hosts, "deploy_hosts", fast_dh), \
+                mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 10.0), \
+                mock.patch.object(entry_ship, "_sleep", side_effect=sign):
             return self._go("Update alpha.", "--repo", REPO)
     def test_ok_deploy_imports_merged_commit_for_the_next_start(self):
         self._arm(pointer=True); before, real = {}, cli._GoDeps.deploy
@@ -1575,9 +1592,11 @@ class GoDeployCheckoutTests(GoEndToEndTests):
             seen.append(repo); return real(deps, repo)
         with mock.patch.object(cli._GoDeps, "base_sha", wrapped):
             rc, doc, _, err = self._ship()
-            self.assertEqual((rc, doc["status"], doc["reason"], len(seen)), (20, "waiting", "deploy_by_hand", 1), err)
+            self.assertEqual((rc, doc["status"], doc["reason"], len(seen), self._host_deploy_calls),
+                             (20, "waiting", "deploy_by_hand", 1, []), err)
             self._arm(ok=False); rc, doc, _, err = self._ship()
-            self.assertEqual((rc, doc["status"], doc["reason"], len(seen)), (1, "refused", "deploy_refused", 2), err)
+            self.assertEqual((rc, doc["status"], doc["reason"], len(seen), len(self._host_deploy_calls)),
+                             (1, "refused", "deploy_refused", 2, 4), err)
 
 
 class GoOrderPassTests(GoEndToEndTests):
