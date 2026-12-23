@@ -4029,6 +4029,88 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
                 self.assertEqual(classify_complexity(missing_or_bad, sm_cfg), "L")
         self.assertEqual(classify_complexity(base, {"routing": {"state_machine_paths": "bad"}}), "L")
 
+    def test_classifier_excludes_top_level_tests_from_owned_file_count(self):
+        sm_cfg = {"routing": {"state_machine_paths": ["src/workro/route.py"]}}
+        # A: two source files plus test files → M, not L from total owned count
+        two_src = {"risk": "normal", "est_lines": 100, "owned_files": ["src/a.py", "src/b.py", "tests/t1.py", "tests/t2.py"]}
+        self.assertEqual(classify_complexity(two_src, sm_cfg), "M")
+        self.assertEqual(
+            classify_complexity({**two_src, "owned_files": ["src/a.py", "src/b.py", "Tests/t1.py", "Tests/t2.py"]}, sm_cfg),
+            "M",
+        )
+        # Negative A: without test-file exclusion, four owned files would be L
+        self.assertEqual(classify_complexity({**two_src, "owned_files": ["src/a.py", "src/b.py", "src/c.py", "src/d.py"]}, sm_cfg), "L")
+
+        # B: three source files → L; extra test files do not change that
+        three_src = {"risk": "normal", "est_lines": 10, "owned_files": ["src/a.py", "src/b.py", "src/c.py"]}
+        self.assertEqual(classify_complexity(three_src, sm_cfg), "L")
+        self.assertEqual(classify_complexity({**three_src, "owned_files": [*three_src["owned_files"], "tests/t.py"]}, sm_cfg), "L")
+
+        # C: one source plus one test file
+        one_src_one_test = {"owned_files": ["src/a.py", "tests/t.py"]}
+        for risk in ("small", "low", "normal"):
+            for est in (0, 100):
+                with self.subTest(risk=risk, est_lines=est):
+                    self.assertEqual(classify_complexity({"risk": risk, "est_lines": est, **one_src_one_test}, sm_cfg), "S")
+            for est in (101, 350):
+                with self.subTest(risk=risk, est_lines=est):
+                    self.assertEqual(classify_complexity({"risk": risk, "est_lines": est, **one_src_one_test}, sm_cfg), "M")
+            self.assertEqual(classify_complexity({"risk": risk, "est_lines": 351, **one_src_one_test}, sm_cfg), "L")
+        self.assertEqual(
+            classify_complexity({"risk": "medium", "est_lines": 10, **one_src_one_test}, sm_cfg),
+            "M",
+        )
+
+        # D: only test-owned files → M up to 350 lines, never S; three test files stay M
+        for risk in ("small", "low", "normal"):
+            for path in ("tests/a.py", "Tests/a.py"):
+                for est in (0, 10, 350):
+                    with self.subTest(risk=risk, owned=path, est_lines=est):
+                        self.assertEqual(classify_complexity({"risk": risk, "est_lines": est, "owned_files": [path]}, sm_cfg), "M")
+                self.assertEqual(classify_complexity({"risk": risk, "est_lines": 351, "owned_files": [path]}, sm_cfg), "L")
+        self.assertEqual(
+            classify_complexity(
+                {"risk": "normal", "est_lines": 10, "owned_files": ["tests/a.py", "tests/b.py", "tests/c.py"]},
+                sm_cfg,
+            ),
+            "M",
+        )
+
+        # E: gates that still return L for test-only or test paths
+        self.assertEqual(classify_complexity({"risk": "high", "est_lines": 10, "owned_files": ["tests/a.py"]}, sm_cfg), "L")
+        self.assertEqual(classify_complexity({"risk": "small", "est_lines": 351, "owned_files": ["tests/a.py"]}, sm_cfg), "L")
+        self.assertEqual(classify_complexity({"risk": "small", "owned_files": ["tests/a.py"]}, sm_cfg), "L")
+        gate_cfg = {"routing": {"state_machine_paths": ["tests/gate.py"]}}
+        self.assertEqual(
+            classify_complexity({"risk": "small", "est_lines": 10, "owned_files": ["tests/gate.py"]}, gate_cfg),
+            "L",
+        )
+        self.assertEqual(classify_complexity({"risk": "small", "est_lines": 10, "owned_files": ["tests/a.py"], "kind": "multi_file"}, sm_cfg), "L")
+
+        # F: paths that still count as source files
+        self.assertEqual(classify_complexity({"risk": "small", "est_lines": 100, "owned_files": ["tests.py"]}, sm_cfg), "S")
+        self.assertEqual(classify_complexity({"risk": "small", "est_lines": 100, "owned_files": ["src/tests/a.py"]}, sm_cfg), "S")
+        self.assertEqual(
+            classify_complexity({"risk": "small", "est_lines": 100, "owned_files": ["tests.py", "src/tests/a.py"]}, sm_cfg),
+            "M",
+        )
+        self.assertEqual(
+            classify_complexity({"risk": "small", "est_lines": 100, "owned_files": ["tests.py", "tests/a.py"]}, sm_cfg),
+            "S",
+        )
+        self.assertEqual(
+            classify_complexity(
+                {"risk": "small", "est_lines": 10, "owned_files": ["tests.py", "src/tests/a.py", "src/c.py"]},
+                sm_cfg,
+            ),
+            "L",
+        )
+        # Backslash-separated tests path counts as source (two src → M at low est_lines)
+        self.assertEqual(
+            classify_complexity({"risk": "small", "est_lines": 10, "owned_files": ["src/a.py", r"tests\t.py"]}, sm_cfg),
+            "M",
+        )
+
     def test_catalog_tier_helper_resolves_effort_and_task_type(self):
         self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "S")
         self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="medium", task_type="implement"))
