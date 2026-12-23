@@ -939,7 +939,7 @@ for _part in (_em, _ev, _ec, _es, _ew, _er):
 class _EmptyDiffLedger(Ledger):
     def __init__(self, real: Ledger, base: Optional[str], node: Optional[str], did: Optional[str]) -> None:
         self._real, self.state_dir, self._node, self._did, self.empty_diff = real, real.state_dir, node, did, None
-        self._base = base.lower() if isinstance(base, str) and _HEX40_RE.match(base) else None
+        self._base = base.lower() if isinstance(base, str) and _HEX40_RE.match(base.lower()) else None
     def __getattr__(self, name: str) -> Any: return getattr(self._real, name)
     def exclusive_lock(self): return self._real.exclusive_lock()
     def append_terminal_receipt(self, receipt, *, release_reason=None, following=()):
@@ -948,7 +948,7 @@ class _EmptyDiffLedger(Ledger):
         evs = self._real.read_events()
         if self._base is None:
             sub = next((e for e in reversed(evs) if e.get("type") == "submit" and e.get("node") == self._node and e.get("sample_ref") == self._did), None)
-            if sub and isinstance(sub.get("sha"), str) and _HEX40_RE.match(sub["sha"]): self._base = sub["sha"].lower()
+            if sub and isinstance(sub.get("sha"), str) and _HEX40_RE.match(sub["sha"].lower()): self._base = sub["sha"].lower()
         return evs
     def append(self, event: Dict[str, Any]) -> None:
         tip = event.get("commit")

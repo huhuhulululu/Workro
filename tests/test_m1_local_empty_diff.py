@@ -6,6 +6,7 @@ Uses os.path.realpath on all temporary directories (macOS symlinked temp dir saf
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -164,7 +165,10 @@ class _LocalWriterFixture:
         runner.worktrees = created_worktrees  # type: ignore[attr-defined]
         return runner
 
-    def dispatch_writer(self, node_id: str, runner: Any, *, fence: int, task_id: Optional[str] = None, now: float = 1700000001.0):
+    def dispatch_writer(
+        self, node_id: str, runner: Any, *, fence: int, task_id: Optional[str] = None, now: float = 1700000001.0,
+        owned_files: Sequence[str] = ("src/app.py",),
+    ):
         return execute_local(
             {
                 "node_id": node_id,
@@ -177,7 +181,7 @@ class _LocalWriterFixture:
                 "account_handle": "acct-a1",
                 "target_repo_key": REPO_KEY,
                 "base_sha": self.base_sha,
-                "owned_files": ["src/app.py"],
+                "owned_files": list(owned_files),
                 "spec_text": "Update answer in src/app.py.",
                 "fence": fence,
                 "risk": "high",
@@ -232,6 +236,7 @@ class TestLocalWriterEmptyDiff(unittest.TestCase):
         )
 
     def test_uncommitted_tip_equals_base_recorded_as_failed_empty_diff_without_review(self) -> None:
+        """Uncommitted allowed changes are now committed and completed; only a clean worktree is still empty_diff."""
         sched = self._make_scheduler("impl-empty")
         review_ids = [nid for nid, node in sched.nodes.items() if node.get("type") == "review"]
         self.assertGreaterEqual(len(review_ids), 2)
@@ -253,42 +258,31 @@ class TestLocalWriterEmptyDiff(unittest.TestCase):
             config_dir=self.fx.config_dir,
             now=1700000010.0,
         )
-        self.assertEqual(res.status, "failed")
-        self.assertEqual(res.reason, "empty_diff")
-        self.assertEqual(res.exit_code, 1)
+        self.assertEqual(res.status, "completed")
+        self.assertIsNone(res.reason)
+        self.assertEqual(res.exit_code, 0)
         self.assertEqual(res.release_status, "released")
         self.assertFalse(res.slot_kept)
 
+        tip = self.fx.git(Path(sub.worktree_path), "rev-parse", "HEAD")
+        self.assertNotEqual(tip, self.fx.base_sha)
         events = self.fx.ledger.read_events()
         for ev in events:
             validate_event(ev)
         receipts = [ev for ev in events if ev["type"] == "receipt" and ev.get("node") == "impl-empty"]
         self.assertEqual(len(receipts), 1)
-        self.assertEqual(receipts[0]["status"], "failed")
-        self.assertEqual(receipts[0]["state"], "failed")
-        self.assertEqual(receipts[0]["reason"], "empty_diff")
-        self.assertEqual(receipts[0]["exit_code"], 1)
-        self.assertEqual(receipts[0]["commit"], self.fx.base_sha)
-        self.assertEqual(receipts[0]["sha"], self.fx.base_sha)
+        self.assertEqual((receipts[0]["status"], receipts[0]["state"], receipts[0]["exit_code"]), ("completed", "completed", 0))
+        self.assertEqual((receipts[0]["commit"], receipts[0]["sha"]), (tip, self.fx.base_sha))
+        self.assertNotIn("reason", receipts[0])
         self.assertEqual(
             [ev["type"] for ev in events if ev.get("node") == "impl-empty"],
-            ["claim", "claim", "submit", "receipt", "release", "worker_release"],
+            ["claim", "claim", "submit", "receipt", "worker_release"],
         )
 
-        # No review node becomes ready and no bound writer tip exists for any review node.
-        snap = sched._replay_locked()
-        self.assertEqual(snap["states"]["impl-empty"]["status"], "failed")
-        self.assertFalse(snap["states"]["impl-empty"]["done"])
+        # Reviews become ready as for a writer that committed its own work.
+        self.assertTrue(sched._replay_locked()["states"]["impl-empty"]["done"])
         ready_ids = {node["id"] for node in sched.ready(now=1700000011.0)}
-        self.assertTrue(ready_ids.isdisjoint(set(review_ids)))
-        for rid in review_ids:
-            self.assertEqual(
-                exec_local._bound_writer_completed_pair(events, str(self.fx.state_dir), rid),
-                (None, None),
-            )
-
-        # Scope constraint: no git status check was invoked.
-        self.assertEqual(_git_status_calls(runner.calls), [])
+        self.assertTrue(set(review_ids).issubset(ready_ids))
 
         # Defense-in-depth: accept_worker_result on a clean worktree whose tip == base also rejects as empty_diff.
         clean_wt = self.fx.wt_base / "wt-clean-empty"
@@ -405,7 +399,6 @@ class TestLocalWriterEmptyDiff(unittest.TestCase):
         self.assertFalse(payload["reported"])
         self.assertEqual(payload["status"], "failed")
         self.assertEqual(payload["reason"], "empty_diff")
-        self.assertEqual(_git_status_calls(runner.calls), [])
 
         # 2. If worker-release fails on an empty_diff report, slot stays kept and unknown_submitted is appended.
         runner_rel_fail = self.fx.make_runner(dispatch_id="ctx_m1_relfail_1", release_rc=1, stop_rc=1)
@@ -426,6 +419,315 @@ class TestLocalWriterEmptyDiff(unittest.TestCase):
         self.assertEqual([ev["type"] for ev in rf_events], ["claim", "submit", "receipt", "worker_release", "unknown_submitted"])
         self.assertEqual(rf_events[2]["reason"], "empty_diff")
         self.assertEqual(rf_events[2]["status"], "failed")
+
+
+_COMMIT_MESSAGE = "Commit the local writer changes."
+
+
+class TestEngineCommit(unittest.TestCase):
+    """A local writer that reports success without committing: one engine commit, or a named failure."""
+
+    def setUp(self) -> None:
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-m1-engine-commit-")))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.fx = _LocalWriterFixture(self.root)
+        env_patch = patch.dict(os.environ, {
+            "HOME": str(self.fx.home_dir), "TMPDIR": str(self.fx.tmp_dir),
+            "WORKRO_STATE_DIR": str(self.fx.state_dir), "WORKRO_CONFIG_DIR": str(self.fx.config_dir),
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _seed(self, files: Mapping[str, str]) -> None:
+        """Commit extra files into the base revision before dispatch."""
+        for name, text in files.items():
+            path = self.fx.repo_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            self.fx.git(self.fx.repo_dir, "add", "-f", "--", name)
+        self.fx.git(self.fx.repo_dir, "commit", "-qm", "seed")
+        self.fx.base_sha = self.fx.git(self.fx.repo_dir, "rev-parse", "HEAD")
+
+    def _dispatch(self, node: str = "impl-a", *, owned: Sequence[str] = ("src/**",), **runner_kwargs: Any):
+        runner = self.fx.make_runner(dispatch_id=f"ctx_{node.replace('-', '_')}", **runner_kwargs)
+        sub = self.fx.dispatch_writer(node, runner, fence=1, owned_files=owned)
+        self.assertEqual(sub.status, "submitted")
+        return sub, Path(sub.worktree_path), runner
+
+    def _report(self, sub: Any, runner: Any, **kwargs: Any):
+        return record_worker_report(
+            sub, {"dispatch_id": sub.dispatch_id, "exit_code": 0}, ledger=self.fx.ledger, runner=runner,
+            config_dir=self.fx.config_dir, now=1700000010.0, **kwargs,
+        )
+
+    def _receipts(self, node: str = "impl-a") -> List[Dict[str, Any]]:
+        return [ev for ev in self.fx.ledger.read_events() if ev["type"] == "receipt" and ev.get("node") == node]
+
+    def _commits_after_base(self, wt: Path) -> List[str]:
+        return self.fx.git(wt, "rev-list", f"{self.fx.base_sha}..HEAD").split()
+
+    def _tree_diff(self, wt: Path) -> List[str]:
+        return self.fx.git(wt, "diff", "--name-status", "--no-renames", self.fx.base_sha, "HEAD").splitlines()
+
+    def _assert_completed(self, res: Any, wt: Path) -> str:
+        self.assertEqual((res.status, res.reason, res.exit_code, res.slot_kept), ("completed", None, 0, False))
+        commits = self._commits_after_base(wt)
+        self.assertEqual(len(commits), 1)
+        receipt, = self._receipts()
+        self.assertEqual((receipt["status"], receipt["commit"], receipt["exit_code"]), ("completed", commits[0], 0))
+        return commits[0]
+
+    def _assert_failed(self, res: Any, wt: Path, reason: str) -> None:
+        self.assertEqual((res.status, res.reason, res.exit_code), ("failed", reason, 1))
+        self.assertEqual((res.release_status, res.slot_kept), ("released", False))
+        self.assertEqual(self._commits_after_base(wt), [])
+        self.assertEqual(self.fx.git(wt, "rev-parse", "HEAD"), self.fx.base_sha)
+        events = [ev for ev in self.fx.ledger.read_events() if ev.get("node") == "impl-a"]
+        for ev in events:
+            validate_event(ev)
+        self.assertEqual([ev["type"] for ev in events], ["claim", "submit", "receipt", "release", "worker_release"])
+        self.assertEqual((events[2]["status"], events[2]["reason"], events[2]["exit_code"]), ("failed", reason, 1))
+        self.assertEqual((events[3]["status"], events[3]["reason"]), ("ownership_released", reason))
+
+    def test_added_modified_deleted_become_one_neutral_commit(self) -> None:
+        self._seed({"src/old.py": "OLD = 1\n", "src/moved.py": "MOVED = 1\nKEEP = 2\n", "src/pkg": "a file\n"})
+        sub, wt, runner = self._dispatch()
+        # The index holds a stale version of app.py; the commit must take the worktree bytes.
+        (wt / "src/app.py").write_text("stale = 1\n", encoding="utf-8")
+        self.fx.git(wt, "add", "src/app.py")
+        (wt / "src/app.py").write_bytes(b"def answer():\r\n    return 42\r\n")
+        (wt / "src/old.py").unlink()
+        self.fx.git(wt, "mv", "src/moved.py", "src/renamed.py")
+        (wt / "src/pkg").unlink()
+        (wt / "src/pkg").mkdir()
+        (wt / "src/pkg/new [1].py").write_text("NEW = 1\n", encoding="utf-8")
+        (wt / "src/run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(wt / "src/run.sh", 0o755)
+        branch = self.fx.git(wt, "symbolic-ref", "HEAD")
+
+        tip = self._assert_completed(self._report(sub, runner), wt)
+        self.assertEqual(self.fx.git(wt, "symbolic-ref", "HEAD"), branch)
+        self.assertEqual(self.fx.git(wt, "rev-parse", branch), tip)
+        self.assertEqual(self._tree_diff(wt), [
+            "M\tsrc/app.py", "D\tsrc/moved.py", "D\tsrc/old.py", "D\tsrc/pkg", "A\tsrc/pkg/new [1].py",
+            "A\tsrc/renamed.py", "A\tsrc/run.sh",
+        ])
+        for name in ("src/app.py", "src/pkg/new [1].py", "src/renamed.py", "src/run.sh"):
+            self.assertEqual(
+                self.fx.git(wt, "rev-parse", f"HEAD:{name}"), self.fx.git(wt, "hash-object", "--no-filters", "--", name), name,
+            )
+        self.assertTrue(self.fx.git(wt, "ls-tree", "HEAD", "src/run.sh").startswith("100755 "))
+        self.assertEqual(self.fx.git(wt, "status", "--porcelain"), "")
+        ident = "Workro <" + "workro" + "@" + "example.invalid" + ">"
+        self.assertEqual(self.fx.git(wt, "log", "-1", "--format=%P|%an <%ae>|%cn <%ce>|%B"), f"{self.fx.base_sha}|{ident}|{ident}|{_COMMIT_MESSAGE}")
+
+        # Accept treats it as any completed commit.
+        acc = accept.accept_worker_result(
+            ledger=self.fx.ledger, worker_path=wt, repo=REPO_KEY, base_sha=self.fx.base_sha, owned_files=["src/**"], node="impl-a",
+            main_repo_path=self.fx.repo_dir, expected_worktree_path=wt, expected_tip=tip, readonly=False, now=1700000012.0,
+        )
+        self.assertNotIn(acc.reason, ("empty_diff", "out_of_scope_change", "dirty_worktree"))
+
+    def test_line_ending_attributes_do_not_change_recorded_bytes(self) -> None:
+        self._seed({".gitattributes": "*.py text\n"})
+        sub, wt, runner = self._dispatch()
+        (wt / "src/app.py").write_bytes(b"A = 1\r\n")
+        self._assert_completed(self._report(sub, runner), wt)
+        self.assertEqual(
+            self.fx.git(wt, "rev-parse", "HEAD:src/app.py"), self.fx.git(wt, "hash-object", "--no-filters", "--", "src/app.py"),
+        )
+
+    def test_outside_change_alone_or_mixed_is_not_committed(self) -> None:
+        cases = {
+            "alone": lambda wt: (wt / "notes.txt").write_text("x\n", encoding="utf-8"),
+            "mixed": lambda wt: [(wt / n).write_text("x = 1\n", encoding="utf-8") for n in ("src/app.py", "AGENTS.md")],
+            "rename_out": lambda wt: self.fx.git(wt, "mv", "src/app.py", "app.py"),
+            "rename_in": lambda wt: self.fx.git(wt, "mv", "AGENTS.md", "src/AGENTS.md"),
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                sub, wt, runner = self._dispatch()
+                change(wt)
+                before = self.fx.git(wt, "status", "--porcelain")
+                self._assert_failed(self._report(sub, runner), wt, "uncommitted_outside_scope")
+                self.assertEqual(self.fx.git(wt, "status", "--porcelain"), before)
+
+    def test_ignored_files_do_not_count(self) -> None:
+        self._seed({".gitignore": "*.log\n"})
+        sub, wt, runner = self._dispatch()
+        (wt / "src/run.log").write_text("x\n", encoding="utf-8")
+        self._assert_failed(self._report(sub, runner), wt, "empty_diff")
+
+        sub, wt, runner = self._dispatch("impl-b")
+        (wt / "run.log").write_text("x\n", encoding="utf-8")
+        (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(self._report(sub, runner).status, "completed")
+        self.assertEqual(self._tree_diff(wt), ["M\tsrc/app.py"])
+
+    def test_clean_tree_is_empty_diff_also_without_owned_list_or_with_uppercase_base(self) -> None:
+        sub, wt, runner = self._dispatch()
+        shutil.rmtree(self.fx.state_dir / "owned-files")
+        self._assert_failed(self._report(replace(sub, base_sha=self.fx.base_sha.upper()), runner), wt, "empty_diff")
+
+    def test_unreadable_state_creates_no_commit(self) -> None:
+        def _bad_status(runner: Any, result: Any):
+            def wrapped(argv: Sequence[str], **kwargs: Any):
+                if "status" in argv:
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+                return runner(argv, **kwargs)
+            return wrapped
+
+        for result in (
+            CommandResult(128, "", "fatal"), CommandResult(0, " M src/app.py"),
+            CommandResult(0, " M src/\ufffd.py\x00"), OSError("gone"), subprocess.TimeoutExpired("git", 1.0),
+        ):
+            with self.subTest(result=result):
+                self.setUp()
+                sub, wt, runner = self._dispatch()
+                (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+                self._assert_failed(self._report(sub, _bad_status(runner, result)), wt, "worktree_state_unreadable")
+
+    def test_changes_without_readable_owned_list_are_not_committed(self) -> None:
+        for content in (None, "not json", "{}", "[1]"):
+            with self.subTest(content=content):
+                self.setUp()
+                sub, wt, runner = self._dispatch()
+                stored, = (self.fx.state_dir / "owned-files").rglob("*.json")
+                self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(stored.read_text(encoding="utf-8")), ["src/**"])
+                stored.unlink()
+                if content is not None:
+                    stored.write_text(content, encoding="utf-8")
+                (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+                self._assert_failed(self._report(sub, runner), wt, "worktree_state_unreadable")
+
+    def test_commit_that_does_not_land_is_engine_commit_failed(self) -> None:
+        def _pretend(runner: Any, step: str):
+            return lambda argv, **kw: CommandResult(0, "") if step in argv else runner(argv, **kw)
+
+        for label in ("ref_locked", "detached", "update-ref", "commit-tree"):
+            with self.subTest(label):
+                self.setUp()
+                sub, wt, runner = self._dispatch()
+                (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+                if label == "ref_locked":
+                    ref = self.fx.git(wt, "symbolic-ref", "HEAD")
+                    (self.fx.repo_dir / ".git" / f"{ref}.lock").write_text("", encoding="utf-8")
+                elif label == "detached":
+                    self.fx.git(wt, "checkout", "-q", "--detach")
+                else:
+                    runner = _pretend(runner, label)
+                self._assert_failed(self._report(sub, runner), wt, "engine_commit_failed")
+                self.assertEqual((wt / "src/app.py").read_text(encoding="utf-8"), "x = 1\n")
+
+    def test_commit_with_wrong_parent_is_rolled_back(self) -> None:
+        sub, wt, runner = self._dispatch()
+        (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+
+        def _drop_parent(argv: Sequence[str], **kwargs: Any):
+            argv = list(argv)
+            if "commit-tree" in argv:
+                at = argv.index("-p")
+                del argv[at:at + 2]
+            return runner(argv, **kwargs)
+
+        self._assert_failed(self._report(sub, _drop_parent), wt, "engine_commit_failed")
+
+    def test_release_failure_keeps_slot_and_failure_reason(self) -> None:
+        sub, wt, runner = self._dispatch(release_rc=1, stop_rc=1)
+        (wt / "notes.txt").write_text("x\n", encoding="utf-8")
+        res = self._report(sub, runner)
+        self.assertEqual((res.status, res.reason), ("failed", "uncommitted_outside_scope"))
+        self.assertEqual((res.release_status, res.slot_kept), ("release_failed", True))
+        events = [ev for ev in self.fx.ledger.read_events() if ev.get("node") == "impl-a"]
+        self.assertEqual([ev["type"] for ev in events], ["claim", "submit", "receipt", "worker_release", "unknown_submitted"])
+        self.assertEqual(events[2]["reason"], "uncommitted_outside_scope")
+
+    def test_hooks_and_configured_programs_do_not_run_and_nothing_is_pushed(self) -> None:
+        self._seed({".gitattributes": "*.py filter=trace diff=trace\n"})
+        sub, wt, runner = self._dispatch()
+        traces = self.root / "traces"
+        traces.mkdir()
+
+        def _script(path: Path, name: str) -> str:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\necho ran >> '{traces / name}'\ncat\n", encoding="utf-8")
+            os.chmod(path, 0o755)
+            return str(path)
+
+        hook_names = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "reference-transaction", "post-index-change", "pre-push")
+        remote = self.root / "remote.git"
+        self.fx.git(self.fx.repo_dir, "init", "-q", "--bare", str(remote))
+        for key, value in (
+            ("remote.origin.url", str(remote)), ("core.fsmonitor", _script(self.root / "p/monitor", "monitor")),
+            ("commit.gpgsign", "true"), ("gpg.program", _script(self.root / "p/sign", "sign")),
+            ("diff.external", _script(self.root / "p/extdiff", "extdiff")), ("diff.trace.textconv", _script(self.root / "p/textconv", "textconv")),
+            ("filter.trace.clean", _script(self.root / "p/clean", "clean")), ("filter.trace.smudge", _script(self.root / "p/smudge", "smudge")),
+            ("filter.trace.process", _script(self.root / "p/process", "process")), ("filter.trace.required", "true"),
+            ("user.name", "Configured Name"),
+        ):
+            self.fx.git(self.fx.repo_dir, "config", key, value)
+        (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+        for hooks_dir in (None, self.root / "configured-hooks"):
+            for name in hook_names:
+                _script((hooks_dir or self.fx.repo_dir / ".git" / "hooks") / name, f"hook-{name}")
+        self.fx.git(self.fx.repo_dir, "config", "core.hooksPath", str(self.root / "configured-hooks"))
+        # Setting up with git may itself have left traces; only the report step counts.
+        for trace in traces.iterdir():
+            trace.unlink()
+
+        res = self._report(sub, runner)
+        self.assertEqual(sorted(p.name for p in traces.iterdir()), [])
+        self.assertEqual((res.status, res.reason), ("completed", None))
+        self.assertFalse([c for c in runner.calls if "push" in c or "send-pack" in c])
+        self.assertEqual(self.fx.git(remote, "for-each-ref"), "")
+        receipt, = self._receipts()
+        raw = subprocess.run(
+            ["git", "-C", str(wt), "cat-file", "commit", receipt["commit"]], env=self.fx.git_env, capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("author Workro <", raw)
+        self.assertNotIn("gpgsig", raw)
+        self.assertEqual(raw.split("\n\n", 1)[1], _COMMIT_MESSAGE + "\n")
+        self.assertEqual(self.fx.git(wt, "cat-file", "blob", f"{receipt['commit']}:src/app.py"), "x = 1")
+
+        # Control: ordinary git in the same worktree does reach the configured programs and hooks.
+        (wt / "src/app.py").write_text("x = 22\n", encoding="utf-8")
+        for args in (
+            ("add", "src/app.py"),
+            ("-c", "filter.trace.process=", "-c", "filter.trace.required=false", "commit", "--allow-empty", "-qm", "control"),
+        ):
+            subprocess.run(["git", "-C", str(wt), "-c", "user.email=control.invalid", *args], env=self.fx.git_env, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        self.assertLessEqual({"monitor", "process", "hook-pre-commit"}, {p.name for p in traces.iterdir()})
+
+    def test_change_inside_populated_submodule_is_outside_scope(self) -> None:
+        nested = self.root / "nested"
+        self.fx.git(self.fx.repo_dir, "init", "-q", str(nested))
+        (nested / "f.txt").write_text("1\n", encoding="utf-8")
+        self.fx.git(nested, "add", "f.txt")
+        self.fx.git(nested, "commit", "-qm", "nested")
+        nested_sha = self.fx.git(nested, "rev-parse", "HEAD")
+        self.fx.git(self.fx.repo_dir, "update-index", "--add", "--cacheinfo", f"160000,{nested_sha},src/sub")
+        self.fx.git(self.fx.repo_dir, "commit", "-qm", "gitlink")
+        self.fx.base_sha = self.fx.git(self.fx.repo_dir, "rev-parse", "HEAD")
+        sub, wt, runner = self._dispatch()
+        self.fx.git(wt, "clone", "-q", str(nested), str(wt / "src/sub"))
+        (wt / "src/sub/f.txt").write_text("2\n", encoding="utf-8")
+        (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+        self._assert_failed(self._report(sub, runner), wt, "uncommitted_outside_scope")
+
+    def test_stop_between_commit_and_receipt_then_collect_again_keeps_one_commit(self) -> None:
+        sub, wt, runner = self._dispatch()
+        (wt / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+        with patch.object(Ledger, "append_many", side_effect=OSError("stopped")):
+            with self.assertRaisesRegex(OSError, "stopped"):
+                self._report(sub, runner)
+        tip, = self._commits_after_base(wt)
+        self.assertEqual(self._receipts(), [])
+
+        self.assertEqual(self._assert_completed(self._report(sub, runner), wt), tip)
 
 
 if __name__ == "__main__":

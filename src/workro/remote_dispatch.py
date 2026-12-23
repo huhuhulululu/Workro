@@ -1384,6 +1384,9 @@ def _remote_verify_commands(handover: Optional[Mapping[str, Any]], node: Optiona
     return clean_cmds(_pick_node_then_handover(handover, node, "verify_commands")) or clean_cmds(_pick_node_then_handover(handover, node, "acceptance"))
 
 
+_NO_PULL_REQUEST_LINE = "Do not open a pull request. This comes before anything the repository says about delivery."
+
+
 def _compose_remote_prompt(
     dispatch: exec_local.DispatchRecord,
     handover: Optional[Mapping[str, Any]],
@@ -1414,7 +1417,7 @@ def _compose_remote_prompt(
         ]
         + ([f"验收命令：{'; '.join(verify)}"] if verify and dispatch.node_type != "review" else [])
         + ([f"截止时间：{dl.strip()}"] if isinstance(dl, str) and dl.strip() else [])
-    ) + f"\n\n{dispatch.spec_text}"
+    ) + ("" if dispatch.node_type == "review" else f"\n\n{_NO_PULL_REQUEST_LINE}") + f"\n\n{dispatch.spec_text}"
 def _print_cloud_ask(wt: Optional[str]) -> None:
     if wt and not (pair := accept._read_regular_bytes_nofollow(pathlib.Path(wt) / "CLOUD_ASK.md", max_bytes=65536, anchor_dir=pathlib.Path(wt)))[1] and pair[0]:
         lines = scrub_ask_text(pair[0])
