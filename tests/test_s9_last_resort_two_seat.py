@@ -1320,9 +1320,12 @@ class LastResortTwoSeatTests(unittest.TestCase):
         target = "task-1-rev-attempt-2-blind_primary"
         self._intake_plan_claim_review(state, config, handovers, review_id=target,
                                        role="blind_primary", writer_family="openai")
-        code, rows, _ = self._route_cli(state, config, target, snapshot)
-        self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"))
-        self.assertEqual(sum(row["reason"] == "writer_family" for row in rows[0]["excluded"]), 2)
+        # The finished blind seats of the earlier round leave both families to the present round.
+        code, rows, err = self._route_cli(state, config, target, snapshot)
+        self.assertEqual((code, rows[0].get("routed")), (0, True), (rows, err))
+        decision = rows[0]["decision"]
+        self.assertEqual((decision["family"], decision["second_reviewer"]["family"]), ("google", "xai"))
+        self.assertFalse(any(row["reason"] == "writer_family" for row in decision["excluded"]))
 
     def test_extra_writer_retry_preserves_shared_high_risk_reviews(self):
         for reason in ("verify_failed", "review_rework"):

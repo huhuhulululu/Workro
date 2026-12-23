@@ -626,18 +626,25 @@ def _route_is_last_resort(ev):
     val = plan["last_resort"]
     return True if type(val) is not bool else val
 
+def _seat_ended(row):
+    return bool(row.get("receipt") or row.get("ended"))
+
 def _clear_reviews(nid, upstreams, live):
+    """Drop the reviews of a refused writer. Its high-risk seats that still run stay, marked refused."""
     high_writers = getattr(upstreams, "high_writers", frozenset())
     for review, writers in (upstreams or {}).items():
         if nid in writers and (nid in high_writers or high_writers.isdisjoint(writers)):
-            live.pop(review, None)
+            row = live.pop(review, {})
+            if (nid in high_writers and row.get("family") and (row.get("submit") or row.get("unknown"))
+                    and not _seat_ended(row)):
+                live[review] = _lineage_row(row, refused=True)
 
 def replay_lineage(events, upstreams=None, *, completed=None):
     """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts.
 
     A completed list also collects (node, row) for every completed attempt, superseded ones included.
     """
-    from .host_reservations import replay_activity
+    from .host_reservations import _is_explicit_terminal_receipt, _is_unknown_receipt, replay_activity
 
     if iter(events) is events:
         events = list(events)
@@ -661,10 +668,14 @@ def replay_lineage(events, upstreams=None, *, completed=None):
             if kind == "reject" and ev.get("reason") == "review_rework":
                 _clear_reviews(nid, upstreams, live)
         elif kind == "unknown_submitted":
-            updates = {"unknown": True, "receipt": None}
+            updates = {"unknown": True, "receipt": None, "ended": False}
             if "start_idx" not in state:
                 updates["start_idx"] = claim_pos.get(nid, idx)
             live[nid] = _lineage_row(state, **updates)
+        elif kind == "receipt" and (state.get("unknown") or state.get("refused")):
+            # The seat has ended, but this receipt never becomes review evidence.
+            if not _is_unknown_receipt(ev) and _is_explicit_terminal_receipt(ev, state.get("submit")):
+                live[nid] = _lineage_row(state, ended=True)
         elif not state.get("unknown"):
             if kind == "route" and not state.get("receipt"):
                 if state.get("submit"):
@@ -825,6 +836,8 @@ def _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage):
     return family, True
 
 def _for_current_writer_attempt(evidence, shared_writers, lineage):
+    if evidence.get("refused"):
+        return False
     start = evidence.get("start_idx")
     if start is None:
         return True
@@ -900,6 +913,9 @@ def _latest_writer_exclusion(
                         sibling_last_resort = True
                 continue
             if role not in BLIND_REVIEW_ROLES:
+                continue
+            seat = (lineage or {}).get(nid)
+            if seat and _seat_ended(seat) and not _for_current_writer_attempt(seat, shared, lineage):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:
