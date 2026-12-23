@@ -192,7 +192,7 @@ class MacOSSuiteSelectionTests(unittest.TestCase):
 
     def test_macos_suite_refuses_a_root_other_than_the_working_directory(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            changed_paths.macos_suite_targets(tmp)
+            changed_paths.macos_suite_targets(os.path.realpath(tmp))
 
 
 class WorkflowScopeTests(unittest.TestCase):
@@ -221,7 +221,123 @@ class WorkflowScopeTests(unittest.TestCase):
         macos_job = _job_block(self.workflow, "test-macos")
         self.assertIn("os: [macos-latest]", macos_job)
         self.assertIn('python-version: ["3.12"]', macos_job)
-        self.assertIn("steps: *test-steps", macos_job)
+        self.assertIn(f"- name: {PYTEST_STEP}", macos_job)
+
+    def _run_ubuntu_fanout_push(self, *, skip_case=False):
+        import json
+        plan_run = _step_run(self.workflow, "Plan Ubuntu test shares")
+        active_py = f"{sys.version_info[0]}.{sys.version_info[1]}"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(os.path.realpath(tmp))
+            tools = base / "bin"
+            tools.mkdir()
+            log = base / "pytest.jsonl"
+            log.write_text("", encoding="utf-8")
+            stub = tools / "python"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                + textwrap.dedent("""
+                    import ast
+                    import json
+                    import os
+                    from pathlib import Path
+                    import sys
+
+                    args = sys.argv[1:]
+                    if args == ["-c", "import xdist"]:
+                        sys.exit(0)
+                    if args[:2] == ["-m", "pytest"] and "--collect-only" in args:
+                        with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(["collect", *args[2:]]) + "\\n")
+                        if "tests" in args:
+                            paths = sorted(p.as_posix() for p in Path("tests").rglob("test_*.py")
+                                           if p.as_posix() != "tests/test_workro_run.py")
+                        else:
+                            paths = [a for a in args if a.startswith("tests/")]
+                        for path in paths:
+                            tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+                            for node in tree.body:
+                                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                                    print(f"{path}::{node.name}")
+                                elif isinstance(node, ast.ClassDef):
+                                    for m in node.body:
+                                        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
+                                            print(f"{path}::{node.name}::{m.name}")
+                        sys.exit(0)
+                    if args[:2] == ["-m", "pytest"]:
+                        with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(["run", *args[2:]]) + "\\n")
+                        junit = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+                        targets = [a for a in args if a.startswith("tests/")]
+                        cases = []
+                        skip_xml = '<skipped type="pytest.skip"/>' if os.environ.get("TEST_SKIP_CASE") else ""
+                        for target in targets:
+                            if "::" in target:
+                                pieces = target.split("::")
+                                cls = ".".join([pieces[0][:-3].replace("/", "."), *pieces[1:-1]])
+                                cases.append(f'<testcase classname="{cls}" name="{pieces[-1]}">{skip_xml}</testcase>')
+                            else:
+                                tree = ast.parse(Path(target).read_text(encoding="utf-8"))
+                                mod = target[:-3].replace("/", ".")
+                                for node in tree.body:
+                                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                                        cases.append(f'<testcase classname="{mod}" name="{node.name}">{skip_xml}</testcase>')
+                                    elif isinstance(node, ast.ClassDef):
+                                        for m in node.body:
+                                            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
+                                                cases.append(f'<testcase classname="{mod}.{node.name}" name="{m.name}">{skip_xml}</testcase>')
+                        Path(junit).write_text("<testsuite>" + "".join(cases) + "</testsuite>", encoding="utf-8")
+                        print(f"{len(cases)} passed in 0.01s")
+                        sys.exit(0)
+                    if args[-1:] == ["scripts/leak_scan.py"]:
+                        sys.exit(0)
+                    os.execv(os.environ["TEST_PYTHON"], [os.environ["TEST_PYTHON"], *args])
+                """),
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            (tools / "python3").symlink_to("python")
+            plan_path = base / "ci-plan" / "plan.json"
+            results_dir = base / "ci-results"
+            gh_output = base / "gh-output"
+            gh_output.write_text("", encoding="utf-8")
+            env = {
+                "PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(base),
+                "TMPDIR": str(base),
+                "RUNNER_TEMP": str(base),
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_OUTPUT": str(gh_output),
+                "DOCS_ONLY": "false",
+                "WORKRO_GATE_MODE": "plan",
+                "WORKRO_GATE_CHECKOUT": "1",
+                "WORKRO_GATE_PYTHON_VERSION": active_py,
+                "WORKRO_GATE_PLAN": str(plan_path),
+                "WORKRO_GATE_RUN_ID": "77",
+                "WORKRO_GATE_RUN_ATTEMPT": "1",
+                "WORKRO_GATE_STARTED_AT": "1700000000",
+                "TEST_PYTHON": sys.executable,
+                "TEST_PYTEST_LOG": str(log),
+                "TEST_SKIP_CASE": "1" if skip_case else "",
+            }
+            plan_res = subprocess.run(["bash", "-c", plan_run], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(plan_res.returncode, 0, plan_res.stdout + plan_res.stderr)
+            outputs = dict(line.split("=", 1) for line in gh_output.read_text(encoding="utf-8").splitlines())
+            parts = json.loads(outputs["parts"])
+            part_results = []
+            for idx in parts:
+                part_env = {
+                    **env,
+                    "WORKRO_GATE_MODE": "part",
+                    "WORKRO_GATE_PART_COUNT": outputs["part_count"],
+                    "WORKRO_GATE_RESULTS": str(results_dir),
+                    "WORKRO_GATE_PART": str(idx),
+                }
+                part_results.append(
+                    subprocess.run(["bash", "scripts/ci/merge_gate.sh"], cwd=ROOT, env=part_env, capture_output=True, text=True)
+                )
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            return outputs, part_results, calls
 
     def _run_step(self, *, event, runner_os, skip_case=False):
         recorder = textwrap.dedent("""
@@ -247,12 +363,13 @@ class WorkflowScopeTests(unittest.TestCase):
             }
         """)
         with tempfile.TemporaryDirectory() as tmp:
-            log = Path(tmp) / "pytest.log"
+            base = Path(os.path.realpath(tmp))
+            log = base / "pytest.log"
             log.write_text("", encoding="utf-8")
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": tmp,
-                "TMPDIR": tmp,
+                "HOME": str(base),
+                "TMPDIR": str(base),
                 "GITHUB_EVENT_NAME": event,
                 "RUNNER_OS": runner_os,
                 "PYTHONPATH": "src",
@@ -286,22 +403,36 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", serial)
 
     def test_ubuntu_push_still_runs_the_full_suite(self):
-        result, calls = self._run_step(event="push", runner_os="Linux")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 2, calls)
-        self.assertEqual(
-            calls[0][:-1],
-            ["-n", "auto", "--dist", "loadfile", "-q", "tests", "--ignore=tests/test_workro_run.py"],
-        )
-        self.assertEqual(calls[1][:-1], ["-q", "tests/test_workro_run.py"])
+        outputs, part_results, calls = self._run_ubuntu_fanout_push()
+        self.assertEqual(outputs["part_count"], "5")
+        self.assertEqual(outputs["parts"], "[0,1,2,3,4]")
+        self.assertEqual([r.returncode for r in part_results], [0, 0, 0, 0, 0], [r.stderr for r in part_results])
+        collect_calls = [c[1:] for c in calls if c[0] == "collect"]
+        run_calls = [c[1:] for c in calls if c[0] == "run"]
+        self.assertEqual(len(collect_calls), 2)
+        self.assertIn("tests", collect_calls[0])
+        self.assertIn("--ignore=tests/test_workro_run.py", collect_calls[0])
+        self.assertIn("tests/test_workro_run.py", collect_calls[1])
+        self.assertEqual(len(run_calls), 5)
         self.assertFalse(any(a.startswith("--deselect") for call in calls for a in call))
+        for call in run_calls[:2]:
+            self.assertNotIn("-n", call)
+            targets = [a for a in call if a.startswith("tests/")]
+            self.assertTrue(targets and all(t.startswith("tests/test_workro_run.py::") for t in targets))
+        for call in run_calls[2:]:
+            self.assertIn("-n", call)
+            self.assertIn("loadfile", call)
+            targets = [a for a in call if a.startswith("tests/")]
+            self.assertFalse(any(t == "tests/test_workro_run.py" or t.startswith("tests/test_workro_run.py::") for t in targets))
 
     def test_fail_on_skip_still_applies_to_every_non_pr_job(self):
-        for runner_os in ("Linux", "macOS"):
-            with self.subTest(runner_os=runner_os):
-                result, _ = self._run_step(event="push", runner_os=runner_os, skip_case=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
+        result, _ = self._run_step(event="push", runner_os="macOS", skip_case=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
+
+        _, part_results, _ = self._run_ubuntu_fanout_push(skip_case=True)
+        self.assertTrue(all(r.returncode != 0 for r in part_results))
+        self.assertTrue(any("CI FAIL: skipped tests are forbidden" in r.stderr for r in part_results))
 
 
 if __name__ == "__main__":

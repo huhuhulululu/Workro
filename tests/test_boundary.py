@@ -23,7 +23,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import unittest
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from textwrap import dedent
@@ -1485,24 +1484,214 @@ UBUNTU_PR_ALWAYS_ON_TARGETS: Tuple[str, ...] = (
 )
 
 
-def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
-    """Pin the pull_request macOS scoping and Ubuntu always-on list in ci.yml."""
+def _extract_workflow_job(workflow_text: str, job_id: str) -> str:
+    marker = f"\n  {job_id}:\n"
+    if marker not in workflow_text:
+        return ""
+    after = workflow_text.split(marker, 1)[1]
+    lines: List[str] = []
+    for line in after.splitlines():
+        if line and not line.startswith("    ") and not line.startswith("#"):
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _check_ci_ubuntu_fanout(workflow_text: str) -> List[str]:
+    """Pin the Ubuntu plan/part/join fan-out path in ci.yml."""
     code_text = "\n".join(
         line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")
     )
+    violations: List[str] = []
+
+    plan_py39 = _extract_workflow_job(code_text, "plan-py39")
+    plan_py312 = _extract_workflow_job(code_text, "plan-py312")
+    part_py39 = _extract_workflow_job(code_text, "part-py39")
+    part_py312 = _extract_workflow_job(code_text, "part-py312")
+    join_job = _extract_workflow_job(code_text, "test")
+
+    for job_id, body in (
+        ("plan-py39", plan_py39),
+        ("plan-py312", plan_py312),
+        ("part-py39", part_py39),
+        ("part-py312", part_py312),
+        ("test", join_job),
+    ):
+        if not body:
+            violations.append(f"ci.yml missing Ubuntu fan-out job: {job_id}")
+
+    if violations:
+        return violations
+
+    for stage, first, second in (("plan", plan_py39, plan_py312), ("part", part_py39, part_py312)):
+        if f"steps: &ubuntu-{stage}-steps" not in first or f"steps: *ubuntu-{stage}-steps" not in second:
+            violations.append(f"ci.yml both Ubuntu {stage} jobs must use the same steps")
+
+    ubuntu_plan_steps = re.sub(r"\\\n\s*", "", plan_py39)
+    selector = "python scripts/ci/select_pr_tests.py --runner-os Linux"
+    if ubuntu_plan_steps.count(selector) != 1:
+        violations.append("ci.yml Ubuntu plan job must call select_pr_tests.py --runner-os Linux")
+    command = ubuntu_plan_steps.partition(selector)[2].partition("\n")[0]
+    missing_always_on = [t for t in UBUNTU_PR_ALWAYS_ON_TARGETS if t not in command.split()]
+    if missing_always_on:
+        violations.append(
+            "ci.yml Ubuntu plan job missing always-on targets: " + ", ".join(missing_always_on)
+        )
+    if ubuntu_plan_steps.count('python scripts/ci/changed_paths.py --runner-os Linux >> "$selection"') != 1:
+        violations.append("ci.yml Ubuntu plan job must call changed_paths.py --runner-os Linux")
+    for token in (
+        "WORKRO_GATE_MODE: plan",
+        'WORKRO_GATE_CHECKOUT: "1"',
+        'WORKRO_GATE_SELECTION="$selection" WORKRO_GATE_PART_COUNT="$part_count" bash scripts/ci/merge_gate.sh',
+        'WORKRO_GATE_DOCS_ONLY=1 WORKRO_GATE_PART_COUNT="$part_count" bash scripts/ci/merge_gate.sh',
+        'WORKRO_GATE_MODE=indexes WORKRO_GATE_PART_COUNT="$part_count" bash scripts/ci/merge_gate.sh',
+        'part_count=5\n            WORKRO_GATE_PART_COUNT="$part_count" bash scripts/ci/merge_gate.sh',
+    ):
+        if token not in ubuntu_plan_steps:
+            violations.append(f"ci.yml Ubuntu plan job missing: {token}")
+
+    for token in (
+        "WORKRO_GATE_MODE: part",
+        'WORKRO_GATE_CHECKOUT: "1"',
+        "bash scripts/ci/merge_gate.sh",
+        "fail-fast: false",
+    ):
+        if token not in part_py39:
+            violations.append(f"ci.yml Ubuntu part job missing: {token}")
+    if "fail-fast: false" not in part_py312:
+        violations.append("ci.yml Ubuntu part-py312 job missing: fail-fast: false")
+
+    for token in (
+        "needs: [plan, plan-py39, plan-py312, part-py39, part-py312]",
+        "if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
+        "WORKRO_GATE_MODE: join",
+        'WORKRO_GATE_CHECKOUT: "1"',
+        "bash scripts/ci/merge_gate.sh",
+        "fail-fast: false",
+    ):
+        if token not in join_job:
+            violations.append(f"ci.yml Ubuntu join job missing: {token}")
+
+    if "merge-gate-record" in code_text:
+        violations.append("ci.yml must not upload or reference merge-gate-record")
+
+    for label, block in (
+        ("plan-py39", plan_py39),
+        ("plan-py312", plan_py312),
+        ("part-py39", part_py39),
+        ("part-py312", part_py312),
+        ("test", join_job),
+    ):
+        if "--deselect" in block:
+            violations.append(f"ci.yml Ubuntu {label} job must not use --deselect")
+
+    return violations
+
+
+def _check_merge_gate_ubuntu_pins(repo_root: Path) -> List[str]:
+    """Pin Ubuntu selection refusals, serial split, and fail-on-skip in scripts/ci/merge_gate.sh."""
+    gate_path = repo_root / "scripts" / "ci" / "merge_gate.sh"
+    if not gate_path.is_file():
+        return ["scripts/ci/merge_gate.sh is missing"]
+    text = re.sub(r"\\\n\s*", "", gate_path.read_text(encoding="utf-8"))
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    code = "\n".join(lines)
+    violations: List[str] = []
+    for line, desc in (
+        ("SERIAL_FILE = 'tests/test_workro_run.py'", "serial partition target"),
+        ("suite_targets = [item for item in effective if file_of(item) != SERIAL_FILE]", "PR suite partition"),
+        ("serial_targets = [item for item in effective if file_of(item) == SERIAL_FILE]", "PR serial partition"),
+        ("suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]",
+         "suite share excluding test_workro_run.py"),
+        ("serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]", "single-part serial share"),
+        ("suite_items, serial_items = [], list(part['cases'])", "serial-only share"),
+        ("collect tests --ignore=tests/test_workro_run.py", "full-suite parallel collection excluding test_workro_run.py"),
+        ("collect tests/test_workro_run.py", "full-suite serial collection of test_workro_run.py"),
+        ('collect "${select_suite[@]}"', "PR suite collection"),
+        ('collect "${select_serial[@]}"', "PR serial collection"),
+        ("require(bool(raw), 'CI FAIL: no PR tests selected')", "empty selection refusal"),
+        ("require(bool(chunk), 'CI FAIL: empty target record in PR test list')", "empty record refusal"),
+        (r"require(raw.endswith(b'\0'), 'CI FAIL: unterminated target record in PR test list')",
+         "unterminated record refusal"),
+        (r"not item.startswith('-') and '\n' not in item and '\r' not in item and '\\' not in item,",
+         "invalid target record refusal"),
+        ("f'CI FAIL: invalid Linux target record: {item}',", "invalid target record refusal"),
+        ("if skip.get('type') != 'pytest.xfail'", "JUnit fail-on-skip check"),
+        ('elif ! check_junit_skips "$scratch/$phase.xml"; then', "pytest fail-on-skip check"),
+        ("require(all(case['skipped'] is False or case['skipped'] == 'pytest.xfail' for case in junit),",
+         "join fail-on-skip check"),
+        ('''if [[ "$rc" -ne 0 ]] || grep -q '^SKIPPED ' "$scratch/collect.log" ||''', "collection fail-on-skip check"),
+        ('set -- --durations=10 "$@"', "PR test durations"),
+        ('"$pytest_python" -m pytest -q -p no:cacheprovider --color=no --junitxml="$scratch/$phase.xml" '
+         '"$@" > "$scratch/$phase.log" 2>&1 || rc=$?', "pytest JUnit output and exit status"),
+        ('return "$rc"', "pytest exit status"),
+        ("unset PYTHONDONTWRITEBYTECODE", "bytecode writing for the test runs"),
+    ):
+        if line not in lines:
+            violations.append(f"scripts/ci/merge_gate.sh missing {desc}: {line}")
+
+    # Check the control flow in the part, including the exact fallback branch.
+    # A notice outside the else, a no-op or a discarded exit code must fail.
+    part = code.rpartition('if [[ "$mode" == part ]]; then\n')[2].partition('\nif [[ "$mode" == join ]]; then')[0]
+    for desc, block in (
+        ("suite xdist loadfile run and serial fallback", (
+            'if [[ -s "$scratch/share-suite" ]]; then',
+            'share_suite=()',
+            '''while IFS= read -r -d '' item; do share_suite+=("$item"); done < "$scratch/share-suite"''',
+            '''if [[ "$checkout_mode" == 0 ]] || "$pytest_python" -c 'import xdist' >/dev/null 2>&1; then''',
+            'suite_summary="$(run_pytest suite -n auto --dist loadfile "${share_suite[@]}")" || suite_rc=$?',
+            'else',
+            'echo "pytest-xdist unavailable; falling back to serial pytest."',
+            'suite_summary="$(run_pytest suite "${share_suite[@]}")" || suite_rc=$?',
+            'fi',
+            'fi',
+        )),
+        ("serial non-xdist run", (
+            'if [[ -s "$scratch/share-serial" ]]; then',
+            'share_serial=()',
+            '''while IFS= read -r -d '' item; do share_serial+=("$item"); done < "$scratch/share-serial"''',
+            'serial_summary="$(run_pytest serial "${share_serial[@]}")" || serial_rc=$?',
+            'fi',
+        )),
+        ("part exit status", (
+            'if (( suite_rc == 0 && serial_rc == 0 && leak_rc == 0 )); then',
+            'status=passed',
+            'fi',
+        )),
+    ):
+        if '\n'.join(block) not in part:
+            violations.append(f"scripts/ci/merge_gate.sh missing {desc}")
+    if "PYTHONDONTWRITEBYTECODE=" in code or re.search(r"-B\b[^\n]* -m pytest", code):
+        violations.append("scripts/ci/merge_gate.sh must not turn bytecode writing off for the test runs")
+    if "--deselect" in code:
+        violations.append("scripts/ci/merge_gate.sh must not use --deselect on Ubuntu")
+    if APT_INSTALL_RE.search(code):
+        violations.append("scripts/ci/merge_gate.sh must not run apt/apt-get")
+    return violations
+
+
+def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
+    """Pin the pull_request macOS scoping in test-macos and Ubuntu fan-out in ci.yml."""
+    code_text = "\n".join(
+        line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")
+    )
+    violations: List[str] = []
+    violations.extend(_check_ci_ubuntu_fanout(workflow_text))
+
+    macos_job = _extract_workflow_job(code_text, "test-macos")
     pr_marker = 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then'
     macos_marker = 'elif [[ "$RUNNER_OS" == macOS ]]; then'
-    pr_start = code_text.find(pr_marker)
-    macos_start = code_text.find(macos_marker)
+    pr_start = macos_job.find(pr_marker)
+    macos_start = macos_job.find(macos_marker)
     if pr_start < 0 or macos_start < 0 or pr_start >= macos_start:
-        return ["ci.yml missing pull_request / macOS pytest branch structure"]
+        violations.append("ci.yml test-macos missing pull_request / macOS pytest branch structure")
+        return violations
 
-    pr_branch = code_text[pr_start:macos_start]
-    violations: List[str] = []
+    pr_branch = macos_job[pr_start:macos_start]
 
     changed_idx = pr_branch.find('if [[ -n "$changed_path_tests_file" ]]; then')
     if changed_idx < 0:
-        violations.append("ci.yml pull_request branch missing changed_path_tests_file handling")
+        violations.append("ci.yml macOS pull_request branch missing changed_path_tests_file handling")
         selector_section = ""
     else:
         selector_section = pr_branch[:changed_idx]
@@ -1513,10 +1702,10 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
     )
     if not selector_match:
         violations.append(
-            "ci.yml pull_request selector must split macOS (no always-on list) from Ubuntu (always-on list)"
+            "ci.yml macOS pull_request selector must keep macOS without always-on list"
         )
     else:
-        macos_select, ubuntu_select = selector_match.group(2), selector_match.group(3)
+        macos_select = selector_match.group(2)
         if 'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" > "$reports/pr-tests"' not in macos_select:
             violations.append(
                 "ci.yml macOS pull_request branch must call select_pr_tests.py without fixed always-on targets"
@@ -1527,21 +1716,13 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
                 "ci.yml macOS pull_request branch must not pass always-on list: "
                 + ", ".join(leaked_always_on)
             )
-        if 'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS"' not in ubuntu_select:
-            violations.append("ci.yml Ubuntu pull_request branch must call select_pr_tests.py")
-        missing_always_on = [t for t in UBUNTU_PR_ALWAYS_ON_TARGETS if t not in ubuntu_select]
-        if missing_always_on:
-            violations.append(
-                "ci.yml Ubuntu pull_request branch missing always-on targets: "
-                + ", ".join(missing_always_on)
-            )
 
     if "No selected PR tests require macOS." not in pr_branch:
         violations.append("ci.yml macOS pull_request branch must keep empty-selection exit message")
 
     empty_pr_idx = pr_branch.find('if [[ ${#pr_tests[@]} -eq 0 ]]; then')
     if empty_pr_idx < 0:
-        violations.append("ci.yml pull_request branch missing empty pr_tests guard")
+        violations.append("ci.yml macOS pull_request branch missing empty pr_tests guard")
         exec_section = ""
     else:
         exec_section = pr_branch[empty_pr_idx:]
@@ -1552,10 +1733,10 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
     )
     if not exec_match:
         violations.append(
-            "ci.yml pull_request pytest execution must split macOS parallel/deselect from Ubuntu serial"
+            "ci.yml macOS pull_request pytest execution missing parallel/deselect branch"
         )
     else:
-        macos_exec, ubuntu_exec = exec_match.group(2), exec_match.group(3)
+        macos_exec = exec_match.group(2)
         for token in (
             "python scripts/ci/changed_paths.py --runner-os macOS --linux-only",
             'python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}"',
@@ -1565,50 +1746,6 @@ def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
         ):
             if token not in macos_exec:
                 violations.append(f"ci.yml macOS pull_request execution missing: {token}")
-        partition_call = 'partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"'
-        if ubuntu_exec.lstrip().partition("\n")[0].rstrip() != partition_call:
-            violations.append(
-                "ci.yml Ubuntu pull_request execution must partition tests/test_workro_run.py into the serial pass"
-            )
-        xdist_match = re.search(
-            r"(?ms)^(\s*)if python -c 'import xdist' >/dev/null 2>&1; then\n(.*?)^\1else\n(.*?)^\1fi\b",
-            ubuntu_exec,
-        )
-        if not xdist_match:
-            violations.append(
-                "ci.yml Ubuntu pull_request execution missing: python -c 'import xdist' with serial fallback"
-            )
-            ubuntu_xdist = ubuntu_exec
-            ubuntu_fallback = ""
-        else:
-            ubuntu_xdist, ubuntu_fallback = xdist_match.group(2), xdist_match.group(3)
-
-        xdist_lines = [line.strip() for line in ubuntu_xdist.splitlines() if line.strip()]
-        for required_line in (
-            'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?',
-            'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}" || serial_rc=$?',
-            'exit "$parallel_rc"',
-            'exit "$serial_rc"',
-        ):
-            if required_line not in xdist_lines:
-                violations.append(f"ci.yml Ubuntu pull_request execution missing: {required_line}")
-
-        fallback_lines = [line.strip() for line in ubuntu_fallback.splitlines() if line.strip()]
-        expected_fallback_lines = [
-            'echo "pytest-xdist unavailable; falling back to serial pytest."',
-            'python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"',
-        ]
-        for required_line in expected_fallback_lines:
-            if required_line not in fallback_lines:
-                violations.append(f"ci.yml Ubuntu pull_request execution missing: {required_line}")
-        if xdist_match and fallback_lines != expected_fallback_lines and all(
-            line in fallback_lines for line in expected_fallback_lines
-        ):
-            violations.append(
-                "ci.yml Ubuntu pull_request execution fallback must emit the fallback notice and run serial pytest directly"
-            )
-        if "--deselect" in ubuntu_exec:
-            violations.append("ci.yml Ubuntu pull_request execution must not use --deselect")
 
     return violations
 
@@ -1631,8 +1768,6 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
         "3.9",
         "3.12",
         "name: test (${{ matrix.label }}, py${{ matrix.python-version }})",
-        "python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml=",
-        "python -m pytest -q tests/test_workro_run.py --junitxml=",
         "if: github.event_name != 'pull_request' || github.event.pull_request.draft == false",
         "types: [opened, synchronize, reopened, ready_for_review]",
     ):
@@ -1666,6 +1801,19 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
         violations.append("ci.yml must fail when any test is skipped")
 
     violations.extend(_check_ci_pr_macos_scope(text))
+    violations.extend(_check_merge_gate_ubuntu_pins(repo_root))
+
+    closed_path = repo_root / ".github" / "workflows" / "ci-closed.yml"
+    if closed_path.is_file():
+        closed_text = closed_path.read_text(encoding="utf-8")
+        closed_nc = "\n".join(line.split("#", 1)[0] for line in closed_text.splitlines())
+        if re.search(r"(?i)\bself-hosted\b", closed_nc):
+            violations.append("ci-closed.yml must not use self-hosted runners")
+        if APT_INSTALL_RE.search(closed_nc):
+            violations.append("ci-closed.yml must not run apt/apt-get")
+        for req in ("test (ubuntu-latest, py3.9)", "test (ubuntu-latest, py3.12)"):
+            if req in closed_nc:
+                violations.append(f"ci-closed.yml must not report required check {req}")
 
     return violations
 
@@ -1714,7 +1862,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
         )
         for label, rel, content, rule in cases:
             with self.subTest(shape=label):
-                with temp_repo() as root:
+                with temp_repo(realpath=True) as root:
                     self._write(root, rel, content)
                     hits = check_secret_shapes(root)
                     assert_rule_hit(self, hits, rule)
@@ -1724,13 +1872,11 @@ class TestBoundaryRulesNegative(unittest.TestCase):
 
     def test_negative_agy_dispatch_secret_scrub_line_not_false_positive(self) -> None:
         rel = "vendor/legacy/scripts/cloud/agy-dispatch.sh"
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(root, rel, _AGY_DISPATCH_SECRET_SCRUB_LINE + "\n")
             self.assertEqual([], check_secret_shapes(root))
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(
                 root,
                 rel,
@@ -1740,16 +1886,14 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertTrue(any("secret_kv_credential" in h for h in hits), hits)
 
     def test_negative_secret_key_value_credentials(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(root, "config/prod.env", "API_" + "KEY=live9876543210secret\n")
             self._write(root, "src/workro/cfg.py", "pass" + 'word = "MyRealPassword99"\n')
             self._write(root, "config/cred.json", '{"access_' + 'token": "tok_live_987654321"}\n')
             hits = check_secret_shapes(root)
             self.assertEqual(3, len(hits), hits)
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             # Benign handle keys, env lookups, placeholders, and comparisons must pass
             self._write(
                 root,
@@ -1767,15 +1911,13 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertEqual([], check_secret_shapes(root))
 
     def test_negative_email_address(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             addr = "alice" + "@" + "example.com"
             self._write(root, "tests/fixtures/sample.json", f'{{"owner": "{addr}"}}\n')
             hits = check_email_addresses(root)
             self.assertEqual(1, len(hits), hits)
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(
                 root,
                 "tests/ok.py",
@@ -1789,16 +1931,14 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertEqual([], check_email_addresses(root))
 
     def test_negative_tailnet_hostname(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             host = tailnet_host("mac-mini", "tail1234")
             self._write(root, "config/lanes.json", f'{{"host": "{host}"}}\n')
             hits = check_tailnet_hostnames(root)
             self.assertEqual(1, len(hits), hits)
 
     def test_negative_absolute_users_path_outside_docs(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(root, "src/workro/readings.py", f'OLD = "{_USERS_PATH_PREFIX}alice/projects/sample-repo"\n')
             self._write(root, "docs/archive/legacy.md", f"Legacy ref: {_USERS_PATH_PREFIX}alice/code/Workro\n")
             self._write(root, "src/workro/api.py", 'ROUTE = "/users/profile"\n')
@@ -1807,8 +1947,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertIn("src/workro/readings.py", hits[0])
 
     def test_negative_forbidden_directories(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(root, "hooks/pre-commit.sh", "#!/bin/sh\n")
             self._write(root, "plugins/ext.py", "x = 1\n")
             self._write(root, "orca-plugins/panel.js", "export {};\n")
@@ -1818,8 +1957,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertEqual(5, len(hits), hits)
 
     def test_negative_third_party_imports_in_src_workro(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             # Empty package passes
             self._write(root, "src/workro/__init__.py", "")
             self.assertEqual([], check_stdlib_only_imports(root))
@@ -1874,8 +2012,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             "    def test_ok(self):\n"
             "        self.assertTrue(True)\n"
         )
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(root, "tests/__init__.py", "")
             self._write(root, "tests/test_valid_case_w14.py", valid_test)
             self._write(
@@ -1904,8 +2041,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                 self.assertIn(expected, joined)
 
     def test_negative_pyproject_with_deps(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(
                 root,
                 "pyproject.toml",
@@ -1915,8 +2051,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertTrue(any("dependencies" in h for h in hits), hits)
 
     def test_negative_gitignore_missing_entries(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(root, ".gitignore", "*.log\n")
             hits = check_gitignore_rules(root)
             self.assertEqual(4, len(hits), hits)
@@ -1926,8 +2061,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             Path.home() / ".config" / "workro",
             get_workro_config_dir({}),
         )
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
+        with temp_repo(realpath=True) as base:
             repo = base / "repo"
             cfg = base / "cfg"
             repo.mkdir()
@@ -1972,8 +2106,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertTrue(any("denylist.txt" in h for h in committed_hits), committed_hits)
 
     def test_negative_empty_tracked_file_scan(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
+        with temp_repo(realpath=True) as base:
             empty_dir = base / "empty"
             cfg = base / "cfg"
             empty_dir.mkdir()
@@ -2008,8 +2141,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertTrue(any("zero files actually read" in h for h in git_hits), git_hits)
 
     def test_negative_unreadable_or_missing_listed_files(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
+        with temp_repo(realpath=True) as base:
             repo = base / "repo"
             cfg = base / "cfg"
             repo.mkdir()
@@ -2048,8 +2180,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     os.chmod(unreadable, 0o600)
 
     def test_negative_denylist_non_regular_or_unreadable(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
+        with temp_repo(realpath=True) as base:
             repo = base / "repo"
             repo.mkdir()
             self._write(repo, "README.md", "# Workro\n")
@@ -2108,10 +2239,12 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     os.chmod(unreadable, 0o600)
 
     def test_ci_workflow_runner_labels(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
             self._write(root, ".github/workflows/ci.yml", workflow)
+            self.assertIn("scripts/ci/merge_gate.sh is missing", check_ci_workflow(root))
+            gate = "scripts/ci/merge_gate.sh"
+            self._write(root, gate, (REPO_ROOT / gate).read_text(encoding="utf-8"))
             self.assertEqual([], check_ci_workflow(root))
             self._write(root, ".github/workflows/ci.yml", workflow.replace("ubuntu-24.04", "self-hosted"))
             self.assertIn(
@@ -2120,8 +2253,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             )
 
     def test_negative_ci_apt_and_skip_guard(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             self._write(
                 root,
                 ".github/workflows/ci.yml",
@@ -2140,8 +2272,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             self.assertTrue(any("apt" in h for h in hits), hits)
             self.assertTrue(any("skipped" in h for h in hits), hits)
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with temp_repo(realpath=True) as root:
             workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
             guard = re.search(r"(?ms)^          python - [^\n]+ <<'PY'\n(.*?)^          PY$", workflow)
             self.assertIsNotNone(guard, "ci.yml is missing its pytest report guard")
@@ -2163,7 +2294,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
     def _synthetic_ci_workflow(self, matrix_yaml: str) -> str:
         base_workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         replaced, count = re.subn(
-            r"(?ms)^      matrix:\n.*?(?=^\n    steps:)",
+            r"(?ms)^      matrix:\n        include:\n.*?(?=^\n    steps:)",
             matrix_yaml.rstrip("\n") + "\n",
             base_workflow,
             count=1,
@@ -2279,6 +2410,8 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             with self.subTest(matrix=label):
                 with temp_repo(realpath=True) as root:
                     self._write(root, ".github/workflows/ci.yml", self._synthetic_ci_workflow(matrix))
+                    gate = "scripts/ci/merge_gate.sh"
+                    self._write(root, gate, (REPO_ROOT / gate).read_text(encoding="utf-8"))
                     hits = check_ci_workflow(root)
                     if expect == "flagged":
                         self.assertIn(flag, hits)
@@ -2289,8 +2422,10 @@ class TestBoundaryRulesNegative(unittest.TestCase):
 
     def test_negative_ci_pr_macos_scope_pin(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        gate_script = (REPO_ROOT / "scripts/ci/merge_gate.sh").read_text(encoding="utf-8")
         with temp_repo(realpath=True) as root:
             self._write(root, ".github/workflows/ci.yml", workflow)
+            self._write(root, "scripts/ci/merge_gate.sh", gate_script)
             self.assertEqual([], check_ci_workflow(root))
 
         mutations = (
@@ -2305,7 +2440,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             ),
             (
                 "ubuntu_drops_always_on_target",
-                workflow.replace("tests/test_cli.py > \"$reports/pr-tests\"", "> \"$reports/pr-tests\"", 1),
+                workflow.replace('tests/test_cli.py > "$selection"', '> "$selection"', 1),
                 "missing always-on targets",
             ),
             (
@@ -2327,113 +2462,40 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                 "-n auto --dist loadfile",
             ),
             (
-                "ubuntu_pr_uses_wrong_serial_partition_target",
+                "ubuntu_plan_adds_deselect",
                 workflow.replace(
-                    'partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"',
-                    'partition_pr_tests Linux tests/test_workro_run.py.bak "${pr_tests[@]}"',
-                    1,
-                ),
-                "must partition tests/test_workro_run.py into the serial pass",
-            ),
-            (
-                "ubuntu_pr_drops_parallel_xdist",
-                workflow.replace(
-                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
-                    'python -m pytest -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
-                    1,
-                ),
-                "-n auto --dist loadfile",
-            ),
-            (
-                "ubuntu_pr_adds_deselect",
-                workflow.replace(
-                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
-                    'python -m pytest -n auto --dist loadfile -q --durations=10 --deselect=tests/test_remote_dispatch.py --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
+                    'WORKRO_GATE_SELECTION="$selection" WORKRO_GATE_PART_COUNT="$part_count"',
+                    'WORKRO_GATE_SELECTION="$selection" WORKRO_GATE_PART_COUNT="$part_count" # --deselect=foo\n            echo --deselect=foo',
                     1,
                 ),
                 "--deselect",
             ),
             (
-                "ubuntu_pr_drops_serial_workro_run",
+                "ubuntu_join_drops_always_guard",
                 workflow.replace(
-                    'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
-                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
+                    "if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
+                    "if: github.event_name != 'pull_request' || github.event.pull_request.draft == false",
                     1,
                 ),
-                'python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}"',
+                "if: always()",
             ),
             (
-                "ubuntu_pr_drops_fallback",
+                "ubuntu_join_uploads_merge_gate_record",
                 workflow.replace(
-                    '              else\n'
-                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n'
-                    '                python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"\n',
-                    "",
+                    "WORKRO_GATE_RECORD: ${{ runner.temp }}/ci-record",
+                    "WORKRO_GATE_RECORD: ${{ runner.temp }}/merge-gate-record",
                     1,
                 ),
-                "falling back to serial",
+                "merge-gate-record",
             ),
             (
-                "ubuntu_pr_drops_xdist_import_check",
+                "ubuntu_part_drops_fail_fast_false",
                 workflow.replace(
-                    "if python -c 'import xdist' >/dev/null 2>&1; then",
-                    "if true; then",
+                    "    strategy:\n      fail-fast: false\n      matrix:\n        part: ${{ fromJson(needs.plan-py39.outputs.parts) }}",
+                    "    strategy:\n      fail-fast: true\n      matrix:\n        part: ${{ fromJson(needs.plan-py39.outputs.parts) }}",
                     1,
                 ),
-                "python -c 'import xdist'",
-            ),
-            (
-                "ubuntu_pr_fallback_noop_colon",
-                workflow.replace(
-                    'echo "pytest-xdist unavailable; falling back to serial pytest."',
-                    ': "pytest-xdist unavailable; falling back to serial pytest."',
-                    1,
-                ),
-                'echo "pytest-xdist unavailable; falling back to serial pytest."',
-            ),
-            (
-                "ubuntu_pr_fallback_redirect_devnull",
-                workflow.replace(
-                    'echo "pytest-xdist unavailable; falling back to serial pytest."',
-                    'echo "pytest-xdist unavailable; falling back to serial pytest." >/dev/null',
-                    1,
-                ),
-                'echo "pytest-xdist unavailable; falling back to serial pytest."',
-            ),
-            (
-                "ubuntu_pr_fallback_notice_moved_to_then_branch",
-                workflow.replace(
-                    "              if python -c 'import xdist' >/dev/null 2>&1; then\n",
-                    "              if python -c 'import xdist' >/dev/null 2>&1; then\n"
-                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n',
-                    1,
-                ).replace(
-                    '              else\n'
-                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n',
-                    '              else\n',
-                    1,
-                ),
-                'echo "pytest-xdist unavailable; falling back to serial pytest."',
-            ),
-            (
-                "ubuntu_pr_fallback_wrapped_in_if_false",
-                workflow.replace(
-                    '                echo "pytest-xdist unavailable; falling back to serial pytest."\n',
-                    '                if false; then\n'
-                    '                  echo "pytest-xdist unavailable; falling back to serial pytest."\n'
-                    '                fi\n',
-                    1,
-                ),
-                "emit the fallback notice and run serial pytest directly",
-            ),
-            (
-                "ubuntu_pr_drops_parallel_rc_capture",
-                workflow.replace(
-                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?',
-                    'python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}"',
-                    1,
-                ),
-                "|| parallel_rc=$?",
+                "fail-fast: false",
             ),
         )
         for label, mutated, expected_substring in mutations:
@@ -2441,6 +2503,123 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                 self.assertNotEqual(mutated, workflow, f"mutation {label} did not alter ci.yml")
                 with temp_repo(realpath=True) as root:
                     self._write(root, ".github/workflows/ci.yml", mutated)
+                    self._write(root, "scripts/ci/merge_gate.sh", gate_script)
+                    hits = check_ci_workflow(root)
+                    self.assertTrue(
+                        any(expected_substring in h for h in hits),
+                        f"{label}: expected {expected_substring!r} in {hits}",
+                    )
+
+        notice = 'echo "pytest-xdist unavailable; falling back to serial pytest."'
+        gate_mutations = (
+            (
+                "ubuntu_pr_uses_wrong_serial_partition_target",
+                gate_script.replace("SERIAL_FILE = 'tests/test_workro_run.py'", "SERIAL_FILE = 'tests/test_workro_run.py.bak'"),
+                "serial partition target",
+            ),
+            (
+                "ubuntu_pr_drops_parallel_rc_capture",
+                gate_script.replace("|| suite_rc=$?", "|| true", 1),
+                "suite xdist loadfile",
+            ),
+            (
+                "ubuntu_pr_drops_serial_rc_capture",
+                gate_script.replace("|| serial_rc=$?", "|| true", 1),
+                "serial non-xdist run",
+            ),
+            (
+                "ubuntu_pr_drops_serial_workro_run",
+                gate_script.replace('run_pytest serial "${share_serial[@]}"', 'run_pytest serial -n auto "${share_serial[@]}"'),
+                "serial non-xdist run",
+            ),
+            (
+                "ubuntu_pr_ignores_suite_failure",
+                gate_script.replace("suite_rc == 0 && serial_rc == 0", "serial_rc == 0", 1),
+                "part exit status",
+            ),
+            (
+                "ubuntu_pr_drops_xdist_import_check",
+                gate_script.replace('''"$pytest_python" -c 'import xdist' ''', 'true ', 1),
+                "serial fallback",
+            ),
+            (
+                "ubuntu_pr_drops_fallback",
+                gate_script.replace('suite_summary="$(run_pytest suite "${share_suite[@]}")" || suite_rc=$?', ':', 1),
+                "serial fallback",
+            ),
+            ("ubuntu_pr_fallback_noop_colon", gate_script.replace(notice, notice.replace("echo", ":")), "serial fallback"),
+            ("ubuntu_pr_fallback_redirect_devnull", gate_script.replace(notice, notice + " >/dev/null"), "serial fallback"),
+            (
+                "ubuntu_pr_fallback_notice_moved_to_then_branch",
+                gate_script.replace(notice, "").replace('suite_summary="$(run_pytest suite',
+                                                        notice + '\n        suite_summary="$(run_pytest suite', 1),
+                "serial fallback",
+            ),
+            (
+                "ubuntu_pr_fallback_wrapped_in_if_false",
+                gate_script.replace(notice, f"if false; then\n          {notice}\n        fi"),
+                "serial fallback",
+            ),
+            (
+                "gate_drops_full_suite_serial_split",
+                gate_script.replace("collect tests --ignore=tests/test_workro_run.py", "collect tests", 1),
+                "full-suite parallel collection",
+            ),
+            (
+                "gate_drops_suite_xdist",
+                gate_script.replace(
+                    'run_pytest suite -n auto --dist loadfile "${share_suite[@]}"',
+                    'run_pytest suite "${share_suite[@]}"',
+                    1,
+                ),
+                "suite xdist loadfile",
+            ),
+            (
+                "gate_adds_deselect",
+                gate_script.replace(
+                    'run_pytest suite -n auto --dist loadfile "${share_suite[@]}"',
+                    'run_pytest suite -n auto --dist loadfile --deselect=tests/test_a.py "${share_suite[@]}"',
+                    1,
+                ),
+                "--deselect",
+            ),
+            (
+                "gate_drops_unterminated_refusal",
+                gate_script.replace("CI FAIL: unterminated target record in PR test list", "ok", 1),
+                "unterminated record refusal",
+            ),
+            (
+                "gate_drops_empty_record_refusal",
+                gate_script.replace("CI FAIL: empty target record in PR test list", "ok", 1),
+                "empty record refusal",
+            ),
+            (
+                "gate_keeps_caller_bytecode_setting",
+                gate_script.replace("unset PYTHONDONTWRITEBYTECODE\n", "", 1),
+                "bytecode writing",
+            ),
+            (
+                "gate_exports_bytecode_setting",
+                gate_script.replace("PYTHONUNBUFFERED=1\n", "PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1\n", 1),
+                "bytecode writing off",
+            ),
+            (
+                "gate_passes_bytecode_flag",
+                gate_script.replace('"$pytest_python" -m pytest -q', '"$pytest_python" -B -m pytest -q', 1),
+                "bytecode writing off",
+            ),
+            (
+                "gate_drops_skip_guard",
+                gate_script.replace("skip.get('type') != 'pytest.xfail'", "False", 1),
+                "fail-on-skip",
+            ),
+        )
+        for label, mutated_gate, expected_substring in gate_mutations:
+            with self.subTest(gate_mutation=label):
+                self.assertNotEqual(mutated_gate, gate_script, f"mutation {label} did not alter merge_gate.sh")
+                with temp_repo(realpath=True) as root:
+                    self._write(root, ".github/workflows/ci.yml", workflow)
+                    self._write(root, "scripts/ci/merge_gate.sh", mutated_gate)
                     hits = check_ci_workflow(root)
                     self.assertTrue(
                         any(expected_substring in h for h in hits),

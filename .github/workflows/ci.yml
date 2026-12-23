@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-ref-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -27,7 +27,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       need_macos: ${{ steps.macos.outputs.need_macos }}
@@ -107,13 +106,189 @@ jobs:
           fi
           printf 'need_macos=%s\n' "$need_macos" >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
 
-  test:
+  plan-py39:
+    needs: plan
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: plan (py3.9)
+    runs-on: ubuntu-24.04
+    env:
+      CI_PYTHON_VERSION: "3.9"
+    outputs:
+      started_at: ${{ steps.started.outputs.started_at }}
+      parts: ${{ steps.plan.outputs.parts }}
+      part_count: ${{ steps.plan.outputs.part_count }}
+    steps: &ubuntu-plan-steps
+      - name: Record the start epoch
+        id: started
+        shell: bash
+        run: printf 'started_at=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.CI_PYTHON_VERSION }}
+
+      - name: Show Python version
+        run: python --version
+
+      - name: Install test dependencies
+        if: needs.plan.outputs.docs_only != 'true'
+        run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
+
+      - name: Plan Ubuntu test shares
+        id: plan
+        shell: bash
+        env:
+          PYTHONPATH: src
+          PYTHONUNBUFFERED: "1"
+          DOCS_ONLY: ${{ needs.plan.outputs.docs_only }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WORKRO_GATE_MODE: plan
+          WORKRO_GATE_CHECKOUT: "1"
+          WORKRO_GATE_PYTHON_VERSION: ${{ env.CI_PYTHON_VERSION }}
+          WORKRO_GATE_PLAN: ${{ runner.temp }}/ci-plan/plan.json
+          WORKRO_GATE_RUN_ID: ${{ github.run_id }}
+          WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_STARTED_AT: ${{ steps.started.outputs.started_at }}
+        run: |
+          set -euo pipefail
+          mkdir -p -- "$(dirname -- "$WORKRO_GATE_PLAN")"
+          if [[ "$DOCS_ONLY" == true ]]; then
+            part_count=1
+            WORKRO_GATE_DOCS_ONLY=1 WORKRO_GATE_PART_COUNT="$part_count" \
+              bash scripts/ci/merge_gate.sh
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            selection="${RUNNER_TEMP:?missing RUNNER_TEMP}/pr-tests"
+            git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
+              python scripts/ci/select_pr_tests.py --runner-os Linux \
+                tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
+                tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
+                tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
+                tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
+                tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$selection"
+            git diff --name-status -z -M "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
+              python scripts/ci/changed_paths.py --runner-os Linux >> "$selection"
+            part_count=1
+            while IFS= read -r -d '' item; do
+              case "$item" in
+                tests/test_s1b_go.py|tests/test_s1b_go.py::*) part_count=5 ;;
+              esac
+            done < "$selection"
+            WORKRO_GATE_SELECTION="$selection" WORKRO_GATE_PART_COUNT="$part_count" \
+              bash scripts/ci/merge_gate.sh
+          else
+            part_count=5
+            WORKRO_GATE_PART_COUNT="$part_count" \
+              bash scripts/ci/merge_gate.sh
+          fi
+          WORKRO_GATE_MODE=indexes WORKRO_GATE_PART_COUNT="$part_count" \
+            bash scripts/ci/merge_gate.sh
+          printf 'part_count=%s\n' "$part_count" >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
+
+      - name: Upload the plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-plan-py${{ env.CI_PYTHON_VERSION }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-plan/
+          if-no-files-found: error
+
+  plan-py312:
+    needs: plan
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: plan (py3.12)
+    runs-on: ubuntu-latest
+    env:
+      CI_PYTHON_VERSION: "3.12"
+    outputs:
+      started_at: ${{ steps.started.outputs.started_at }}
+      parts: ${{ steps.plan.outputs.parts }}
+      part_count: ${{ steps.plan.outputs.part_count }}
+    steps: *ubuntu-plan-steps
+
+  part-py39:
+    needs: [plan, plan-py39]
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: part (py3.9, ${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    env:
+      CI_PYTHON_VERSION: "3.9"
+      CI_PART_COUNT: ${{ needs.plan-py39.outputs.part_count }}
+      CI_STARTED_AT: ${{ needs.plan-py39.outputs.started_at }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.plan-py39.outputs.parts) }}
+    steps: &ubuntu-part-steps
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.CI_PYTHON_VERSION }}
+
+      - name: Show Python version
+        run: python --version
+
+      - name: Install test dependencies
+        if: needs.plan.outputs.docs_only != 'true'
+        run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
+
+      - name: Download the plan of this attempt
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-plan-py${{ env.CI_PYTHON_VERSION }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-plan
+
+      - name: Run one share
+        shell: bash
+        env:
+          WORKRO_GATE_MODE: part
+          WORKRO_GATE_CHECKOUT: "1"
+          WORKRO_GATE_PYTHON_VERSION: ${{ env.CI_PYTHON_VERSION }}
+          WORKRO_GATE_DOCS_ONLY: ${{ needs.plan.outputs.docs_only == 'true' && '1' || '0' }}
+          WORKRO_GATE_PART_COUNT: ${{ env.CI_PART_COUNT }}
+          WORKRO_GATE_PLAN: ${{ runner.temp }}/ci-plan/plan.json
+          WORKRO_GATE_RUN_ID: ${{ github.run_id }}
+          WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_STARTED_AT: ${{ env.CI_STARTED_AT }}
+          WORKRO_GATE_RESULTS: ${{ runner.temp }}/ci-results
+          WORKRO_GATE_PART: ${{ matrix.part }}
+        run: bash scripts/ci/merge_gate.sh
+
+      - name: Upload the part result
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-part-py${{ env.CI_PYTHON_VERSION }}-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/ci-results/
+          if-no-files-found: error
+
+  part-py312:
+    needs: [plan, plan-py312]
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: part (py3.12, ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    env:
+      CI_PYTHON_VERSION: "3.12"
+      CI_PART_COUNT: ${{ needs.plan-py312.outputs.part_count }}
+      CI_STARTED_AT: ${{ needs.plan-py312.outputs.started_at }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.plan-py312.outputs.parts) }}
+    steps: *ubuntu-part-steps
+
+  test:
+    needs: [plan, plan-py39, plan-py312, part-py39, part-py312]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     # Public repo: GitHub-hosted runners only.
     # These two check names are required by branch protection: keep them ungated.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +300,75 @@ jobs:
             label: ubuntu-latest
             python-version: "3.12"
 
-    steps: &test-steps  # shared with test-macos below
+    steps:
+      - name: Check upstream job results
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PLAN_PY39_RESULT: ${{ needs.plan-py39.result }}
+          PLAN_PY312_RESULT: ${{ needs.plan-py312.result }}
+          PART_RESULT: ${{ matrix.python-version == '3.9' && needs.part-py39.result || needs.part-py312.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$PLAN_RESULT" != success || "$PLAN_PY39_RESULT" != success || "$PLAN_PY312_RESULT" != success ]]; then
+            echo "CI FAIL: plan job did not succeed (plan=$PLAN_RESULT, plan-py39=$PLAN_PY39_RESULT, plan-py312=$PLAN_PY312_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$PART_RESULT" != success ]]; then
+            echo "CI FAIL: part job did not succeed (part=$PART_RESULT)" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download the plan of this attempt
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-plan-py${{ matrix.python-version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-plan
+
+      - name: Download the part results of this attempt
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-part-py${{ matrix.python-version }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/ci-results
+          merge-multiple: true
+
+      - name: Join part results
+        shell: bash
+        env:
+          WORKRO_GATE_MODE: join
+          WORKRO_GATE_CHECKOUT: "1"
+          WORKRO_GATE_PYTHON_VERSION: ${{ matrix.python-version }}
+          WORKRO_GATE_DOCS_ONLY: ${{ needs.plan.outputs.docs_only == 'true' && '1' || '0' }}
+          WORKRO_GATE_PART_COUNT: ${{ matrix.python-version == '3.9' && needs.plan-py39.outputs.part_count || needs.plan-py312.outputs.part_count }}
+          WORKRO_GATE_PLAN: ${{ runner.temp }}/ci-plan/plan.json
+          WORKRO_GATE_RUN_ID: ${{ github.run_id }}
+          WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_STARTED_AT: ${{ matrix.python-version == '3.9' && needs.plan-py39.outputs.started_at || needs.plan-py312.outputs.started_at }}
+          WORKRO_GATE_RESULTS: ${{ runner.temp }}/ci-results
+          WORKRO_GATE_RECORD: ${{ runner.temp }}/ci-record
+        run: bash scripts/ci/merge_gate.sh
+
+  test-macos:
+    needs: plan
+    if: needs.plan.outputs.need_macos == 'true'
+    name: test (${{ matrix.label }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        label: [macos-latest]
+        python-version: ["3.12"]
+    steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
@@ -350,17 +593,3 @@ jobs:
 
       - name: Scan tracked files for leak shapes
         run: python scripts/leak_scan.py
-
-  test-macos:
-    needs: plan
-    if: needs.plan.outputs.need_macos == 'true'
-    name: test (${{ matrix.label }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-        label: [macos-latest]
-        python-version: ["3.12"]
-    steps: *test-steps

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -59,7 +60,13 @@ def _link_minimal_posix_tools(bin_dir: Path) -> None:
         if not resolved:
             raise RuntimeError(f"required POSIX tool not found on host PATH: {tool}")
         target = bin_dir / tool
-        if not target.exists():
+        if target.exists():
+            continue
+        if tool == "rm":
+            # The host's rm can be a wrapper that hands over to the next rm on the host PATH.
+            host_path = shlex.quote(os.environ.get("PATH", os.defpath))
+            _write_executable(target, f'#!/bin/sh\nPATH={host_path}\nexport PATH\nexec rm "$@"\n')
+        else:
             os.symlink(resolved, target)
 
 
@@ -109,16 +116,16 @@ sys.exit(99)
     _write_executable(bin_dir / name, stub)
 
 
-_CI_PYTEST_STEP_MARKER = "      - name: Run pytest suite (fail on skip)\n"
+_CI_PLAN_STEP_MARKER = "      - name: Plan Ubuntu test shares\n"
 
 
-def _extract_ci_pytest_step(workflow_text: str) -> str:
-    if workflow_text.count(_CI_PYTEST_STEP_MARKER) != 1:
-        raise AssertionError("expected exactly one 'Run pytest suite (fail on skip)' step in ci.yml")
-    after_step = workflow_text.split(_CI_PYTEST_STEP_MARKER, 1)[1]
+def _extract_ci_plan_step(workflow_text: str) -> str:
+    if workflow_text.count(_CI_PLAN_STEP_MARKER) != 1:
+        raise AssertionError("expected exactly one 'Plan Ubuntu test shares' step in ci.yml")
+    after_step = workflow_text.split(_CI_PLAN_STEP_MARKER, 1)[1]
     run_marker = "        run: |\n"
     if run_marker not in after_step:
-        raise AssertionError("ci.yml pytest step missing 'run: |' block")
+        raise AssertionError("ci.yml plan step missing 'run: |' block")
     lines = after_step.split(run_marker, 1)[1].splitlines()
     block: list[str] = []
     for line in lines:
@@ -128,63 +135,132 @@ def _extract_ci_pytest_step(workflow_text: str) -> str:
     return textwrap.dedent("\n".join(block)) + "\n"
 
 
-def _capture_ci_full_suite_pytest_calls(tmp_root: Path, real_python: str) -> list[list[str]]:
-    ci_run = _extract_ci_pytest_step(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+def _capture_ci_full_suite_pytest_calls(
+    tmp_root: Path,
+    real_python: str,
+    active_python: str | None = None,
+) -> list[list[str]]:
+    plan_run = _extract_ci_plan_step(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
     ci_home = tmp_root / "ci-home"
     ci_tmp = tmp_root / "ci-tmp"
-    ci_home.mkdir(exist_ok=True)
-    ci_tmp.mkdir(exist_ok=True)
+    ci_bin = tmp_root / "ci-bin"
+    ci_plan_dir = tmp_root / "ci-plan"
+    ci_results_dir = tmp_root / "ci-results"
+    for d in (ci_home, ci_tmp, ci_bin):
+        d.mkdir(exist_ok=True)
+    if ci_plan_dir.exists():
+        shutil.rmtree(ci_plan_dir)
+    if ci_results_dir.exists():
+        shutil.rmtree(ci_results_dir)
     calls_log = tmp_root / "ci-pytest-calls.jsonl"
     if calls_log.exists():
         calls_log.unlink()
+    gh_output = tmp_root / "ci-gh-output"
+    gh_output.write_text("", encoding="utf-8")
 
-    shim = textwrap.dedent("""
-        python() {
-            if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pytest" ]; then
-                "$TEST_PYTHON" -I -B - "$TEST_CI_CALLS_LOG" "$@" <<'REC'
-import json, sys
+    collector_py = active_python if active_python is not None else _active_python_executable()
+    has_pytest = "1" if importlib.util.find_spec("pytest") is not None else "0"
+    stub_py = f"""#!{real_python}
+import json
+import os
 from pathlib import Path
-log_path = Path(sys.argv[1])
-argv = sys.argv[2:]
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(argv) + "\\n")
-junit = None
-for arg in argv:
-    if arg.startswith("--junitxml="):
-        junit = arg.split("=", 1)[1]
-if junit:
-    Path(junit).write_text(
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<testsuites><testsuite tests="1">'
-        '<testcase classname="tests.test_sample" name="test_ok"/>'
-        '</testsuite></testsuites>',
-        encoding="utf-8",
-    )
-REC
-                return 0
-            fi
-            "$TEST_PYTHON" -I -B "$@"
-        }
-    """)
+import subprocess
+import sys
+
+argv = sys.argv[1:]
+if argv == ["-c", "import xdist"]:
+    sys.exit(0)
+if len(argv) >= 2 and argv[0] == "-m" and argv[1] == "pytest" and "--collect-only" in argv:
+    if os.environ.get("TEST_HAS_PYTEST") == "1":
+        proc = subprocess.run([os.environ["TEST_COLLECTOR_PYTHON"], *argv])
+        sys.exit(proc.returncode)
+    sys.path.insert(0, os.environ["TEST_REPO_ROOT"])
+    sys.path.insert(0, os.path.join(os.environ["TEST_REPO_ROOT"], "src"))
+    from tests.test_run_full_suite import _collect_node_ids_via_unittest
+    selection = [a for a in argv if a not in ("--collect-only", "-rs") and not a.startswith("--color") and a != "-p" and a != "no:cacheprovider"]
+    for nid in _collect_node_ids_via_unittest([selection]):
+        print(nid)
+    sys.exit(0)
+if len(argv) >= 2 and argv[0] == "-m" and argv[1] == "pytest":
+    with Path(os.environ["TEST_CI_CALLS_LOG"]).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(argv) + "\\n")
+    junit = next((a.split("=", 1)[1] for a in argv if a.startswith("--junitxml=")), None)
+    if junit:
+        Path(junit).write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites><testsuite tests="1">'
+            '<testcase classname="tests.test_sample" name="test_ok"/>'
+            '</testsuite></testsuites>',
+            encoding="utf-8",
+        )
+    print("1 passed in 0.01s")
+    sys.exit(0)
+if argv[-1:] == ["scripts/leak_scan.py"]:
+    sys.exit(0)
+os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *argv])
+"""
+    _write_executable(ci_bin / "python", stub_py)
+    py3_link = ci_bin / "python3"
+    if py3_link.exists() or py3_link.is_symlink():
+        py3_link.unlink()
+    py3_link.symlink_to("python")
+
+    active_py = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    plan_path = ci_plan_dir / "plan.json"
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": f"{ci_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         "HOME": str(ci_home),
         "TMPDIR": str(ci_tmp),
+        "RUNNER_TEMP": str(ci_tmp),
         "GITHUB_EVENT_NAME": "push",
-        "RUNNER_OS": "Linux",
+        "GITHUB_OUTPUT": str(gh_output),
+        "DOCS_ONLY": "false",
         "PYTHONPATH": "src",
-        "TEST_PYTHON": real_python,
+        "WORKRO_GATE_MODE": "plan",
+        "WORKRO_GATE_CHECKOUT": "1",
+        "WORKRO_GATE_PYTHON_VERSION": active_py,
+        "WORKRO_GATE_PLAN": str(plan_path),
+        "WORKRO_GATE_RUN_ID": "55",
+        "WORKRO_GATE_RUN_ATTEMPT": "1",
+        "WORKRO_GATE_STARTED_AT": "1700000000",
+        "TEST_REAL_PYTHON": real_python,
+        "TEST_COLLECTOR_PYTHON": collector_py,
+        "TEST_HAS_PYTEST": has_pytest,
+        "TEST_REPO_ROOT": str(REPO_ROOT),
         "TEST_CI_CALLS_LOG": str(calls_log),
     }
+    for var in ("VENV_PROBE_EXPECTED_PREFIX", "VENV_PROBE_LOG_PATH"):
+        if var in os.environ:
+            env[var] = os.environ[var]
+
     proc = subprocess.run(
-        ["bash", "-c", shim + "\n" + ci_run],
+        ["bash", "-c", plan_run],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        raise AssertionError(f"ci.yml full-suite step stub run failed: {proc.stdout}\n{proc.stderr}")
+        raise AssertionError(f"ci.yml full-suite plan step failed: {proc.stdout}\n{proc.stderr}")
+    outputs = dict(line.split("=", 1) for line in gh_output.read_text(encoding="utf-8").splitlines())
+    parts = json.loads(outputs["parts"])
+    for idx in parts:
+        part_env = {
+            **env,
+            "WORKRO_GATE_MODE": "part",
+            "WORKRO_GATE_PART_COUNT": outputs["part_count"],
+            "WORKRO_GATE_RESULTS": str(ci_results_dir),
+            "WORKRO_GATE_PART": str(idx),
+        }
+        part_proc = subprocess.run(
+            ["bash", "scripts/ci/merge_gate.sh"],
+            cwd=str(REPO_ROOT),
+            env=part_env,
+            capture_output=True,
+            text=True,
+        )
+        if part_proc.returncode != 0:
+            raise AssertionError(f"ci.yml part {idx} failed: {part_proc.stdout}\n{part_proc.stderr}")
     return [
         json.loads(line)
         for line in calls_log.read_text(encoding="utf-8").splitlines()
@@ -199,13 +275,13 @@ def _extract_pytest_selection_args(argv: list[str]) -> list[str]:
     i = 2
     while i < len(argv):
         arg = argv[i]
-        if arg in ("-q", "--quiet", "-v", "--verbose"):
+        if arg in ("-q", "--quiet", "-v", "--verbose", "--disable-warnings"):
             i += 1
-        elif arg in ("-n", "--dist", "--junitxml", "--durations"):
+        elif arg in ("-n", "--dist", "--junitxml", "--durations", "-p", "--color"):
             if i + 1 >= len(argv):
                 raise AssertionError(f"missing value for pytest flag {arg!r} in {argv!r}")
             i += 2
-        elif arg.startswith(("-n", "--dist=", "--junitxml=", "--durations=")):
+        elif arg.startswith(("-n", "--dist=", "--junitxml=", "--durations=", "--color=")):
             i += 1
         elif arg in ("--ignore", "--ignore-glob", "--deselect", "-k", "-m"):
             if i + 1 >= len(argv):
@@ -686,12 +762,19 @@ class RunFullSuiteTests(unittest.TestCase):
         )
         self.assertIn("-n", script_pytest_calls[0])
 
-        ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python)
+        ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python, self.active_python)
         self.assertTrue(ci_pytest_calls, "ci.yml full-suite branch produced no pytest calls")
         self.assertTrue(
             _is_separate_serial_workro_run_pass(ci_pytest_calls),
-            "ci.yml must remain unchanged (still runs test_workro_run.py separately)",
+            "ci.yml must still run test_workro_run.py without xdist on one runner",
         )
+        for call in ci_pytest_calls:
+            has_xdist = any(a == "-n" or (a.startswith("-n") and len(a) > 2) for a in call[2:])
+            if has_xdist:
+                self.assertFalse(
+                    any(a == "tests/test_workro_run.py" or a.startswith("tests/test_workro_run.py::") for a in call[2:]),
+                    f"test_workro_run.py must never run inside xdist in CI: {call}",
+                )
 
         script_ids = _collect_node_ids(script_pytest_calls, self.active_python, tmp_root=self.tmp_root)
         ci_ids = _collect_node_ids(ci_pytest_calls, self.active_python, tmp_root=self.tmp_root)
@@ -710,7 +793,7 @@ class RunFullSuiteTests(unittest.TestCase):
         self.assertTrue(workro_run_ids, "tests/test_workro_run.py node ids must be collected in the parallel run")
 
     def test_node_id_parity_negative_controls_catch_drops_substitutions_and_serial_split(self) -> None:
-        ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python)
+        ci_pytest_calls = _capture_ci_full_suite_pytest_calls(self.tmp_root, self.real_python, self.active_python)
         ci_set = set(_collect_node_ids(ci_pytest_calls, self.active_python, tmp_root=self.tmp_root))
 
         # 1) Dropping test_workro_run.py via --ignore breaks node id parity even though the rest of tests/ still runs.
@@ -798,15 +881,18 @@ class RunFullSuiteTests(unittest.TestCase):
                     print("1 test collected in 0.01s")
                     sys.exit(0)
 
-                if "--ignore=tests/test_workro_run.py" in args:
-                    print("tests/test_sample_venv.py::VenvProbe::test_main")
-                elif "tests/test_workro_run.py" in args:
-                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
-                else:
-                    print("tests/test_sample_venv.py::VenvProbe::test_main")
-                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
+                nodes = [
+                    *(f"tests/test_sample_{i}.py::VenvProbe::test_main" for i in range(3)),
+                    *(f"tests/test_workro_run.py::VenvProbe::test_serial_{i}" for i in range(2)),
+                ]
+                selected = []
+                for node in nodes:
+                    module = node.split("::")[0]
+                    if ("tests" in args or module in args or node in args) and f"--ignore={module}" not in args:
+                        selected.append(node)
+                print("\\n".join(selected))
                 print("")
-                print("2 tests collected in 0.01s")
+                print(f"{len(selected)} tests collected in 0.01s")
             """).lstrip(),
             encoding="utf-8",
         )
