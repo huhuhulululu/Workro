@@ -1745,27 +1745,27 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     "detail": "top_detail_secret_2",
                     "error_description": "err_desc_secret_3",
                 },
-                5, "unknown_submitted", "cursor_cloud_http: HTTP 400 invalid_argument", "HTTP 400 invalid_argument",
+                10, "before_submit_point", "cursor_cloud_refused: HTTP 400 invalid_argument", "HTTP 400 invalid_argument",
             ),
             (
                 "nested_punct_and_64_chars", 400,
                 {"error": {"code": code64, "message": f"msg_should_never_leak {userinfo_url}"}},
-                5, "unknown_submitted", f"cursor_cloud_http: HTTP 400 {code64}", f"HTTP 400 {code64}",
+                10, "before_submit_point", f"cursor_cloud_refused: HTTP 400 {code64}", f"HTTP 400 {code64}",
             ),
             (
                 "dotted_dashed_code", 400,
                 {"error": {"code": "err.v1_2-bad", "message": "billing usage note on source.ref"}},
-                5, "unknown_submitted", "cursor_cloud_http: HTTP 400 err.v1_2-bad", "HTTP 400 err.v1_2-bad",
+                10, "before_submit_point", "cursor_cloud_refused: HTTP 400 err.v1_2-bad", "HTTP 400 err.v1_2-bad",
             ),
             (
                 "quota_code_400", 400,
                 {"error": {"code": "insufficient_quota", "message": f"limit reached {userinfo_url}"}},
-                3, "unknown_submitted", "cursor_cloud_quota: HTTP 400 insufficient_quota", "HTTP 400 insufficient_quota",
+                10, "before_submit_point", "cursor_cloud_refused: HTTP 400 insufficient_quota", "HTTP 400 insufficient_quota",
             ),
             (
                 "auth_401_with_usage_msg", 401,
                 {"error": {"code": "unauthorized", "message": f"usage denied {userinfo_url}"}},
-                4, "unknown_submitted", "cursor_cloud_auth: HTTP 401 unauthorized", "HTTP 401 unauthorized",
+                10, "before_submit_point", "cursor_cloud_refused: HTTP 401 unauthorized", "HTTP 401 unauthorized",
             ),
             (
                 "rate_limit_429", 429,
@@ -1831,7 +1831,11 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 port = self._start_fake_cursor_http(400, payload)
                 script = self._make_real_cursor_dispatch_copy(port, synth_key=synth_key, tag=f"inv_{tag}")
                 proc = _run_direct(script, f"t-i-{idx}")
-                self.assertEqual(proc.returncode, 5, proc.stderr)
+                is_clear = isinstance(payload, dict)
+                exp_rc = 10 if is_clear else 5
+                exp_st = "before_submit_point" if is_clear else "unknown_submitted"
+                exp_rsn = "cursor_cloud_refused: HTTP 400 unknown" if is_clear else "cursor_cloud_http: HTTP 400 unknown"
+                self.assertEqual(proc.returncode, exp_rc, proc.stderr)
                 err_lines = [ln for ln in proc.stderr.splitlines() if "接口返回 HTTP " in ln]
                 self.assertEqual(err_lines, ["接口返回 HTTP 400 unknown"], proc.stderr)
                 for bad in (userinfo_url, "alice", "pa(ss)99", "git.example.com", "secret_plain_body", "usage of raw sha", "a" * 65, "bad/code", "\u0085"):
@@ -1846,14 +1850,18 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     handover={"node": f"ni-{idx}", "data_level": "normal"},
                     config_dir=self.config_dir, now=1700000100.0 + idx,
                 )
-                self.assertEqual((res.status, res.exit_code, res.reason), ("unknown_submitted", 5, "cursor_cloud_http: HTTP 400 unknown"))
-                unks = [ev for ev in ledger_i.read_events() if ev["type"] == "unknown_submitted"]
-                self.assertEqual([ev["reason"] for ev in unks], ["cursor_cloud_http: HTTP 400 unknown"])
+                self.assertEqual((res.status, res.exit_code, res.reason), (exp_st, exp_rc, exp_rsn))
+                if is_clear:
+                    recs_i = [ev for ev in ledger_i.read_events() if ev["type"] == "receipt"]
+                    self.assertEqual([ev["reason"] for ev in recs_i], [f"before_submit_point:{exp_rsn}"])
+                else:
+                    unks = [ev for ev in ledger_i.read_events() if ev["type"] == "unknown_submitted"]
+                    self.assertEqual([ev["reason"] for ev in unks], [exp_rsn])
                 raw_ledger_i = (Path(ledger_i.state_dir) / "ledger.jsonl").read_text(encoding="utf-8")
                 for bad in (userinfo_url, "alice", "pa(ss)99", "git.example.com", "secret_plain_body", "usage of raw sha", "a" * 65, "bad/code", "\u0085"):
                     self.assertNotIn(bad, raw_ledger_i)
 
-        # 3. 400 whose code is a quota code followed by a newline: exits 3 (classified from stripped code),
+        # 3. 400 whose code is a quota code followed by a newline: exits 10 (clear refusal with quota stderr line),
         #    and prints the stripped code if it matches [A-Za-z0-9_.-]{1,64}, else "unknown".
         for idx, (tag, raw_qcode, exp_out_code) in enumerate((
             ("quota_newline_valid", "insufficient_quota\n", "insufficient_quota"),
@@ -1863,7 +1871,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 port_q = self._start_fake_cursor_http(400, {"error": {"code": raw_qcode, "message": f"quota msg {userinfo_url}"}})
                 script_q = self._make_real_cursor_dispatch_copy(port_q, synth_key=synth_key, tag=tag)
                 proc_q = _run_direct(script_q, f"t-qn-{idx}")
-                self.assertEqual(proc_q.returncode, 3, proc_q.stderr)
+                self.assertEqual(proc_q.returncode, 10, proc_q.stderr)
                 self.assertIn(f"HTTP 400 {exp_out_code}）", proc_q.stderr)
                 for bad in (userinfo_url, "alice", "pa(ss)99", "git.example.com", "quota msg", "tier1"):
                     self.assertNotIn(bad, proc_q.stderr)
@@ -1877,10 +1885,10 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     handover={"node": f"nq-{idx}", "data_level": "normal"},
                     config_dir=self.config_dir, now=1700000150.0 + idx,
                 )
-                exp_q_reason = f"cursor_cloud_quota: HTTP 400 {exp_out_code}"
-                self.assertEqual((res_q.status, res_q.exit_code, res_q.reason), ("unknown_submitted", 3, exp_q_reason))
-                unks_q = [ev for ev in ledger_q.read_events() if ev["type"] == "unknown_submitted"]
-                self.assertEqual([ev["reason"] for ev in unks_q], [exp_q_reason])
+                exp_q_reason = f"cursor_cloud_refused: HTTP 400 {exp_out_code}"
+                self.assertEqual((res_q.status, res_q.exit_code, res_q.reason), ("before_submit_point", 10, exp_q_reason))
+                recs_q = [ev for ev in ledger_q.read_events() if ev["type"] == "receipt"]
+                self.assertEqual([ev["reason"] for ev in recs_q], [f"before_submit_point:{exp_q_reason}"])
 
         # 4. Raised URLError whose reason contains a URL with userinfo: exit 9 with fixed diagnostic only;
         #    neither script stderr nor stored ledger reason contains any part of the exception or URL/userinfo.
@@ -2014,8 +2022,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 rework_argv = calls[1]["argv"]
                 self.assertEqual(rework_argv[rework_argv.index("--task") + 1], "impl-1-attempt-2")
-                self.assertEqual(rework_argv[rework_argv.index("--base") + 1], parent)
-                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], "workro/impl-1")
+                self.assertEqual(rework_argv[rework_argv.index("--base") + 1], "workro/impl-1")
+                self.assertNotEqual(rework_argv[rework_argv.index("--base") + 1], parent)
 
                 # Git never ran in the registered repo or process cwd, and scratch bare repo was cleaned up.
                 self.assertGreaterEqual(len(observed_git_cwds), 4)
@@ -2280,7 +2288,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((res.status, res.submitted, res.branch), ("submitted", True, f"workro/{expected_task}"), res)
                 last_argv = _parse_call_log(self.fake_log)[-1]["argv"]
                 self.assertEqual(last_argv[last_argv.index("--task") + 1], expected_task)
-                self.assertEqual(last_argv[last_argv.index("--base") + 1], tip_max)
+                self.assertEqual(last_argv[last_argv.index("--base") + 1], f"workro/{max_rework_tid}")
 
         # Attempt 1 with a 48-char task_id still fits and succeeds (attempt 1 unchanged).
         ledger_att1 = Ledger(str(self.root / "state_cap_att1_48"))
@@ -2540,8 +2548,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(res_rw_ok.rules_digest, rule_bundle.rules_digest(self.repo_dir))
         self.assertNotEqual(res_rw_ok.rules_digest, main_new_digest)
         rw_ok_argv = _parse_call_log(self.fake_log)[-1]["argv"]
-        self.assertEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], tip1)
-        self.assertNotEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], "workro/impl-1")
+        self.assertEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], "workro/impl-1")
+        self.assertNotEqual(rw_ok_argv[rw_ok_argv.index("--base") + 1], tip1)
 
         # 6. Mutable ref race: if remote main advances between rules verification and launch, refuse with zero launches.
         self.tearDown()

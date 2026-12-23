@@ -19,6 +19,8 @@
 #   7  返回缺代理 id（或 id 字符集不合格，或任一成功字段含本机密钥原文 / 其 Basic 编码）
 #   8  限流（HTTP 429，稍后重试）
 #   9  网络错误（连接失败、中断、状态行异常等一切 HTTP 层异常）
+#   10 供应方明确拒绝，未启动代理（HTTP 400-499 非 408/409/425/429，完整 JSON 对象且不含代理 id；
+#      stderr 保留原有分类行：额度 / 认证 / 其他、HTTP 状态码与错误码）
 #   64 用法或参数校验错（模型不在允许名单、值含空白或控制字符、任务书为空 / 过大 / 含控制字符或行分隔符 /
 #      方向控制符、缺真实样本声明或声明不合法、共用结尾文件缺失或为空或不是 UTF-8、--no-tail 未给足理由）
 #   65 任务书、--purpose 或 --no-tail-reason 命中密钥形态，或含本机密钥原文 / 其 Basic 编码（dry-run 同样检查）
@@ -569,6 +571,29 @@ def send():
         fail(65, "请求体含本机密钥，已拒绝")
 
     ERR_CODE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
+    AGENT_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])bc-")
+    BRACKET_CODE_RE = re.compile(r"\A\[([^\[\]]+)\](?:\s+.*|\Z)", re.DOTALL)
+
+    def reject_const(_):
+        raise ValueError("non_json")
+
+    def has_agent_id(obj):
+        pending = [obj]
+        while pending:
+            cur = pending.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    if k in ("id", "agentId") and v is not None and v != "":
+                        return True
+                    if isinstance(k, str) and AGENT_PREFIX_RE.search(k):
+                        return True
+                    pending.append(v)
+            elif isinstance(cur, list):
+                pending.extend(cur)
+            elif isinstance(cur, str):
+                if AGENT_PREFIX_RE.search(cur):
+                    return True
+        return False
 
     def extract_code(eb):
         def text(v):
@@ -586,8 +611,11 @@ def send():
                 raw_code = text(err.get("code")) or text(j.get("code"))
                 if not raw_code and isinstance(ev, str) and ev.strip().lower() != "error":
                     raw_code = ev.strip()
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
+        bm = BRACKET_CODE_RE.match(raw_code)
+        if bm is not None:
+            raw_code = bm.group(1)
         out_code = raw_code if (ERR_CODE_RE.fullmatch(raw_code) and not echoes_secret(raw_code, key, b64)) else "unknown"
         return is_json, raw_code, out_code
 
@@ -604,20 +632,47 @@ def send():
         with opener.open(req, timeout=120) as resp:
             data = resp.read(1 << 20)
     except urllib.error.HTTPError as e:
+        raw_eb = b""
+        body_complete = False
         try:
-            eb = e.read(65536).decode("utf-8", "replace")
+            cl_vals = e.headers.get_all("Content-Length") if e.headers else None
+            expected_len = None
+            cl_ok = True
+            if cl_vals:
+                if len(cl_vals) == 1 and re.fullmatch(r"[0-9]+", cl_vals[0].strip()):
+                    expected_len = int(cl_vals[0].strip())
+                else:
+                    cl_ok = False
+            if cl_ok and (expected_len is None or expected_len <= 65536):
+                raw_eb = e.read(65537)
+                if len(raw_eb) <= 65536 and (expected_len is None or len(raw_eb) == expected_len):
+                    body_complete = True
+            else:
+                raw_eb = e.read(65536)
         except Exception:
-            eb = ""
+            raw_eb = b""
+            body_complete = False
+        eb = raw_eb.decode("utf-8", "replace")
         is_json, raw_code, err_code = extract_code(eb)
         code_low = raw_code.lower()
+        clear_refusal = False
+        if body_complete and 400 <= e.code <= 499 and e.code not in (408, 409, 425, 429):
+            try:
+                parsed = json.loads(raw_eb.decode("utf-8"), parse_constant=reject_const)
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict) and not has_agent_id(parsed):
+                clear_refusal = True
         # 先按状态：401/403 认证、429 限流；额度关键字只看 HTTP 状态与去首尾空白后的错误码，不输出任何服务端消息正文（402 本身即计费）
         if e.code in (401, 403):
-            fail(4, "认证失败（HTTP %d %s）" % (e.code, err_code))
-        if e.code == 429:
-            fail(8, "被限流（HTTP 429 %s），稍后重试" % err_code)
-        if e.code == 402 or (is_json and 400 <= e.code < 500 and any(w in code_low for w in QUOTA_WORDS)):
-            fail(3, "额度或计费类拒绝（HTTP %d %s）：不要去开按量计费，换模型或改用 Claude 云端" % (e.code, err_code))
-        fail(5, "接口返回 HTTP %d %s" % (e.code, err_code))
+            rc_err, msg_err = 4, "认证失败（HTTP %d %s）" % (e.code, err_code)
+        elif e.code == 429:
+            rc_err, msg_err = 8, "被限流（HTTP 429 %s），稍后重试" % err_code
+        elif e.code == 402 or (is_json and 400 <= e.code < 500 and any(w in code_low for w in QUOTA_WORDS)):
+            rc_err, msg_err = 3, "额度或计费类拒绝（HTTP %d %s）：不要去开按量计费，换模型或改用 Claude 云端" % (e.code, err_code)
+        else:
+            rc_err, msg_err = 5, "接口返回 HTTP %d %s" % (e.code, err_code)
+        fail(10 if clear_refusal else rc_err, msg_err)
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
         fail(9, "网络错误")
     try:
@@ -768,7 +823,7 @@ CHILD=$!
 wait "${CHILD}"
 rc=$?
 CHILD=""
-[ "${rc}" = 0 ] || { case "${rc}" in 2|3|4|5|6|7|8|9|65) exit "${rc}" ;; *) exit 2 ;; esac; }
+[ "${rc}" = 0 ] || { case "${rc}" in 2|3|4|5|6|7|8|9|10|65) exit "${rc}" ;; *) exit 2 ;; esac; }
 { read -r AID; read -r AURL; } < "${TMP}/result"
 
 # ---- 7 经现有登记器登记（带锁、整文件重写；登记簿位置由本脚本常量指定；失败只告警）----

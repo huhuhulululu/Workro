@@ -803,7 +803,7 @@ def _writer_binding_mismatched(events, writer_node_id, bound_family):
     if st is None or st["unknown_submitted"] or st["completed_family"] != bound_family: return True
     c_att, c_fence = st["completed_attempt"], st["completed_fence"]
     for ev in events:
-        if ev.get("node") != writer_node_id or ev.get("type") not in ("submit", "receipt", "accept"): continue
+        if ev.get("node") != writer_node_id or ev.get("type") not in ("submit", "receipt", "accept") or workro_dispatch.is_before_submit_receipt(ev): continue
         if c_att is not None and ev.get("attempt") is not None and ev.get("attempt") != c_att: continue
         if c_fence is not None and ev.get("fence") is not None and ev.get("fence") != c_fence: continue
         if ev.get("family") and ev.get("family") != bound_family: return True
