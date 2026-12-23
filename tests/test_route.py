@@ -428,18 +428,24 @@ class RouteBoundaryTest(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 from tests.test_replay import fixture
                 x = fixture("R1")
-                x["snapshot"]["accounts"][0][field] = value
+                chosen = route(x["node"], x["config"], x["snapshot"], x["now"])["account"]
+                self.assertEqual(chosen, "acct-a5")
+                next(row for row in x["snapshot"]["accounts"] if row["account"] == chosen)[field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["account"], "acct-a4", result)
+                if field == "paid":
+                    self.assertIn({"cand": "codex-local/gpt-5.4/acct-a5", "reason": "invalid_account"}, result["excluded"])
 
     def test_snapshot_non_dict_row_and_account_length_cap(self):
         from tests.test_replay import fixture
         x = fixture("R1")
         x["snapshot"]["accounts"].append(None)
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
         x = fixture("R1")
-        x["snapshot"]["accounts"][0]["account"] = "a" * 65
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        lane = next(row for row in x["config"]["lanes"]["lanes"] if row["id"] == "codex-local")
+        lane["key"] = "direct"
+        next(row for row in x["snapshot"]["accounts"] if row["account"] == "acct-a5")["account"] = "a" * 65
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a4")
 
     def test_account_rows_reject_non_strict_lane_and_account_tokens(self):
         for field, value in (("lane", None), ("lane", 1), ("lane", ""),
@@ -450,9 +456,72 @@ class RouteBoundaryTest(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 from tests.test_replay import fixture
                 x = fixture("R1")
-                x["snapshot"]["accounts"][0][field] = value
+                lane = next(row for row in x["config"]["lanes"]["lanes"] if row["id"] == "codex-local")
+                lane["key"] = "direct"
+                next(row for row in x["snapshot"]["accounts"] if row["account"] == "acct-a5")[field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["account"], "acct-a4", result)
+
+    def test_subscription_with_usable_quota_keeps_its_route(self):
+        from tests.test_replay import fixture
+
+        for case in ("extra_window", "null_window", "empty_window", "extra_field", "family_outside_group"):
+            with self.subTest(case=case):
+                x = fixture("R1")
+                sub = next(row for row in x["snapshot"]["accounts"] if row["account"] == "acct-a5")
+                if case == "extra_window":
+                    sub["windows"]["balance"] = 60
+                elif case == "null_window":
+                    sub["windows"]["balance"] = None
+                elif case == "empty_window":
+                    sub["windows"]["balance"] = ""
+                elif case == "extra_field":
+                    sub["note"] = "measured"
+                else:
+                    x["config"]["routing"]["groups"][sub["group"]] = ["xai"]
+                result = route(x["node"], x["config"], x["snapshot"], x["now"])
+                self.assertEqual((result["account"], result["paid"]), ("acct-a5", False), result)
+
+    def test_paid_fallback_refuses_extra_row_with_non_boolean_paid_flag(self):
+        from tests._helpers_route import ROUTE_NOW, make_node
+        from tests.test_readings_one_bad_account import paid_env, third_sub
+
+        sibling = third_sub(paid=True, windows=None)
+        config, snapshot = paid_env(sibling)
+        self.assertEqual(route(make_node(), config, snapshot, ROUTE_NOW)["account"], "acct-p1")
+        sibling["paid"] = 1
+        result = route(make_node(), config, snapshot, ROUTE_NOW)
+        self.assertIsNone(result["placement"], result)
+        self.assertIn({"cand": "lane-paid/model-m1/acct-p1", "reason": "subscription_not_exhausted"}, result["excluded"])
+
+    def test_default_paid_windows_do_not_count_balance_as_capacity(self):
+        from tests._helpers_route import ROUTE_NOW, make_node
+        from tests.test_readings_one_bad_account import paid_env
+
+        config, snapshot = paid_env()
+        del config["routing"]["account_windows"]
+        config["readings_map"]["lanes"]["lane-paid"] = {"required_windows": ["balance"]}
+        result = route(make_node(), config, snapshot, ROUTE_NOW)
+        self.assertIsNone(result["placement"], result)
+        self.assertIn({"cand": "lane-paid/model-m1/acct-p1", "reason": "capacity_unknown"}, result["excluded"])
+
+    def test_may_choose_paid_requires_the_lane_balance_among_optional_windows(self):
+        from tests.test_readings_one_bad_account import paid_env
+        from workro.route import may_choose_paid, parse_accounts, parse_paid_register, parse_windows_spec
+
+        config, snapshot = paid_env()
+        routing = config["routing"]
+        routing["account_windows"]["paid"] = {"required": [], "optional": ["7d", "balance"]}
+        rmap = config["readings_map"]
+        rmap["lanes"]["lane-paid"] = {"required_windows": ["balance"]}
+        for windows, expected in (({"7d": 60, "balance": 25}, True), ({"7d": 60}, False)):
+            with self.subTest(windows=windows):
+                snapshot["accounts"][2]["windows"] = windows
+                parsed = parse_accounts(snapshot["accounts"], routing, config["lanes"], readings_map=rmap)
+                paid = next(row for row in parsed if row.paid)
+                self.assertEqual(may_choose_paid(paid, parsed, tuple(routing["group_members"][paid.group]),
+                                                 parse_paid_register(routing), parse_windows_spec(routing),
+                                                 routing["groups"], readings_map=rmap), expected)
 
 
     def test_single_candidate_and_fallback(self):
@@ -863,10 +932,6 @@ class RouteBoundaryTest(unittest.TestCase):
             chosen = route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
             if expect_paid:
                 self.assertEqual(chosen["account"], "acct-paid", f"case failed: {label}")
-            elif label == "one subscription unknown with group field removed":
-                # The row is not a reading, so route stops before the paid predicate.
-                self.assertNotEqual(chosen.get("account"), "acct-paid", f"case failed: {label}")
-                self.assertEqual(chosen.get("reason"), "readings_invalid", f"case failed: {label}")
             else:
                 self._assert_paid_account_refused(sample, f"case failed: {label}")
 
@@ -4252,11 +4317,11 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         ))
 
     def test_sort_key_order_unknown_quota_and_no_40pct_floor(self):
-        # 1. weekly_remaining < 20% or unknown dominates paid, tier_excess, inflight/cap, -remaining_pct, lane_id.
+        # 1. weekly_remaining < 20% (or, without a 7d window, the lane's required window < 20%) dominates paid, tier_excess, inflight/cap, -remaining_pct, lane_id.
         config, snapshot = self._base_env(
             accounts=[
                 account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 95, "7d": 19}, cooldown_until=None, reset_at=None),
-                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 95}, cooldown_until=None, reset_at=None),
+                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 19}, cooldown_until=None, reset_at=None),
                 account_row("acct-agy", lane="agy", family="google", group="google", windows={"5h": 25, "7d": 20}, cooldown_until=None, reset_at=None),
             ],
             readings_map_lanes={
@@ -4266,13 +4331,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             },
             lane_caps={"grok-local": 4, "codex-local": 4, "agy-local": 4},
         )
-        # agy has weekly=20 (>=20, healthy), tier_excess=2, inflight=3/4, 5h=25 -> beats grok (7d=19) and codex (7d unknown).
+        # agy has weekly=20 (>=20, healthy), tier_excess=2, inflight=3/4, 5h=25 -> beats grok (7d=19) and codex (no 7d, its lane's 5h=19).
         res1 = route(self._impl_node(), config, snapshot, self.NOW, inflight_by_lane={"agy-local": 3})
         self.assertEqual(res1["lane_id"], "agy-local")
 
-        # 2. Unknown quota sorted LAST inside its band (weekly < 20% or unknown):
-        # Both grok-a (7d=15), grok-b (7d=5), and codex-unk (7d unknown, 5h=95) are free, same tier S, idle ->
-        # order must be grok-a (15%) < grok-b (5%) < codex-unk (unknown, even with 5h=95!).
+        # 2. An account without a 7d window is ranked by its lane's required window (here 5h):
+        # at 95 it is healthy and beats a known 7d=5; at 4 it is low and sorts after it.
         unk_ratings = [
             {"id": "r-g1", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
             {"id": "r-c1", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 0, "tier": "S"},
@@ -4293,10 +4357,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             },
         )
         cfg_unk["routing"]["model_tiers"] = {"gpt-5.4": "S"}
-        # Even though lane-a-unk has alphabetically smaller lane_id and 5h=95%, known 7d=5% MUST beat unknown weekly!
+        res_unk = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
+        self.assertEqual((res_unk["lane_id"], res_unk["account"]), ("lane-a-unk", "acct-unk-95"))
+        snap_unk["accounts"][1]["windows"] = {"5h": 4}
         res_unk = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
         self.assertEqual((res_unk["lane_id"], res_unk["account"]), ("lane-z-low", "acct-low-5"))
-        # Once known-low is exhausted, unknown-weekly lane is still eligible and picked.
+        # Once known-low is exhausted, the low lane without a 7d window is still eligible and picked.
         snap_unk["accounts"][0]["state"] = "exhausted"
         snap_unk["accounts"][0]["windows"] = {"5h": 0, "7d": 0}
         res_unk2 = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
@@ -4548,7 +4614,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_ok["excluded"])
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
+            tmp = Path(os.path.realpath(tmpdir))
             missing = tmp / "missing.json"
             bad_json = tmp / "corrupt.json"
             bad_json.write_text("{not valid json", encoding="utf-8")

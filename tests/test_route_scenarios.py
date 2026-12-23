@@ -838,7 +838,7 @@ class PaidLaneBalanceScenarios(unittest.TestCase):
         ok_zero = route(node, cfg_zero, snap_zero, NOW)
         self.assertEqual((ok_zero["lane_id"], ok_zero["account"]), ("lane-paid", "acct-paid1"))
 
-        # Invalid sibling balance fails parse_accounts and refuses paid selection with subscription_not_exhausted.
+        # An invalid sibling balance closes only the sibling; its own account is never chosen.
         for label, bad_bal in (
             ("nan", float("nan")),
             ("pos_inf", float("inf")),
@@ -855,10 +855,14 @@ class PaidLaneBalanceScenarios(unittest.TestCase):
                 snap_bad["accounts"].append(
                     _make_account("acct-paid2", lane="lane-paid", family=FAM_A, group="grp-a", paid=True, state="exhausted", windows={"balance": bad_bal})
                 )
+                chosen = route(node, cfg_bad, snap_bad, NOW)
+                self.assertEqual((chosen["lane_id"], chosen["account"]), ("lane-paid", "acct-paid1"))
+                snap_bad["accounts"][-1]["state"] = "enough"
+                snap_bad["accounts"][1].update(state="exhausted", windows={"balance": 0})
                 refused = route(node, cfg_bad, snap_bad, NOW)
                 self.assertEqual(refused["reason"], "no_legal_candidate")
                 self.assertIn(
-                    {"cand": "lane-paid/model-m1/acct-paid1", "reason": "subscription_not_exhausted"},
+                    {"cand": "lane-paid/model-m1/acct-paid2", "reason": "capacity_unknown"},
                     refused["excluded"],
                 )
 

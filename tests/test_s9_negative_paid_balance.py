@@ -310,13 +310,13 @@ class NegativePaidBalanceAcceptanceTests(unittest.TestCase):
         self.assertEqual(by_acct["acct-untimed-neg"]["windows"], {})
         self.assertEqual(by_acct["acct-untimed-neg"].get("capacity_unavailable"), "unknown")
 
-        # Fresh negative paid row alongside a stale row in the same snapshot fails snapshot freshness -> unknown.
+        # A stale row in the same snapshot is unknown by itself; the fresh negative row stays exhausted.
         by_acct, _accounts, _gen, fresh = _extract_accounts([
             _balance_row("openai", "acct-fresh-neg", -4.0, read_at=FRESH_TS, held=True),
             _balance_row("anthropic", "acct-stale-pos", 10.0, read_at=STALE_601S_TS),
         ])
-        self.assertFalse(fresh)
-        self.assertEqual(by_acct["acct-fresh-neg"]["state"], "unknown")
+        self.assertTrue(fresh)
+        self.assertEqual(by_acct["acct-fresh-neg"]["state"], "exhausted")
         self.assertEqual(by_acct["acct-stale-pos"]["state"], "unknown")
 
     def test_3_zero_and_positive_balances_unchanged(self):
