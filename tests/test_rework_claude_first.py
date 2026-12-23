@@ -32,6 +32,7 @@ class ClaudeFirstRunTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
 
     def configure(self, writer="google", decisions=("block", "approve")):
         """Round one goes to ``writer``; codex and a Claude that has written nothing stand by."""
+        self.sleep_log = family.prior_rework.use_virtual_clock(self.driver)
         self.install_route_logger()
         self.configure_family(writer="google", codex=True, decisions=decisions)
         routing, lanes = (family.read_json(self.cfg_dir / name) for name in ("routing.json", "lanes.json"))
@@ -51,9 +52,9 @@ class ClaudeFirstRunTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         family.write_json(self.cfg_dir / "routing.json", routing)
         family.write_json(self.cfg_dir / "lanes.json", lanes)
 
-    def rework(self, pin=None):
+    def rework(self, pin=None, *args):
         # A small task admits every family's catalog tier.
-        return self._run_rework(pin, "--est-lines", "42")
+        return self._run_rework(pin, "--est-lines", "42", *args)
 
     def assert_claude_follows(self, writer):
         self.configure(writer)
@@ -80,6 +81,8 @@ class ClaudeFirstRunTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.route_args(), [flags, [*flags, *CLAUDE], [*flags, *CODEX]])
         self.assertEqual(self.submits(), [(1, "google"), (2, "openai")])
+        if self.sleep_log.exists():
+            self.assertNotIn(0.25, [json.loads(line)["step"] for line in self.sleep_log.read_text().splitlines()])
         excluded = json.loads(self.route_calls("r-impl")[1]["body"])["excluded"]
         self.assertIn(reason, [row["reason"] for row in excluded if row["cand"].startswith(f"{LANE}/{family.CLAUDE}")])
 
@@ -139,7 +142,7 @@ os.execv({str(logged)!r}, [{str(logged)!r}, *sys.argv[1:]])
         self.assertEqual(self.submits(), [(1, "google")])
         recorded, asked = self._writer_events("route"), self.route_args()
         self.assertEqual(asked[-1][-len(CLAUDE):], CLAUDE)
-        resumed = self.rework(pin)
+        resumed = self.rework(pin, "--retry-failed")
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual((self.route_args(), self._writer_events("route")), (asked, recorded))
         self.assertEqual(self.submits(), [(1, "google"), (2, "anthropic")])
@@ -151,6 +154,34 @@ os.execv({str(logged)!r}, [{str(logged)!r}, *sys.argv[1:]])
     def test_d_resume_with_the_same_pin_keeps_the_recorded_route(self):
         self.configure()
         self.assert_resume_keeps_route(self.pin_shared_placement())
+
+    def test_g_changing_the_pin_after_a_ledger_error_keeps_the_stop(self):
+        self.configure()
+        pin = self.pin_shared_placement()
+        cli = self.driver.with_name("workro")
+        logged = cli.with_name("workro-logged")
+        cli.rename(logged)
+        _write_exec(cli, f'''#!{sys.executable}
+import os, sys
+if sys.argv[3:5] == ["route", "r-impl"] and {family.EXCLUDE!r} in sys.argv:
+    print('{{"error": "corrupt JSONL at line 1"}}')
+    raise SystemExit(1)
+os.execv({str(logged)!r}, [{str(logged)!r}, *sys.argv[1:]])
+''')
+        stopped = self.rework()
+        self.assertEqual(stopped.returncode, 20, stopped.stderr)
+        self.assertIn("corrupt JSONL", stopped.stderr)
+        state = family.read_json(self.state_dir / "runs" / "r" / "review-state.json")
+        self.assertNotIn("stronger_writer_placement", state)
+        self.assertIn("started", state)
+
+        logged.replace(cli)
+        asked = self.route_args()
+        resumed = self.rework(pin, "--retry-failed")
+        self.assertEqual(resumed.returncode, 20, resumed.stderr)
+        self.assertEqual(self.route_args(), asked)
+        self.assertEqual(self.submits(), [(1, "google")])
+        self.assertNotIn("implement_placement_changed", [row.get("reason") for row in self._writer_events("route")])
 
 
 class WriterTurnTests(unittest.TestCase):
@@ -248,6 +279,16 @@ class WriterTurnTests(unittest.TestCase):
                              lambda flags, pauses: "openai" if pauses == 2 and flags == CODEX else self.FULL)
         self.assertEqual(result, ("openai", [*turn, *turn, CODEX], 2))
 
+    def test_f_claude_is_asked_first_again_when_the_turn_restarts(self):
+        turn = [CLAUDE, CODEX, excluding("google")]
+
+        def answer(flags, pauses):
+            if flags == CLAUDE:
+                return "anthropic" if pauses else self.NONE
+            return "openai" if pauses else self.FULL
+
+        self.assertEqual(self.decide(self.rounds("google"), answer), ("anthropic", [*turn, CLAUDE], 1))
+
     def test_f_one_choice_that_can_clear_is_enough_to_pause(self):
         def answer(flags, pauses):
             return self.NONE if flags != CODEX else "openai" if pauses else self.FULL
@@ -286,8 +327,9 @@ class WriterTurnTests(unittest.TestCase):
         for reply in ({"reason": "already_submitted", "excluded": []}, {"error": "corrupt JSONL at line 1"}):
             for writer, first in (("google", CLAUDE), ("anthropic", CODEX)):
                 with self.subTest(reply=reply, writer=writer):
-                    with self.assertRaisesRegex(accept_policy.ReviewNeedsHuman, next(iter(reply.values()))):
+                    with self.assertRaisesRegex(accept_policy.ReviewNeedsHuman, next(iter(reply.values()))) as raised:
                         self.decide(self.rounds(writer), lambda *_: reply)
+                    self.assertIs(type(raised.exception), accept_policy.ReviewNeedsHuman)
                     self.assertEqual((self.asked, self.pauses), ([first], []))
 
 

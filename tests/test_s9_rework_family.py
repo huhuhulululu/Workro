@@ -232,12 +232,12 @@ raise SystemExit(process.returncode)
                     refusals = json.loads(self.route_calls("r-impl")[-1]["body"])["excluded"]
                     self.assertIn({"cand": f"grok-writer/{GROK}", "reason": "below_min_tier"}, refusals)
 
-    def test_w3_openai_writer_goes_straight_to_peer(self):
+    def test_w3_openai_writer_tries_claude_then_another_peer(self):
         self.configure_family(writer="openai")
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn(["--codex-rewrite"], self.route_args())
-        self.assertEqual(self.route_args(), [[], [EXCLUDE, "openai"]])
+        self.assertEqual(self.route_args(), [[], peer.CLAUDE_ONLY, [EXCLUDE, "openai"]])
         self.assertEqual(self.writers(), [(1, "openai", "codex"), (2, "google", "agy")])
 
     def test_w4_no_other_family_stops_before_round_two(self):
@@ -270,10 +270,12 @@ raise SystemExit(process.returncode)
         self.configure_family(codex=True, decisions=("block", "block", "approve"))
         # Synthetic: both choices of the first round-3 turn see both non-openai writer lanes capped.
         write_json(self.peer_caps, {"remaining": 2, "lanes": ["rejected-writer", "fixture-writer", "local-google"]})
+        sleep_log = prior_rework.use_virtual_clock(self.driver)
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         preferred = [EXCLUDE, "anthropic", EXCLUDE, "openai"]
         self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], preferred, [EXCLUDE, "openai"], preferred])
+        self.assertEqual([json.loads(line)["step"] for line in sleep_log.read_text().splitlines()].count(0.25), 1)
         capped = [json.loads(call["body"]) for call in self.route_calls("r-impl")[2:4]]
         for doc in capped:
             self.assertEqual(doc["reason"], "no_legal_candidate")

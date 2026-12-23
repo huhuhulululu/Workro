@@ -14,11 +14,13 @@ from tests.cli_harness import CliFlowMixin
 from tests import test_s9_rework_writer_fallback as prior_rework
 from tests.test_workro_run import _WorkroRunRealEndToEndBase, _write_exec
 from workro import cli, ledger, readings, route
+from workro.types import VALID_FAMILIES
 
 CLAUDE = "claude-fable-5-2"
 GEMINI = "gemini-4-neon"
 REJECTED = {"family": "anthropic", "model": CLAUDE, "effort": "xhigh"}
 PEER = {"family": "google", "model": GEMINI, "effort": "high"}
+CLAUDE_ONLY = [flag for name in sorted(VALID_FAMILIES - {"anthropic"}) for flag in ("--exclude-writer-family", name)]
 
 
 def read_json(path):
@@ -239,6 +241,7 @@ raise SystemExit(process.returncode)
     def test_p4_waits_for_capacity_on_shared_lane(self):
         self.configure_peer(same_lane=True)
         self.install_cli_logger(cap_once=True)
+        prior_rework.use_virtual_clock(self.driver)
         proc = self._run_rework(self.WRITER)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         calls = [call for call in self.route_calls("r-impl") if "--exclude-writer-family" in call["args"]]
@@ -257,14 +260,14 @@ raise SystemExit(process.returncode)
         self.assertIn("no peer writer available: no_legal_candidate", proc.stderr)
         self.assertEqual([row["attempt"] for row in self._writer_events("submit")], [1])
 
-    def test_p6_routable_codex_keeps_existing_rewrite(self):
+    def test_p6_routable_codex_follows_unavailable_claude(self):
         self._configure_rework(blocks=1)
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         routes = self._writer_events("route")
         self.assertEqual([(row["attempt"], row["agent"], row["family"]) for row in routes],
                          [(1, "agy", "google"), (2, "codex", "openai")])
-        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], ["--codex-rewrite"]])
+        self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], CLAUDE_ONLY, ["--codex-rewrite"]])
         self.assertFalse(any(row.get("step") == "peer" for row in routes))
 
     def test_p7_blind_review_seats_exclude_peer_writer_family(self):

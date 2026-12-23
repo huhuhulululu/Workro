@@ -12,6 +12,16 @@ from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEnd
 from workro import ledger
 
 
+def use_virtual_clock(driver):
+    """Run the fixture driver with the shared virtual clock and return its sleep log."""
+    original = driver.with_suffix(".py")
+    driver.rename(original)
+    sleep_log = driver.with_name("sleeps.jsonl")
+    _write_exec(driver, f"#!{sys.executable}\nimport sys\nsys.argv[1:1] = {[str(original), str(sleep_log)]!r}\n"
+                + _VIRTUAL_CLOCK_WRAPPER)
+    return sleep_log
+
+
 class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     WRITER = "lane:fixture-writer"
     REWRITE = "lane:fixture-rewrite"

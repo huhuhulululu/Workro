@@ -112,16 +112,14 @@ def check_route_failure(cmd, config_dir, doc, detail):
     if not peer and _CODEX_REWRITE not in cmd:
         return
     reason = doc.get("reason")
-    no_legal_writer = isinstance(reason, str) and reason in _NO_LEGAL_WRITER
+    if not isinstance(reason, str) or reason not in _NO_LEGAL_WRITER:
+        raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
     if peer:
         error = _PeerRouteRefused(f"no peer writer available: {detail}")
-    elif no_legal_writer:
+    else:
         placement = cmd[cmd.index("--placement") + 1] if "--placement" in cmd else None
         error = _unavailable(placement, config_dir, detail)
-    else:
-        raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
-    if no_legal_writer:
-        error.refusal = doc
+    error.refusal = doc
     raise error
 
 
@@ -197,17 +195,18 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
 
     if not rewrite:
         return decision if decision.get("placement") else request()
-    if not decision.get("placement") and placement is not None and capacity_wait not in _RESUMED_DRIVES:
-        # The driver drops the recorded route whenever a pin is given.
+    if capacity_wait not in _RESUMED_DRIVES:
+        # A pin or --retry-failed can hide an undispatched route on entry to the drive.
         _RESUMED_DRIVES.add(capacity_wait)
-        decision = _recorded_route(events, node, placement, config_dir)
+        if not decision.get("placement"):
+            decision = _recorded_route(events, node, placement, config_dir)
     recorded = bool(decision.get("placement"))
     if recorded and decision.get("step") == "peer":
         return decision
     rejected = _last_rejected_writer(events, node)
     # A choice is the list of families it excludes; None is the codex rewrite.
     choices, stronger = [], None
-    if not recorded and rejected is not None and _claude_can_write(events, node, config_dir):
+    if not recorded and rejected is not None and not _claude_has_written(events, node):
         choices.append(sorted(VALID_FAMILIES - {_CLAUDE_FAMILY}))
     # A codex rewrite would route a rejected openai family again.
     if rejected is None or rejected["family"] != "openai":
@@ -237,6 +236,8 @@ def _recorded_route(events, node, placement, config_dir):
             or any(event.get("type") in ("release", "reject") for event in tail)
             or any(event.get("type") in ("submit", "receipt", "unknown_submitted") for event in tail[index + 1:])):
         return {}
+    if placement is None:
+        return recorded
     try:
         lanes = policy.read_config_object(Path(config_dir, "lanes.json"))
     except policy.ConfigFileError:
@@ -248,18 +249,9 @@ def _writer_family(submit):
     return accept_policy.normalize_family(submit.get("family")) or infer_family_from_model(submit.get("model"))
 
 
-def _claude_can_write(events, node, config_dir):
-    """True when no submitted round of this node is Claude's and the routing config rates a Claude writer."""
-    if any(event.get("node") == node and event.get("type") == "submit"
-           and _writer_family(event) == _CLAUDE_FAMILY for event in events):
-        return False
-    try:
-        ratings = policy.read_config_object(Path(config_dir, "routing.json")).get("ratings")
-    except policy.ConfigFileError:
-        return True
-    return not isinstance(ratings, list) or any(
-        isinstance(rating, dict) and rating.get("task_type") == "implement"
-        and accept_policy.normalize_family(rating.get("family")) == _CLAUDE_FAMILY for rating in ratings)
+def _claude_has_written(events, node):
+    return any(event.get("node") == node and event.get("type") == "submit"
+               and _writer_family(event) == _CLAUDE_FAMILY for event in events)
 
 
 def _review_round(events, node):
@@ -305,18 +297,15 @@ def _ask_in_turn(choices, stronger, cmd, events, node, placement, env, config_di
                 doc = run_json(choice_cmd(families), env, config_dir, step, status_cmd, capacity_wait=0)
                 decision = doc.get("decision") or {}
                 if families is None:
-                    if not _is_codex(decision):
-                        raise _unavailable(placement, config_dir)
+                    if not decision.get("placement") or not _is_codex(decision):
+                        raise ReviewNeedsHuman("no stronger writer available: invalid codex route")
                 elif not decision.get("placement") or decision.get("family") not in VALID_FAMILIES - set(families):
-                    raise _PeerRouteRefused("no peer writer available: invalid peer route")
+                    raise ReviewNeedsHuman("no peer writer available: invalid peer route")
                 return subprocess.CompletedProcess(turn_cmd, 0, json.dumps(doc), "")
             except StrongerWriterUnavailable as error:
-                stronger, refusal = error, error.refusal or {"reason": "no_legal_candidate"}
+                stronger, refusal = error, error.refusal
             except _PeerRouteRefused as error:
                 peer, excluded, refusal = error, families, error.refusal
-                if refusal is None:
-                    # This answer is not about the choice of a writer, so no other choice is asked.
-                    raise
             refusals.append(refusal)
         # run_json pauses and starts the next turn only for a refusal that can clear.
         shown = next((doc for doc in refusals if doc.get("reason") == "no_legal_candidate"
