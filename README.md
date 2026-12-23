@@ -18,7 +18,17 @@
 
 Workro 是仅用 Python 3.9+ 标准库实现的确定性任务路由、派单、验收与开 PR 引擎。它根据本机运维配置目录（`WORKRO_CONFIG_DIR`，不入库）中的策略与实时读数，为任务选择本机或非本机执行通道，按账本顺序完成派工、异家族审查与机器复跑验收，最后推送分支并创建 PR。
 
-单条任务端到端入口为 `bin/workro-run`（自动串联 `intake-handover -> plan -> next -> route -> dispatch -> collect/report -> review -> accept -> open-pr`）：
+从一句话需求一路推进到开出 PR 的入口为 `workro go`：
+
+```sh
+workro go "<requirement>" --repo owner/name
+```
+
+- 参数与续跑：可选 `--risk`，取值为 `small`、`normal`（默认）或 `high`。同一轮运行用 `workro go --resume <run-id>` 续跑，`--resume` 不能与需求文本或 `--repo` 同时使用。
+- 会话交接：在 Orca 会话外调用时，会交接到一个 Orca 会话并在其中继续执行；已在 Orca 会话内调用时，留在当前会话继续执行。
+- 产品 bot 职责：产品 bot 仍自行负责两件事——提供需求句与执行真机验收（不移交给 Workro），同时保留既有职责，包括跑自己的验收检查和合并产品仓 PR。
+
+已拆分单条任务的端到端入口仍为 `bin/workro-run`（自动串联 `intake-handover -> plan -> next -> route -> dispatch -> collect/report -> review -> accept -> open-pr`）：
 1. 准备 `WORKRO_CONFIG_DIR` 下的配置（`local-exec.json`、`lanes.json`、`routing.json`、`repo-policy.json`、`accept-policy.json`、`limits.json` 等）。
 2. 执行 `bin/workro-run --task-file /path/to/task.md --repo owner/name --allowed-file README.md --data-level normal --title "任务标题"`。
 
