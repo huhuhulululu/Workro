@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import subprocess
 import time
 import unittest
@@ -22,6 +23,7 @@ from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
 HOST = "host-a"
+HOST_B = "host-b"
 REMOTE = "remote-a"
 OTHER_REMOTE = "remote-b"
 
@@ -92,6 +94,164 @@ def _driver_invoke(cfg: Path, node: str, placement: str, lane: str, kind: str):
     invoke = holds.dispatch(sh, node, claim, {"placement": placement, "lane": lane}, kind)
     result = invoke(["workro", "dispatch", node], {})
     return holds, json.loads(result.stdout), seen
+
+
+class EngineSeatsOccupancyTest(unittest.TestCase):
+    """occupancy show names each engine seat and what may be done next."""
+
+    RUNNING = slots._ENGINE_SEAT_RUNNING
+    RELEASE_REASON = slots._ENGINE_SEAT_RELEASE_REASON
+
+    def _release_cmd(self, state_dir: str, node: str) -> str:
+        return shlex.join([
+            "workro", "--state-dir", state_dir, "release", node,
+            "--verify-stopped", "--reason", self.RELEASE_REASON,
+        ])
+
+    def _submit_events(self, ledger: Ledger, *, placement: str, node: str = "node-synth", at: int = 1_700_000_000):
+        ledger.append({
+            "type": "route", "node": node, "fence": 1, "placement": placement, "lane": "lane-r1",
+        })
+        ledger.append({
+            "type": "submit", "node": node, "graph": "task-synth", "attempt": 1, "fence": 1,
+            "placement": placement, "lane": "lane-r1", "state": "submitted", "status": "submitted",
+            "timestamp": at, "sample_ref": "ctx-synth-01",
+        })
+
+    def test_live_slot_lists_running_worker_without_release_command(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            at = 1_700_000_100
+            with take("t:local:1", placement="local", lane="lane-l1", config_dir=cfg):
+                host = occupancy(config_dir=cfg, now=at + 45)["hosts"][HOST]
+                self.assertEqual((host["engine_total"], len(host["engine_seats"])), (1, 1))
+                row = host["engine_seats"][0]
+                self.assertEqual(row, {
+                    "node": "unknown",
+                    "placement": "local",
+                    "kind": "heavy",
+                    "submit_time": "unknown",
+                    "age_s": "unknown",
+                    "state_dir": "unknown",
+                    "next": self.RUNNING,
+                })
+
+    def test_ledger_seat_without_live_slot(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            state = Path(os.path.realpath(cfg.parent / "state-ledger"))
+            state.mkdir()
+            ledger = Ledger(str(state))
+            host_reservations.register_state_dir(ledger.state_dir, config_dir=cfg)
+            at = 1_700_000_200
+            self._submit_events(ledger, placement=REMOTE, at=at)
+            host = occupancy(config_dir=cfg, now=at + 30)["hosts"][HOST]
+            self.assertEqual(host["engine_total"], 1)
+            row = host["engine_seats"][0]
+            self.assertEqual((row["node"], row["placement"], row["submit_time"], row["age_s"]), (
+                "node-synth", REMOTE, at, 30,
+            ))
+            self.assertEqual(row["state_dir"], ledger.state_dir)
+            self.assertEqual(row["next"], self.RUNNING)
+
+    def test_live_slot_and_ledger_count_as_one_row(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            state = Path(os.path.realpath(cfg.parent / "state-both"))
+            state.mkdir()
+            ledger = Ledger(str(state))
+            host_reservations.register_state_dir(ledger.state_dir, config_dir=cfg)
+            at = 1_700_000_300
+            self._submit_events(ledger, placement=REMOTE, at=at)
+            key = slots.slot_key(ledger.state_dir, "task-synth", "node-synth", 1, 1)
+            with take(key, placement=REMOTE, lane="lane-r1", config_dir=cfg):
+                host = occupancy(config_dir=cfg, now=at + 5)["hosts"][HOST]
+                self.assertEqual((host["engine_total"], len(host["engine_seats"])), (1, 1))
+                row = host["engine_seats"][0]
+                self.assertEqual(row["next"], self.RUNNING)
+                self.assertEqual(row["node"], "node-synth")
+
+    def test_identity_missing_keeps_seat_with_unknown_fields(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            state = Path(os.path.realpath(cfg.parent / "state-legacy"))
+            state.mkdir()
+            ledger = Ledger(str(state))
+            host_reservations.register_state_dir(ledger.state_dir, config_dir=cfg)
+            at = 1_700_000_400
+            ledger.append({
+                "type": "submit", "node": "legacy-node", "placement": REMOTE,
+                "state": "submitted", "status": "submitted", "timestamp": at,
+            })
+            host = occupancy(config_dir=cfg, now=at + 9)["hosts"][HOST]
+            self.assertEqual(host["engine_total"], 1)
+            row = host["engine_seats"][0]
+            self.assertEqual(row["node"], "legacy-node")
+            self.assertEqual(row["next"], self.RUNNING)
+
+    def test_two_hosts_partition_engine_seats(self) -> None:
+        hosts_map = {
+            HOST: {"placements": ["local"], "max_total": 2, "max_heavy": 2},
+            HOST_B: {"placements": [REMOTE], "max_total": 2, "max_heavy": 2},
+        }
+        with _cfg(_limits(hosts_map)) as cfg:
+            at = 1_700_000_500
+            with take("t:local:1", placement="local", lane="lane-l1", config_dir=cfg):
+                state = Path(os.path.realpath(cfg.parent / "state-remote"))
+                state.mkdir()
+                ledger = Ledger(str(state))
+                host_reservations.register_state_dir(ledger.state_dir, config_dir=cfg)
+                self._submit_events(ledger, placement=REMOTE, node="node-remote", at=at)
+                shown = occupancy(config_dir=cfg, now=at + 11)["hosts"]
+                self.assertEqual((shown[HOST]["engine_total"], len(shown[HOST]["engine_seats"])), (1, 1))
+                self.assertEqual(shown[HOST]["engine_seats"][0]["placement"], "local")
+                self.assertEqual((shown[HOST_B]["engine_total"], shown[HOST_B]["engine_seats"][0]["node"]), (1, "node-remote"))
+
+    def test_empty_host_lists_no_engine_seats(self) -> None:
+        hosts_map = {
+            HOST: {"placements": ["local"], "max_total": 2, "max_heavy": 2},
+            HOST_B: {"placements": [OTHER_REMOTE], "max_total": 2, "max_heavy": 2},
+        }
+        with _cfg(_limits(hosts_map)) as cfg:
+            with take("t:local:1", placement="local", lane="lane-l1", config_dir=cfg):
+                host = occupancy(config_dir=cfg)["hosts"][HOST_B]
+                self.assertEqual((host["engine_total"], host["engine_seats"]), (0, []))
+
+    def test_state_dir_with_space_quotes_release_command(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            state = Path(os.path.realpath(cfg.parent / "state with space"))
+            state.mkdir()
+            ledger = Ledger(str(state))
+            host_reservations.register_state_dir(ledger.state_dir, config_dir=cfg)
+            at = 1_700_000_600
+            self._submit_events(ledger, placement=REMOTE, at=at)
+            ledger.append({
+                "type": "receipt", "node": "node-synth", "graph": "task-synth", "attempt": 1, "fence": 1,
+                "placement": REMOTE, "status": "failed", "state": "writer_unconfirmed", "exit_code": 1,
+                "timestamp": at + 2, "sample_ref": "ctx-synth-01", "reason": "operator_stopped",
+            })
+            row = occupancy(config_dir=cfg, now=at + 40)["hosts"][HOST]["engine_seats"][0]
+            self.assertEqual(row["next"], self._release_cmd(ledger.state_dir, "node-synth"))
+
+    def test_without_ended_receipt_next_stays_running_negative(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            state = Path(os.path.realpath(cfg.parent / "state-negative"))
+            state.mkdir()
+            ledger = Ledger(str(state))
+            host_reservations.register_state_dir(ledger.state_dir, config_dir=cfg)
+            at = 1_700_000_700
+            self._submit_events(ledger, placement=REMOTE, at=at)
+            ledger.append({
+                "type": "receipt", "node": "node-synth", "graph": "task-synth", "attempt": 1, "fence": 1,
+                "placement": REMOTE, "status": "failed", "state": "writer_unconfirmed", "exit_code": 1,
+                "timestamp": at + 2, "sample_ref": "ctx-synth-01", "reason": "collect_timeout",
+            })
+            row = occupancy(config_dir=cfg, now=at + 40)["hosts"][HOST]["engine_seats"][0]
+            self.assertEqual(row["next"], self.RUNNING)
+
+    def test_cli_show_includes_engine_seats(self) -> None:
+        with _cfg(_limits(_host(total=1, heavy=1))) as cfg:
+            with take("t:local:1", placement="local", lane="lane-l1", config_dir=cfg):
+                rc, shown = _cli("occupancy", "show", "--config-dir", str(cfg))
+                self.assertEqual(rc, 0)
+                entry = shown["hosts"][HOST]
+                self.assertEqual(entry["engine_total"], len(entry["engine_seats"]))
 
 
 class HostOccupancyTest(unittest.TestCase):

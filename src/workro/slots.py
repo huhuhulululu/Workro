@@ -41,17 +41,21 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 from threading import RLock
 import time
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .host_reservations import (
     DEFAULT_LOCK_TIMEOUT_S,
     LOCK_FILENAME,
     HostReservationError,
     _LOCK_POLL_INTERVAL_S,
+    _is_explicit_terminal_receipt,
+    _read_ledger_events_readonly,
     _resolve_validated_config_dir,
+    _same_attempt,
     unsettled_submissions_locked,
 )
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
@@ -1328,6 +1332,173 @@ def _now_s(now: Optional[float]) -> int:
     return int(time.time() if now is None else now)
 
 
+_ENGINE_SEAT_RUNNING = "The worker may still be running."
+_ENGINE_SEAT_RELEASE_REASON = "host seat settlement"
+
+
+def _held_slot_metadata_locked(dir_fd: int) -> Dict[str, Dict[str, str]]:
+    """Map fenced dispatch keys to slot metadata for every currently locked file."""
+    held: Dict[str, Dict[str, str]] = {}
+    for name in sorted(os.listdir(dir_fd)):
+        if not name.endswith(SLOT_SUFFIX):
+            continue
+        probed = _open_and_probe_slot(dir_fd, name, read_meta=True, prune_stale=False)
+        if probed is None:
+            continue
+        _, _, meta = probed
+        assert meta is not None
+        held[meta["key"]] = meta
+    return held
+
+
+def _ledger_shows_worker_ended(events: Sequence[Mapping[str, Any]], basis: Mapping[str, Any]) -> bool:
+    """True when the ledger shows a terminal worker outcome that still occupies a host seat."""
+    for ev in events:
+        if not _same_attempt(basis, ev, observation=True):
+            continue
+        if ev.get("type") != "receipt":
+            continue
+        state = ev.get("state")
+        if state == "writer_unconfirmed":
+            if ev.get("reason") == "operator_stopped":
+                return True
+            continue
+        if _is_explicit_terminal_receipt(ev, basis):
+            return True
+    return False
+
+
+def _engine_seat_next(
+    *,
+    live_slot: bool,
+    events: Sequence[Mapping[str, Any]],
+    basis: Optional[Mapping[str, Any]],
+    state_dir: str,
+    node: Any,
+) -> str:
+    if live_slot:
+        return _ENGINE_SEAT_RUNNING
+    if basis is None or not _ledger_shows_worker_ended(events, basis):
+        return _ENGINE_SEAT_RUNNING
+    if not _is_canonical_token(node):
+        return _ENGINE_SEAT_RUNNING
+    return shlex.join([
+        "workro",
+        "--state-dir",
+        state_dir,
+        "release",
+        node,
+        "--verify-stopped",
+        "--reason",
+        _ENGINE_SEAT_RELEASE_REASON,
+    ])
+
+
+def _engine_seat_row(
+    *,
+    placement: str,
+    kind: str,
+    node: Any,
+    submit_time: Any,
+    age_s: Any,
+    state_dir: Any,
+    next_action: str,
+) -> Dict[str, Any]:
+    return {
+        "node": node if _is_canonical_token(node) else "unknown",
+        "placement": placement,
+        "kind": kind,
+        "submit_time": int(submit_time) if isinstance(submit_time, (int, float)) and not isinstance(submit_time, bool) else "unknown",
+        "age_s": int(age_s) if isinstance(age_s, (int, float)) and not isinstance(age_s, bool) else "unknown",
+        "state_dir": state_dir if isinstance(state_dir, str) and state_dir else "unknown",
+        "next": next_action,
+    }
+
+
+def _engine_seats_for_host(
+    host: HostCap,
+    *,
+    cfg_fd: int,
+    cap_fd: Optional[int],
+    snap: SlotSnapshot,
+    now: int,
+) -> List[Dict[str, Any]]:
+    """List engine seat rows for one host label from live slots and unsettled ledgers."""
+    held = _held_slot_metadata_locked(cap_fd) if cap_fd is not None else {}
+    rows: List[Dict[str, Any]] = []
+    seen_keys: Set[str] = set()
+    legacy: List[Dict[str, Any]] = []
+
+    for state_dir, placement, event in unsettled_submissions_locked(cfg_fd):
+        if placement not in host.placements:
+            continue
+        node = event.get("node")
+        task = event.get("graph") or event.get("feature") or node
+        kind = "light" if event.get("node_type") == "review" else "heavy"
+        number, fence = event.get("attempt"), event.get("fence")
+        events = _read_ledger_events_readonly(state_dir, ignore_fragment=True)
+        submit_time = event.get("timestamp")
+        age_s = (now - submit_time) if _is_strict_int(submit_time) else None
+        live_slot = False
+        key: Optional[str] = None
+        if (_is_canonical_token(task) and _is_canonical_token(node)
+                and _is_strict_int(number) and number > 0 and _is_strict_int(fence) and fence > 0):
+            key = slot_key(state_dir, task, node, number, fence)
+            if key in snap.keys and key in held:
+                live_slot = True
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        else:
+            legacy.append(_engine_seat_row(
+                placement=placement,
+                kind=kind,
+                node=node,
+                submit_time=submit_time,
+                age_s=age_s,
+                state_dir=state_dir,
+                next_action=_engine_seat_next(
+                    live_slot=False,
+                    events=events,
+                    basis=event,
+                    state_dir=state_dir,
+                    node=node,
+                ),
+            ))
+            continue
+        rows.append(_engine_seat_row(
+            placement=placement,
+            kind=kind,
+            node=node,
+            submit_time=submit_time,
+            age_s=age_s,
+            state_dir=state_dir,
+            next_action=_engine_seat_next(
+                live_slot=live_slot,
+                events=events,
+                basis=event,
+                state_dir=state_dir,
+                node=node,
+            ),
+        ))
+
+    for key, meta in held.items():
+        if key in seen_keys or meta["placement"] not in host.placements:
+            continue
+        rows.append(_engine_seat_row(
+            placement=meta["placement"],
+            kind=meta["kind"],
+            node="unknown",
+            submit_time="unknown",
+            age_s="unknown",
+            state_dir="unknown",
+            next_action=_ENGINE_SEAT_RUNNING,
+        ))
+
+    rows.extend(legacy)
+    return sorted(rows, key=lambda row: (row["placement"], row["node"], row["state_dir"]))
+
+
 def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[float] = None) -> Dict[str, Any]:
     """Return per-host occupancy (engine seats plus live holds) and prune expired holds."""
     at = _now_s(now)
@@ -1339,10 +1510,17 @@ def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[fl
             snap = _scan_slots_locked(cap_fd, prune_stale=False)
             holds = _live_holds_locked(cap_fd, at, prune=True)
         ledger_seats = _ledger_seats_locked(cfg_fd, snap) if caps.hosts else ()
+        engine_by_host: Dict[str, List[Dict[str, Any]]] = {}
+        if caps.hosts:
+            engine_by_host = {
+                label: _engine_seats_for_host(host, cfg_fd=cfg_fd, cap_fd=cap_fd, snap=snap, now=at)
+                for label, host in caps.hosts.items()
+            }
     hosts: Dict[str, Any] = {}
     for label, host in sorted(caps.hosts.items()):
         mine = sorted((h for h in holds if h["host"] == label), key=lambda h: (h["expires_at"], h["id"]))
         usage = _host_usage(host, snap, mine, ledger_seats)
+        engine_seats = engine_by_host[label]
         hosts[label] = {
             "placements": list(host.placements),
             "max_total": host.total,
@@ -1351,6 +1529,7 @@ def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[fl
             "full": usage["total"] >= host.total,
             "heavy_full": usage["heavy"] >= host.heavy,
             "hold_entries": [{k: h[k] for k in ("id", "kind", "ref", "expires_at")} for h in mine],
+            "engine_seats": engine_seats,
         }
     return {"now": at, "hosts": hosts}
 
