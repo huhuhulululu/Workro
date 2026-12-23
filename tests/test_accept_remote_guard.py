@@ -853,35 +853,108 @@ class GuardSnapshotUnitTests(unittest.TestCase):
             self.assertEqual(set(res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
 
     def test_verify_own_limit_timeout_retry(self) -> None:
+        from workro import accept_remote
+
         marker = self.repo / ".verify_attempt"
         bump = "import os,sys;p='.verify_attempt';n=int(open(p).read()) if os.path.isfile(p) else 0;open(p,'w').write(str(n+1));"
-        cases = (
-            ("retry_ok", bump + "import time;time.sleep(10) if n<1 else None;sys.exit(0)", 0.25, 5.0, "ok", "2", True),
-            ("retry_timeout", "import time;time.sleep(10)", 0.2, 5.0, "verify_timeout", None, True),
-            ("fail_no_retry", bump + "sys.exit(1)", 0.5, 5.0, "verify_failed", "1", False),
-            ("total_no_retry", bump + "import time;time.sleep(10)", 10.0, 0.15, "verify_timeout", "1", False),
-            ("short_total", bump + "import time;time.sleep(10)", 0.2, 0.35, "verify_timeout", "1", False),
+        own, total = 5.0, 60.0
+        base_kw = dict(
+            base_sha=self.info["base"],
+            tip_sha=self.info["tip"],
+            allowed_files=["app.txt"],
+            env=self.env,
+            verify_timeout_s=own,
+            timeout_s=total,
         )
-        for name, code, own, total, reason, starts, repeated in cases:
+        real_run = accept_remote.run_isolated_capped
+
+        def _content_diff(argv: List[str]) -> bool:
+            parts = [str(x) for x in argv]
+            return "diff" in parts and "--name-only" not in parts and any(".." in x for x in parts)
+
+        real_cases = (
+            ("retry_ok", bump + "import time;time.sleep(10) if n<1 else None;sys.exit(0)", "ok", "2", 2, True, None),
+            ("retry_timeout", bump + "import time;time.sleep(10)", "verify_timeout", "2", 2, True, "eq"),
+            ("fail_no_retry", bump + "sys.exit(1)", "verify_failed", "1", 1, False, None),
+        )
+        for name, code, reason, want_marker, want_starts, repeated, to_chk in real_cases:
             with self.subTest(case=name):
                 if marker.exists():
                     marker.unlink()
+                starts: List[int] = []
+
+                def counting_run(*a, **kw):  # type: ignore[no-untyped-def]
+                    starts.append(1)
+                    return real_run(*a, **kw)
+
                 err = io.StringIO()
-                with redirect_stderr(err):
-                    res = self._guard(verify_commands=[_py(code)], verify_timeout_s=own, timeout_s=total)
+                with mock.patch.object(accept_remote, "run_isolated_capped", counting_run), redirect_stderr(err):
+                    res = accept.guard_remote_snapshot(str(self.repo), verify_commands=[_py(code)], **base_kw)
                 self.assertEqual(res.reason, reason, res.decision)
                 if reason == "ok":
                     self.assertTrue(res.accepted)
-                if starts is not None:
-                    self.assertEqual(marker.read_text(), starts)
+                self.assertEqual(marker.read_text(), want_marker)
+                self.assertEqual(len(starts), want_starts)
                 if repeated:
                     self.assertEqual(err.getvalue().splitlines(), ["verify command repeated"])
                 else:
                     self.assertEqual(err.getvalue(), "")
-                    if name == "total_no_retry":
-                        self.assertLess(res.decision["timeout_s"], own)
-                    if name in ("retry_timeout", "short_total"):
-                        self.assertEqual(res.decision["timeout_s"], own)
+                if to_chk == "eq":
+                    self.assertEqual(res.decision["timeout_s"], own)
+
+        fake_code = bump + "import time;time.sleep(10)"
+        for name in ("total_no_retry", "short_total"):
+            with self.subTest(case=name):
+                if marker.exists():
+                    marker.unlink()
+                t0 = 1_000_000.0
+                fake_now = [t0]
+                starts: List[int] = []
+
+                def fake_mono() -> float:
+                    return fake_now[0]
+
+                def fake_run(argv, *, cwd, env, timeout_s, cap_bytes):  # type: ignore[no-untyped-def]
+                    starts.append(1)
+                    m = Path(cwd) / ".verify_attempt"
+                    n = int(m.read_text()) if m.is_file() else 0
+                    m.write_text(str(n + 1))
+                    if name == "short_total":
+                        fake_now[0] = t0 + total - 1.0
+                    return None, True, b""
+
+                inner = accept.default_runner
+
+                def git_wrap(argv, *, cwd=None, env=None, timeout=None):  # type: ignore[no-untyped-def]
+                    r = inner(argv, cwd=cwd, env=env, timeout=timeout)
+                    if name == "total_no_retry" and _content_diff(argv):
+                        fake_now[0] = t0 + total - 1.0
+                    return r
+
+                err = io.StringIO()
+                with mock.patch.object(accept_remote.time, "monotonic", fake_mono), mock.patch.object(
+                    accept_remote, "run_isolated_capped", fake_run
+                ), redirect_stderr(err):
+                    res = accept.guard_remote_snapshot(
+                        str(self.repo), verify_commands=[_py(fake_code)], git_runner=git_wrap, **base_kw
+                    )
+                self.assertEqual(res.reason, "verify_timeout", res.decision)
+                self.assertEqual(marker.read_text(), "1")
+                self.assertEqual(len(starts), 1)
+                self.assertEqual(err.getvalue(), "")
+                if name == "total_no_retry":
+                    self.assertLess(res.decision["timeout_s"], own)
+                else:
+                    self.assertEqual(res.decision["timeout_s"], own)
+
+        if os.environ.get("WORKRO_VERIFY_RETRY_CHILD") == "1":
+            return
+        child_env = {**os.environ, "WORKRO_VERIFY_RETRY_CHILD": "1"}
+        drv = [PY, "-B", "-m", "unittest", f"{__name__}.GuardSnapshotUnitTests.test_verify_own_limit_timeout_retry"]
+        for _ in range(3):
+            procs = [subprocess.Popen(drv, cwd=Path(__file__).resolve().parents[1], env={**child_env, "PYTHONPATH": "src"}) for _ in range(8)]
+            for p in procs:
+                self.assertEqual(p.wait(timeout=300), 0)
 
 
 def _local_decisions(tmp: Path) -> List[Dict[str, Any]]:
