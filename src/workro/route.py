@@ -94,6 +94,16 @@ REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
 OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free", "vm_pro"})
 
+def _vm_verify_exclusion(lane, node, node_type):
+    """The VM writer dispatch's verify command refusal, asked before a free VM lane is chosen."""
+    if node_type != "implement" or lane.get("placement") != "vm_free":
+        return None
+    from . import remote_dispatch, vm_adapter  # remote_dispatch imports this module
+
+    task = {"type": "implement", "verify_commands": remote_dispatch._remote_verify_commands(None, node)}
+    reason = vm_adapter.check_vm_suitability(task).reason
+    return reason if reason == "vm_unsuitable_verify_env" else None
+
 def _placement_load_exclusion(placement, placement_hosts, remote_host_blocked):
     """Unclassified placements are excluded even when the shared host has headroom."""
     if placement in placement_hosts:
@@ -2514,7 +2524,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lambda: "work_kind_mismatch" if (
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
-            ) or _placement_rule_reason(lane, **rule_args) or _placement_load_exclusion(
+            ) or _placement_rule_reason(lane, **rule_args) or _vm_verify_exclusion(
+                lane, node, node_type) or _placement_load_exclusion(
                 lane["placement"], placement_hosts, remote_host_blocked)
             if reason is None:
                 plane = _plane_of(lane.get("placement"))
