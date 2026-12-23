@@ -1,0 +1,19 @@
+VERDICT: REJECT
+NONCE: 83e2145136fbe7c00067bc65
+SHA: fc7280da7b572534bb096cc579a3f8dbdde7d479
+BLOCK 1: a fetch that ran out of time cannot succeed when it is repeated (regression from the first commit of this branch).
+Location: src/workro/cursor_cloud.py:533-540 (_fetch_error), used at :572 (_fetched_bare) and :1506 (_verify_remote_rules_digest).
+Invariant (goal): "a git command that got no answer is repeated: the runner failed, its time was over, or git ended with a code other than zero"; acceptance A and D: a failed fetch once or twice, then a good answer, sends exactly once.
+Cause: the repeats reuse the same bare repository. The runner ends a timed-out git with SIGKILL, so git cannot clean up. A --depth=1 fetch holds shallow.lock during the pack download, and the file stays. Tries 2 and 3 then stop at once with "fatal: Unable to create '.../shallow.lock': File exists", whatever the remote answers.
+Affected: the rules fetch (always --depth=1) for a writer and a reviewer, and the rework fetch when the tip equals the receipt.
+Reproducer: real git 2.43.0 and a local bare remote, through execute_cursor_cloud and execute_cursor_cloud_review. The first fetch stalls after the pack header and is killed by its timeout; the remote is healthy for later tries.
+  This commit: shallow.lock is left, tries 2 and 3 return 128, pauses [2.0, 5.0], sent 0. Writer and review: rules_file_unreadable; rework: rework_base_moved.
+  Commit d277ed3 (new scratch repository for each try): try 2 returns 0, pauses [2.0], sent 1 for all three kinds.
+Reach: one command is limited to 120 s, and bin/workro-run passes a dispatch limit of 1800 s by default, so there is time for the repeats and they are used up for nothing.
+Fix: use a new bare repository for each try of the fetch, still against the commit resolved first, and keep a failed init a refusal without a repeat.
+
+Test gap (belongs to BLOCK 1): tests/test_cloud_read_before_submit.py, Git.__call__ raises TimeoutExpired without starting git, so the "timeout" cases leave no lock and pass. Add a case where the failed fetch leaves shallow.lock in the bare repository.
+
+NOTE: the task text and the original goal agree; no departure found.
+NOTE: the change is 304 added lines including tests, against "about 150"; not a reason for the reject.
+Checks run: tests.test_cloud_read_before_submit (10, OK); tests.test_s9_claude_cloud_ask (10, OK); selected rework, rules and lane contract tests of test_cursor_cloud, test_remote_dispatch and test_claude_cloud (OK). The full suite was not run.
