@@ -1,0 +1,22 @@
+VERDICT: APPROVE
+NONCE: 43e11e4b2e46900d3023c2ef
+SHA: 961e063d56e5307c266998d316f9447d9797c86d
+No blocking findings. Scope: merge-gate.yml, merge_gate.sh, test_merge_gate.py against BASE 19564669327483854dab2cc56b45ec3b30a925f9.
+
+Security review:
+- Workflow stays workflow_dispatch only with contents: read, no secrets, no persisted credentials. Inputs pass through env and are checked as 40-hex SHAs before use.
+- The judge script comes from the dispatched checkout, not the merged tree; embedded Python runs with -I.
+- Join binds plan, start stamp and results to run id, attempt and tree, and requires exact JUnit coverage. Missing, repeated, failed, cancelled or skipped parts stay red.
+- Merged-head test code can still tamper with the outputs of its own job. The one-machine gate had the same trust boundary; not a regression.
+
+Checks run:
+- tests/test_merge_gate.py: 21 passed.
+- Real plan of 4008 tests and all 8 parts run locally: ran cases equal planned cases in every part. Parts 0, 1, 2 passed.
+- Parts 3-7 were red locally, so the join was correctly red: 32 failures and 1 skip. All 32 also fail on BASE as root. As non-root, HEAD and BASE fail the same 17, mostly because rsync is not installed. The skip is a real-ssh test.
+- Small real-pytest repos: a passing suite joined green; failing, skipped and self-skipping modules were red.
+
+Non-blocking (both fail closed; neither occurs in the current suite):
+1. scripts/ci/merge_gate.sh pair(): a parametrize id containing "::" is split wrongly, so the join is red although the one-machine gate passes.
+2. scripts/ci/merge_gate.sh write_plan(): any collection output line containing "::", such as a warning, is read as a node id and planning is refused.
+
+Gaps: the workflow was not run on GitHub Actions, and no fully green join of the real suite was obtained in this sandbox.
