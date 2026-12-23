@@ -314,6 +314,8 @@ def review_time_remaining(deadline):
     """Seconds left before a monotonic deadline; a (deadline, reason) pair names its own stop."""
     if deadline is None:
         return None
+    if isinstance(deadline, _CoordinationDeadline):
+        deadline.saw_driver()
     deadline, reason = deadline if isinstance(deadline, tuple) else (deadline, REVIEW_STOP_LOSS)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -556,11 +558,22 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
             return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
         # A CLI may have started children holding pipes or the ledger lock.
         with subprocess.Popen(cmd, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
-            try:
-                out, err = proc.communicate(timeout=min(value for value in (remaining, timeout) if value is not None))
-            except subprocess.TimeoutExpired:
-                _terminate_review_group(proc)
-                raise
+            limit = left = min(value for value in (remaining, timeout) if value is not None)
+            while True:
+                # Under the review clock a long call is waited for in steps, so that a kill loses at most one step of it.
+                step = left if remaining is None else min(left, REVIEW_CLOCK_STEP_S)
+                try:
+                    out, err = proc.communicate(timeout=step)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    left -= step
+                    if left > 0:
+                        with suppress(ReviewNeedsHuman):
+                            review_time_left()
+                            continue
+                    exc.timeout = limit
+                    _terminate_review_group(proc)
+                    raise
         review_time_left()
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1047,7 +1060,7 @@ def load_review_state(path: Path) -> dict:
             or type(state.get("reviewing", False)) is not bool
             or state.get("escalation", "same_writer") not in ("same_writer", "escalated", "needs_human")
             or any(key in state and (type(state[key]) not in (int, float) or not 0 < state[key] < math.inf)
-                   for key in ("started", "writer_expires"))
+                   for key in ("started", "seen", "writer_expires"))
             or ("spent" in state and (type(state["spent"]) not in (int, float) or not 0 <= state["spent"] < math.inf))
             or ("writer_expiry_attempt" in state and (type(state["writer_expiry_attempt"]) is not int
                                                       or state["writer_expiry_attempt"] < 1))
@@ -1083,11 +1096,45 @@ def resume_review(state: dict, budget: float) -> float | None:
     return None
 
 
+REVIEW_CLOCK_STEP_S = 5.0
+
+
+class _CoordinationDeadline(float):
+    """The monotonic end of the coordination budget. Each reading of it records that the driver still runs."""
+
+    def saw_driver(self):
+        if time.time() - self.state.get("seen", math.inf) >= REVIEW_CLOCK_STEP_S:
+            note_driver_seen(self.path, self.state)
+
+
+def note_driver_seen(path: Path, state: dict) -> None:
+    """Record how far the running coordination clock was observed. A resume does not count the time after it."""
+    if "started" in state and "seen" in state and not _clock_closed(state):
+        state["seen"] = time.time()
+        with suppress(OSError):  # a missed note only leaves the previous one in place
+            write_json(path, state)
+
+
+def _clock_closed(state: dict) -> bool:
+    return bool(state.get("status") in ("needs_human", "rejected") or "approved_tip" in state or state.get("reviewing"))
+
+
+def _stop_clock(state: dict, until: float) -> None:
+    """Move the time from the start of the clock to ``until`` into ``spent``."""
+    state.pop("seen", None)
+    if "started" in state:
+        state["spent"] = state.get("spent", 0.0) + max(0.0, until - state.pop("started"))
+
+
+def _start_clock(state: dict) -> None:
+    state["started"] = state["seen"] = time.time()
+
+
 def join_review_clock(state: dict) -> None:
     """Start a fresh coordination budget once every required review of the round has returned."""
     for key in ("spent", "writer_expires"):
         state.pop(key, None)
-    state["started"] = time.time()
+    _start_clock(state)
 
 
 def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: float):
@@ -1097,8 +1144,7 @@ def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: flo
     driver resume cannot extend it and a hung writer still fails closed.
     """
     now = time.time()
-    if "started" in state:
-        state["spent"] = state.get("spent", 0.0) + max(0.0, now - state.pop("started"))
+    _stop_clock(state, now)
     if state.get("writer_expiry_attempt") != attempt:
         state.update(writer_expires=now + writer_budget, writer_expiry_attempt=attempt)
     elif "writer_expires" not in state:
@@ -1107,15 +1153,28 @@ def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: flo
     return resume_review(state, 0)
 
 
-def resume_review_clock(path: Path, state: dict, budget: float):
-    """Resume coordination after the rework writer finished, keeping the time already spent."""
-    if (not (state.get("status") in ("needs_human", "rejected")
-             or "approved_tip" in state or state.get("reviewing"))
-            and "started" not in state and "writer_expires" in state):
-        state.pop("writer_expires")
-        state["started"] = time.time()
+def hold_review_clock(path: Path, state: dict, *, waiting: bool) -> None:
+    """Stop the clock while the rework writer waits for capacity; resume_review_clock starts it again.
+
+    With ``waiting`` the time since the last start was one more refused try of the same wait and is not counted.
+    """
+    if "started" in state and not _clock_closed(state):
+        _stop_clock(state, state["started"] if waiting else time.time())
         write_json(path, state)
-    return resume_review(state, budget)
+
+
+def resume_review_clock(path: Path, state: dict, budget: float):
+    """Resume coordination after the rework writer finished or found capacity, keeping the time already spent."""
+    if not _clock_closed(state) and "started" not in state and ("writer_expires" in state or "spent" in state):
+        state.pop("writer_expires", None)
+        _start_clock(state)
+        write_json(path, state)
+    deadline = resume_review(state, budget)
+    if deadline is None or isinstance(deadline, tuple) or "seen" not in state:
+        return deadline
+    deadline = _CoordinationDeadline(deadline)
+    deadline.path, deadline.state = path, state
+    return deadline
 
 
 def paused_writer_finished(events, writer: str, attempt: int | None) -> bool:
@@ -1165,14 +1224,21 @@ def paused_writer_finished(events, writer: str, attempt: int | None) -> bool:
 
 
 def reconcile_review_clock(path: Path, state: dict, budget: float, events, writer: str):
-    """Resume a persisted writer pause when the ledger confirms that attempt already ended."""
-    if "started" not in state and "writer_expires" in state:
+    """Take over the clock of an earlier driver process.
+
+    The time after its last sign of life does not count. Without one (an older state file) all of it counts.
+    A persisted writer pause ends when the ledger confirms that attempt already ended.
+    """
+    if "started" in state and not _clock_closed(state):
+        _stop_clock(state, state.get("seen", time.time()))
+    elif "started" not in state and "writer_expires" in state:
         if isinstance(events, (str, Path)):
             from . import ledger
             events = ledger.Ledger(str(events)).read_events() if os.path.isfile(Path(events, "ledger.jsonl")) else ()
         if paused_writer_finished(events, writer, state.get("writer_expiry_attempt")):
             return resume_review_clock(path, state, budget)
-    return resume_review(state, budget)
+        return resume_review(state, budget)
+    return resume_review_clock(path, state, budget)
 
 
 def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
@@ -1189,7 +1255,7 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
     if state.get("approved_tip", tip) != tip:
         raise ReviewNeedsHuman("writer tip changed after the review phase completed")
     state["reviewing"] = True
-    for key in ("started", "spent", "writer_expires"):
+    for key in ("started", "seen", "spent", "writer_expires"):
         state.pop(key, None)
     write_json(path, state)
 

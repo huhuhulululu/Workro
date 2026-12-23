@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 import json
 import subprocess
 import sys
@@ -351,6 +352,67 @@ def record_undelivered(history, node, config_dir):
     return reason if undelivered else None
 
 
+def _open_refused_claim(events, node):
+    """Return the index of the node's claim when each of its tries was refused and nothing was sent, else -1."""
+    from . import dispatch
+
+    index = dispatch.latest_scheduler_claim_index(events, node)
+    attempt = Attempt.from_event(node, events[index]) if index >= 0 else None
+    if attempt is None or dispatch.unresolved_write_ahead(events, node):
+        return -1
+    rows = [ev for ev in events[index + 1:] if ev.get("node") == node]
+    if any(ev.get("type") in ("release", "reject") for ev in rows) or any(
+            ev.get("node") == node and ev.get("attempt") == attempt.number
+            and ev.get("type") in ("submit", "unknown_submitted", "dispatch_unknown") for ev in events):
+        return -1
+    receipts = [ev for ev in rows if ev.get("type") == "receipt"]
+    unsent = lambda ev: (
+        ev.get("state") == "before_submit_point" and ev.get("submitted") is not True and not ev.get("sample_ref")
+        and ev.get("attempt") == attempt.number and ev.get("fence") in (None, attempt.fence)
+        and (ev.get("status") == "backpressure"
+             or str(ev.get("reason")).removeprefix("before_submit_point:").startswith("orca_probe_failed")))
+    return index if receipts and all(map(unsent, receipts)) else -1
+
+
+def reopen_refused_claim(history, node, events):
+    """Give a claim whose tries were all refused unsent a new fence on a resume, and return the current events.
+
+    The attempt number stays. The old fence can no longer submit, and a lane that failed under it can be asked
+    again. The receipt marks the refusals without a fence as not started, so that they do not exclude their lane.
+    """
+    if _open_refused_claim(events, node) < 0:
+        return events
+    with history.exclusive_lock():
+        events = history.read_events()
+        index = _open_refused_claim(events, node)
+        if index >= 0:
+            claim = events[index]
+            fence = 1 + max(ev["fence"] for ev in events if type(ev.get("fence")) is int)
+            marker = {key: claim[key] for key in ("node", "node_type", "graph", "attempt") if key in claim}
+            marker.update(type="receipt", state="before_submit_point", status="submit_not_started",
+                          reason="before_submit_point:refused_unsent", timestamp=time.time())
+            history.append_many([marker, {**claim, "fence": fence}])
+            events = history.read_events()
+    return events
+
+
+class _CapacityWait:
+    """The lock that run_json gives up while it waits for capacity. The review clock stands still in that time."""
+
+    def __init__(self, lock, hold, resume):
+        self._lock, self._hold, self._resume = lock, hold, resume
+        self.waiting = False
+
+    def release(self):
+        self._hold(waiting=self.waiting)
+        self.waiting = True
+        if self._lock is not None: self._lock.release()
+
+    def acquire(self):
+        if self._lock is not None: self._lock.acquire()
+        self._resume()
+
+
 def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
                 impl_id, node_ref, review_state, review_state_path, review_budget_s, task, upstream_tip, batch,
                 *, batch_route_lock, review_time_left, fmt_cmd, fail, run_json, sh, run_ok, collect_local,
@@ -361,6 +423,9 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
 
     holds = _DriverSlots(history, cfg_dir)
     parse_json = accept.parse_driver_response
+
+    def resume_clock():
+        task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
 
     def renewable(nid):
         """True when the writer's last attempt delivered nothing and the order may start another."""
@@ -373,7 +438,10 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 return drive_attempt(nid, ho, spec_fn, on_routed, _run_deadline=_run_deadline)
             except _WriterUndelivered:
                 if writer_revision()[1]:
-                    task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
+                    resume_clock()
+            except BaseException:
+                if nid == impl_id: accept.note_driver_seen(review_state_path, review_state)
+                raise
 
     def drive_attempt(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
         review_time_left()
@@ -400,6 +468,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             existing = json.loads(dispatch.read_regular_text(str(hf)))
             if existing.get("base_sha") != upstream_tip:
                 fail(f"{nid} existing handover has a different dependency base", fmt_cmd(st_cmd, cfg_dir))
+        evs = reopen_refused_claim(history, nid, evs)
         ci = next((i for i in range(len(evs) - 1, -1, -1) if evs[i].get("node") == nid and evs[i].get("type") == "claim" and evs[i].get("status") not in ("heartbeat", "write_ahead") and evs[i].get("state") != "write_ahead"), -1)
         tail = evs[ci + 1:] if ci >= 0 else evs
         rt_ev = next((e for e in reversed(tail) if e.get("node") == nid and e.get("type") == "route"), {})
@@ -463,6 +532,9 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             reroute_on_cap = batch_writer or is_review
             lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             capacity_left = lambda: max(0.0, deadline - clock())
+            wait_lock = lock
+            if nid == impl_id:
+                wait_lock = _CapacityWait(lock, partial(accept.hold_review_clock, review_state_path, review_state), resume_clock)
             noted_branches = set()  # A capacity wait repeats the dispatch, also through a new route. Look once per claim.
             while True:
                 if lock is not None: lock.acquire()
@@ -470,11 +542,14 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     try:
                         decision = rework_writer.writer_decision(
                             decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
-                            run_json=run_json, capacity_wait=capacity_left, wait_lock=lock, events=evs,
+                            run_json=run_json, capacity_wait=capacity_left, wait_lock=wait_lock, events=evs,
                             step=rework_writer.review_route_step(evs, impl_id, nid) if is_review else
                             f"route {nid}" + (f" (last attempt: {last_reason})" if last_reason else ""),
                         )
                     except ReviewNeedsHuman as exc:
+                        if (isinstance(exc, rework_writer.StrongerWriterUnavailable) and "all_lanes_failed" in str(exc)
+                                and _open_refused_claim(history.read_events(), nid) >= 0):
+                            fail(str(exc), fmt_cmd(resume_cmd, cfg_dir))
                         if last_reason: exc.args = (f"{exc} (last attempt: {last_reason})",)
                         raise
                     placement = decision.get("placement")
@@ -517,7 +592,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                          *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=reroute_on_cap,
-                        review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
+                        review=is_review, resume=resume_cmd if reworking else None, wait_lock=wait_lock,
                         invoke=holds.dispatch(launch, nid, claim, decision, seat_kind),
                     )
                 finally:
@@ -526,6 +601,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
                 if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")): break
+                if pre_submit_failure and nid == impl_id: wait_lock.waiting = False  # This try was work, not a wait.
                 decision = {}
         if disp.get("status") == "completed": return placement
         if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
