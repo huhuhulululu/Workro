@@ -208,8 +208,34 @@ esac
                 self.after_merge = after_merge
                 self.cli.gh = gh
                 try:
+                    start = len(self.cli.calls)
                     self.cli.refuse("merge_failed")
                     self.assertEqual(self.phase(), "merging")
+                    if case == "read_failed":
+                        self.cli.refuse("pr_unverified")
+                        self.assertEqual(self.phase(), "merging")
+                        self.assertFalse(self.cli.merged)
+                        phases = {f"repos/{REPO}/commits/{HEAD}/statuses": set(),
+                                  f"repos/{REPO}/actions/runs/{self.cli.run['id']}": set()}
+
+                        def observe_checks(args, payload):
+                            endpoint = args[1].partition("?")[0]
+                            if endpoint in phases:
+                                phases[endpoint].add(self.phase())
+                            return original_gh(args, payload)
+
+                        self.cli.gh = observe_checks
+                        self.after_merge = None
+                        self.merge_exit = 0
+                        self.cli.merge_result = "merged"
+                        self.cli.success()
+                        for endpoint, observed in phases.items():
+                            self.assertEqual(observed, {"commented"}, endpoint)
+                        self.assertEqual(self.phase(), "complete")
+                        actions = ("dispatch", "comment", "merge", "MERGED")
+                        self.assertEqual([call for call in self.cli.calls[start:] if call in actions],
+                                         ["dispatch", "comment", "merge", "merge", "MERGED"])
+                        continue
                     read_failed = False
                     self.cli.refuse("merge_unverified")
                 finally:

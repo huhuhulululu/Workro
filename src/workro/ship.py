@@ -15,7 +15,6 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
-import errno
 import fcntl
 import importlib.util
 import json
@@ -595,10 +594,12 @@ class Hosted:
         require(ref["ref"] == "refs/heads/main" and ref["object"]["type"] == "commit", "invalid_main")
         return sha(ref["object"]["sha"], "invalid_main")
 
-    def pull(self, task, *, queued=False, merged=False):
+    def pull(self, task, *, queued=False, merged=False, allow_open=False):
         pr = self.api(f"pulls/{task.pr}", reason="queued_head_not_open" if queued else "pr_unverified")
         require(pr["number"] == task.pr and pr["base"]["ref"] == "main"
                 and pr["base"]["repo"]["full_name"].lower() == self.repo.lower(), "pr_mismatch")
+        if allow_open and pr["state"] == "open" and pr["merged"] is False and pr["head"]["sha"] == task.head:
+            return pr
         expected_state = "closed" if merged else "open"
         reason = "merge_unverified" if merged else "pr_not_open"
         require(pr["state"] == expected_state and pr["merged"] is merged, "queued_head_not_open" if queued else reason)
@@ -833,18 +834,18 @@ def save_file(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    # The replacement is visible even if its directory cannot be synced.
+    try:
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            try:
-                os.fsync(directory)
-            except OSError as exc:
-                # Some filesystems implement fsync for regular files only.
-                if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
-                    raise
+            os.fsync(directory)
         finally:
             os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    except OSError:
+        print("workro-ship: state_folder_sync_failed", file=sys.stderr)
 
 
 class Journal:
@@ -958,23 +959,28 @@ class Journal:
         marker = f"<!-- workro/ship {self.record['dispatch']} -->"
         return "\n".join([marker, "", *("    " + line for line in lines), ""])
 
-    def verify_comment(self, lines):
+    def comment_posted(self, lines):
         endpoint = f"issues/{self.task.pr}/comments"
         body = self.comment_body(lines)
-        page = 1
-        while True:
+        marker = body.splitlines()[0]
+        page, step = 1, 1
+        while page:
             comments = self.hosted.api(f"{endpoint}?per_page=100&page={page}", reason="comment_unconfirmed")
             require(isinstance(comments, list) and len(comments) <= 100, "comment_unconfirmed")
-            if any(comment.get("body") == body for comment in comments):
-                return
-            require(len(comments) == 100, "comment_unconfirmed")
-            page += 1
+            for comment in comments:
+                require(isinstance(comment, dict) and isinstance(comment.get("body"), str), "comment_unconfirmed")
+                if comment["body"] == body:
+                    return True
+                require(marker not in comment["body"], "comment_unconfirmed")
+            if len(comments) < 100:
+                # Comments are ordered by ascending ID. A deletion can move the marker
+                # to an earlier page, so prove absence by walking back from the end.
+                step = -1
+            page += step
+        return False
 
     def comment(self, lines):
-        if self.record["phase"] == "commenting":
-            # A prior POST can have succeeded before its result was saved.
-            self.verify_comment(lines)
-        else:
+        if self.record["phase"] != "commenting" or not self.comment_posted(lines):
             endpoint = f"issues/{self.task.pr}/comments"
             body = self.comment_body(lines)
             self.save(phase="commenting")
@@ -1034,6 +1040,13 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
     the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
     previous = GateBinding.parse(journal.record) if journal.record is not None else None
+    if retry and phase == "merging":
+        # A live merge child still holds the lock. Only the same open head can retry.
+        require((previous.repo, previous.pr) == (hosted.repo.lower(), tasks[-1].pr), "pr_mismatch")
+        require(previous.heads == [task.head for task in tasks], "heads_mismatch")
+        if not hosted.pull(tasks[-1], merged=True, allow_open=True)["merged"]:
+            journal.save(phase="commented")
+            phase = "commented"
     recovering = phase in ("merging", "complete")
     basis = previous.main if recovering else main
     stale = False
@@ -1104,7 +1117,7 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
         check_gate(hosted, binding, run_id, deadline, interval)
     hosted.wait(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if phase == "commenting":
-        journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
+        require(journal.comment_posted(lines[-1] + carried_ranges(lines[:-1])), "comment_unconfirmed")
     merge_precheck(hosted, snapshot, binding, task)
     hosted.check_open(tasks)
     require(hosted.main_sha() == binding.main, "main_moved")
