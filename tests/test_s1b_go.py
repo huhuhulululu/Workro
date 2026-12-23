@@ -1370,7 +1370,7 @@ sys.exit(cli.main())
         self.assertIn("slot ended with the driver", err)
 
         # Writer budget cut-off: round 1 rejected, round 2 rework writer hangs until persisted writer budget expires.
-        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]},
+        self._set_orca({"tasks": [dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"])]},
                        reject_review=True, hang_rework_writer=True)
         (self.root / "orca-state.json").unlink(missing_ok=True)
         budget_wrapper = (

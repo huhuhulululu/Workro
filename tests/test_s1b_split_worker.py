@@ -96,7 +96,7 @@ class SplitWorkerTests(unittest.TestCase):
     def _kind(self, out: str) -> str: return json.loads(out.splitlines()[-1])["kind"]
     def _clock_src(self, clock=None, *, poll_s=2.0, sleep=None, on_stage=None):
         clock = clock or _FakeClock()
-        return split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=poll_s, clock=clock,
+        return split_worker.worker_reply_source(self.state, timeout_s=60.0, poll_s=poll_s, clock=clock,
                                                sleep=sleep or clock.sleep, on_stage=on_stage)
     def _seats(self):
         return host_reservations.counts("local", config_dir=self.cfg, runner=lambda *args, **kwargs: (1, ""))
@@ -256,7 +256,7 @@ class SplitWorkerTests(unittest.TestCase):
 
     def test_wait_polls_until_seat_then_starts_once(self) -> None:
         self._occupy_seat()
-        # Collection needs two more polls after the seat wait uses four of five seconds.
+        # Collection needs two more polls after the seat wait uses four seconds of the sixty-second deadline.
         self._set_orca("recover")
         clock = _FakeClock()
 
@@ -281,7 +281,7 @@ class SplitWorkerTests(unittest.TestCase):
     def test_pool_cap_refused_at_deadline_not_first_ask(self) -> None:
         self._occupy_seat()
         goal, output = self._case("wait-full")
-        for poll, sleeps in ((2.0, [2.0, 2.0, 1.0]), (0.0, [5.0]), (-1.0, [5.0])):
+        for poll, sleeps in ((2.0, [2.0] * 30), (0.0, [60.0]), (-1.0, [60.0])):
             with self.subTest(poll=poll):
                 clock = _FakeClock()
                 source = self._clock_src(clock, poll_s=poll)

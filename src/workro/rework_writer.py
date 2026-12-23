@@ -6,7 +6,7 @@ from . import accept_policy, dispatch, ledger, policy, readings, route
 from .accept_policy import ReviewNeedsHuman
 
 
-_CAPACITY_REASONS = frozenset({"plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap"})
+_CAPACITY_REASONS = frozenset({"plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", "local_busy"})
 _NO_LEGAL_WRITER = frozenset({"no_legal_candidate", "all_lanes_failed", "data_level_local_only"})
 _PLACEMENT_AT_STOP = "stronger_writer_placement"
 _REROUTE_REASON = "implement_placement_changed"

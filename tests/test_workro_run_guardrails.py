@@ -10,8 +10,9 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from tests._helpers_route import review_delivery_env
 from tests.cli_harness import write_synthetic_repo_policy
-from workro import accept, ledger
+from workro import accept, ledger, route
 
 
 DRIVER = Path(__file__).resolve().parents[1] / "bin" / "workro-run"
@@ -343,6 +344,79 @@ class BatchGuardrailTests(unittest.TestCase):
         self.assertIsNone(caught, err)
         self.assertEqual(shell.call_count, 1)
         self.assertEqual(doc["reason"], "pre_submit_failure")
+
+    def local_writer_route(self, reading, *, taken_at=None, limits=None):
+        """Real route result for an implement node whose only lane is local (caps: 3 workers, 12 processes)."""
+        now = "2026-12-09T17:49:36+00:00"
+        node, config, snapshot = review_delivery_env(now=now, node_type="implement")
+        config["routing"]["ratings"] = [dict(config["routing"]["ratings"][2], task_type="implement")]
+        config["lanes"]["lanes"] = [lane for lane in config["lanes"]["lanes"] if lane["id"] == "grok-local"]
+        config["limits"].update(limits or {})
+        snapshot["local"] = reading
+        snapshot["taken_at"] = taken_at or now
+        return route.route(node, config, snapshot, now)
+
+    def run_route_results(self, results, capacity_wait, **clock):
+        replies = [subprocess.CompletedProcess([], 0 if doc.get("placement") else 1, json.dumps(doc), "")
+                   for doc in results]
+        shell = Mock(side_effect=lambda *_args, **_kwargs: replies.pop(0) if len(replies) > 1 else replies[0])
+        err, doc, code = io.StringIO(), None, None
+        with patch.dict(self.driver, {"sh": shell}), contextlib.redirect_stderr(err), \
+                patch.multiple(self.driver["time"], **{"sleep": Mock(), **clock}):
+            try:
+                doc = self.driver["run_json"](["route"], {}, "cfg", "route r1-impl", ["status"], capacity_wait)
+            except SystemExit as exc:
+                code = exc.code
+        return shell.call_count, doc, code, err.getvalue()
+
+    def assert_local_row(self, result, reason):
+        self.assertEqual(result["reason"], "no_legal_candidate", result)
+        self.assertEqual(result["excluded"], [{"cand": "grok-local/grok-4/acct-b1", "reason": reason}])
+
+    def test_implement_waits_while_the_local_machine_is_busy(self):
+        busy = self.local_writer_route({"active_workers": 3, "external_procs": 2, "state": "exhausted"})
+        free = self.local_writer_route({"active_workers": 1, "external_procs": 2, "state": "enough"})
+        self.assertEqual(free["lane_id"], "grok-local", free)
+        calls, doc, code, err = self.run_route_results([busy, free], 3)
+        self.assertEqual((calls, doc, code), (2, free, None), err)
+        self.assert_local_row(busy, "local_busy")
+
+        # The patched sleep advances the clock, so the wait ends exactly at the deadline.
+        now = [0.0]
+        calls, _doc, code, err = self.run_route_results(
+            [busy], 1, monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual((calls, code, now[0]), (4, 1, 1.0), err)
+        self.assertIn("no_legal_candidate (grok-local/grok-4/acct-b1: local_busy)", err)
+
+    def test_implement_stops_at_once_when_local_capacity_is_not_a_busy_reading(self):
+        over = {"active_workers": 4, "external_procs": 13, "state": "exhausted"}
+        cases = {
+            "missing": (None, {}),
+            "unknown": (dict(over, state="unknown"), {}),
+            "zero process cap": (dict(over, active_workers=1), {"limits": {"external_procs": {"value": 0}}}),
+        }
+        for pair in ([0, 0], [1, 0], [4, 3], [True, 3], [3]):
+            cases[f"worker cap {pair}"] = (over, {"limits": {"local_workers": {"value": pair}}})
+        for name, (reading, kwargs) in cases.items():
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                if name.startswith("worker cap"):
+                    # plane_caps validation refuses this limit before any lane is examined; pass it to reach the row.
+                    refused = self.local_writer_route(reading, **kwargs)
+                    self.assertIn("plane_caps", refused["reason"])
+                    stack.enter_context(patch.object(route, "_parse_plane_caps", return_value=({"local": 3}, None)))
+                result = self.local_writer_route(reading, **kwargs)
+                self.assert_local_row(result, "local_capacity")
+                calls, _doc, code, err = self.run_route_results([result], 3)
+                self.assertEqual((calls, code), (1, 1), err)
+
+        # A stale clock also voids the account reading, whose earlier check names the row first.
+        stale = self.local_writer_route(over, taken_at="2026-12-09T17:00:00+00:00")
+        self.assert_local_row(stale, "capacity_unknown")
+        calls, _doc, code, err = self.run_route_results([stale], 3)
+        self.assertEqual((calls, code), (1, 1), err)
+        config = review_delivery_env(now="2026-12-09T17:49:36+00:00")[1]
+        for fresh, reason in ((True, "local_busy"), (False, "local_capacity")):
+            self.assertEqual(route._local_exclusion({"local": over}, config, fresh, "implement"), reason)
 
     def test_placement_constraint_rows_wait_and_malformed_or_late_retry_do_not(self):
         # route.py labels an off-constraint lane as lane_id/model with reason placement_constraint (route.py:1559).

@@ -881,7 +881,7 @@ def route_after_dispatch_failures(
             *prior,
             *({"cand": lane, "reason": f"lane_excluded:{lane}:dispatch_failed"} for lane in sorted(excluded)),
         ]
-        cap = ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", route.REMOTE_HOST_LOAD_EXCLUSION)
+        cap = ("plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", "local_busy", route.REMOTE_HOST_LOAD_EXCLUSION)
         if (not result.get("placement") and result.get("reason") in _LANE_EXCLUSION_REASONS
                 and not any(item.get("reason") in cap for item in prior)):
             result["reason"] = "all_lanes_failed"
