@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from tests.synthetic_shapes import mail_address
 from tests.test_remote_dispatch import FAKE_SCRIPT
 from workro import accept, dispatch, exec_local, orca_remote, remote_dispatch, route, scheduler
 from workro.ledger import Ledger
+from workro.scheduler_graph import HIGH_RISK_REVIEW_ROLES
 
 
 class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
@@ -261,10 +263,61 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                 self.assertRegex(task, pattern)
                 self.assertNotIn(task, every, (node, attempt))
                 every.add(task)
-        for node in ("Rev_Upper", "a:b_c", "x" * 45 + "_y"):
+        # An id refused only for its length before gets the shortened name.
+        self.assertRegex(remote_dispatch._agy_review_task("x" * 45 + "_y", 1), r"^revu-x{32}-[0-9a-f]{10}$")
+        long_id = "0123456789abcdef-1-rev-attempt-2-blind_primary"
+        for node in ("Rev_Upper", "a:b_c", long_id + ":x", long_id + "X", long_id + "/x", "-" + long_id,
+                     "_" + long_id, long_id + "\n"):
             with self.subTest(rejected=node):
                 self.assertIsNone(remote_dispatch._agy_review_task(node, 1))
                 self.assertIsNone(remote_dispatch._agy_review_task(node, 2))
+
+    def test_agy_review_task_names_at_the_length_limit(self):
+        for node, name in (
+            ("x" * 44, "rev-" + "x" * 44),
+            ("x" * 45, "revu-" + "x" * 32 + "-" + hashlib.sha256(b"x" * 45).hexdigest()[:10]),
+            # A name that fitted before keeps its double hyphen; a newly shortened one has none.
+            ("x" * 31 + "-_y", "revu-" + "x" * 31 + "--" + hashlib.sha256(b"x" * 31 + b"-_y").hexdigest()[:10]),
+            ("x" * 31 + "-" + "y" * 13, "revu-" + "x" * 31 + "-" + hashlib.sha256(b"x" * 31 + b"-" + b"y" * 13).hexdigest()[:10]),
+        ):
+            with self.subTest(node=node):
+                self.assertEqual(remote_dispatch._agy_review_task(node, 1), name)
+
+    def test_agy_review_task_names_for_every_high_risk_seat_and_round(self):
+        run = "0123456789abcdef"
+        names = {}
+        for task_id in (f"{run}-1", f"{run}-123", "a" * 128):
+            for review_round in (1, 2, 3):
+                stem = f"{task_id}-rev" + (f"-attempt-{review_round}" if review_round > 1 else "")
+                for role in HIGH_RISK_REVIEW_ROLES:
+                    for attempt in (1, 2, 3):
+                        node = f"{stem}-{role}"
+                        with self.subTest(node=node, attempt=attempt):
+                            task = remote_dispatch._agy_review_task(node, attempt)
+                            self.assertRegex(task or "", r"\A[a-z0-9][a-z0-9-]{0,47}\Z")
+                            names[(node, attempt)] = task
+        self.assertEqual(len(names), 81)
+        self.assertEqual(len(set(names.values())), len(names), names)
+
+    def test_agy_review_of_second_go_round_is_dispatched_and_collected(self):
+        ledger, tip, digest, worker, now = self._prepare_agy_review_repo()
+        log = self.root / "agy.log"
+        with patch.dict(os.environ, {"FAKE_LOG": str(log), "FAKE_WAIT_STDOUT": "", "FAKE_WAIT_RC": "0"}):
+            for role in ("blind_primary", "blind_secondary"):
+                with self.subTest(role=role):
+                    node = f"0123456789abcdef-1-rev-attempt-2-{role}"
+                    execution = self._submit_agy_review(ledger, node, now)
+                    task = "revu-0123456789abcdef-1-rev-attempt-2-" + hashlib.sha256(node.encode()).hexdigest()[:10]
+                    self.assertEqual(execution.branch, f"workro/{task}")
+                    self.assertIn(f"--task\n{task}\n", log.read_text(encoding="utf-8").replace("ARG=", ""))
+                    self._push_review_verdict(worker, tip, execution, digest=digest)
+                    code, (result,), _ = self.invoke("collect", node)
+                    self.assertEqual((code, result["reason"]), (0, "pushed"), result)
+                    _, receipt, bad = dispatch.latest_node(ledger.read_events(), node)
+                    collected, _ = dispatch.driver_review(
+                        self.state, node, receipt, bad, self.REPO, self.base_sha, tip, diff_sha256=digest,
+                    )
+                    self.assertEqual(collected["verdict"], "approve")
 
     def _prepare_agy_review_repo(self):
         self.bare_remote = self.root / "origin.git"
