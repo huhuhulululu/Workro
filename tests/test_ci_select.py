@@ -96,7 +96,7 @@ class TestPlanMacOSNeed(unittest.TestCase):
     """Run the workflow's real plan step against fixture repos for each event type."""
 
     def make_repo(self, tmp, changes):
-        root = Path(tmp) / "repo"
+        root = Path(os.path.realpath(tmp)) / "repo"
         for name, content in PLAN_FIXTURE.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,11 +226,11 @@ class TestPlanMacOSNeed(unittest.TestCase):
     def test_push_unreachable_before_fails_closed_instead_of_diffing_parent(self):
         with tempfile.TemporaryDirectory() as tmp:
             origin, base = self.make_multi_commit_push(tmp)
-            clone = Path(tmp) / "clone"
-            git(Path(tmp), "clone", "-q", "--depth=2", "--branch", "feature", f"file://{origin}", str(clone))
+            clone = origin.parent / "clone"
+            git(origin.parent, "clone", "-q", "--depth=2", "--branch", "feature", f"file://{origin}", str(clone))
             with self.assertRaises(subprocess.CalledProcessError):
                 git(clone, "cat-file", "-e", f"{base}^{{commit}}")
-            git(clone, "remote", "set-url", "origin", str(Path(tmp) / "missing-origin"))
+            git(clone, "remote", "set-url", "origin", str(origin.parent / "missing-origin"))
             # Sanity: the parent-only range is docs-only and would select nothing.
             self.assertEqual(git(clone, "diff", "--name-only", "HEAD^1", "HEAD"), "docs/guide.md")
             need, out = self.run_plan(clone, event="push", before=base)
@@ -352,7 +352,7 @@ class TestPRSelection(unittest.TestCase):
 
     def test_macos_follows_transitive_test_helpers_without_looping_on_cycles(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             files = {
                 "tests/test_helper_only.py": "from tests import _first\n",
                 "tests/_first.py": "from .nested import second\n",
@@ -371,7 +371,7 @@ class TestPRSelection(unittest.TestCase):
 
     def test_macos_treats_a_positional_wait_argument_as_a_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             test = "tests/test_positional_wait.py"
             path = root / test
             path.parent.mkdir()
@@ -380,7 +380,7 @@ class TestPRSelection(unittest.TestCase):
 
     def test_macos_filters_changed_modules_and_fixed_node_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             (root / "tests").mkdir()
             pure = "tests/test_logic.py"
             shell = "tests/test_shell.py"
@@ -408,7 +408,7 @@ python() {
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             (root / "tests").mkdir()
             (root / "tests/test_logic.py").write_text("assert 2 + 2 == 4\n", encoding="utf-8")
             result = subprocess.run(
@@ -424,7 +424,7 @@ python() {
 
     def test_macos_selection_is_empty_for_docs_and_pure_linux_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             for name, content in PLAN_FIXTURE.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -453,7 +453,7 @@ python() {
 
     def test_script_path_and_basename_in_nested_tests(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             files = {
                 "scripts/cloud/run-tool.sh": "#!/bin/sh\n",
                 "scripts/cloud/helper.py": "VALUE = 1\n",
@@ -915,6 +915,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         diff_paths=(),
         changed_status_bytes=b"",
         changed_path_override=None,
+        xdist_available=True,
         skip_phase="",
         suite_rc=0,
         serial_rc=0,
@@ -989,6 +990,9 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                             sys.stdout.buffer.write(Path(override).read_bytes())
                             sys.exit(0)
                         os.execv(os.environ["TEST_PYTHON"], [os.environ["TEST_PYTHON"], "-I", "-B", os.environ["TEST_CHANGED_PATHS"], *args[1:]])
+                    if args == ["-c", "import xdist"]:
+                        rec("xdist_check", *args)
+                        sys.exit(0 if os.environ["TEST_XDIST_AVAILABLE"] == "1" else 1)
                     if args[:2] == ["-m", "pytest"] and "--collect-only" in args:
                         rec("collect", *args[2:])
                         if "tests" in args:
@@ -1014,6 +1018,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                                 inner = '<skipped type="pytest.skip"/>' if skipped else ('<failure message="boom"/>' if rc != 0 else "")
                                 cases.append(f'<testcase classname="{cls}" name="{pieces[-1]}">{inner}</testcase>')
                         Path(junit).write_text("<testsuite>" + "".join(cases) + "</testsuite>", encoding="utf-8")
+                        rec("junit", Path(junit).name, "<failure" in Path(junit).read_text(encoding="utf-8"))
                         if rc != 0:
                             print("1 failed in 0.01s")
                         elif skipped:
@@ -1057,6 +1062,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 "TEST_DIFF_NAME_STATUS": str(diff_name_status),
                 "TEST_CALL_LOG": str(call_log),
                 "TEST_SKIP_PHASE": skip_phase,
+                "TEST_XDIST_AVAILABLE": "1" if xdist_available else "0",
                 "TEST_SUITE_RC": str(suite_rc),
                 "TEST_SERIAL_RC": str(serial_rc),
             }
@@ -1122,8 +1128,9 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
         self.assertEqual(len(pytest_calls), 1, pytest_calls)
         parallel_only = pytest_calls[0]
-        self.assertIn("-n", parallel_only)
-        self.assertIn("loadfile", parallel_only)
+        self.assertIn("-n auto --dist loadfile", " ".join(parallel_only))
+        self.assertIn("--durations=10", parallel_only)
+        self.assertNotIn("falling back to serial", part_results[0].stdout)
         self.assertEqual(sorted(a for a in parallel_only if a.startswith("tests/")), expected_without)
         self.assertFalse(any(a.startswith("--deselect") for a in parallel_only), parallel_only)
 
@@ -1140,8 +1147,9 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         pytest_calls2 = [c[1:] for c in calls2 if c[0] == "pytest"]
         self.assertEqual(len(pytest_calls2), 2, pytest_calls2)
         parallel, serial = pytest_calls2
-        self.assertIn("-n", parallel)
-        self.assertIn("loadfile", parallel)
+        self.assertIn("-n auto --dist loadfile", " ".join(parallel))
+        self.assertIn("--durations=10", parallel)
+        self.assertIn("--durations=10", serial)
         parallel_targets = [a for a in parallel if a.startswith("tests/")]
         self.assertEqual(sorted(parallel_targets), expected_without)
         self.assertFalse(any(a.startswith("--deselect") for a in parallel), parallel)
@@ -1154,6 +1162,35 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
             ["tests/test_workro_run.py::Serial::test_one", "tests/test_workro_run.py::Serial::test_two"],
         )
         self.assertFalse(any(a.startswith("--deselect") for a in serial), serial)
+
+    def test_ubuntu_pr_falls_back_to_serial_when_xdist_import_fails(self):
+        for with_serial in (False, True):
+            with self.subTest(with_serial=with_serial):
+                diff = ["tests/test_readings.py"]
+                if with_serial:
+                    diff.append("tests/test_workro_run.py")
+                plan, _, parts, join, calls = self._run_ubuntu_fanout(
+                    diff_paths=diff, changed_path_override=b"tests/test_route_scenarios.py\0", xdist_available=False,
+                )
+                self.assertEqual(plan.returncode, 0, plan.stderr)
+                self.assertEqual([part.returncode for part in parts], [0])
+                self.assertEqual(join.returncode, 0, join.stderr)
+                kinds = [call[0] for call in calls]
+                self.assertLess(kinds.index("xdist_check"), kinds.index("pytest"))
+                self.assertEqual(parts[0].stdout.splitlines().count(
+                    "pytest-xdist unavailable; falling back to serial pytest."), 1)
+                runs = [call[1:] for call in calls if call[0] == "pytest"]
+                self.assertEqual(len(runs), 2 if with_serial else 1)
+                for run in runs:
+                    self.assertIn("--durations=10", run)
+                    self.assertFalse(any(a.startswith("--deselect") or a in ("-n", "--dist") for a in run))
+                self.assertCountEqual([a for a in runs[0] if a.startswith("tests/")], [
+                    *UBUNTU_PR_ALWAYS_ON_TARGETS, "tests/test_readings.py", "tests/test_route_scenarios.py",
+                ])
+                if with_serial:
+                    self.assertEqual([a for a in runs[1] if a.startswith("tests/")], [
+                        "tests/test_workro_run.py::Serial::test_one", "tests/test_workro_run.py::Serial::test_two",
+                    ])
 
     def test_ubuntu_pr_runs_serial_workro_run_and_records_junit_even_when_parallel_fails(self):
         cases = (
@@ -1177,6 +1214,9 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 self.assertIn("-n", pytest_calls[0])
                 self.assertNotIn("-n", pytest_calls[1])
                 self.assertTrue(all(a.startswith("tests/test_workro_run.py::") for a in pytest_calls[1] if a.startswith("tests/")))
+                self.assertEqual([c[1:] for c in calls if c[0] == "junit"], [
+                    ["suite.xml", suite_rc != 0], ["serial.xml", serial_rc != 0],
+                ])
                 self.assertIn(["leak"], calls)
 
     def test_ubuntu_pr_fanout_five_parts_for_s1b_go_push_and_docs_only(self):

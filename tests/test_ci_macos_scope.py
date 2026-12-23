@@ -192,7 +192,7 @@ class MacOSSuiteSelectionTests(unittest.TestCase):
 
     def test_macos_suite_refuses_a_root_other_than_the_working_directory(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            changed_paths.macos_suite_targets(tmp)
+            changed_paths.macos_suite_targets(os.path.realpath(tmp))
 
 
 class WorkflowScopeTests(unittest.TestCase):
@@ -244,6 +244,8 @@ class WorkflowScopeTests(unittest.TestCase):
                     import sys
 
                     args = sys.argv[1:]
+                    if args == ["-c", "import xdist"]:
+                        sys.exit(0)
                     if args[:2] == ["-m", "pytest"] and "--collect-only" in args:
                         with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps(["collect", *args[2:]]) + "\\n")

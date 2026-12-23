@@ -44,6 +44,8 @@ import sys
 args = sys.argv[1:]
 hosted = "WORKRO_GATE_MODE" in os.environ
 count = 0
+if args == ["-c", "import xdist"]:
+    sys.exit(0)
 
 
 def node_ids(path):
@@ -59,12 +61,17 @@ def node_ids(path):
                 if node.name.startswith("Test") or bases.intersection({"TestCase", "IsolatedAsyncioTestCase"}):
                     yield from collect(node.body, f"{parent}::{node.name}")
 
-    return list(collect(ast.parse(Path(path).read_text(encoding="utf-8")).body, path))
+    nodes = collect(ast.parse(Path(path).read_text(encoding="utf-8")).body, path)
+    return [node + os.environ.get("PARAM_SUFFIX", "") for node in nodes]
 
 
 if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
     phase = "collect"
     assert {"-q", "--color=no"} < set(args) and "no:cacheprovider" in args
+    collecting = "serial" if "tests/test_workro_run.py" in args else "suite"
+    if os.environ.get("EMPTY_COLLECTION") == collecting:
+        print("no tests collected in 0.01s")
+        sys.exit(5)
     if "tests" in args:
         assert "--ignore=tests/test_workro_run.py" in args
         paths = sorted(str(path) for path in Path("tests").rglob("test_*.py"))
@@ -82,6 +89,8 @@ if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
                 print("\\n".join(node_ids(target)))
     if os.environ.get("SKIP_PHASE") == "collect":
         print("SKIPPED [1] tests/test_gone.py:1: synthetic")
+    if os.environ.get("COLLECT_WARNING"):
+        print('  warnings.warn("old suite::case selector")')
 elif hosted and args[:2] == ["-m", "pytest"]:
     share = [arg for arg in args if arg.startswith("tests/")]
     phase = "serial" if share[0].startswith("tests/test_workro_run.py::") else "suite"
@@ -97,9 +106,13 @@ elif hosted and args[:2] == ["-m", "pytest"]:
     for arg in share:
         items = [arg] if "::" in arg else node_ids(arg)
         for item in items:
-            path, *middle, name = item.split("::")
+            address = item.removesuffix(os.environ.get("PARAM_SUFFIX", ""))
+            path, *middle, name = address.split("::")
+            name += item[len(address):]
             classname = ".".join([path[:-3].replace("/", "."), *middle])
             skip = '<skipped type="pytest.skip"/>' if skipped else ""
+            if os.environ.get("XFAIL_PHASE") == phase and count == 0:
+                skip = '<skipped type="pytest.xfail"/>'
             cases += f'<testcase classname="{classname}" name="{name}">{skip}</testcase>'
             count += 1
     Path(report).write_text(f"<testsuite>{cases}</testsuite>")
@@ -112,6 +125,8 @@ elif args[:2] == ["-m", "pytest"]:
     (report,) = [arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")]
     skipped = os.environ.get("SKIP_PHASE") == phase
     skip = "<skipped/>" if skipped else ""
+    if os.environ.get("XFAIL_PHASE") == phase:
+        skip = '<skipped type="pytest.xfail"/>'
     Path(report).write_text(f'<testsuite><testcase name="synthetic">{skip}</testcase></testsuite>')
 elif args[-1:] == ["scripts/leak_scan.py"]:
     phase = "leak"
@@ -133,6 +148,8 @@ if phase not in ("leak", "collect") and os.environ.get("SILENT_PHASE") != phase:
         summary = "1 failed"
     elif skipped:
         summary = "1 skipped"
+    elif os.environ.get("XFAIL_PHASE") == phase:
+        summary = (f"{count - 1} passed, " if count > 1 else "") + "1 xfailed"
     print(f"{summary} in 0.01s")
 sys.exit(1 if failed else 0)
 """
@@ -266,6 +283,14 @@ class MergeGateTests(MergeGateFixture):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("suite failed (missing pytest summary", self.record.read_text(encoding="utf-8"))
+
+    def test_single_machine_expected_failure_keeps_the_record_readable(self):
+        head = self.commit("head.txt", "head", self.base)
+        result = self.gate(self.base, head, XFAIL_PHASE="serial")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = self.record.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertRegex(lines[2], GATE_SUMMARY)
 
     def test_g4_refuses_every_invalid_input_before_merging(self):
         first = self.commit("base.txt", "first", self.base)
@@ -604,6 +629,11 @@ class HostedMergeGateTests(_HostedGateFixture):
         self.assertNotEqual(self.hosted("plan", head, script=weighted).returncode, 0)
         self.assertFalse(self.plan_path.exists())
 
+    def test_regate_uses_the_original_file_order_without_split_cases(self):
+        plan = self.plan(self.suite("alpha", "w4_regate"))
+        self.assertEqual([part["files"] for part in plan["parts"]],
+                         [[], [], ["tests/test_alpha.py"], [REGATE_FILE], [], [], [], []])
+
     def test_j_a_head_cannot_replace_the_judge(self):
         marker = self.directory / "marker"
         gate = "scripts/ci/merge_gate.sh"
@@ -905,8 +935,9 @@ class CIFanOutTests(_HostedGateFixture):
             with self.subTest(case=name):
                 assert_ci_red(reason, tamper)
 
-        # xfail stays green
-        self.changed(3, junit=[{**case3[0], "skipped": "pytest.xfail"}, *case3[1:]])()
+        # Pytest includes expected failures in both JUnit and the terminal summary.
+        self.changed(3, junit=[{**case3[0], "skipped": "pytest.xfail"}, *case3[1:]],
+                     suite_summary=f"{len(case3) - 1} passed, 1 xfailed, 1 warning in 0.01s")()
         self.assertEqual(self.ci_call("join", part_count="5").returncode, 0)
 
         # Mismatched caller Python version is refused
@@ -914,6 +945,72 @@ class CIFanOutTests(_HostedGateFixture):
         bad_py = self.ci_call("join", part_count="5", py_version=wrong_py)
         self.assertEqual(bad_py.returncode, 2)
         self.assertIn(f"expected Python {wrong_py}", bad_py.stderr)
+
+    def test_requested_phase_must_collect_tests_even_when_another_phase_passes(self):
+        self.suite("alpha")
+        selection = self.directory / "selection"
+        selection.write_bytes(b"tests/test_alpha.py\0tests/test_workro_run.py\0")
+        for phase in ("suite", "serial"):
+            for selected in (False, True):
+                with self.subTest(phase=phase, selected=selected):
+                    options = {"WORKRO_GATE_SELECTION": str(selection)} if selected else {}
+                    result = self.ci_call("plan", EMPTY_COLLECTION=phase, **options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("exit=5", result.stderr)
+                    self.assertFalse(self.plan_path.exists())
+
+    def test_fixed_node_overlapping_a_module_must_exist_and_run_once(self):
+        self.suite("alpha")
+        module = "tests/test_vendor_legacy_smoke.py"
+        method = "test_d_manifest_matches_vendored_files_bijection"
+        node = f"{module}::VendorLegacySmokeTests::{method}"
+        selection = self.directory / "selection"
+        selection.write_bytes(f"{node}\0{module}\0".encode())
+        body = "import unittest\nclass VendorLegacySmokeTests(unittest.TestCase):\n    def test_other(self): pass"
+        self.commit(module, body)
+        stale = self.ci_call("plan", part_count=1, WORKRO_GATE_SELECTION=str(selection))
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn(node, stale.stderr)
+        self.assertFalse(self.plan_path.exists())
+
+        self.commit(module, body + f"\n    def {method}(self): pass")
+        result = self.ci_call("plan", part_count=1, WORKRO_GATE_SELECTION=str(selection))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan["collected"], [node, f"{module}::VendorLegacySmokeTests::test_other"])
+        self.assertEqual(plan["parts"][0]["files"], [module])
+        self.assertEqual(plan["parts"][0]["cases"], [])
+        self.assertEqual(self.ci_call("part", part_count=1, WORKRO_GATE_PART="0").returncode, 0)
+        self.assertEqual(self.ci_call("join", part_count=1).returncode, 0)
+
+    def test_warning_and_parameter_separators_and_expected_failures(self):
+        self.suite("cli", "other")
+        selection = self.directory / "selection"
+        self.env.update(COLLECT_WARNING="1", PARAM_SUFFIX="[suite::case]")
+        selection.write_bytes(b"tests/test_cli.py\0tests/test_cli.py::test_cli[suite\0")
+        truncated = self.ci_call("plan", part_count=1, WORKRO_GATE_SELECTION=str(selection))
+        self.assertNotEqual(truncated.returncode, 0)
+        self.assertIn("invalid Linux target record", truncated.stderr)
+
+        selection.write_bytes(b"tests/test_cli.py\0tests/test_cli.py::test_cli[suite::case]\0"
+                              b"tests/test_other.py\0tests/test_other.py::test_other\0tests/test_workro_run.py\0")
+        result = self.ci_call("plan", part_count=1, WORKRO_GATE_SELECTION=str(selection))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan["collected"], [
+            "tests/test_cli.py::test_cli[suite::case]", "tests/test_other.py::test_other[suite::case]",
+            f"{SERIAL_FILE}::Serial::test_one", f"{SERIAL_FILE}::Serial::test_two",
+        ])
+        part = self.ci_call("part", part_count=1, WORKRO_GATE_PART="0", XFAIL_PHASE="suite")
+        self.assertEqual(part.returncode, 0, part.stderr)
+        report = self.read(0)
+        self.assertEqual(report["suite_summary"], "1 passed, 1 xfailed in 0.01s")
+        self.assertEqual(report["junit"][0], {
+            "classname": "tests.test_cli", "name": "test_cli[suite::case]", "skipped": "pytest.xfail",
+        })
+        joined = self.ci_call("join", part_count=1)
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+        self.assertEqual(self.record.read_text(encoding="utf-8").splitlines()[1], "2 passed in 0.01s")
 
     def test_c_one_part_selection_docs_only_idle_parts_and_refusals(self):
         self.suite("alpha", "beta")
@@ -1032,6 +1129,23 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
             self.assertNotIn("permissions", settings, f"{job_id} must not declare job permissions")
             if job_id in ("plan", "plan-py39", "plan-py312", "part-py39", "part-py312"):
                 self.assertNotIn("ubuntu", settings["name"].lower(), f"{job_id} name must not contain ubuntu")
+                self.assertEqual(settings["if"], "github.event_name != 'pull_request' || github.event.pull_request.draft == false")
+        for version, runner in (("3.9", "ubuntu-24.04"), ("3.12", "ubuntu-latest")):
+            suffix = "py" + version.replace(".", "")
+            for stage in ("plan", "part"):
+                job = yaml_children(jobs, f"{stage}-{suffix}")
+                settings = yaml_mapping(job)
+                self.assertEqual(settings["runs-on"], runner)
+                self.assertEqual(yaml_mapping(yaml_children(job, "env"))["CI_PYTHON_VERSION"], version)
+                self.assertEqual(settings["needs"], "plan" if stage == "plan" else f"[plan, plan-{suffix}]")
+                if stage == "part":
+                    self.assertEqual(yaml_mapping(yaml_children(job, "strategy"))["fail-fast"], "false")
+        self.assertEqual(text.count('python-version: ${{ env.CI_PYTHON_VERSION }}'), 2)
+        join_block = text.split('\n  test:\n', 1)[1].split('\n  test-macos:\n', 1)[0]
+        self.assertIn('python-version: ${{ matrix.python-version }}', join_block)
+        self.assertIn("PART_RESULT: ${{ matrix.python-version == '3.9' && needs.part-py39.result || needs.part-py312.result }}",
+                      join_block)
+        self.assertIn("pattern: ci-part-py${{ matrix.python-version }}-${{ github.run_attempt }}-*", join_block)
         self.assertNotIn("merge-gate-record", text)
 
         join_settings = yaml_mapping(yaml_children(jobs, "test"))
@@ -1058,6 +1172,8 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
             ("plan_py39_failed", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "failure", "PLAN_PY312_RESULT": "success", "PART_RESULT": "success"}, 1),
             ("plan_py312_cancelled", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "cancelled", "PART_RESULT": "success"}, 1),
             ("own_part_failed", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "failure"}, 1),
+            ("own_part_cancelled", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "cancelled"}, 1),
+            ("own_part_skipped", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "skipped"}, 1),
         ):
             with self.subTest(case=label):
                 res = subprocess.run(["bash", "-c", script], env={"PATH": os.defpath, **env}, capture_output=True, text=True)

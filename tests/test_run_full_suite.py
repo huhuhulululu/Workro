@@ -161,6 +161,8 @@ import subprocess
 import sys
 
 argv = sys.argv[1:]
+if argv == ["-c", "import xdist"]:
+    sys.exit(0)
 if len(argv) >= 2 and argv[0] == "-m" and argv[1] == "pytest" and "--collect-only" in argv:
     if os.environ.get("TEST_HAS_PYTEST") == "1":
         proc = subprocess.run([os.environ["TEST_COLLECTOR_PYTHON"], "-B", *argv])
@@ -266,7 +268,7 @@ def _extract_pytest_selection_args(argv: list[str]) -> list[str]:
     i = 2
     while i < len(argv):
         arg = argv[i]
-        if arg in ("-q", "--quiet", "-v", "--verbose"):
+        if arg in ("-q", "--quiet", "-v", "--verbose", "--disable-warnings"):
             i += 1
         elif arg in ("-n", "--dist", "--junitxml", "--durations", "-p", "--color"):
             if i + 1 >= len(argv):

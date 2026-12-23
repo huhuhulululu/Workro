@@ -8,7 +8,6 @@ PART_COUNT=8
 SERIAL_INDEXES_STR="0 1"
 # A timed whole file that needs its own part gets a line "# weight <path> <positive-integer>".
 # gate-weights: start
-# weight tests/test_w4_regate.py 600
 # gate-weights: end
 
 # Judge with this file only, never with a copy from the merged tree.
@@ -263,9 +262,12 @@ SERIAL_FILE = 'tests/test_workro_run.py'
 SPLIT_FILE = 'tests/test_s1b_go.py'
 SPLIT_CASE_WEIGHT = 100
 TREE = re.compile(r'[0-9a-f]{40}')
-# Same expression as GATE_SUMMARY in src/workro/ship.py.
-SUMMARY = re.compile(r'[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*'
-                     r' in [0-9]+\.[0-9]{2}s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?')
+DURATION = r' in [0-9]+\.[0-9]{2}s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?'
+# The final record must match GATE_SUMMARY in src/workro/ship.py. Individual
+# pytest reports can also contain expected failures and non-strict XPASSes.
+SUMMARY = re.compile(r'[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*' + DURATION)
+PART_SUMMARY = re.compile(r'[1-9][0-9]* (?:passed|xfailed|xpassed)'
+                          r'(?:, [1-9][0-9]* (?:deselected|xfailed|xpassed|warnings?))*' + DURATION)
 
 
 class Refused(Exception):
@@ -313,9 +315,11 @@ def read_canonical(path, label, fields):
 
 
 def pair(node_id):
-    pieces = node_id.split('::')
+    # pytest's JUnit writer keeps the entire parameter suffix in the case name.
+    address, bracket, params = node_id.partition('[')
+    pieces = address.split('::')
     require(len(pieces) >= 2 and all(pieces) and pieces[0].endswith('.py'), f'unreadable node id {node_id!r}')
-    return '.'.join([pieces[0][:-3].replace('/', '.'), *pieces[1:-1]]), pieces[-1]
+    return '.'.join([pieces[0][:-3].replace('/', '.'), *pieces[1:-1]]), pieces[-1] + bracket + params
 
 
 def file_of(node_id):
@@ -375,8 +379,7 @@ def parse_selection(selection_path, scratch):
             not item.startswith('-') and '\n' not in item and '\r' not in item and '\\' not in item,
             f'CI FAIL: invalid Linux target record: {item}',
         )
-        pieces = item.split('::')
-        file_part = pieces[0]
+        file_part = file_of(item)
         path = Path(file_part)
         require(
             bool(file_part) and file_part.endswith('.py')
@@ -386,21 +389,22 @@ def parse_selection(selection_path, scratch):
         )
         require(Path(os.path.realpath(path)).is_relative_to(root),
                 f'CI FAIL: invalid Linux target record: {item}')
-        if len(pieces) > 1:
-            require(all(pieces), f'CI FAIL: invalid Linux target record: {item}')
+        if '::' in item:
+            require(all(item.partition('[')[0].split('::')), f'CI FAIL: invalid Linux target record: {item}')
         if item not in seen:
             seen.add(item)
             unique.append(item)
     require(bool(unique), 'CI FAIL: no PR tests selected')
     whole_files = {item for item in unique if '::' not in item}
     effective = [item for item in unique if '::' not in item or file_of(item) not in whole_files]
-    partial_files = sorted({file_of(item) for item in effective if '::' in item} - {SERIAL_FILE, SPLIT_FILE})
     suite_targets = [item for item in effective if file_of(item) != SERIAL_FILE]
     serial_targets = [item for item in effective if file_of(item) == SERIAL_FILE]
     scratch = Path(scratch)
     (scratch / 'select-suite').write_bytes(b''.join(t.encode('utf-8') + b'\0' for t in suite_targets))
     (scratch / 'select-serial').write_bytes(b''.join(t.encode('utf-8') + b'\0' for t in serial_targets))
-    (scratch / 'partial-files').write_text(canonical(partial_files), encoding='utf-8')
+    # Collect a whole module once, but retain overlapping fixed selectors for
+    # validation. Passing both to pytest can suppress other cases in the module.
+    (scratch / 'requested').write_text(canonical(unique), encoding='utf-8')
 
 
 def pack(collected, weights, partial_files=()):
@@ -414,6 +418,10 @@ def pack(collected, weights, partial_files=()):
     partial_set = set(partial_files)
     counts = Counter(file_of(node_id) for node_id in collected)
     split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
+    if split_cases:
+        # Reserve room for the expensive class fixture only when balancing
+        # against individual Go cases. Otherwise keep the whole-file weights.
+        weights.setdefault('tests/test_w4_regate.py', 6 * SPLIT_CASE_WEIGHT)
     partial_by_file = {}
     for node_id in collected:
         path = file_of(node_id)
@@ -525,17 +533,21 @@ def read_plan(path, run_id, attempt, tree):
     return plan
 
 
-def write_plan(path, run_id, attempt, tree, started_at, log, partial_path):
-    partial_files = json.loads(Path(partial_path).read_text(encoding='utf-8'))
-    if DOCS_ONLY:
-        collected = []
-    else:
-        lines = Path(log).read_text(encoding='utf-8').splitlines()
-        collected = sorted(set(line for line in lines if '::' in line))
-        for node_id in collected:
-            pair(node_id)
-    collected_files = {file_of(node_id) for node_id in collected}
-    partial_files = sorted(path_item for path_item in partial_files if path_item in collected_files)
+def matches_target(node_id, target):
+    # pytest also accepts a class or an unparametrized function as a target.
+    address = node_id.partition('[')[0]
+    return node_id == target or address == target or address.startswith(target + '::')
+
+
+def write_plan(path, run_id, attempt, tree, started_at, scratch):
+    scratch = Path(scratch)
+    collected = sorted(set((scratch / 'collected').read_text(encoding='utf-8').splitlines()))
+    requested = json.loads((scratch / 'requested').read_text(encoding='utf-8'))
+    for target in requested:
+        if '::' in target:
+            require(any(matches_target(nid, target) for nid in collected),
+                    f'CI FAIL: invalid Linux target record: {target}')
+    partial_files = sorted(set(map(file_of, requested)) - set(requested) - {SERIAL_FILE, SPLIT_FILE})
     files, parts = pack(collected, read_weights(), partial_files)
     plan = {'tree': tree, 'run_id': run_id, 'run_attempt': attempt, 'part_count': PART_COUNT,
             'files': files, 'collected': collected, 'parts': parts}
@@ -614,18 +626,27 @@ def check_result(result, part, run_id, attempt, tree, ids):
     serial_ids = [nid for nid in ids if file_of(nid) == SERIAL_FILE]
     for key, expected_ids in (('suite_summary', suite_ids), ('serial_summary', serial_ids)):
         if expected_ids:
-            require(type(result[key]) is str and SUMMARY.fullmatch(result[key]), f'{label} has no passing summary')
+            summary = result[key]
+            require(type(summary) is str and PART_SUMMARY.fullmatch(summary), f'{label} has no passing summary')
+            require(passing_count(summary) == len(expected_ids), f'{label} summary count differs from its assignment')
         else:
             reason = f'{label} has a summary for an empty share' if not ids else f'{label} has an unexpected summary'
             require(result[key] is None, reason)
     return ran
 
 
+def passing_count(summary):
+    # The gate record has a single count for successful checks. Keep pytest's
+    # detailed outcomes in the part reports and logs.
+    return sum(int(n) for n in re.findall(r'([0-9]+) (?:passed|xfailed|xpassed)', summary))
+
+
 def sum_summaries(summaries, label):
     require(summaries, f'no {label} tests ran')
     totals, seconds = Counter(), Decimal(0)
     for summary in summaries:
-        for count, word in re.findall(r'([0-9]+) (passed|deselected|warning)', summary):
+        totals['passed'] += passing_count(summary)
+        for count, word in re.findall(r'([0-9]+) (deselected|warning)', summary):
             totals[word] += int(count)
         seconds += Decimal(re.search(r' in ([0-9]+\.[0-9]{2})s', summary)[1])
     clauses = [f"{totals['passed']} passed"]
@@ -636,6 +657,11 @@ def sum_summaries(summaries, label):
     line = f"{', '.join(clauses)} in {seconds:.2f}s"
     require(SUMMARY.fullmatch(line), f'the {label} sum is not a passing summary')
     return line
+
+
+def single_summary(summary):
+    require(PART_SUMMARY.fullmatch(summary), 'invalid pytest summary')
+    print(sum_summaries([summary], 'single-machine'))
 
 
 def join(path, run_id, attempt, tree, results):
@@ -688,7 +714,7 @@ def join(path, run_id, attempt, tree, results):
 try:
     {
         'parse-selection': parse_selection, 'plan': write_plan, 'share': write_share,
-        'result': write_result, 'join': join,
+        'result': write_result, 'join': join, 'single-summary': single_summary,
     }[COMMAND](*sys.argv[8:])
 except Exception as exc:  # Every unforeseen shape is a refusal, never a pass.
     reason = str(exc) if isinstance(exc, Refused) else f'{COMMAND} check failed: {type(exc).__name__}'
@@ -754,6 +780,9 @@ PY
 run_pytest() {
   local phase="$1" rc=0 summary
   shift
+  if [[ "$checkout_mode" == 1 && "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
+    set -- --durations=10 "$@"
+  fi
   "$pytest_python" -m pytest -q -p no:cacheprovider --color=no \
     --junitxml="$scratch/$phase.xml" "$@" > "$scratch/$phase.log" 2>&1 || rc=$?
   cat -- "$scratch/$phase.log" >&2
@@ -769,6 +798,9 @@ run_pytest() {
   elif ! check_junit_skips "$scratch/$phase.xml"; then
     summary="$summary (failed: JUnit check)"
     rc=1
+  elif [[ -z "$mode" && ( "$summary" == *' xfailed'* || "$summary" == *' xpassed'* ) ]]; then
+    gate_python single-summary "$summary"
+    return $?
   fi
   printf '%s\n' "$summary"
   return "$rc"
@@ -777,15 +809,15 @@ run_pytest() {
 collect() {
   local rc=0
   # -rs reports a module that skips itself; it has no node ids, so it would vanish from the plan.
-  "$pytest_python" -m pytest --collect-only -q -rs -p no:cacheprovider --color=no "$@" \
+  "$pytest_python" -m pytest --collect-only -q -rs --disable-warnings -p no:cacheprovider --color=no "$@" \
     > "$scratch/collect.log" || rc=$?
-  # Exit 5 is an empty collection, which the plan reports when nothing at all was collected.
-  if [[ "$rc" -ne 0 && "$rc" -ne 5 ]] || grep -q '^SKIPPED ' "$scratch/collect.log"; then
+  # Each requested phase must supply node IDs, even if another phase collected tests.
+  if [[ "$rc" -ne 0 ]] || grep -q '^SKIPPED ' "$scratch/collect.log" ||
+    ! grep -E '^tests/.*\.py::' "$scratch/collect.log" >> "$scratch/collected"; then
     cat -- "$scratch/collect.log" >&2
-    printf 'merge-gate: test collection failed or skipped a module (exit=%s)\n' "$rc" >&2
+    printf 'merge-gate: test collection failed, collected no tests or skipped a module (exit=%s)\n' "$rc" >&2
     exit 1
   fi
-  cat -- "$scratch/collect.log" >> "$scratch/collected"
 }
 
 write_result() {
@@ -795,7 +827,7 @@ write_result() {
 
 if [[ "$mode" == plan ]]; then
   : > "$scratch/collected"
-  printf '[]\n' > "$scratch/partial-files"
+  printf '[]\n' > "$scratch/requested"
   if [[ "$docs_only" == 1 ]]; then
     :
   elif [[ -n "$selection" ]]; then
@@ -814,26 +846,26 @@ if [[ "$mode" == plan ]]; then
     collect tests --ignore=tests/test_workro_run.py
     collect tests/test_workro_run.py
   fi
-  gate_python plan "$plan" "$run_id" "$run_attempt" "$tree" "$WORKRO_GATE_STARTED_AT" \
-    "$scratch/collected" "$scratch/partial-files"
+  gate_python plan "$plan" "$run_id" "$run_attempt" "$tree" "$WORKRO_GATE_STARTED_AT" "$scratch"
   exit 0
 fi
 
 if [[ "$mode" == part ]]; then
   status=failed
   if gate_python share "$plan" "$run_id" "$run_attempt" "$tree" "$part" "$scratch"; then
-    share_suite=()
     if [[ -s "$scratch/share-suite" ]]; then
+      share_suite=()
       while IFS= read -r -d '' item; do share_suite+=("$item"); done < "$scratch/share-suite"
+      if [[ "$checkout_mode" == 0 ]] || "$pytest_python" -c 'import xdist' >/dev/null 2>&1; then
+        suite_summary="$(run_pytest suite -n auto --dist loadfile "${share_suite[@]}")" || suite_rc=$?
+      else
+        echo "pytest-xdist unavailable; falling back to serial pytest."
+        suite_summary="$(run_pytest suite "${share_suite[@]}")" || suite_rc=$?
+      fi
     fi
-    share_serial=()
     if [[ -s "$scratch/share-serial" ]]; then
+      share_serial=()
       while IFS= read -r -d '' item; do share_serial+=("$item"); done < "$scratch/share-serial"
-    fi
-    if [[ ${#share_suite[@]} -gt 0 ]]; then
-      suite_summary="$(run_pytest suite -n auto --dist loadfile "${share_suite[@]}")" || suite_rc=$?
-    fi
-    if [[ ${#share_serial[@]} -gt 0 ]]; then
       serial_summary="$(run_pytest serial "${share_serial[@]}")" || serial_rc=$?
     fi
     if [[ -e "$scratch/share-has-leak" ]]; then
