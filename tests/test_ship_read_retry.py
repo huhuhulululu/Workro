@@ -232,12 +232,37 @@ class ShipReadRetry(unittest.TestCase):
                 ("pull", changed(state="closed"), "pr_not_open"),
                 ("pull", changed(state=""), "pr_not_open"),
                 ("run", changed(head_sha=OTHER), "run_binding_mismatch"),
+                ("run", changed(head_sha=False), "run_binding_mismatch"),
+                ("run", changed(head_sha=0), "run_binding_mismatch"),
+                ("run", changed(head_sha=[]), "run_binding_mismatch"),
                 ("run", changed(event=""), "run_binding_mismatch"),
                 ("run", changed(conclusion="failure"), "gate_failed"),
                 ("merged_pull", changed(merge_commit_sha=None), "merge_unverified")):
             with self.subTest(read=name, reason=reason):
                 self.start()
                 self.assert_stopped(self.ship(name, [fault]), reason)
+
+    def test_empty_head_cannot_hide_another_gate_mismatch(self):
+        for wrong in (dict(id=RUN + 1), dict(head_branch="other"), dict(event="push"),
+                      dict(path="other.yml"), dict(repository={"full_name": "other/repo"}),
+                      dict(run_attempt=2), dict(status="unknown"), dict(conclusion="failure")):
+            with self.subTest(wrong=wrong):
+                self.start()
+                result = self.ship("run", [changed(head_sha="", **wrong)])
+                self.assert_stopped(result, "run_binding_mismatch")
+                self.assertEqual(self.reads.count("run"), 1)
+                self.assertEqual(self.sent(), (1, 0, 0))
+
+    def test_invalid_graphql_query_stops_despite_retry_advice(self):
+        message = "Your query exceeded the maximum node limit. Please remove some connections and try again."
+        for fault in (errors(message, type="MAX_NODE_LIMIT_EXCEEDED"),
+                      changed(errors=[{"message": message, "type": "MAX_NODE_LIMIT_EXCEEDED"}]),
+                      errors(message), errors(message, extensions={"code": "GRAPHQL_VALIDATION_FAILED"})):
+            with self.subTest(fault=fault):
+                self.start()
+                self.assert_stopped(self.ship("check_page", [fault]), "checks_unverified invalid_request")
+                self.assertEqual(self.reads.count("check_page"), 1)
+                self.assertEqual(self.sent(), (1, 0, 0))
 
     def test_e_unclear_merge_answer_and_failed_reads_of_the_pull_request(self):
         for count in (1, 5):
@@ -270,6 +295,19 @@ class ShipReadRetry(unittest.TestCase):
         result = self.ship("run", [waiting] * 3, timeout=10)
         self.assertEqual(result.stderr.splitlines()[-1], "workro-ship: gate_timeout")
         self.assertEqual(self.clock.pauses, [7, 3])
+
+    def test_resumed_gate_inspection_uses_the_existing_deadline(self):
+        self.cli.stop_at = "gate"
+        with self.assertRaises(test_ship.Interrupted):
+            self.ship()
+        result = self.ship("run", [ERROR], timeout=1)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.splitlines()[-1], "workro-ship: run_binding_mismatch server_error")
+        self.assertEqual(self.cli.statuses[-1]["description"], "run_binding_mismatch")
+        self.assertEqual(self.clock.pauses, [1])
+        self.assertEqual(self.reads.count("run"), 1)
+        self.assertEqual(self.sent(), (1, 0, 0))
+        self.assert_merged(self.ship(), pauses=0)
 
     def test_writes_are_sent_once(self):
         def failed_write(part):

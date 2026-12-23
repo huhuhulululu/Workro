@@ -306,15 +306,18 @@ def graphql_kind(errors):
     kinds = []
     for error in errors if isinstance(errors, list) else [errors]:
         error = error if isinstance(error, dict) else {}
-        kind, text = (str(error.get(key) or "").lower() for key in ("type", "message"))
-        if "rate_limit" in kind or "rate limit" in text:
+        extensions = error.get("extensions")
+        code = extensions.get("code") if isinstance(extensions, dict) else None
+        kind = str(error.get("type") or code or "").lower()
+        text = str(error.get("message") or "").lower()
+        if kind.startswith("rate_limit") or (not kind and "rate limit" in text):
             kinds.append("rate_limit")
         elif kind in ("forbidden", "insufficient_scopes", "unauthorized"):
             kinds.append("refused_credentials")
         elif kind == "not_found":
             kinds.append("not_found")
-        elif (kind in ("internal", "internal_error", "service_unavailable")
-              or re.search(r"something went wrong|timed? ?out|temporar|try again", text)):
+        elif (kind in ("internal", "internal_error", "internal_server_error", "service_unavailable", "timeout")
+              or (not kind and re.search(r"something went wrong|timed? ?out|temporarily unavailable", text))):
             kinds.append("server_error")
         else:
             kinds.append("invalid_request")
@@ -519,14 +522,20 @@ class Hosted:
             raise failure
         return value
 
-    def wait(self, probe, deadline, interval, reason):
+    @contextmanager
+    def read_deadline(self, deadline):
+        previous = self.deadline
         self.deadline = deadline
         try:
-            return wait_for(probe, deadline, interval, reason)
+            yield
         finally:
-            self.deadline = None
+            self.deadline = previous
 
-    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", dispatched=False):
+    def wait(self, probe, deadline, interval, reason):
+        with self.read_deadline(deadline):
+            return wait_for(probe, deadline, interval, reason)
+
+    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", missing_head=None):
         args = ["gh", "api", full_endpoint, "--hostname", self.host]
         data = None
         if body is not None:
@@ -541,7 +550,7 @@ class Hosted:
             try:
                 doc = parse(read_command(args, reason, env=self.env, data=data, timeout=timeout))
             except ReadFailed as exc:
-                if dispatched and exc.detail == "not_found":
+                if missing_head is not None and exc.detail == "not_found":
                     raise ReadFailed(reason, "run_not_found") from None
                 raise
             except (ValueError, RecursionError):
@@ -550,7 +559,7 @@ class Hosted:
                 return doc
             if full_endpoint == "graphql" and doc.get("errors"):
                 raise ReadFailed(reason, graphql_kind(doc["errors"]))
-            if dispatched and not doc.get("head_sha"):
+            if missing_head is not None and missing_head(doc):
                 raise ReadFailed(reason, "empty_head")
             return doc
 
@@ -563,9 +572,9 @@ class Hosted:
         except (ValueError, RecursionError):
             raise Refused(reason) from None
 
-    def api(self, endpoint, body=None, *, reason="api_failed", dispatched=False):
+    def api(self, endpoint, body=None, *, reason="api_failed", missing_head=None):
         url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
-        return self.api_endpoint(url, body, reason=reason, dispatched=dispatched)
+        return self.api_endpoint(url, body, reason=reason, missing_head=missing_head)
 
     def graphql(self, query, **variables):
         response = self.api("graphql", {"query": query, "variables": variables}, reason="checks_unverified")
@@ -660,14 +669,28 @@ class Hosted:
         return run_id
 
     def gate_run(self, endpoint, run_id, main):
-        # A run that this call has just dispatched may not be readable yet.
-        run = self.api(endpoint, reason="run_binding_mismatch", dispatched=run_id == self.dispatched_run)
-        require(type(run["id"]) is int and run["id"] == run_id and run["head_sha"] == main
-                and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
-                and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
-                and run["repository"]["full_name"].lower() == self.repo.lower()
-                and run["head_repository"]["full_name"].lower() == self.repo.lower()
-                and type(run["run_attempt"]) is int, "run_binding_mismatch")
+        def bound(run, *, check_head=True):
+            return (type(run["id"]) is int and run["id"] == run_id and (not check_head or run["head_sha"] == main)
+                    and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
+                    and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
+                    and run["repository"]["full_name"].lower() == self.repo.lower()
+                    and run["head_repository"]["full_name"].lower() == self.repo.lower()
+                    and type(run["run_attempt"]) is int)
+
+        def missing_head(run):
+            if run.get("head_sha") not in (None, ""):
+                return False
+            try:
+                if bound(run, check_head=False):
+                    self.gate_result(run)  # A pending or green run can still acquire its head.
+                    return True
+            except (Refused, KeyError, TypeError, AttributeError):
+                pass  # Let ordinary validation report its original refusal.
+            return False
+
+        fresh = run_id == self.dispatched_run and endpoint == f"actions/runs/{run_id}"
+        run = self.api(endpoint, reason="run_binding_mismatch", missing_head=missing_head if fresh else None)
+        require(bound(run), "run_binding_mismatch")
         return run
 
     def gate_green(self, run_id, main, *, inspect_rerun=False):
@@ -680,6 +703,10 @@ class Hosted:
             require(first["run_attempt"] == 1, "run_binding_mismatch")
             if first["status"] == "completed" and first["conclusion"] != "success":
                 raise GateFailed()
+        return self.gate_result(run)
+
+    @staticmethod
+    def gate_result(run):
         require(run["run_attempt"] == 1, "run_binding_mismatch")
         if run["status"] != "completed":
             require(run["status"] in ("queued", "in_progress", "waiting", "pending", "requested"), "gate_failed")
@@ -1084,7 +1111,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     gate_ready = False
     if phase != "new":
         try:
-            gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
+            with hosted.read_deadline(deadline):
+                gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
         except GateFailed:
             # A journal written before gate outcomes were recorded can still have a known failure.
             journal.rebind(binding)
