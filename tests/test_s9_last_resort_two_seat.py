@@ -336,6 +336,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
         writer_model: str = "gemini-2.5-pro",
         writer_lane: str = "agy-local",
         writer_account: str = "acct-agy-1",
+        commit: str | None = None,
     ) -> None:
         ho = {
             "item_ref": impl_id,
@@ -368,10 +369,13 @@ class LastResortTwoSeatTests(unittest.TestCase):
             "lane": writer_lane,
             "placement": "local",
         }
+        receipt_ev = {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": f"ctx_{impl_id}", **common}
+        if commit is not None:
+            receipt_ev["commit"] = commit
         Ledger(state_dir).append_many([
             {"type": "route", "agent": "agy", "effort": "high", "single_legal_candidate": True, "reason": "routed", **common},
             {"type": "submit", "status": "submitted", "state": "submitted", "sample_ref": f"ctx_{impl_id}", **common},
-            {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": f"ctx_{impl_id}", **common},
+            receipt_ev,
         ])
 
     def _intake_plan_claim_review(
@@ -1012,6 +1016,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
         last_resort: bool = False,
         with_receipt: bool = True,
         with_submit: bool = False,
+        commit: str | None = None,
     ) -> None:
         self._seed_primary_route_event(
             state_dir,
@@ -1036,7 +1041,10 @@ class LastResortTwoSeatTests(unittest.TestCase):
             "account": account,
             "sample_ref": f"ctx_{claim['node']}_{claim['attempt']}",
         }
-        events = [{"type": "submit", "status": "submitted", "state": "submitted", **common}]
+        submit_ev = {"type": "submit", "status": "submitted", "state": "submitted", **common}
+        if commit is not None:
+            submit_ev["commit"] = commit
+        events = [submit_ev]
         if with_receipt:
             events.append({"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, **common})
         Ledger(state_dir).append_many(events)
@@ -1265,6 +1273,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
         writer_model: str = "gpt-5.4",
         writer_lane: str = "codex-local",
         writer_account: str = "acct-codex-1",
+        commit: str | None = None,
     ) -> dict:
         ledger = Ledger(state_dir)
         w1 = next(
@@ -1286,15 +1295,24 @@ class LastResortTwoSeatTests(unittest.TestCase):
             "family": writer_family, "model": writer_model, "account": writer_account,
             "lane": writer_lane, "placement": "local",
         }
+        receipt_ev = {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": f"ctx_{impl_id}_2", **common}
+        if commit is not None:
+            receipt_ev["commit"] = commit
         ledger.append_many([
             {"type": "route", "agent": "codex", "effort": "high", "single_legal_candidate": True, "reason": "routed", **common},
             {"type": "submit", "status": "submitted", "state": "submitted", "sample_ref": f"ctx_{impl_id}_2", **common},
-            {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": f"ctx_{impl_id}_2", **common},
+            receipt_ev,
         ])
         return claim2
 
     def _seed_rev1_and_rework(
-        self, routing: dict, lanes: dict, *, reject_reason: str = "verify_failed",
+        self,
+        routing: dict,
+        lanes: dict,
+        *,
+        reject_reason: str = "verify_failed",
+        rev1_commit: str | None = None,
+        rev2_commit: str | None = None,
     ) -> tuple[str, Path, Path]:
         state_dir, config_dir, ho_dir = self._new_case_dirs()
         self._write_configs(config_dir, routing=routing, lanes=lanes)
@@ -1302,6 +1320,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
             state_dir, config_dir, ho_dir,
             writer_family="openai", writer_model="gpt-5.4",
             writer_lane="codex-local", writer_account="acct-codex-1",
+            commit=rev1_commit,
         )
         for rid, role, lane, agent, fam, model, acct in (
             ("task-1-rev-blind_primary", "blind_primary", "agy-local", "agy", "google", "gemini-2.5-pro", "acct-agy-1"),
@@ -1310,8 +1329,10 @@ class LastResortTwoSeatTests(unittest.TestCase):
             claim = self._intake_plan_claim_review(
                 state_dir, config_dir, ho_dir, review_id=rid, role=role, writer_family="openai",
             )
-            self._seed_blind_seat(state_dir, claim, lane=lane, agent=agent, family=fam, model=model, account=acct)
-        self._rework_to_attempt_2(state_dir, config_dir, reject_reason=reject_reason)
+            self._seed_blind_seat(
+                state_dir, claim, lane=lane, agent=agent, family=fam, model=model, account=acct, commit=rev1_commit,
+            )
+        self._rework_to_attempt_2(state_dir, config_dir, reject_reason=reject_reason, commit=rev2_commit)
         return state_dir, config_dir, ho_dir
 
     def test_verify_retry_keeps_prior_blind_sibling_exclusions(self):
@@ -1323,6 +1344,16 @@ class LastResortTwoSeatTests(unittest.TestCase):
         code, rows, _ = self._route_cli(state, config, target, snapshot)
         self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"))
         self.assertEqual(sum(row["reason"] == "writer_family" for row in rows[0]["excluded"]), 2)
+
+        state_new, config_new, handovers_new = self._seed_rev1_and_rework(
+            _strip_last_resort_routing(routing), lanes, rev1_commit="1" * 40, rev2_commit="2" * 40,
+        )
+        self._intake_plan_claim_review(state_new, config_new, handovers_new, review_id=target,
+                                       role="blind_primary", writer_family="openai")
+        code_new, rows_new, err_new = self._route_cli(state_new, config_new, target, snapshot)
+        self.assertEqual((code_new, rows_new[0].get("routed")), (0, True), (rows_new, err_new))
+        self.assertEqual(rows_new[0]["decision"]["family"], "google")
+        self.assertEqual(rows_new[0]["decision"]["second_reviewer"]["family"], "xai")
 
     def test_extra_writer_retry_preserves_shared_high_risk_reviews(self):
         for reason in ("verify_failed", "review_rework"):
