@@ -13,18 +13,19 @@ Goal: 在 README.md 的新读者入口中加入 docs/go.md 的链接。
 Acceptance: 从该列表点击链接可打开运行指南，Verify 命令通过。
 ```
 
-解析器允许省略 `Title:` 和 `Size:`，但缺少单任务声明、与命令匹配的 `Tier:` 或 `Repo:`、`Allowed files:`，或没有任何 `Verify:` 行，都会转交模型拆分。
+解析器允许省略 `Title:` 和 `Size:`，但缺少单任务声明、与命令匹配的 `Tier:` 或 `Repo:`、`Allowed files:`，或没有任何 `Verify:` 行，都会转交模型拆分。单任务直通支持 `normal`（默认）和 `high`，`small` 走模型拆分。
 
 ## 启动并看进度
 
-一次运行常超过一小时。在 Orca 会话内，或任何对命令有时限的 agent shell 里，应在后台启动并把输出写入文件；命令被杀死后运行会停住，只能续跑恢复：
-
+一次运行可能持续一小时或更久。在 Orca 会话内，或在命令有时限的 agent shell 中，用下面的命令在后台启动，把输出写入文件。命令若被终止，就要续跑才能继续。
 ```sh
 nohup workro go "$(cat order.md)" --repo owner/name --risk normal > go.out 2> go.err < /dev/null &
 ```
 
-发起人与运行在同一 Orca 会话时不会收到消息，应等待上述进程结束再读 `go.out`（及 `go.err`）。Orca 外可前台运行同条 `workro go`（去掉 `nohup`、重定向与 `&`）。stdout 末行是 JSON，前有报告时程序只解析末行；其中 `run` 即运行 ID。命令未返回时可在另一终端看状态目录（默认 `~/.config/workro/state`）下 `entry` 新文件夹，用 `goal.md` 核对订单：
+在同一 Orca 会话发起并执行时，发起人收不到消息，等后台进程结束再读 `go.out`。若由另一 Orca 会话执行，运行结束时会向发起会话发一条唤醒消息，包括因 `refused` 或 `waiting` 停下时。
+在 Orca 会话外发起时没有消息，可看输出或 `journal.json`。若 shell 没有命令时限，也可前台执行 `workro go "$(cat order.md)" --repo owner/name --risk normal`。
 
+标准输出的最后一行是 JSON 结果，前面可能有报告。程序只解析末行，其中的 `run` 就是运行 ID。进程尚未结束时，可在另一终端列出状态目录下 `entry` 中的新文件夹，文件夹名就是运行 ID，可用其中的 `goal.md` 核对订单。
 ```sh
 state=${WORKRO_STATE_DIR:-"$HOME/.config/workro/state"}
 ls -t "$state/entry"
@@ -33,8 +34,6 @@ cat "$state/entry/$run/journal.json"
 ```
 
 `journal.json` 里 `phase` 依次为 `handoff`、`split`、`drive`、`ship`，`status`/`reason`/`next_command` 说明进展，末阶段 `done` 即完成。
-
-订单 PR 的 head 上须有 commit status：`normal` 要 `88/review` 为 `success`，`high` 还要 `88/blind` 为 `success`（以运行记录中的 PR head 为准）。在**另一** Orca 会话发起、而运行在其后会话执行的，结束（含 `refused`、`waiting`、`done`）时会收到一条唤醒消息；不在 Orca 里发起的没有消息，请看输出或 `journal.json`。
 
 ## 停下后怎么做
 
@@ -58,4 +57,4 @@ cat "$state/entry/$run/journal.json"
 | `deploy_unconfirmed` | 请部署方对照各目标的实际提交查明上次部署的结果。空回执会在续跑时再次触发此原因，由部署方根据核实的结果恢复。 |
 | `deploy_refused`、`main_moved`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
 
-工作流仓库中发起人只需跟进 PR；high 风险等待两项签名通过后自动合并部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open` 时交回开放 PR，由产品 bot 验收合并。
+在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open` 时交回开放 PR，由产品 bot 真机验收并合并。
