@@ -2775,10 +2775,12 @@ def _record_remote_gateway_usage(
 
 # During a collection a failed worker-show is a missing observation, not an answer: this long in a row ends it.
 MAX_MISSING_POLL_S = 120.0
-_NO_DISPATCH_CODES = frozenset({"not_found", "dispatch_not_found", "worker_not_found", "unknown_dispatch"})
+_NO_DISPATCH_CODES = frozenset({"dispatch_not_found", "worker_not_found", "unknown_dispatch"})
+_MESSAGE_DISPATCH_ID = r"[\"'`]?ctx_[a-z0-9]{1,64}[\"'`]?"
 _NO_DISPATCH_TEXT_RE = re.compile(
-    r"\b(?:no such|unknown) dispatch\b"
-    r"|\bdispatch(?: context)?(?: id)?:? (?:[\"'`]?ctx_[a-z0-9]+[\"'`]? )?(?:was )?(?:not found|does not exist)\b",
+    r"(?:(?:no such|unknown) dispatch(?: id)?"
+    rf"|dispatch(?: context)?(?: id)?(?::? {_MESSAGE_DISPATCH_ID})? (?:was )?(?:not found|does not exist))"
+    rf"(?::? {_MESSAGE_DISPATCH_ID})?[.!]?",
     re.IGNORECASE,
 )
 
@@ -2787,17 +2789,17 @@ def _is_missing_poll(rc: Optional[int], run_err: Optional[str], stdout: str, pol
     """True when a worker-show call told nothing about the dispatch; another dispatch or "no such dispatch" is an answer."""
     if run_err is not None or rc is None:
         return True
+    if poll.dispatch_id is not None:
+        if poll.reason == "dispatch_id_mismatch":
+            return False
+        return rc != 0 or poll.reason == "missing_worker_state"
     doc, _ = orca_remote._parse_bounded_json_obj(stdout)
-    if doc is None:
+    if doc is None or doc.get("ok") is not False:
         return True
-    if doc.get("ok") is not True:
-        error = doc.get("error")
-        text = error.get("message") if isinstance(error, Mapping) else error
-        return not (orca_remote._extract_error_code(doc) in _NO_DISPATCH_CODES
-                    or (isinstance(text, str) and _NO_DISPATCH_TEXT_RE.search(text)))
-    if rc != 0:
-        return not (poll.reason == "dispatch_id_mismatch" and poll.dispatch_id)
-    return poll.reason == "invalid_worker_show_json"
+    error = doc.get("error")
+    text = error.get("message") if isinstance(error, Mapping) else error
+    return not (orca_remote._extract_error_code(doc) in _NO_DISPATCH_CODES
+                or (isinstance(text, str) and _NO_DISPATCH_TEXT_RE.fullmatch(text.strip())))
 
 
 def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, placement=None, config_dir=None, runner=None, git_runner=None, now=None, sleep: Optional[Callable[[float], None]] = None, monotonic: Optional[Callable[[], float]] = None, gateway_runner: Optional[gateway_usage.RunnerFn] = None) -> CollectResult:
@@ -2912,36 +2914,38 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
 
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, did)
     poll, poll_rc, poll_err, timed_out, early_commit_err = None, None, None, False, None
-    missing_since: Optional[float] = None
+    poll_deadline = deadline
     while True:
-        rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
+        rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=poll_deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
             return refuse(run_err.split(":", 1)[1])
         if run_err == "deadline_exceeded":
-            timed_out = True
+            timed_out = poll_deadline == deadline
             break
-        poll_rc, poll_err = rc, None
+        observation = orca_remote.parse_worker_show_response(stdout, expected_dispatch_id=did)
+        missing = _is_missing_poll(rc, run_err, stdout, observation)
+        seen_at = mono()
+        if seen_at >= poll_deadline:
+            if poll_deadline == deadline:
+                timed_out, poll_rc = True, rc
+                break
+            if not missing:
+                # This answer arrived after the missing observations had already expired.
+                break
+        poll, poll_rc, poll_err = observation, rc, None
         if run_err is not None or rc is None:
             poll_err = f"orca_poll_{run_err or 'error'}"
         elif rc != 0:
             poll_err = f"orca_poll_exit_{rc}"
-        elif mono() > deadline:
-            timed_out = True
-            break
-        poll = orca_remote.parse_worker_show_response(stdout, expected_dispatch_id=did)
-        if _is_missing_poll(rc, run_err, stdout, poll):
-            seen_at = mono()
-            if seen_at >= deadline:
-                timed_out = True
+        if missing:
+            poll_deadline = min(poll_deadline, seen_at + MAX_MISSING_POLL_S)
+            if seen_at >= poll_deadline:
                 break
-            missing_since = seen_at if missing_since is None else missing_since
-            if seen_at - missing_since >= MAX_MISSING_POLL_S:
-                break
-            slp(min(float(eff_cfg.poll_interval_s), deadline - seen_at))
+            slp(min(float(eff_cfg.poll_interval_s), poll_deadline - seen_at))
             continue
         if poll_err is not None:
             break
-        missing_since = None
+        poll_deadline = deadline
         # Review workers that are already dead must not wait out collect_timeout. A verdict branch still collects; a missing one reuses the failed-receipt lane path.
         # waitingOnHuman "unknown" hides errored/dead/stopped as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
         dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
