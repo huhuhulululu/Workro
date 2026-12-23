@@ -15,6 +15,8 @@ from workro.ledger import Ledger
 
 REPO, BASE, HEAD, MERGE, LAST = entry.GO_REPOS[0], "b" * 40, "c" * 40, "d" * 40, "e" * 40
 BUSY, BUSY_REASON = "workro-ship: ship_busy\n", "ship_refused: workro-ship: ship_busy"
+MOVED, MOVED_REASON = "workro-ship: main_moved\n", "ship_refused: workro-ship: main_moved"
+READ_FAILED = ("changed_files_incomplete", "api_failed", "signature_request_unverified")
 
 
 def pull(merge=None, *, head=HEAD, closed=False):
@@ -107,7 +109,7 @@ class EntryShipTests(unittest.TestCase):
         self.deps.deploy.assert_not_called()
 
     def test_signature_refusals(self):
-        for state in ("rejected", "signature_request_unverified"):
+        for state in ("rejected", "invalid_signature", "head_moved", "pr_not_open"):
             self.deps.request_signature.return_value = {"state": state}
             self.phase("refused", state)
         self.deps.ship.assert_not_called()
@@ -163,12 +165,52 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual(self.phase("done", "ok")["updates"]["hosts"], [dict(name="target", **success)])
         self.assertEqual(self.deps.deploy.call_count, count)
 
-    def test_interrupted_deployment_requires_reconciliation(self):
+    def test_interrupted_deployment_runs_again_on_resume(self):
         self.deps.pull.return_value = pull(MERGE)
-        self.deps.deploy.side_effect = OSError("reply lost")
-        self.phase("refused", "deploy_unconfirmed")
-        self.phase("refused", "deploy_unconfirmed")
-        self.deps.deploy.assert_called_once()
+        receipt = self.run_dir / f"deploy-{MERGE}.json"
+        success = dict(checked_answer(MERGE, 1, ""), ok=True, reason="ok", drift=False, pointer=MERGE,
+                       start_check_enforced=True, release_sha256="a" * 64)
+        both = [dict(name=name, **success) for name in ("first", "second")]
+
+        def deploy(repo, commit, record):
+            record("first", success)
+            if self.deps.deploy.call_count == 1:
+                raise interruption
+            record("second", success)
+            return "ok"
+
+        for interruption in (KeyboardInterrupt(), OSError("reply lost")):
+            with self.subTest(interruption=interruption):
+                receipt.unlink(missing_ok=True)
+                self.deps.deploy.reset_mock()
+                self.deps.deploy.side_effect = deploy
+                if isinstance(interruption, OSError):
+                    self.phase("refused", "deploy_unconfirmed")
+                else:
+                    with self.assertRaises(KeyboardInterrupt):
+                        entry_ship.run(self.run_dir, self.journal, deps=self.deps)
+                self.assertEqual(receipt.read_bytes(), b"")
+                for _ in range(2):  # The second resume deploys nothing.
+                    self.assertEqual(self.phase("done", "ok")["updates"]["hosts"], both)
+                    self.assertEqual([args[:2] for args, _ in self.deps.deploy.call_args_list], [(REPO, MERGE)] * 2)
+
+    def test_repeated_deployment_that_fails_removes_the_reservation(self):
+        self.deps.pull.return_value = pull(MERGE)
+        receipt = self.run_dir / f"deploy-{MERGE}.json"
+        receipt.touch()
+        self.deps.deploy.return_value = "host_busy"
+        self.phase("refused", "host_busy")
+        self.assertFalse(receipt.exists())
+
+    def test_unreadable_reservation_is_not_deployed(self):
+        self.deps.pull.return_value = pull(MERGE)
+        receipt = self.run_dir / f"deploy-{MERGE}.json"
+        for content in (b"{", b"\n", b"\xff", b"[]", b"null"):
+            with self.subTest(content=content):
+                receipt.write_bytes(content)
+                self.phase("refused", "deploy_unconfirmed")
+                self.assertEqual(receipt.read_bytes(), content)
+        self.deps.deploy.assert_not_called()
 
     def test_deferred_skips_deploy_and_refused_child_keeps_resume(self):
         self.journal["deferred"] = ["later"]
@@ -238,7 +280,7 @@ class EntryShipTests(unittest.TestCase):
         self.deps.ship.assert_called_once()
         self.deps.deploy.assert_called_once()
 
-        for state in ("rejected", "signature_request_unverified", "invalid_signature", None):
+        for state in ("rejected", "invalid_signature", "head_moved", "pr_not_open"):
             with self.subTest(state=state):
                 sub_dir = self.run_dir / f"refuse-{state}"
                 sub_dir.mkdir()
@@ -247,12 +289,11 @@ class EntryShipTests(unittest.TestCase):
                 self.deps.ship.reset_mock()
                 self.deps.deploy.reset_mock()
                 self.deps.request_signature.reset_mock()
-                payload = {"state": state} if state is not None else {}
-                self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}, payload, {"state": "signed"}]
+                self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}, {"state": state}, {"state": "signed"}]
                 sleeps.clear()
                 result = entry_ship.run(sub_dir, self.journal, deps=self.deps, wait_seconds=60, poll_seconds=10,
                                         monotonic=lambda: now[0], sleep=fake_sleep)
-                self.assertEqual((result["status"], result["reason"]), ("refused", state or "signature_request_unverified"))
+                self.assertEqual((result["status"], result["reason"]), ("refused", state))
                 self.assertEqual((self.deps.request_signature.call_count, sleeps), (2, [10.0]))
                 self.deps.ship.assert_not_called()
                 self.deps.deploy.assert_not_called()
@@ -358,8 +399,8 @@ class EntryShipTests(unittest.TestCase):
         self.review()
         self.review("c2-rev")
 
-    def world(self, *, busy=0, on_pause=None):
-        """Pull requests, a clock and a merge lock that is taken for the first ``busy`` calls of ship."""
+    def world(self, *, busy=0, on_pause=None, output=BUSY):
+        """Pull requests, a clock and a ship that refuses its first ``busy`` calls with ``output``."""
         w = SimpleNamespace(prs={7: pull(), 8: pull()}, signed={7: "signed", 8: "signed"}, now=0.0, busy=busy,
                             shipped=[], merged=[], pauses=[])
 
@@ -368,7 +409,7 @@ class EntryShipTests(unittest.TestCase):
             w.shipped.append(pr)
             if w.busy:
                 w.busy -= 1
-                return 1, BUSY
+                return 1, output
             w.merged.append(pr)
             w.prs[pr] = pull(MERGE if pr == 7 else LAST)
             return 0, ""
@@ -472,7 +513,9 @@ class EntryShipTests(unittest.TestCase):
 
     def test_other_refusals_do_not_wait(self):
         self.review()
-        for output, last in (("workro-ship: main_moved\n", "workro-ship: main_moved"),
+        for output, last in ((MOVED + "workro-ship: gate_failed\n", "workro-ship: gate_failed"),
+                             ("workro-ship: main_moved docs/a\n", "workro-ship: main_moved docs/a"),
+                             ("note workro-ship: main_moved\n", "note workro-ship: main_moved"),
                              (BUSY + "workro-ship: gate_failed\n", "workro-ship: gate_failed"),
                              ("workro-ship: denylist_hit docs/ship_busy\n", "workro-ship: denylist_hit docs/ship_busy"),
                              ("workro-ship: ship_busy docs/a\n", "workro-ship: ship_busy docs/a"),
@@ -483,6 +526,128 @@ class EntryShipTests(unittest.TestCase):
                 self.deps.ship.side_effect = lambda argv: (1, output)
                 self.phase("refused", f"ship_refused: {last}", **w.clock)
                 self.assertEqual((w.pauses, self.deps.ship.call_count), ([], 1))
+        self.deps.deploy.assert_not_called()
+
+    def test_retry_line_with_return_code_zero_does_not_wait(self):
+        self.review()
+        for output in (BUSY, MOVED):
+            with self.subTest(output=output):
+                w = self.world()
+                self.deps.ship.reset_mock()
+                self.deps.ship.side_effect = lambda argv: (0, output)
+                self.phase("refused", "missing_merge", **w.clock)
+                self.assertEqual((w.pauses, self.deps.ship.call_count), ([], 1))
+        self.deps.deploy.assert_not_called()
+
+    def test_moved_main_waits_then_reads_again_and_merges_once(self):
+        # Before the lock ship says only main_moved. After the gate a notice can come first.
+        for output in (MOVED, "workro-ship: failure_status_unconfirmed\n" + MOVED):
+            with self.subTest(output=output):
+                old = self.review()
+                self.deps.reset_mock()
+                (self.run_dir / f"deploy-{MERGE}.json").unlink(missing_ok=True)
+                w = self.world(busy=1, output=output, on_pause=lambda w: self.review(attempt=2))
+                result = self.phase("done", "ok", **w.clock)
+                verdicts = [args[0][args[0].index("--verdict") + 1] for args, _ in self.deps.ship.call_args_list]
+                self.assertEqual((result["updates"]["merges"], w.pauses, w.merged, verdicts),
+                                 ({"7": MERGE}, [10.0], [7], [old, "c1-rev-2.json"]))
+                self.assertEqual((self.deps.pull.call_count, self.deps.request_signature.call_count), (4, 2))
+                self.deps.deploy.assert_called_once()
+
+    def test_moved_main_when_the_pull_request_is_merged_already(self):
+        self.review()
+        for merged_during_pause in (False, True):
+            with self.subTest(merged_during_pause=merged_during_pause):
+                (self.run_dir / f"deploy-{MERGE}.json").unlink(missing_ok=True)
+                w = self.world(busy=1, output=MOVED, on_pause=lambda w: w.prs.update({7: pull(MERGE)}))
+                refuse = self.deps.ship.side_effect
+
+                def merged(argv):
+                    if not merged_during_pause:
+                        w.prs[7] = pull(MERGE)
+                    return refuse(argv)
+
+                self.deps.ship.side_effect = merged
+                result = self.phase("done", "ok", **w.clock)
+                self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped),
+                                 ({"7": MERGE}, [10.0] if merged_during_pause else [], [7]))
+
+    def test_ship_wait_ends_at_exactly_the_limit(self):
+        self.review()
+        for output, reason in ((BUSY, BUSY_REASON), (MOVED, MOVED_REASON)):
+            with self.subTest(reason=reason):
+                w = self.world(busy=99, output=output)
+                self.deps.request_signature.reset_mock()
+                self.deps.pull.reset_mock()
+                result = self.phase("refused", reason, **w.clock)
+                self.assertEqual((result["next_command"], result["updates"]["merges"], w.now, w.pauses),
+                                 ("workro resume --run r1", {}, 25.0, [10.0, 10.0, 5.0]))
+                # The wait that is over starts no further read or call.
+                self.assertEqual((w.shipped, self.deps.request_signature.call_count, self.deps.pull.call_count),
+                                 ([7] * 3, 3, 6))
+        # The limit is reached exactly while the evidence is read for the next call.
+        w = self.world(busy=1, output=MOVED)
+
+        def signature(*_):
+            if w.pauses:
+                w.now = 25.0
+            return {"state": "signed"}
+
+        self.deps.request_signature.side_effect = signature
+        self.phase("refused", MOVED_REASON, **w.clock)
+        self.assertEqual((w.pauses, w.shipped, w.merged), ([10.0], [7], []))
+        self.deps.deploy.assert_not_called()
+
+    def test_signature_wait_that_is_over_reads_nothing_more(self):
+        self.wave()
+        w = self.world()
+        w.signed[7] = "awaiting_signature"
+        self.phase("waiting", "awaiting_signature", **w.clock)
+        self.assertEqual((w.now, w.pauses), (25.0, [10.0, 10.0, 5.0]))
+        self.assertEqual([args[1] for args, _ in self.deps.request_signature.call_args_list], [7, 8, 8, 7, 8, 7])
+
+    def test_failed_reads_are_pending_then_signed(self):
+        self.review()
+        for state in (*READ_FAILED, None):  # An answer without a state is unverified too.
+            for count in (1, 2):
+                with self.subTest(state=state, count=count):
+                    self.deps.deploy.reset_mock()
+                    (self.run_dir / f"deploy-{MERGE}.json").unlink(missing_ok=True)
+                    w = self.world(on_pause=lambda w: len(w.pauses) == count and w.signed.update({7: "signed"}))
+                    w.signed[7] = state
+                    result = self.phase("done", "ok", **w.clock)
+                    self.assertEqual((result["updates"]["merges"], w.pauses, w.merged),
+                                     ({"7": MERGE}, [10.0] * count, [7]))
+                    self.deps.deploy.assert_called_once()
+
+    def test_failed_reads_until_the_limit_can_be_resumed(self):
+        self.review()
+        for state in READ_FAILED:
+            with self.subTest(state=state):
+                (self.run_dir / f"deploy-{MERGE}.json").unlink(missing_ok=True)
+                w = self.world()
+                w.signed[7] = state
+                result = self.phase("waiting", state, **w.clock)
+                self.assertEqual((result["next_command"], result["updates"]["merges"], w.now, w.shipped),
+                                 ("workro resume --run r1", {}, 25.0, []))
+                w.signed[7] = "signed"
+                self.phase("done", "ok", **w.clock)
+                self.assertEqual(w.merged, [7])
+
+    def test_clear_wrong_answer_after_a_failed_read_ends_at_once(self):
+        self.wave()
+        for change, reason in ((lambda w: w.prs.update({7: pull(head=LAST)}), "head_moved"),
+                               (lambda w: w.prs.update({7: pull(closed=True)}), "pr_not_open"),
+                               (lambda w: w.signed.update({7: "rejected"}), "rejected"),
+                               (lambda w: w.signed.update({7: "invalid_signature"}), "invalid_signature"),
+                               (lambda w: w.signed.update({7: "unresolved_threads"}), "unresolved_threads"),
+                               (lambda w: w.signed.update({8: "rejected"}), "rejected")):
+            for state in READ_FAILED:
+                with self.subTest(reason=reason, state=state):
+                    w = self.world(on_pause=change)
+                    w.signed.update({7: state, 8: state})
+                    self.phase("refused", reason, **w.clock)
+                    self.assertEqual((w.pauses, w.shipped), ([10.0], []))
         self.deps.deploy.assert_not_called()
 
     def test_wave_waits_at_the_second_pull_request(self):

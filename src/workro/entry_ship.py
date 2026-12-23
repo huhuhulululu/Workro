@@ -13,9 +13,12 @@ from .plan_check import _spec_allowed_files
 
 SIGNATURE_WAIT_SECONDS = 12 * 60 * 60
 SIGNATURE_POLL_SECONDS = 60.0
-_SIGNATURE_PENDING = {"awaiting_signature", "statuses_unverified", "comments_unverified", "pr_unverified",
-                      "merger_missing", "statuses_snapshot_unstable"}
+# A failed read is a missing observation. The wait reports it when the limit is reached.
+_READ_FAILED = {"changed_files_incomplete", "api_failed", "signature_request_unverified"}
+_SIGNATURE_PENDING = _READ_FAILED | {"awaiting_signature", "statuses_unverified", "comments_unverified",
+                                     "pr_unverified", "merger_missing", "statuses_snapshot_unstable"}
 SHIP_BUSY = "workro-ship: ship_busy"
+_SHIP_RETRY = {SHIP_BUSY, "workro-ship: main_moved"}
 _monotonic = time.monotonic
 _sleep = time.sleep
 
@@ -68,17 +71,22 @@ def _verdicts(state_dir, repo, child):
 
 
 def _deploy(run_dir, repo, commit, deps, hosts):
-    # Reserve before dispatch. An interrupted deployment has an unknown outcome.
+    # Reserve before dispatch. An empty reservation is an interrupted deployment. Repeating it is safe:
+    # the same commit gives the same result, and a deployment that still runs answers host_busy.
     receipt = run_dir / f"deploy-{commit}.json"
     try:
         receipt.touch(exist_ok=False)
     except FileExistsError:
         try:
-            answers = json.loads(receipt.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            text = receipt.read_text(encoding="utf-8")
+            answers = json.loads(text) if text else None
+        except (OSError, ValueError, RecursionError):
             return "deploy_unconfirmed"
-        hosts.update(answers)
-        return "ok"
+        if text:
+            if not isinstance(answers, dict):
+                return "deploy_unconfirmed"
+            hosts.update(answers)
+            return "ok"
 
     def record(name, answer):
         hosts[name] = dict(name=name, **answer)
@@ -140,13 +148,13 @@ def run(
 
     commit = None
     deadline = None
-    lock_wait_pr = None
+    ship_wait = None  # The pull request and last line of the ship call that is to be repeated.
     now = _monotonic if monotonic is None else monotonic
     pause = _sleep if sleep is None else sleep
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
     interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
     index = 0
-    while index < len(children):  # A busy merge lock repeats the same child from here.
+    while index < len(children):  # A busy merge lock or a moved main repeats the same child from here.
         child = children[index]
         pr, head, risk = child["pr"], child["head"], child["risk"]
         child_state_dir = child.get("engine_state_dir") or state_dir
@@ -173,7 +181,8 @@ def run(
         except entry.PhaseRefused as exc:
             return finish("refused", exc.reason, exc.next_command)
         if signature in _SIGNATURE_PENDING:
-            return finish("waiting", "awaiting_signature", deps.resume_command())
+            return finish("waiting", signature if signature in _READ_FAILED else "awaiting_signature",
+                          deps.resume_command())
         if signature not in ("signed", "merged"):
             return finish("refused", signature)
         if signature == "signed":
@@ -196,24 +205,24 @@ def run(
                 argv.extend(["--allowed-file", name])
             for path in paths:
                 argv.extend(["--verdict", path])
-            # Refreshing the wave and its evidence can exhaust the remaining lock wait.
-            if lock_wait_pr == pr and now() >= deadline:
-                return finish("refused", f"ship_refused: {SHIP_BUSY}")
+            # Refreshing the wave and its evidence can exhaust the remaining wait.
+            if ship_wait and ship_wait[0] == pr and now() >= deadline:
+                return finish("refused", f"ship_refused: {ship_wait[1]}")
             rc, output = deps.ship(argv)
             lines = output.rstrip().splitlines()
-            busy = bool(rc and lines and lines[-1] == SHIP_BUSY)
+            retry = bool(rc and lines and lines[-1] in _SHIP_RETRY)
             try:
                 info = entry_bot_repo.pull_child(repo, child, deps)
             except entry.PhaseRefused as exc:
-                if not (busy and exc.reason == "pr_unverified"):
+                if not (retry and exc.reason == "pr_unverified"):
                     return finish("refused", exc.reason, exc.next_command)
                 info = {}  # The next try reads the pull request again.
             if not info.get("merged") or (info.get("head") or {}).get("sha") != head:
-                if busy:
+                if retry:
                     if deadline is None:
                         deadline = started + max(0.0, float(limit))
                     if wait():
-                        lock_wait_pr = pr
+                        ship_wait = pr, lines[-1]
                         continue
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
