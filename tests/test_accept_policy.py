@@ -12,9 +12,62 @@ import unittest
 from unittest.mock import patch
 
 from workro import accept
+from workro.accept_core import _redact_error_text
 
 
 BINDING = ("example/synthetic", "a" * 40, "b" * 40)
+
+
+class TestRedactErrorText(unittest.TestCase):
+    def test_three_password_surface_forms_redact_secret_only(self):
+        secret = "synth" + "Pw99"
+        self.assertEqual(
+            _redact_error_text(f"fatal: git --password {secret} denied"),
+            f"fatal: git --password [REDACTED] denied",
+        )
+        self.assertEqual(
+            _redact_error_text(f"remote: refused SOME_API_KEY={secret} try again"),
+            f"remote: refused SOME_API_KEY=[REDACTED] try again",
+        )
+        self.assertEqual(
+            _redact_error_text(f"curl -u svc-bot:{secret} returned 401"),
+            f"curl -u svc-bot:[REDACTED] returned 401",
+        )
+        combo = _redact_error_text(
+            f"flags --password {secret} curl -u u:{secret} export SOME_API_KEY={secret}"
+        )
+        self.assertNotIn(secret, combo)
+
+    def test_ordinary_text_unchanged(self):
+        sample = "could not read Username for 'https://example.com': terminal prompts disabled"
+        self.assertEqual(_redact_error_text(sample), sample)
+
+    def test_push_credential_settings_accept_and_refuse_unchanged(self):
+        import shutil
+
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        helper = root / "cred-helper.py"
+        helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        helper.chmod(0o755)
+        host = "127.0.0.1:9"
+        good_list, _ = accept.parse_push_credential(
+            {"host": host, "helper": str(helper), "env_passthrough": ["GH_CONFIG_DIR"]}
+        )
+        good_map, _ = accept.parse_push_credential(
+            {"host": host, "helper": str(helper), "env_passthrough": {"GH_CONFIG_DIR": str(root)}}
+        )
+        self.assertIsNotNone(good_list)
+        self.assertIsNotNone(good_map)
+        secret = "leak" + "99"
+        bad_helper, err_h = accept.parse_push_credential({"host": host, "helper": f"--password {secret}"})
+        self.assertIsNone(bad_helper)
+        self.assertEqual(err_h, "invalid_push_credential")
+        bad_env, err_e = accept.parse_push_credential(
+            {"host": host, "helper": str(helper), "env_passthrough": {"GH_CONFIG_DIR": f"F_API_KEY={secret}"}}
+        )
+        self.assertIsNone(bad_env)
+        self.assertEqual(err_e, "invalid_push_credential")
 
 
 def verdict(decision):

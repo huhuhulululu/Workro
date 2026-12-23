@@ -76,6 +76,9 @@ _CRED_ERROR_PATTERNS = (
     (re.compile(r"(://)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+|\bbearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(\b(?:password|passwd|token|secret)\s*[=:]\s*['\"]?)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(--password\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\b[A-Z][A-Z0-9_]*(?:_KEY|_TOKEN)\s*=)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(-u\s*)([^\s:]+:)([^\s\"']+)"), r"\1\2[REDACTED]"),
 )
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")

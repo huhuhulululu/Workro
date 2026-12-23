@@ -573,12 +573,16 @@ class PushCredentialTests(CliFlowMixin, unittest.TestCase):
 
         # Case 1: push fails with stderr echoing fake token in multiple shapes (ghp_, URL userinfo, password=, quoted password=, Basic auth).
         raw_b64 = base64.b64encode(f"{_FAKE_USER}:{_FAKE_RAW_VAL}".encode("utf-8")).decode("ascii")
+        api_key_name = "SOME" + "_API_KEY"
         noisy_stderr = (
             f"remote: rejected __SECRET__\n"
             f"fatal: Authentication failed for 'https://{_FAKE_USER}:{_FAKE_RAW_VAL}@{self.stub.host}/r.git'\n"
             f"{_KW_PASS}={_FAKE_RAW_VAL} {_KW_TOK}=\"{_FAKE_RAW_VAL}\"\n"
             f"Authorization: Basic __B64__\n"
             f"Authorization: Basic {raw_b64}\n"
+            f"hint: retry with --password {_FAKE_RAW_VAL}\n"
+            f"env {api_key_name}={_FAKE_RAW_VAL}\n"
+            f"curl -u {_FAKE_USER}:{_FAKE_RAW_VAL}: transfer closed\n"
         )
         runner, recorded = self._make_cred_exercising_runner(pr_number=308, force_push_stderr=noisy_stderr)
         self.run_to_accept(dispatch_id="ctx_push_cred_1", runner=runner)
@@ -610,10 +614,15 @@ class PushCredentialTests(CliFlowMixin, unittest.TestCase):
         ledger_text = (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8")
         out_text = json.dumps(rows)
         gh_b64 = self.stub.expected_b64
+        detail = rows[0]["detail"] or ""
+        self.assertIn("--password [REDACTED]", detail)
+        self.assertIn(f"{api_key_name}=[REDACTED]", detail)
+        self.assertIn(f"curl -u {_FAKE_USER}:[REDACTED]", detail)
         for secret in (_FAKE_GH_TOKEN, _FAKE_RAW_VAL, gh_b64, raw_b64):
             self.assertNotIn(secret, ledger_text)
             self.assertNotIn(secret, out_text)
             self.assertNotIn(secret, stderr_text)
+            self.assertNotIn(secret, detail)
 
         # Case 2: Runner raises an exception carrying the fake token -> absent from ledger, logs, and OpenPRResult.detail.
         self.tearDown()
