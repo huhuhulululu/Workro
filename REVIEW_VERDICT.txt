@@ -1,0 +1,18 @@
+VERDICT: REJECT
+NONCE: 1ab775101cfc5362b2a112b0
+SHA: fa6a228e65e1194adbb8ecc61e4c37c2fc824a78
+Task text compared with the original goal: no departure found.
+
+1. BLOCK src/workro/entry_ship.py:328 - a merge after a failed ship is not confirmed when the wait limit passes during that ship call.
+Invariant (goal 1): "When ship ends with a code other than zero and the pull request is merged at the recorded head, go calls ship once more with the same arguments." and "Not zero: the run ends refused with the reason ship_refused and the last line of ship".
+Cause: the gate "if unconfirmed and waited and now() >= deadline: return finish_wait()" covers every unconfirmed merge. The goal bounds only the ship_busy wait with the deadline. waited is also true after an ordinary signature wait, and one ship call can last up to an hour by its own default timeout.
+Reproducer (fake deps, clock and pause of tests/test_entry_ship_confirm.py; wait_seconds=25, poll_seconds=10, ship record present):
+ a) Signature awaiting once, then signed at t=10. ship advances the clock by 16, ends with merge_failed, and the pull request reads merged. Expected: a second ship call, then deployed (zero) or refused with its last line (not zero). Actual in both cases: 1 ship call, status waiting, reason awaiting_signature, no deployment. The reason is false: the pull request is signed and merged.
+ b) ship_busy, pause, then the same slow merge_failed with the pull request merged. Actual: 2 ship calls, no confirmation, reason "ship_refused: workro-ship: ship_busy", the stale line of the earlier call and not the last line of ship.
+Effect: no wrong deployment. The run stops with a wrong state and reason, and needs a manual resume. The base commit went on to deployment here.
+Suggested fix: send the confirmation once after a ship call in this process that ended with another line than ship_busy, whatever the deadline; keep the deadline for repeats after ship_busy. Add a test for a) and b).
+
+2. NOTE tests/test_s1b_go.py:119 - 14 tests of this file, which is outside the allowed files, are named in the commit message as failing. The stated cause was checked: with the brace escaping of ^{tree} in the fake gh corrected in a scratch copy, all 14 pass. That fixture correction is needed for a green CI. The failures on the unmodified file were not observed here, because that run was cut off by its time limit.
+
+Checked without findings: equal arguments of both ship calls, record lookup, no-record and known-merge paths, ship_busy repeats, five failed reads, second pull request of a wave.
+Tests run: test_entry_ship_confirm (12), test_s2_entry_ship (41), test_s1b_entry with test_s1b_bot_repo (28): all pass.
