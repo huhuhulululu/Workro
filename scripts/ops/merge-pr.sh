@@ -124,11 +124,7 @@ if [ -L "$DEPLOY_GATE_PY" ] || [ ! -f "$DEPLOY_GATE_PY" ] || [ ! -r "$DEPLOY_GAT
   exit 9
 fi
 
-PYTHON=(python3)
-if [ "$GATE_MODE" != "file" ]; then
-  PYTHON=(exec python3)
-fi
-GH_HOST="$VERIFIED_GH_HOST" "${PYTHON[@]}" -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$CALLER_TIER" ${1+"$@"} <<'PY' || exit $?
+GH_HOST="$VERIFIED_GH_HOST" exec python3 -I -B - "$DEPLOY_GATE_PY" "$R" "$E" "$N" "$H" "$GATE_MODE" "$GATE_ARG" "$CALLER_TIER" ${1+"$@"} <<'PY'
 import importlib.util
 import io
 import json
@@ -975,6 +971,43 @@ except deploy_gate.SignatureCheckError as exc:
 print(deploy_gate.format_tier_line("merge-pr", pr_num, sig_result.tier, sig_result.tier_reason))
 
 
+_SQUASH_COAUTHOR_RE = re.compile(r"^\s*Co-authored-by\s*:", re.IGNORECASE)
+_SQUASH_EXACT_TRAILER_RE = re.compile(r"^\s*(?:Claude-Session|Cursor-Task|Workro-Attempt-UUID)\s*:")
+
+
+def _build_squash_subject() -> str:
+    pr_title = pr.get("title")
+    if not isinstance(pr_title, str) or not pr_title.strip() or "\n" in pr_title or "\r" in pr_title or "\x00" in pr_title:
+        print(f"merge-pr: cannot read PR {pr_num} title")
+        sys.exit(9)
+    return f"{pr_title.strip()} (#{pr_num})"
+
+
+def _build_squash_body() -> str:
+    try:
+        log_cp = deploy_gate.run_git(engine, "log", "-1", "--format=%B", head)
+    except SystemExit:
+        print("merge-pr: cannot read head commit message")
+        sys.exit(9)
+    if log_cp.returncode != 0:
+        print("merge-pr: cannot read head commit message")
+        sys.exit(9)
+    raw_lines = log_cp.stdout.replace("\r\n", "\n").split("\n")
+    kept = [
+        line for line in raw_lines
+        if not (_SQUASH_COAUTHOR_RE.match(line) or _SQUASH_EXACT_TRAILER_RE.match(line))
+    ]
+    subj_idx = next((idx for idx, line in enumerate(kept) if line.strip()), None)
+    if subj_idx is None:
+        return ""
+    body_lines = kept[subj_idx + 1:]
+    while body_lines and not body_lines[0].strip():
+        body_lines.pop(0)
+    while body_lines and not body_lines[-1].strip():
+        body_lines.pop()
+    return "\n".join(body_lines)
+
+
 def _read_squash_commit():
     try:
         merged_pr = deploy_gate.gh_api_json(gh_bin, pr_endpoint, head, f"merged PR #{pr_num}")
@@ -989,6 +1022,24 @@ def _read_squash_commit():
     return squash if isinstance(squash, dict) and squash.get("sha") == squash_sha else None
 
 
+squash_subject = _build_squash_subject()
+squash_body = _build_squash_body()
+merge_cmd = [
+    gh_bin,
+    "pr",
+    "merge",
+    pr_num,
+    "-R",
+    f"{VERIFIED_GH_HOST}/{repo}",
+    "--squash",
+    "--match-head-commit",
+    head,
+    "--subject",
+    squash_subject,
+    "--body",
+    squash_body,
+]
+
 if gate_mode == "run":
     github_main = _github_main_sha(gh_bin)
     if github_main != merge_base:
@@ -996,10 +1047,7 @@ if gate_mode == "run":
         sys.exit(9)
     sys.stdout.flush()
     try:
-        merged = subprocess.run(
-            [gh_bin, "pr", "merge", pr_num, "-R", f"{VERIFIED_GH_HOST}/{repo}", "--squash", "--match-head-commit", head],
-            timeout=deploy_gate.GH_TIMEOUT_SECONDS,
-        )
+        merged = subprocess.run(merge_cmd, timeout=deploy_gate.GH_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
         sys.exit(9)
@@ -1016,6 +1064,12 @@ if gate_mode == "run":
     ):
         print(f"merge-pr: PR {pr_num} was merged, but squash {squash['sha']} does not match the gated parent/tree; inspect main")
         sys.exit(9)
+else:
+    sys.stdout.flush()
+    try:
+        merged = subprocess.run(merge_cmd, timeout=deploy_gate.GH_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
+        sys.exit(9)
+    sys.exit(merged.returncode)
 PY
-
-GH_HOST="$VERIFIED_GH_HOST" gh pr merge "$N" -R "$VERIFIED_GH_HOST/$R" --squash --match-head-commit "$H"
