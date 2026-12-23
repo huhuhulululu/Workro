@@ -1,0 +1,14 @@
+VERDICT: REJECT
+NONCE: 004013661b35ad0a46990c32
+SHA: b57bb5e61da2cb98b563abc338dfa33ecd03ce31
+BLOCK src/workro/plane_status.py:14 - exit code 125 is treated as an ordinary red test.
+Invariant: "exit codes that do not clearly mean a red test" count as today; "When the cause is not clear, count it as today."
+Reproducer: vm_free receipt, verify_failed, one result with exit_code 125: limit is 1 here, 0 at BASE. The ledger accepts it.
+125 is what timeout(1) and docker run return when they fail themselves. Fix: add 125 to the ambiguous set and test it.
+BLOCK src/workro/plane_status.py:43-46 - malformed results are exempted; bool/float zero passes "code == 0", other keys are unchecked.
+Invariant: "missing, empty or malformed results" count exactly as today.
+Reproducer: exit codes [False, 1], or a lone {"exit_code": 1}: limit is 1 here, 0 at BASE.
+Reach: Ledger.append refuses these rows, but read_events does not validate. Fix: require an int code and the full result shape.
+NOTE src/workro/plane_status.py:36 - "verify_failed: <detail>" is also exempted; dispatch writes only bare verify_failed with results. Prefer an exact match.
+NOTE tests/test_plane_status.py - no cases for malformed results, 124, 126, a negative code, mixed codes, or unknown_submitted.
+Task text matches the original goal. Checks: tests.test_plane_status 9 OK, tests.test_dispatch 39 OK; both reproducers compared with BASE.
