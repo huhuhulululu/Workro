@@ -1,0 +1,23 @@
+VERDICT: APPROVE
+NONCE: 5842fe80a1d273d1173d58c7
+SHA: 26cd247eeee50f7e0dedba4944eb2637493f8009
+No blocking findings. The task text and the original goal agree; no added, dropped or changed condition was found.
+
+Checked
+- Local path: init, fetch, rev-parse, for-each-ref, merge-base, diff, ls-tree, clone and checkout go through _AcceptGit: three tries, 2 s pause, one shared limit per call. The pause holds neither the clean-repo lock nor the ledger lock; the last check under the ledger lock has one try.
+- _GitNoAnswer ends the acceptance with git_no_answer_<call> and no accept or reject row, on the local and the remote path.
+- Clear answers (missing tip or base after a good fetch, no ancestor, scope, diff hash, link, layout) stay rejects after one try.
+- A failed verify command is named in the reject row on both paths, redacted, without its output.
+- Extra probe through the local driver fixture: review accepted, then the writer acceptance fails its fetch three times. The resume started no new claim or submit and accepted the writer. It appended a second accept row for the same review, because the driver accepts the reviews again on resume.
+
+Tests run
+- tests.test_accept_git_call_fails 22 OK; tests.test_accept 70 OK; tests.test_s9_accept_guard_tail with tests.test_high_risk_gates 24 OK.
+- tests.test_accept_remote_guard: 53 of 54 pass. test_unwritable_decision_path_gives_fixed_reason_and_voids_accept fails the same way on BASE here; the review ran as root, which probably explains it (not confirmed).
+- tests.test_review_cloud_branch: one failure, test_cleanup_failure_recorded_without_masking_submit, also on BASE.
+- tests.test_delivery_entry: test_sec_c_shared_repo_promisor_ssh_command_missing_tip_refused_no_marker passes on BASE and fails here. It states the old shared_git_dir reject for a failed fetch. The first commit message names it and the file is outside the allowed files.
+- Eleven other test modules that use the acceptance pass. The full suite was not run.
+
+NOTE 1 tests/test_delivery_entry.py: CI will stay red on the test above until its second case expects git_no_answer_fetch.
+NOTE 2 src/workro/accept_core.py _drop_failed_fetch_locks: only a failed fetch clears stale locks. An update-ref that is killed may leave packed-refs.lock in the persistent clean repo, and later acceptances would then end with git_no_answer_update_ref until it is removed. From reading, not reproduced; before this change the same state gave a reject.
+NOTE 3 src/workro/exec_local.py: a tree that git always refuses to check out now ends as git_no_answer_checkout on every resume, with no row. This follows point 1 and never accepts the work. From reading, not reproduced.
+NOTE 4 Size: 656 added lines against about 260 in the order; 453 of them are the new test file.
