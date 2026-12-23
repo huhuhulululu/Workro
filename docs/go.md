@@ -23,7 +23,7 @@ nohup workro go "$(cat order.md)" --repo owner/name --risk normal > go.out 2> go
 ```
 
 在同一 Orca 会话发起并执行时，发起人收不到消息，等后台进程结束再读 `go.out`。若由另一 Orca 会话执行，运行结束时会向发起会话发一条唤醒消息，包括因 `refused` 或 `waiting` 停下时。
-在 Orca 会话外发起时没有消息，可看输出或 `journal.json`。若 shell 没有命令时限，也可前台执行 `workro go "$(cat order.md)" --repo owner/name --risk normal`。
+在 Orca 会话外发起时，命令会提前返回，末行的 `status` 为 `waiting`，`reason` 以 `handed_off:` 开头。这一行不是运行结果。此时没有消息，结果看 `journal.json`。若 shell 没有命令时限，也可前台执行 `workro go "$(cat order.md)" --repo owner/name --risk normal`。
 
 标准输出的最后一行是 JSON 结果，前面可能有报告。程序只解析末行，其中的 `run` 就是运行 ID。进程尚未结束时，可在另一终端列出状态目录下 `entry` 中的新文件夹，文件夹名就是运行 ID，可用其中的 `goal.md` 核对订单。
 ```sh
@@ -43,18 +43,27 @@ cat "$state/entry/$run/journal.json"
 | --- | --- |
 | `handed_off:` 后跟会话 ID | 到该 Orca 会话看进度，它已收到续跑命令。 |
 | `handoff_start_unknown`、`handoff_launch_failed`、`handoff_launch_unparsed` | 先在 Orca 核对上次启动记录。若已启动，跟进原会话。确认未启动后，在一个 Orca 会话内续跑原 ID。 |
+| `pool_cap_reached` | 拆分工人一直没等到空的本机席位。有席位空出后续跑。 |
 | `run_busy`、`workro_inflight_cap` | 等持锁运行结束或派工名额释放，若本次仍停着就续跑。 |
 | `awaiting_files` | 看 stderr 所列旧运行和重叠文件。若旧运行已停，按其 `resume=` 命令处理旧运行和未结 PR。冲突解除后，若当前运行已退出，再续跑当前 ID。 |
 | `repo_policy_missing_entry`、`bot_repo_flag_missing`、`bot_repo_flag_false`、`bot_repo_level_not_enabled` | 与仓库维护者核对目标仓库及准入配置，确认获准后再按原参数运行。 |
 | `missing_repo_checkout`、`base_sha_unavailable`、`engine_pointer_missing` | 分别恢复配置的仓库检出、远端 main 的读取或引擎部署指针。有原运行日志就续跑，否则重跑启动命令。 |
+| `engine_deploy_root_unset` | 没有可用的引擎部署根目录。在 `WORKRO_DEPLOY_ROOT` 或 `deploy.json` 的 `deploy_root` 中设好后续跑，`run` 为空则重跑启动命令。 |
 | `invalid_run`、`unknown_run`、`run_lock_unavailable`、`entry_state_unavailable` | 核对状态目录及运行 ID，恢复原日志目录的读写和加锁权限后续跑。 |
 | `plan_dir_incomplete` | 从备份恢复该运行原计划中缺失的 spec 和对应的任务文本（如 `order.json` 和 `order.md`）后续跑。无法恢复时，用原订单重新启动。 |
+| `no_decompose_route` | 没有通道能承接拆分工人。按 stderr 所列原因恢复通道后续跑。 |
+| `invalid_plan_reply` | 拆分工人的回复不是有效的计划 JSON。续跑，会重新派一个拆分工人。 |
+| `deferred_unstartable` | 剩余任务的依赖都无法满足，续跑也不会变。为尚未合并的任务改正依赖后重新发单。 |
 | `scope`、`plan_check`、`data_level_policy_mismatch`、`placement_constraint_policy_mismatch` | 修正 `order.md` 后用原仓库和原风险级别重新发单。例如原单是 high，就用 `workro go "$(cat order.md)" --repo owner/name --risk high`。 |
 | `missing_pr`、`missing_verdict_file`、`missing_merge` | 请控制器核对该子任务的 PR、审阅记录或合并结果，补齐对应记录后续跑。 |
+| `base_missing_merge` | 未能确认新读到的 main 含有上一波的合并提交，下一波没有启动。核对远端 main 含有这些提交后续跑。 |
+| `awaiting_bot_merge` | 产品仓这一波的 PR 还没全部合并，后面有依赖它们的任务。产品 bot 合并全部 PR 后续跑。 |
 | `pr_not_open`、`head_moved` | 请控制器核对原 PR 与记录的 head。可恢复为原 head 的开放 PR 时续跑，若须更换提交则重新发单审阅。 |
 | `awaiting_signature`、`invalid_signature`、`rejected` | 请审阅控制器核对签名及拒审意见。原 head 获批后，若运行已退出就续跑。需要改动提交时重新发单审阅。 |
+| `ship_refused`，后面可能跟 `:` 和一段文字 | 合并步骤拒绝了该 PR，这段文字是原因。先续跑同一运行一次；若再次出现同样的文字，告诉控制器。 |
 | `deploy_by_hand` | 执行 `next_command` 中针对该合并提交的部署命令。 |
 | `deploy_unconfirmed` | 请部署方对照各目标的实际提交查明上次部署的结果。空回执会在续跑时再次触发此原因，由部署方根据核实的结果恢复。 |
-| `deploy_refused`、`main_moved`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
+| `main_moved` | 该提交已合并，但部署前 main 已不再停在它上面，通常是后续合并抢先。请部署方逐台核对主机是否已运行包含该提交的后续 main。 |
+| `deploy_refused`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
 
 在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open` 时交回开放 PR，由产品 bot 真机验收并合并。

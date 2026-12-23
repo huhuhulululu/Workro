@@ -2,7 +2,7 @@
 
 类别：参考。读者：要判断极端模式哪几条已经能用的操作者。
 
-极端模式把许多相互独立的任务同时铺到机外平面上执行，并且每个任务都经过跨家族审查。机外平面是 `cloud`、`remote` 与 `vm`；`local` 是本机平面。五条链路的状态以 2026-12-11 的代码为准。第 3、4 条为进行中。
+极端模式把许多相互独立的任务同时铺到机外平面上执行，并且每个任务都经过跨家族审查。机外平面是 `cloud`、`remote` 与 `vm`；`local` 是本机平面。五条链路的状态以 2026-12-23 的代码为准，均已可用。
 
 ## 1. 计划检查（已有）
 
@@ -10,30 +10,28 @@
 
 派发前它读取任务规格 JSON：
 
-- 默认把传入的全部规格视为同一波，检查 `allowed_files` 的字面前缀是否可能重叠。`depends_on` 不能豁免重叠，因为一条 `bin/workro-run` 会同时启动该批全部分规格。
+- 默认把传入的全部规格视为同一波，检查 `allowed_files` 的字面前缀是否可能重叠，`depends_on` 不能豁免重叠。
 - 检查 `depends_on` 与 `hard_deps` 是否成环。
 
-加上 `--plan` 时，`group_waves` 先按依赖分成先后波次，只在同一波内查重叠，并在结果里给出 `waves`。退出码：`0` 通过，`1` 有重叠或环，`2` 规格无法读取。
+加上 `--plan` 时，有先后依赖（含间接依赖）的规格可以重叠，其余规格即使分属不同波次也不能重叠，结果里另给出 `waves`。`bin/workro-run` 对声明了依赖的批次也按这条规则检查。退出码：`0` 通过，`1` 有重叠或环，`2` 规格无法读取。
 
 ## 2. 一条命令提交多份 `--task-spec`（已有）
 
-`bin/workro-run` 接受可重复的 `--task-spec <JSON>`。一次命令并行推进多个独立任务，且不能与 `--task-file`、`--allowed-file`、`--title`、`--verify` 混用。
+`bin/workro-run` 接受可重复的 `--task-spec <JSON>`。一次命令推进多份任务规格，同波任务可并行执行，声明的依赖会约束后继启动；且不能与 `--task-file`、`--allowed-file`、`--title`、`--verify` 混用。
 
-`prepare_batch`（`src/workro/dispatch.py`）先校验每份规格，包括 `data_level` 与 `placement_constraint`，再拒绝文件重叠、共享资源冲突和 `hard_deps` 环。通过后，驱动用线程池同时跑完全部规格。池大小取 `limits.json` 里四个 `plane_caps` 之和（`batch_worker_cap`）。每个任务得到自己的 `run_id`，也可以自带 `data_level` 与 `placement_constraint`；省略时沿用命令行。
+依赖清单先由 `plan_check.prepare_dependency_batch` 校验文件重叠、共享资源冲突、缺失依赖和依赖环。通过后，驱动用线程池并行执行已就绪的规格，并按依赖启动后继。池大小取 `limits.json` 里四个 `plane_caps` 之和（`batch_worker_cap`）。每个任务得到自己的 `run_id`，也可以自带 `data_level` 与 `placement_constraint`；省略时沿用命令行。
 
-这一条只负责同一波同时发出。它不按 `depends_on` 排队。
-
-## 3. 路由自动跨平面铺开（进行中）
+## 3. 路由自动跨平面铺开（已有）
 
 `src/workro/route.py` 已认识 `cloud`、`remote`、`vm`、`local` 四个平面。`plane_caps` 缺键或不是正整数时，`route` 失败关闭。单个节点按评级、通道是否可用、出机策略和放置约束选出一条通道。普通风险的实现节点由 `generate_review_nodes`（`src/workro/scheduler.py`）配上 `blind_cross_family` 审查；`resolve_review_exclusion` 从写者家族推导审查排除集。
 
-尚未完成的是：一批独立任务在没有逐个指定放置时，自动分散到不同机外平面。当前要么沿评级顺序为每个节点单独选通道，要么由操作者用 `--implement-placement` 或规格中的 `placement_constraint` 钉住。本链路进行中。
+一批任务不必逐个指定放置。同一付费层内，适用时先将符合小修偏好的 `bounded_fix` 候选排在不符合该偏好的候选前，再按机外优先于本机排序；没有适用的小修偏好时直接按机外优先排序。其他前序条件相同时，实现节点按通道在途占比选择，审查节点按平面在途占比选择；后续写者能读到先前派发后的占用量，因而可分散到负载较低的候选。需要固定位置时，用 `--implement-placement` 或规格中的 `placement_constraint` 钉住。
 
-## 4. 按依赖回填就绪队列（进行中）
+## 4. 按依赖推进下一波（已有）
 
 单次运行图内部已经按依赖计算就绪节点。`Scheduler.ready` 会跳过 `hard_deps` 尚未完成的节点；写者完成后，跨家族审查才进入就绪队列并可被认领。
 
-尚未完成的是极端模式这一批任务之间的回填。上游规格结束后，驱动不会自动把下一条依赖已满足的规格补进空闲槽位。`depends_on` 只供计划检查使用，`bin/workro-run` 会同时启动整批。有依赖的任务仍须等上游结束后另开一次命令。本链路进行中。
+任务之间的依赖由 `workro go` 处理（`src/workro/entry.py`）。它先发出没有依赖的任务，这一波的 PR 全部合并后，在新的 main 上自动启动依赖已满足的下一波，不必另开命令。产品仓的 PR 由产品 bot 合并，`workro go` 会以 `awaiting_bot_merge` 停下，合并后续跑同一运行即可。推进以整波为单位，不会在波内逐个补位。直接使用 `bin/workro-run` 时，批处理调度器会按 `depends_on` 启动就绪任务，前置成功后可在无关任务仍运行时启动后继，前置失败则跳过其后继。
 
 ## 5. 共享运行账本（已有）
 
@@ -45,4 +43,4 @@
 2. 用一条 `bin/workro-run`，重复传入 `--task-spec`，发出这一波独立任务。
 3. 每个任务在路由选中的平面上实现，再由另一家族审查；事件写入该状态目录的账本。
 
-跨平面自动铺开，以及上游完成后自动回填下一条任务，仍在进行中。
+任务之间有依赖时，可在规格中声明 `depends_on`，仍由一条 `bin/workro-run` 按依赖启动；要等上一波合并后再启动下一波，用 `workro go`。

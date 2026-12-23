@@ -94,7 +94,7 @@
 > **在途派发上限说明（`limits.json`，以 `src/workro/dispatch.py` 为准）**：
 > - `plane_caps` 必须使用 `value` 包装，且包含 `cloud`、`remote`、`vm`、`local` 四个严格正整数；`local` 必须等于 `local_workers` 硬上限。缺失或无效的平面会在路由及派发前被拒绝，错误指出对应的键。
 > - `max_inflight_dispatches` 默认取四个平面上限之和；可选 `max_inflight_dispatches_by_placement` 与平面上限同名时取较小值。`remote` 还限制所有非本机派发的总数。
-> - 触及总量或分位点上限时，`workro dispatch` 以退出码 `1` 零写入拒派（原因码 `workro_inflight_cap`），`bin/workro-run` 不会自动等待重试，而是在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 及 `Next command: ...` 后退出（`--task-spec` 批量模式还会附带 `[<run_id>-<index>]` 错误行）。
+> - 触及总量或分位点上限时，`workro dispatch` 以退出码 `1` 零写入拒派（原因码 `workro_inflight_cap`）；`bin/workro-run` 等待并重试，最长受该节点 `--timeout`（默认 1800 秒）约束，审查拒绝后、重做写者尚未提交时的派工等待还受剩余审查协调预算约束，预算先到期时以退出码 `20` 停止并报告 `needs_human`。写者提交后，审查重做阶段另受持久写者期限约束。若节点期限先到且仍无名额，才以退出码 `1` 在 stderr 打印 `workro-run: dispatch <node> failed (rc=1): workro_inflight_cap` 及 `Next command: ...`（`--task-spec` 批量模式还会附带 `[<run_id>-<index>]` 错误行）。
 > - **容量参考**：实测一台 4 核远端主机可承载 `5` 个并发写者，最初几分钟负载峰值接近核数的 `2.7` 倍（约 `2.7x`）；超出该并发规模的扩容应分流到另一个 `placement`（独立远端主机/位点），不要继续拔高单台 4 核主机的上限。详见 [operator-guide.md](operator-guide.md)。
 
 ## 3. `bin/workro-run` 参数（取自 `argparse` 定义）
