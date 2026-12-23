@@ -11,6 +11,7 @@ from .ledger import Ledger
 from .policy import ConfigFileError, load_repo_policy, read_config_object, resolve_config_dir
 
 _PASSING_CHECK_STATUSES = frozenset({"passed", "ok", "accepted", "completed"})
+_UNRECORDED = "未记录"
 
 
 def _repo_path_from_trusted_config(repo: Optional[str]) -> Optional[str]:
@@ -73,6 +74,106 @@ def _discover_accepted_review_nodes(
         ):
             accepted.append(rev_id)
     return accepted or None
+
+
+def given_pr_body(body: Optional[str], body_file: Optional[str]) -> Optional[str]:
+    """The whole PR body given on the command line (the file wins), or None to generate one."""
+    text = workro_dispatch.read_regular_text(body_file) if body_file is not None else body
+    if text is not None and not text.strip():
+        raise ValueError("PR body is empty")
+    return text
+
+
+def _recorded_identity(events: Sequence[Mapping[str, Any]], node_id: str, attempt: Optional[int] = None) -> str:
+    """``family/model`` of one node attempt (default: the latest submitted), from its receipt, then its submit.
+
+    Rows without an attempt belong to the attempt the preceding claim or submit opened. Route rows are only the
+    route wish, so they are never read.
+    """
+    submits: Dict[int, Mapping[str, Any]] = {}
+    receipts: Dict[int, Mapping[str, Any]] = {}
+    current = latest = 1
+    for ev in events:
+        kind = ev.get("type")
+        if ev.get("node") != node_id or kind not in ("claim", "submit", "receipt"):
+            continue
+        ev_attempt = ev.get("attempt", current)
+        if kind != "receipt":
+            current = ev_attempt
+        if kind == "submit" and ev.get("status") == "submitted":
+            latest = ev_attempt
+            submits[ev_attempt] = ev
+            receipts.pop(ev_attempt, None)
+        elif kind == "receipt" and ev.get("status") == "completed":
+            receipts[ev_attempt] = ev
+    wanted = latest if attempt is None else attempt
+    receipt, submit = receipts.get(wanted, {}), submits.get(wanted, {})
+    return "/".join(_first_canonical_str(receipt.get(key), submit.get(key)) or _UNRECORDED for key in ("family", "model"))
+
+
+def build_pr_body(
+    ledger: Ledger, events: Sequence[Mapping[str, Any]], *, node_id: str, attempt: int, title: str, repo: str,
+    base_branch: str, base_sha: str, branch: str, tip_sha: str,
+    reviews: Sequence[Tuple[str, Optional[int], str, str]],
+) -> str:
+    """Generated PR body shared by the local and remote opens.
+
+    ``reviews`` holds (review node, attempt or None for its latest, verdict, diff sha256) per counted review.
+    """
+    scheduler, _ = accept._review_scheduler(ledger, events)
+    nodes = scheduler.nodes if scheduler else {}
+    order = accept.HIGH_RISK_REVIEW_ROLES
+    rows = []
+    for review_id, review_attempt, verdict, diff_sha256 in reviews:
+        role = _first_canonical_str(nodes.get(review_id, {}).get("review_role")) or _UNRECORDED
+        rows.append((role, f"审查：{role} {_recorded_identity(events, review_id, review_attempt)} {verdict} {diff_sha256}"))
+    rows.sort(key=lambda row: order.index(row[0]) if row[0] in order else len(order))
+    return "\n".join((
+        f"变更：{title}", f"仓库：{repo}", f"基线：{base_branch} {base_sha}", f"分支：{branch}", f"提交：{tip_sha}",
+        f"作者：{_recorded_identity(events, node_id, attempt)}", *(line for _, line in rows),
+    ))
+
+
+def remote_pr_body(
+    ledger: Ledger, node_id: str, reviews: Sequence[Tuple[str, Mapping[str, str]]], *, repo: str, base_sha: str, tip_sha: str, **facts: str,
+) -> str:
+    """Generated body for a remote writer's PR; ``reviews`` are the driver's passing (review node, verdict) pairs."""
+    events = ledger.read_events()
+    accepted = accept.find_remote_accept(
+        events, node=node_id, repo=repo, base_sha=accept._normalize_git_sha(base_sha), tip_sha=accept._normalize_git_sha(tip_sha),
+    ) or {}
+    return build_pr_body(
+        ledger, events, node_id=node_id, attempt=accepted.get("attempt", 0), repo=repo, base_sha=base_sha, tip_sha=tip_sha,
+        reviews=[(review, None, doc["verdict"], doc["diff_sha256"]) for review, doc in reviews], **facts,
+    )
+
+
+def _counted_local_reviews(
+    ledger: Ledger, events: Sequence[Mapping[str, Any]], scheduler: Any, accept_ev: Mapping[str, Any], *, high_risk: bool,
+) -> List[Tuple[str, Optional[int], str, str]]:
+    """The passing reviews behind a local writer accept: every role for high risk, otherwise the latest one."""
+    before = events[:next(i for i, ev in enumerate(events) if ev is accept_ev)]
+    repo, base, tip = accept_ev["repo"], accept._normalize_git_sha(accept_ev.get("commit")), accept._normalize_git_sha(accept_ev["sha"])
+    decisions: Dict[str, Mapping[str, Any]] = {}
+    for ev in before:
+        if (ev.get("type") in ("accept", "reject") and ev.get("node_type") == "review" and ev.get("repo") == repo
+                and accept._normalize_git_sha(ev.get("commit")) == base):
+            decisions.pop(ev.get("node"), None)
+            decisions[ev.get("node")] = ev
+    counted = {
+        review: ev for review, ev in decisions.items()
+        if ev["type"] == "accept" and accept._normalize_git_sha(ev.get("sha")) == tip and ev.get("diff_sha256") == accept_ev["diff_sha256"]
+    }
+    # A review named with --review-node may be outside the plan, so an unlinked one counts only when none is linked.
+    linked = _discover_accepted_review_nodes(before, scheduler, accept_ev["node"], repo, base, tip_sha=tip) if base else None
+    chosen = [review for review in counted if review in (linked or ())] or list(counted)
+    rows = []
+    for review in chosen if high_risk else chosen[-1:]:
+        ev = counted[review]
+        record, _, _ = accept._load_accepted_review_record(ledger, review)
+        bound = record is not None and ev.get("sample_ref") == f"verdict:{record['verdict_sha256']}"
+        rows.append((review, ev.get("attempt"), record["verdict"]["verdict"] if bound else _UNRECORDED, ev["diff_sha256"]))
+    return rows
 
 
 def _recorded_worktree_from_submit(ev: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -439,6 +540,7 @@ def open_pr_for_node(
             return _refuse_pr("missing_dependency_merge", missing_dependencies=missing_deps)
 
         attempt_num = accept_ev.get("attempt") or state["attempt"]
+        risk = accept_ev.get("risk") or node.get("risk") or handover.get("risk")
         initial_fence, initial_attempt = state["fence"], state["attempt"]
         if worktree is not None and not exec_local._is_canonical_str(worktree):
             return _refuse_pr("invalid_worktree")
@@ -486,16 +588,22 @@ def open_pr_for_node(
         push_credential, cred_reason = accept.parse_push_credential(push_credential, forbidden_roots=roots, push_url=push_url)
         if cred_reason is not None or push_credential is None:
             return _refuse_pr(cred_reason or "invalid_push_credential")
-    eff_title = title if title is not None else f"workro: {node_id}"
+    eff_title = title if title is not None else f"节点 {node_id}"
     if body_file is not None:
         try:
-            eff_body = workro_dispatch.read_regular_text(body_file).strip()
+            eff_body = workro_dispatch.read_regular_text(body_file)
         except (OSError, ValueError):
             return _refuse_pr("invalid_body_file")
-        if not eff_body:
+        if not eff_body.strip():
             return _refuse_pr("empty_body_file")
+    elif body is not None:
+        eff_body = body
     else:
-        eff_body = body if body is not None else f"Workro accepted {node_id} at {tip_sha[:12]}."
+        eff_body = build_pr_body(
+            ledger, events, node_id=node_id, attempt=attempt_num, title=eff_title, repo=repo,
+            base_branch=base_branch, base_sha=accept_ev.get("commit") or _UNRECORDED, branch=eff_branch, tip_sha=tip_sha,
+            reviews=_counted_local_reviews(ledger, events, ctx["scheduler"], accept_ev, high_risk=risk == "high"),
+        )
     if not isinstance(eff_title, str) or not eff_title.strip() or not isinstance(eff_body, str) or not eff_body.strip():
         return _refuse_pr("invalid_pr_metadata")
 
@@ -553,7 +661,7 @@ def open_pr_for_node(
     result = accept.open_pr(
         clean_repo_dir, repo, eff_branch, base_branch, tip_sha, eff_title, eff_body,
         push_url=push_url, push_credential=push_credential, ledger=ledger, node=node_id, graph=task_id,
-        risk=accept_ev.get("risk") or node.get("risk") or handover.get("risk"),
+        risk=risk,
         diff_sha256=diff_sha256, routing=routing, verify_head=False,
         pre_push_check=_recheck_before_push, runner=cmd_runner, now=now,
     )

@@ -7,17 +7,120 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from workro import accept as workro_accept
+from workro import delivery
 from workro import dispatch as workro_dispatch
 from workro import exec_local
 from workro.ledger import Ledger, validate_event
 
 
 class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
+    def created_pr(self, calls) -> tuple[str, str]:
+        """The title and body of the last pull request created through the stub gh."""
+        argv = [c for c, _ in calls if c[:3] == ["gh", "pr", "create"]][-1]
+        return argv[argv.index("--title") + 1], argv[argv.index("--body") + 1]
+
+    def generated_body(self, tip_sha: str, *reviews: str, title: str = "节点 impl-1") -> str:
+        return "\n".join((
+            f"变更：{title}", f"仓库：{self.REPO}", f"基线：main {self.base_sha}", "分支：workro/impl-1", f"提交：{tip_sha}",
+            "作者：openai/gpt-5.4", *reviews,
+        ))
+
+    def test_open_pr_without_body_states_the_recorded_facts_only(self) -> None:
+        _wt, tip_sha, runner, calls = self.run_to_accept(pr_number=120)
+        ledger = Ledger(self.state)
+        diff_sha = next(ev["diff_sha256"] for ev in ledger.read_events() if ev["type"] == "accept")
+        private = {"lane": "placeholder-lane", "account": "placeholder-account", "placement": "placeholder-host",
+                   "sample_ref": "placeholder-session"}
+        review = {"node": "rev-1", "node_type": "review", "repo": self.REPO, "attempt": 1, "fence": 1, **private}
+        ledger.append_many([
+            {"type": "route", **review, "family": "google", "model": "model-wish"},
+            {"type": "submit", **review, "status": "submitted", "state": "submitted", "family": "xai", "model": "model-submit"},
+            {"type": "receipt", **review, "status": "completed", "state": "completed", "exit_code": 0, "family": "anthropic"},
+        ])
+        code, rows, _ = self.invoke("open-pr", "impl-1", "--title", "计划：原样标题", runner=runner)
+        self.assertEqual(code, 0, rows)
+        title, body = self.created_pr(calls)
+        self.assertEqual(title, "计划：原样标题")
+        self.assertEqual(body, self.generated_body(
+            tip_sha, f"审查：未记录 anthropic/model-submit approve {diff_sha}", title=title))
+        for hidden in (*private.values(), "rev-1", "acct-a1", self.DISPATCH_ID, str(self.root)):
+            self.assertNotIn(hidden, body)
+
+    def test_open_pr_passes_an_explicit_title_and_body_on_unchanged(self) -> None:
+        for flags, expected in (
+            (("--body", "string body\n"), "string body\n"),
+            (("--body-file", "body.md"), "  file body\n\n第二行\n"),
+            (("--body", "string body", "--body-file", "body.md"), "  file body\n\n第二行\n"),
+        ):
+            with self.subTest(flags=flags):
+                self.tearDown()
+                self.setUp()
+                body_file = self.root / "body.md"
+                body_file.write_text("  file body\n\n第二行\n", encoding="utf-8")
+                flags = [str(body_file) if part == "body.md" else part for part in flags]
+                _wt, _tip, runner, calls = self.run_to_accept(pr_number=121)
+                code, rows, _ = self.invoke("open-pr", "impl-1", "--title", "feat: given title", *flags, runner=runner)
+                self.assertEqual(code, 0, rows)
+                self.assertEqual(self.created_pr(calls), ("feat: given title", expected))
+
+    def test_missing_writer_model_is_unrecorded_and_never_read_from_the_route(self) -> None:
+        _wt, _tip, runner, calls = self.run_to_accept(pr_number=122)
+        path = Path(self.state) / "ledger.jsonl"
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        for ev in events:
+            if ev["type"] in ("submit", "receipt"):
+                ev.pop("model", None)
+        self.assertTrue(any(ev["type"] == "route" and ev.get("model") == "gpt-5.4" for ev in events))
+        path.write_text("".join(json.dumps(ev) + "\n" for ev in events), encoding="utf-8")
+        code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+        self.assertEqual(code, 0, rows)
+        self.assertIn("作者：openai/未记录", self.created_pr(calls)[1].splitlines())
+
+    def test_local_high_risk_body_counts_each_role_and_skips_the_rejected_round(self) -> None:
+        ledger = Ledger(self.state)
+        base, old_tip, tip, diff = "a" * 40, "b" * 40, "c" * 40, "d" * 64
+        events, nodes = [], {"impl-1": {"type": "implement"}}
+
+        def review(node, role, family, sha, digest, decision):
+            nodes[node] = {"type": "review", "review_of": "impl-1", "review_role": role}
+            verdict = {"repo": self.REPO, "base": base, "tip": sha, "diff_sha256": digest, "verdict": "approve"}
+            verdict_sha = workro_accept._canonical_sha256(verdict)
+            self.assertIsNone(workro_accept._store_accepted_review_record(
+                ledger, node=node, session="placeholder-session", repo=self.REPO, base_sha=base, tip_sha=sha, diff_sha256=digest,
+                verdict_doc=verdict, verdict_sha256=verdict_sha, audit_sha256="e" * 64, served_family=family, served_model="served"))
+            run = {"node": node, "attempt": 1, "fence": 1, "family": family, "model": f"{family}-model"}
+            events.extend((
+                {"type": "submit", **run, "status": "submitted"}, {"type": "receipt", **run, "status": "completed"},
+                {"type": decision, "node": node, "node_type": "review", "repo": self.REPO, "commit": base, "sha": sha,
+                 "diff_sha256": digest, "attempt": 1, "sample_ref": f"verdict:{verdict_sha}"},
+            ))
+
+        review("old", "blind_primary", "mistral", old_tip, "f" * 64, "reject")
+        review("r3", "security", "google", tip, diff, "accept")
+        review("r2", "blind_secondary", "xai", tip, diff, "accept")
+        review("r1", "blind_primary", "anthropic", tip, diff, "accept")
+        accept_ev = {"type": "accept", "node": "impl-1", "node_type": "implement", "repo": self.REPO, "commit": base, "sha": tip,
+                     "diff_sha256": diff, "attempt": 1}
+        events.append(accept_ev)
+        scheduler = SimpleNamespace(nodes=nodes)
+        counted = delivery._counted_local_reviews(ledger, events, scheduler, accept_ev, high_risk=True)
+        with patch.object(workro_accept, "_review_scheduler", return_value=(scheduler, None)):
+            body = delivery.build_pr_body(
+                ledger, events, node_id="impl-1", attempt=1, title="t", repo=self.REPO, base_branch="main", base_sha=base,
+                branch="b", tip_sha=tip, reviews=counted)
+        self.assertEqual(body.splitlines()[6:], [
+            f"审查：blind_primary anthropic/anthropic-model approve {diff}",
+            f"审查：blind_secondary xai/xai-model approve {diff}",
+            f"审查：security google/google-model approve {diff}",
+        ])
+        self.assertEqual(len(delivery._counted_local_reviews(ledger, events, scheduler, accept_ev, high_risk=False)), 1)
+
     def test_worker_artifact_bound_to_sha_accept_then_open_pr_with_ready_notice(self) -> None:
         _wt, tip_sha, runner, calls = self.run_to_accept(pr_number=101)
         code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
@@ -386,7 +489,7 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         self.intake_plan_claim(item_ref="item-e2e-rev", draft_split=split)
         self.assertEqual(self.route_node("impl-1")[0], 0)
 
-        impl_runner, _ = self.make_runner(dispatch_id="ctx_impl_e2e_1", pr_number=110)
+        impl_runner, impl_calls = self.make_runner(dispatch_id="ctx_impl_e2e_1", pr_number=110)
         code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=impl_runner)
         self.assertEqual(code, 0, rows)
         wt = Path(rows[0]["worktree_path"])
@@ -475,6 +578,8 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         pr_code, pr_rows, _ = self.invoke("open-pr", "impl-1", runner=impl_runner)
         self.assertEqual(pr_code, 0, pr_rows)
         self.assertEqual(pr_rows[0]["pr_url"], f"https://github.com/{self.REPO}/pull/110")
+        self.assertEqual(self.created_pr(impl_calls), ("节点 impl-1", self.generated_body(
+            tip_sha, f"审查：未记录 anthropic/claude-sonnet-4-6 approve {diff_sha}")))
 
     def test_g8_implement_accept_discovers_standalone_review_handover_for_matching_sha_only(self) -> None:
         # Implement node in its own handover (separate from review handover).

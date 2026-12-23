@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, automerge, cli, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
+from workro import accept, automerge, cli, delivery, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 12 * 60
 def review_time_left():
@@ -114,15 +114,15 @@ def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
     return path, digest, commands
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
     return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]
-def remote_open_pr(sd: str, run_dir: Path, impl_id: str, reviews: list[tuple[str, dict]], placement: str, repo: str, base_b: str, branch: str, wbase: str, tip: str, title: str, env: dict[str, str], cfg_dir: str, st_cmd: list[str], node_ref: list[str | None], push_url: str, push_cred, git_cmd: str, repo_path: str) -> str:
+def remote_open_pr(sd: str, run_dir: Path, impl_id: str, reviews: list[tuple[str, dict]], body: str | None, repo: str, base_b: str, branch: str, wbase: str, tip: str, title: str, env: dict[str, str], cfg_dir: str, st_cmd: list[str], node_ref: list[str | None], push_url: str, push_cred, git_cmd: str, repo_path: str) -> str:
     node_ref[0], bf = impl_id, run_dir / f"{impl_id}-pr-body.md"
-    review_lines = "".join(f"- Review: `{rid}` verdict=`{doc['verdict']}` diff_sha256=`{doc['diff_sha256']}`\n" for rid, doc in reviews)
-    exec_local._atomic_write_bytes(str(bf), (f"Workro remote run `{impl_id}` (`{placement}`).\n\n- Repo: `{repo}`\n- Base: `{base_b}` (`{wbase}`)\n- Branch: `{branch}` (`{tip}`)\n" + review_lines).encode("utf-8"))
+    if body is None: body = delivery.remote_pr_body(ledger.Ledger(sd), impl_id, reviews, title=title, repo=repo, base_branch=base_b, base_sha=wbase, branch=branch, tip_sha=tip)
+    exec_local._atomic_write_bytes(str(bf), body.encode("utf-8"))
     r = accept.open_remote_pr(ledger=ledger.Ledger(sd), node=impl_id, repo=repo, branch=branch, base_branch=base_b, base_sha=wbase, tip_sha=tip, title=title, body_file=bf, push_url=push_url, push_credential=push_cred, git_cmd=git_cmd, forbidden_roots=(repo_path,))
     return r.pr_url if (r.ok and r.pr_url) else fail(f"remote PR open refused for {impl_id}: {r.reason}")
 def main(argv: list[str] | None = None) -> None:
     p, levels = argparse.ArgumentParser(allow_abbrev=False, description="Chain Workro e2e3 operator commands from task file to open-pr."), ("normal", "local_only", "phi")
-    for fl, kw in (("--est-lines", {"type": int}), ("--task-spec", {"action": "append", "metavar": "JSON", "help": "task_file (relative to JSON), allowed_files, verify, title and optional data_level/placement_constraint"}), ("--task-file", {}), ("--repo", {"required": True}), ("--allowed-file", {"action": "append"}), ("--verify", {"action": "append", "default": []}), ("--data-level", {"choices": levels, "required": True}), ("--implement-placement", {"help": "Constrain implement routing for this run (placement, host:<alias>, lane:<id>, <id>, or <agent>@<placement>)"}), ("--title", {}), ("--config-dir", {}), ("--state-dir", {}), ("--risk", {"choices": ("small", "normal", "high"), "default": "small"}), ("--run-id", {}), ("--base-branch", {"default": "main"}), ("--base-sha", {}), ("--plan-file", {}), ("--poll-interval", {"type": float, "default": 10.0}), ("--timeout", {"type": float, "default": 1800.0}), ("--retry-failed", {"action": "store_true", "help": "Allow a new writer attempt after a terminal failure"}), ("--no-rework", {"action": "store_true", "help": "Stop on the first non-passing verdict"}), ("--scope-check-off", {"action": "store_true", "help": "Skip intake scope check"}), ("--no-auto-merge", {"action": "store_true", "help": "Skip auto-merge regardless of accept policy"}), ("--engine-pin", {"metavar": "SHA", "help": "Allow starting from this full engine commit sha when it is not the last-deployed one"})):
+    for fl, kw in (("--est-lines", {"type": int}), ("--task-spec", {"action": "append", "metavar": "JSON", "help": "task_file (relative to JSON), allowed_files, verify, title and optional data_level/placement_constraint"}), ("--task-file", {}), ("--repo", {"required": True}), ("--allowed-file", {"action": "append"}), ("--verify", {"action": "append", "default": []}), ("--data-level", {"choices": levels, "required": True}), ("--implement-placement", {"help": "Constrain implement routing for this run (placement, host:<alias>, lane:<id>, <id>, or <agent>@<placement>)"}), ("--title", {}), ("--body", {"help": "Whole pull request body, in place of the generated one"}), ("--body-file", {"help": "File holding the whole pull request body; wins over --body"}), ("--config-dir", {}), ("--state-dir", {}), ("--risk", {"choices": ("small", "normal", "high"), "default": "small"}), ("--run-id", {}), ("--base-branch", {"default": "main"}), ("--base-sha", {}), ("--plan-file", {}), ("--poll-interval", {"type": float, "default": 10.0}), ("--timeout", {"type": float, "default": 1800.0}), ("--retry-failed", {"action": "store_true", "help": "Allow a new writer attempt after a terminal failure"}), ("--no-rework", {"action": "store_true", "help": "Stop on the first non-passing verdict"}), ("--scope-check-off", {"action": "store_true", "help": "Skip intake scope check"}), ("--no-auto-merge", {"action": "store_true", "help": "Skip auto-merge regardless of accept policy"}), ("--engine-pin", {"metavar": "SHA", "help": "Allow starting from this full engine commit sha when it is not the last-deployed one"})):
         p.add_argument(fl, **kw)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     a = p.parse_args(raw_argv)
@@ -134,7 +134,7 @@ def main(argv: list[str] | None = None) -> None:
         if not (a.task_file and a.allowed_file and a.title):
             p.error("single-task mode requires --task-file, --allowed-file and --title")
         return run_task(a, raw_argv)
-    if a.task_file or a.allowed_file or a.title or a.verify:
+    if a.task_file or a.allowed_file or a.title or a.verify or a.body is not None or a.body_file is not None:
         p.error("--task-spec cannot be combined with single-task input flags")
     try:
         result = cli.run_task_specs_preflighted(a, raw_argv, levels, Path(__file__).resolve(), run_task, ThreadPoolExecutor, run_json, os.environ)
@@ -157,6 +157,8 @@ def _run_task(a, raw_argv, batch):
     raw_task = task_path.read_text(encoding="utf-8") if task_path.is_file() else ""
     if not raw_task.strip() or not a.title.strip():
         fail(f"missing/empty --task-file or --title: {task_path}")
+    try: given_body = delivery.given_pr_body(a.body, a.body_file)
+    except (OSError, ValueError) as exc: fail(f"invalid --body or --body-file: {exc}")
     cfg_dir = os.path.realpath(str(policy.resolve_config_dir(a.config_dir)))
     sd = plan_check.state_dir(cfg_dir, a.state_dir)
     env = dict(os.environ, WORKRO_CONFIG_DIR=cfg_dir, PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(ROOT / "src"))
@@ -279,7 +281,7 @@ def _run_task(a, raw_argv, batch):
             remote_policy = checked_policy(scoped_path)
             if not (g := exec_local.accept_remote_writer(state_dir=sd, config_dir=scoped, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=policy_commands(remote_policy, a.repo), timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=run_dir / f"{impl_id}-accept-guard.json")).accepted:
                 fail(f"remote accept guard refused {impl_id}: {g.reason}", fmt_cmd(st_cmd, cfg_dir))
-            pr_url = remote_open_pr(sd, run_dir, impl_id, reviews, impl_placement, a.repo, a.base_branch, branch, wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, push_url, push_cred, git_cmd, repo_path); print(pr_url)
+            pr_url = remote_open_pr(sd, run_dir, impl_id, reviews, given_body, a.repo, a.base_branch, branch, wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, push_url, push_cred, git_cmd, repo_path); print(pr_url)
         else:
             for nid in (*(review for review, _ in reviews), impl_id):
                 node_ref[0] = nid
@@ -287,7 +289,8 @@ def _run_task(a, raw_argv, batch):
                 if feedback and nid == impl_id: options.extend(("--base-sha", wbase))
                 run_json([*base, "accept", nid, *options], dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped),
                          cfg_dir, f"accept {nid}", st_cmd, resume=resume_cmd)
-            pr_doc = run_json([*base, "open-pr", impl_id, "--title", a.title, "--base", a.base_branch],
+            body_flags = [part for flag, value in (("--body", a.body), ("--body-file", a.body_file)) if value is not None for part in (flag, value)]
+            pr_doc = run_json([*base, "open-pr", impl_id, "--title", a.title, "--base", a.base_branch, *body_flags],
                               dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped), cfg_dir, f"open-pr {impl_id}", st_cmd, resume=resume_cmd)
             print(json.dumps(pr_doc, separators=(",", ":")))
             pr_url, branch, pr_number = pr_doc.get("pr_url", ""), pr_doc.get("branch"), pr_doc.get("pr_number")
