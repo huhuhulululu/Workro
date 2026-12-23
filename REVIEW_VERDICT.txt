@@ -1,0 +1,12 @@
+VERDICT: REJECT
+NONCE: 0954e04e3342a77aa5e90080
+SHA: 0809e13d40cbb2d5ab93e49e882de510dbffaf05
+BLOCK tests/test_plane_status.py:71 (test_vm_free_red_verify_negative_control_triggers_cooldown): a required acceptance case has no test.
+Invariant (goal, "Acceptance (each is a test)", B): "Every recorded exit code must be 0 or an ordinary red code (1 to 123), with at least one red; one 124 to 127, 128 or higher, or negative code makes the whole receipt count as today."
+Gap: every bad-code case holds a single result. No test mixes an ordinary red code with a bad one, so the "one bad code spoils the whole receipt" rule is unproven.
+Reproducer: in _vm_free_red_test_failure delete the final "return False" inside the results loop. tests.test_plane_status still passes (11 tests, OK), but exit codes [7, 124], [7, 137] and [-9, 7] then leave the lane open (limit 1 instead of 0).
+Fix: add subtests with mixed results, for example [7, 124], [7, 137], [-9, 7], each expecting limit 0.
+NOTE src/workro/plane_status.py:62: the present implementation is correct for these inputs (limit 0 for each mixed case, 1 for [7, 0]); only the test is missing. No production defect was found.
+NOTE src/workro/plane_status.py:67: _reason_head also accepts "verify_failed:<detail>". The dispatcher writes the bare reason when results exist, so this is not reachable today; an exact comparison would match the goal more closely.
+NOTE: the task text and the original goal are the same; no departure found.
+NOTE: the change is 98 added lines against a goal of about 60.
