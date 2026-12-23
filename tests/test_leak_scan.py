@@ -458,6 +458,67 @@ class LeakScanTests(unittest.TestCase):
         self.write_bytes("probe", b"\xff\xfe" + mail_address("alice", "example.com").encode("ascii") + b"\n")
         self.assertIn("probe:1:email:", self.scan().stdout)
 
+    def test_denylist_regex_is_case_sensitive_and_ignores_its_source(self):
+        words = self.scratch / "words.txt"
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+        words.write_text("  re:ab+c  \n", encoding="utf-8")
+        self.write("probe.txt", "\n".join(["abbc", "ab+c", "re:ab+c", "ABBC", "ac"]))
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(["probe.txt:1:denylist:a***c"], result.stdout.splitlines())
+        self.assertNotIn("ab+c", result.stdout + result.stderr)
+        self.write(".leakscan-allow", "probe.txt:abbc\n")
+        allowed = self.scan()
+        self.assertIn("probe.txt:1:denylist:a***c", allowed.stdout)
+        self.assertEqual(1, allowed.returncode, allowed.stderr)
+        words.write_text("\tre:AbC\n", encoding="utf-8")
+        self.write("probe.txt", "\n".join(["AbC", "abc", "ABC"]))
+        cased = self.scan()
+        self.assertEqual(1, cased.returncode, cased.stderr)
+        self.assertEqual(["probe.txt:1:denylist:A***C"], cased.stdout.splitlines())
+        self.assertNotIn("abc", cased.stdout + cased.stderr)
+
+    def test_denylist_literal_metacharacters_stay_literal(self):
+        words = self.scratch / "words.txt"
+        words.write_text("  a.b+  \n", encoding="utf-8")
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+        self.write("probe.txt", "\n".join(["a.b+", "A.B+", "axb+", "a.bb"]))
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(
+            ["probe.txt:1:denylist:a***+", "probe.txt:2:denylist:A***+"],
+            result.stdout.splitlines(),
+        )
+        self.assertNotIn("axb+", result.stdout + result.stderr)
+        self.assertNotIn("a.bb", result.stdout + result.stderr)
+
+    def test_denylist_blank_and_comment_lines_do_not_hit(self):
+        words = self.scratch / "words.txt"
+        words.write_text(" \n\t\n  # QuiltComment\nQuiltLiteral\n", encoding="utf-8")
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+        self.write("probe.txt", "\n".join([" ", "  # QuiltComment", "# QuiltComment", "QuiltComment", "QuiltLiteral"]))
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(["probe.txt:5:denylist:Q***l"], result.stdout.splitlines())
+        self.assertNotIn("QuiltComment", result.stdout + result.stderr)
+
+    def test_denylist_regex_load_errors_hide_the_line(self):
+        message = "leak-scan: cannot load repository files or scanner configuration\n"
+        marker = "QuiltMarker"
+        # A star after a bare word does not match empty text; the grouped form does.
+        for line in ("re:" + marker + "[", "re:", "re:(?:" + marker + ")*"):
+            with self.subTest(line=line):
+                words = self.scratch / "words.txt"
+                words.write_text(line + "\n", encoding="utf-8")
+                self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+                self.write("probe.txt", marker + "\n" + line + "\n")
+                result = self.scan()
+                self.assertEqual(2, result.returncode)
+                self.assertEqual(message, result.stderr)
+                self.assertEqual("", result.stdout)
+                self.assertNotIn(marker, result.stderr)
+                self.assertNotIn(line, result.stderr)
+
     def test_url_and_slash_base64(self):
         token = base64.urlsafe_b64encode(bytes(range(24))).decode()
         self.write("probe", "https://hooks.example/services/T00000000/B00000000/" + token + "\n" + token[:16] + "/" + token[16:])
