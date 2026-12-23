@@ -1413,6 +1413,110 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             detail = scheduler.review_exclusion("sec")
             self.assertEqual((detail["blocked"], detail["reason"]), (True, "unverifiable_sibling_family"))
 
+    def test_security_seat_ignores_earlier_writer_attempt_blind_receipts(self):
+        for reject_reason in ("verify_failed", "review_rework"):
+            with self.subTest(reject_reason=reject_reason), tempfile.TemporaryDirectory() as state:
+                ledger = Ledger(os.path.realpath(state))
+                nodes = [make_node("w", risk="high")] + [
+                    make_node(nid, typ="review", deps=["w"], review_role=role)
+                    for nid, role in (
+                        ("p1", "blind_primary"), ("s1", "blind_secondary"),
+                        ("p2", "blind_primary"), ("s2", "blind_secondary"), ("sec", "security"),
+                    )
+                ]
+                scheduler = Scheduler(nodes, ledger)
+                w1 = scheduler.claim("w", now=1)
+                record_bound_completion(
+                    ledger, scheduler, "w", w1,
+                    actual={"family": "openai", "model": "gpt-5.4", "account": "acct-w1"}, now=10,
+                )
+                cp1 = scheduler.claim("p1", now=20)
+                record_bound_completion(
+                    ledger, scheduler, "p1", cp1,
+                    actual={"family": "anthropic", "model": "claude-sonnet-4-6", "account": "acct-old-1"}, now=30,
+                )
+                cs1 = scheduler.claim("s1", now=21)
+                if reject_reason == "review_rework":
+                    ledger.append({"type": "reject", "node": "w", "reason": reject_reason,
+                                   "attempt": w1["attempt"], "fence": w1["fence"]})
+                    # Late receipt from revision 1 arriving after review_rework.
+                    record_bound_completion(
+                        ledger, scheduler, "s1", cs1,
+                        actual={"family": "google", "model": "gemini-3", "account": "acct-old-2"}, now=31,
+                    )
+                else:
+                    record_bound_completion(
+                        ledger, scheduler, "s1", cs1,
+                        actual={"family": "google", "model": "gemini-3", "account": "acct-old-2"}, now=31,
+                    )
+                    ledger.append({"type": "reject", "node": "w", "reason": reject_reason,
+                                   "attempt": w1["attempt"], "fence": w1["fence"]})
+                record_bound_completion(
+                    ledger, scheduler, "w", scheduler.claim("w", now=40),
+                    actual={"family": "xai", "model": "grok-4", "account": "acct-w2"}, now=50,
+                )
+                detail = scheduler.review_exclusion("sec")
+                self.assertEqual(
+                    (detail["blocked"], detail["excluded"], detail["live_sibling"],
+                     detail["sibling_last_resort"], detail["sibling_accounts"]),
+                    (False, frozenset({"xai"}), False, False, frozenset()),
+                )
+
+    def test_blind_seat_sees_current_security_last_resort_only_and_keeps_other_inputs(self):
+        with tempfile.TemporaryDirectory() as state:
+            ledger = Ledger(os.path.realpath(state))
+            nodes = [make_node("w", risk="high")] + [
+                make_node(nid, typ="review", deps=["w"], review_role=role)
+                for nid, role in (
+                    ("p", "blind_primary"), ("s", "blind_secondary"), ("sec", "security"),
+                    ("p2", "blind_primary"),
+                )
+            ]
+            scheduler = Scheduler(nodes, ledger)
+            w1 = scheduler.claim("w", now=1)
+            record_bound_completion(ledger, scheduler, "w", w1, actual={"family": "openai", "model": "gpt-5.4"}, now=10)
+            csec = scheduler.claim("sec", now=20)
+            ledger.append({
+                "type": "route", "node": "sec", "family": "xai", "model": "grok-4",
+                "account": "acct-sec", "fence": csec["fence"], "attempt": csec["attempt"],
+                "review_plan": json.dumps({"last_resort": True}),
+            })
+            # With no blind sibling live, security last_resort sets sibling_last_resort without becoming live_sibling.
+            detail = scheduler.review_exclusion("p")
+            self.assertEqual(
+                (detail["excluded"], detail["required_reviewer_families"], detail["live_sibling"],
+                 detail["sibling_last_resort"], detail["sibling_accounts"]),
+                (frozenset({"openai"}), 2, False, True, frozenset()),
+            )
+            # With one blind sibling live, security last_resort blocks another last_resort without changing family/account exclusions.
+            cs = scheduler.claim("s", now=25)
+            record_bound_completion(
+                ledger, scheduler, "s", cs,
+                actual={"family": "google", "model": "gemini-3", "account": "acct-s"}, now=30,
+            )
+            detail_with_sib = scheduler.review_exclusion("p")
+            self.assertEqual(
+                (detail_with_sib["excluded"], detail_with_sib["required_reviewer_families"],
+                 detail_with_sib["live_sibling"], detail_with_sib["sibling_last_resort"],
+                 detail_with_sib["sibling_accounts"]),
+                (frozenset({"openai", "google"}), 1, True, True, frozenset({"acct-s"})),
+            )
+            # After completing sec and reworking to writer attempt 2, attempt-1 security last_resort no longer counts.
+            record_bound_completion(
+                ledger, scheduler, "sec", csec,
+                actual={"family": "xai", "model": "grok-4", "account": "acct-sec"}, now=35,
+            )
+            self.assertTrue(scheduler.review_exclusion("p")["sibling_last_resort"])
+            ledger.append({"type": "reject", "node": "w", "reason": "review_rework",
+                           "attempt": w1["attempt"], "fence": w1["fence"]})
+            record_bound_completion(ledger, scheduler, "w", scheduler.claim("w", now=40),
+                                    actual={"family": "openai", "model": "gpt-5.4"}, now=50)
+            after_rework = scheduler.review_exclusion("p2")
+            self.assertEqual(
+                (after_rework["excluded"], after_rework["live_sibling"], after_rework["sibling_last_resort"]),
+                (frozenset({"openai"}), False, False),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

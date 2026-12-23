@@ -2154,6 +2154,8 @@ def _high_risk_review_node(node):
     return (isinstance(node, dict) and _norm_str(node.get("type")) == "review"
             and node.get("risk") == "high" and node.get("bundle_assign") is not True)
 
+_INFLIGHT_CAP_REASONS = frozenset({"lane_inflight_cap", "plane_inflight_cap"})
+
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
@@ -2186,6 +2188,14 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
     )
     if not (pair_retry or single_seat_retry):
         return base
+    if any(isinstance(row, dict) and row.get("reason") in _INFLIGHT_CAP_REASONS
+           for row in (base.get("excluded") or ())):
+        uncapped = _route_core(
+            node, stripped, snapshot, now, inflight_by_lane,
+            _ignore_inflight_caps=True, **kwargs,
+        )
+        if uncapped.get("reason") is None and uncapped.get("placement"):
+            return base
     if single_seat_retry:
         if not isinstance(review_excluded_accounts, (list, tuple, set, frozenset)) or any(
             not isinstance(acct, str) or not acct.strip() for acct in review_excluded_accounts
@@ -2208,7 +2218,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
-          _last_resort=False, _excluded_accounts=frozenset(), static_preflight=False):
+          _last_resort=False, _excluded_accounts=frozenset(), _ignore_inflight_caps=False, static_preflight=False):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -2498,8 +2508,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lane["placement"], placement_hosts, remote_host_blocked)
             if reason is None:
                 plane = _plane_of(lane.get("placement"))
-                lane_capped = lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]
-                plane_capped = (plane not in ("", "local") and type(plane_caps.get(plane)) is int
+                lane_capped = (not _ignore_inflight_caps and lane_id_str in lane_caps
+                               and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str])
+                plane_capped = (not _ignore_inflight_caps and plane not in ("", "local")
+                                and type(plane_caps.get(plane)) is int
                                 and _positive_count(plane_loads, plane) >= plane_caps[plane])
                 reason = ("lane_inflight_cap" if lane_capped else "plane_inflight_cap" if plane_capped else
                           remote_dispatch_exclusion(rating_agent, lane.get("placement"), orca_config=orca_remote_cfg)

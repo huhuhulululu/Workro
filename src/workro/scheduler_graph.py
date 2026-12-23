@@ -591,18 +591,25 @@ def _route_is_last_resort(ev):
     val = plan["last_resort"]
     return True if type(val) is not bool else val
 
+def _clear_reviews(nid, upstreams, live):
+    for review, writers in (upstreams or {}).items():
+        if nid in writers:
+            live.pop(review, None)
+
 def replay_lineage(events, upstreams=None):
     """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts."""
     from .host_reservations import replay_activity
 
     if iter(events) is events:
         events = list(events)
-    claims, live = {}, {}
-    for _, ev in replay_activity(events):
+    claims, claim_pos, live = {}, {}, {}
+    for idx, ev in replay_activity(events):
         nid, kind = ev.get("node"), ev.get("type")
         if kind == "claim" and not ({ev.get("state"), ev.get("status")} & {"heartbeat", "write_ahead"}):
             claims[nid] = (ev.get("attempt"), ev.get("fence"))
+            claim_pos[nid] = idx
             live.pop(nid, None)
+            _clear_reviews(nid, upstreams, live)
             continue
         attempt, fence = claims.get(nid, (None, None))
         if ((attempt is not None and ev.get("attempt", attempt) != attempt)
@@ -613,12 +620,13 @@ def replay_lineage(events, upstreams=None):
             continue
         if kind in ("release", "reject"):
             live.pop(nid, None)
-            if kind == "reject" and ev.get("reason") == "review_rework":
-                for review, writers in (upstreams or {}).items():
-                    if nid in writers:
-                        live.pop(review, None)
+            if kind == "reject":
+                _clear_reviews(nid, upstreams, live)
         elif kind == "unknown_submitted":
-            live[nid] = _lineage_row(state, unknown=True, receipt=None)
+            updates = {"unknown": True, "receipt": None}
+            if "start_idx" not in state:
+                updates["start_idx"] = claim_pos.get(nid, idx)
+            live[nid] = _lineage_row(state, **updates)
         elif not state.get("unknown"):
             if kind == "route" and not state.get("receipt"):
                 if state.get("submit"):
@@ -629,6 +637,7 @@ def replay_lineage(events, upstreams=None):
                     "family": _agreed_family(model, ev.get("family")),
                     "account": _stripped(ev.get("account")),
                     "last_resort": _route_is_last_resort(ev),
+                    "start_idx": claim_pos.get(nid, idx),
                 }
             elif kind == "submit" and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
                 family = _agreed_family(
@@ -636,6 +645,8 @@ def replay_lineage(events, upstreams=None):
                     state.get("family") if state else None, check_prior=bool(state),
                 )
                 updates = {"family": family, "submit": ev, "receipt": None}
+                if "start_idx" not in state:
+                    updates["start_idx"] = claim_pos.get(nid, idx)
                 acct = _stripped(ev.get("account"))
                 if acct is not None:
                     updates["account"] = acct
@@ -647,7 +658,7 @@ def replay_lineage(events, upstreams=None):
                 elif result == "done" and not state.get("receipt"):
                     submit_model = state["submit"].get("model", state.get("route_model"))
                     family = _agreed_family(ev.get("model", submit_model), ev.get("family"), state.get("family"), check_prior=True)
-                    live[nid] = _lineage_row(state, family=family, receipt=ev)
+                    live[nid] = _lineage_row(state, family=family, receipt=ev, receipt_idx=idx)
     return live
 def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False, enforce_high_risk_topology=False):
     reviews_by_impl = {n["id"]: [] for n in nodes if n.get("type") == "implement"}
@@ -773,6 +784,21 @@ def _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage):
         family, _err = _resolve_actual_obj(actual)
     return family, True
 
+def _for_current_writer_attempt(evidence, shared_writers, lineage):
+    start = evidence.get("start_idx")
+    if start is None:
+        return True
+    for wid in shared_writers:
+        writer_ev = lineage.get(wid)
+        if not writer_ev:
+            continue
+        w_pos = writer_ev.get("receipt_idx")
+        if w_pos is None:
+            w_pos = writer_ev.get("start_idx")
+        if w_pos is not None and start <= w_pos:
+            return False
+    return True
+
 def resolve_review_exclusion(
     review_node, nodes_by_id, *, gateway_groups=None, candidate_families=None, actual_families=None,
     ancestors=None, actual_errors=None, upstreams=None, lineage=None,
@@ -819,8 +845,23 @@ def resolve_review_exclusion(
     sibling_last_resort, sibling_accounts = False, set()
     if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
         for nid, other_writers in upstreams.items():
-            if (nid == review_node["id"] or not (high_writers & other_writers)
-                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES):
+            shared = high_writers & other_writers
+            if nid == review_node["id"] or not shared:
+                continue
+            role = nodes_by_id[nid].get("review_role")
+            if role == "security":
+                if lineage is not None:
+                    ev = lineage.get(nid)
+                    if ev and _for_current_writer_attempt(ev, shared, lineage) and ev.get("last_resort") is True:
+                        sibling_last_resort = True
+                else:
+                    actual = nodes_by_id[nid].get("actual")
+                    if isinstance(actual, dict) and actual.get("last_resort") is True:
+                        sibling_last_resort = True
+                continue
+            if role not in BLIND_REVIEW_ROLES:
+                continue
+            if lineage is not None and (nid not in lineage or not _for_current_writer_attempt(lineage[nid], shared, lineage)):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:
@@ -847,11 +888,14 @@ def resolve_review_exclusion(
         # The security seat routes after the blind seats and never reuses a family whose blind review returned.
         returned_blind, pending_blind = 0, False
         for nid, other_writers in upstreams.items():
-            if (not (high_writers & other_writers)
+            shared = high_writers & other_writers
+            if (not shared
                     or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES
                     or nid not in lineage):
                 continue
             evidence = lineage[nid]
+            if not _for_current_writer_attempt(evidence, shared, lineage):
+                continue
             if not evidence.get("receipt"):
                 pending_blind = True
                 continue
