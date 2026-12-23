@@ -12,7 +12,7 @@ from workro import entry
 from workro.ledger import Ledger
 
 GOAL = "Deliver one small module."
-KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared".split())
+KEYS = set("run repo checkout base_sha risk goal_file origin started_at phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared".split())
 PHASES = ("handoff", "split", "drive", "ship")
 SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef", "2": "feedface"}})
 _drive = entry._drive

@@ -15,9 +15,10 @@ import stat
 import subprocess
 import tempfile
 import sys
+import time
 from datetime import datetime, timezone
 
-from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, notify, plane_status, ship, signature_request
+from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, entry_wait, host_reservations, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
@@ -2078,12 +2079,30 @@ def _with_env(updates):
 
 
 class _GoDeps:
+    wait_deadline = entry_wait.DEFAULT_WAIT_DEADLINE_S
+    wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
+
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self._launch, self._config_checked, self._wave_commit = None, False, None
         self.phases = {"handoff": self._handoff, "ship": self._ship}
+
+    def clock(self): return time.time()
+    def sleep(self, seconds): time.sleep(seconds)
+    def announce_state_dir(self, state_dir):
+        try: host_reservations.register_state_dir(state_dir, config_dir=resolve_config_dir())
+        except host_reservations.HostReservationError as exc: raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
+    def peer_state_dirs(self):
+        try:
+            cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
+            if not cfg_dir.exists(): return []
+            with host_reservations._host_lock(cfg_dir, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
+                doc = host_reservations._read_registry_locked(cfg_dir)
+            return list(doc["state_dirs"])
+        except host_reservations.HostReservationError as exc:
+            raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
 
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout

@@ -498,11 +498,14 @@ sys.exit(cli.main())
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_split_risk_floor_and_model_upgrade(self):
-        for op_risk, model_risk in (("high", "small"), ("normal", "high")):
+        for op_risk, model_risk, task_id, path in (
+            ("high", "small", "alpha", "src/pkg/alpha.py"),
+            ("normal", "high", "beta", "src/pkg/beta.py"),
+        ):
             with self.subTest(op_risk=op_risk, model_risk=model_risk):
                 before = len(self._orca_starts())
-                self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), risk=model_risk, verify=["python3 scripts/leak_scan.py"])]})
-                rc, doc, _, err = self._go("Update alpha.", "--repo", REPO, "--risk", op_risk)
+                self._set_orca({"tasks": [dict(_task(task_id, [path]), risk=model_risk, verify=["python3 scripts/leak_scan.py"])]})
+                rc, doc, _, err = self._go(f"Update {task_id}.", "--repo", REPO, "--risk", op_risk)
                 self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
                 journal = json.loads((self.state / "entry" / doc["run"] / "journal.json").read_text())
                 self.assertEqual(journal["children"][0]["risk"], "high")
@@ -1367,7 +1370,7 @@ sys.exit(cli.main())
         self.assertIn("slot ended with the driver", err)
 
         # Writer budget cut-off: round 1 rejected, round 2 rework writer hangs until persisted writer budget expires.
-        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]},
+        self._set_orca({"tasks": [dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"])]},
                        reject_review=True, hang_rework_writer=True)
         (self.root / "orca-state.json").unlink(missing_ok=True)
         budget_wrapper = (

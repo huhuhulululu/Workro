@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import time
 from copy import deepcopy
 from pathlib import Path
 
-from . import entry_bot_repo
+from . import entry_bot_repo, entry_wait
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -177,28 +178,29 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
 
 def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
     engine_updates = _prepare_wave_engine(run_dir, journal, deps=deps, phase="drive")
+    drive_updates = dict(base_sha=journal["base_sha"], **engine_updates)
     wave_specs = list(journal["wave_specs"] if journal.get("wave_specs") is not None else journal["specs"])
     try:
         children = deps.drive(_wave_batch_id(journal), wave_specs, journal)
     except PhaseRefused as exc:
         return dict(phase="drive", status="refused", reason=exc.reason, next_command=exc.next_command,
-                    updates=dict(engine_updates))
+                    updates=dict(drive_updates))
     except Exception as exc:
-        return dict(_refused("drive", type(exc).__name__), updates=dict(engine_updates))
+        return dict(_refused("drive", type(exc).__name__), updates=dict(drive_updates))
     if isinstance(children, dict):
-        if engine_updates and isinstance(children.get("updates"), dict):
-            children = dict(children, updates={**engine_updates, **children["updates"]})
+        if isinstance(children.get("updates"), dict):
+            children = dict(children, updates={**drive_updates, **children["updates"]})
         return children
     if len(children) != len(wave_specs) or any(not child.get("pr") for child in children):
         return dict(phase="drive", status="refused", reason="missing_pr",
-                    next_command=deps.manual_command("resume", journal), updates=dict(engine_updates))
+                    next_command=deps.manual_command("resume", journal), updates=dict(drive_updates))
     stamped = [
         child if child.get("engine_state_dir") else dict(child, engine_state_dir=journal["state_dir"])
         for child in children
     ]
     prior = [child for child in journal["children"] if child.get("spec") not in set(wave_specs)]
     return dict(phase="drive", status="done", reason="", next_command="",
-                updates=dict(children=[*prior, *stamped], phase="ship", **engine_updates))
+                updates=dict(children=[*prior, *stamped], phase="ship", **drive_updates))
 
 
 def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
@@ -252,7 +254,13 @@ def _refused(phase, reason):
     return dict(phase=phase, status="refused", reason=reason, next_command="", updates={})
 
 
-def _run(run_dir, journal, deps):
+def _check_drive_policy(journal, deps):
+    _, refusal = entry_bot_repo.decide(journal["repo"])
+    if refusal:
+        raise PhaseRefused(refusal, deps.manual_command("resume", journal))
+
+
+def _run(run_dir, journal, deps, publish_start=None):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
     if journal["phase"] == "ship" and journal["status"] == "done":
@@ -271,11 +279,23 @@ def _run(run_dir, journal, deps):
         name = journal["phase"]
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
         try:
-            if not callable(phase):
-                result = dict(phase=name, status="waiting", reason="phase_not_installed",
-                              next_command=deps.manual_command(name, journal), updates={})
-            else:
-                result = phase(run_dir, deepcopy(journal), deps=deps)
+            try:
+                if name == "drive":
+                    _check_drive_policy(journal, deps)
+                result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
+            finally:
+                if publish_start is not None:
+                    publish_start()
+                    publish_start = None
+            work_journal = deepcopy(journal)
+            if result is None:
+                if name == "drive":
+                    _check_drive_policy(work_journal, deps)
+                if not callable(phase):
+                    result = dict(phase=name, status="waiting", reason="phase_not_installed",
+                                  next_command=deps.manual_command(name, work_journal), updates={})
+                else:
+                    result = phase(run_dir, work_journal, deps=deps)
         except PhaseRefused as exc:
             result = dict(phase=name, status="refused", reason=exc.reason, next_command=exc.next_command, updates={})
         except Exception as exc:
@@ -345,11 +365,16 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal.write_text(requirement, encoding="utf-8")
         goal.chmod(0o600)
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
-                       phase="handoff", status="running", reason="", next_command="", state_dir=str(run_dir / "engine"),
-                       plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[], deferred=[], children=[], merges={}, hosts=[],
-                       engine_commit="", engine_prepared=False)
-        _write_json(run_dir / "journal.json", journal)
-        return _run(run_dir, journal, deps)
+                       phase="handoff", status="running", reason="", next_command="",
+                       state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
+                       deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False)
+        def publish_start():
+            # Assign the order after the engine is discoverable. Peers that see
+            # the directory before this write wait for the journal to appear.
+            journal["started_at"] = getattr(deps, "clock", time.time)()
+            _write_json(run_dir / "journal.json", journal)
+
+        return _run(run_dir, journal, deps, publish_start)
 
 
 def resume(run, *, state_root, deps) -> dict:
@@ -361,6 +386,8 @@ def resume(run, *, state_root, deps) -> dict:
         return lock.refusal
     with lock:
         journal = json.loads((run_dir / "journal.json").read_text())
+        if hasattr(deps, "_bind"):
+            deps._bind(journal)
         _, refusal = entry_bot_repo.decide(journal["repo"])
         if refusal:
             return dict(_refused(journal["phase"], refusal), next_command=deps.manual_command("resume", journal))
