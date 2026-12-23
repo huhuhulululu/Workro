@@ -1531,9 +1531,223 @@ class GoDeployCheckoutTests(GoEndToEndTests):
             self.assertEqual((rc, doc["status"], doc["reason"], len(seen)), (1, "refused", "deploy_refused", 2), err)
 
 
+class GoOrderPassTests(GoEndToEndTests):
+    """A complete order becomes the plan without a model; every other goal still asks one."""
+
+    ONE = "This is one task. Do not split it."
+    TIER = f"Tier: normal. Repo: {REPO}."
+    FILES = "Allowed files: src/pkg/alpha.py"
+    VERIFY = "Verify: python3 scripts/leak_scan.py"
+    ORDER = (ONE, TIER, FILES, VERIFY)
+
+    class _Kill(BaseException):
+        pass
+
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+        self.model_plan = {"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]}
+
+    def _split(self, *argv, stop=True):
+        """Run go with a counted route and reply source; stop before the drive unless told otherwise."""
+        def route(node):
+            self.asked.append("route")
+            return {"placement": "local", "lane_id": "fixture"}
+
+        def reply(*_args):
+            self.asked.append("reply")
+            return json.dumps(self.model_plan)
+
+        out, err = io.StringIO(), io.StringIO()
+        halt = mock.patch.object(cli._GoDeps, "drive", side_effect=entry.PhaseRefused("stop_before_drive"))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), halt if stop else contextlib.nullcontext():
+            cli.main(["go", *argv], split_reply_source=reply, split_route_fn=route)
+        return json.loads(out.getvalue().splitlines()[-1]), err.getvalue()
+
+    def _start(self, *lines, risk="normal"):
+        before = set((self.state / "entry").glob("*"))
+        self.asked.clear()
+        doc, err = self._split("\n".join(lines), "--repo", REPO, "--risk", risk)
+        run_dir, = set((self.state / "entry").glob("*")) - before
+        self.assertEqual((doc["phase"], doc["reason"]), ("drive", "stop_before_drive"), err)
+        return run_dir
+
+    def _journal(self, run_dir):
+        return json.loads((run_dir / "journal.json").read_text(encoding="utf-8"))
+
+    def _plan(self, run_dir):
+        return {p.name: p.read_bytes() for p in (run_dir / "plan").iterdir()}
+
+    def _assert_passed(self, run_dir):
+        self.assertEqual((self.asked, self._journal(run_dir)["split_via"], self._orca_starts()), ([], "passed_through", []))
+        self.assertFalse((run_dir / "split-workers").exists())
+        self.assertEqual(set(self._plan(run_dir)), {"order.json", "order.md", ".plan-complete.json"})
+
+    def _assert_model(self, run_dir):
+        self.assertEqual((self.asked, self._journal(run_dir)["split_via"]), (["route", "reply"], "model"))
+        self.assertEqual(set(self._plan(run_dir)), {"alpha.json", "alpha.md"})
+
+    def test_a_complete_order_is_the_plan(self):
+        goal = (*self.ORDER, "Verify: echo two", "Title:  Change alpha ", "Size: about 40 lines, tests included.", "", "Neutral words.")
+        run_dir = self._start(*goal)
+        self._assert_passed(run_dir)
+        plan = self._plan(run_dir)
+        spec = json.loads(plan["order.json"])
+        self.assertEqual(spec, {
+            "id": "order", "title": "Change alpha", "task_file": "order.md", "allowed_files": ["src/pkg/alpha.py"],
+            "verify": ["python3 scripts/leak_scan.py", "echo two"], "risk": "normal", "depends_on": [], "est_lines": 40,
+            "data_level": "local_only", "placement_constraint": "host:local",
+        })
+        self.assertEqual(json.loads(plan[".plan-complete.json"]), {"base_sha": self.base, "specs": ["order.json"]})
+        self.assertNotIn("Neutral words", (run_dir / "journal.json").read_text(encoding="utf-8"))
+        self.assertEqual(self._plan(self._start(*goal)), plan)
+        # The two-line form, high risk, and no Size or Title line.
+        run_dir = self._start(self.ONE, "Tier: high.", f"Repo: {REPO}.", self.FILES, self.VERIFY, risk="high")
+        self._assert_passed(run_dir)
+        spec = json.loads(self._plan(run_dir)["order.json"])
+        self.assertNotIn("est_lines", spec)
+        self.assertEqual((spec["risk"], spec["title"]), ("high", self.ONE))
+
+    def test_b_missing_doubled_and_other_forms_ask_the_model(self):
+        cases = {}
+        for line in self.ORDER:
+            cases[f"missing {line}"] = [x for x in self.ORDER if x != line]
+            cases[f"doubled {line}"] = [*self.ORDER, line]
+        cases.update({
+            "doubled title": [*self.ORDER, "Title: a", "Title: b"],
+            "doubled size": [*self.ORDER, "Size: about 4 lines", "Size: about 5 lines"],
+            "empty files": [self.ONE, self.TIER, "Allowed files: ", self.VERIFY],
+            "other marker": ["This is one task. Please do not split it.", *self.ORDER[1:]],
+            "sentence": ["Update alpha."],
+        })
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self._assert_model(self._start(*lines))
+
+    def test_c_other_tier_or_repository_asks_the_model(self):
+        for lines, risk in ((self.ORDER, "high"), (self.ORDER, "small"),
+                            ((self.ONE, f"Tier: small. Repo: {REPO}.", self.FILES, self.VERIFY), "small"),
+                            ((self.ONE, "Tier: normal. Repo: other/repo.", self.FILES, self.VERIFY), "normal")):
+            with self.subTest(lines=lines[1], risk=risk):
+                self._assert_model(self._start(*lines, risk=risk))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_d_goal_bytes_reach_the_task_file_the_writer_and_the_reviewer(self):
+        # First, because the open PR of a driven run makes a later run wait for the same file.
+        blank = "\n".join((*self.ORDER, "\u6761\u76ee", "", ""))
+        run_dir = self._start(blank)
+        self.assertTrue(blank.endswith("\u6761\u76ee\n\n"))
+        self.assertEqual((run_dir / "plan/order.md").read_bytes(), blank.encode("utf-8"))
+
+        goal = "\n".join((*self.ORDER, "\u6761\u76ee", "", "\u5c3e"))
+        doc, err = self._split(goal, "--repo", REPO, stop=False)
+        self.assertEqual((doc["reason"], self.asked), ("awaiting_ship", []), err)
+        run_dir = self.state / "entry" / doc["run"]
+        self.assertEqual((run_dir / "plan/order.md").read_bytes(), goal.encode("utf-8"))
+        writer, reviewer = (Path(a[a.index("--spec-file") + 1]).read_bytes() for a in self._orca_starts())
+        # The frames strip the task file. Nothing else may differ, and this goal has nothing to strip.
+        self.assertEqual(goal, goal.strip())
+        self.assertIn(b"Goal: " + goal.encode("utf-8") + b"\nBase: ", writer)
+        self.assertIn(b"Task acceptance instructions:\n" + goal.encode("utf-8") + b"\n", reviewer)
+
+    def test_e_failed_check_uses_the_model_plan(self):
+        for name, lines in {
+            "file list": (self.ONE, self.TIER, "Allowed files: ../outside.py", self.VERIFY),
+            "command": (*self.ORDER, "Verify: echo `beta_only`"),
+        }.items():
+            with self.subTest(name):
+                run_dir = self._start(*lines)
+                self._assert_model(run_dir)
+                plan = self._plan(run_dir)
+                # Lose the journal write after the split: resume keeps the published model plan.
+                journal = self._journal(run_dir)
+                journal.update(phase="split", status="running", specs=[], wave_specs=[], split_via="")
+                (run_dir / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+                self._split("--resume", run_dir.name)
+                self._assert_model(run_dir)
+                self.assertEqual(self._plan(run_dir), plan)
+                # A model plan that lost a task file still refuses.
+                (run_dir / "plan/alpha.md").unlink()
+                (run_dir / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+                self.assertEqual(self._split("--resume", run_dir.name)[0]["reason"], "plan_dir_incomplete")
+
+    def test_e_failed_check_starts_the_real_split_worker_once(self):
+        halt = mock.patch.object(cli._GoDeps, "drive", side_effect=entry.PhaseRefused("stop_before_drive"))
+        with halt:
+            _, doc, _, err = self._go("\n".join((*self.ORDER, "Change `beta_only`.")), "--repo", REPO)
+            self.assertEqual((doc["reason"], len(self._orca_starts())), ("stop_before_drive", 1), err)
+            run_dir = self.state / "entry" / doc["run"]
+            self.assertTrue((run_dir / "split-workers").is_dir())
+            (run_dir / "entry-plan.json").unlink()  # The worker directory alone marks the model path.
+            journal = dict(self._journal(run_dir), phase="split", split_via="")
+            (run_dir / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+            _, doc, _, err = self._go("--resume", doc["run"])
+        self.assertEqual((doc["reason"], len(self._orca_starts())), ("stop_before_drive", 1), err)
+        self.assertEqual((self._journal(run_dir)["split_via"], set(self._plan(run_dir))), ("model", {"alpha.json", "alpha.md"}))
+
+    def test_policy_refusal_is_not_passed_through(self):
+        with mock.patch.object(intake_split, "_derive_split_data_level", side_effect=intake_split.SplitRefused("policy_test", "no")):
+            doc, _ = self._split("\n".join(self.ORDER), "--repo", REPO)
+        self.assertEqual((doc["phase"], doc["status"], doc["reason"], self.asked), ("split", "refused", "policy_test", []))
+        self.assertIn("--resume", doc["next_command"])
+        self.assertEqual(self._plan(self.state / "entry" / doc["run"]), {})
+
+    def test_f_g_kills_resume_to_the_same_plan_without_a_model(self):
+        goal = (*self.ORDER, "\u6761\u76ee", "", "\u5c3e")
+        expected = self._plan(self._start(*goal))
+        real_emit, real_write, real_journal = intake_split.plan_check.emit_task_specs, intake_split.exec_local._atomic_write_bytes, entry._write_json
+
+        def emit(plan, out, **kw):
+            if Path(out).name == "plan":
+                raise self._Kill()
+            return real_emit(plan, out, **kw)
+
+        def write_until(name):
+            def write(path, data):
+                if Path(path).parent.name == "plan" and Path(path).name == name:
+                    Path(path + ".tmp.1.1").write_bytes(data[:3])
+                    raise self._Kill()
+                real_write(path, data)
+            return write
+
+        def journal_write(path, data):
+            if path.name == "journal.json" and data["phase"] == "drive":
+                raise self._Kill()
+            real_journal(path, data)
+
+        def tear_marker(run_dir):
+            (run_dir / "plan/.plan-complete.json").write_bytes(b'{"base_sha"')
+
+        writer = lambda name: mock.patch.object(intake_split.exec_local, "_atomic_write_bytes", write_until(name))
+        after_marker = lambda: mock.patch.object(entry, "_write_json", journal_write)
+        cases = {
+            "before any file": (mock.patch.object(intake_split.plan_check, "emit_task_specs", emit), None, 1),
+            "before the spec": (writer("order.json"), None, 1),
+            "before the marker": (writer(".plan-complete.json"), None, 1),
+            "after the marker": (after_marker(), None, 0),
+            "torn marker": (after_marker(), tear_marker, 1),
+        }
+        for name, (kill, damage, publishes) in cases.items():
+            with self.subTest(name):
+                self.asked.clear()
+                before = set((self.state / "entry").iterdir())
+                with kill, self.assertRaises(self._Kill):
+                    self._split("\n".join(goal), "--repo", REPO)
+                run_dir, = set((self.state / "entry").iterdir()) - before
+                self.assertEqual(self._journal(run_dir)["split_via"], "")
+                if damage:
+                    damage(run_dir)
+                with mock.patch.object(intake_split, "publish_order", wraps=intake_split.publish_order) as publish:
+                    doc, err = self._split("--resume", run_dir.name)
+                self.assertEqual((doc["reason"], publish.call_count), ("stop_before_drive", publishes), err)
+                self._assert_passed(run_dir)
+                self.assertEqual(self._plan(run_dir), expected)
+
+
 for _name in dir(GoEndToEndTests):
     if _name.startswith("test_"):
         setattr(GoDeployCheckoutTests, _name, None)
+        setattr(GoOrderPassTests, _name, None)
 
 
 if __name__ == "__main__":

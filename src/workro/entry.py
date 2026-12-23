@@ -158,6 +158,7 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
             base = json.loads(pin.read_text())
         specs = deps.split(run_dir / journal["goal_file"], journal["repo"], journal["checkout"], base,
                            Path(journal["plan_dir"]), journal["risk"])
+        split_via = getattr(deps, "split_via", None) or "model"
         ready, deferred = [], []
         for spec in specs:
             if _spec_deps(spec):
@@ -168,7 +169,8 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
             raise PhaseRefused("deferred_unstartable")
         paths = _write_wave_specs(run_dir, ready, journal["risk"], pinned=journal["repo"] in GO_REPOS)
         return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
-                    updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred, **engine_updates))
+                    updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred,
+                                 split_via=split_via, **engine_updates))
     except PhaseRefused as exc:
         return dict(phase="split", status="refused", reason=exc.reason, next_command=exc.next_command,
                     updates=dict(engine_updates))
@@ -271,6 +273,7 @@ def _run(run_dir, journal, deps, publish_start=None):
     journal.setdefault("wave_specs", list(journal.get("specs", [])))
     journal.setdefault("engine_commit", "")
     journal.setdefault("engine_prepared", False)
+    journal.setdefault("split_via", "")
     # Resolve legacy children against the journal that still names their ledger.
     for child in journal["children"]:
         child.setdefault("engine_state_dir", journal["state_dir"])
@@ -367,7 +370,8 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
                        phase="handoff", status="running", reason="", next_command="",
                        state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
-                       deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False)
+                       deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
+                       split_via="")
         def publish_start():
             # Assign the order after the engine is discoverable. Peers that see
             # the directory before this write wait for the journal to appear.

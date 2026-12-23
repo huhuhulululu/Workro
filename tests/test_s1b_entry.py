@@ -12,7 +12,7 @@ from workro import entry
 from workro.ledger import Ledger
 
 GOAL = "Deliver one small module."
-KEYS = set("run repo checkout base_sha risk goal_file origin started_at phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared".split())
+KEYS = set("run repo checkout base_sha risk goal_file origin started_at phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared split_via".split())
 PHASES = ("handoff", "split", "drive", "ship")
 SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef", "2": "feedface"}})
 _drive = entry._drive
@@ -356,6 +356,27 @@ class EntryAcceptanceTests(unittest.TestCase):
             self.assertEqual(res["reason"], "awaiting_ship")
             j2 = json.loads(jpath.read_text())
             self.assertEqual((j2["base_sha"], j2["children"][-1]["base_sha"]), (pinned, pinned))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_split_via_is_recorded_and_defaults_on_an_old_journal(self):
+        for recorded, expected in ((None, "model"), ("model", "model"), ("passed_through", "passed_through")):
+            with self.subTest(recorded=recorded), tempfile.TemporaryDirectory() as tmp:
+                root = Path(os.path.realpath(tmp)) / "state"
+                deps = EntryDeps(root)
+                if recorded is not None:
+                    deps.split_via = recorded
+                # A run started before this key existed stops before its split, then resumes.
+                deps.phases["handoff"] = lambda *a, **kw: (_ for _ in ()).throw(entry.PhaseRefused("later"))
+                self.assertEqual(start(root, deps)["reason"], "later")
+                path = next((root / "entry").glob("*/journal.json"))
+                old = json.loads(path.read_text())
+                self.assertEqual(old.pop("split_via"), "")
+                path.write_text(json.dumps(old))
+                deps.phases["handoff"] = deps.handoff
+                self.assertEqual(entry.resume(path.parent.name, state_root=root, deps=deps)["reason"], "awaiting_ship")
+                self.assertEqual(json.loads(path.read_text())["split_via"], expected)
+                entry.resume(path.parent.name, state_root=root, deps=deps)
+                self.assertEqual(json.loads(path.read_text())["split_via"], expected)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_old_drive_switches_ledgers_only_before_dispatch(self):

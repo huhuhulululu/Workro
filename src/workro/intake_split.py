@@ -20,11 +20,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from workro import plan_check, policy, route, scopecheck
+from workro import exec_local, plan_check, policy, route, scopecheck
 
 DECOMPOSE_NODE_TYPE = "diagnose"
 DECOMPOSE_NODE_ID = "intake-split-decompose"
@@ -36,6 +38,17 @@ _SCOPE_REFUSAL_REMEDIATION = (
     "write the word without backticks when the task does not change that symbol, "
     "or add the files to allowed_files"
 )
+
+ORDER_TASK_ID = "order"
+PLAN_MARKER = ".plan-complete.json"
+_ORDER_FILES = (f"{ORDER_TASK_ID}.md", f"{ORDER_TASK_ID}.json", PLAN_MARKER)
+_ONE_TASK_LINE = "This is one task. Do not split it."
+_ORDER_PREFIXES = ("This is one task.", "Tier:", "Repo:", "Allowed files:", "Verify:", "Title:", "Size:")
+_ORDER_TIERS = ("normal", "high")
+_ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
+_ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
+# Keep the default Python JSON integer limit even on builds without one.
+_ORDER_SIZE_MAX_DIGITS = 4300
 
 ReplySource = Callable[[str, Mapping[str, Any], Mapping[str, Any]], str]
 RouteFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -281,6 +294,119 @@ def split_goal(
     except ValueError as exc:
         message = f"plan_check: {exc}"
         raise SplitRefused(_finding_kind(message, exc), message) from exc
+
+
+def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, Any]]:
+    """Return the one-task plan of a complete order, or None when the goal goes to the model.
+
+    Only exact lines count. A line that starts like an order line but does not match is
+    another form, so the whole goal goes to the model. Nothing is guessed or refused here."""
+    if risk not in _ORDER_TIERS or not _ORDER_REPO_RE.fullmatch(repo_id):
+        return None
+    try:
+        text = goal.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.split("\n")
+    exact = {
+        _ONE_TASK_LINE: ("one_task",),
+        f"Tier: {risk}. Repo: {repo_id}.": ("tier", "repo"),
+        f"Tier: {risk}.": ("tier",),
+        f"Repo: {repo_id}.": ("repo",),
+    }
+    found: Dict[str, Any] = {}
+    verify: List[str] = []
+    for line in lines:
+        if not line.startswith(_ORDER_PREFIXES):
+            continue
+        if line.endswith("\r"):
+            return None
+        fields: Dict[str, Any] = {}
+        if line in exact:
+            fields = dict.fromkeys(exact[line], True)
+        elif line.startswith("Allowed files: "):
+            paths = line[len("Allowed files: "):].split(", ")
+            if any(not path or "," in path or path != path.strip(" ") for path in paths):
+                return None
+            fields["allowed_files"] = paths
+        elif line.startswith("Verify: "):
+            command = line[len("Verify: "):]
+            if not command.strip() or command != command.strip(" ") or command in verify:
+                return None
+            verify.append(command)
+            continue
+        elif line.startswith("Title: "):
+            fields["title"] = line[len("Title: "):].strip()
+            if not fields["title"]:
+                return None
+        elif match := _ORDER_SIZE_RE.fullmatch(line):
+            digits = match.group(1)
+            if len(digits) > _ORDER_SIZE_MAX_DIGITS:
+                return None
+            # Exact conversion up to our limit, independent of the interpreter's int(str) limit.
+            fields["est_lines"] = int(Decimal(digits))
+        if not fields or fields.keys() & found.keys():
+            return None
+        found.update(fields)
+    if not verify or not {"one_task", "tier", "repo", "allowed_files"} <= found.keys():
+        return None
+    task: Dict[str, Any] = {
+        "id": ORDER_TASK_ID,
+        "title": found.get("title") or next(line.strip() for line in lines if line.strip()),
+        "task_prompt": text,
+        "allowed_files": found["allowed_files"],
+        "verify": verify,
+        "risk": risk,
+        "depends_on": [],
+    }
+    if "est_lines" in found:
+        task["est_lines"] = found["est_lines"]
+    return {"tasks": [task]}
+
+
+def order_marker_readable(plan_dir: Path) -> bool:
+    """Whether the plan directory holds a well-formed completion marker, for any base."""
+    try:
+        doc = json.loads((plan_dir / PLAN_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(doc, dict) and isinstance(doc.get("base_sha"), str) and isinstance(doc.get("specs"), list)
+
+
+def discard_order_files(plan_dir: Path) -> None:
+    """Delete what a stopped or failed pass-through wrote, the marker first; keep any other file."""
+    for name in reversed(_ORDER_FILES):
+        (plan_dir / name).unlink(missing_ok=True)
+        for leftover in plan_dir.glob(f"{name}.tmp.*"):
+            leftover.unlink(missing_ok=True)
+
+
+def publish_order(
+    plan: Dict[str, Any], repo: os.PathLike[str] | str, base_sha: str, out_dir: os.PathLike[str] | str, *, repo_id: str,
+) -> Optional[List[Path]]:
+    """Check a ``parse_order`` plan like a model plan and publish it, with the marker last.
+
+    Return None, with nothing written, when a check fails. A policy that cannot be derived
+    raises SplitRefused, as it does before a model is asked."""
+    repo_path, out = os.path.realpath(os.fspath(repo)), Path(out_dir)
+    data_level, _ = _derive_split_data_level(repo_id)
+    try:
+        _apply_repo_policy(plan, repo_id, data_level=data_level)
+        _check_plan(plan, repo_path)
+        _check_scope(plan, repo_path, base_sha)
+    except SplitRefused as exc:
+        print(f"order not passed through ({exc.kind}): {exc.message}; asking the model", file=sys.stderr)
+        return None
+    try:
+        paths = plan_check.emit_task_specs(plan, out, checkout=repo_path)
+        # The helper ends every prompt with a line feed. The task file keeps the exact goal bytes.
+        exec_local._atomic_write_bytes(str(out / f"{ORDER_TASK_ID}.md"), plan["tasks"][0]["task_prompt"].encode("utf-8"))
+        marker = {"base_sha": base_sha, "specs": [path.name for path in paths]}
+        exec_local._atomic_write_bytes(str(out / PLAN_MARKER), (json.dumps(marker, sort_keys=True) + "\n").encode("utf-8"))
+    except Exception:
+        discard_order_files(out)
+        raise
+    return paths
 
 
 def reply_file_source(path: os.PathLike[str] | str) -> ReplySource:

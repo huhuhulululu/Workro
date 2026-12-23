@@ -2093,6 +2093,7 @@ class _GoDeps:
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self._launch, self._config_checked, self._wave_commit = None, False, None
+        self.split_via = ""  # How the last split got its plan: passed_through or model.
         self.phases = {"handoff": self._handoff, "ship": self._ship}
 
     def clock(self): return time.time()
@@ -2277,6 +2278,13 @@ class _GoDeps:
         marker = plan_dir / ".plan-complete.json"
         manifest = run_dir / "entry-plan.json"
         retry = self.resume_command()
+        try: order = intake_split.parse_order(Path(goal_path).read_bytes(), repo_id=repo, risk=risk)
+        except OSError: order = None
+        if manifest.exists() or os.path.lexists(run_dir / "split-workers"):
+            order = None  # A model was already asked in this run. Its plan or its recovery stays in charge.
+        self.split_via = "model" if order is None else "passed_through"
+        if order is not None and not intake_split.order_marker_readable(plan_dir):
+            intake_split.discard_order_files(plan_dir)
         try:
             if marker.exists():  # Completion records from earlier runs list specs in execution order.
                 doc = _load_json(marker)
@@ -2300,8 +2308,6 @@ class _GoDeps:
                 return [by_id[task] for wave in workro_plan_check.group_waves(specs) for task in wave]
         except (OSError, ValueError, KeyError, TypeError, intake_split.SplitRefused) as exc:
             raise entry.PhaseRefused("plan_dir_incomplete", retry) from exc
-        route_fn = self._split_route_fn or _split_route_fn(self._runner, self._gateway_runner)
-        source = self._split_reply_source or split_worker.worker_reply_source(run_dir, runner=self._runner)
 
         def reply_source(*args):
             reply = source(*args)
@@ -2314,6 +2320,13 @@ class _GoDeps:
         )
         try:
             with _with_env(launch_env):
+                if order is not None:
+                    paths = intake_split.publish_order(order, checkout, base_sha, plan_dir, repo_id=repo)
+                    if paths is not None:
+                        return self._read_specs(plan_dir, [p.name for p in paths])
+                    self.split_via = "model"
+                route_fn = self._split_route_fn or _split_route_fn(self._runner, self._gateway_runner)
+                source = self._split_reply_source or split_worker.worker_reply_source(run_dir, runner=self._runner)
                 paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn,
                                                reply_source=reply_source, risk=risk, repo_id=repo)
         except intake_split.SplitRefused as exc:
