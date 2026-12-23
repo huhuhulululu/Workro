@@ -69,29 +69,40 @@ if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
         assert "--ignore=tests/test_workro_run.py" in args
         paths = sorted(str(path) for path in Path("tests").rglob("test_*.py"))
         paths = [path for path in paths if path != "tests/test_workro_run.py"]
+        for path in paths:
+            print("\\n".join(node_ids(path)))
     else:
-        paths = ["tests/test_workro_run.py"]
-    for path in paths:
-        print("\\n".join(node_ids(path)))
+        targets = [arg for arg in args if arg.startswith("tests/")]
+        for target in targets:
+            if "::" in target:
+                file_part = target.split("::", 1)[0]
+                matched = [nid for nid in node_ids(file_part) if nid == target or nid.startswith(target + "::")]
+                print("\\n".join(matched))
+            else:
+                print("\\n".join(node_ids(target)))
     if os.environ.get("SKIP_PHASE") == "collect":
         print("SKIPPED [1] tests/test_gone.py:1: synthetic")
 elif hosted and args[:2] == ["-m", "pytest"]:
     share = [arg for arg in args if arg.startswith("tests/")]
     phase = "serial" if share[0].startswith("tests/test_workro_run.py::") else "suite"
     if phase == "suite":
-        assert "-n auto --dist loadfile" in " ".join(args) and not any("::" in arg for arg in share)
+        assert "-n auto --dist loadfile" in " ".join(args)
+        assert not any(arg == "tests/test_workro_run.py" or arg.startswith("tests/test_workro_run.py::") for arg in share)
     else:
         assert "-n" not in args and all(arg.startswith("tests/test_workro_run.py::") for arg in share)
     (report,) = [arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")]
     skipped = os.environ.get("SKIP_PHASE") == phase
     cases = ""
+    count = 0
     for arg in share:
-        path, *middle, name = (arg if "::" in arg else node_ids(arg)[0]).split("::")
-        classname = ".".join([path[:-3].replace("/", "."), *middle])
-        skip = '<skipped type="pytest.skip"/>' if skipped else ""
-        cases += f'<testcase classname="{classname}" name="{name}">{skip}</testcase>'
+        items = [arg] if "::" in arg else node_ids(arg)
+        for item in items:
+            path, *middle, name = item.split("::")
+            classname = ".".join([path[:-3].replace("/", "."), *middle])
+            skip = '<skipped type="pytest.skip"/>' if skipped else ""
+            cases += f'<testcase classname="{classname}" name="{name}">{skip}</testcase>'
+            count += 1
     Path(report).write_text(f"<testsuite>{cases}</testsuite>")
-    count = len(share)
 elif args[:2] == ["-m", "pytest"]:
     phase = "serial" if "tests/test_workro_run.py" in args else "suite"
     if phase == "suite":
@@ -107,7 +118,8 @@ elif args[-1:] == ["scripts/leak_scan.py"]:
 else:
     os.execv(os.environ["REAL_PYTHON"], [os.environ["REAL_PYTHON"], *args])
 
-assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"]).returncode == 1
+if os.environ.get("WORKRO_GATE_CHECKOUT") != "1":
+    assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"]).returncode == 1
 for config in ("user.name", "user.email"):
     assert subprocess.run(["git", "config", "--get", config]).returncode == 1
 assert subprocess.run(["git", "var", "GIT_AUTHOR_IDENT"], capture_output=True).returncode != 0
@@ -280,8 +292,8 @@ class MergeGateTests(MergeGateFixture):
                 self.assertNotIn("Fast-forward", result.stdout)
 
 
-class HostedMergeGateTests(MergeGateFixture):
-    """Drive plan, part, and join the way the hosted jobs do."""
+class _HostedGateFixture(MergeGateFixture):
+    """Shared hosted plan/part/join helpers without test methods."""
 
     def setUp(self):
         super().setUp()
@@ -357,6 +369,10 @@ class HostedMergeGateTests(MergeGateFixture):
         if not self.phase_log.exists():
             return []
         return [line.split()[0] for line in self.phase_log.read_text(encoding="utf-8").splitlines()]
+
+
+class HostedMergeGateTests(_HostedGateFixture):
+    """Drive plan, part, and join the way the hosted jobs do."""
 
     def test_a_all_parts_pass_and_join_writes_the_summed_record(self):
         head = self.suite("alpha")
@@ -727,3 +743,378 @@ class MergeGateWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", text)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("actions/cache", text)
+
+
+CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
+CI_CLOSED_WORKFLOW = ROOT / ".github/workflows/ci-closed.yml"
+SPLIT_FILE = "tests/test_s1b_go.py"
+REGATE_FILE = "tests/test_w4_regate.py"
+ACTIVE_PY = f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+
+class CIFanOutTests(_HostedGateFixture):
+    """Exercise generalized part count, heavy-file splitting, checkout mode, and CI join rules."""
+
+    def ci_call(self, mode, *, part_count="5", py_version=ACTIVE_PY, **extra_env):
+        env = {
+            **self.env,
+            "WORKRO_GATE_MODE": mode,
+            "WORKRO_GATE_CHECKOUT": "1",
+            "WORKRO_GATE_PLAN": str(self.plan_path),
+            "WORKRO_GATE_RUN_ID": "99",
+            "WORKRO_GATE_RUN_ATTEMPT": "2",
+            "WORKRO_GATE_STARTED_AT": str(self.started_at),
+            "WORKRO_GATE_RESULTS": str(self.results),
+        }
+        if part_count is not None:
+            env["WORKRO_GATE_PART_COUNT"] = str(part_count)
+        if py_version is not None:
+            env["WORKRO_GATE_PYTHON_VERSION"] = py_version
+        if mode != "join":
+            del env["WORKRO_GATE_RECORD"]
+        env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(GATE)], cwd=self.repo, env=env,
+            capture_output=True, text=True, timeout=30,
+        )
+
+    def heavy_suite(self):
+        self.git("checkout", "-q", "--detach", self.base)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        for name in ("alpha", "beta", "gamma", "delta"):
+            (self.repo / f"tests/test_{name}.py").write_text(f"def test_{name}():\n    pass\n", encoding="utf-8")
+        s1b_lines = [f"def test_go_{idx:02d}():\n    pass\n" for idx in range(8)]
+        (self.repo / SPLIT_FILE).write_text("".join(s1b_lines), encoding="utf-8")
+        reg_lines = [f"def test_regate_{idx:02d}():\n    pass\n" for idx in range(4)]
+        (self.repo / REGATE_FILE).write_text("".join(reg_lines), encoding="utf-8")
+        (self.repo / SERIAL_FILE).write_text("# two synthetic cases\n", encoding="utf-8")
+        self.git("add", "--", "tests")
+        self.git(*IDENTITY, "commit", "-qm", "heavy suite")
+        return self.git("rev-parse", "HEAD")
+
+    def test_d_split_file_spreads_across_parts_and_w4_regate_stays_whole_in_gate_and_ci(self):
+        head = self.heavy_suite()
+        expected_s1b = [f"{SPLIT_FILE}::test_go_{idx:02d}" for idx in range(8)]
+
+        # 1) 8-part merge gate
+        gate_plan = self.plan(head)
+        self.assertEqual(gate_plan["part_count"], 8)
+        for part in gate_plan["parts"]:
+            self.assertNotIn(SPLIT_FILE, part["files"])
+        gate_s1b_counts = [
+            sum(1 for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::"))
+            for part in gate_plan["parts"][2:]
+        ]
+        self.assertEqual(sum(gate_s1b_counts), 8)
+        self.assertGreater(sum(1 for c in gate_s1b_counts if c > 0), 1, gate_s1b_counts)
+        self.assertEqual(
+            sorted(nid for part in gate_plan["parts"][2:] for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::")),
+            expected_s1b,
+        )
+        gate_regate_parts = [part["index"] for part in gate_plan["parts"] if REGATE_FILE in part["files"]]
+        self.assertEqual(len(gate_regate_parts), 1)
+        self.assertFalse(any(nid.startswith(REGATE_FILE + "::") for part in gate_plan["parts"] for nid in part["cases"]))
+        self.assertEqual(gate_s1b_counts[gate_regate_parts[0] - 2], 0)
+        self.assertEqual(self.parts(head), [0] * 8)
+        self.assertEqual(self.hosted("join", head).returncode, 0)
+
+        # Negative controls on plan tampering:
+        # (a) putting test_s1b_go.py into files -> refused
+        bad_files = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        bad_files["parts"][3]["files"] = sorted(bad_files["parts"][3]["files"] + [SPLIT_FILE])
+        self.write(self.plan_path, bad_files)
+        self.assert_red_join(head, reason="forbidden file")
+
+        # (b) mixing an ordinary file's case into a file part's cases -> refused
+        self.plan(head)
+        bad_mix = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        for part in bad_mix["parts"][2:]:
+            if "tests/test_alpha.py" in part["files"]:
+                part["files"].remove("tests/test_alpha.py")
+                part["cases"] = sorted(part["cases"] + ["tests/test_alpha.py::test_alpha"])
+                break
+        self.write(self.plan_path, bad_mix)
+        self.assert_red_join(head, reason="wrong kind")
+
+        # (c) putting all test_s1b_go.py cases on a single file part -> refused
+        self.plan(head)
+        bad_single = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        for part in bad_single["parts"][2:]:
+            part["cases"] = []
+        bad_single["parts"][3]["cases"] = expected_s1b
+        self.write(self.plan_path, bad_single)
+        self.assert_red_join(head, reason="not spread across more than one part")
+
+        # 2) 5-part CI checkout mode
+        self.results = self.directory / "ci-5-results"
+        res_plan = self.ci_call("plan", part_count="5")
+        self.assertEqual(res_plan.returncode, 0, res_plan.stderr + res_plan.stdout)
+        ci_plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(ci_plan["part_count"], 5)
+        for part in ci_plan["parts"]:
+            self.assertNotIn(SPLIT_FILE, part["files"])
+        ci_s1b_counts = [
+            sum(1 for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::"))
+            for part in ci_plan["parts"][2:]
+        ]
+        self.assertEqual(sum(ci_s1b_counts), 8)
+        self.assertGreater(sum(1 for c in ci_s1b_counts if c > 0), 1, ci_s1b_counts)
+        ci_regate_parts = [part["index"] for part in ci_plan["parts"] if REGATE_FILE in part["files"]]
+        self.assertEqual(len(ci_regate_parts), 1)
+        regate_share = ci_s1b_counts[ci_regate_parts[0] - 2]
+        other_shares = [ci_s1b_counts[i] for i in range(3) if i != ci_regate_parts[0] - 2]
+        self.assertLess(regate_share, min(other_shares), f"regate part got too many s1b cases: {ci_s1b_counts}")
+        for idx in range(5):
+            r = self.ci_call("part", part_count="5", WORKRO_GATE_PART=str(idx))
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r_join = self.ci_call("join", part_count="5")
+        self.assertEqual(r_join.returncode, 0, r_join.stderr + r_join.stdout)
+
+    def test_b_ci_join_refuses_every_failure_shape_and_accepts_all_green(self):
+        self.heavy_suite()
+        self.assertEqual(self.ci_call("plan", part_count="5").returncode, 0)
+        for idx in range(5):
+            self.assertEqual(self.ci_call("part", part_count="5", WORKRO_GATE_PART=str(idx)).returncode, 0)
+        self.assertEqual(self.ci_call("join", part_count="5").returncode, 0)
+
+        def assert_ci_red(reason, tamper):
+            saved = self.directory / "ci-saved"
+            shutil.copytree(self.results, saved)
+            try:
+                tamper()
+                res = self.ci_call("join", part_count="5")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(reason, res.stderr)
+            finally:
+                shutil.rmtree(self.results)
+                saved.rename(self.results)
+
+        part3 = self.results / "3.json"
+        case3 = self.read(3)["junit"]
+        for name, reason, tamper in (
+            ("missing", "missing part result", part3.unlink),
+            ("cancelled", "part 3 did not pass", self.changed(3, status="cancelled")),
+            ("failed", "part 3 did not pass", self.changed(3, status="failed")),
+            ("empty", "not exactly its assigned tests", self.changed(3, junit=[])),
+            ("repeated", "repeated or unknown", lambda: shutil.copy(part3, self.results / "3 (1).json")),
+            ("other_attempt", "another run or attempt", self.changed(3, run_attempt="1")),
+            ("other_tree", "ran another tree", self.changed(3, tree="a" * 40)),
+            ("skipped", "skipped a test", self.changed(3, junit=[{**case3[0], "skipped": "pytest.skip"}, *case3[1:]])),
+            ("other_py", "another Python version", self.changed(3, python_version="3.8")),
+        ):
+            with self.subTest(case=name):
+                assert_ci_red(reason, tamper)
+
+        # xfail stays green
+        self.changed(3, junit=[{**case3[0], "skipped": "pytest.xfail"}, *case3[1:]])()
+        self.assertEqual(self.ci_call("join", part_count="5").returncode, 0)
+
+        # Mismatched caller Python version is refused
+        wrong_py = "3.9" if ACTIVE_PY != "3.9" else "3.12"
+        bad_py = self.ci_call("join", part_count="5", py_version=wrong_py)
+        self.assertEqual(bad_py.returncode, 2)
+        self.assertIn(f"expected Python {wrong_py}", bad_py.stderr)
+
+    def test_c_one_part_selection_docs_only_idle_parts_and_refusals(self):
+        self.suite("alpha", "beta")
+        (self.repo / "tests/test_vendor_legacy_smoke.py").write_text(
+            "import unittest\nclass VendorLegacySmokeTests(unittest.TestCase):\n"
+            "    def test_d_manifest_matches_vendored_files_bijection(self):\n        pass\n"
+            "    def test_other(self):\n        pass\n",
+            encoding="utf-8",
+        )
+        self.git("add", "--", "tests")
+        self.git(*IDENTITY, "commit", "-qm", "add smoke")
+        bijection = (
+            "tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests"
+            "::test_d_manifest_matches_vendored_files_bijection"
+        )
+
+        # 1) 1-part selection without test_workro_run.py, including a single node id
+        sel = self.directory / "sel-small"
+        sel.write_bytes(b"\0".join([b"tests/test_alpha.py", bijection.encode("utf-8")]) + b"\0")
+        self.results = self.directory / "res-1-no-serial"
+        self.phase_log.unlink(missing_ok=True)
+        res = self.ci_call("plan", part_count="1", WORKRO_GATE_SELECTION=str(sel))
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan["collected"], ["tests/test_alpha.py::test_alpha", bijection])
+        self.assertEqual(plan["parts"][0]["files"], ["tests/test_alpha.py"])
+        self.assertEqual(plan["parts"][0]["cases"], [bijection])
+        self.assertEqual(self.ci_call("part", part_count="1", WORKRO_GATE_PART="0").returncode, 0)
+        self.assertEqual(self.ci_call("join", part_count="1").returncode, 0)
+        self.assertEqual(self.pytest_phases(), ["collect", "suite", "leak"])
+
+        # 2) 1-part selection WITH test_workro_run.py: runs serial in its own non-xdist process
+        sel_serial = self.directory / "sel-with-serial"
+        sel_serial.write_bytes(b"tests/test_alpha.py\0tests/test_workro_run.py\0")
+        self.results = self.directory / "res-1-with-serial"
+        self.phase_log.unlink(missing_ok=True)
+        self.assertEqual(self.ci_call("plan", part_count="1", WORKRO_GATE_SELECTION=str(sel_serial)).returncode, 0)
+        self.assertEqual(self.ci_call("part", part_count="1", WORKRO_GATE_PART="0").returncode, 0)
+        self.assertEqual(self.ci_call("join", part_count="1").returncode, 0)
+        self.assertEqual(self.pytest_phases(), ["collect", "collect", "suite", "serial", "leak"])
+
+        # 3) 5-part selection without test_workro_run.py: idle parts 0 and 1 stay green only when empty
+        self.results = self.directory / "res-5-idle"
+        self.assertEqual(self.ci_call("plan", part_count="5", WORKRO_GATE_SELECTION=str(sel)).returncode, 0)
+        for idx in range(5):
+            self.assertEqual(self.ci_call("part", part_count="5", WORKRO_GATE_PART=str(idx)).returncode, 0)
+        self.assertEqual(self.ci_call("join", part_count="5").returncode, 0)
+        self.changed(0, serial_summary="1 passed in 0.01s")()
+        bad_idle = self.ci_call("join", part_count="5")
+        self.assertNotEqual(bad_idle.returncode, 0)
+        self.assertIn("empty share", bad_idle.stderr)
+
+        # 4) Docs-only: runs no pytest, runs leak scan, join green; empty without docs_only is red
+        self.results = self.directory / "res-docs"
+        self.phase_log.unlink(missing_ok=True)
+        self.assertEqual(self.ci_call("plan", part_count="1", WORKRO_GATE_DOCS_ONLY="1").returncode, 0)
+        self.assertEqual(self.ci_call("part", part_count="1", WORKRO_GATE_PART="0", WORKRO_GATE_DOCS_ONLY="1").returncode, 0)
+        self.assertEqual(self.ci_call("join", part_count="1", WORKRO_GATE_DOCS_ONLY="1").returncode, 0)
+        self.assertEqual(self.pytest_phases(), ["leak"])
+        # Joining a docs-only plan without WORKRO_GATE_DOCS_ONLY=1 fails closed
+        bad_docs = self.ci_call("join", part_count="1")
+        self.assertNotEqual(bad_docs.returncode, 0)
+        self.assertIn("docs-only", bad_docs.stderr)
+
+        # 5) Selection refusals: missing, empty, empty record, unterminated, invalid
+        bad_sel = self.directory / "bad-sel"
+        for label, content in (
+            ("missing", None),
+            ("empty", b""),
+            ("empty_record", b"tests/test_alpha.py\0\0"),
+            ("unterminated", b"tests/test_alpha.py"),
+            ("leading_dash", b"-k\0"),
+            ("traversal", b"../outside.py\0"),
+        ):
+            with self.subTest(selection=label):
+                if content is None:
+                    bad_sel.unlink(missing_ok=True)
+                else:
+                    bad_sel.write_bytes(content)
+                refused = self.ci_call("plan", part_count="1", WORKRO_GATE_SELECTION=str(bad_sel))
+                self.assertNotEqual(refused.returncode, 0)
+
+        # 6) indexes mode respects WORKRO_GATE_PART_COUNT and refuses invalid counts
+        for count, expected in (("5", [0, 1, 2, 3, 4]), ("1", [0])):
+            out = subprocess.run(
+                ["bash", str(GATE)], cwd=self.repo,
+                env={"PATH": self.env["PATH"], "WORKRO_GATE_MODE": "indexes", "WORKRO_GATE_PART_COUNT": count},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout), expected)
+        for bad_count in ("0", "2", "", "05", "abc"):
+            out = subprocess.run(
+                ["bash", str(GATE)], cwd=self.repo,
+                env={"PATH": self.env["PATH"], "WORKRO_GATE_MODE": "indexes", "WORKRO_GATE_PART_COUNT": bad_count},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(out.returncode, 2, bad_count)
+
+
+class CIWorkflowAndClosedTests(unittest.TestCase):
+    """Verify requirements A, B (plan failure/cancellation), and F on ci.yml and ci-closed.yml."""
+
+    def test_a_and_b_ci_workflow_permissions_names_needs_and_plan_failure(self):
+        text = CI_WORKFLOW.read_text(encoding="utf-8")
+        lines = _prepare_yaml_lines(text)
+        self.assertEqual(yaml_mapping(yaml_children(lines, "permissions")), {"contents": "read"})
+        jobs = yaml_children(lines, "jobs")
+        job_names = set(yaml_mapping(jobs))
+        self.assertEqual(
+            job_names,
+            {"plan", "plan-py39", "plan-py312", "part-py39", "part-py312", "test", "test-macos"},
+        )
+        for job_id in job_names:
+            settings = yaml_mapping(yaml_children(jobs, job_id))
+            self.assertNotIn("permissions", settings, f"{job_id} must not declare job permissions")
+            if job_id in ("plan", "plan-py39", "plan-py312", "part-py39", "part-py312"):
+                self.assertNotIn("ubuntu", settings["name"].lower(), f"{job_id} name must not contain ubuntu")
+        self.assertNotIn("merge-gate-record", text)
+
+        join_settings = yaml_mapping(yaml_children(jobs, "test"))
+        self.assertEqual(join_settings["needs"], "[plan, plan-py39, plan-py312, part-py39, part-py312]")
+        self.assertEqual(
+            join_settings["if"],
+            "always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
+        )
+        self.assertEqual(
+            join_settings["name"],
+            "test (${{ matrix.label }}, py${{ matrix.python-version }})",
+        )
+
+        # Execute the real upstream check step from ci.yml
+        marker = "      - name: Check upstream job results\n"
+        self.assertEqual(text.count(marker), 1)
+        run_block = text.split(marker, 1)[1].split("        run: |\n", 1)[1].split("\n      - uses:", 1)[0]
+        import textwrap
+        script = textwrap.dedent(run_block)
+        for label, env, expected_rc in (
+            ("all_green", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "success"}, 0),
+            ("scope_plan_failed", {"PLAN_RESULT": "failure", "PLAN_PY39_RESULT": "skipped", "PLAN_PY312_RESULT": "skipped", "PART_RESULT": "skipped"}, 1),
+            ("scope_plan_cancelled", {"PLAN_RESULT": "cancelled", "PLAN_PY39_RESULT": "skipped", "PLAN_PY312_RESULT": "skipped", "PART_RESULT": "skipped"}, 1),
+            ("plan_py39_failed", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "failure", "PLAN_PY312_RESULT": "success", "PART_RESULT": "success"}, 1),
+            ("plan_py312_cancelled", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "cancelled", "PART_RESULT": "success"}, 1),
+            ("own_part_failed", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "failure"}, 1),
+        ):
+            with self.subTest(case=label):
+                res = subprocess.run(["bash", "-c", script], env={"PATH": os.defpath, **env}, capture_output=True, text=True)
+                self.assertEqual(res.returncode, expected_rc, res.stderr)
+
+    def test_f_closed_pr_workflow_and_concurrency_groups(self):
+        ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
+        closed_text = CI_CLOSED_WORKFLOW.read_text(encoding="utf-8")
+        ci_lines = _prepare_yaml_lines(ci_text)
+        closed_lines = _prepare_yaml_lines(closed_text)
+
+        self.assertEqual(yaml_mapping(yaml_children(closed_lines, "permissions")), {"contents": "read"})
+        closed_triggers = yaml_children(closed_lines, "on")
+        self.assertEqual(yaml_mapping(closed_triggers), {"pull_request": ""})
+        self.assertEqual(yaml_mapping(yaml_children(closed_triggers, "pull_request")), {"types": "[closed]"})
+        ci_pr = yaml_mapping(yaml_children(yaml_children(ci_lines, "on"), "pull_request"))
+        self.assertNotIn("closed", ci_pr["types"])
+
+        closed_jobs = yaml_children(closed_lines, "jobs")
+        for job_id in yaml_mapping(closed_jobs):
+            settings = yaml_mapping(yaml_children(closed_jobs, job_id))
+            self.assertNotIn("permissions", settings)
+            self.assertNotIn("ubuntu", settings["name"].lower())
+            self.assertNotIn("test (ubuntu-latest, py3.9)", settings["name"])
+            self.assertNotIn("test (ubuntu-latest, py3.12)", settings["name"])
+        self.assertNotIn("pytest", closed_text)
+        self.assertNotIn("merge_gate", closed_text)
+
+        ci_conc = yaml_mapping(yaml_children(ci_lines, "concurrency"))
+        closed_conc = yaml_mapping(yaml_children(closed_lines, "concurrency"))
+        self.assertEqual(closed_conc["cancel-in-progress"], "true")
+        self.assertEqual(ci_conc["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}")
+        self.assertNotIn("github.ref", closed_conc["group"])
+        self.assertNotIn("github.workflow", closed_conc["group"])
+        self.assertNotIn("github.workflow", ci_conc["group"])
+        self.assertEqual(closed_conc["group"], "${{ format('ci-pr-{0}', github.event.pull_request.number) }}")
+        self.assertEqual(
+            ci_conc["group"],
+            "${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-ref-{0}', github.ref) }}",
+        )
+
+        # Evaluate both concurrency expressions for open PR, merged close, unmerged close, and push to main
+        def eval_group(expr, *, event_name, pr_number=None, ref="refs/heads/main"):
+            if expr == "${{ format('ci-pr-{0}', github.event.pull_request.number) }}":
+                return f"ci-pr-{pr_number}"
+            if expr == "${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-ref-{0}', github.ref) }}":
+                return f"ci-pr-{pr_number}" if event_name == "pull_request" else f"ci-ref-{ref}"
+            raise AssertionError(f"unexpected concurrency expression: {expr}")
+
+        pr_open = eval_group(ci_conc["group"], event_name="pull_request", pr_number=42, ref="refs/pull/42/merge")
+        pr_merged = eval_group(closed_conc["group"], event_name="pull_request", pr_number=42, ref="refs/heads/main")
+        pr_closed = eval_group(closed_conc["group"], event_name="pull_request", pr_number=42, ref="refs/pull/42/merge")
+        other_pr = eval_group(ci_conc["group"], event_name="pull_request", pr_number=43, ref="refs/pull/43/merge")
+        main_push = eval_group(ci_conc["group"], event_name="push", ref="refs/heads/main")
+
+        self.assertEqual(pr_open, pr_merged)
+        self.assertEqual(pr_open, pr_closed)
+        self.assertNotEqual(pr_merged, main_push)
+        self.assertNotEqual(pr_closed, main_push)
+        self.assertNotEqual(pr_open, other_pr)

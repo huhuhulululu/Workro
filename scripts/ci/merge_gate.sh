@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # With WORKRO_GATE_MODE unset this is the one-machine gate. The hosted fan-out sets it to
-# indexes, plan, part, or join. The next two assignments are the only fan-out definition.
+# indexes, plan, part, or join. WORKRO_GATE_PART_COUNT overrides the default of 8 parts
+# (1 for single-part CI selections, or >= 3 with serial indexes 0 and 1).
 PART_COUNT=8
-SERIAL_INDEXES=(0 1)
+SERIAL_INDEXES_STR="0 1"
 # A timed whole file that needs its own part gets a line "# weight <path> <positive-integer>".
 # gate-weights: start
+# weight tests/test_w4_regate.py 600
 # gate-weights: end
 
 # Judge with this file only, never with a copy from the merged tree.
@@ -35,6 +37,20 @@ absolute() {
   esac
 }
 
+parse_part_count() {
+  if [[ -n "${WORKRO_GATE_PART_COUNT+set}" ]]; then
+    if [[ ! "$WORKRO_GATE_PART_COUNT" =~ ^(1|[3-9]|[1-9][0-9]{1,3})$ ]]; then
+      refuse_input "WORKRO_GATE_PART_COUNT must be 1 or an integer >= 3"
+    fi
+    PART_COUNT="$WORKRO_GATE_PART_COUNT"
+  fi
+  if (( PART_COUNT == 1 )); then
+    SERIAL_INDEXES_STR=""
+  else
+    SERIAL_INDEXES_STR="0 1"
+  fi
+}
+
 mode=""
 if [[ -n "${WORKRO_GATE_MODE+set}" ]]; then
   mode="$WORKRO_GATE_MODE"
@@ -46,6 +62,7 @@ fi
 
 if [[ "$mode" == indexes ]]; then
   [[ $# -eq 0 ]] || refuse_input "indexes mode takes no arguments"
+  parse_part_count
   indexes=""
   for (( index = 0; index < PART_COUNT; index++ )); do
     indexes="$indexes${indexes:+,}$index"
@@ -95,6 +112,49 @@ cleanup() {
 }
 trap cleanup EXIT
 
+parse_part_count
+
+checkout_mode=0
+if [[ -n "${WORKRO_GATE_CHECKOUT+set}" ]]; then
+  case "$WORKRO_GATE_CHECKOUT" in
+    0|1) checkout_mode="$WORKRO_GATE_CHECKOUT" ;;
+    *) refuse_input "WORKRO_GATE_CHECKOUT must be 0 or 1" ;;
+  esac
+fi
+
+docs_only=0
+if [[ -n "${WORKRO_GATE_DOCS_ONLY+set}" ]]; then
+  case "$WORKRO_GATE_DOCS_ONLY" in
+    0|1) docs_only="$WORKRO_GATE_DOCS_ONLY" ;;
+    *) refuse_input "WORKRO_GATE_DOCS_ONLY must be 0 or 1" ;;
+  esac
+fi
+
+py_version=""
+if [[ -n "${WORKRO_GATE_PYTHON_VERSION+set}" ]]; then
+  if [[ ! "$WORKRO_GATE_PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    refuse_input "WORKRO_GATE_PYTHON_VERSION is not a major.minor version"
+  fi
+  py_version="$WORKRO_GATE_PYTHON_VERSION"
+fi
+
+selection=""
+if [[ -n "${WORKRO_GATE_SELECTION+set}" ]]; then
+  [[ -n "$WORKRO_GATE_SELECTION" ]] || refuse_input "WORKRO_GATE_SELECTION is empty"
+  [[ "$mode" == plan ]] || refuse_input "WORKRO_GATE_SELECTION is only valid in plan mode"
+  selection="$(absolute "$WORKRO_GATE_SELECTION")"
+fi
+
+if [[ "$checkout_mode" == 1 && -z "$mode" ]]; then
+  refuse_input "WORKRO_GATE_CHECKOUT requires WORKRO_GATE_MODE"
+fi
+if [[ "$docs_only" == 1 && -z "$mode" ]]; then
+  refuse_input "WORKRO_GATE_DOCS_ONLY requires WORKRO_GATE_MODE"
+fi
+if [[ "$docs_only" == 1 && -n "$selection" ]]; then
+  refuse_input "WORKRO_GATE_DOCS_ONLY cannot be combined with WORKRO_GATE_SELECTION"
+fi
+
 if [[ -n "$mode" ]]; then
   require_env WORKRO_GATE_PLAN WORKRO_GATE_RUN_ID WORKRO_GATE_RUN_ATTEMPT
   plan="$(absolute "$WORKRO_GATE_PLAN")"
@@ -131,30 +191,36 @@ if [[ "$mode" == part ]]; then
   fi
 fi
 
-if [[ $# -lt 2 ]]; then
-  join_failure="merge-gate: expected a base SHA and at least one head SHA"
-  printf 'Usage: %s <base_sha> <head_sha>...\n' "$0" >&2
-  exit 2
-fi
-
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.useConfigOnly GIT_CONFIG_VALUE_0=true
 unset EMAIL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
-for sha in "$@"; do
-  if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
-    printf -v diagnostic 'expected a 40-hex SHA, got %q' "$sha"
-    refuse_input "$diagnostic"
+
+if [[ "$checkout_mode" == 1 ]]; then
+  if [[ $# -ne 0 ]]; then
+    refuse_input "WORKRO_GATE_CHECKOUT takes no commit arguments"
   fi
-  if [[ "$(git cat-file -t "$sha" 2>/dev/null)" != commit ]]; then
-    refuse_input "SHA is not an available commit: $sha"
+  git rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1 || refuse_input "HEAD is not an available commit"
+else
+  if [[ $# -lt 2 ]]; then
+    join_failure="merge-gate: expected a base SHA and at least one head SHA"
+    printf 'Usage: %s <base_sha> <head_sha>...\n' "$0" >&2
+    exit 2
   fi
-done
-base="$1"
-shift
+  for sha in "$@"; do
+    if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      printf -v diagnostic 'expected a 40-hex SHA, got %q' "$sha"
+      refuse_input "$diagnostic"
+    fi
+    if [[ "$(git cat-file -t "$sha" 2>/dev/null)" != commit ]]; then
+      refuse_input "SHA is not an available commit: $sha"
+    fi
+  done
+  base="$1"
+  shift
+fi
 
 repo="$(git rev-parse --show-toplevel)"
 scratch="$(mktemp -d)"
-worktree="$scratch/tree"
 tree=""
 suite_rc=0 serial_rc=0 leak_rc=0
 suite_summary="" serial_summary="" leak_ran=0
@@ -172,7 +238,7 @@ trap 'on_signal 143' TERM
 
 # Plan, share, result, and join rules of the hosted fan-out.
 gate_python() {
-  python3 -I -B - "$script" "$PART_COUNT" "${SERIAL_INDEXES[*]}" "$@" <<'PY'
+  python3 -I -B - "$script" "$PART_COUNT" "$SERIAL_INDEXES_STR" "$checkout_mode" "$docs_only" "$py_version" "$@" <<'PY'
 from collections import Counter
 from decimal import Decimal
 import json
@@ -184,11 +250,18 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-SCRIPT, PART_COUNT, SERIAL, COMMAND = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-SERIAL = [int(index) for index in SERIAL.split()]
+SCRIPT = sys.argv[1]
+PART_COUNT = int(sys.argv[2])
+SERIAL = [int(index) for index in sys.argv[3].split()]
+CHECKOUT_MODE = sys.argv[4] == '1'
+DOCS_ONLY = sys.argv[5] == '1'
+PY_VERSION = sys.argv[6] or None
+COMMAND = sys.argv[7]
 FILE_INDEXES = [index for index in range(PART_COUNT) if index not in SERIAL]
 LEAK_INDEX = min(FILE_INDEXES)
 SERIAL_FILE = 'tests/test_workro_run.py'
+SPLIT_FILE = 'tests/test_s1b_go.py'
+SPLIT_CASE_WEIGHT = 100
 TREE = re.compile(r'[0-9a-f]{40}')
 # Same expression as GATE_SUMMARY in src/workro/ship.py.
 SUMMARY = re.compile(r'[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*'
@@ -249,6 +322,23 @@ def file_of(node_id):
     return node_id.split('::')[0]
 
 
+def plan_fields():
+    fields = ['tree', 'run_id', 'run_attempt', 'part_count', 'files', 'collected', 'parts']
+    if CHECKOUT_MODE or DOCS_ONLY or PY_VERSION is not None:
+        fields += ['docs_only', 'partial_files', 'python_version']
+    return tuple(fields)
+
+
+def result_fields():
+    fields = [
+        'run_id', 'run_attempt', 'index', 'tree', 'status', 'suite_summary', 'serial_summary',
+        'finished_at', 'leak', 'junit',
+    ]
+    if PY_VERSION is not None:
+        fields.append('python_version')
+    return tuple(fields)
+
+
 def read_weights():
     lines = Path(SCRIPT).read_text(encoding='utf-8').splitlines()
     start, end = '# gate-weights: start', '# gate-weights: end'
@@ -257,38 +347,139 @@ def read_weights():
     weights = {}
     for line in lines[lines.index(start) + 1:lines.index(end)]:
         match = re.fullmatch(r'# weight (tests/\S+\.py) ([1-9][0-9]*)', line)
-        require(match and match[1] != SERIAL_FILE and match[1] not in weights, f'bad weight line {line!r}')
+        require(match and match[1] not in (SERIAL_FILE, SPLIT_FILE) and match[1] not in weights,
+                f'bad weight line {line!r}')
         weights[match[1]] = int(match[2])
     return weights
 
 
-def pack(collected, weights):
+def parse_selection(selection_path, scratch):
+    sel = Path(selection_path)
+    require(sel.is_file(), f'CI FAIL: missing PR test list: {selection_path}')
+    try:
+        raw = sel.read_bytes()
+    except OSError:
+        raise Refused(f'CI FAIL: missing PR test list: {selection_path}')
+    require(bool(raw), 'CI FAIL: no PR tests selected')
+    require(raw.endswith(b'\0'), 'CI FAIL: unterminated target record in PR test list')
+    root = Path(os.path.realpath('.'))
+    seen = set()
+    unique = []
+    for chunk in raw[:-1].split(b'\0'):
+        require(bool(chunk), 'CI FAIL: empty target record in PR test list')
+        try:
+            item = chunk.decode('utf-8')
+        except UnicodeDecodeError:
+            raise Refused('CI FAIL: invalid Linux target record')
+        require(
+            not item.startswith('-') and '\n' not in item and '\r' not in item and '\\' not in item,
+            f'CI FAIL: invalid Linux target record: {item}',
+        )
+        pieces = item.split('::')
+        file_part = pieces[0]
+        path = Path(file_part)
+        require(
+            bool(file_part) and file_part.endswith('.py')
+            and not path.is_absolute() and '..' not in path.parts and '.' not in path.parts
+            and path.as_posix() == file_part and path.parts[0] == 'tests',
+            f'CI FAIL: invalid Linux target record: {item}',
+        )
+        require(Path(os.path.realpath(path)).is_relative_to(root),
+                f'CI FAIL: invalid Linux target record: {item}')
+        if len(pieces) > 1:
+            require(all(pieces), f'CI FAIL: invalid Linux target record: {item}')
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    require(bool(unique), 'CI FAIL: no PR tests selected')
+    whole_files = {item for item in unique if '::' not in item}
+    effective = [item for item in unique if '::' not in item or file_of(item) not in whole_files]
+    partial_files = sorted({file_of(item) for item in effective if '::' in item} - {SERIAL_FILE, SPLIT_FILE})
+    suite_targets = [item for item in effective if file_of(item) != SERIAL_FILE]
+    serial_targets = [item for item in effective if file_of(item) == SERIAL_FILE]
+    scratch = Path(scratch)
+    (scratch / 'select-suite').write_bytes(b''.join(t.encode('utf-8') + b'\0' for t in suite_targets))
+    (scratch / 'select-serial').write_bytes(b''.join(t.encode('utf-8') + b'\0' for t in serial_targets))
+    (scratch / 'partial-files').write_text(canonical(partial_files), encoding='utf-8')
+
+
+def pack(collected, weights, partial_files=()):
     parts = [{'index': index, 'files': [], 'cases': [], 'leak': index == LEAK_INDEX} for index in range(PART_COUNT)]
     serial = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
-    for number, node_id in enumerate(serial):
-        parts[SERIAL[number % len(SERIAL)]]['cases'].append(node_id)
+    if SERIAL:
+        for number, node_id in enumerate(serial):
+            parts[SERIAL[number % len(SERIAL)]]['cases'].append(node_id)
+    else:
+        parts[FILE_INDEXES[0]]['cases'].extend(serial)
+    partial_set = set(partial_files)
     counts = Counter(file_of(node_id) for node_id in collected)
-    costs = {path: weights.get(path, count) for path, count in counts.items() if path != SERIAL_FILE}
+    split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
+    partial_by_file = {}
+    for node_id in collected:
+        path = file_of(node_id)
+        if path in partial_set:
+            partial_by_file.setdefault(path, []).append(node_id)
+    items = []
+    for path, count in counts.items():
+        if path in (SERIAL_FILE, SPLIT_FILE) or path in partial_set:
+            continue
+        items.append((weights.get(path, count), 0, path, None))
+    for path, cases in partial_by_file.items():
+        items.append((len(cases), 1, path, cases))
+    for node_id in split_cases:
+        items.append((SPLIT_CASE_WEIGHT, 2, node_id, None))
     load = dict.fromkeys(FILE_INDEXES, 0)
-    for path in sorted(costs, key=lambda item: (-costs[item], item)):
+    for cost, kind, name, extra in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
         index = min(FILE_INDEXES, key=lambda item: (load[item], item))
-        parts[index]['files'].append(path)
-        load[index] += costs[path]
+        if kind == 0:
+            parts[index]['files'].append(name)
+        elif kind == 1:
+            parts[index]['cases'].extend(extra)
+        else:
+            parts[index]['cases'].append(name)
+        load[index] += cost
+    if len(split_cases) >= 2 and len(FILE_INDEXES) >= 2:
+        holders = [
+            index for index in FILE_INDEXES
+            if any(file_of(nid) == SPLIT_FILE for nid in parts[index]['cases'])
+        ]
+        if len(holders) == 1:
+            src = holders[0]
+            moved = next(nid for nid in reversed(parts[src]['cases']) if file_of(nid) == SPLIT_FILE)
+            parts[src]['cases'].remove(moved)
+            dst = min((index for index in FILE_INDEXES if index != src), key=lambda item: (load[item], item))
+            parts[dst]['cases'].append(moved)
     for part in parts:
         part['files'].sort()
+        part['cases'].sort()
     return dict(counts), parts
 
 
 def check_plan(plan):
     require(type(plan['tree']) is str and TREE.fullmatch(plan['tree']), 'plan tree is unreadable')
     require(is_int(plan['part_count']) and plan['part_count'] == PART_COUNT, 'plan part count is wrong')
+    plan_docs_only = plan.get('docs_only', False)
+    require(type(plan_docs_only) is bool and plan_docs_only is DOCS_ONLY, 'plan docs-only mode mismatch')
+    if 'python_version' in plan:
+        require(plan['python_version'] == PY_VERSION, 'plan Python version mismatch')
+    partial_files = plan.get('partial_files', [])
+    require(is_strings(partial_files) and partial_files == sorted(set(partial_files)),
+            'plan partial files are unreadable')
+    if not CHECKOUT_MODE:
+        require(not partial_files, 'merge-gate plan cannot have partial files')
+    partial_set = set(partial_files)
+    require(partial_set.isdisjoint({SERIAL_FILE, SPLIT_FILE}), 'plan partial files contain reserved path')
     collected, files, parts = plan['collected'], plan['files'], plan['parts']
-    require(is_strings(collected) and collected, 'plan collected no tests')
-    require(collected == sorted(set(collected)), 'plan node ids are repeated or unsorted')
-    require(max(Counter(map(pair, collected)).values()) == 1, 'plan node ids share a JUnit identity')
-    require(type(files) is dict and all(map(is_int, files.values()))
-            and files == Counter(map(file_of, collected)), 'plan files do not match its node ids')
+    require(type(files) is dict and all(map(is_int, files.values())), 'plan files are unreadable')
     require(type(parts) is list and len(parts) == PART_COUNT, 'plan part list is incomplete')
+    if DOCS_ONLY:
+        require(collected == [] and files == {} and not partial_files, 'docs-only plan must be empty')
+    else:
+        require(is_strings(collected) and collected, 'plan collected no tests')
+        require(collected == sorted(set(collected)), 'plan node ids are repeated or unsorted')
+        require(max(Counter(map(pair, collected)).values()) == 1, 'plan node ids share a JUnit identity')
+        require(files == Counter(map(file_of, collected)), 'plan files do not match its node ids')
+        require(partial_set <= set(files), 'plan partial files missing from collected tests')
     planned_files, planned_cases = [], []
     for index, part in enumerate(parts):
         require(type(part) is dict and set(part) == {'index', 'files', 'cases', 'leak'}
@@ -297,30 +488,61 @@ def check_plan(plan):
         require(part['files'] == sorted(part['files']) and part['cases'] == sorted(part['cases']),
                 f'plan part {index} is unsorted')
         require(part['leak'] is (index == LEAK_INDEX), f'plan part {index} has the wrong leak flag')
-        require(not (part['files'] if index in SERIAL else part['cases']), f'plan part {index} has the wrong kind')
+        if index in SERIAL:
+            require(not part['files'], f'plan part {index} has the wrong kind')
+            require(all(file_of(nid) == SERIAL_FILE for nid in part['cases']),
+                    f'plan part {index} has non-serial cases')
+        else:
+            require(all(name not in (SERIAL_FILE, SPLIT_FILE) and name not in partial_set for name in part['files']),
+                    f'plan part {index} has a forbidden file')
+            allowed_case_files = {SPLIT_FILE} | partial_set | ({SERIAL_FILE} if not SERIAL else set())
+            require(all(file_of(nid) in allowed_case_files for nid in part['cases']),
+                    f'plan part {index} has the wrong kind')
         planned_files += part['files']
         planned_cases += part['cases']
-    require(sorted(planned_files) == sorted(set(files) - {SERIAL_FILE}), 'plan files are not a partition')
-    require(sorted(planned_cases) == [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE],
-            'plan serial cases are not a partition')
+    if DOCS_ONLY:
+        require(not planned_files and not planned_cases, 'docs-only plan must have empty parts')
+        return
+    whole_expected = sorted(set(files) - {SERIAL_FILE, SPLIT_FILE} - partial_set)
+    require(sorted(planned_files) == whole_expected, 'plan files are not a partition')
+    case_file_set = {SERIAL_FILE, SPLIT_FILE} | partial_set
+    case_expected = [node_id for node_id in collected if file_of(node_id) in case_file_set]
+    require(sorted(planned_cases) == case_expected, 'plan cases are not a partition')
+    split_ids = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
+    if len(split_ids) >= 2 and len(FILE_INDEXES) >= 2:
+        split_parts = sum(
+            1 for index in FILE_INDEXES
+            if any(file_of(nid) == SPLIT_FILE for nid in parts[index]['cases'])
+        )
+        require(split_parts >= 2, 'split file is not spread across more than one part')
 
 
 def read_plan(path, run_id, attempt, tree):
-    plan = read_canonical(path, 'plan', ('tree', 'run_id', 'run_attempt', 'part_count', 'files', 'collected', 'parts'))
+    plan = read_canonical(path, 'plan', plan_fields())
     require((plan['run_id'], plan['run_attempt']) == (run_id, attempt), 'plan is from another run or attempt')
     require(plan['tree'] == tree, 'merged tree differs from the plan tree')
     check_plan(plan)
     return plan
 
 
-def write_plan(path, run_id, attempt, tree, started_at, log):
-    lines = Path(log).read_text(encoding='utf-8').splitlines()
-    collected = sorted(line for line in lines if '::' in line)
-    for node_id in collected:
-        pair(node_id)
-    files, parts = pack(collected, read_weights())
+def write_plan(path, run_id, attempt, tree, started_at, log, partial_path):
+    partial_files = json.loads(Path(partial_path).read_text(encoding='utf-8'))
+    if DOCS_ONLY:
+        collected = []
+    else:
+        lines = Path(log).read_text(encoding='utf-8').splitlines()
+        collected = sorted(set(line for line in lines if '::' in line))
+        for node_id in collected:
+            pair(node_id)
+    collected_files = {file_of(node_id) for node_id in collected}
+    partial_files = sorted(path_item for path_item in partial_files if path_item in collected_files)
+    files, parts = pack(collected, read_weights(), partial_files)
     plan = {'tree': tree, 'run_id': run_id, 'run_attempt': attempt, 'part_count': PART_COUNT,
             'files': files, 'collected': collected, 'parts': parts}
+    if CHECKOUT_MODE or DOCS_ONLY or PY_VERSION is not None:
+        plan['docs_only'] = DOCS_ONLY
+        plan['partial_files'] = partial_files
+        plan['python_version'] = PY_VERSION
     check_plan(plan)
     write_atomic(path + '.started', {'run_id': run_id, 'run_attempt': attempt, 'started_at': int(started_at)})
     write_atomic(path, plan)
@@ -329,9 +551,13 @@ def write_plan(path, run_id, attempt, tree, started_at, log):
 def write_share(path, run_id, attempt, tree, index, scratch):
     part = read_plan(path, run_id, attempt, tree)['parts'][int(index)]
     scratch = Path(scratch)
-    (scratch / 'share').write_bytes(b''.join(item.encode() + b'\0' for item in part['files'] + part['cases']))
-    if part['cases']:
-        (scratch / 'share-is-serial').touch()
+    if int(index) in SERIAL:
+        suite_items, serial_items = [], list(part['cases'])
+    else:
+        suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]
+        serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]
+    (scratch / 'share-suite').write_bytes(b''.join(item.encode() + b'\0' for item in suite_items))
+    (scratch / 'share-serial').write_bytes(b''.join(item.encode() + b'\0' for item in serial_items))
     if part['leak']:
         (scratch / 'share-has-leak').touch()
 
@@ -353,17 +579,22 @@ def write_result(path, run_id, attempt, index, tree, status, suite, serial, leak
                    'skipped': skip_type(case)} for case in cases]
     # On the leak index, -1 says the scan never ran; it is not an exit code and stays red.
     leak = None if int(index) != LEAK_INDEX else int(leak_rc) if leak_ran == '1' else -1
-    write_atomic(path, {
+    payload = {
         'run_id': run_id, 'run_attempt': attempt, 'index': int(index), 'tree': tree, 'status': status,
         'suite_summary': suite or None, 'serial_summary': serial or None, 'finished_at': int(time.time()),
         'leak': leak, 'junit': junit,
-    })
+    }
+    if PY_VERSION is not None:
+        payload['python_version'] = PY_VERSION
+    write_atomic(path, payload)
 
 
 def check_result(result, part, run_id, attempt, tree, ids):
     index = part['index']
     label = f'part {index}'
     require((result['run_id'], result['run_attempt']) == (run_id, attempt), f'{label} is from another run or attempt')
+    if PY_VERSION is not None:
+        require(result['python_version'] == PY_VERSION, f'{label} ran another Python version')
     require(is_int(result['index']) and result['index'] == index, f'{label} carries another index')
     require(result['tree'] == tree, f'{label} ran another tree')
     require(result['status'] == 'passed', f'{label} did not pass')
@@ -379,12 +610,14 @@ def check_result(result, part, run_id, attempt, tree, ids):
             f'{label} skipped a test')
     ran = Counter((case['classname'], case['name']) for case in junit)
     require(ran == Counter(map(pair, ids)), f'{label} JUnit cases are not exactly its assigned tests')
-    used, unused = ('serial_summary', 'suite_summary') if part['cases'] else ('suite_summary', 'serial_summary')
-    require(result[unused] is None, f'{label} has an unexpected summary')
-    if ids:
-        require(type(result[used]) is str and SUMMARY.fullmatch(result[used]), f'{label} has no passing summary')
-    else:
-        require(result[used] is None, f'{label} has a summary for an empty share')
+    suite_ids = [nid for nid in ids if file_of(nid) != SERIAL_FILE]
+    serial_ids = [nid for nid in ids if file_of(nid) == SERIAL_FILE]
+    for key, expected_ids in (('suite_summary', suite_ids), ('serial_summary', serial_ids)):
+        if expected_ids:
+            require(type(result[key]) is str and SUMMARY.fullmatch(result[key]), f'{label} has no passing summary')
+        else:
+            reason = f'{label} has a summary for an empty share' if not ids else f'{label} has an unexpected summary'
+            require(result[key] is None, reason)
     return ran
 
 
@@ -423,9 +656,7 @@ def join(path, run_id, attempt, tree, results):
     ran, finished, summaries = Counter(), [], {'suite_summary': [], 'serial_summary': []}
     for part in plan['parts']:
         index = part['index']
-        result = read_canonical(Path(results) / f'{index}.json', f'part {index}', (
-            'run_id', 'run_attempt', 'index', 'tree', 'status', 'suite_summary', 'serial_summary',
-            'finished_at', 'leak', 'junit'))
+        result = read_canonical(Path(results) / f'{index}.json', f'part {index}', result_fields())
         ids = part['cases'] + [node_id for name in part['files'] for node_id in ids_by_file[name]]
         ran += check_result(result, part, run_id, attempt, tree, ids)
         finished.append(result['finished_at'])
@@ -433,15 +664,32 @@ def join(path, run_id, attempt, tree, results):
             if result[kind] is not None:
                 lines.append(result[kind])
     require(ran == Counter(map(pair, plan['collected'])), 'the parts do not cover exactly the collected tests')
-    suite = sum_summaries(summaries['suite_summary'], 'suite')
-    serial = sum_summaries(summaries['serial_summary'], 'serial')
+    has_suite = any(file_of(nid) != SERIAL_FILE for nid in plan['collected'])
+    has_serial = any(file_of(nid) == SERIAL_FILE for nid in plan['collected'])
+    if not CHECKOUT_MODE and not DOCS_ONLY:
+        suite = sum_summaries(summaries['suite_summary'], 'suite')
+        serial = sum_summaries(summaries['serial_summary'], 'serial')
+    else:
+        if has_suite:
+            suite = sum_summaries(summaries['suite_summary'], 'suite')
+        else:
+            require(not summaries['suite_summary'], 'unexpected suite summary')
+            suite = '0 passed in 0.00s'
+        if has_serial:
+            serial = sum_summaries(summaries['serial_summary'], 'serial')
+        else:
+            require(not summaries['serial_summary'], 'unexpected serial summary')
+            serial = '0 passed in 0.00s'
     seconds = max(finished) - stamp['started_at']
     require(seconds >= 0, 'a part finished before the start stamp')
     print(f'{tree}\n{suite}\n{serial}\nleak=0\nsuite_seconds={seconds}')
 
 
 try:
-    {'plan': write_plan, 'share': write_share, 'result': write_result, 'join': join}[COMMAND](*sys.argv[5:])
+    {
+        'parse-selection': parse_selection, 'plan': write_plan, 'share': write_share,
+        'result': write_result, 'join': join,
+    }[COMMAND](*sys.argv[8:])
 except Exception as exc:  # Every unforeseen shape is a refusal, never a pass.
     reason = str(exc) if isinstance(exc, Refused) else f'{COMMAND} check failed: {type(exc).__name__}'
     print('merge-gate: ' + ' '.join(reason.split()), file=sys.stdout if COMMAND == 'join' else sys.stderr)
@@ -449,24 +697,36 @@ except Exception as exc:  # Every unforeseen shape is a refusal, never a pass.
 PY
 }
 
-git worktree add --quiet --detach "$worktree" "$base"
-cd -- "$worktree"
-for head in "$@"; do
-  if ! git -c user.name=Workro -c user.email=workro merge --no-edit "$head"; then
-    join_failure="merge-gate: merge failed for head $head"
-    if [[ "$mode" != join ]]; then
-      printf '%s\n' "$join_failure" >&2
+if [[ "$checkout_mode" == 1 ]]; then
+  cd -- "$repo"
+  tree="$(git rev-parse 'HEAD^{tree}')"
+else
+  worktree="$scratch/tree"
+  git worktree add --quiet --detach "$worktree" "$base"
+  cd -- "$worktree"
+  for head in "$@"; do
+    if ! git -c user.name=Workro -c user.email=workro merge --no-edit "$head"; then
+      join_failure="merge-gate: merge failed for head $head"
+      if [[ "$mode" != join ]]; then
+        printf '%s\n' "$join_failure" >&2
+      fi
+      exit 1
     fi
-    exit 1
-  fi
-done
-tree="$(git rev-parse 'HEAD^{tree}')"
+  done
+  tree="$(git rev-parse 'HEAD^{tree}')"
+fi
 
 export PYTHONPATH=src PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 if command -v python >/dev/null 2>&1; then
   pytest_python=python
 else
   pytest_python=python3
+fi
+if [[ -n "$py_version" ]]; then
+  actual_py="$("$pytest_python" -I -B -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  if [[ "$actual_py" != "$py_version" ]]; then
+    refuse_input "expected Python $py_version, got $actual_py"
+  fi
 fi
 
 check_junit_skips() {
@@ -534,23 +794,47 @@ write_result() {
 }
 
 if [[ "$mode" == plan ]]; then
-  collect tests --ignore=tests/test_workro_run.py
-  collect tests/test_workro_run.py
-  gate_python plan "$plan" "$run_id" "$run_attempt" "$tree" "$WORKRO_GATE_STARTED_AT" "$scratch/collected"
+  : > "$scratch/collected"
+  printf '[]\n' > "$scratch/partial-files"
+  if [[ "$docs_only" == 1 ]]; then
+    :
+  elif [[ -n "$selection" ]]; then
+    gate_python parse-selection "$selection" "$scratch"
+    if [[ -s "$scratch/select-suite" ]]; then
+      select_suite=()
+      while IFS= read -r -d '' item; do select_suite+=("$item"); done < "$scratch/select-suite"
+      collect "${select_suite[@]}"
+    fi
+    if [[ -s "$scratch/select-serial" ]]; then
+      select_serial=()
+      while IFS= read -r -d '' item; do select_serial+=("$item"); done < "$scratch/select-serial"
+      collect "${select_serial[@]}"
+    fi
+  else
+    collect tests --ignore=tests/test_workro_run.py
+    collect tests/test_workro_run.py
+  fi
+  gate_python plan "$plan" "$run_id" "$run_attempt" "$tree" "$WORKRO_GATE_STARTED_AT" \
+    "$scratch/collected" "$scratch/partial-files"
   exit 0
 fi
 
 if [[ "$mode" == part ]]; then
   status=failed
   if gate_python share "$plan" "$run_id" "$run_attempt" "$tree" "$part" "$scratch"; then
-    share=()
-    while IFS= read -r -d '' item; do share+=("$item"); done < "$scratch/share"
-    if [[ -s "$scratch/share" ]]; then
-      if [[ -e "$scratch/share-is-serial" ]]; then
-        serial_summary="$(run_pytest serial "${share[@]}")" || serial_rc=$?
-      else
-        suite_summary="$(run_pytest suite -n auto --dist loadfile "${share[@]}")" || suite_rc=$?
-      fi
+    share_suite=()
+    if [[ -s "$scratch/share-suite" ]]; then
+      while IFS= read -r -d '' item; do share_suite+=("$item"); done < "$scratch/share-suite"
+    fi
+    share_serial=()
+    if [[ -s "$scratch/share-serial" ]]; then
+      while IFS= read -r -d '' item; do share_serial+=("$item"); done < "$scratch/share-serial"
+    fi
+    if [[ ${#share_suite[@]} -gt 0 ]]; then
+      suite_summary="$(run_pytest suite -n auto --dist loadfile "${share_suite[@]}")" || suite_rc=$?
+    fi
+    if [[ ${#share_serial[@]} -gt 0 ]]; then
+      serial_summary="$(run_pytest serial "${share_serial[@]}")" || serial_rc=$?
     fi
     if [[ -e "$scratch/share-has-leak" ]]; then
       python3 -I -B scripts/leak_scan.py || leak_rc=$?
