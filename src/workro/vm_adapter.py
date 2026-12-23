@@ -795,7 +795,7 @@ _VERIFY_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
 )
 
 _VERIFY_SINGLE_UNITTEST_RE = re.compile(
-    r"^(PYTHONPATH=src )?python3( -B)? -m unittest tests\.test_[A-Za-z0-9_]+$"
+    r"^(PYTHONPATH=src )?(?:nice -n (?:[0-9]|1[0-9]) )?python3( -B)? -m unittest tests\.test_[A-Za-z0-9_]+$"
 )
 
 _TASK_TEXT_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (

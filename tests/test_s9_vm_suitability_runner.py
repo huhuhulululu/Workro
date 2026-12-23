@@ -33,11 +33,17 @@ _SYNTH_LOCAL_LOAD = {"loadavg": [0.25, 0.5, 0.75], "writer_processes": 0}
 class VMSuitabilitySingleUnittestAllowedTests(unittest.TestCase):
     """Allowed single-module unittest forms, alone and paired with leak_scan."""
 
-    ALLOWED_COMMANDS = (
+    _ALLOWED_BASE = (
         "python3 -m unittest tests.test_a",
         "python3 -B -m unittest tests.test_a",
         "PYTHONPATH=src python3 -m unittest tests.test_a",
         "PYTHONPATH=src python3 -B -m unittest tests.test_s9_x2",
+    )
+    ALLOWED_COMMANDS = _ALLOWED_BASE + tuple(
+        cmd.replace("python3", "nice -n 15 python3", 1) for cmd in _ALLOWED_BASE
+    ) + (
+        "nice -n 0 python3 -m unittest tests.test_a",
+        "PYTHONPATH=src nice -n 19 python3 -B -m unittest tests.test_z9",
     )
 
     def _assert_suitable(self, cmds: Sequence[str]) -> None:
@@ -117,6 +123,15 @@ class VMSuitabilitySingleUnittestRefusedTests(unittest.TestCase):
             ("dollar_paren_in_target", ["python3 -m unittest tests.test_$(id)"], ("shell_chain", "test_runner")),
             ("tox", ["tox"], ("test_runner",)),
             ("npm_test", ["npm test"], ("test_runner",)),
+            ("nice_without_n", ["nice python3 -m unittest tests.test_a"], ("test_runner",)),
+            ("nice_n_20", ["nice -n 20 python3 -m unittest tests.test_a"], ("test_runner",)),
+            ("nice_n_negative", ["nice -n -1 python3 -m unittest tests.test_a"], ("test_runner",)),
+            ("nice_long_flag", ["nice --adjustment=15 python3 -m unittest tests.test_a"], ("test_runner",)),
+            ("nice_before_pythonpath", ["nice -n 15 PYTHONPATH=src python3 -m unittest tests.test_a"], ("test_runner",)),
+            ("nice_double_space_before_python3", ["nice -n 15  python3 -m unittest tests.test_a"], ("test_runner",)),
+            ("nice_two_unittest_targets", ["nice -n 15 python3 -m unittest tests.test_a tests.test_b"], ("test_runner",)),
+            ("nice_chain", ["nice -n 15 python3 -m unittest tests.test_a && true"], ("shell_chain", "test_runner")),
+            ("nice_trailing_newline", ["nice -n 15 python3 -m unittest tests.test_a\n"], ("test_runner",)),
         )
         for label, cmds, expected_signals in cases:
             with self.subTest(case=label, cmds=cmds):
@@ -352,6 +367,10 @@ class VMFreeUnpinnedRouteDispatchTests(VMWriterSharedTestBase):
             ("b_unittest", ["python3 -B -m unittest tests.test_a", _LEAK_SCAN]),
             ("pythonpath_unittest", ["PYTHONPATH=src python3 -m unittest tests.test_a", _LEAK_SCAN]),
             ("pythonpath_b_unittest", ["PYTHONPATH=src python3 -B -m unittest tests.test_s9_x2", _LEAK_SCAN]),
+            (
+                "nice_pythonpath_b_unittest",
+                ["PYTHONPATH=src nice -n 15 python3 -B -m unittest tests.test_s9_x2", _LEAK_SCAN],
+            ),
         )
         for label, acceptance in allowed_cases:
             with self.subTest(case=label):
