@@ -154,17 +154,20 @@ def _rating_efforts(rating: Mapping[str, Any], *, norm_model: str) -> Tuple[str,
     effort = rating.get("effort")
     source = rating.get("source")
     if isinstance(effort, str):
-        resolved, _source = route._resolve_rating_effort(effort, "normal")
-        return (resolved,) if resolved is not None else ()
+        resolved, source_effort = route._resolve_rating_effort(effort, "normal")
+        if resolved is None or not route.is_allowed_rating_source(source, norm_model, source_effort):
+            return ()
+        return (resolved,)
     if not isinstance(effort, dict):
+        return ()
+    _, source_effort = route._resolve_rating_effort(effort, "normal")
+    if source_effort is None or not route.is_allowed_rating_source(source, norm_model, source_effort):
         return ()
     seen: set[str] = set()
     ordered: List[str] = []
     for risk in route._ROUTE_RISK_TO_EFFORT:
-        resolved, _source_effort = route._resolve_rating_effort(effort, risk)
+        resolved, _mapped_source_effort = route._resolve_rating_effort(effort, risk)
         if resolved is None or resolved in seen:
-            continue
-        if not route.is_allowed_rating_source(source, norm_model, resolved):
             continue
         seen.add(resolved)
         ordered.append(resolved)
@@ -200,6 +203,7 @@ def _check_rating_efforts_in_model_table(
         if by_effort is None:
             continue
         task_type = route._norm_str(rating.get("task_type")) or "?"
+        rating_id = route._norm_str(rating.get("id")) or "?"
         for effort in _rating_efforts(rating, norm_model=norm_model):
             if effort in by_effort:
                 continue
@@ -207,7 +211,7 @@ def _check_rating_efforts_in_model_table(
                 _finding(
                     "rated_effort_not_in_catalog",
                     "warn",
-                    f"rating task_type {task_type} model {norm_model} effort {effort} "
+                    f"rating id {rating_id} task_type {task_type} model {norm_model} effort {effort} "
                     "has no row in the model catalog table",
                 )
             )

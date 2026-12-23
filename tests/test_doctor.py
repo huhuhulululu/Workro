@@ -624,8 +624,14 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(stderr, "")
         payload = json.loads(stdout)
         self.assertTrue(payload["ok"])
+        slip_checks = {"lane_inflight_cap_unknown_lane", "rated_effort_not_in_catalog"}
+        rated = [f for f in payload["findings"] if f["check"] == "rated_effort_not_in_catalog"]
+        self.assertTrue(rated, "catalog-backed risk maps should surface missing non-normal efforts")
+        self.assertFalse(
+            any(f["check"] == "lane_inflight_cap_unknown_lane" for f in payload["findings"]),
+        )
         self.assertEqual(
-            payload["findings"],
+            [f for f in payload["findings"] if f["check"] != "rated_effort_not_in_catalog"],
             [{
                 "check": "grok_vm_prerequisites",
                 "severity": "warn",
@@ -1268,31 +1274,40 @@ class DoctorConfigSlipFindingsTest(unittest.TestCase):
         self.assertIn("composer-2.5", matches[0]["detail"])
         self.assertIn("xhigh", matches[0]["detail"])
 
-    def test_catalog_sourced_object_effort_skips_unsourced_risk_values(self) -> None:
+    def test_catalog_sourced_risk_mapped_effort_warns_missing_catalog_row(self) -> None:
         routing = _clean_routing()
         routing["ratings"] = [
             {
-                "id": "implement-cursor",
-                "source": "catalog/model-info.json#composer-2.5/high",
+                "id": "implement-agy",
+                "source": "catalog/model-info.json#gemini-4-neon/high",
                 "task_type": "implement",
-                "agent": "cursor",
-                "family": "cursor",
-                "group": "cursor",
-                "model": "composer-2.5",
+                "agent": "agy",
+                "family": "google",
+                "group": "Gemini Models",
+                "model": "gemini-4-neon",
                 "effort": {"small": "medium", "normal": "high", "high": "xhigh"},
                 "priority": 0,
             }
         ]
         lanes = {
             **_clean_lanes(),
-            "lanes": [_lane("cursor-local", "cursor", "local", status="live")],
+            "lanes": [_lane("agy-local", "agy", "local", status="live")],
         }
         self._write_files(routing, lanes, _clean_limits())
         result = doctor.run_doctor(config_dir=self.cfg_dir)
         self.assertTrue(result["ok"], result)
+        matches = [f for f in result["findings"] if f["check"] == "rated_effort_not_in_catalog"]
+        mediums = [f for f in matches if " effort medium " in f["detail"]]
+        self.assertEqual(len(mediums), 1, matches)
+        self.assertIn("implement-agy", mediums[0]["detail"])
+        self.assertIn("gemini-4-neon", mediums[0]["detail"])
+
+        routing["ratings"][0]["effort"] = {"small": "high", "normal": "high", "high": "xhigh"}
+        self._write_files(routing, lanes, _clean_limits())
+        fixed = doctor.run_doctor(config_dir=self.cfg_dir)
         self.assertFalse(
-            any(f["check"] == "rated_effort_not_in_catalog" for f in result["findings"]),
-            result["findings"],
+            any(" effort medium " in f["detail"] for f in fixed["findings"]
+                if f["check"] == "rated_effort_not_in_catalog"),
         )
 
     def test_unknown_model_rating_skips_effort_finding(self) -> None:
