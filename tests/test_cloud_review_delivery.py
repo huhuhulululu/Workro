@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from tests import synthetic_shapes
 from tests.cli_harness import CliFlowMixin
-from workro import cursor_cloud, exec_local, review_entry
+from workro import accept_policy, cursor_cloud, dispatch, exec_local, review_entry
 from workro.export import _read_ledger_events, export_json
 from workro.ledger import Ledger
 from workro.policy import policy_digest
@@ -551,7 +551,8 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         """
         real_git = shutil.which("git")
         self.assertIsNotNone(real_git, "git not found")
-        with tempfile.TemporaryDirectory(prefix="slow-git-") as wrap_dir:
+        with tempfile.TemporaryDirectory(prefix="slow-git-") as raw_dir:
+            wrap_dir = os.path.realpath(raw_dir)
             wrapper = Path(wrap_dir) / "git"
             wrapper.write_text(
                 "#!/bin/sh\n"
@@ -631,6 +632,155 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         bad = cursor_cloud.execute_cursor_cloud_review(self._make_review_record(node_id="rev-2", task_id="rev-2"), receipt_sha=self.receipt_sha, branch_to_review=self.writer_branch, ledger=ledger2, handover={"node": "rev-2", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0, nonce_fn=lambda: fixed_nonce)
         self.assertEqual((bad.status, bad.submitted, bad.reason), ("rejected", False, "cursor_review_branch_exists"))
         self.assertEqual(ledger2.read_events(), [])
+
+    def test_go_run_cursor_review_prompt_includes_task_goal_and_shared_comparison_rule(self) -> None:
+        task_text = "Use a limit of one second.\n\n---\nRetain the recorded time."
+        original = "  Record the one second run.\r\nRetain its résumé.\n"
+        spec_cases = (
+            (
+                "stops_at_original_go_goal",
+                "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
+                "Allowed files: src/app.py\n"
+                "Deadline: 300s\n"
+                f"Task acceptance instructions:\n{task_text}\n"
+                "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n"
+                "Verification commands:\nVERIFY_CMD_SENTINEL\n",
+            ),
+            (
+                "stops_at_verification_commands_when_first",
+                "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
+                f"Task acceptance instructions:\n{task_text}\n"
+                "Verification commands:\nVERIFY_CMD_SENTINEL\n"
+                "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n",
+            ),
+            (
+                "stops_at_dispatch_footer",
+                f"Task acceptance instructions:\n{task_text}\n",
+            ),
+        )
+        for idx, (label, raw_spec) in enumerate(spec_cases, start=1):
+            with self.subTest(case=label):
+                go_root = Path(os.path.realpath(str(self.root / f"go_cursor_{idx}")))
+                go_state = go_root / "engine"
+                go_state.mkdir(parents=True)
+                (go_root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+                (go_root / "goal.md").write_bytes(original.encode("utf-8"))
+                if self.fake_prompt_copy.exists():
+                    self.fake_prompt_copy.unlink()
+
+                ledger = Ledger(str(go_state))
+                node_id = f"rev-go-{idx}"
+                branch = f"workro/{node_id}"
+                spec_text = dispatch._compose_spec(
+                    raw_spec, node_id=node_id, task_id=node_id, attempt_id=1, branch=branch,
+                )
+                res = cursor_cloud.execute_cursor_cloud_review(
+                    self._make_review_record(node_id=node_id, task_id=node_id, branch=branch, spec_text=spec_text),
+                    receipt_sha=self.receipt_sha,
+                    branch_to_review=self.writer_branch,
+                    ledger=ledger,
+                    handover={"node": node_id, "data_level": "normal", "purpose": "HANDOVER_FREE_TEXT_SENTINEL"},
+                    node={"id": node_id, "type": "review", "purpose": "NODE_FREE_TEXT_SENTINEL"},
+                    config_dir=self.config_dir,
+                    now=1700000000.0,
+                )
+                self.assertEqual(res.status, "submitted", res)
+
+                sent_bytes = self.fake_prompt_copy.read_bytes()
+                sent_prompt = sent_bytes.decode("utf-8")
+                expected_base = cursor_cloud.compose_cloud_review_prompt(
+                    repo=self.REPO, base=self.base_sha, branch_to_review=self.writer_branch,
+                    receipt_sha=self.receipt_sha, nonce=res.nonce, verdict_file=res.verdict_file,
+                )
+                expected_block = accept_policy.review_go_goal_block(str(go_state))
+                expected_task_section = f"Task acceptance instructions:\n{task_text}\n"
+                self.assertTrue(sent_prompt.startswith(expected_base))
+                self.assertIn(expected_task_section, sent_prompt)
+                self.assertIn(original, sent_prompt)
+                self.assertIn(expected_block, sent_prompt)
+                self.assertIn("VERDICT: REJECT", sent_prompt[sent_prompt.index(expected_block) + len(expected_block):])
+                self.assertIn("line 4", sent_prompt[sent_prompt.index(expected_block) + len(expected_block):])
+                self.assertEqual(
+                    sent_prompt,
+                    f"{expected_base}\n{expected_task_section}{expected_block}{cursor_cloud._CLOUD_REVIEW_GOAL_REJECT_SENTENCE}",
+                )
+                idx_task = sent_prompt.index(expected_task_section)
+                idx_goal = sent_prompt.index(original)
+                idx_rule = sent_prompt.index("Before reading the diff, compare the task text with the original goal")
+                self.assertLess(idx_task, idx_goal)
+                self.assertLess(idx_goal, idx_rule)
+                for forbidden in (
+                    "PREAMBLE_SENTINEL",
+                    "SPEC_COPY_GOAL_SENTINEL",
+                    "VERIFY_CMD_SENTINEL",
+                    "HANDOVER_FREE_TEXT_SENTINEL",
+                    "NODE_FREE_TEXT_SENTINEL",
+                ):
+                    self.assertNotIn(forbidden, sent_prompt)
+
+    def test_non_go_cursor_review_prompt_stays_byte_for_byte_unchanged(self) -> None:
+        plain_root = Path(os.path.realpath(str(self.root / "plain_cursor")))
+        plain_state = plain_root / "engine"
+        plain_state.mkdir(parents=True)
+        self.assertFalse((plain_root / "journal.json").exists())
+        if self.fake_prompt_copy.exists():
+            self.fake_prompt_copy.unlink()
+
+        spec_text = (
+            "Goal: Review branch workro/impl-1\n"
+            "Task acceptance instructions:\nUse a limit of one second.\n"
+            "Verification commands:\npytest\n"
+        )
+        ledger = Ledger(str(plain_state))
+        res = cursor_cloud.execute_cursor_cloud_review(
+            self._make_review_record(node_id="rev-plain", task_id="rev-plain", spec_text=spec_text),
+            receipt_sha=self.receipt_sha,
+            branch_to_review=self.writer_branch,
+            ledger=ledger,
+            handover={"node": "rev-plain", "data_level": "normal", "purpose": "HANDOVER_FREE_TEXT_SENTINEL"},
+            node={"id": "rev-plain", "type": "review", "purpose": "NODE_FREE_TEXT_SENTINEL"},
+            config_dir=self.config_dir,
+            now=1700000000.0,
+        )
+        self.assertEqual(res.status, "submitted", res)
+        expected_bytes = cursor_cloud.compose_cloud_review_prompt(
+            repo=self.REPO, base=self.base_sha, branch_to_review=self.writer_branch,
+            receipt_sha=self.receipt_sha, nonce=res.nonce, verdict_file=res.verdict_file,
+        ).encode("utf-8")
+        self.assertEqual(self.fake_prompt_copy.read_bytes(), expected_bytes)
+
+    def test_go_run_cursor_review_refuses_unreadable_goal_without_launch_claim_or_ledger(self) -> None:
+        for label, body in (("missing", None), ("empty", b""), ("invalid_utf8", b"\xff\xfe")):
+            with self.subTest(case=label):
+                bad_root = Path(os.path.realpath(str(self.root / f"bad_cursor_{label}")))
+                bad_state = bad_root / "engine"
+                bad_state.mkdir(parents=True)
+                (bad_root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+                if body is not None:
+                    (bad_root / "goal.md").write_bytes(body)
+                if self.fake_prompt_copy.exists():
+                    self.fake_prompt_copy.unlink()
+
+                ledger = Ledger(str(bad_state))
+                node_id = f"rev-bad-{label}"
+                res = cursor_cloud.execute_cursor_cloud_review(
+                    self._make_review_record(
+                        node_id=node_id,
+                        task_id=node_id,
+                        spec_text="Task acceptance instructions:\nUse a limit of one second.\nVerification commands:\ntrue\n",
+                    ),
+                    receipt_sha=self.receipt_sha,
+                    branch_to_review=self.writer_branch,
+                    ledger=ledger,
+                    handover={"node": node_id, "data_level": "normal"},
+                    config_dir=self.config_dir,
+                    now=1700000000.0,
+                )
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "review_goal_unreadable"))
+                self.assertFalse(self.fake_prompt_copy.exists())
+                self.assertFalse(cursor_cloud.has_inflight_claim(str(bad_state), node_id, node_id))
+                self.assertFalse((bad_state / "cursor_claims").exists())
+                self.assertEqual(ledger.read_events(), [])
 
     def test_collect_accepts_approve_and_reject_via_fetch_and_cat_file_no_checkout(self) -> None:
         for idx, (label, raw_v, expect_ok, expect_reason) in enumerate([("approve", "APPROVE", True, "review_approved"), ("reject", "REJECT", False, "review_rejected")], start=1):

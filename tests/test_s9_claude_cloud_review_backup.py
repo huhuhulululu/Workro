@@ -1411,6 +1411,157 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
             rows_ic,
         )
 
+    def _dispatch_claude_review_with_spec(
+        self, spec_text: str, *, now: float = 1700000000.0
+    ) -> Tuple[int, Dict[str, Any], Dict[str, Any]]:
+        self.spec_file.write_text(spec_text, encoding="utf-8")
+        orig = cursor_cloud.execute_cursor_cloud_review
+        with patch.dict(os.environ, {_A_KEY: "sk-synth-scrub", _A_TOK: "tok-synth-scrub"}), patch.object(
+            cursor_cloud,
+            "execute_cursor_cloud_review",
+            wraps=lambda *a, **kw: orig(*a, **{**kw, "now": now}),
+        ):
+            code, rows, _ = self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
+        ledger = Ledger(self.state)
+        sub = [ev for ev in ledger.read_events() if ev.get("node") == "rev-1" and ev.get("type") == "submit"]
+        return code, rows[0], (sub[-1] if sub else {})
+
+    def test_go_run_claude_review_spec_includes_task_goal_and_shared_comparison_rule(self) -> None:
+        task_text = "Use a limit of one second."
+        original = "  Record the one second run.\r\nRetain its résumé.\n"
+        spec_cases = (
+            (
+                "stops_at_original_go_goal",
+                "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
+                "Allowed files: src/app.py\n"
+                "Deadline: 300s\n"
+                f"Task acceptance instructions:\n{task_text}\n"
+                "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n"
+                "Verification commands:\nVERIFY_CMD_SENTINEL\n",
+            ),
+            (
+                "stops_at_verification_commands_when_first",
+                "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
+                f"Task acceptance instructions:\n{task_text}\n"
+                "Verification commands:\nVERIFY_CMD_SENTINEL\n"
+                "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n",
+            ),
+            (
+                "stops_at_dispatch_footer",
+                f"Task acceptance instructions:\n{task_text}\n",
+            ),
+        )
+        for label, spec_text in spec_cases:
+            with self.subTest(case=label):
+                self.tearDown(); self.setUp()
+                self._setup_claimed_routed_review(item_ref=f"item-go-{label}")
+                run_dir = Path(self.state).parent
+                (run_dir / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+                (run_dir / "goal.md").write_bytes(original.encode("utf-8"))
+
+                code, disp, sub = self._dispatch_claude_review_with_spec(spec_text, now=1700000000.0)
+                self.assertEqual((code, disp["dispatched"], disp["status"]), (0, True, "submitted"), disp)
+
+                spec_doc = json.loads(self.captured_spec.read_text(encoding="utf-8"))
+                goal_text = spec_doc["goal"]
+                expected_base = cursor_cloud.compose_cloud_review_prompt(
+                    repo=self.REPO,
+                    base=self.base_sha,
+                    branch_to_review=self.writer_branch,
+                    receipt_sha=self.receipt_sha,
+                    nonce=sub["review_nonce"],
+                    verdict_file=cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE,
+                )
+                expected_block = accept_policy.review_go_goal_block(self.state)
+                expected_task_section = f"Task acceptance instructions:\n{task_text}\n"
+                self.assertTrue(goal_text.startswith(expected_base))
+                self.assertIn(expected_task_section, goal_text)
+                self.assertIn(original, goal_text)
+                self.assertIn(expected_block, goal_text)
+                self.assertEqual(
+                    goal_text,
+                    f"{expected_base}\n{expected_task_section}{expected_block}{cursor_cloud._CLOUD_REVIEW_GOAL_REJECT_SENTENCE}",
+                )
+                idx_task = goal_text.index(expected_task_section)
+                idx_goal = goal_text.index(original)
+                idx_rule = goal_text.index("Before reading the diff, compare the task text with the original goal")
+                self.assertLess(idx_task, idx_goal)
+                self.assertLess(idx_goal, idx_rule)
+                tail = goal_text[goal_text.index(expected_block) + len(expected_block):]
+                self.assertIn("VERDICT: REJECT", tail)
+                self.assertIn("line 4", tail)
+                for forbidden in (
+                    "PREAMBLE_SENTINEL",
+                    "SPEC_COPY_GOAL_SENTINEL",
+                    "VERIFY_CMD_SENTINEL",
+                    f"item-go-{label}",
+                ):
+                    self.assertNotIn(forbidden, goal_text)
+
+    def test_non_go_claude_review_spec_stays_byte_for_byte_unchanged(self) -> None:
+        self._setup_claimed_routed_review(item_ref="item-plain-claude")
+        self.assertFalse((Path(self.state).parent / "journal.json").exists())
+        spec_text = (
+            "Goal: Review branch workro/impl-1\n"
+            "Task acceptance instructions:\nUse a limit of one second.\n"
+            "Verification commands:\npytest\n"
+        )
+        code, disp, sub = self._dispatch_claude_review_with_spec(spec_text, now=1700000000.0)
+        self.assertEqual((code, disp["dispatched"], disp["status"]), (0, True, "submitted"), disp)
+
+        argv = json.loads(self.captured_argv.read_text(encoding="utf-8"))
+        launch_spec_path = Path(argv[argv.index("--spec-file") + 1])
+        expected_prompt = cursor_cloud.compose_cloud_review_prompt(
+            repo=self.REPO,
+            base=self.base_sha,
+            branch_to_review=self.writer_branch,
+            receipt_sha=self.receipt_sha,
+            nonce=sub["review_nonce"],
+            verdict_file=cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE,
+        )
+        expected_branch = cursor_cloud.review_branch_name("rev-1", sub["review_nonce"])
+        expected_doc = json.dumps(
+            {
+                "repo": self.REPO,
+                "model": _MODEL,
+                "sample": cursor_cloud.DEFAULT_SAMPLE_LINE.split("：", 1)[-1],
+                "base": self.receipt_sha,
+                "branch_out": expected_branch,
+                "goal": expected_prompt,
+                "write": [cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE],
+                "agent": "claude",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.assertEqual(launch_spec_path.read_bytes(), expected_doc)
+
+    def test_go_run_claude_review_refuses_unreadable_goal_without_launch_claim_or_ledger(self) -> None:
+        for label, body in (("missing", None), ("empty", b""), ("invalid_utf8", b"\xff\xfe")):
+            with self.subTest(case=label):
+                self.tearDown(); self.setUp()
+                self._setup_claimed_routed_review(item_ref=f"item-bad-{label}")
+                run_dir = Path(self.state).parent
+                (run_dir / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+                if body is not None:
+                    (run_dir / "goal.md").write_bytes(body)
+
+                before = self.ledger_bytes()
+                code, disp, _ = self._dispatch_claude_review_with_spec(
+                    "Task acceptance instructions:\nUse a limit of one second.\nVerification commands:\ntrue\n",
+                    now=1700000000.0,
+                )
+                self.assertEqual(
+                    (code, disp["dispatched"], disp["status"], disp["submitted"], disp["reason"]),
+                    (1, False, "rejected", False, "review_goal_unreadable"),
+                    disp,
+                )
+                self.assertFalse(self.captured_argv.exists())
+                self.assertFalse(self.captured_spec.exists())
+                self.assertFalse(cursor_cloud.has_inflight_claim(self.state, "rev-1", "rev-1"))
+                self.assertFalse((Path(self.state) / "cursor_claims").exists())
+                self.assertEqual(self.ledger_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
