@@ -182,10 +182,9 @@ def _event_matches(ev, kind, statuses, **bound):
         return fence is None or ev.get("fence") in (None, fence)
     return fence is None or ev.get("fence") == fence
 
-def is_confirmed_released_failed_writer(event, submit, following_events):
-    """True when a non-local failed writer receipt is paired with confirmed worker_release and attempt_failed release."""
-    if (not isinstance(event, dict) or not isinstance(submit, dict) or event.get("type") != "receipt"
-            or event.get("status") != "failed" or event.get("state") == "writer_unconfirmed"):
+def _has_confirmed_worker_release(event, submit, following_events):
+    """True when receipt event is bound to submit and a confirmed worker_release matches the same attempt."""
+    if not isinstance(event, dict) or not isinstance(submit, dict) or event.get("type") != "receipt":
         return False
     sub_did = submit.get("sample_ref")
     if not (isinstance(sub_did, str) and sub_did.strip() and event.get("sample_ref") == sub_did):
@@ -195,23 +194,47 @@ def is_confirmed_released_failed_writer(event, submit, following_events):
         return False
     if sub_fence is not None and event.get("fence") != sub_fence:
         return False
-    released = any(_event_matches(
+    return any(_event_matches(
         ev, "worker_release", CONFIRMED_WORKER_RELEASE_STATUSES,
         sample=sub_did, attempt=sub_att, fence=sub_fence, check_attempt=True,
     ) for ev in following_events)
-    attempt_failed = any(_event_matches(
-        ev, "release", _ATTEMPT_RELEASE_STATUSES, fence=sub_fence, loose_fence=True,
+
+def is_confirmed_released_failed_writer(event, submit, following_events):
+    """True when a non-local failed writer receipt is paired with confirmed worker_release and attempt_failed release."""
+    if not _has_confirmed_worker_release(event, submit, following_events):
+        return False
+    if event.get("status") != "failed" or event.get("state") == "writer_unconfirmed":
+        return False
+    return any(_event_matches(
+        ev, "release", _ATTEMPT_RELEASE_STATUSES, fence=submit.get("fence"), loose_fence=True,
     ) for ev in following_events)
-    return released and attempt_failed
+
+def _is_local_lane_submit(submit):
+    """True when submit ran on a local lane. Local submits store the lane name in placement and have no lane field."""
+    # Imported here because these modules import scheduler, which exports this module.
+    from workro import dispatch, exec_local_report, exec_local_validate
+
+    placement = submit.get("placement")
+    return (dispatch.placement_of({}, submit) == "local"
+            and placement not in exec_local_report._KNOWN_REMOTE_PLACEMENTS
+            and placement not in exec_local_validate._VM_PLACEMENTS)
 
 def is_unconfirmed_writer_receipt(event, submit, *, following_events=()):
+    """True when a writer receipt does not prove that the writer stopped."""
     if following_events and is_confirmed_released_failed_writer(event, submit, following_events):
         return False
-    return event.get("state") == "writer_unconfirmed" or (
+    unconfirmed = event.get("state") == "writer_unconfirmed"
+    failed_writer = (
         submit.get("node_type") == "implement"
         and submit.get("placement") not in (None, "local", "local_orca_worker")
         and (event.get("status") == "failed" or is_needs_human_receipt(event))
     )
+    if not (unconfirmed or failed_writer):
+        return False
+    # A local lane needs only the matching worker_release; a needs_human receipt is never cleared here.
+    return (is_needs_human_receipt(event)
+            or not _has_confirmed_worker_release(event, submit, following_events)
+            or not _is_local_lane_submit(submit))
 def _same_sample(active_submit, ev):
     sub_did, rec_did = active_submit.get("sample_ref"), ev.get("sample_ref")
     if active_submit.get("placement") in ("local_audit", "local_non_repo") and sub_did is None:
