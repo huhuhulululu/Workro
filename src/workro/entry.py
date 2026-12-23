@@ -11,6 +11,7 @@ GO_REPOS = ("huhuhulululu/Workro",)
 PHASE_ORDER = ("handoff", "split", "drive", "ship")
 PINNED_VERIFY = ("PYTHONPATH=src python3 -B -m unittest tests.test_boundary", "python3 scripts/leak_scan.py")
 RESULT_KEYS = {"phase", "status", "reason", "next_command", "updates"}
+_RISKS = ("small", "normal", "high")
 
 
 class PhaseRefused(Exception):
@@ -36,6 +37,69 @@ def _write_json(path, document):
         tmp.unlink(missing_ok=True)
 
 
+def _read_specs(plan_dir: Path, names) -> list[dict]:
+    specs = []
+    for name in names:
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json"):
+            raise ValueError("invalid spec name")
+        path = plan_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("missing spec")
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        prompt = path.with_suffix(".md")
+        if (not isinstance(spec, dict) or spec.get("id") != path.stem or spec.get("task_file") != prompt.name
+                or prompt.is_symlink() or not prompt.is_file()):
+            raise ValueError("missing task prompt")
+        specs.append(dict(spec, task_file=str(prompt.relative_to(plan_dir.parent))))
+    if not specs:
+        raise ValueError("empty plan")
+    return specs
+
+
+def _spec_deps(spec: dict) -> list[str]:
+    deps = []
+    for key in ("depends_on", "hard_deps"):
+        raw = spec.get(key)
+        if not raw:
+            continue
+        if not isinstance(raw, list):
+            raise ValueError(f"invalid {key}")
+        for item in raw:
+            dep = item.get("id") if isinstance(item, dict) else item
+            if not isinstance(dep, str) or not dep.strip():
+                raise ValueError(f"invalid {key} entry")
+            if dep not in deps:
+                deps.append(dep)
+    return deps
+
+
+def _write_wave_specs(run_dir: Path, specs: list[dict], risk_floor: str, existing=(), *, strip_deps: bool = False) -> list[str]:
+    floor = _RISKS.index(risk_floor)
+    seen = set(existing)
+    paths = []
+    for spec in specs:
+        dest = run_dir / f"{spec['id']}.spec.json"
+        if dest.parent != run_dir or str(dest) in seen:
+            raise ValueError("invalid spec path")
+        commands = dict.fromkeys((*PINNED_VERIFY, *spec.get("verify", [])))
+        own = spec.get("risk")
+        risk = risk_floor if own is None else _RISKS[max(floor, _RISKS.index(own))]
+        doc = dict(spec, risk=risk, verify=list(commands))
+        if strip_deps:
+            doc.pop("hard_deps", None)
+            if "depends_on" in spec or "hard_deps" in spec:
+                doc["depends_on"] = []
+        _write_json(dest, doc)
+        seen.add(str(dest))
+        paths.append(str(dest))
+    return paths
+
+
+def _wave_batch_id(journal: dict) -> str:
+    wave = journal.get("wave", 1)
+    return journal["run"] if wave == 1 else f"{journal['run']}-w{wave}"
+
+
 def _split(run_dir: Path, journal: dict, *, deps) -> dict:
     base = journal["base_sha"]
     if not base:
@@ -45,34 +109,67 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
         base = json.loads(pin.read_text())
     specs = deps.split(run_dir / journal["goal_file"], journal["repo"], journal["checkout"], base,
                        Path(journal["plan_dir"]), journal["risk"])
-    risks = ("small", "normal", "high")
-    floor = risks.index(journal["risk"])
-    paths, deferred = [], []
+    ready, deferred = [], []
     for spec in specs:
-        if spec.get("depends_on") or spec.get("hard_deps"):
+        if _spec_deps(spec):
             deferred.append(spec["id"])
-            continue
-        dest = run_dir / f"{spec['id']}.spec.json"
-        if dest.parent != run_dir or str(dest) in paths:
-            raise ValueError("invalid spec path")
-        commands = dict.fromkeys((*PINNED_VERIFY, *spec.get("verify", [])))
-        own = spec.get("risk")
-        risk = journal["risk"] if own is None else risks[max(floor, risks.index(own))]
-        _write_json(dest, dict(spec, risk=risk, verify=list(commands)))
-        paths.append(str(dest))
+        else:
+            ready.append(spec)
+    if not ready and deferred:
+        raise PhaseRefused("deferred_unstartable")
+    paths = _write_wave_specs(run_dir, ready, journal["risk"])
     return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
-                updates=dict(base_sha=base, specs=paths, deferred=deferred))
+                updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred))
 
 
 def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
-    children = deps.drive(journal["run"], journal["specs"], journal)
+    wave_specs = list(journal["wave_specs"] if journal.get("wave_specs") is not None else journal["specs"])
+    children = deps.drive(_wave_batch_id(journal), wave_specs, journal)
     if isinstance(children, dict):
         return children
-    if len(children) != len(journal["specs"]) or any(not child.get("pr") for child in children):
+    if len(children) != len(wave_specs) or any(not child.get("pr") for child in children):
         return dict(phase="drive", status="refused", reason="missing_pr",
                     next_command=deps.manual_command("resume", journal), updates={})
+    prior = [child for child in journal["children"] if child.get("spec") not in set(wave_specs)]
     return dict(phase="drive", status="waiting", reason="awaiting_ship", next_command=deps.manual_command("resume", journal),
-                updates=dict(children=children, phase="ship"))
+                updates=dict(children=[*prior, *children], phase="ship"))
+
+
+def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
+    retry = deps.manual_command("resume", journal)
+    merges = journal["merges"]
+    if any(str(child.get("pr")) not in merges for child in journal["children"]):
+        raise PhaseRefused("missing_merge", retry)
+    merged_tasks = {child.get("task") or Path(child["spec"]).stem.removesuffix(".spec") for child in journal["children"]}
+    merged_commits = list(dict.fromkeys(merges[str(child["pr"])] for child in journal["children"]))
+    reader = getattr(deps, "read_specs", _read_specs)
+    try:
+        deferred_specs = reader(Path(journal["plan_dir"]), [f"{name}.json" for name in journal["deferred"]])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise PhaseRefused("plan_dir_incomplete", retry) from exc
+    ready, remaining = [], []
+    for spec in deferred_specs:
+        try:
+            task_deps = _spec_deps(spec)
+        except ValueError as exc:
+            raise PhaseRefused("plan_dir_incomplete", retry) from exc
+        if all(dep in merged_tasks for dep in task_deps):
+            ready.append(spec)
+        else:
+            remaining.append(spec["id"])
+    if not ready:
+        raise PhaseRefused("deferred_unstartable")
+    new_base = deps.base_sha(journal["repo"])
+    contains = getattr(deps, "base_contains", None)
+    if merged_commits and (not callable(contains) or not contains(journal["repo"], new_base, merged_commits)):
+        raise PhaseRefused("base_missing_merge", retry)
+    try:
+        wave_specs = _write_wave_specs(run_dir, ready, journal["risk"], journal["specs"], strip_deps=True)
+    except (OSError, ValueError) as exc:
+        raise PhaseRefused("plan_dir_incomplete", retry) from exc
+    return dict(base_sha=new_base, wave=journal.get("wave", 1) + 1, wave_specs=wave_specs,
+                specs=[*journal["specs"], *wave_specs], deferred=remaining, phase="drive", status="running",
+                reason="queued_after_merge" if remaining else "", next_command="")
 
 
 def _refused(phase, reason):
@@ -86,6 +183,8 @@ def _run(run_dir, journal, deps):
         if receipt.exists():
             return json.loads(receipt.read_text())
         return {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
+    journal.setdefault("wave", 1)
+    journal.setdefault("wave_specs", list(journal.get("specs", [])))
     checkpoint = getattr(deps, "checkpoint", None)
     while True:
         name = journal["phase"]
@@ -109,10 +208,22 @@ def _run(run_dir, journal, deps):
         journal.update(result["updates"])
         journal.update((key, result[key]) for key in ("status", "reason", "next_command"))
         advance = result["status"] == "done" and name != "ship"
-        if advance:
+        if name == "ship" and result["status"] == "done" and journal["deferred"]:
+            try:
+                wave_updates = _next_wave(run_dir, deepcopy(journal), deps=deps)
+            except PhaseRefused as exc:
+                result = dict(phase=name, status="refused", reason=exc.reason, next_command=exc.next_command, updates={})
+                journal.update((key, result[key]) for key in ("status", "reason", "next_command"))
+            except Exception as exc:
+                result = _refused(name, type(exc).__name__)
+                journal.update((key, result[key]) for key in ("status", "reason", "next_command"))
+            else:
+                journal.update(wave_updates)
+                advance = True
+        elif advance:
             journal["phase"] = PHASE_ORDER[PHASE_ORDER.index(name) + 1]
         try:
-            if name == "ship" and result["status"] == "done":
+            if name == "ship" and result["status"] == "done" and not advance:
                 # The journal commits completion. Ignore any receipt until that write succeeds.
                 _write_json(receipt, result)
             _write_json(path, journal)
@@ -150,7 +261,7 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal.chmod(0o600)
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
                        phase="handoff", status="running", reason="", next_command="", state_dir=str(run_dir / "engine"),
-                       plan_dir=str(run_dir / "plan"), specs=[], deferred=[], children=[], merges={}, hosts=[])
+                       plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[], deferred=[], children=[], merges={}, hosts=[])
         _write_json(run_dir / "journal.json", journal)
         return _run(run_dir, journal, deps)
 

@@ -10,19 +10,34 @@ from pathlib import Path
 from workro import entry
 
 GOAL = "Deliver one small module."
-KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs deferred children merges hosts".split())
+KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts".split())
 PHASES = ("handoff", "split", "drive", "ship")
-SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef"}})
+SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef", "2": "feedface"}})
+
+
+def write_plan_specs(plan_dir, specs):
+    plan_dir = Path(plan_dir)
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    out = []
+    for spec in specs:
+        prompt = plan_dir / f"{spec['id']}.md"
+        prompt.write_text(f"# {spec['id']}\n", encoding="utf-8")
+        doc = dict(spec, task_file=prompt.name)
+        (plan_dir / f"{spec['id']}.json").write_text(json.dumps(doc), encoding="utf-8")
+        out.append(dict(doc, task_file=str(prompt.relative_to(plan_dir.parent))))
+    return out
 
 
 class EntryDeps:
-    def __init__(self, root, stop=None):
+    def __init__(self, root, stop=None, *, specs=None, contains=True):
         self.log = root.parent / "calls.jsonl"
         self.stop = stop
+        self.plan_specs = specs
+        self.contains = contains
         self.phases = {"handoff": self.handoff, "ship": self.ship}
 
     def calls(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def record(self, *args):
         with self.log.open("a") as log:
@@ -35,29 +50,46 @@ class EntryDeps:
         self.record("base_sha", repo)
         return f"{len(self.calls()):040x}"
 
+    def base_contains(self, repo, base_sha, commits):
+        self.record("base_contains", repo, base_sha, list(commits))
+        return self.contains(base_sha, commits) if callable(self.contains) else bool(self.contains)
+
     def handoff(self, run_dir, journal, *, deps):
         self.record("handoff", run_dir, journal)
         return dict(phase="handoff", status="done", reason="", next_command="", updates={"checkout": str(run_dir / "checkout")})
 
     def split(self, *args):
         self.record("split", *args)
-        return [{"id": "a", "verify": ["echo ok", *entry.PINNED_VERIFY, "echo ok"]}, {"id": "b", "depends_on": ["a"]}]
+        specs = self.plan_specs if self.plan_specs is not None else [
+            {"id": "a", "verify": ["echo ok", *entry.PINNED_VERIFY, "echo ok"]},
+            {"id": "b", "depends_on": ["a"], "verify": ["echo b"]},
+        ]
+        return write_plan_specs(args[4], specs)
 
     def drive(self, run, specs, journal):
         self.record("drive", run, specs, journal)
-        return [dict(task="a", child_run="c1", spec=specs[0], pr=1, head="deadbeef", base_sha=journal["base_sha"], risk=journal["risk"])]
+        start_pr = len(journal["children"]) + 1
+        return [dict(task=Path(s).stem.removesuffix(".spec"), child_run=f"{run}-{i}", spec=s, pr=start_pr + i - 1,
+                     head="deadbeef", base_sha=journal["base_sha"], risk=json.loads(Path(s).read_text())["risk"])
+                for i, s in enumerate(specs, 1)]
 
     def ship(self, run_dir, journal, *, deps):
         self.record("ship", run_dir, journal)
-        if sum(call[0] == "ship" for call in self.calls()) > 2:
+        if sum(call[0] == "ship" for call in self.calls()) > 6:
             raise RuntimeError("ship loop")
-        return SHIP
+        merges = dict(journal["merges"])
+        for child in journal["children"]:
+            merges.setdefault(str(child["pr"]), "deadbeef" if child["pr"] == 1 else "feedface")
+        if journal["deferred"]:
+            return dict(phase="ship", status="done", reason="wave_merged", next_command="", updates={"merges": merges})
+        return dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": merges})
 
     def manual_command(self, phase, journal):
         return f"manual {phase} {journal['run']}"
 
     def checkpoint(self, stage, *, phase, **kwargs):
-        if self.stop == (stage, phase):
+        seen = sum(c[0] == phase for c in self.calls())
+        if self.stop == (stage, phase) or self.stop == (stage, phase, seen):
             os._exit(77)
 
 
@@ -65,12 +97,13 @@ def start(root, deps):
     return entry.start(GOAL, entry.GO_REPOS[0], risk="normal", state_root=root, deps=deps)
 
 
-def run_until_stop(root, stage, phase):
+def run_until_stop(root, stage, phase, wave=1):
     root = Path(root)
-    deps = EntryDeps(root, (stage, phase))
-    start(root, deps)
-    if phase == "ship":
-        entry.resume(next((root / "entry").iterdir()).name, state_root=root, deps=deps)
+    deps = EntryDeps(root, (stage, phase, int(wave)))
+    res = start(root, deps)
+    run = next((root / "entry").iterdir()).name
+    while res["reason"] == "awaiting_ship":
+        res = entry.resume(run, state_root=root, deps=deps)
 
 
 class EntryAcceptanceTests(unittest.TestCase):
@@ -94,38 +127,51 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertEqual((run.stat().st_mode & 0o777, (run / "goal.md").read_text()), (0o700, GOAL))
         self.assertEqual(set(journal), KEYS)
         self.assertNotIn(GOAL, raw)
-        self.assertEqual((journal["phase"], journal["deferred"]), ("ship", ["b"]))
+        self.assertEqual((journal["phase"], journal["deferred"], journal["wave"]), ("ship", ["b"], 1))
         spec, = journal["specs"]
-        self.assertEqual(json.loads(Path(spec).read_text()), dict(id="a", risk="normal", verify=[*entry.PINNED_VERIFY, "echo ok"]))
+        self.assertEqual(json.loads(Path(spec).read_text()),
+                         dict(id="a", risk="normal", task_file="plan/a.md", verify=[*entry.PINNED_VERIFY, "echo ok"]))
         child, = journal["children"]
         self.assertEqual((child["pr"], child["head"]), (1, "deadbeef"))
+        # Wave 1 ship merges a, advances into wave 2 drive in the same call, and does not write the final receipt yet.
+        wave2 = entry.resume(run.name, state_root=self.root, deps=self.deps)
+        self.assertEqual((wave2["phase"], wave2["status"], wave2["reason"]), ("drive", "waiting", "awaiting_ship"))
+        self.assertFalse((run / "entry-ship-result.json").exists())
+        j2 = json.loads((run / "journal.json").read_text())
+        self.assertEqual((j2["wave"], j2["deferred"], [c["child_run"] for c in j2["children"]]),
+                         (2, [], [f"{run.name}-1", f"{run.name}-w2-1"]))
+        b_spec = json.loads(Path(j2["wave_specs"][0]).read_text())
+        self.assertEqual(b_spec, dict(id="b", risk="normal", task_file="plan/b.md", depends_on=[], verify=[*entry.PINNED_VERIFY, "echo b"]))
         end = entry.resume(run.name, state_root=self.root, deps=self.deps)
         self.assertEqual((end, entry.exit_code(end)), (SHIP, 0))
+        self.assertTrue((run / "entry-ship-result.json").exists())
 
     def test_resume_at_each_journal_boundary(self):
         script = "from tests.test_s1b_entry import run_until_stop; import sys; run_until_stop(*sys.argv[1:])"
-        for index, phase in enumerate(PHASES):
+        stops = [("handoff", 1), ("split", 1), ("drive", 1), ("ship", 1), ("drive", 2), ("ship", 2)]
+        for index, (phase, wave) in enumerate(stops):
             for stage in ("after_result", "after_write"):
-                with self.subTest(phase=phase, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(phase=phase, wave=wave, stage=stage), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp).resolve() / "state"
                     deps = EntryDeps(root)
-                    process = subprocess.run([sys.executable, "-B", "-c", script, root, stage, phase], timeout=10)
+                    process = subprocess.run([sys.executable, "-B", "-c", script, root, stage, phase, str(wave)], timeout=10)
                     self.assertEqual(process.returncode, 77)
                     run = next((root / "entry").iterdir()).name
                     before = [c for c in deps.calls() if c[0] in PHASES]
-                    self.assertEqual([c[0] for c in before], list(PHASES[:index + 1]))
+                    self.assertEqual([c[0] for c in before], [p for p, _ in stops[:index + 1]])
                     end = entry.resume(run, state_root=root, deps=deps)
-                    if end["reason"] == "awaiting_ship":
+                    while end["reason"] == "awaiting_ship":
                         end = entry.resume(run, state_root=root, deps=deps)
                     calls = deps.calls()
                     resumed = [c for c in calls if c[0] in PHASES][len(before):]
-                    self.assertEqual([c[0] for c in resumed], list(PHASES[index + (stage == "after_write"):]))
-                    if stage == "after_result":
-                        self.assertEqual(resumed[0], before[-1])
-                    self.assertEqual(sum(c[0] == "base_sha" for c in calls), 1)
+                    expected_tail = [p for p, _ in stops[index + (stage == "after_write"):]]
+                    self.assertEqual([c[0] for c in resumed], expected_tail)
+                    self.assertEqual(sum(c[0] == "split" for c in calls), 2 if (phase, stage) == ("split", "after_result") else 1)
+                    self.assertEqual(sum(c[0] == "base_sha" for c in calls), 2)
                     self.assertEqual(end, SHIP)
                     journal = json.loads((root / "entry" / run / "journal.json").read_text())
-                    self.assertEqual((journal["status"], journal["merges"]), ("done", SHIP["updates"]["merges"]))
+                    self.assertEqual((journal["status"], journal["merges"], journal["deferred"]), ("done", SHIP["updates"]["merges"], []))
+                    self.assertEqual([c["child_run"] for c in journal["children"]], [f"{run}-1", f"{run}-w2-1"])
 
     def test_repo_not_enabled(self):
         end = entry.start(GOAL, "other/Repo", risk="normal", state_root=self.root, deps=self.deps)
@@ -194,3 +240,97 @@ class EntryAcceptanceTests(unittest.TestCase):
                 journal = json.loads(next((root / "entry").glob("*/journal.json")).read_text())
                 self.assertEqual([json.loads(Path(s).read_text())["risk"] for s in journal["specs"]], expected)
                 self.assertEqual([c["risk"] for c in journal["children"]], expected)
+
+    def test_waves_fanout_fanin_hard_deps_and_risk_floor(self):
+        specs = [
+            {"id": "a", "risk": "small", "verify": ["echo a"]},
+            {"id": "b", "risk": "small", "depends_on": [{"id": "a", "evidence": {"kind": "file", "ref": "a"}}], "verify": ["echo b"]},
+            {"id": "c", "risk": "normal", "hard_deps": [{"id": "a", "evidence": {"kind": "file", "ref": "a"}}], "verify": ["echo c"]},
+            {"id": "d", "depends_on": ["b"], "hard_deps": ["c"], "verify": ["echo d"]},
+        ]
+        deps = EntryDeps(self.root, specs=specs)
+        res = entry.start(GOAL, entry.GO_REPOS[0], risk="high", state_root=self.root, deps=deps)
+        run = next((self.root / "entry").iterdir()).name
+        self.assertEqual(res["reason"], "awaiting_ship")
+        j1 = json.loads((self.root / "entry" / run / "journal.json").read_text())
+        self.assertEqual((j1["wave"], j1["deferred"]), (1, ["b", "c", "d"]))
+        res2 = entry.resume(run, state_root=self.root, deps=deps)
+        self.assertEqual(res2["reason"], "awaiting_ship")
+        j2 = json.loads((self.root / "entry" / run / "journal.json").read_text())
+        self.assertEqual((j2["wave"], j2["deferred"]), (2, ["d"]))
+        self.assertEqual([c["task"] for c in j2["children"]], ["a", "b", "c"])
+        self.assertEqual([c["child_run"] for c in j2["children"]], [f"{run}-1", f"{run}-w2-1", f"{run}-w2-2"])
+        for spec_path in j2["wave_specs"]:
+            doc = json.loads(Path(spec_path).read_text())
+            self.assertEqual(doc["risk"], "high")
+            self.assertEqual(doc["verify"][:len(entry.PINNED_VERIFY)], list(entry.PINNED_VERIFY))
+            self.assertEqual(doc.get("depends_on"), [])
+            self.assertNotIn("hard_deps", doc)
+        res3 = entry.resume(run, state_root=self.root, deps=deps)
+        self.assertEqual(res3["reason"], "awaiting_ship")
+        j3 = json.loads((self.root / "entry" / run / "journal.json").read_text())
+        self.assertEqual((j3["wave"], j3["deferred"], j3["children"][-1]["child_run"]), (3, [], f"{run}-w3-1"))
+        end = entry.resume(run, state_root=self.root, deps=deps)
+        self.assertEqual(end["status"], "done")
+
+    def test_base_missing_merge_and_unstartable_deferred_refuse(self):
+        deps = EntryDeps(self.root, contains=False)
+        start(self.root, deps)
+        run = next((self.root / "entry").iterdir()).name
+        refused = entry.resume(run, state_root=self.root, deps=deps)
+        self.assertEqual((refused["phase"], refused["status"], refused["reason"], refused["next_command"]),
+                         ("ship", "refused", "base_missing_merge", f"manual resume {run}"))
+        self.assertEqual(sum(c[0] == "drive" for c in deps.calls()), 1)
+        deps.contains = True
+        resumed = entry.resume(run, state_root=self.root, deps=deps)
+        self.assertEqual((resumed["phase"], resumed["status"], resumed["reason"]), ("drive", "waiting", "awaiting_ship"))
+        self.assertEqual(sum(c[0] == "drive" for c in deps.calls()), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root2 = Path(tmp).resolve() / "state"
+            bad_deps = EntryDeps(root2, specs=[{"id": "a", "verify": ["echo a"]},
+                                               {"id": "b", "depends_on": ["c"], "verify": ["echo b"]},
+                                               {"id": "c", "depends_on": ["b"], "verify": ["echo c"]}])
+            start(root2, bad_deps)
+            run2 = next((root2 / "entry").iterdir()).name
+            stuck = entry.resume(run2, state_root=root2, deps=bad_deps)
+            self.assertEqual((stuck["phase"], stuck["status"], stuck["reason"]), ("ship", "refused", "deferred_unstartable"))
+            self.assertEqual(sum(c[0] == "drive" for c in bad_deps.calls()), 1)
+            self.assertFalse((root2 / "entry" / run2 / "entry-ship-result.json").exists())
+
+    def test_old_journal_forms_resume_into_next_wave_and_keep_recorded_base(self):
+        for reason, merges in (("awaiting_ship", {}), ("deploy_by_hand", {"1": "deadbeef"})):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / "state"
+                deps = EntryDeps(root)
+                start(root, deps)
+                run_dir = next((root / "entry").iterdir())
+                jpath = run_dir / "journal.json"
+                old = json.loads(jpath.read_text())
+                old.pop("wave", None)
+                old.pop("wave_specs", None)
+                old.update(phase="ship", status="waiting", reason=reason, merges=merges)
+                jpath.write_text(json.dumps(old))
+                res = entry.resume(run_dir.name, state_root=root, deps=deps)
+                self.assertEqual((res["phase"], res["status"], res["reason"]), ("drive", "waiting", "awaiting_ship"))
+                j2 = json.loads(jpath.read_text())
+                self.assertEqual((j2["wave"], j2["deferred"], [c["child_run"] for c in j2["children"]]),
+                                 (2, [], [f"{run_dir.name}-1", f"{run_dir.name}-w2-1"]))
+
+        # Recorded base is preserved when drive is resumed after main advances.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "state"
+            deps = EntryDeps(root)
+            start(root, deps)
+            run_dir = next((root / "entry").iterdir())
+            jpath = run_dir / "journal.json"
+            deps.checkpoint = lambda stage, *, phase, **kw: (_ for _ in ()).throw(RuntimeError("stop")) if (stage == "after_write" and phase == "ship") else None
+            with self.assertRaises(RuntimeError):
+                entry.resume(run_dir.name, state_root=root, deps=deps)
+            deps.checkpoint = None
+            pinned = json.loads(jpath.read_text())["base_sha"]
+            deps.base_sha = lambda repo: "f" * 40
+            res = entry.resume(run_dir.name, state_root=root, deps=deps)
+            self.assertEqual(res["reason"], "awaiting_ship")
+            j2 = json.loads(jpath.read_text())
+            self.assertEqual((j2["base_sha"], j2["children"][-1]["base_sha"]), (pinned, pinned))

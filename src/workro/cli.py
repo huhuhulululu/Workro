@@ -2131,23 +2131,30 @@ class _GoDeps:
         except (OSError, subprocess.TimeoutExpired) as exc: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command()) from exc
         return sha
 
+    def base_contains(self, repo, base_sha, commits):
+        valid = lambda sha: isinstance(sha, str) and len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
+        if not valid(base_sha) or any(not valid(c) for c in commits):
+            return False
+        try:
+            cfg = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir())
+            repo_path = self._checkout or cfg.repos.get(repo)
+            if not repo_path or not os.path.isdir(repo_path):
+                raise entry.PhaseRefused("missing_repo_checkout", self.resume_command())
+            git = [cfg.git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"]
+            local_env = delivery.accept._clean_git_env()
+            for commit in commits:
+                r = subprocess.run([*git, "-C", repo_path, "merge-base", "--is-ancestor", commit, base_sha],
+                                   env=local_env, capture_output=True, text=True, check=False, timeout=15)
+                if r.returncode != 0:
+                    return False
+            return True
+        except workro_dispatch.exec_local.ExecLocalError as exc:
+            raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise entry.PhaseRefused("base_sha_unavailable", self.resume_command()) from exc
+
     def _read_specs(self, plan_dir, names):
-        specs = []
-        for name in names:
-            if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json"):
-                raise ValueError("invalid spec name")
-            path = plan_dir / name
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("missing spec")
-            spec = _load_json(path)
-            prompt = path.with_suffix(".md")
-            if (not isinstance(spec, dict) or spec.get("id") != path.stem or spec.get("task_file") != prompt.name
-                    or prompt.is_symlink() or not prompt.is_file()):
-                raise ValueError("missing task prompt")
-            specs.append(dict(spec, task_file=str(prompt.relative_to(plan_dir.parent))))
-        if not specs:
-            raise ValueError("empty plan")
-        return specs
+        return entry._read_specs(plan_dir, names)
 
     def split(self, goal_path, repo, checkout, base_sha, plan_dir, risk):
         plan_dir, run_dir = Path(plan_dir), Path(goal_path).parent
@@ -2256,8 +2263,22 @@ class _GoDeps:
         return notify.notify(run_dir, fields, origin, message_type, env=env)
 
 
+def _go_deferred(state_root, run_id):
+    if not state_root or not run_id or Path(run_id).name != run_id or run_id == "..":
+        return []
+    path = Path(state_root) / "entry" / run_id / "journal.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return []
+        deferred = json.loads(path.read_text(encoding="utf-8")).get("deferred")
+        return list(deferred) if isinstance(deferred, list) else []
+    except (OSError, ValueError):
+        return []
+
+
 def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     deps = None
+    state_root = None
     try:
         state_root = Path(args.state_dir or _state_dir()).resolve()
         deps = _GoDeps(args, state_root, split_reply_source, split_route_fn, runner, gateway_runner)
@@ -2266,7 +2287,9 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(delivery.accept._redact_error_text(str(exc)), file=sys.stderr)
         result = entry._refused("handoff", "entry_state_unavailable")
-    _emit({"run": deps._run if deps else args.resume or "", **{k: result[k] for k in ("phase", "status", "reason", "next_command")}})
+    run_id = deps._run if deps else args.resume or ""
+    _emit({"run": run_id, **{k: result[k] for k in ("phase", "status", "reason", "next_command")},
+           "deferred": _go_deferred(state_root, run_id)})
     return entry.exit_code(result)
 
 

@@ -1,7 +1,7 @@
 """End-to-end and seam tests for ``workro go`` on fake orca, gh, and git remote."""
 from __future__ import annotations
 
-import contextlib, fcntl, io, json, os, shlex, shutil, subprocess, sys, tempfile, unittest
+import contextlib, fcntl, io, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -74,7 +74,7 @@ def git(*a):
 def upd(fn):
     with lp.open("a+") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        st = json.loads(sp.read_text()) if sp.exists() else {{"next_pr": 7, "prs": {{}}, "comments": {{}}, "signed": False, "merges": 0, "run": None}}
+        st = json.loads(sp.read_text()) if sp.exists() else {{"next_pr": 7, "prs": {{}}, "comments": {{}}, "signed": False, "merges": 0, "run": None, "next_run": 701}}
         res = fn(st); tmp = sp.with_suffix(".tmp"); tmp.write_text(json.dumps(st)); tmp.replace(sp); return res
 flag = lambda k: args[args.index(k) + 1] if k in args else None
 out = lambda obj: (print(json.dumps(obj)), sys.exit(0))
@@ -119,7 +119,9 @@ if args[0] == "api":
         pr = upd(lambda st: st["prs"][m.group(1)])
         out([{{"filename": f}} for f in git("diff", "--name-only", f"{{git('merge-base', 'refs/heads/main', pr['head']['sha'])}}..{{pr['head']['sha']}}").splitlines() if f])
     if m := re.search(r"/pulls/(\\d+)$", ep): out(upd(lambda st: st["prs"][m.group(1)]))
-    if m := re.search(r"/commits/([0-9a-f]{{40}})/statuses", ep): out([{{"id": 1, "context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}] if upd(lambda st: st["signed"]) else [])
+    if m := re.search(r"/commits/([0-9a-f]{{40}})/statuses", ep):
+        signed = upd(lambda st: st["signed"] is True or m.group(1) in (st["signed"] if isinstance(st["signed"], list) else ()))
+        out([{{"id": 1, "context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}] if signed else [])
     if m := re.search(r"/issues/(\\d+)/comments", ep):
         n = m.group(1)
         out(upd(lambda st: (lst := st["comments"].setdefault(n, []), item := {{"id": len(lst) + 1, "body": body["body"], "user": {{"login": "operator"}}}}, lst.append(item))[1]) if post else upd(lambda st: st["comments"].get(n, [])))
@@ -127,8 +129,11 @@ if args[0] == "api":
     if "/dispatches" in ep and post:
         inp = body.get("inputs") or {{}}; main_sha = inp.get("base_sha") or git("rev-parse", "refs/heads/main")
         heads = (inp.get("head_shas") or "").split() or [upd(lambda st: list(st["prs"].values())[-1]["head"]["sha"])]
-        upd(lambda st: st.__setitem__("run", {{"id": 701, "head_sha": main_sha, "heads": heads, "head_branch": "main", "run_attempt": 1, "repository": {{"full_name": {repo!r}}}, "head_repository": {{"full_name": {repo!r}}}, "path": ".github/workflows/merge-gate.yml", "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}}))
-        out({{"workflow_run_id": 701}})
+        def rec_run(st):
+            rid = st.get("next_run", 701); st["next_run"] = rid + 1
+            st["run"] = {{"id": rid, "head_sha": main_sha, "heads": heads, "head_branch": "main", "run_attempt": 1, "repository": {{"full_name": {repo!r}}}, "head_repository": {{"full_name": {repo!r}}}, "path": ".github/workflows/merge-gate.yml", "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}}
+            return rid
+        out({{"workflow_run_id": upd(rec_run)}})
     if "/actions/workflows/" in ep and "/runs" in ep: r = upd(lambda st: st["run"]); out({{"workflow_runs": [r] if r else []}})
     if "/actions/runs/" in ep: out(upd(lambda st: st["run"]))
 sys.exit(2)
@@ -136,31 +141,43 @@ sys.exit(2)
 
 
 class GoEndToEndTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="workro-go-eng-")
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))
+        home, eng = root / "home", root / "engine"
+        home.mkdir(); eng.mkdir()
+        env = git_identity_env(home, isolate_config=True)
+        for sub in ("bin", "catalog", "config", "scripts", "skills", "src"):
+            shutil.copytree(ROOT_TREE / sub, eng / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for args in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-q", "-m", "engine")):
+            subprocess.check_output(["git", *args], cwd=eng, env=env, text=True, timeout=15)
+        cls._engine_src = eng
+        cls._engine_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=eng, env=env, text=True, timeout=15).strip()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="workro-go-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(os.path.realpath(tmp.name))
         self.home, self.cfg, self.state, self.bin = (self.root / n for n in ("home", "cfg", "state", "bin"))
         for d in (self.home, self.cfg, self.state, self.bin): d.mkdir()
-        self.remote, self.target, self.engine_src, self.droot = (self.root / n for n in ("remote.git", "target", "engine", "deploy-root"))
+        self.remote, self.target, self.droot = (self.root / n for n in ("remote.git", "target", "deploy-root"))
+        self.engine_src, self.engine_sha = self._engine_src, self._engine_sha
         self.git_env = git_identity_env(self.home, isolate_config=True)
         git = self._git
         ensure_bare(self.remote)
         git(self.root, "--git-dir", str(self.remote), "config", "uploadpack.allowAnySHA1InWant", "true")
         self.target.mkdir(); git(self.target, "init", "-q", "-b", "main")
         for rel, body in (("AGENTS.md", "# Rules\n"), ("src/pkg/__init__.py", ""), ("src/pkg/alpha.py", "a = 1\n"),
-                          ("src/pkg/beta.py", "def beta_only():\n    return 1\n"), ("tests/__init__.py", ""),
+                          ("src/pkg/beta.py", "def beta_only():\n    return 1\n"),
+                          ("src/pkg/gamma.py", "g = 1\n"), ("src/pkg/delta.py", "d = 1\n"), ("tests/__init__.py", ""),
                           ("tests/test_boundary.py", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"),
                           ("scripts/leak_scan.py", "import sys\nsys.exit(0)\n")):
             p = self.target / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")
         git(self.target, "add", "."); git(self.target, "commit", "-q", "-m", "base")
         git(self.target, "remote", "add", "origin", str(self.remote)); git(self.target, "push", "-q", "origin", "main")
         self.base = git(self.target, "rev-parse", "HEAD")
-        self.engine_src.mkdir()
-        for sub in ("bin", "catalog", "config", "scripts", "skills", "src"):
-            shutil.copytree(ROOT_TREE / sub, self.engine_src / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        git(self.engine_src, "init", "-q", "-b", "main"); git(self.engine_src, "add", "."); git(self.engine_src, "commit", "-q", "-m", "engine")
-        self.engine_sha = git(self.engine_src, "rev-parse", "HEAD")
         gs = self.droot / "state" / "deploy-main"; gs.mkdir(parents=True)
         for name, text in (("last-deployed", self.engine_sha + "\n"), ("trusted-actors", "operator\nreviewer\n")):
             p = gs / name; p.write_text(text, encoding="utf-8"); p.chmod(0o600)
@@ -228,6 +245,39 @@ class GoEndToEndTests(unittest.TestCase):
             rc = cli.main(["go", *argv])
         return rc, json.loads(out.getvalue().splitlines()[-1]), out.getvalue(), err.getvalue()
 
+    def _run_next(self, doc):
+        out, err = io.StringIO(), io.StringIO()
+        argv = shlex.split(doc["next_command"])[1:]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, json.loads(out.getvalue().splitlines()[-1]), out.getvalue(), err.getvalue()
+
+    def _gh_state(self):
+        return json.loads((self.root / "gh-state.json").read_text(encoding="utf-8"))
+
+    def _sign(self, head=None):
+        st = self._gh_state()
+        if head is None:
+            st["signed"] = True
+        else:
+            cur = list(st["signed"]) if isinstance(st["signed"], list) else []
+            for sha in (head if isinstance(head, list) else [head]):
+                if sha not in cur:
+                    cur.append(sha)
+            st["signed"] = cur
+        (self.root / "gh-state.json").write_text(json.dumps(st), encoding="utf-8")
+
+    def _is_ancestor(self, ancestor, descendant):
+        proc = subprocess.run(["git", "--git-dir", str(self.remote), "merge-base", "--is-ancestor", ancestor, descendant],
+                              env=self.git_env, capture_output=True, text=True, check=False, timeout=15)
+        return proc.returncode == 0
+
+    def _install_fake_deploy(self):
+        installed = self.droot / "scripts/deploy-host.sh"
+        installed.parent.mkdir(exist_ok=True)
+        write_exec(installed, '#!/bin/sh\n[ "$1" = deploy ] && echo "$2" >> "$HOME/deployed"\n')
+        return installed
+
     def test_e2e_sentence_to_deploy_by_hand_no_automerge(self):
         # Advance remote main ahead of local target checkout without moving local main/HEAD
         adv = self.root / "adv"; self._git(self.root, "clone", "-q", "-b", "main", str(self.remote), str(adv))
@@ -247,7 +297,8 @@ class GoEndToEndTests(unittest.TestCase):
         with mock.patch.object(intake_split, "split_goal", side_effect=sg_hard_deps):
             rc, doc, _, err = self._go("Update alpha module.", "--repo", REPO)
         self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
-        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command"})
+        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command", "deferred"})
+        self.assertEqual(doc["deferred"], ["beta"])
         run_id = doc["run"]; jpath = self.state / "entry" / run_id / "journal.json"; journal = json.loads(jpath.read_text())
         self.assertEqual((journal["checkout"], journal["origin"], journal["base_sha"], journal["deferred"]), (str(self.target), "origin-1", remote_head, ["beta"]))
         self.assertEqual((self._git(self.target, "rev-parse", "HEAD"), self._git(self.target, "rev-parse", "refs/heads/main")), (self.base, self.base))
@@ -260,9 +311,9 @@ class GoEndToEndTests(unittest.TestCase):
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             rc_b, doc_b, _, _ = self._go("--resume", run_id)
         self.assertEqual((rc_b, doc_b["status"], doc_b["reason"]), (1, "refused", "run_busy"))
-        # Resume without signature -> asks for signature; then sign -> merges once -> deploy_by_hand
+        # Resume without signature -> asks for signature; then sign -> merges alpha and drives beta (hard_deps) in wave 2
         rc, doc, _, err = self._go("--resume", run_id)
-        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "awaiting_signature"), err)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]), (20, "ship", "waiting", "awaiting_signature", ["beta"]), err)
         self.assertIn(f"--resume {run_id}", doc["next_command"])
         gh_st = json.loads((self.root / "gh-state.json").read_text()); gh_st["signed"] = True
         (self.root / "gh-state.json").write_text(json.dumps(gh_st))
@@ -273,14 +324,17 @@ class GoEndToEndTests(unittest.TestCase):
         self.assertIn("ship_busy", busy["reason"])
         self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 0)
         rc, doc, _, err = self._go("--resume", run_id)
-        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "deploy_by_hand"), err)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]), (20, "drive", "waiting", "awaiting_ship", []), err)
+        self.assertEqual(self._gh_state()["merges"], 1)
+        j2 = json.loads(jpath.read_text())
+        self.assertEqual((j2["wave"], [c["child_run"] for c in j2["children"]]), (2, [f"{run_id}-1", f"{run_id}-w2-1"]))
+        rc, doc, _, err = self._go("--resume", run_id)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]), (20, "ship", "waiting", "deploy_by_hand", []), err)
         commit = self._git(self.remote, "rev-parse", "refs/heads/main")
-        installed = self.droot / "scripts/deploy-host.sh"
-        installed.parent.mkdir()
-        write_exec(installed, '#!/bin/sh\n[ "$1" = deploy ] && echo "$2" > "$HOME/deployed"\n')
+        self._install_fake_deploy()
         subprocess.run(shlex.split(doc["next_command"]), check=True, timeout=5)
         self.assertEqual((self.home / "deployed").read_text().strip(), commit)
-        self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 1)
+        self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 2)
 
     def test_handoff_relative_state_directory(self):
         env = dict(os.environ, PYTHONPATH=str(ROOT_TREE / "src"), PATH=f"{ROOT_TREE / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
@@ -297,8 +351,9 @@ class GoEndToEndTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-B", "-c", script, "go", "a" * 6144, "--repo", REPO],
                               capture_output=True, text=True, timeout=10)
         doc = json.loads(proc.stdout.splitlines()[-1])
-        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command"})
-        self.assertEqual((proc.returncode, doc["phase"], doc["status"], doc["reason"]), (1, "handoff", "refused", "entry_state_unavailable"))
+        self.assertEqual(set(doc), {"run", "phase", "status", "reason", "next_command", "deferred"})
+        self.assertEqual((proc.returncode, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (1, "handoff", "refused", "entry_state_unavailable", []))
 
     def test_kills_refusals_hard_deps_and_disabled_repo(self):
         # Disabled repo starts nothing
@@ -336,7 +391,17 @@ sys.exit(cli.main())
         starts_after_drive = len(self._orca_starts())
         self.assertEqual(starts_after_drive, starts_after_split + 2)  # 1 writer + 1 review, 0 second split
         rc, doc, _, err = self._go("--resume", run_id)
-        self.assertEqual((rc, doc["reason"], len(self._orca_starts())), (20, "awaiting_ship", starts_after_drive), err)
+        self.assertEqual((rc, doc["reason"], doc["deferred"], len(self._orca_starts())),
+                         (20, "awaiting_ship", [], starts_after_drive), err)
+        # Acceptance J: run without dependencies behaves as before, with deferred=[].
+        rc, d_sig, _, err = self._run_next(doc)
+        self.assertEqual((rc, d_sig["phase"], d_sig["status"], d_sig["reason"], d_sig["deferred"]),
+                         (20, "ship", "waiting", "awaiting_signature", []), err)
+        solo_j = json.loads((self.state / "entry" / run_id / "journal.json").read_text())
+        self._sign(solo_j["children"][0]["head"])
+        rc, d_dep, _, err = self._run_next(d_sig)
+        self.assertEqual((rc, d_dep["phase"], d_dep["status"], d_dep["reason"], d_dep["deferred"]),
+                         (20, "ship", "waiting", "deploy_by_hand", []), err)
         # Task without open PR -> refused with engine reason & resume command
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]}, fail_writer=True)
         rc, doc, _, _ = self._go("Fail writer.", "--repo", REPO)
@@ -354,14 +419,48 @@ sys.exit(cli.main())
         self.assertEqual((rc1, rc2, d1, len(self._orca_starts())), (1, 1, d2, s_count))
         self.assertEqual(d1["reason"], "scope")
         self.assertNotIn("--resume", d1["next_command"]); self.assertIn("go ", d1["next_command"])
-        # Batch of two specs gives every task its own child_run and all six child fields
-        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
-                                  dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        # Batch of two wave-1 specs (+ deferred gamma) gives every wave-1 task its child_run and tests Acceptance G refusals.
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
+            dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"]),
+            dict(_task("gamma", ["src/pkg/gamma.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"]),
+        ]})
         rc_m, d_m, _, err_m = self._go("Update alpha and beta.", "--repo", REPO)
-        self.assertEqual((rc_m, d_m["reason"]), (20, "awaiting_ship"), err_m)
-        children = json.loads((self.state / "entry" / d_m["run"] / "journal.json").read_text())["children"]
-        self.assertEqual([c["child_run"] for c in children], [f"{d_m['run']}-1", f"{d_m['run']}-2"])
+        self.assertEqual((rc_m, d_m["reason"], d_m["deferred"]), (20, "awaiting_ship", ["gamma"]), err_m)
+        grun = d_m["run"]; gj = json.loads((self.state / "entry" / grun / "journal.json").read_text())
+        children = gj["children"]
+        self.assertEqual([c["child_run"] for c in children], [f"{grun}-1", f"{grun}-2"])
         for c in children: self.assertTrue({"pr", "head", "base_sha", "risk", "spec", "child_run"} <= set(c))
+        self._sign([c["head"] for c in children])
+        starts_before_g = len(self._orca_starts())
+        pr_beta = str(children[1]["pr"])
+        gh_st = self._gh_state(); gh_st["prs"][pr_beta]["state"] = "closed"
+        (self.root / "gh-state.json").write_text(json.dumps(gh_st), encoding="utf-8")
+        rc, ref_closed, _, _ = self._run_next(d_m)
+        self.assertEqual((rc, ref_closed["status"], ref_closed["reason"], ref_closed["deferred"]),
+                         (1, "refused", "pr_not_open", ["gamma"]))
+        self.assertIn(f"--resume {grun}", ref_closed["next_command"])
+        self.assertEqual(len(self._orca_starts()), starts_before_g)
+        gh_st = self._gh_state(); gh_st["prs"][pr_beta]["state"] = "open"
+        (self.root / "gh-state.json").write_text(json.dumps(gh_st), encoding="utf-8")
+        ledger_path = Path(gj["state_dir"]) / "ledger.jsonl"
+        orig_ledger = ledger_path.read_text(encoding="utf-8")
+        kept = [ln for ln in orig_ledger.splitlines() if not (json.loads(ln).get("type") == "accept" and f"{grun}-2-rev" in str(json.loads(ln).get("node", "")))]
+        ledger_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        rc, ref_verdict, _, _ = self._run_next(ref_closed)
+        self.assertEqual((rc, ref_verdict["status"], ref_verdict["reason"], ref_verdict["deferred"]),
+                         (1, "refused", "missing_verdict_file", ["gamma"]))
+        self.assertIn(f"--resume {grun}", ref_verdict["next_command"])
+        self.assertEqual(len(self._orca_starts()), starts_before_g)
+        ledger_path.write_text(orig_ledger, encoding="utf-8")
+        gplan = self.state / "entry" / grun / "plan" / "gamma.json"
+        gp = json.loads(gplan.read_text(encoding="utf-8")); gp["depends_on"] = [{"id": "nonexistent", "evidence": {"kind": "file", "ref": "x"}}]
+        gplan.write_text(json.dumps(gp), encoding="utf-8")
+        rc, ref_stuck, _, _ = self._run_next(ref_verdict)
+        self.assertEqual((rc, ref_stuck["status"], ref_stuck["reason"], ref_stuck["deferred"]),
+                         (1, "refused", "deferred_unstartable", ["gamma"]))
+        self.assertEqual(len(self._orca_starts()), starts_before_g)
 
     def test_split_risk_floor_and_model_upgrade(self):
         for op_risk, model_risk in (("high", "small"), ("normal", "high")):
@@ -462,6 +561,219 @@ sys.exit(cli.main())
         (hcfg / "deploy.json").write_text(json.dumps(deploy), encoding="utf-8")
         p_sh, d_sh = self._run_bin(copy_tree / "bin" / "workro", ["go", "--resume", d_go["run"]], outside, min_env, timeout=30)
         self.assertEqual((p_sh.returncode, d_sh["phase"], d_sh["status"], d_sh["reason"]), (20, "ship", "waiting", "awaiting_signature"), p_sh.stderr)
+
+    def test_gowave_three_waves_risk_checkout_and_no_deps(self):
+        # Acceptances A, H, K: 3 waves via only next_command and signatures, risk floor + pinned verify, checkout unchanged.
+        before_wt = (self._git(self.target, "rev-parse", "HEAD"),
+                     self._git(self.target, "symbolic-ref", "HEAD"),
+                     self._git(self.target, "status", "--porcelain"))
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), risk="small", verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
+            dict(_task("beta", ["src/pkg/beta.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 risk="small", verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"], owned_interfaces=["pkg.beta"]),
+            dict(_task("gamma", ["src/pkg/gamma.py"], depends_on=[{"id": "beta", "evidence": {"kind": "interface", "ref": "pkg.beta"}}]),
+                 risk="small", verify=["python3 scripts/leak_scan.py"], imports=["pkg.beta"]),
+        ]})
+        rc, doc, _, err = self._go("Ship alpha, beta, gamma.", "--repo", REPO, "--risk", "normal")
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (20, "drive", "waiting", "awaiting_ship", ["beta", "gamma"]), err)
+        run_id = doc["run"]
+        jpath = self.state / "entry" / run_id / "journal.json"
+        deploy_cmds = []
+        for wave_idx, expected_deferred in ((1, ["gamma"]), (2, []), (3, [])):
+            rc, doc, _, err = self._run_next(doc)
+            self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "awaiting_signature"), err)
+            journal = json.loads(jpath.read_text())
+            self._sign(journal["children"][-1]["head"])
+            rc, doc, _, err = self._run_next(doc)
+            if wave_idx < 3:
+                self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                                 (20, "drive", "waiting", "awaiting_ship", expected_deferred), err)
+                self.assertEqual(self._gh_state()["merges"], wave_idx)
+            else:
+                self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                                 (20, "ship", "waiting", "deploy_by_hand", []), err)
+                deploy_cmds.append(doc["next_command"])
+        gh_st = self._gh_state()
+        journal = json.loads(jpath.read_text())
+        self.assertEqual((len(gh_st["prs"]), gh_st["merges"], len(deploy_cmds)), (3, 3, 1))
+        by_task = {c["task"]: c for c in journal["children"]}
+        m_alpha = journal["merges"][str(by_task["alpha"]["pr"])]
+        m_beta = journal["merges"][str(by_task["beta"]["pr"])]
+        m_gamma = journal["merges"][str(by_task["gamma"]["pr"])]
+        self.assertTrue(self._is_ancestor(m_alpha, by_task["beta"]["base_sha"]))
+        self.assertTrue(self._is_ancestor(m_beta, by_task["gamma"]["base_sha"]))
+        self._install_fake_deploy()
+        subprocess.run(shlex.split(deploy_cmds[0]), check=True, timeout=5)
+        self.assertEqual((self.home / "deployed").read_text().splitlines(), [m_gamma])
+        for name in ("beta", "gamma"):
+            spec_doc = json.loads(Path(by_task[name]["spec"]).read_text())
+            self.assertEqual(spec_doc["risk"], "normal")
+            self.assertEqual(spec_doc["verify"][:len(entry.PINNED_VERIFY)], list(entry.PINNED_VERIFY))
+            self.assertEqual(spec_doc.get("depends_on"), [])
+        self.assertEqual((self._git(self.target, "rev-parse", "HEAD"),
+                          self._git(self.target, "symbolic-ref", "HEAD"),
+                          self._git(self.target, "status", "--porcelain")), before_wt)
+
+    def test_gowave_fanout_fanin(self):
+        # Acceptance B: beta and gamma both wait for alpha -> one wave; delta waits for both -> starts only after both merge.
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
+            dict(_task("beta", ["src/pkg/beta.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"], owned_interfaces=["pkg.beta"]),
+            dict(_task("gamma", ["src/pkg/gamma.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"], owned_interfaces=["pkg.gamma"]),
+            dict(_task("delta", ["src/pkg/delta.py"], depends_on=[
+                {"id": "beta", "evidence": {"kind": "interface", "ref": "pkg.beta"}},
+                {"id": "gamma", "evidence": {"kind": "interface", "ref": "pkg.gamma"}},
+            ]), verify=["python3 scripts/leak_scan.py"], imports=["pkg.beta", "pkg.gamma"]),
+        ]})
+        rc, doc, _, err = self._go("Fan out and fan in.", "--repo", REPO)
+        self.assertEqual((rc, doc["reason"], doc["deferred"]), (20, "awaiting_ship", ["beta", "gamma", "delta"]), err)
+        run_id = doc["run"]; jpath = self.state / "entry" / run_id / "journal.json"
+        self._sign(json.loads(jpath.read_text())["children"][0]["head"])
+        rc, doc, _, err = self._run_next(doc)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (20, "drive", "waiting", "awaiting_ship", ["delta"]), err)
+        j2 = json.loads(jpath.read_text())
+        self.assertEqual([c["child_run"] for c in j2["children"]], [f"{run_id}-1", f"{run_id}-w2-1", f"{run_id}-w2-2"])
+        # Sign only beta -> beta merges, gamma waits for signature, delta still deferred and not started.
+        self._sign(j2["children"][1]["head"])
+        rc, doc, _, err = self._run_next(doc)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (20, "ship", "waiting", "awaiting_signature", ["delta"]), err)
+        self.assertEqual(self._gh_state()["merges"], 2)
+        # Sign gamma -> both beta & gamma merged -> wave 3 drives delta.
+        self._sign(j2["children"][2]["head"])
+        rc, doc, _, err = self._run_next(doc)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (20, "drive", "waiting", "awaiting_ship", []), err)
+        j3 = json.loads(jpath.read_text())
+        self.assertEqual(j3["children"][-1]["child_run"], f"{run_id}-w3-1")
+        self._sign(j3["children"][-1]["head"])
+        rc, doc, _, err = self._run_next(doc)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (20, "ship", "waiting", "deploy_by_hand", []), err)
+        self.assertEqual(self._gh_state()["merges"], 4)
+
+    def test_gowave_crash_recovery_base_and_old_journals(self):
+        # Acceptances D, E, F, I.
+        class _Kill(BaseException):
+            pass
+
+        orig_write = entry._write_json
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
+            dict(_task("beta", ["src/pkg/beta.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"]),
+        ]})
+        rc, doc, _, err = self._go("Crash recovery run.", "--repo", REPO)
+        self.assertEqual((rc, doc["reason"], doc["deferred"]), (20, "awaiting_ship", ["beta"]), err)
+        run_id = doc["run"]; run_dir = self.state / "entry" / run_id; jpath = run_dir / "journal.json"
+        # I (awaiting_ship): strip wave/wave_specs from journal before resuming into ship.
+        old_j = json.loads(jpath.read_text()); old_j.pop("wave", None); old_j.pop("wave_specs", None)
+        jpath.write_text(json.dumps(old_j), encoding="utf-8")
+        rc, sig1, _, err = self._go("--resume", run_id)
+        self.assertEqual((rc, sig1["phase"], sig1["status"], sig1["reason"], sig1["deferred"]),
+                         (20, "ship", "waiting", "awaiting_signature", ["beta"]), err)
+        self._sign(old_j["children"][0]["head"])
+
+        # D1: kill after last merge of wave 1 and before journal write.
+        def kill_wave2_write(path, data):
+            if path.name == "journal.json" and data.get("wave") == 2 and data.get("phase") == "drive":
+                raise _Kill()
+            orig_write(path, data)
+        with mock.patch.object(entry, "_write_json", side_effect=kill_wave2_write), self.assertRaises(_Kill):
+            self._go("--resume", run_id)
+        self.assertEqual((self._gh_state()["merges"], json.loads(jpath.read_text())["wave"]), (1, 1))
+        m_alpha = self._git(self.remote, "rev-parse", "refs/heads/main")
+
+        # F: fetched main does not contain merge commit of wave 1 -> refused, no worker started, next resume with current main goes on.
+        starts_before_f = len(self._orca_starts())
+        self._git(self.root, "--git-dir", str(self.remote), "update-ref", "refs/heads/main", self.base)
+        rc, ref_base, _, _ = self._go("--resume", run_id)
+        self.assertEqual((rc, ref_base["phase"], ref_base["status"], ref_base["reason"], ref_base["deferred"]),
+                         (1, "ship", "refused", "base_missing_merge", ["beta"]))
+        self.assertIn(f"--resume {run_id}", ref_base["next_command"])
+        self.assertEqual(len(self._orca_starts()), starts_before_f)
+        self._git(self.root, "--git-dir", str(self.remote), "update-ref", "refs/heads/main", m_alpha)
+
+        # I (deploy_by_hand) + D2: rewrite journal as old deploy_by_hand with beta deferred, resume into wave 2, kill before drive.
+        old_dep = json.loads(jpath.read_text()); old_dep.pop("wave", None); old_dep.pop("wave_specs", None)
+        old_dep.update(phase="ship", status="waiting", reason="deploy_by_hand", next_command=f"deploy {m_alpha}",
+                       merges={str(old_dep["children"][0]["pr"]): m_alpha})
+        jpath.write_text(json.dumps(old_dep), encoding="utf-8")
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=_Kill), self.assertRaises(_Kill):
+            self._go("--resume", run_id)
+        j_pinned = json.loads(jpath.read_text())
+        self.assertEqual((j_pinned["phase"], j_pinned["wave"], j_pinned["base_sha"], j_pinned["deferred"]),
+                         ("drive", 2, m_alpha, []))
+
+        # E: main advances after kill -> resumed wave 2 must use recorded base m_alpha, not moved_head.
+        adv = self.root / "adv_e"; self._git(self.root, "clone", "-q", "-b", "main", str(self.remote), str(adv))
+        (adv / "AGENTS.md").write_text("# Moved main\n", encoding="utf-8")
+        self._git(adv, "add", "AGENTS.md"); self._git(adv, "commit", "-q", "-m", "move-main"); self._git(adv, "push", "-q", "origin", "main")
+        moved_head = self._git(adv, "rev-parse", "HEAD"); self.assertNotEqual(moved_head, m_alpha)
+
+        # D3: kill during wave-2 drive (kill workro-run subprocess mid-flight before PR opens).
+        orig_sub = cli.subprocess.run
+        killed_mid = [False]
+        def kill_mid_drive(cmd, *a, **kw):
+            if not killed_mid[0] and isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                killed_mid[0] = True
+                with subprocess.Popen(cmd, cwd=kw.get("cwd"), env=kw.get("env"),
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                    ledger_p = Path(j_pinned["state_dir"]) / "ledger.jsonl"
+                    for _ in range(200):
+                        if ledger_p.exists() and f"{run_id}-w2-1-impl" in ledger_p.read_text(encoding="utf-8"):
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    proc.kill(); proc.wait(timeout=10)
+                raise _Kill()
+            return orig_sub(cmd, *a, **kw)
+        with mock.patch.object(cli.subprocess, "run", side_effect=kill_mid_drive), self.assertRaises(_Kill):
+            self._go("--resume", run_id)
+        self.assertTrue(killed_mid[0])
+        self.assertEqual(json.loads(jpath.read_text())["phase"], "drive")
+
+        # D4: kill after drive completes and before its journal write.
+        def kill_after_drive(path, data):
+            if path.name == "journal.json" and data.get("wave") == 2 and data.get("phase") == "ship":
+                raise _Kill()
+            orig_write(path, data)
+        with mock.patch.object(entry, "_write_json", side_effect=kill_after_drive), self.assertRaises(_Kill):
+            self._go("--resume", run_id)
+        starts_after_w2_drive = len(self._orca_starts())
+        rc, d_w2, _, err = self._go("--resume", run_id)
+        self.assertEqual((rc, d_w2["phase"], d_w2["status"], d_w2["reason"], len(self._orca_starts())),
+                         (20, "drive", "waiting", "awaiting_ship", starts_after_w2_drive), err)
+        j_w2 = json.loads(jpath.read_text())
+        self.assertEqual(j_w2["children"][1]["base_sha"], m_alpha)  # Acceptance E verified!
+
+        # D5: kill before signature journal write, resume, sign, kill after merge before deploy journal write, resume.
+        def kill_sig(path, data):
+            if path.name == "journal.json" and data.get("reason") == "awaiting_signature":
+                raise _Kill()
+            orig_write(path, data)
+        with mock.patch.object(entry, "_write_json", side_effect=kill_sig), self.assertRaises(_Kill):
+            self._go("--resume", run_id)
+        rc, d_sig, _, err = self._go("--resume", run_id)
+        self.assertEqual((rc, d_sig["reason"]), (20, "awaiting_signature"), err)
+        self._sign(j_w2["children"][1]["head"])
+        def kill_deploy(path, data):
+            if path.name == "journal.json" and data.get("reason") == "deploy_by_hand":
+                raise _Kill()
+            orig_write(path, data)
+        with mock.patch.object(entry, "_write_json", side_effect=kill_deploy), self.assertRaises(_Kill):
+            self._go("--resume", run_id)
+        rc, d_end, _, err = self._go("--resume", run_id)
+        self.assertEqual((rc, d_end["phase"], d_end["status"], d_end["reason"], d_end["deferred"]),
+                         (20, "ship", "waiting", "deploy_by_hand", []), err)
+        gh_st = self._gh_state()
+        self.assertEqual((len(gh_st["prs"]), gh_st["merges"]), (2, 2))
+        self.assertEqual([c["child_run"] for c in json.loads(jpath.read_text())["children"]], [f"{run_id}-1", f"{run_id}-w2-1"])
 
 
 if __name__ == "__main__":
