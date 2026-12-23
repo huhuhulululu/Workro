@@ -113,6 +113,9 @@ class LocalBackpressureDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                 rc = exc.code if isinstance(exc.code, int) else 1
         return rc, out.getvalue(), err.getvalue(), clock.sleeps
 
+    def _busy_pause(self, command: str, doc: dict) -> float:
+        return self._driver_ns["host_busy_pause"](["workro", "--state-dir", "/tmp/s", command, "n1"], doc)
+
     def _submits(self, node_id: str) -> list[dict]:
         return [
             ev for ev in ledger.Ledger(str(self.state_dir)).read_events()
@@ -196,8 +199,7 @@ class LocalBackpressureDriverTests(_WorkroRunDriverBase, unittest.TestCase):
             for label, mutate in variants:
                 with self.subTest(matrix=reason, variant=label):
                     doc = mutate(base)
-                    self.assertFalse(self._driver_ns["is_local_backpressure"](doc))
-                    self.assertFalse(self._driver_ns["_is_driver_seat_refusal"](doc))
+                    self.assertEqual(self._busy_pause("dispatch", doc), 0.0)
             with self.subTest(matrix=reason, variant="rc-zero"):
                 tries = [0]
                 def _rc0(_cmd, _env):
@@ -211,8 +213,14 @@ class LocalBackpressureDriverTests(_WorkroRunDriverBase, unittest.TestCase):
             {"dispatched": False, "dispatch_outcome": "refused", "reason": "seats_unreadable", "status": "unknown_submitted"},
             {"routed": False, "reason": "seats_unreadable"},
         ):
-            self.assertFalse(self._driver_ns["_is_driver_seat_refusal"](bad_refusal))
-            self.assertFalse(self._driver_ns["_is_route_seat_wait"](["workro", "--state-dir", "/tmp/s", "dispatch", "n1"], bad_refusal))
+            self.assertEqual(self._busy_pause("dispatch", bad_refusal), 0.0)
+        for bad_route in (
+            {"routed": False, "reason": ["seats_unreadable"]},
+            {"routed": False, "reason": {"code": "seats_unreadable"}},
+            {"routed": False, "reason": "seats_unreadable", "status": "unknown_submitted"},
+            {"routed": False, "reason": "seats_unreadable", "submitted": True},
+        ):
+            self.assertEqual(self._busy_pause("route", bad_route), 0.0)
 
     def test_d_ledger_unreadable_and_unknown_backpressure_never_retry(self) -> None:
         for idx, reason in enumerate(("ledger_unreadable", "invalid threshold in limits.json", "unknown_backpressure_reason")):
@@ -332,8 +340,11 @@ class LocalBackpressureDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertFalse(any(c[0] in ("dispatch", "accept", "open-pr") for c in calls), calls)
 
         # 5. route reservation_lock_timeout and driver seats_unreadable also match.
-        self.assertTrue(self._driver_ns["_is_route_seat_wait"](["workro", "--state-dir", "/tmp/s", "route", "n1"], {"routed": False, "reason": "reservation_lock_timeout", "excluded": []}))
-        self.assertTrue(self._driver_ns["_is_driver_seat_refusal"]({"dispatched": False, "dispatch_outcome": "refused", "reason": "seats_unreadable"}))
+        for command, doc in (
+            ("route", {"routed": False, "reason": "reservation_lock_timeout", "excluded": []}),
+            ("dispatch", {"dispatched": False, "dispatch_outcome": "refused", "reason": "seats_unreadable"}),
+        ):
+            self.assertEqual(self._busy_pause(command, doc), 5.0)
 
     def test_h_sixty_second_full_pool_wait_asks_at_most_thirteen_times(self) -> None:
         self._reset_run()
@@ -452,7 +463,7 @@ class RealCliLocalBackpressureTests(CliFlowMixin, unittest.TestCase):
                 code, rows, _ = self._first_dispatch_under_reason(reason)
                 self.assertEqual(code, 1, rows)
                 self.assertEqual(rows[0].get("reason"), reason, rows)
-                self.assertTrue(driver["is_local_backpressure"](rows[0]), rows)
+                self.assertEqual(driver["host_busy_pause"](["workro", "--state-dir", self.state, "dispatch", "impl-1"], rows[0]), 10.0, rows)
                 self.assertFalse(accept.is_pool_cap_backpressure(rows[0]), rows)
 
                 events = ledger.Ledger(self.state).read_events()
