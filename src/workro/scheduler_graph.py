@@ -845,14 +845,26 @@ def resolve_review_exclusion(
                         sibling_accounts.add(acct)
     elif high_writers and lineage is not None and review_node.get("review_role") == "security":
         # The security seat routes after the blind seats and never reuses a family whose blind review returned.
+        returned_blind, pending_blind = 0, False
         for nid, other_writers in upstreams.items():
-            evidence = lineage.get(nid, {})
-            if (not (high_writers & other_writers) or not evidence.get("receipt")
-                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES):
+            if (not (high_writers & other_writers)
+                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES
+                    or nid not in lineage):
+                continue
+            evidence = lineage[nid]
+            if not evidence.get("receipt"):
+                pending_blind = True
                 continue
             if evidence.get("family") is None or nid in err_map:
                 return _exclusion_result(True, "unverifiable_sibling_family", excluded)
             excluded.add(evidence["family"])
+            returned_blind += 1
+            if evidence.get("last_resort") is True:
+                sibling_last_resort = True
+            acct = _stripped(evidence.get("account"))
+            if acct is not None:
+                sibling_accounts.add(acct)
+        live_sibling = returned_blind >= 2 and not pending_blind
     eligible = pool - excluded
     if not eligible:
         return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
