@@ -513,43 +513,21 @@ def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional
         return None, "", "", ("invalid_utf8" if isinstance(exc, UnicodeDecodeError) else "timeout" if isinstance(exc, subprocess.TimeoutExpired) else ("entry_exec_failed" if exec_local._is_pre_exec_os_error(exc) else "exec_error") if isinstance(exc, OSError) else "runner_error")
 def _read_once(read, no_answer: str, timeout: float): return read(timeout)
 
-class _PreSubmitGit:
-    def __init__(self, runner, deadline, mono, sleep):
-        self.runner = runner
-        self.deadline = deadline
-        self.mono = mono
-        self.sleep = sleep
 
-    def run(self, argv, *, cwd, env, timeout):
-        """Bound each git command when it starts, including commands that share a scratch repo."""
-        timeout = min(timeout, self.deadline - self.mono())
-        if timeout <= 0:
-            raise subprocess.TimeoutExpired(argv, 0)
-        if self.runner is None:
-            # Rules verification needs the original blob bytes.
-            proc = subprocess.run(
-                argv, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True,
-            )
-            result = proc.returncode, proc.stdout, proc.stderr
-        else:
-            result = self.runner(argv, cwd=cwd, env=env, timeout=timeout)
-        if self.mono() > self.deadline:
-            raise subprocess.TimeoutExpired(argv, timeout)
-        return result
-
-    def reread(self, read, no_answer: str, timeout: float):
-        for pause in (0.0, *_PRE_SUBMIT_READ_PAUSES_S):
-            if pause:
-                if self.mono() + pause >= self.deadline:
-                    break
-                self.sleep(pause)
-            left = self.deadline - self.mono()
-            if left <= 0:
+def _reread_before(deadline: float, mono: Callable[[], float], slp: Callable[[float], None]):
+    """Repeat one pre-submit read on no_answer; deadline bounds pauses and repeats only."""
+    def reread(read, no_answer: str, timeout: float):
+        result = read(timeout)
+        for pause in _PRE_SUBMIT_READ_PAUSES_S:
+            if result[-1] != no_answer or mono() + pause >= deadline:
+                break
+            slp(pause)
+            if (left := deadline - mono()) <= 0:
                 break
             result = read(min(timeout, left))
-            if result[1] != no_answer:
-                return result
-        return None, no_answer
+        return result
+
+    return reread
 
 
 def _fetch_error(fn, argv, *, cwd, env, timeout, reread):
@@ -1629,7 +1607,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         start_sha: Optional[str] = None
         verified_digest: Optional[str] = None
         mono, read_t = (time.monotonic if monotonic_fn is None else monotonic_fn), min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t))
-        reads = _PreSubmitGit(git_runner, mono() + float(eff_t), mono, time.sleep if sleep_fn is None else sleep_fn)
+        reread = _reread_before(mono() + float(eff_t), mono, time.sleep if sleep_fn is None else sleep_fn)
         if review_spec is not None:
             try:
                 nonce = generate_review_nonce() if review_spec["nonce_fn"] is None else review_spec["nonce_fn"]()
@@ -1646,20 +1624,20 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             if is_rw:
                 if rw_err or not rw_br or not rw_sha or state_dir is None:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rw_err or "rework_base_moved")), out_info
-                start_sha, verified_digest, verr = _verify_rework_base(lcfg.git_cmd, url, rw_br, rw_sha, state_dir, repo_roots, reads.run, read_t, expected_rules_digest=dispatch.rules_digest, push_credential=lcfg.push_credential, reread=reads.reread)
+                start_sha, verified_digest, verr = _verify_rework_base(lcfg.git_cmd, url, rw_br, rw_sha, state_dir, repo_roots, git_runner, read_t, expected_rules_digest=dispatch.rules_digest, push_credential=lcfg.push_credential, reread=reread)
                 if verr or not start_sha or not verified_digest:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(verr or rule_bundle.RULES_UNREADABLE_REASON)), out_info
                 eff_b = rw_br
         if verified_digest is None:
-            start_sha, verified_digest, rules_err = _verify_remote_rules_digest(lcfg.git_cmd, url, eff_b, dispatch.base_sha, state_dir, repo_roots, reads.run, read_t, expected_digest=dispatch.rules_digest, push_credential=lcfg.push_credential, reread=reads.reread)
+            start_sha, verified_digest, rules_err = _verify_remote_rules_digest(lcfg.git_cmd, url, eff_b, dispatch.base_sha, state_dir, repo_roots, git_runner, read_t, expected_digest=dispatch.rules_digest, push_credential=lcfg.push_credential, reread=reread)
             if rules_err or not start_sha or not verified_digest:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON)), out_info
         dispatch = dataclasses.replace(dispatch, rules_digest=verified_digest)
-        pre_sha, pre_err = reads.reread(lambda t: _poll_ls_remote(lcfg.git_cmd, url, expected_br, reads.run, t, repo_roots, strict=True, push_credential=lcfg.push_credential), _LS_NO_ANSWER, read_t)
+        pre_sha, pre_err = reread(lambda t: _poll_ls_remote(lcfg.git_cmd, url, expected_br, git_runner, t, repo_roots, strict=True, push_credential=lcfg.push_credential), _LS_NO_ANSWER, read_t)
         if pre_err or (review_spec is not None and pre_sha is not None):
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(pre_err or "cursor_review_branch_exists")), out_info
         if isinstance(eff_b, str) and eff_b and not _valid_sha(eff_b):
-            live_sha, live_err = reads.reread(lambda t: _poll_ls_remote(lcfg.git_cmd, url, eff_b, reads.run, t, repo_roots, strict=True, push_credential=lcfg.push_credential), _LS_NO_ANSWER, read_t)
+            live_sha, live_err = reread(lambda t: _poll_ls_remote(lcfg.git_cmd, url, eff_b, git_runner, t, repo_roots, strict=True, push_credential=lcfg.push_credential), _LS_NO_ANSWER, read_t)
             if live_err in _CRED_REFUSE_ERRORS:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=live_err), out_info
             if live_err or live_sha != start_sha:

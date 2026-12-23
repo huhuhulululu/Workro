@@ -50,17 +50,16 @@ class Git:
         self.calls.append((site, timeout))
         occurrence = sum(1 for command, _ in self.calls if command == site)
         self.now += self.durations.get((site, occurrence), 0.0)
-        if site == self.site:
-            if occurrence in self.fail:
-                self.now += self.cost
-                self.timeouts.append(timeout)
-                if self.how == "timeout":
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                if self.how == "runner":
-                    raise OSError("synthetic")
-                return Result(128, "", "synthetic failure")
-            if self.answer is not None and (out := self.answer(argv, occurrence)) is not None:
-                return Result(0, out, "")
+        if (site == self.site and occurrence in self.fail) or (site, occurrence) in self.fail:
+            self.now += self.cost
+            self.timeouts.append(timeout)
+            if self.how == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if self.how == "runner":
+                raise OSError("synthetic")
+            return Result(128, "", "synthetic failure")
+        if site == self.site and self.answer is not None and (out := self.answer(argv, occurrence)) is not None:
+            return Result(0, out, "")
         return accept.default_runner(argv, cwd=cwd, env=env, timeout=30.0)
 
 
@@ -176,28 +175,34 @@ class ReadBeforeSubmitTests(unittest.TestCase):
                 self.assertEqual([command for command, _ in git.calls], ["base", "init"])
                 self.assertEqual(git.sleeps, [])
 
-    def test_later_reads_share_the_base_retry_deadline(self):
-        durations = {("base", 1): 2.0, ("base", 2): 1.0, ("rules", 1): 2.0}
+    def test_slow_succeeding_reads_keep_per_command_limit_and_submit(self):
+        durations = {("base", 1): 3.0, ("rules", 1): 3.0, ("own", 1): 3.0, ("base", 2): 3.0}
+        for kind in ("writer", "review", "rework"):
+            with self.subTest(kind=kind):
+                git = Git(durations=durations)
+                result, sent = self.dispatch(kind, git, timeout_s=10.0)
+                self.assertEqual((result.status, sent, git.sleeps), ("submitted", 1, []), result)
+                self.assertEqual([t for _, t in git.calls], [10.0] * len(git.calls))
+        git = Git(durations={("init", 1): 1.0})
+        result, sent = self.dispatch("writer", git, timeout_s=1.0)
+        self.assertEqual((result.status, sent, git.sleeps), ("submitted", 1, []), result)
+
+    def test_later_read_retry_respects_shared_dispatch_deadline(self):
+        durations = {("base", 1): 2.0, ("base", 2): 1.0}
         for kind, reason in (("writer", UNREADABLE), ("review", UNREADABLE), ("rework", MOVED)):
             with self.subTest(kind=kind):
-                git = Git("base", (1,), durations=durations)
+                git = Git(fail={("base", 1), ("rules", 1)}, durations=durations)
                 self.assert_refused(self.dispatch(kind, git, timeout_s=6.0), reason)
-                self.assertEqual(git.calls, [("base", 6.0), ("base", 2.0), ("init", 1.0), ("rules", 1.0)])
+                self.assertEqual(git.calls, [("base", 6.0), ("base", 2.0), ("init", 6.0), ("rules", 6.0)])
                 self.assertEqual(git.sleeps, [2.0])
 
     def test_fetch_retry_uses_time_left_after_init_and_pause(self):
         for kind, reason in (("writer", UNREADABLE), ("review", UNREADABLE), ("rework", MOVED)):
             with self.subTest(kind=kind):
-                git = Git("rules", (1,), durations={("init", 1): 1.5, ("rules", 2): 1.0})
+                git = Git("rules", (1, 2), durations={("init", 1): 1.5})
                 self.assert_refused(self.dispatch(kind, git, timeout_s=4.0), reason)
-                self.assertEqual(git.calls, [("base", 4.0), ("init", 4.0), ("rules", 2.5), ("rules", 0.5)])
+                self.assertEqual(git.calls, [("base", 4.0), ("init", 4.0), ("rules", 4.0), ("rules", 0.5)])
                 self.assertEqual(git.sleeps, [2.0])
-
-    def test_fetch_does_not_start_if_init_uses_the_remaining_time(self):
-        git = Git(durations={("init", 1): 1.0})
-        self.assert_refused(self.dispatch("writer", git, timeout_s=1.0), UNREADABLE)
-        self.assertEqual(git.calls, [("base", 1.0), ("init", 1.0)])
-        self.assertEqual(git.sleeps, [])
 
     def test_f_reads_of_the_collection_and_of_other_callers_are_as_today(self):
         for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 1, 1)):
