@@ -407,6 +407,12 @@ def _ensure_and_fetch_clean_repo(
     include_source_head: bool = True,
 ) -> Tuple[Optional[Path], Optional[str], Optional[str], Optional[str]]:
     """Fetch source_repo into an engine-exclusive clean bare repo (no hooks, no lazy fetch, no global/system config)."""
+    if isinstance(runner, _AcceptGit) and runner.tries > 1:
+        # Repeat the whole step, so that no pause holds the clean repo lock: a last check waits for it under the ledger lock.
+        return runner.repeat(lambda once: _ensure_and_fetch_clean_repo(
+            source_repo, state_dir=state_dir, runner=once, snapshot_roots=snapshot_roots, git_cmd=git_cmd,
+            include_source_head=include_source_head,
+        ), DEFAULT_CMD_TIMEOUT_S)
     source_real = os.path.realpath(str(source_repo))
     if state_dir is not None:
         base = Path(os.path.realpath(str(state_dir))) / "clean-repos"
@@ -428,7 +434,11 @@ def _ensure_and_fetch_clean_repo(
         try:
             if not (clean_dir / "HEAD").is_file():
                 clean_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                ires, ierr = _invoke_runner(runner, [git_cmd, "init", "--bare", "--template=", str(clean_dir)], env=git_env)
+                try:
+                    ires, ierr = _invoke_runner(runner, [git_cmd, "init", "--bare", "--template=", str(clean_dir)], env=git_env)
+                except _GitNoAnswer:
+                    shutil.rmtree(clean_dir, ignore_errors=True)  # Half a repo with a HEAD file would skip the next init.
+                    raise
                 if ierr is not None or ires is None or ires.returncode != 0:
                     return None, None, "git_error", ierr or (ires.stderr.strip() if ires else "git init --bare failed")
                 shutil.rmtree(clean_dir / "hooks", ignore_errors=True)

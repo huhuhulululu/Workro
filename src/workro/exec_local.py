@@ -672,8 +672,12 @@ def _parse_count_objects(stdout: str) -> Optional[Tuple[int, int]]:
     if "count" not in vals or "in-pack" not in vals: return None
     return vals["count"] + vals["in-pack"], (vals.get("size", 0) + vals.get("size-pack", 0) + vals.get("size-garbage", 0)) * 1024
 
-def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: str, repo_path: str, branch: str, tip: str, runner: RunnerFn, timeout_s: float) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Materialise a remote writer's single pushed ref into a private 0700 scratch clone outside state_dir and repos."""
+def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: str, repo_path: str, branch: str, tip: str, runner: RunnerFn, timeout_s: float, *, for_accept: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Materialise a remote writer's single pushed ref into a private 0700 scratch clone outside state_dir and repos.
+
+    ``for_accept`` repeats a git call without an answer and then returns its ``git_no_answer_*`` reason as the error.
+    """
+    from workro import accept as _accept
     forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
     loc, push_url = _review_scratch_parent(state_dir, forbidden_roots=forbidden), cfg.repo_push_urls.get(repo_key)
     if loc is None or push_url is None or not _is_valid_push_url(push_url): return None, None, "review_scratch_fetch_failed"
@@ -707,8 +711,10 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
     fetch_env["GIT_CEILING_DIRECTORIES"] = local_env["GIT_CEILING_DIRECTORIES"] = scratch_root
     deadline = time.monotonic() + float(timeout_s)
     def _git(args: Sequence[str], env: Mapping[str, str], *, return_res_on_fail: bool = False) -> Tuple[Optional[CommandResult], Optional[str]]:
-        if (rem := deadline - time.monotonic()) <= 0: return None, "review_scratch_timeout"
-        try: res = _invoke_runner(runner, [cfg.git_cmd, "-C", scratch_repo, "-c", f"core.hooksPath={os.devnull}", *args], cwd=scratch_home, env=env, timeout=min(rem, 120.0))
+        if (rem := deadline - time.monotonic()) <= 0 and not for_accept: return None, "review_scratch_timeout"
+        call = _accept._AcceptGit(_adapt_accept_runner(runner), budget_s=rem, answered=_is_fsize_exceeded) if for_accept else runner
+        try: res = _invoke_runner(call, [cfg.git_cmd, "-C", scratch_repo, "-c", f"core.hooksPath={os.devnull}", *args], cwd=scratch_home, env=env, timeout=min(rem, 120.0))
+        except _accept._GitNoAnswer as exc: return None, exc.reason
         except subprocess.TimeoutExpired: return None, "review_scratch_timeout"
         except (OSError, ExecLocalError): return None, "review_scratch_fetch_failed"
         return (res, None) if res.returncode == 0 else (res if return_res_on_fail else None, "review_scratch_fetch_failed")
@@ -797,7 +803,8 @@ def accept_remote_writer(
 
     Base comes from the writer's first ledger submit (driver-recorded), never from the remote side.
     The decision is appended as an ``accept`` or a closed-set ``remote_accept_<code>`` reject (fixed fields only);
-    there is no exit-0 fallback, and a failed ledger or decision write is a refusal. An accept already bound to
+    there is no exit-0 fallback, and a failed ledger or decision write is a refusal. A git call without an answer
+    ends as not accepted without any row. An accept already bound to
     the same (base, tip) is reused without appending a second one. ``timeout_s`` bounds fetch, git and verify
     together; verify runs with its own HOME, separate from the fetch HOME (as on the local verify path).
     """
@@ -901,7 +908,9 @@ def accept_remote_writer(
     forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
     scratch_root: Optional[str] = None
     try:
-        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, overall_timeout_s)
+        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, overall_timeout_s, for_accept=True)
+        if err in _accept.GIT_NO_ANSWER_REASONS:
+            return _no(err)
         if err is not None or cwd is None or scratch_root is None:
             return _no("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
         verify_home = os.path.join(scratch_root, "verify-home")
