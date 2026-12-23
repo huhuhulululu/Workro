@@ -613,6 +613,76 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
         self.assertNotIn(_SYNTHETIC_CANARY, str(bad.exception))
         self.assertFalse((self.deploy_root / "checkouts").exists())
 
+    def test_explicit_commit_allow_create_refusals_and_docstring(self) -> None:
+        doc = prepare_engine_checkout.__doc__ or ""
+        self.assertIn("unfinished go journal", doc)
+        self.assertIn("runs/<id>/engine.json", doc)
+
+        # Omitted commit keeps refusal text naming last-deployed.
+        default_info = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        _git(default_info.checkout, "checkout", "-q", "--detach", self.newer_commit)
+        with self.assertRaises(EngineCheckoutRefused) as def_moved:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(def_moved.exception.reason, "engine_checkout_head_moved")
+        self.assertIn("last-deployed", def_moved.exception.detail)
+        default_info.checkout.rename(self.tmp / "moved-checkout")
+
+        # Pointer moves to newer_commit; explicit commit prepares deployed_commit without touching pointer.
+        _write_pointer(self.deploy_root, self.newer_commit)
+        pinned = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit)
+        self.assertEqual((pinned.commit, pinned.reused), (self.deployed_commit, False))
+        self.assertEqual(engine_pin.tree_commit(pinned.checkout), self.deployed_commit)
+
+        # allow_create=False reuses existing checkout and refuses missing without recreating.
+        reused = prepare_engine_checkout(
+            config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+        )
+        self.assertEqual((reused.checkout, reused.reused), (pinned.checkout, True))
+        saved = pinned.checkout.rename(self.tmp / "saved-checkout")
+        with self.assertRaises(EngineCheckoutRefused) as missing:
+            prepare_engine_checkout(
+                config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+            )
+        self.assertEqual(missing.exception.reason, "engine_pinned_checkout_missing")
+        self.assertIn(self.deployed_commit, missing.exception.detail)
+        self.assertFalse(pinned.checkout.exists())
+
+        # Restored checkout checks dirty, attached HEAD, and moved HEAD without repairing or deleting.
+        saved.rename(pinned.checkout)
+        restored = prepare_engine_checkout(
+            config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+        )
+        self.assertTrue(restored.reused)
+        stray = restored.checkout / "dirty.txt"
+        stray.write_text("dirty\n", encoding="utf-8")
+        with self.assertRaises(EngineCheckoutRefused) as dirty:
+            prepare_engine_checkout(
+                config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+            )
+        self.assertEqual(dirty.exception.reason, "engine_checkout_dirty")
+        self.assertTrue(stray.is_file())
+        stray.unlink()
+
+        _git(restored.checkout, "checkout", "-q", "-b", "attached-branch")
+        with self.assertRaises(EngineCheckoutRefused) as attached:
+            prepare_engine_checkout(
+                config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+            )
+        self.assertEqual(attached.exception.reason, "engine_checkout_not_detached")
+        self.assertEqual(_git(restored.checkout, "symbolic-ref", "--short", "HEAD"), "attached-branch")
+
+        _git(restored.checkout, "checkout", "-q", "--detach", self.newer_commit)
+        with self.assertRaises(EngineCheckoutRefused) as moved:
+            prepare_engine_checkout(
+                config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+            )
+        self.assertEqual(moved.exception.reason, "engine_checkout_head_moved")
+        self.assertEqual(engine_pin.tree_commit(restored.checkout), self.newer_commit)
+
+        with self.assertRaises(EngineCheckoutRefused) as bad_sha:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ, commit="not-a-sha")
+        self.assertEqual(bad_sha.exception.reason, "engine_pin_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

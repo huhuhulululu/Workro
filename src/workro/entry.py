@@ -7,6 +7,8 @@ import secrets
 from copy import deepcopy
 from pathlib import Path
 
+from .ledger import Ledger
+
 GO_REPOS = ("huhuhulululu/Workro",)
 PHASE_ORDER = ("handoff", "split", "drive", "ship")
 PINNED_VERIFY = ("PYTHONPATH=src python3 -B -m unittest tests.test_boundary", "python3 scripts/leak_scan.py")
@@ -100,39 +102,100 @@ def _wave_batch_id(journal: dict) -> str:
     return journal["run"] if wave == 1 else f"{journal['run']}-w{wave}"
 
 
+def _wave_state_dir(run_dir: Path, wave: int, retry: str) -> str:
+    directory = run_dir / f"engine-w{wave}"
+    try:
+        if directory.is_symlink():
+            raise PhaseRefused("entry_state_unavailable", retry)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+    except OSError as exc:
+        raise PhaseRefused("entry_state_unavailable", retry) from exc
+    return str(directory)
+
+
+def _wave_started(journal: dict) -> bool:
+    # A refused plan can leave a child directory and handover before any
+    # dispatch. Once a worker might be active, resume with its original ledger.
+    prefix = _wave_batch_id(journal) + "-"
+    return any(event.get("node", "").startswith(prefix)
+               and event.get("type") in ("claim", "submit", "unknown_submitted", "dispatch_unknown", "pr_opened")
+               for event in Ledger(journal["state_dir"]).read_events())
+
+
+def _prepare_wave_engine(run_dir: Path, journal: dict, *, deps, phase: str) -> dict:
+    updates = {}
+    prepare = getattr(deps, "prepare_engine", None)
+    if callable(prepare):
+        commit, prepared = prepare(run_dir, deepcopy(journal), phase=phase)
+        if commit:
+            updates.update(engine_commit=commit, engine_prepared=bool(prepared))
+
+    # Old journals could reach drive before switching away from the shared
+    # ledger. Read its batch pin first and keep any started children there.
+    if (phase == "drive" and journal["wave"] > 1 and Path(journal["state_dir"]) == run_dir / "engine"
+            and not _wave_started(journal)):
+        updates["state_dir"] = _wave_state_dir(run_dir, journal["wave"], deps.manual_command("resume", journal))
+
+    if any(journal[key] != value for key, value in updates.items()):
+        journal.update(updates)
+        _write_json(run_dir / "journal.json", journal)
+    return updates
+
+
 def _split(run_dir: Path, journal: dict, *, deps) -> dict:
-    base = journal["base_sha"]
-    if not base:
-        pin = run_dir / "entry-base.json"
-        if not pin.exists():
-            _write_json(pin, deps.base_sha(journal["repo"]))
-        base = json.loads(pin.read_text())
-    specs = deps.split(run_dir / journal["goal_file"], journal["repo"], journal["checkout"], base,
-                       Path(journal["plan_dir"]), journal["risk"])
-    ready, deferred = [], []
-    for spec in specs:
-        if _spec_deps(spec):
-            deferred.append(spec["id"])
-        else:
-            ready.append(spec)
-    if not ready and deferred:
-        raise PhaseRefused("deferred_unstartable")
-    paths = _write_wave_specs(run_dir, ready, journal["risk"])
-    return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
-                updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred))
+    engine_updates = _prepare_wave_engine(run_dir, journal, deps=deps, phase="split")
+    try:
+        base = journal["base_sha"]
+        if not base:
+            pin = run_dir / "entry-base.json"
+            if not pin.exists():
+                _write_json(pin, deps.base_sha(journal["repo"]))
+            base = json.loads(pin.read_text())
+        specs = deps.split(run_dir / journal["goal_file"], journal["repo"], journal["checkout"], base,
+                           Path(journal["plan_dir"]), journal["risk"])
+        ready, deferred = [], []
+        for spec in specs:
+            if _spec_deps(spec):
+                deferred.append(spec["id"])
+            else:
+                ready.append(spec)
+        if not ready and deferred:
+            raise PhaseRefused("deferred_unstartable")
+        paths = _write_wave_specs(run_dir, ready, journal["risk"])
+        return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
+                    updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred, **engine_updates))
+    except PhaseRefused as exc:
+        return dict(phase="split", status="refused", reason=exc.reason, next_command=exc.next_command,
+                    updates=dict(engine_updates))
+    except Exception as exc:
+        return dict(_refused("split", type(exc).__name__), updates=dict(engine_updates))
 
 
 def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
+    engine_updates = _prepare_wave_engine(run_dir, journal, deps=deps, phase="drive")
     wave_specs = list(journal["wave_specs"] if journal.get("wave_specs") is not None else journal["specs"])
-    children = deps.drive(_wave_batch_id(journal), wave_specs, journal)
+    try:
+        children = deps.drive(_wave_batch_id(journal), wave_specs, journal)
+    except PhaseRefused as exc:
+        return dict(phase="drive", status="refused", reason=exc.reason, next_command=exc.next_command,
+                    updates=dict(engine_updates))
+    except Exception as exc:
+        return dict(_refused("drive", type(exc).__name__), updates=dict(engine_updates))
     if isinstance(children, dict):
+        if engine_updates and isinstance(children.get("updates"), dict):
+            children = dict(children, updates={**engine_updates, **children["updates"]})
         return children
     if len(children) != len(wave_specs) or any(not child.get("pr") for child in children):
         return dict(phase="drive", status="refused", reason="missing_pr",
-                    next_command=deps.manual_command("resume", journal), updates={})
+                    next_command=deps.manual_command("resume", journal), updates=dict(engine_updates))
+    stamped = [
+        child if child.get("engine_state_dir") else dict(child, engine_state_dir=journal["state_dir"])
+        for child in children
+    ]
     prior = [child for child in journal["children"] if child.get("spec") not in set(wave_specs)]
     return dict(phase="drive", status="waiting", reason="awaiting_ship", next_command=deps.manual_command("resume", journal),
-                updates=dict(children=[*prior, *children], phase="ship"))
+                updates=dict(children=[*prior, *stamped], phase="ship", **engine_updates))
 
 
 def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
@@ -167,8 +230,14 @@ def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
         wave_specs = _write_wave_specs(run_dir, ready, journal["risk"], journal["specs"], strip_deps=True)
     except (OSError, ValueError) as exc:
         raise PhaseRefused("plan_dir_incomplete", retry) from exc
-    return dict(base_sha=new_base, wave=journal.get("wave", 1) + 1, wave_specs=wave_specs,
-                specs=[*journal["specs"], *wave_specs], deferred=remaining, phase="drive", status="running",
+    next_wave = journal.get("wave", 1) + 1
+    resolve_commit = getattr(deps, "engine_commit", None)
+    next_commit = resolve_commit(deepcopy(journal)) if callable(resolve_commit) else ""
+    next_state_dir = _wave_state_dir(run_dir, next_wave, retry)
+    return dict(base_sha=new_base, wave=next_wave, wave_specs=wave_specs,
+                specs=[*journal["specs"], *wave_specs], deferred=remaining,
+                state_dir=next_state_dir, engine_commit=next_commit, engine_prepared=False,
+                phase="drive", status="running",
                 reason="queued_after_merge" if remaining else "", next_command="")
 
 
@@ -185,6 +254,11 @@ def _run(run_dir, journal, deps):
         return {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
     journal.setdefault("wave", 1)
     journal.setdefault("wave_specs", list(journal.get("specs", [])))
+    journal.setdefault("engine_commit", "")
+    journal.setdefault("engine_prepared", False)
+    # Resolve legacy children against the journal that still names their ledger.
+    for child in journal["children"]:
+        child.setdefault("engine_state_dir", journal["state_dir"])
     checkpoint = getattr(deps, "checkpoint", None)
     while True:
         name = journal["phase"]
@@ -261,7 +335,8 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal.chmod(0o600)
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
                        phase="handoff", status="running", reason="", next_command="", state_dir=str(run_dir / "engine"),
-                       plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[], deferred=[], children=[], merges={}, hosts=[])
+                       plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[], deferred=[], children=[], merges={}, hosts=[],
+                       engine_commit="", engine_prepared=False)
         _write_json(run_dir / "journal.json", journal)
         return _run(run_dir, journal, deps)
 
