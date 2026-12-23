@@ -1,11 +1,12 @@
 """Ship reviewed child PRs in journal order, then deploy the last merge."""
 
 import json
+import os
 import time
 from pathlib import Path
 
-from . import entry, entry_bot_repo
-from .accept_core import _normalize_git_sha
+from . import entry, entry_bot_repo, ship
+from .accept_core import _canonical_sha256, _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
 from .ledger import Ledger
@@ -13,6 +14,7 @@ from .plan_check import _spec_allowed_files
 
 SIGNATURE_WAIT_SECONDS = 12 * 60 * 60
 SIGNATURE_POLL_SECONDS = 60.0
+MERGED_READ_FAILURES = 5  # Failed reads in a row after ship has confirmed the merge.
 # A failed read is a missing observation. The wait reports it when the limit is reached.
 _READ_FAILED = {"changed_files_incomplete", "api_failed", "signature_request_unverified"}
 _SIGNATURE_PENDING = _READ_FAILED | {"awaiting_signature", "statuses_unverified", "comments_unverified",
@@ -80,6 +82,21 @@ def _verdicts(state_dir, repo, child):
                 and (event.get("repo"), event.get("commit"), event.get("sha")) == binding):
             approvals[node] = receipt["report_path"]
     return list(dict.fromkeys(approvals[node] for node in sorted(approvals)))
+
+
+def _ship_record_exists(repo, child):
+    # The parser gives the default state folder and Journal the file name. The placeholders are not used.
+    args = ship.parse_args(["--repo", repo, "--pr", str(child["pr"]), "--head", child["head"], "--risk", "normal",
+                            "--engine-state-dir", ".", "--verdict", ".", "--allowed-file", "."])
+    # Journal reads a record that it finds, so it gets a folder that cannot hold one.
+    name = ship.Journal(Path(os.devnull), args, None).path.name
+    try:
+        os.lstat(Path(args.state_dir) / _canonical_sha256(repo.lower()) / name)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass  # Unknown is not absent: ship decides.
+    return True
 
 
 def _deploy(run_dir, repo, commit, deps, hosts):
@@ -176,6 +193,57 @@ def run(
         pause(min(max(0.0, float(interval)), remaining))
         return now() < deadline
 
+    def ship_args(child):
+        """Return the arguments of ship and no reason, or no arguments and the reason."""
+        risk, child_state_dir = child["risk"], child.get("engine_state_dir") or state_dir
+        try:
+            spec = json.loads(Path(child["spec"]).read_text(encoding="utf-8"))
+            allowed = _spec_allowed_files(spec, child["spec"]) if isinstance(spec, dict) else []
+            if not allowed:
+                raise ValueError
+        except (OSError, ValueError, RecursionError):
+            return None, "invalid_spec"
+        try:
+            paths = _verdicts(child_state_dir, repo, child)
+        except (OSError, ValueError):
+            return None, "invalid_engine_ledger"
+        if len(paths) < (len(HIGH_RISK_REVIEW_ROLES) if risk == "high" else 1):
+            return None, "missing_verdict_file"
+        argv = ["--repo", repo, "--pr", str(child["pr"]), "--head", child["head"], "--base-sha", child["base_sha"],
+                "--risk", risk, "--engine-state-dir", child_state_dir]
+        for name in allowed:
+            argv.extend(["--allowed-file", name])
+        for path in paths:
+            argv.extend(["--verdict", path])
+        return argv, None
+
+    def confirm(argv):
+        """Let ship check parent and tree of a merge that was read. Return the reason if it does not confirm."""
+        nonlocal deadline
+        while True:
+            rc, output = deps.ship(argv)
+            if not rc:
+                return None
+            lines = output.rstrip().splitlines()
+            reason = f"ship_refused: {lines[-1]}" if lines else "ship_refused"
+            if not lines or lines[-1] != SHIP_BUSY:
+                return reason
+            if deadline is None:
+                deadline = started + max(0.0, float(limit))
+            if not wait():
+                return reason
+
+    def read_after_ship(child, shipped):
+        failures = 0
+        while True:
+            try:
+                return entry_bot_repo.pull_child(repo, child, deps)
+            except entry.PhaseRefused as exc:
+                failures += 1
+                if not shipped or exc.reason != "pr_unverified" or failures >= MERGED_READ_FAILURES:
+                    raise
+            pause(max(0.0, float(interval)))  # The count bounds this, not the deadline: the merge is done.
+
     commit = None
     deadline = None
     waited = False  # Whether the current pull request has waited in this phase.
@@ -187,8 +255,7 @@ def run(
     index = 0
     while index < len(children):  # A busy merge lock or a moved main repeats the same child from here.
         child = children[index]
-        pr, head, risk = child["pr"], child["head"], child["risk"]
-        child_state_dir = child.get("engine_state_dir") or state_dir
+        pr, head = child["pr"], child["head"]
         fields.update(pr=pr, head=head, merge_commit=None)
         try:
             started = now()
@@ -216,26 +283,11 @@ def run(
             return finish("refused", exc.reason, exc.next_command)
         if signature not in ("signed", "merged"):
             return finish("refused", signature)
+        unconfirmed = False
         if signature == "signed":
-            try:
-                spec = json.loads(Path(child["spec"]).read_text(encoding="utf-8"))
-                allowed = _spec_allowed_files(spec, child["spec"]) if isinstance(spec, dict) else []
-                if not allowed:
-                    raise ValueError
-            except (OSError, ValueError, RecursionError):
-                return finish("refused", "invalid_spec")
-            try:
-                paths = _verdicts(child_state_dir, repo, child)
-            except (OSError, ValueError):
-                return finish("refused", "invalid_engine_ledger")
-            if len(paths) < (len(HIGH_RISK_REVIEW_ROLES) if risk == "high" else 1):
-                return finish("refused", "missing_verdict_file")
-            argv = ["--repo", repo, "--pr", str(pr), "--head", head, "--base-sha", child["base_sha"],
-                    "--risk", risk, "--engine-state-dir", child_state_dir]
-            for name in allowed:
-                argv.extend(["--allowed-file", name])
-            for path in paths:
-                argv.extend(["--verdict", path])
+            argv, refusal = ship_args(child)
+            if refusal:
+                return finish("refused", refusal)
             # Refreshing the wave and its evidence can exhaust the remaining wait.
             if waited and now() >= deadline:
                 return finish_wait()
@@ -244,7 +296,7 @@ def run(
             # Keep the existing busy and refusal formatting. Match main_moved on the raw final line.
             retry = bool(rc and lines and (lines[-1] == SHIP_BUSY or output.splitlines()[-1] == _MAIN_MOVED))
             try:
-                info = entry_bot_repo.pull_child(repo, child, deps)
+                info = read_after_ship(child, not rc)
             except entry.PhaseRefused as exc:
                 if not (retry and exc.reason == "pr_unverified"):
                     return finish("refused", exc.reason, exc.next_command)
@@ -262,10 +314,22 @@ def run(
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
                 return finish("refused", "missing_merge")
+            unconfirmed = bool(rc)
         commit = _normalize_git_sha(info.get("merge_commit_sha"))
         if not commit:
             return finish("refused", "missing_merge")
-        merges[str(pr)] = fields["merge_commit"] = commit
+        fields["merge_commit"] = commit
+        if signature == "merged" and merges.get(str(pr)) != commit and _ship_record_exists(repo, child):
+            argv, refusal = ship_args(child)
+            if refusal:
+                return finish("refused", refusal)
+            unconfirmed = True
+        # A busy retry shares the phase deadline with any PR and evidence reads.
+        if unconfirmed and waited and now() >= deadline:
+            return finish_wait()
+        if unconfirmed and (refusal := confirm(argv)):
+            return finish("refused", refusal)
+        merges[str(pr)] = commit
         index += 1
         waited = False
         wait_status, wait_reason = "waiting", "awaiting_signature"
