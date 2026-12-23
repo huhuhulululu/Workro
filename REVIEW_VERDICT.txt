@@ -1,0 +1,18 @@
+VERDICT: REJECT
+NONCE: 9f85eb5932d881a3f6e8f8f6
+SHA: f5f89040a63cbeda91e911327998f79322079c8b
+
+BLOCK 1 - src/workro/doctor.py:167 (_rating_efforts): efforts that the router does choose are dropped by a source check that the router does not make.
+Invariant (goal, part one, item 2): "Only an effort counts that the rating itself names, or that the router would choose from this rating for a task."
+The router calls is_allowed_rating_source with source_effort, which for a risk map is always effort["normal"] (route.py _resolve_rating_effort returns effort[mapped], effort["normal"]). The diff discards that second value and passes the effort resolved for each risk. For a catalog-sourced map only the effort named in the source can pass, so a missing row for the small or high risk is never reported. That is the form every rating in the shipped template uses. The commit message says it follows is_allowed_rating_source as the router does, and that medium/xhigh are only risk tiers; both are wrong, since the router selects them.
+Reproducer (run): implement rating, model gemini-4-neon (table rows: high, xhigh), source catalog/model-info.json#gemini-4-neon/high, effort {"small":"medium","normal":"high","high":"xhigh"}; node of risk small, 2 owned source files, est_lines 10, one live local lane with a healthy account. route() answers no_legal_candidate, excluded below_min_tier. With "small":"high" and nothing else changed it routes. _check_rating_efforts_in_model_table returns [] for the failing rating. composer-2.5 behaves the same. In a direct check with composer-2.5, the same map with source "owner line" gives two warnings, so the result depends on a field that does not affect this closure.
+tests/test_doctor.py test_catalog_sourced_object_effort_skips_unsourced_risk_values fixes the wrong behaviour in place.
+
+Tension in the goal, needs a decision by its owner: with the source check done as in the router, the shipped config/routing.json itself gives findings (medium or xhigh without a row), while item 3 asks for none from the template, and the template is not an allowed file. The rework should not settle this by silencing every catalog-sourced map in operator configurations. Either the owner allows the template to be corrected or to warn, or the exemption is limited to ratings identical to the shipped ones and is stated openly.
+
+NOTE - src/workro/doctor.py:203: two ratings with the same task type, model and effort but different agents give two identical findings; the text does not tell them apart.
+NOTE - tests/test_doctor.py: no new test runs the two checks on the shipped template. A manual run gave no finding.
+NOTE - size is 307 added lines against about 160 in the goal.
+
+Checked: the task text matches part one of the goal; no departure found. The lane key check works as asked: warn, names the key, ok unchanged. String efforts and maps whose normal effort has no row now warn. The table lookup is the router's own. Only the two allowed files changed.
+Ran: PYTHONPATH=src python3 -B -m unittest tests.test_doctor: 32 tests, OK. Full suite not run.
