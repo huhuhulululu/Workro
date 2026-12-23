@@ -113,7 +113,10 @@ class UnreadableRowTests(unittest.TestCase):
                       [row["reason"] for row in result["excluded"] if row["cand"].endswith("/acct-p1")], result)
 
     def test_unreadable_row_elsewhere_does_not_refuse_paid(self):
+        missing_paid = _other()
+        del missing_paid["paid"]
         for label, bad in (
+            ("other_group_missing_paid_flag", missing_paid),
             ("other_group_bad_window", _other(windows={"7d": -1})),
             ("other_group_no_window", _other(windows={})),
             ("other_group_bad_state", _other(state="later")),
@@ -140,6 +143,23 @@ class UnreadableRowTests(unittest.TestCase):
                 # Also when the unreadable row is not a registered member.
                 self._assert_refused(_route(self.BASE() + [_sub("acct-s3", **bad)])[0])
 
+    def test_unreadable_subscription_cannot_be_selected(self):
+        rows = self.BASE()
+        rows[1] = _sub("acct-s2", state="enough", windows={"5h": 50, "7d": 50, "balance": -1})
+        result, names = _route(rows)
+        self.assertEqual(names, ["acct-s1"])
+        self._assert_refused(result)
+        rows[0] = _sub("acct-s1", state="enough", windows={"5h": 40, "7d": 40})
+        self.assertEqual(_route(rows)[0]["account"], "acct-s1")
+
+    def test_incomplete_paid_registration_does_not_bypass_subscription_validation(self):
+        rows = [_sub("acct-s1", state="enough"), _sub("acct-s2", state="enough", windows={"5h": 90, "7d": 90, "balance": -1})]
+        config, snapshot = build_env([make_rating("rate-a", agent="codex", family="openai", group="openai")],
+                                     [make_lane("sub-lane", agent="codex")], rows, readings_map=READINGS_MAP)
+        del config["routing"]["group_members"]
+        result = route(make_node(), config, snapshot, NOW)
+        self.assertEqual(result["account"], "acct-s1", result)
+
     def test_row_without_a_readable_group_refuses_paid(self):
         for group in ("", " openai", "unknown"):
             with self.subTest(group=group):
@@ -147,8 +167,11 @@ class UnreadableRowTests(unittest.TestCase):
         for bad in (_other(group=None), {k: v for k, v in _other().items() if k != "group"}, None):
             with self.subTest(bad=bad):
                 result, names = _route(self.BASE() + [bad])
-                self.assertIsNone(result.get("placement"), result)
+                self._assert_refused(result)
                 self.assertEqual(names, ["acct-s1", "acct-s2"])
+                rows = self.BASE() + [bad]
+                rows[0] = _sub("acct-s1", state="enough")
+                self.assertEqual(_route(rows)[0]["account"], "acct-s1")
 
     def test_unreadable_paid_flag_counts_as_a_subscription(self):
         result, names = _route(self.BASE() + [_sub("acct-s3", paid=None)])

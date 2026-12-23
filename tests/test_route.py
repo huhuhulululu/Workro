@@ -428,23 +428,23 @@ class RouteBoundaryTest(unittest.TestCase):
             may_choose_paid(account, parsed + (unknown_acct,), members, paid_register, windows_spec, routing["groups"])
         )
 
-    def test_snapshot_non_dict_group_paid_values_block_without_exception(self):
+    def test_snapshot_invalid_group_or_paid_field_skips_only_that_row(self):
         for field, value in (("group", []), ("group", {}), ("paid", []), ("paid", {})):
             with self.subTest(field=field, value=value):
                 from tests.test_replay import fixture
                 x = fixture("R1")
                 x["snapshot"]["accounts"][0][field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["account"], "acct-a5", result)
 
     def test_snapshot_non_dict_row_and_account_length_cap(self):
         from tests.test_replay import fixture
         x = fixture("R1")
         x["snapshot"]["accounts"].append(None)
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
         x = fixture("R1")
         x["snapshot"]["accounts"][0]["account"] = "a" * 65
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["reason"], "readings_invalid")
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
 
     def test_account_rows_reject_non_strict_lane_and_account_tokens(self):
         for field, value in (("lane", None), ("lane", 1), ("lane", ""),
@@ -457,7 +457,7 @@ class RouteBoundaryTest(unittest.TestCase):
                 x = fixture("R1")
                 x["snapshot"]["accounts"][0][field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["account"], "acct-a5", result)
 
 
     def test_single_candidate_and_fallback(self):
@@ -868,10 +868,6 @@ class RouteBoundaryTest(unittest.TestCase):
             chosen = route(sample["node"], sample["config"], sample["snapshot"], sample["now"])
             if expect_paid:
                 self.assertEqual(chosen["account"], "acct-paid", f"case failed: {label}")
-            elif label == "one subscription unknown with group field removed":
-                # The row is not a reading, so route stops before the paid predicate.
-                self.assertNotEqual(chosen.get("account"), "acct-paid", f"case failed: {label}")
-                self.assertEqual(chosen.get("reason"), "readings_invalid", f"case failed: {label}")
             else:
                 self._assert_paid_account_refused(sample, f"case failed: {label}")
 
@@ -1877,6 +1873,7 @@ class RouteDirectLaneTest(unittest.TestCase):
         other = dict(base, group="Claude and GPT models", family="anthropic",
                      state="exhausted", windows={"5h": 0, "7d": 0})
         x["config"]["routing"]["ratings"][0]["group"] = "Gemini Models"
+        x["config"]["routing"]["groups"].update({"Gemini Models": ["google"], "Claude and GPT models": ["anthropic"]})
         x["snapshot"]["accounts"] = [base, other]
         result = route(x["node"], x["config"], x["snapshot"], x["now"])
         self.assertEqual(result["account"], "acct-synthetic-agy")
@@ -1980,11 +1977,12 @@ class RouteDirectLaneTest(unittest.TestCase):
                 self.assertTrue(any(e["cand"].endswith("/acct-a5") and e["reason"] == "invalid_account"
                                     for e in result["excluded"]), result)
 
-    def test_agy_contradictory_group_and_identity_variants_are_invalid(self):
-        variants = [dict(group=group) for group in (None, "", "unknown", " google ", "Google", "Gemini Models")]
-        variants += [dict(lane=" agy "), dict(lane="gemini"), dict(account=" acct-synthetic-agy "),
-                     dict(account="ACCT-SYNTHETIC-AGY")]
-        for variant in variants:
+    def test_agy_conflicts_refuse_account_and_unidentifiable_rows_are_skipped(self):
+        conflicts = [dict(group=group) for group in ("", "unknown", " google ", "Google", "Gemini Models")]
+        conflicts.append(dict(lane="gemini"))
+        unreadable = [dict(group=None), dict(lane=" agy "), dict(account=" acct-synthetic-agy "),
+                      dict(account="ACCT-SYNTHETIC-AGY")]
+        for variant in conflicts + unreadable:
             with self.subTest(variant=variant):
                 x = self._fixture()
                 row = dict(x["snapshot"]["accounts"][0], state="exhausted")
@@ -1992,7 +1990,12 @@ class RouteDirectLaneTest(unittest.TestCase):
                 if variant == {"group": None}:
                     row.pop("group")
                 x["snapshot"]["accounts"].append(row)
-                result = route(x["node"], x["config"], x["snapshot"], x["now"]); self.assertTrue(result["reason"] in ("readings_invalid", "no_legal_candidate")); self.assertTrue(any(e["reason"] == "invalid_account" for e in result.get("excluded", [])) or result["reason"] == "readings_invalid")
+                result = route(x["node"], x["config"], x["snapshot"], x["now"])
+                if variant in conflicts:
+                    self.assertEqual(result["reason"], "no_legal_candidate", result)
+                    self.assertIn("invalid_account", [e["reason"] for e in result["excluded"]])
+                else:
+                    self.assertEqual(result["account"], x["snapshot"]["accounts"][0]["account"], result)
 
     def test_direct_lane_rejects_unknown_account_from_summary(self):
         x = self._summary([
@@ -4557,7 +4560,7 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_ok["excluded"])
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
+            tmp = Path(os.path.realpath(tmpdir))
             missing = tmp / "missing.json"
             bad_json = tmp / "corrupt.json"
             bad_json.write_text("{not valid json", encoding="utf-8")
