@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
@@ -38,6 +39,11 @@ _SCOPE_REFUSAL_REMEDIATION = (
     "write the word without backticks when the task does not change that symbol, "
     "or add the files to allowed_files"
 )
+
+# Tries of the scope check when a local git command fails. The pause is split_worker.DEFAULT_POLL_S.
+_SCOPE_TRIES, _SCOPE_PAUSE_S = 3, 2.0
+_GIT_FAILED = -1
+_sleep = time.sleep
 
 ORDER_TASK_ID = "order"
 PLAN_MARKER = ".plan-complete.json"
@@ -222,18 +228,27 @@ def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
 
 
 def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> None:
-    findings: List[str] = []
-    has_outside = False
-    for task in plan["tasks"]:
-        refusal = scopecheck.check_intake_scope(task["task_prompt"], task["allowed_files"], repo, base_sha=base_sha)
-        if refusal is not None:
-            findings.append(f"{task['id']}: {refusal[0]}")
-            if refusal[1] == scopecheck.EXIT_OUTSIDE:
-                has_outside = True
-    if findings:
-        if has_outside:
-            findings.append(_SCOPE_REFUSAL_REMEDIATION)
-        raise SplitRefused("scope", "\n".join(findings))
+    """Refuse with ``scope`` on a clear finding, or ``scope_unverified`` when git kept failing."""
+    for tries_left in reversed(range(_SCOPE_TRIES)):
+        findings: List[str] = []
+        unverified: List[str] = []
+        has_outside = False
+        for task in plan["tasks"]:
+            refusal = scopecheck.check_intake_scope(task["task_prompt"], task["allowed_files"], repo,
+                                                    base_sha=base_sha, git_failed_code=_GIT_FAILED)
+            if refusal is not None:
+                (unverified if refusal[1] == _GIT_FAILED else findings).append(f"{task['id']}: {refusal[0]}")
+                if refusal[1] == scopecheck.EXIT_OUTSIDE:
+                    has_outside = True
+        if findings:
+            if has_outside:
+                findings.append(_SCOPE_REFUSAL_REMEDIATION)
+            raise SplitRefused("scope", "\n".join(findings))
+        if not unverified:
+            return
+        if tries_left:
+            _sleep(_SCOPE_PAUSE_S)
+    raise SplitRefused("scope_unverified", "\n".join(unverified))
 
 
 def _require_empty_out_dir(out_dir: Path) -> None:
@@ -387,7 +402,8 @@ def publish_order(
     """Check a ``parse_order`` plan like a model plan and publish it, with the marker last.
 
     Return None, with nothing written, when a check fails. A policy that cannot be derived
-    raises SplitRefused, as it does before a model is asked."""
+    raises SplitRefused, as it does before a model is asked. So does a scope check without
+    an answer: a resume can check the same order again."""
     repo_path, out = os.path.realpath(os.fspath(repo)), Path(out_dir)
     data_level, _ = _derive_split_data_level(repo_id)
     try:
@@ -395,6 +411,8 @@ def publish_order(
         _check_plan(plan, repo_path)
         _check_scope(plan, repo_path, base_sha)
     except SplitRefused as exc:
+        if exc.kind == "scope_unverified":
+            raise
         print(f"order not passed through ({exc.kind}): {exc.message}; asking the model", file=sys.stderr)
         return None
     try:

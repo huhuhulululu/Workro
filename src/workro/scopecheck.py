@@ -23,6 +23,10 @@ _GIT_ENV_STRIP = frozenset({
 })
 
 
+class GitCommandFailed(ValueError):
+    """A local git command failed, so the check has no answer about the task."""
+
+
 def _strip_fenced_blocks(text: str) -> str:
     out: List[str] = []
     fence = 0
@@ -90,19 +94,24 @@ def _git_root_env(real_repo: str, git_cmd: str = "git") -> Dict[str, str]:
     try:
         top = subprocess.run([git_cmd, "-C", real_repo, "rev-parse", "--show-toplevel"], env=env, capture_output=True, check=False)
     except OSError as exc:
-        raise ValueError(f"git rev-parse failed for {real_repo}: {exc}") from exc
+        raise GitCommandFailed(f"git rev-parse failed for {real_repo}: {exc}") from exc
+    # A root without a .git entry can never pass. With one, a non-zero exit is a failed command.
+    if top.returncode != 0 and os.path.lexists(os.path.join(real_repo, ".git")):
+        raise GitCommandFailed(f"git rev-parse failed for: {real_repo}")
     if top.returncode != 0 or os.path.realpath(os.fsdecode(top.stdout).strip()) != real_repo:
         raise ValueError(f"repo path must be git repository root: {real_repo}")
     return env
 
 
-def _git(real_repo: str, git_cmd: str, env: Dict[str, str], args: List[str], what: str, stdin: Optional[bytes] = None) -> bytes:
+def _git(real_repo: str, git_cmd: str, env: Dict[str, str], args: List[str], what: str, stdin: Optional[bytes] = None, *, no_rc: Optional[int] = None) -> bytes:
+    """Return stdout. ``no_rc`` is the exit status with which git clearly answers no."""
     try:
         proc = subprocess.run([git_cmd, "-C", real_repo, *args], env=env, input=stdin, capture_output=True, check=False)
     except OSError as exc:
-        raise ValueError(f"{what} failed for {real_repo}: {exc}") from exc
+        raise GitCommandFailed(f"{what} failed for {real_repo}: {exc}") from exc
     if proc.returncode != 0:
-        raise ValueError(f"{what} failed for: {real_repo}")
+        error = ValueError if proc.returncode == no_rc else GitCommandFailed
+        raise error(f"{what} failed for: {real_repo}")
     return proc.stdout
 
 
@@ -116,7 +125,7 @@ def _resolve_base_commit(real_repo: str, base_sha: Any, git_cmd: str, env: Dict[
     """Fail closed unless base_sha names a commit; never let it be parsed as an option."""
     if not isinstance(base_sha, str) or not base_sha.strip() or base_sha.startswith("-") or any(c.isspace() or ord(c) < 32 for c in base_sha):
         raise ValueError(f"invalid base_sha: {base_sha!r}")
-    out = _git(real_repo, git_cmd, env, ["rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"], f"base_sha {base_sha!r} is not a commit: git rev-parse")
+    out = _git(real_repo, git_cmd, env, ["rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"], f"base_sha {base_sha!r} is not a commit: git rev-parse", no_rc=1)
     commit = os.fsdecode(out).strip()
     if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
         raise ValueError(f"invalid base_sha: {base_sha!r}")
@@ -133,7 +142,7 @@ def _commit_regular_blobs(real_repo: str, commit: str, git_cmd: str, env: Dict[s
         meta, sep, path = entry.partition(b"\t")
         fields = meta.split(b" ")
         if not sep or len(fields) != 3:
-            raise ValueError(f"unexpected git ls-tree output for: {real_repo}")
+            raise GitCommandFailed(f"unexpected git ls-tree output for: {real_repo}")
         if fields[0] in (b"100644", b"100755") and fields[1] == b"blob":
             blobs[posixpath.normpath(os.fsdecode(path))] = fields[2].decode("ascii")
     return blobs
@@ -149,11 +158,11 @@ def _read_commit_blobs(real_repo: str, entries: List[Tuple[str, str, bool]], git
         nl = out.find(b"\n", pos)
         header = out[pos:nl].split(b" ") if nl >= 0 else []
         if len(header) != 3 or header[0] != oid.encode("ascii") or header[1] != b"blob" or not header[2].isdigit():
-            raise ValueError(f"unexpected git cat-file output for: {real_repo}")
+            raise GitCommandFailed(f"unexpected git cat-file output for: {real_repo}")
         size = int(header[2])
         data, pos = out[nl + 1:nl + 1 + size], nl + 2 + size
         if len(data) != size:
-            raise ValueError(f"truncated git cat-file output for: {real_repo}")
+            raise GitCommandFailed(f"truncated git cat-file output for: {real_repo}")
         yield rel, under_tests, data
 
 
@@ -307,15 +316,17 @@ def check_intake_scope(
     *,
     git_cmd: str = "git",
     base_sha: Optional[str] = None,
+    git_failed_code: int = 1,
 ) -> Optional[Tuple[str, int]]:
     """Return (message, exit_code) when intake should refuse a task, or None if in scope.
 
+    ``git_failed_code`` lets a caller tell a failed git command from an input that can never pass.
     Unlisted companion tests never refuse; they are printed to stderr as an advisory.
     """
     try:
         result = check_scope(task_text, allowed_files, repo_root, git_cmd=git_cmd, base_sha=base_sha)
     except ValueError as exc:
-        return f"scope check failed: {exc}", 1
+        return f"scope check failed: {exc}", git_failed_code if isinstance(exc, GitCommandFailed) else 1
     not_parseable = [
         f"  not-parseable-test: {path}"
         for path in sorted(result.get("not_parseable_tests", []))

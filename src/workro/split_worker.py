@@ -10,17 +10,92 @@ import time
 from pathlib import Path
 import re
 import subprocess
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from workro import accept_fs, accept_policy, exec_local, host_reservations, orca_probe
+from workro import accept_fs, accept_policy, exec_local, exec_local_model, exec_local_support, host_reservations, orca_probe
 from workro.intake_split import ReplySource, SplitRefused, _derive_split_data_level, parse_plan_reply
 from workro.policy import resolve_config_dir
 from workro.slot_hold import DRIVER_SLOT_ENV
 
 # Seat wait keeps DEFAULT_TIMEOUT_S. The plan worker counts its own limit from when that wait starts.
 DEFAULT_TIMEOUT_S, DEFAULT_WORKER_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 900.0, 2.0, 1024 * 1024
+_START_TRIES, _RELEASE_REPEATS = 3, 5
+_LOCK_BUSY = "reservation_lock_timeout"
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
+_DISPATCH_ID_RE = re.compile(r"dispatch_?id\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
+_REQUEST_ID_RE = re.compile(r"orchestrationRequestId\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
+_EMPTY_LANE = SimpleNamespace(reject_codes=())
+_UNREADABLE_META = "Could not read Orca runtime metadata"
 _REPLY_ERRS = {"symlink": "split_reply_symlink", "too_large": "split_reply_too_large"}
+
+
+class _StartNotMade(SplitRefused):
+    """The start command never ran, or Orca refused it before a dispatch."""
+
+
+class _InboxUnread(SplitRefused):
+    """The worker stopped, but its done message was not read within the limit."""
+
+
+def _pause(poll_s: float, remaining: float) -> float:
+    return min(poll_s, remaining) if poll_s > 0 else remaining
+
+
+def _never_ran(exc: Exception, argv) -> bool:
+    """Only a failed exec names the command in ``filename``. With blocking pipes, EAGAIN is a failed fork."""
+    return isinstance(exc, BlockingIOError) or (isinstance(exc, OSError) and exc.filename == argv[0])
+
+
+def _has_request_id(obj: Any) -> bool:
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            for key, value in cur.items():
+                if key == "orchestrationRequestId" and (
+                    bool(value.strip()) if isinstance(value, str) else value not in (None, False)
+                ):
+                    return True
+                if isinstance(value, (Mapping, list)):
+                    stack.append(value)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def _orca_refused(result) -> bool:
+    """A process that ended by itself with positive proof that no dispatch was started."""
+    doc = accept_policy.parse_driver_response(result.stdout if result.stdout.strip() else result.stderr)
+    if result.returncode < 0 or doc.get("ok") is True or doc.get("result"):
+        return False
+    if _DISPATCH_ID_RE.search(result.stdout) or _DISPATCH_ID_RE.search(result.stderr):
+        return False
+    if exec_local_support._is_declared_pre_submit_refusal(
+        result, _EMPTY_LANE, has_artifact_or_dispatch=False,
+        extra_reject_codes=exec_local_model.ORCA_PRE_SUBMIT_ERROR_CODES,
+    ):
+        return True
+    if doc.get("ok") is not False or exec_local._extract_error_code(result.stdout, result.stderr)[1]:
+        return False
+    err = doc.get("error") if isinstance(doc.get("error"), Mapping) else {}
+    data = err.get("data") if isinstance(err.get("data"), Mapping) else {}
+    if data.get("requestSent") is False:
+        return True
+    if (result.returncode != 0 and err.get("code") == "runtime_unavailable"
+            and not (_has_request_id(doc) or _REQUEST_ID_RE.search(result.stdout) or _REQUEST_ID_RE.search(result.stderr))):
+        message = err.get("message")
+        return isinstance(message, str) and message.startswith(_UNREADABLE_META)
+    return False
+
+
+def _release_seat(token, fence, launch_id, cfg_dir, runner, poll_s, sleep):
+    """Free the seat. Repeat only while the host lock is busy."""
+    for repeats_left in reversed(range(_RELEASE_REPEATS + 1)):
+        ok, reason = host_reservations.release(token, fence, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+        if ok or reason != _LOCK_BUSY or not repeats_left:
+            return ok, reason
+        sleep(max(poll_s, 0.0))
 
 
 def _load_state(work_dir: Path) -> Dict[str, Any]:
@@ -49,20 +124,44 @@ def _read_reply(work_dir: Path, reply_path: Path) -> str:
 
 def _wait(did, done_file, cfg, cfg_dir, runner, command, timeout_s, poll_s, clock, sleep):
     """Return a failure code only after confirming the dispatch stopped."""
+    deadline = clock() + timeout_s
+    stopped_seen = False
+
+    def unread():
+        return _InboxUnread("split_inbox_unreadable", f"worker {did} stopped, but its done message could not be read")
+
+    def read_inbox(cmd, timeout):
+        while True:
+            out = command(cmd, timeout) or ""
+            doc = accept_policy.parse_driver_response(out)
+            result = doc.get("result")
+            if doc.get("ok") is not False and isinstance(result, dict) and isinstance(result.get("messages"), list):
+                return out
+            timeout = deadline - clock()
+            if timeout > 0:
+                sleep(_pause(poll_s, timeout))
+                timeout = deadline - clock()
+            if timeout <= 0:
+                raise unread()
+
     def show(timeout=15.0):
         return exec_local._read_orca_worker_stopped({"sample_ref": did, "placement": "local"},
             resolved_placement="local", runner=runner, config_dir=cfg_dir, timeout_s=timeout)
 
     def run_ok(cmd, env, step, next_cmd, timeout):
+        nonlocal stopped_seen
         if cmd[2] == "worker-show":
             stopped, _, result = show(timeout)
             # The collector polls through unknown status and recognizes 'stopped' for all terminal states.
             if not stopped:
                 return "{}"
+            stopped_seen = True
             return json.dumps({"result": {"state": "stopped", "runId": result.get("runId")}})
-        return command(cmd, timeout) or ""
+        return read_inbox(cmd, timeout)
 
     def fail(reason, next_cmd):
+        if stopped_seen and "timed out" in reason:
+            raise unread()
         kind = "split_worker_timeout" if "timed out" in reason else "split_worker_failed"
         raise SplitRefused(kind, reason)
 
@@ -71,6 +170,8 @@ def _wait(did, done_file, cfg, cfg_dir, runner, command, timeout_s, poll_s, cloc
             accept_policy.collect_local_review_aware(cfg.orca_cmd, did, done_file, poll_s, timeout_s,
                 exec_local._scrubbed_worker_env(), None, run_ok=run_ok, fail=fail,
                 review_time_left=lambda: None, clock=clock, sleep=sleep)
+    except _InboxUnread:
+        raise
     except SplitRefused as exc:
         if not show()[0]:
             command([cfg.orca_cmd, "orchestration", "worker-stop", "--environment", "local", "--dispatch", did])
@@ -107,8 +208,7 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
             raise SplitRefused("split_worker_release_failed", f"failed to release worker {did}")
         state["status"] = "released"
         _save_state(work_dir, state)
-    ok, reason = host_reservations.release(state["attempt_token"], state["fence"], config_dir=cfg_dir,
-                                           launch_id=state["launch_id"], runner=runner)
+    ok, reason = _release_seat(state["attempt_token"], state["fence"], state["launch_id"], cfg_dir, runner, poll_s, sleep)
     if not ok and reason != "not_found":
         raise SplitRefused(reason, f"failed to free local seat for {did}: {reason}")
     try:
@@ -152,8 +252,6 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
     token = f"split:{work_dir.name[:16]}:{attempt}"
     env = exec_local._scrubbed_worker_env()
     env.pop(DRIVER_SLOT_ENV, None)
-    clock = clock or time.monotonic
-    sleep = sleep or time.sleep
     wait_deadline = clock() + seat_timeout_s
     while True:
         reserved = started = False
@@ -177,13 +275,25 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         _save_state(work_dir, state)
                         raise
                     started = True
+                    result = refused = None
                     try:
-                        output = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=worker_timeout_s).stdout
+                        result = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=worker_timeout_s)
+                        output = result.stdout
                     except subprocess.TimeoutExpired as exc:
                         output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
                     except (OSError, exec_local.ExecLocalError) as exc:
-                        raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from exc
+                        if not _never_ran(exc, argv):
+                            raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from exc
+                        output, refused = "", f"the start command could not be executed: {exc}"
                     receipt = orca_probe.parse_receipt_line(output)
+                    if not receipt and result is not None and _orca_refused(result):
+                        refused = "Orca refused the start"
+                    if refused:
+                        # Nothing runs, so the seat goes back like after a policy change.
+                        started = False
+                        state.update(status="closed", closed_reason="split_start_failed")
+                        _save_state(work_dir, state)
+                        raise _StartNotMade("split_start_failed", f"no split worker was started in {work_dir}: {refused}")
                     if not receipt:
                         raise SplitRefused("split_start_unknown", f"split start returned no dispatch id. Inspect {work_dir}")
                     did, terminal = receipt["dispatchId"], receipt.get("terminal")
@@ -200,7 +310,7 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                                 host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
                                 break
                             except host_reservations.HostReservationError as exc:
-                                if exc.code != "reservation_lock_timeout":
+                                if exc.code != _LOCK_BUSY:
                                     _save_state(work_dir, state)
                                     raise
                     _save_state(work_dir, state)
@@ -208,16 +318,33 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
         finally:
             # A held launch guard makes release treat the reservation as live.
             if reserved and not started:
-                host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
-        if reason != "pool_cap_reached":
+                _release_seat(token, attempt, launch_id, cfg_dir, runner, poll_s, sleep)
+        if reason not in ("pool_cap_reached", _LOCK_BUSY):
             raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason}")
         remaining = wait_deadline - clock()
         if remaining <= 0:
-            raise SplitRefused("pool_cap_reached", "local seat refused: pool_cap_reached")
-        sleep(min(poll_s, remaining) if poll_s > 0 else remaining)
+            raise SplitRefused(reason, f"local seat refused: {reason}")
+        sleep(_pause(poll_s, remaining))
     if on_stage is not None:
         on_stage("dispatched", work_dir)
     return state
+
+
+def _start_bounded(work_dir, attempt, *args, seat_timeout_s, poll_s, clock, sleep, **kwargs):
+    """Try again, as a new attempt inside the same seat limit, only when nothing was started."""
+    deadline, remaining = clock() + seat_timeout_s, seat_timeout_s
+    for tries_left in reversed(range(_START_TRIES)):
+        try:
+            return _start(work_dir, attempt, *args, seat_timeout_s=remaining, poll_s=poll_s, clock=clock, sleep=sleep, **kwargs)
+        except _StartNotMade:
+            remaining = deadline - clock()
+            if not tries_left or remaining <= 0:
+                raise
+            sleep(_pause(poll_s, remaining))
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+        attempt += 1
 
 
 def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optional[os.PathLike[str] | str] = None,
@@ -253,6 +380,7 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
         if os.path.lexists(work_dir) and (work_dir.is_symlink() or not work_dir.is_dir()):
             raise SplitRefused("split_workdir_invalid", f"invalid work_dir: {work_dir}")
         cfg_dir = resolve_config_dir(config_dir)
+        now, pause = clock or time.monotonic, sleep or time.sleep
 
         def run(argv, **kwargs):
             if argv[0] == "orca":
@@ -270,10 +398,11 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                     raise SplitRefused("split_start_unknown", f"split start intent has no dispatch id. Inspect {work_dir}")
                 cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
                 if not state or state["status"] == "closed":
-                    state = _start(work_dir, state.get("attempt", 0) + 1, brief, base_sha, node, decision,
-                                   cfg, cfg_dir, run, runner, seat_limit, worker_limit, poll_s, clock, sleep, on_stage)
+                    state = _start_bounded(work_dir, state.get("attempt", 0) + 1, brief, base_sha, node, decision,
+                                           cfg, cfg_dir, run, runner, seat_timeout_s=seat_limit, worker_timeout_s=worker_limit,
+                                           poll_s=poll_s, clock=now, sleep=pause, on_stage=on_stage)
                 return _settle(work_dir, state, cfg, cfg_dir, run, timeout_s=worker_limit, poll_s=poll_s,
-                               clock=clock, sleep=sleep, on_stage=on_stage)
+                               clock=now, sleep=pause, on_stage=on_stage)
         except (exec_local.ExecLocalError, host_reservations.HostReservationError) as exc:
             raise SplitRefused(exc.code, str(exc)) from exc
         except OSError as exc:
