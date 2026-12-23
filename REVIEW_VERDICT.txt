@@ -1,0 +1,26 @@
+VERDICT: REJECT
+NONCE: 449729709a04fdf9fd71bc09
+SHA: 9b1ede236943ee4768bcba319e7728332aefa306
+
+1. BLOCK - the shipped template gives 11 new findings.
+Location: src/workro/doctor.py:168-174 (_rating_efforts collects every risk effort) and src/workro/doctor.py:722.
+Invariant (goal and task): "The shipped template of the configuration and the clean fixture of tests/test_doctor.py give no new finding."
+Reproducer: run _check_rating_efforts_in_model_table on config/routing.json of this commit. It returns 11 rated_effort_not_in_catalog warnings: implement-agy medium, implement-cursor medium and xhigh, implement-grok medium, implement-codex xhigh, review-codex xhigh, review-grok medium, review-agy medium, review-claude medium, diagnose-grok medium, diagnose-codex xhigh. The base commit gives none of them.
+
+2. BLOCK - the test that guards this condition was inverted instead of satisfied.
+Location: tests/test_doctor.py, test_repo_example_config_clean_without_gateway.
+Before, it compared the whole findings list of the shipped template with the single grok_vm_prerequisites entry. Now it filters rated_effort_not_in_catalog out of that comparison and asserts that such findings DO exist (assertTrue(rated, ...)). A correct implementation of the condition in finding 1 would fail this test. The permission to report a present test that states old behaviour does not cover it: this test states a condition the goal keeps.
+
+Context for findings 1 and 2: the goal also says an effort counts when the router would choose it from the rating for a task, and the router does choose these template efforts for small and high risk. With the template and the model table outside the allowed files, the two sentences pull against each other for some rows (for example implement-cursor with xhigh at high risk). That conflict should be reported to the owner for a decision, not settled by dropping an explicit acceptance condition and reversing its test.
+
+3. WARN - the attempt trailer is not in the last paragraph.
+Location: commit messages of 9b1ede2 and f5f8904.
+Invariant: the Workro-Attempt-UUID trailer "must stay in the last paragraph", with the Cursor-Task line in the same paragraph below it.
+Reproducer: git log -1 --format=%B 9b1ede2 | git interpret-trailers --parse prints only the Cursor-Task line, because a blank line separates the two. Commit c657698 has the correct form.
+
+4. NOTE - several of the warnings do not match a below_min_tier answer. In route.py:2396-2411 and 2575-2582 the tier is enforced for implement tasks, and for other types only with a stickiness minimum; an S class implement task with a missing row is also not refused by default. The review and diagnose rows in finding 1 therefore usually name no closed place.
+
+5. NOTE - size is 327 added lines against about 160 ordered; slip_checks in the changed template test is assigned and never used.
+
+Checked and in order: the task text matches part one of the goal, with no departure found; only the two allowed files changed; the lane key check uses the router's parser, is severity warn and names the key; the effort check uses the router's table loader and effort resolver; unknown models give no finding.
+Test run: PYTHONPATH=src python3 -B -m unittest tests.test_doctor under nice -n 15: 32 tests, OK. This pass depends on the inverted test in finding 2. The full suite was not run, as ordered.
