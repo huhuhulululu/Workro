@@ -265,7 +265,8 @@ class ShipTest(unittest.TestCase):
             merged = self.merged and pr == 7
             if merged:
                 self.calls.append("MERGED")
-            return {"number": pr, "changed_files": len(files), "base": {"ref": "main", "repo": {"full_name": REPO}},
+            return {"number": pr, "changed_files": len(files),
+                    "base": {"ref": "main", "sha": self.main, "repo": {"full_name": REPO}},
                     "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
                     "state": "closed" if merged or not self.prs[pr] else "open"}
         if endpoint.startswith("commits/") and endpoint.endswith("/statuses"):

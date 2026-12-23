@@ -89,9 +89,10 @@ class CommandFailed(Refused):
 class ReadFailed(Refused):
     """A read without a usable answer. The detail is a fixed word, never text of the answer."""
 
-    def __init__(self, reason, kind, *, again=True):
+    def __init__(self, reason, kind, *, again=True, record=None):
         super().__init__(reason, detail=kind)
         self.again = again
+        self.record = record
 
 
 def require(condition, reason):
@@ -305,7 +306,11 @@ def graphql_kind(errors):
     """Name the failure of a query. One error that is final makes the whole answer final."""
     kinds = []
     for error in errors if isinstance(errors, list) else [errors]:
-        kind, text = (str(field(error, key)).lower() for key in ("type", "message"))
+        kind, text = (value.lower() if isinstance(value, str) else ""
+                      for value in (field(error, "type"), field(error, "message")))
+        if not (kind or text):
+            kinds.append("unreadable")
+            continue
         if "rate_limit" in kind or "rate limit" in text:
             kinds.append("rate_limit")
         elif kind in ("forbidden", "insufficient_scopes", "unauthorized"):
@@ -320,40 +325,45 @@ def graphql_kind(errors):
     return next((kind for kind in kinds if kind in FINAL_KINDS), kinds[0])
 
 
-def read_command(argv, reason, *, env, data=None):
+def read_command(argv, reason, *, env, data=None, deadline=None):
     """Run one read. A failure carries its kind."""
+    timeout = 90 if deadline is None else min(90, deadline - time.monotonic())
+    if timeout <= 0:
+        raise ReadFailed(reason, "timeout")
     try:
         result = subprocess.run(argv, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                                capture_output=True, timeout=90)
-        output = result.stdout.decode("utf-8")
+                                capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ReadFailed(reason, "timeout") from None
     except OSError:
         raise ReadFailed(reason, "no_answer") from None
-    except UnicodeError:
-        raise ReadFailed(reason, "unreadable") from None
     if result.returncode != 0:
         kind = failure_kind(result.returncode, result.stderr)
         if kind not in FINAL_KINDS and not HTTP_CODE.search(result.stderr.decode("utf-8", errors="replace")):
             # gh prints the body of an answered query that holds errors, and exits with 1.
             try:
-                errors = field(json.loads(output), "errors")
+                errors = field(json.loads(result.stdout), "errors")
             except (ValueError, RecursionError):
                 errors = None
             kind = graphql_kind(errors) if errors else kind
         raise ReadFailed(reason, kind, again=kind not in FINAL_KINDS)
-    return output
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ReadFailed(reason, "timeout")
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeError:
+        raise ReadFailed(reason, "unreadable") from None
 
 
 def field(value, name):
-    """Follow a dotted name. None: absent or null. A scalar on the way is returned, as a wrong value."""
+    """Return the named field, or None when any part of its path is missing."""
     for key in name.split("."):
         if isinstance(value, list):
             value = value[int(key)] if key.isdigit() and int(key) < len(value) else None
         elif isinstance(value, dict):
             value = value.get(key)
         else:
-            break
+            return None
     return value
 
 
@@ -365,7 +375,7 @@ def is_text(expected):
     return lambda value: isinstance(value, str) and value.lower() == expected.lower()
 
 
-def check_record(record, reason, *fields):
+def check_record(record, reason, *fields, missing_reasons=None):
     """Refuse a wrong field at once. Report an empty one as a failed read when no field is wrong."""
     if not isinstance(record, dict):
         raise ReadFailed(reason, "unreadable")
@@ -377,7 +387,7 @@ def check_record(record, reason, *fields):
         else:
             require(accept(value), wrong)
     if missing:
-        raise ReadFailed(reason, f"empty_field {missing}")
+        raise ReadFailed((missing_reasons or {}).get(missing, reason), f"empty_field {missing}")
     return record
 
 
@@ -534,6 +544,8 @@ class Hosted:
 
         def read():
             nonlocal failure
+            if failure is not None and self.deadline is not None and time.monotonic() >= self.deadline:
+                raise failure
             try:
                 return probe(), None
             except ReadFailed as exc:
@@ -546,12 +558,18 @@ class Hosted:
             raise failure
         return value
 
-    def wait(self, probe, deadline, interval, reason):
+    @contextmanager
+    def until(self, deadline):
+        previous = self.deadline
         self.deadline = deadline
         try:
-            return wait_for(probe, deadline, interval, reason)
+            yield
         finally:
-            self.deadline = None
+            self.deadline = previous
+
+    def wait(self, probe, deadline, interval, reason):
+        with self.until(deadline):
+            return wait_for(probe, deadline, interval, reason)
 
     def fetch(self, full_endpoint, body=None, *, reason="api_failed"):
         args = ["gh", "api", full_endpoint, "--hostname", self.host]
@@ -559,7 +577,7 @@ class Hosted:
         if body is not None:
             args.extend(["--method", "POST", "--input", "-"])
             data = accept_core._canonical_json_bytes(body)
-        raw = read_command(args, reason, env=self.env, data=data)
+        raw = read_command(args, reason, env=self.env, data=data, deadline=self.deadline)
         try:
             return json.loads(raw, object_pairs_hook=accept_core._no_dup_object_pairs_hook,
                               parse_constant=accept_core._reject_json_constant)
@@ -610,9 +628,11 @@ class Hosted:
         if merged:
             fields.append(("merge_commit_sha", lambda value: sha(value, "merge_unverified"), "merge_unverified"))
         if files:
-            # The signature check compares this count and refuses a wrong one.
+            # The changed-files verifier binds its pages to the PR count and base SHA.
             fields.append(("changed_files", lambda value: True, unread))
-        return self.read(f"pulls/{task.pr}", lambda doc: check_record(doc, unread, *fields), reason=unread)
+            fields.append(("base.sha", lambda value: sha(value, "changed_files_incomplete"), unread))
+        return self.read(f"pulls/{task.pr}", lambda doc: check_record(
+            doc, unread, *fields, missing_reasons={"merge_commit_sha": "merge_unverified"}), reason=unread)
 
     def _emit_stderr_once(self, line):
         if line not in self._printed_notices:
@@ -641,33 +661,34 @@ class Hosted:
         try:
             merger_login = gate.validate_merger_user(self.repeat(signed_in), policy, tasks[-1].head)
         except gate.SignatureCheckError as exc:
-            raise Refused(exc.code, detail=exc.message) from None
+            raise Refused(exc.code) from None
 
         for task in tasks:
             pr = self.pull(task, queued=task != tasks[-1], files=bool(policy.high_tier_paths))
-            gaps = []
+            read_failure = None
 
             def _api_json(endpoint, _context_sha, _label):
+                nonlocal read_failure
+                if read_failure is not None:
+                    raise gate.SignatureCheckError("api_failed", read_failure.detail)
+
                 def probe():
-                    nonlocal answer
-                    answer = None
                     doc = self.fetch(endpoint, reason="api_failed")
                     if not isinstance(doc, list if "?" in endpoint else dict):
                         raise ReadFailed("api_failed", "unreadable")
-                    answer = doc
-                    if gap := signature_gap(endpoint, doc, pr):
-                        raise ReadFailed("api_failed", f"empty_field {gap}")
+                    if gap := signature_gap(endpoint, doc, pr, policy):
+                        raise ReadFailed("api_failed", f"empty_field {gap}", record=doc)
                     return doc
 
-                answer = None
                 try:
                     return self.repeat(probe)
                 except ReadFailed as exc:
-                    if answer is not None:
-                        # The verifier decides on the empty field and gives the reason.
-                        gaps.append(exc.detail)
-                        return answer
-                    raise gate.SignatureCheckError("api_failed", f"{exc} {exc.detail}") from None
+                    read_failure = exc
+                    if exc.record is not None:
+                        # Let the verifier supply its historical refusal for this field.
+                        # Even if it skips an incomplete row, the read failure is final below.
+                        return exc.record
+                    raise gate.SignatureCheckError("api_failed", exc.detail) from None
 
             try:
                 gate.verify_head_signatures(
@@ -682,9 +703,11 @@ class Hosted:
                     api_json=_api_json,
                 )
             except gate.SignatureCheckError as exc:
-                refusal = Refused(exc.code, detail=gaps[-1] if gaps else exc.message)
+                refusal = Refused(exc.code, detail=read_failure.detail if read_failure else "")
                 refusal.tier = exc.tier
                 raise refusal from None
+            if read_failure is not None:
+                raise Refused("statuses_unverified", detail=read_failure.detail)
 
     def status(self, head, state, reason):
         require(not CONTEXT.startswith("88/"), "status_write_failed")
@@ -701,7 +724,7 @@ class Hosted:
         self.dispatched_run = run_id
         return run_id
 
-    def gate_run(self, endpoint, run_id, main):
+    def gate_run(self, endpoint, run_id, main, *, inspect_rerun=False):
         reason = "run_binding_mismatch"
         fields = [(name, accept, reason) for name, accept in (
             ("id", lambda value: type(value) is int and value == run_id),
@@ -711,17 +734,29 @@ class Hosted:
             ("path", lambda value: value in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")),
             ("repository.full_name", is_text(self.repo)),
             ("head_repository.full_name", is_text(self.repo)),
-            ("run_attempt", lambda value: type(value) is int),
-            ("status", lambda value: True))]
+            ("run_attempt", lambda value: type(value) is int and (value == 1 or inspect_rerun and value > 1)))]
+        fields.append(("status", lambda value: value in ("completed", "queued", "in_progress", "waiting",
+                                                        "pending", "requested"), "gate_failed"))
 
         def probe():
             try:
                 run = self.fetch(f"repos/{self.repo}/{endpoint}", reason=reason)
             except ReadFailed as exc:
                 # A run that this call has just dispatched may not be readable yet.
-                exc.again |= exc.detail == "not_found" and run_id == self.dispatched_run
+                exc.again |= (exc.detail == "not_found" and run_id == self.dispatched_run
+                              and endpoint == f"actions/runs/{run_id}")
                 raise
-            check_record(run, reason, *fields)
+            try:
+                check_record(run, reason, *fields)
+            except ReadFailed:
+                # An incomplete binding cannot authorize rebinding a legacy journal.
+                conclusion = field(run, "conclusion")
+                if field(run, "status") == "completed" and not empty(conclusion) and conclusion != "success":
+                    raise Refused("gate_failed") from None
+                attempt = field(run, "run_attempt")
+                if inspect_rerun and not empty(attempt) and attempt > 1:
+                    raise Refused(reason) from None
+                raise
             if run["status"] == "completed":
                 check_record(run, reason, ("conclusion", lambda value: True, reason))
             return run
@@ -730,17 +765,15 @@ class Hosted:
 
     def gate_green(self, run_id, main, *, inspect_rerun=False):
         endpoint = f"actions/runs/{run_id}"
-        run = self.gate_run(endpoint, run_id, main)
+        run = self.gate_run(endpoint, run_id, main, inspect_rerun=inspect_rerun)
         if inspect_rerun and run["run_attempt"] > 1:
             # A legacy journal may lack an outcome. The original attempt can prove
             # failure and trigger a new dispatch. Only the latest attempt can pass below.
             first = self.gate_run(f"{endpoint}/attempts/1", run_id, main)
-            require(first["run_attempt"] == 1, "run_binding_mismatch")
             if first["status"] == "completed" and first["conclusion"] != "success":
                 raise GateFailed()
         require(run["run_attempt"] == 1, "run_binding_mismatch")
         if run["status"] != "completed":
-            require(run["status"] in ("queued", "in_progress", "waiting", "pending", "requested"), "gate_failed")
             return False
         if run["conclusion"] != "success":
             raise GateFailed()
@@ -754,7 +787,7 @@ class Hosted:
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(os.path.realpath(scratch))
             read_command(["gh", "run", "download", str(run_id), "-R", f"{self.host}/{self.repo}", "-n", name,
-                          "-D", str(directory)], unread, env=self.env)
+                          "-D", str(directory)], unread, env=self.env, deadline=self.deadline)
             path, found = directory / name, list(directory.iterdir())
             if not found:
                 raise ReadFailed(unread, f"empty_field {name}")
@@ -778,6 +811,7 @@ class Hosted:
         reason, path = "checks_unverified", "data.repository.pullRequest"
 
         def check(response):
+            require(field(response, f"{path}.autoMergeRequest") is None, "automatic_merge_enabled")
             check_record(response, reason,
                          (f"{path}.headRefOid", lambda value: value == task.head, "pr_head_mismatch"),
                          *((f"{path}.{key}", lambda value: value is False, "automatic_merge_enabled")
@@ -787,7 +821,6 @@ class Hosted:
             # Null means that no automatic merge is requested. An absent key says nothing.
             if "autoMergeRequest" not in pr:
                 raise ReadFailed(reason, "empty_field autoMergeRequest")
-            require(pr["autoMergeRequest"] is None, "automatic_merge_enabled")
             return pr
 
         pr = self.graphql(PR_CHECK_ID, check, owner=owner, name=name, pr=task.pr)
@@ -835,7 +868,7 @@ class Hosted:
         return commit
 
 
-def signature_gap(endpoint, doc, pr):
+def signature_gap(endpoint, doc, pr, policy):
     """Name an empty field that the signature verifier needs. It judges every value itself."""
     gap = None
     if "/statuses?" in endpoint:
@@ -843,20 +876,29 @@ def signature_gap(endpoint, doc, pr):
         if len(doc) == 100 and empty(field(doc, "0.id")):
             gap = "id"  # Compared after a further page.
         for entry in doc:
-            if not isinstance(entry, dict):
-                continue
             context = field(entry, "context")
             if empty(context):
                 gap = gap or "context"
-            elif isinstance(context, str) and context.casefold().startswith("88/") and context.casefold() not in seen:
-                seen.add(context.casefold())  # Only the newest status of a context counts.
+                continue
+            if not isinstance(context, str):
+                continue
+            key = context if policy.trusted_signers is None else context.casefold()
+            if key in seen:
+                continue
+            seen.add(key)  # Only the newest status of a context counts.
+            names = ("creator.login", "creator.type")
+            if key in ("88/review", "88/blind"):
                 if not empty(entry.get("state")) and entry["state"] != "success":
                     return None
-                gap = gap or next((name for name in ("state", "creator.login", "creator.type")
-                                   if empty(field(entry, name))), None)
+                names = ("state", *names)
+            elif policy.trusted_signers is None or not key.startswith("88/"):
+                continue
+            gap = gap or next((name for name in names if empty(field(entry, name))), None)
     elif "/files?" in endpoint:
         for entry in doc:
-            names = ("filename", "status", *(("previous_filename",) if field(entry, "status") == "renamed" else ()))
+            names = ("filename", "status")
+            if field(entry, "status") == "renamed" or isinstance(entry, dict) and "previous_filename" in entry:
+                names += ("previous_filename",)
             gap = gap or next((name for name in names if empty(field(entry, name))), None)
     else:
         for name in ("state", "merged", "changed_files", "head.sha", "base.ref", "base.sha"):
@@ -1114,6 +1156,7 @@ class Journal:
 
 def wait_for(probe, deadline, interval, reason):
     while True:
+        require(time.monotonic() < deadline, reason)
         result = probe()
         if result:
             return result
@@ -1179,9 +1222,10 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
 
 
 def check_gate(hosted, binding, run_id, deadline, interval, *, ready=False):
-    if not ready:
-        hosted.wait(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
-    hosted.check_tree(run_id, binding.tree)
+    with hosted.until(deadline):
+        if not ready:
+            wait_for(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
+        hosted.check_tree(run_id, binding.tree)
 
 
 def merge_precheck(hosted, snapshot, binding, task):
@@ -1209,7 +1253,8 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            with hosted.until(deadline):
+                require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         hosted.verify_merge(task, binding.main, binding.squash_tree)
         return "already_merged\n"
     if phase != "new":
@@ -1231,7 +1276,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            with hosted.until(deadline):
+                require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         return journal.complete(binding, run_id, decision, journal.record["durations"])
 
     merge_precheck(hosted, snapshot, binding, task)
@@ -1240,7 +1286,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     gate_ready = False
     if phase != "new":
         try:
-            gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
+            with hosted.until(deadline):
+                gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
         except GateFailed:
             # A journal written before gate outcomes were recorded can still have a known failure.
             journal.rebind(binding)

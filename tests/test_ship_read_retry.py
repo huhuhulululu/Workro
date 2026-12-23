@@ -44,6 +44,7 @@ FIELDS = [
         ("base.repo.full_name", "example/other", "pr_mismatch"), ("state", "closed", "pr_not_open"),
         ("merged", True, "pr_not_open"), ("head.sha", OTHER, "pr_head_mismatch"))),
     ("pull", "changed_files", 9, "changed_files_incomplete", "pr_unverified"),
+    ("queued", "base.sha", "short", "changed_files_incomplete", "queued_head_not_open"),
     ("recheck", "state", "closed", "changed_files_incomplete", "changed_files_incomplete"),
     ("recheck", "head.sha", OTHER, "changed_files_incomplete", "changed_files_incomplete"),
     ("files", "0.filename", "../x", "changed_files_incomplete", "changed_files_incomplete"),
@@ -64,7 +65,7 @@ FIELDS = [
         ("conclusion", "FAILURE", "required_check_failed"), ("name", "ubuntu;", "invalid_job_name"),
         ("startedAt", "never", "invalid_job_duration"), ("completedAt", "never", "invalid_job_duration"))),
     ("merged_pull", "state", "open", "merge_unverified", "pr_unverified"),
-    ("merged_pull", "merge_commit_sha", "short", "merge_unverified", "pr_unverified"),
+    ("merged_pull", "merge_commit_sha", "short", "merge_unverified", "merge_unverified"),
     ("squash", "sha", OTHER, "merge_unverified", "api_failed"),
     ("squash", "parents", [{"sha": OTHER}] * 2, "merge_parent_mismatch", "api_failed"),
     ("squash", "parents.0.sha", OTHER, "merge_parent_mismatch", "api_failed"),
@@ -307,10 +308,12 @@ class ShipReadRetry(unittest.TestCase):
             ("unreadable", text(b"")), ("unreadable", text(b"\xff")), ("unreadable", text(b"null")),
             ("unreadable", text(b"[]")))
         final = (
+            ("refused_credentials", answer(b"\xff", "HTTP 401 Bad credentials")),
             ("refused_credentials", REFUSED), ("refused_credentials", answer(stderr="gh auth login", code=4)),
             ("refused_credentials", answer(stderr="gh: Forbidden (HTTP 403)")), ("not_found", MISSING),
             ("invalid_request", answer(stderr="gh: Validation Failed (HTTP 422)")))
-        query_again = (("rate_limit", errors("limit", type="RATE_LIMITED")),
+        query_again = (("unreadable", text(b'"busy"')), ("unreadable", text(b'{"errors":[{}]}')),
+                       ("rate_limit", errors("limit", type="RATE_LIMITED")),
                        ("server_error", errors("Something went wrong while executing your query")))
         query_final = (("not_found", errors("no node", type="NOT_FOUND")), ("invalid_request", errors("Field is odd")),
                        ("refused_credentials", errors("no", type="FORBIDDEN")))
@@ -383,17 +386,84 @@ class ShipReadRetry(unittest.TestCase):
         self.assert_stopped(self.ship("download", [answer(stderr="no valid artifacts found to download")]),
                             "gate_record_missing", "not_found")
 
+    def test_incomplete_newest_status_cannot_authorize_merge(self):
+        for row in ({"state": "success"}, None):
+            self.start(full=False)
+            statuses = self.cli.gh(["api", f"repos/{REPO}/commits/{HEAD}/statuses"], None)
+            self.cli.head_statuses = {HEAD: [row, *statuses]}
+            self.assert_stopped(self.ship(), "statuses_unverified", "empty_field context", pauses=4)
+            self.assertEqual(self.sent(), (0, 0, 0))
+
+    def test_extra_status_does_not_hide_a_missing_signer_field(self):
+        for count in (1, 5):
+            self.start(full=False)
+            statuses = self.cli.gh(["api", f"repos/{REPO}/commits/{HEAD}/statuses"], None)
+            self.cli.head_statuses = {HEAD: [*statuses, {"context": "88/extra", "state": "pending"}]}
+            result = self.ship("statuses", [changed("0.creator.type", None)] * count)
+            if count == 1:
+                self.assert_merged(result)
+            else:
+                self.assert_stopped(result, "signature_untrusted", "empty_field creator.type", pauses=4)
+                self.assertNotIn(statuses[0]["creator"]["login"], result.stderr)
+
+    def test_files_with_previous_filename(self):
+        self.cli.pr_files[6][0].update(status="copied", previous_filename=CHANGE)
+        self.assert_merged(self.ship("files", [changed("0.previous_filename", None)]))
+
+    def test_scalar_cannot_supply_a_nested_binding(self):
+        for read, path, value, missing in (("run", "repository", REPO, "repository.full_name"),
+                                           ("squash", "parents", [test_ship.MAIN], "parents.0.sha"),
+                                           ("squash", "tree", test_ship.TREE, "tree.sha")):
+            self.start(full=False)
+            result = self.ship(read, [changed(path, value)] * 5)
+            self.assert_stopped(result, REASONS[read], f"empty_field {missing}", pauses=4)
+
+    def test_terminal_values_take_precedence_over_missing_fields(self):
+        for name, missing, key, value, reason in (
+                ("run", "event", "run_attempt", 2, "run_binding_mismatch"),
+                ("run", "event", "conclusion", "failure", "gate_failed"),
+                ("pr_checks", f"{PR}.id", f"{PR}.autoMergeRequest", {"enabledAt": "now"}, "automatic_merge_enabled")):
+            self.start(full=False)
+            def fault(real):
+                return changed(missing, None)(lambda: changed(key, value)(real))
+            self.assert_stopped(self.ship(name, [fault]), reason)
+            self.assertEqual(self.sent(), (1, 0, 0))
+
     def test_e_a_good_read_sets_the_count_back(self):
         waiting = [lambda real: changed("status", "in_progress")(lambda: changed("conclusion", None)(real))]
         self.assert_merged(self.ship("run", [ERROR] * 4 + waiting + [ERROR] * 4), pauses=9)
 
     def test_e_deadline_inside_a_row_of_failures(self):
-        for name in ("run", "check_page"):
+        for name in ("run", "download", "check_page"):
             self.start()
-            result = self.ship(name, [ERROR] * 4, timeout=10, interval=4)
+            result = self.ship(name, [ERROR] * 3, timeout=10, interval=4)
             self.assertEqual(self.clock.pauses, [4, 4, 2])
             self.assertIn(f"workro-ship: {REASONS[name]} server_error\n", result.stderr)
             self.assertEqual(self.sent(), (1, 0, 0))
+
+    def test_resumed_gate_inspection_uses_the_wait_deadline(self):
+        for name in ("run", "merged_pull"):
+            self.start()
+            self.assert_stopped(self.ship(name, [ERROR] * 5), REASONS[name], "server_error", pauses=4)
+            before = self.sent()
+            result = self.ship("run", [ERROR] * 3, timeout=10, interval=4)
+            self.assertEqual(result.stderr.splitlines()[-1], "workro-ship: run_binding_mismatch server_error")
+            self.assertEqual((self.clock.pauses, self.reads.count("run"), self.sent()), ([4, 4, 2], 3, before))
+            self.assert_merged(self.ship(), pauses=0)
+
+    def test_command_time_counts_towards_the_wait_deadline(self):
+        for name in ("run", "next_page"):
+            self.start()
+            fake_run = self.fake_run
+            def slow(argv, **kwargs):
+                if self.name(argv, kwargs.get("input")) == name:
+                    self.assertEqual(kwargs["timeout"], 6)
+                    self.clock.now += 20
+                return fake_run(argv, **kwargs)
+            self.fake_run = slow
+            result = self.ship(name, [ERROR], timeout=10, interval=4)
+            self.assertEqual(result.stderr.splitlines()[-1], f"workro-ship: {REASONS[name]} timeout")
+            self.assertEqual((self.clock.pauses, self.sent()), ([4], (1, 0, 0)))
 
     def phase(self):
         path, = self.cli.state.rglob(f"ship-{HEAD}.json")
