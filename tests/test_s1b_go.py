@@ -1482,5 +1482,59 @@ sys.exit(cli.main())
         self.assertIn("ci_run_map not recorded", err)
 
 
+class GoDeployCheckoutTests(GoEndToEndTests):
+    def _snap(self):
+        git = lambda *a: subprocess.check_output(["git", "-C", str(self.target), *a], env=self.git_env, text=True, timeout=15)
+        return git("rev-parse", "HEAD"), git("symbolic-ref", "HEAD"), git("for-each-ref"), git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+    def _arm(self, *, ok=True, pointer=False):
+        path, doc = self.cfg / "deploy.json", json.loads((self.cfg / "deploy.json").read_text())
+        doc["hosts"] = [dict(name="fixture", transport="local", deploy_root=str(self.droot))]; path.write_text(json.dumps(doc))
+        script = self.droot / "scripts" / "deploy-host.sh"; script.parent.mkdir(exist_ok=True)
+        dest = str(self.droot / "state" / "deploy-main" / "last-deployed")
+        mark = f"import pathlib\np=pathlib.Path({dest!r}); p.write_text(commit+'\\n'); p.chmod(0o600)\n" if pointer else ""
+        reason, code = ("ok", 0) if ok else ("deploy_refused", 1)
+        write_exec(script, f"#!{sys.executable}\nimport json,sys\ncommit=sys.argv[2]\n{mark}"
+                   f"print(json.dumps(dict(ok={ok}, reason={reason!r}, commit=commit, pointer=(commit if {ok} else None), drift=False, start_check_enforced=True, release_sha256={'a'*64!r})))\nraise SystemExit({code})\n")
+    def _ship(self):
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        def sign(_seconds): self._sign(next(pr["head"]["sha"] for pr in self._gh_state()["prs"].values() if not pr["merged"]))
+        with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 10.0), mock.patch.object(entry_ship, "_sleep", side_effect=sign):
+            return self._go("Update alpha.", "--repo", REPO)
+    def test_ok_deploy_imports_merged_commit_for_the_next_start(self):
+        self._arm(pointer=True); before, real = {}, cli._GoDeps.deploy
+        def wrapping(deps, repo, commit, record):
+            before["snap"] = self._snap(); return real(deps, repo, commit, record)
+        with mock.patch.object(cli._GoDeps, "deploy", wrapping): rc, doc, _, err = self._ship()
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (0, "ship", "done", "ok"), err)
+        merged = self._git(self.remote, "rev-parse", "refs/heads/main")
+        self.assertEqual(subprocess.run(["git", "-C", str(self.target), "cat-file", "-e", f"{merged}^{{commit}}"], env=self.git_env, timeout=15).returncode, 0)
+        cfg = self.cfg / "deploy.json"; body = json.loads(cfg.read_text()); body["engine_repo"] = str(self.target); cfg.write_text(json.dumps(body))
+        with mock.patch.object(intake_split, "split_goal", side_effect=RuntimeError("stop")): rc2, doc2, _, err2 = self._go("Next.", "--repo", REPO)
+        journal = json.loads((self.state / "entry" / doc2["run"] / "journal.json").read_text())
+        self.assertEqual((rc2, doc2["phase"], doc2["reason"], journal["engine_commit"], self._git(self.droot / "checkouts" / merged, "rev-parse", "HEAD"), self._snap()), (1, "split", "RuntimeError", merged, merged, before["snap"]), err2)
+    def test_base_sha_refusal_still_ends_ok(self):
+        self._arm(); seen, real = [], cli._GoDeps.base_sha
+        def wrapped(deps, repo):
+            seen.append(repo)
+            if len(seen) > 1: raise entry.PhaseRefused("checkout_refresh_refused")
+            return real(deps, repo)
+        with mock.patch.object(cli._GoDeps, "base_sha", wrapped): rc, doc, _, err = self._ship()
+        self.assertEqual((rc, doc["status"], doc["reason"], len(seen), [line for line in err.splitlines() if line == "checkout_refresh_refused"]), (0, "done", "ok", 2, ["checkout_refresh_refused"]), err)
+    def test_base_sha_not_called_when_deploy_is_not_ok(self):
+        seen, real = [], cli._GoDeps.base_sha
+        def wrapped(deps, repo):
+            seen.append(repo); return real(deps, repo)
+        with mock.patch.object(cli._GoDeps, "base_sha", wrapped):
+            rc, doc, _, err = self._ship()
+            self.assertEqual((rc, doc["status"], doc["reason"], len(seen)), (20, "waiting", "deploy_by_hand", 1), err)
+            self._arm(ok=False); rc, doc, _, err = self._ship()
+            self.assertEqual((rc, doc["status"], doc["reason"], len(seen)), (1, "refused", "deploy_refused", 2), err)
+
+
+for _name in dir(GoEndToEndTests):
+    if _name.startswith("test_"):
+        setattr(GoDeployCheckoutTests, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()
