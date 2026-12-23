@@ -1502,15 +1502,20 @@ def _lane_subscription_windows(raw, windows, spec):
 def _exhausted_empty_paid(raw, windows, required):
     return raw.get("paid") is True and raw.get("state") == "exhausted" and not required and type(windows) is dict and not windows
 
-def _remaining_window(account, routing=None, readings_map=None):
+def _remaining_window(account, routing=None, readings_map=None, *, recovering_from_bad_identity=False):
     """Allow-list gate: every required window must be valid finite non-negative; optional windows may be None or valid; unknown keys rejected."""
     windows = account.get("windows")
     spec = _window_spec_for_account(account, routing, readings_map=readings_map)
     if not isinstance(windows, dict) or not windows or spec is None:
         return None
     required, optional = spec
-    if account.get("paid") is True and _lane_requires_balance(account.get("lane"), readings_map):
+    if (account.get("paid") is True and "balance" in optional
+            and _lane_requires_balance(account.get("lane"), readings_map)):
         required += ("balance",)
+    # Recovering rows from a previously unusable snapshot must not admit a corrupt observation.
+    if recovering_from_bad_identity and account.get("paid") is False and any(
+            value is not None and not _is_nonneg_finite_number(value) for value in windows.values()):
+        return None
     if any(key not in _window_allowed(required, optional) for key in windows):
         return None
     found = []
@@ -1527,20 +1532,6 @@ def _lane_requires_balance(lane, readings_map):
     from .readings import _lookup_lane_required_windows
 
     return "balance" in (_lookup_lane_required_windows(lane, readings_map, paid=True) or ())
-
-def _valid_subscription_candidate(account, routing, readings_map):
-    """Check the subscription's own observation, independently of the paid register."""
-    groups = routing.get("groups")
-    if isinstance(groups, dict) and account["group"] in groups:
-        families = groups[account["group"]]
-        if not isinstance(families, list) or account.get("family") not in families:
-            return False
-    # Capacity uses the lane's required windows. Global subscription windows can also be observed.
-    required, optional = _routing_window_spec(routing, "subscription")
-    lane_required, _ = _window_spec_for_account(account, routing, readings_map)
-    allowed = {_window_storage_key(key) for key in required + optional + lane_required}
-    kept = _subscription_windows_without_nulls(account["windows"], allowed)
-    return kept is not None and _valid_family(account.get("family")) and validate(dict(account, windows=kept), ACCOUNT)
 
 def _trusted_group_members(routing, group):
     """Allow-list gate: return authoritative subscription members ONLY from trusted routing config."""
@@ -2545,6 +2536,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     parsed_accounts, unread_rows = (
         _parse_accounts_by_row(accounts, invalid_accounts, routing, lanes_cfg, now, readings_map) if fresh else (None, ()))
     paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()}
+    recovering_from_bad_identity = any(not _valid_reading_identity(row) for row in unread_rows)
     windows_spec = parse_windows_spec(routing)
 
     excluded, candidates, local_capacity_blocked, visited_matched_lanes = [], [], [], set()
@@ -2655,10 +2647,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 if not fresh or _reading_reset_stale(account, now_dt):
                     state, remaining = "unknown", None
                 elif raw_state == "enough":
-                    remaining = _remaining_window(account, routing, readings_map=readings_map)
-                    if (remaining is not None and paid_val is False
-                            and not _valid_subscription_candidate(account, routing, readings_map)):
-                        remaining = None
+                    remaining = _remaining_window(account, routing, readings_map=readings_map,
+                                                  recovering_from_bad_identity=recovering_from_bad_identity)
                     state = "enough" if remaining is not None and remaining > 0 else "unknown"
                 elif raw_state == "exhausted":
                     state, remaining = "exhausted", None

@@ -428,9 +428,13 @@ class RouteBoundaryTest(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 from tests.test_replay import fixture
                 x = fixture("R1")
-                x["snapshot"]["accounts"][0][field] = value
+                chosen = route(x["node"], x["config"], x["snapshot"], x["now"])["account"]
+                self.assertEqual(chosen, "acct-a5")
+                next(row for row in x["snapshot"]["accounts"] if row["account"] == chosen)[field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["account"], "acct-a5", result)
+                self.assertEqual(result["account"], "acct-a4", result)
+                if field == "paid":
+                    self.assertIn({"cand": "codex-local/gpt-5.4/acct-a5", "reason": "invalid_account"}, result["excluded"])
 
     def test_snapshot_non_dict_row_and_account_length_cap(self):
         from tests.test_replay import fixture
@@ -438,8 +442,10 @@ class RouteBoundaryTest(unittest.TestCase):
         x["snapshot"]["accounts"].append(None)
         self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
         x = fixture("R1")
-        x["snapshot"]["accounts"][0]["account"] = "a" * 65
-        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a5")
+        lane = next(row for row in x["config"]["lanes"]["lanes"] if row["id"] == "codex-local")
+        lane["key"] = "direct"
+        next(row for row in x["snapshot"]["accounts"] if row["account"] == "acct-a5")["account"] = "a" * 65
+        self.assertEqual(route(x["node"], x["config"], x["snapshot"], x["now"])["account"], "acct-a4")
 
     def test_account_rows_reject_non_strict_lane_and_account_tokens(self):
         for field, value in (("lane", None), ("lane", 1), ("lane", ""),
@@ -450,9 +456,72 @@ class RouteBoundaryTest(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 from tests.test_replay import fixture
                 x = fixture("R1")
-                x["snapshot"]["accounts"][0][field] = value
+                lane = next(row for row in x["config"]["lanes"]["lanes"] if row["id"] == "codex-local")
+                lane["key"] = "direct"
+                next(row for row in x["snapshot"]["accounts"] if row["account"] == "acct-a5")[field] = value
                 result = route(x["node"], x["config"], x["snapshot"], x["now"])
-                self.assertEqual(result["account"], "acct-a5", result)
+                self.assertEqual(result["account"], "acct-a4", result)
+
+    def test_subscription_with_usable_quota_keeps_its_route(self):
+        from tests.test_replay import fixture
+
+        for case in ("extra_window", "null_window", "empty_window", "extra_field", "family_outside_group"):
+            with self.subTest(case=case):
+                x = fixture("R1")
+                sub = next(row for row in x["snapshot"]["accounts"] if row["account"] == "acct-a5")
+                if case == "extra_window":
+                    sub["windows"]["balance"] = 60
+                elif case == "null_window":
+                    sub["windows"]["balance"] = None
+                elif case == "empty_window":
+                    sub["windows"]["balance"] = ""
+                elif case == "extra_field":
+                    sub["note"] = "measured"
+                else:
+                    x["config"]["routing"]["groups"][sub["group"]] = ["xai"]
+                result = route(x["node"], x["config"], x["snapshot"], x["now"])
+                self.assertEqual((result["account"], result["paid"]), ("acct-a5", False), result)
+
+    def test_paid_fallback_refuses_extra_row_with_non_boolean_paid_flag(self):
+        from tests._helpers_route import ROUTE_NOW, make_node
+        from tests.test_readings_one_bad_account import paid_env, third_sub
+
+        sibling = third_sub(paid=True, windows=None)
+        config, snapshot = paid_env(sibling)
+        self.assertEqual(route(make_node(), config, snapshot, ROUTE_NOW)["account"], "acct-p1")
+        sibling["paid"] = 1
+        result = route(make_node(), config, snapshot, ROUTE_NOW)
+        self.assertIsNone(result["placement"], result)
+        self.assertIn({"cand": "lane-paid/model-m1/acct-p1", "reason": "subscription_not_exhausted"}, result["excluded"])
+
+    def test_default_paid_windows_do_not_count_balance_as_capacity(self):
+        from tests._helpers_route import ROUTE_NOW, make_node
+        from tests.test_readings_one_bad_account import paid_env
+
+        config, snapshot = paid_env()
+        del config["routing"]["account_windows"]
+        config["readings_map"]["lanes"]["lane-paid"] = {"required_windows": ["balance"]}
+        result = route(make_node(), config, snapshot, ROUTE_NOW)
+        self.assertIsNone(result["placement"], result)
+        self.assertIn({"cand": "lane-paid/model-m1/acct-p1", "reason": "capacity_unknown"}, result["excluded"])
+
+    def test_may_choose_paid_requires_the_lane_balance_among_optional_windows(self):
+        from tests.test_readings_one_bad_account import paid_env
+        from workro.route import may_choose_paid, parse_accounts, parse_paid_register, parse_windows_spec
+
+        config, snapshot = paid_env()
+        routing = config["routing"]
+        routing["account_windows"]["paid"] = {"required": [], "optional": ["7d", "balance"]}
+        rmap = config["readings_map"]
+        rmap["lanes"]["lane-paid"] = {"required_windows": ["balance"]}
+        for windows, expected in (({"7d": 60, "balance": 25}, True), ({"7d": 60}, False)):
+            with self.subTest(windows=windows):
+                snapshot["accounts"][2]["windows"] = windows
+                parsed = parse_accounts(snapshot["accounts"], routing, config["lanes"], readings_map=rmap)
+                paid = next(row for row in parsed if row.paid)
+                self.assertEqual(may_choose_paid(paid, parsed, tuple(routing["group_members"][paid.group]),
+                                                 parse_paid_register(routing), parse_windows_spec(routing),
+                                                 routing["groups"], readings_map=rmap), expected)
 
 
     def test_single_candidate_and_fallback(self):
