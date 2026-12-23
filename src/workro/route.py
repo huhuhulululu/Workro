@@ -527,15 +527,8 @@ def classify_complexity(node, config=None, *, state_machine_paths=None):
         owned_files.append(norm)
 
     def _owned_is_test_file(path):
-        if "\\" in path:
-            return False
-        norm = path
-        while norm.startswith("./"):
-            norm = norm[2:]
-        if "/" not in norm:
-            return False
-        first, _, _ = norm.partition("/")
-        return first.casefold() == "tests"
+        first, separator, _ = _norm_rel_path(path).partition("/")
+        return separator == "/" and first.casefold() == "tests"
 
     source_count = sum(1 for path in owned_files if not _owned_is_test_file(path))
     only_test_owned = source_count == 0

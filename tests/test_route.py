@@ -4105,11 +4105,28 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             ),
             "L",
         )
-        # Backslash-separated tests path counts as source (two src → M at low est_lines)
         self.assertEqual(
             classify_complexity({"risk": "small", "est_lines": 10, "owned_files": ["src/a.py", r"tests\t.py"]}, sm_cfg),
-            "M",
+            "S",
         )
+
+    def test_classifier_normalizes_top_level_tests_paths(self):
+        base = {"risk": "small", "est_lines": 10}
+        for path in (r"tests\a.py", r".\tests\a.py", "././TESTS/nested/b.py"):
+            with self.subTest(path=path):
+                self.assertEqual(classify_complexity({**base, "owned_files": [path]}), "M")
+        for path in ("tests", "./Tests", "Tests.py", "test/a.py", "spec/a.py", r"src\Tests\a.py"):
+            with self.subTest(path=path):
+                self.assertEqual(classify_complexity({**base, "owned_files": [path]}), "S")
+        self.assertEqual(classify_complexity({
+            "risk": "normal", "est_lines": 100,
+            "owned_files": ["src/a.py", "src/b.py", r"tests\t1.py", r"Tests\t2.py"],
+        }), "M")
+
+    def test_classifier_keeps_state_machine_matches_case_sensitive_for_tests(self):
+        node = {"risk": "small", "est_lines": 10, "owned_files": [r".\Tests\gate.py"]}
+        self.assertEqual(classify_complexity(node, state_machine_paths=["Tests/gate.py"]), "L")
+        self.assertEqual(classify_complexity(node, state_machine_paths=["tests/gate.py"]), "M")
 
     def test_catalog_tier_helper_resolves_effort_and_task_type(self):
         self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "S")
