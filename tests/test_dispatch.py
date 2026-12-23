@@ -9,10 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_route import ROUTE_NOW, build_env, make_account, make_lane, make_node, make_rating
 from tests.cli_harness import CliFlowMixin
-from workro import dispatch as workro_dispatch, exec_local
+from workro import dispatch as workro_dispatch, exec_local, rework_writer
 from workro.ledger import Ledger
 from workro.policy import policy_digest
+from workro.route import route
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _FAKE_REMOTE_SCRIPT = os.path.join(_REPO_ROOT, "tests", "fixtures", "remote_dispatch", "fake_agy_dispatch.sh")
@@ -870,6 +872,40 @@ class FailoverCapWaitTests(unittest.TestCase):
         with_other = self._route([failed, other])
         self.assertEqual(with_other.get("reason"), "all_lanes_failed")
         self.assertEqual(with_other.get("excluded"), [other, burned])
+
+    def test_failed_lane_keeps_busy_local_writer_waiting_until_free(self):
+        node = make_node("writer")
+        config, snapshot = build_env(
+            [make_rating("writer")],
+            [make_lane("lane-failed"), make_lane("lane-local", priority=1)],
+            [make_account("acct-test")],
+        )
+        binding = {"node": "writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_test"}
+        events = [
+            dict(binding, type="route", lane="lane-failed"),
+            dict(binding, type="submit", status="submitted"),
+            dict(binding, type="receipt", status="failed", exit_code=1),
+        ]
+
+        def route_with_local_reading(reading):
+            with patch.object(workro_dispatch.slots, "load_caps", return_value=None):
+                return workro_dispatch.route_after_dispatch_failures(
+                    route, node, config, {**snapshot, "local": reading}, ROUTE_NOW,
+                    events=events, fence=2, attempt=2,
+                )
+
+        candidate = "lane-local/model-m1/acct-test"
+        busy = route_with_local_reading({"state": "exhausted", "active_workers": 3, "external_procs": 0})
+        self.assertIn({"cand": candidate, "reason": "local_busy"}, busy["excluded"])
+        self.assertEqual(busy["reason"], "no_legal_candidate")
+        self.assertTrue(rework_writer.capacity_exclusion_can_clear(busy["excluded"], None))
+
+        free = route_with_local_reading({"state": "enough", "active_workers": 1, "external_procs": 0})
+        self.assertEqual((free["lane_id"], free["placement"]), ("lane-local", "local"))
+
+        unavailable = route_with_local_reading({"state": "unknown"})
+        self.assertIn({"cand": candidate, "reason": "local_capacity"}, unavailable["excluded"])
+        self.assertEqual(unavailable["reason"], "all_lanes_failed")
 
 
 class RemotePlaneCapScopeTests(unittest.TestCase):
