@@ -24,8 +24,9 @@ import shlex
 import stat
 import subprocess
 import sys
+from threading import local as _thread_local
 import time
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .ledger import EVENT_TYPES, is_append_fragment
 from .orca_probe import is_valid_dispatch_id
@@ -830,6 +831,9 @@ def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = Fals
     return events
 
 
+_SEAT_REPORT_STATE = _thread_local()
+
+
 def _read_seat_events(state_dir: str, *, report_error: bool = True) -> Optional[List[Dict[str, Any]]]:
     """Return None for an unreadable ledger so its registry entries retain their seats."""
     try:
@@ -839,6 +843,68 @@ def _read_seat_events(state_dir: str, *, report_error: bool = True) -> Optional[
             path = os.path.join(state_dir, "ledger.jsonl")
             print(f"workro: {exc.code}, set aside for this seat request: {path}", file=sys.stderr)
         return None
+
+
+def _iter_slot_files(cfg_dir: Union[Path, int]) -> Iterator[Tuple[int, os.stat_result]]:
+    """Yield open read-only FDs and stat results for regular ``*.slot`` files under ``capacity/``."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    cap_fd = -1
+    try:
+        cap_fd = (
+            os.open("capacity", dir_flags, dir_fd=cfg_dir)
+            if isinstance(cfg_dir, int)
+            else os.open(cfg_dir / "capacity", dir_flags)
+        )
+        for name in os.listdir(cap_fd):
+            if not name.endswith(".slot"):
+                continue
+            fd = -1
+            try:
+                fd = os.open(name, file_flags, dir_fd=cap_fd)
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode):
+                    yield fd, st
+            except OSError:
+                continue
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+    except OSError:
+        return
+    finally:
+        if cap_fd >= 0:
+            os.close(cap_fd)
+
+
+def _consume_reported_bad_dirs(cfg_dir: Path, host: str, pool: str) -> FrozenSet[str]:
+    recorded = getattr(_SEAT_REPORT_STATE, "reported", None)
+    _SEAT_REPORT_STATE.reported = None
+    if not recorded:
+        return frozenset()
+    cfg_id, bad_dirs, prior_slots = recorded
+    try:
+        st = os.stat(cfg_dir)
+    except OSError:
+        return frozenset()
+    if (st.st_dev, st.st_ino) != cfg_id:
+        return frozenset()
+    expected = "local" if pool == "local" else host
+    for fd, slot_st in _iter_slot_files(cfg_dir):
+        if (slot_st.st_dev, slot_st.st_ino) in prior_slots:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                continue
+            except BlockingIOError:
+                pass
+            meta = json.loads(os.read(fd, 16385).decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("placement") == expected:
+            return bad_dirs
+    return frozenset()
 
 
 def _state_dir_missing(state_dir: str) -> bool:
@@ -1237,21 +1303,33 @@ def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mappin
     doc = _read_registry_locked(cfg_fd)
     directories = set(doc["state_dirs"])
     directories.update(entry["state_dir"] for entry in doc["entries"].values())
-    for state_dir in sorted(directories):
-        # The reservation step reports bad ledgers after the physical seat check.
-        events = _read_seat_events(state_dir, report_error=False)
-        if events is None:
-            for entry in doc["entries"].values():
-                if entry["state_dir"] == state_dir:
-                    # A local pool can be registered under a physical host alias.
-                    placement = "local" if entry["pool"] == "local" else entry["host"]
-                    yield state_dir, placement, {
-                        "graph": entry.get("task_id"), "node": entry.get("node_id"),
-                        "attempt": entry.get("attempt_id"), "fence": entry["fence"],
-                    }
-            continue
-        for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
-            yield state_dir, attempt["placement"], attempt["event"]
+    reported_bad: Set[str] = set()
+    prior_slots: Optional[FrozenSet[Tuple[int, int]]] = None
+    _SEAT_REPORT_STATE.reported = None
+    try:
+        for state_dir in sorted(directories):
+            events = _read_seat_events(state_dir)
+            if events is None:
+                if prior_slots is None:
+                    prior_slots = frozenset((st.st_dev, st.st_ino) for _, st in _iter_slot_files(cfg_fd))
+                reported_bad.add(state_dir)
+                for entry in doc["entries"].values():
+                    if entry["state_dir"] == state_dir:
+                        # A local pool can be registered under a physical host alias.
+                        placement = "local" if entry["pool"] == "local" else entry["host"]
+                        yield state_dir, placement, {
+                            "graph": entry.get("task_id"), "node": entry.get("node_id"),
+                            "attempt": entry.get("attempt_id"), "fence": entry["fence"],
+                        }
+                continue
+            for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
+                yield state_dir, attempt["placement"], attempt["event"]
+    finally:
+        if reported_bad:
+            st = os.fstat(cfg_fd)
+            _SEAT_REPORT_STATE.reported = (
+                (st.st_dev, st.st_ino), frozenset(reported_bad), prior_slots or frozenset(),
+            )
 
 
 def _reconcile_registry(
@@ -1260,6 +1338,7 @@ def _reconcile_registry(
     cfg_dir: Path,
     now: float,
     extra_state_dirs: Sequence[str] = (),
+    already_reported: FrozenSet[str] = frozenset(),
     runner: Optional[Callable[..., Any]] = None,
     terminal_closer: Optional[Callable[[str, str], bool]] = None,
     reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
@@ -1291,7 +1370,7 @@ def _reconcile_registry(
         if sd in extra_state_dirs:
             events_by_dir[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True)
             continue
-        events = _read_seat_events(sd)
+        events = _read_seat_events(sd, report_error=sd not in already_reported)
         if events is None:
             bad_dirs.add(sd)
         events_by_dir[sd] = events or []
@@ -1473,8 +1552,10 @@ def reserve(
             if launch_id is not None and not _launch_lock_held(cfg_dir, launch_id):
                 return False, "reservation_lock_invalid"
             doc = _read_registry_locked(cfg_dir)
+            already_reported = _consume_reported_bad_dirs(cfg_dir, host, pool)
             reconciled, pair_counts, unsettled_by_dir, ledger_sizes, dirty = _reconcile_registry(
-                doc, cfg_dir=cfg_dir, extra_state_dirs=(norm_state_dir,), now=ts,
+                doc, cfg_dir=cfg_dir, extra_state_dirs=(norm_state_dir,),
+                already_reported=already_reported, now=ts,
                 runner=runner, terminal_closer=terminal_closer,
             )
             entries = reconciled["entries"]

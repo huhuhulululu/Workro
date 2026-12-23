@@ -224,11 +224,11 @@ class SeatTest(unittest.TestCase):
             self.assertEqual(counts(config_dir=self.cfg, now=NOW + 500), {"local": {"local": 1}})
         self.assertEqual((report, closed), ({"closed": [], "close_failed": []}, []))
 
-    def _local_seat(self, limit):
+    def _local_seat(self, limit, placements=("local",)):
         (self.cfg / "limits.json").write_text(json.dumps({
-            "freshness_s": 600, "local_workers": [1, 4], "plane_caps": {"value": {"cloud": 4, "remote": 4, "vm": 1, "local": 4}},
+            "freshness_s": 600, "local_workers": [1, 4], "plane_caps": {"value": {"cloud": 4, "remote": 4, "vm": 4, "local": 4}},
             "max_inflight_dispatches": 8,
-            "hosts": {"host-a": {"placements": ["local"], "max_total": limit, "max_heavy": limit}},
+            "hosts": {"host-a": {"placements": list(placements), "max_total": limit, "max_heavy": limit}},
         }))
         return {"placement": "local", "lane": "lane-a", "config_dir": self.cfg}
 
@@ -238,16 +238,22 @@ class SeatTest(unittest.TestCase):
                                  node_id="n1", task_id="task-a", attempt_id=1, now=NOW), (True, None))
         rows = _line(_submit("n1")) + b"\n"
         registry = self._registry()
-        for suffix in (b"", b"{torn\n"):
+        for suffix in (b"", b"{torn\n", b"{torn\n" + _line(_submit("n2")) + b"\n"):
             with self.subTest(suffix=suffix), redirect_stderr(io.StringIO()) as err:
                 self.bad.write_bytes(rows + suffix)
                 with self.assertRaises(slots.SlotRefused) as refused:
                     with slots.take("own-1", **seat):
                         pass
                 self.assertEqual(refused.exception.code, "host_full")
-                self.assertEqual(err.getvalue(), "")
+                expected = int(bool(suffix))
+                self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())),
+                                 (expected, expected))
                 self.assertEqual(self.bad.read_bytes(), rows + suffix)
                 self.assertEqual(self._registry(), registry)
+        # A refused slots.take must not silence a later standalone reserve request.
+        result, err = self._reserve("own-after-refusal", cap=2)
+        self.assertEqual(result, (True, None))
+        self.assertEqual((err.count(str(self.bad)), len(err.splitlines())), (1, 1))
 
     def test_host_cap_counts_the_entries_of_a_bad_folder_once(self):
         seat = self._local_seat(2)
@@ -259,22 +265,38 @@ class SeatTest(unittest.TestCase):
             # The live slot and the entry of the same attempt are one seat.
             with slots.take(slots.slot_key(self.other, "task-a", "n1", 1, 1), **seat), slots.take("own-1", **seat):
                 pass
-            self.assertEqual(err.getvalue(), "")
+            self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())), (2, 2))
             with slots.take("own-1", **seat), self.assertRaises(slots.SlotRefused) as refused:
                 slots.take("own-2", **seat)
         self.assertEqual(refused.exception.code, "host_full")
+        self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())), (4, 4))
 
     def test_one_local_request_reports_a_bad_ledger_once_across_both_checks(self):
-        seat = self._local_seat(3)
+        seat = self._local_seat(3, placements=("local", "vm"))
         self.assertEqual(self._reserve("other-1", self.other)[0], (True, None))
         self.bad.write_bytes(_line(_submit("n1")) + b"\n{torn\n" + _line(_submit("n2")) + b"\n")
-        for token in ("own-1", "own-2"):
-            with self.subTest(token=token), redirect_stderr(io.StringIO()) as err:
-                with slots.take(token, **seat):
-                    self.assertEqual(err.getvalue(), "")
-                    result = reserve("local", "local", token, 1, self.own, cap=3, config_dir=self.cfg, now=NOW)
+        # Both matching keys and dispatch/exec_local distinct keys report once per request.
+        pairs = (("own-1", "own-1"), ("own-2", "own-2"),
+                 (slots.slot_key(self.own, "task-b", "n3", 1, 1), "local:tok-3"))
+        for slot_token, res_token in pairs:
+            with self.subTest(token=res_token), redirect_stderr(io.StringIO()) as err:
+                with slots.take(slot_token, **seat):
+                    self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())), (1, 1))
+                    result = reserve("local", "local", res_token, 1, self.own, cap=4, config_dir=self.cfg, now=NOW)
                 self.assertEqual(result, (True, None))
                 self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())), (1, 1))
+        # Once slots.take closes, a standalone reserve is a new request and reports once.
+        result, err = self._reserve("own-standalone", cap=6)
+        self.assertEqual(result, (True, None))
+        self.assertEqual((err.count(str(self.bad)), len(err.splitlines())), (1, 1))
+        # A mapped non-local seat never calls reserve; slots.take still names the bad ledger once,
+        # and holding that VM slot does not silence an unrelated local reserve.
+        with redirect_stderr(io.StringIO()) as err:
+            with slots.take("vm-1", placement="vm", lane="vm-lane", config_dir=self.cfg):
+                self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())), (1, 1))
+                res2, err2 = self._reserve("own-during-vm", cap=6)
+        self.assertEqual(res2, (True, None))
+        self.assertEqual((err2.count(str(self.bad)), len(err2.splitlines())), (1, 1))
 
     def test_counts_for_good_ledgers(self):
         ledger = Ledger(str(self.other))
