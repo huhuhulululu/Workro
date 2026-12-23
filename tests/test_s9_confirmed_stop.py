@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
+from tests.test_s9_stop_identity import unmaterialized_show
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
 from workro import (
     accept, cursor_cloud, dispatch, exec_local, exec_local_report, exec_local_validate,
@@ -236,6 +237,27 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(calls, [["orca", "orchestration", "worker-show", "--environment", "local",
                                   "--dispatch", self.DISPATCH_ID, "--json"],
                                  *clean_stop_calls("orca", self.DISPATCH_ID, "local", end_task=False)])
+
+    def test_unmaterialized_worker_releases_own_seat_after_task_and_list_checks(self):
+        self._open_submit("local")
+        full = unmaterialized_show(self.sample)
+        concise = {"dispatchId": self.sample, "state": "failed", "liveness": "unverifiable"}
+        first = (0, {"ok": True, "result": concise})
+        proof = (0, {"ok": True, "result": full})
+        origin = {**concise, "taskId": full["dispatch"]["taskId"], "runId": full["dispatch"]["runId"]}
+        rest = [(0, {"ok": True, "result": result}) for result in (
+            origin, [{"id": origin["taskId"], "status": "failed"}],
+            {"workers": [concise]}, {"workers": [concise]},
+        )]
+        with patch.dict(full["worker"], worktreeId="wt_x"):
+            self.assertEqual(len(self._assert_refused([first, proof, *rest], "submission_live")), 2)
+        with patch.dict(rest[1][1]["result"][0], status="running"):
+            unreadable = (1, "show unavailable")
+            self.assertEqual(len(self._assert_refused([unreadable, proof, *rest], "submission_live")), 4)
+        result, calls = self._verify(first, proof, *rest)
+        self._assert_released(result, "orca_worker_show")
+        self.assertEqual(calls[1], [*calls[0], "--full"])
+        self.assertEqual(calls[2:], clean_stop_calls("orca", self.sample, "local", end_task=False))
 
 
 class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
