@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib, json, math, os, re, subprocess, sys, tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, TextIO, Union
 
@@ -76,6 +77,15 @@ def _check_hosts(raw_hosts: Any) -> List[Dict[str, Union[str, int]]]:
     return checked
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_written_line() -> str:
+    stamp = _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"Written at {stamp} (UTC)\n"
+
+
 def _render_report(fields: Mapping[str, Any]) -> str:
     if not isinstance(fields, Mapping):
         raise ValueError("fields: expected mapping")
@@ -101,6 +111,10 @@ def _render_report(fields: Mapping[str, Any]) -> str:
     if hosts:
         lines.extend(["", "Hosts:", *(f"- {h['label']}: commit={h['commit']} drift={h['drift']} release_hash={h['release_hash']}" for h in hosts)])
     return "\n".join(lines) + "\n"
+
+
+def _report_digest(fields: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_render_report(fields).encode("utf-8")).hexdigest()
 
 
 def _atomic_write(dest: Path, text: str) -> None:
@@ -132,7 +146,7 @@ def write_report(run_dir: Union[str, Path], fields: Mapping[str, Any]) -> Path:
     Raises ValueError naming the field before touching report.md.
     """
     report_path = Path(run_dir) / "report.md"
-    _atomic_write(report_path, _render_report(fields))
+    _atomic_write(report_path, _render_report(fields) + _utc_written_line())
     return report_path
 
 
@@ -192,7 +206,7 @@ def notify(
     environ = os.environ if env is None else env
     report_path = write_report(run_dir, fields)
     report_text = report_path.read_text(encoding="utf-8")
-    digest = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+    digest = _report_digest(fields)
     record_path = report_path.parent / "notify.json"
     prior = _read_record(record_path)
     valid_origin = _valid_session_id(origin, "origin", err)
