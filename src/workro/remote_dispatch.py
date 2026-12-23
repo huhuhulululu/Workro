@@ -2979,7 +2979,8 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 poll = orca_remote.WorkerPollResult(status="done", raw_state=poll.raw_state, dispatch_id=poll.dispatch_id, task_title=poll.task_title)
                 break
             if sha or sha_err == "remote_commit_not_found":
-                early_commit_sha = sha
+                if not is_review:
+                    early_commit_sha = sha
                 # Review failover knows an exited worker as stopped, as in the review leg guard.
                 dead_state = "stopped" if is_review and poll.raw_state == "exited" else poll.raw_state
                 poll = orca_remote.WorkerPollResult(status="done" if sha else "failed", raw_state=poll.raw_state, dispatch_id=poll.dispatch_id, task_title=poll.task_title, reason=None if sha else f"orca_worker_{dead_state}")

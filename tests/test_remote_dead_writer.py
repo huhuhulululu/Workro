@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import subprocess
 import unittest
 
 from tests import test_remote_dispatch
@@ -57,7 +58,9 @@ class RemoteDeadWriterTests(unittest.TestCase):
 
         def git_runner(argv, **kwargs):
             self.reads += "ls-remote" in argv
-            return git if git is not None else exec_local.default_runner(argv, **kwargs)
+            if git is None:
+                return exec_local.default_runner(argv, **kwargs)
+            return git(argv, **kwargs) if callable(git) else git
 
         def sleep(seconds):
             self.assertGreater(seconds, 0)
@@ -105,7 +108,6 @@ class RemoteDeadWriterTests(unittest.TestCase):
     def test_b_the_confirmed_branch_sha_is_not_reread_after_the_branch_moves(self):
         pushed = self.push()
         advanced_work = self.fx.root / "advance-work"
-        import subprocess
         subprocess.run(["git", "clone", "-q", str(self.fx.bare_remote), str(advanced_work)], check=True)
         subprocess.run(["git", "-C", str(advanced_work), "checkout", "-q", f"workro/{TASK}"], check=True)
         (advanced_work / "src" / "app.py").write_text("print('advanced')\n", encoding="utf-8")
