@@ -495,15 +495,25 @@ def pack(collected, weights, partial_files=()):
     serial = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
     deal_cases(serial, weights, dict.fromkeys(range(max(1, suite_indexes.start)), 0), parts)
     partial_set = set(partial_files)
+    partial_by_file = {}
+    for node_id in collected:
+        path = file_of(node_id)
+        if path in partial_set:
+            partial_by_file.setdefault(path, []).append(node_id)
     split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
     # One worker of a part runs all its split cases in turn, so balance their
     # seconds alone. The other files run beside them and are dealt afterwards.
     long_load = dict.fromkeys(suite_indexes, 0)
     load = dict.fromkeys(suite_indexes, 0)
     placed = {SERIAL_FILE, SPLIT_FILE} | partial_set
-    if split_cases and FIXTURE_FILE in counts and FIXTURE_FILE not in partial_set:
+    if split_cases and FIXTURE_FILE in counts:
         first = suite_indexes[0]
-        parts[first]['files'].append(FIXTURE_FILE)
+        # Selecting methods still runs their class fixture. Keep those selectors
+        # together on the reserved part without expanding them to the whole file.
+        if FIXTURE_FILE in partial_by_file:
+            parts[first]['cases'].extend(partial_by_file.pop(FIXTURE_FILE))
+        else:
+            parts[first]['files'].append(FIXTURE_FILE)
         long_load[first] = FIXTURE_SECONDS
         load[first] = weights.get(FIXTURE_FILE, counts[FIXTURE_FILE])
         placed.add(FIXTURE_FILE)
@@ -522,11 +532,6 @@ def pack(collected, weights, partial_files=()):
             seconds = weights.get(moved, MIDDLE_SECONDS[SPLIT_FILE])
             long_load[src] -= seconds
             long_load[dst] += seconds
-    partial_by_file = {}
-    for node_id in collected:
-        path = file_of(node_id)
-        if path in partial_set:
-            partial_by_file.setdefault(path, []).append(node_id)
     items = [(weights.get(path, count), 0, path, None) for path, count in counts.items() if path not in placed]
     items += [(len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
     for cost, kind, name, cases in sorted(items, key=lambda item: (-item[0], item[1], item[2])):

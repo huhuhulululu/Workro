@@ -946,8 +946,8 @@ class CIFanOutTests(_HostedGateFixture):
         marker = "# gate-weights: start\n"
         text = GATE.read_text(encoding="utf-8")
         self.assertIn(marker, text)
-        gone = "".join(f"# weight {name} 900\n" for name in (
-            "tests/test_gone.py", f"{SPLIT_FILE}::Gone::test_gone", f"{SERIAL_FILE}::Gone::test_gone"))
+        stale_names = ("tests/test_gone.py", f"{SPLIT_FILE}::test_retired", f"{SERIAL_FILE}::Gone::test_gone")
+        gone = "".join(f"# weight {name} 900\n" for name in stale_names if f"# weight {name} " not in text)
         stale.write_text(text.replace(marker, marker + gone, 1), encoding="utf-8")
         self.assertEqual(self.plan(head, script=stale), plan)
 
@@ -1097,10 +1097,13 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertEqual(joined.returncode, 0, joined.stderr)
         self.assertEqual(self.record.read_text(encoding="utf-8").splitlines()[1], "2 passed in 0.01s")
 
-    def commit_cases(self, *node_ids, **functions):
-        """Commit files with the given Class::case node ids, plus files with a number of functions."""
+    def commit_cases(self, *node_ids, copy_files=(), **functions):
+        """Build the collection stub's test tree from module copies, class methods and numbered functions."""
         self.git("checkout", "-q", "--detach", self.base)
         (self.repo / "tests").mkdir(exist_ok=True)
+        for path in copy_files:
+            # The collection stub reads test names from the syntax tree.
+            shutil.copyfile(ROOT / path, self.repo / path)
         classes = {}
         for node_id in node_ids:
             path, owner, name = node_id.split("::")
@@ -1125,14 +1128,14 @@ class CIFanOutTests(_HostedGateFixture):
         return json.loads(self.plan_path.read_text(encoding="utf-8"))
 
     def test_measured_seconds_balance_the_long_and_the_serial_cases(self):
-        # The cases come from the table, so the real test files may differ from it.
+        # Collect names independently of the timings. Stale entries must affect
+        # neither the synthetic workload nor the bound used to check its balance.
         table = {name: int(seconds) for name, seconds in re.findall(
             r"(?m)^# weight (\S+::\S+) ([0-9]+)$", GATE.read_text(encoding="utf-8"))}
-        longest = {path: max(cost for name, cost in table.items() if name.startswith(path + "::"))
-                   for path in (SPLIT_FILE, SERIAL_FILE)}
+        defaults = {SPLIT_FILE: 30, SERIAL_FILE: 5}
         plans = {}
         for ordinary in ({"alpha": 1, "beta": 2}, {"alpha": 400, "beta": 90, "gamma": 90, "delta": 3}):
-            head = self.commit_cases(*table, w4_regate=7, **ordinary)
+            head = self.commit_cases(copy_files=defaults, w4_regate=7, **ordinary)
             for count in (5, PART_COUNT):
                 with self.subTest(part_count=count, ordinary=ordinary):
                     plan = self.planned(count, head)
@@ -1140,7 +1143,11 @@ class CIFanOutTests(_HostedGateFixture):
                     self.planned(count, head, REVERSE_COLLECTION="1")
                     self.assertEqual(self.plan_path.read_bytes(), first)
                     self.assert_each_case_in_one_part(plan, plan["collected"])
-                    seconds = [sum(table[name] for name in part["cases"]) for part in plan["parts"]]
+                    costs = {name: table.get(name, defaults[path]) for name in plan["collected"]
+                             if (path := name.split("::", 1)[0]) in defaults}
+                    longest = {path: max(cost for name, cost in costs.items() if name.startswith(path + "::"))
+                               for path in defaults}
+                    seconds = [sum(costs[name] for name in part["cases"]) for part in plan["parts"]]
                     serial = seconds[:2]
                     self.assertLessEqual(max(serial) - min(serial), longest[SERIAL_FILE], seconds)
                     (fixture,) = [part["index"] for part in plan["parts"] if REGATE_FILE in part["files"]]
@@ -1150,6 +1157,22 @@ class CIFanOutTests(_HostedGateFixture):
                     # The ordinary files never move a long case.
                     cases = [part["cases"] for part in plan["parts"]]
                     self.assertEqual(plans.setdefault(count, cases), cases)
+
+    def test_selecting_fixture_methods_reserves_the_fixture_once(self):
+        methods = [f"{REGATE_FILE}::W4RealEntrypointTests::test_{name}" for name in ("first", "second", "third")]
+        self.commit_cases(*methods, s1b_go=12, workro_run=2, alpha=2, beta=2)
+        whole = self.planned(5, None)
+        fixture, = [part["index"] for part in whole["parts"] if REGATE_FILE in part["files"]]
+        selection = self.directory / "selection"
+        for selected in (methods[:1], methods[:2]):
+            with self.subTest(selected=selected):
+                targets = [*selected, *sorted(set(whole["files"]) - {REGATE_FILE})]
+                selection.write_bytes(b"".join(name.encode() + b"\0" for name in targets))
+                partial = self.planned(5, None, WORKRO_GATE_SELECTION=str(selection))
+                self.assert_each_case_in_one_part(partial, set(whole["collected"]) - set(methods) | set(selected))
+                for before, after in zip(whole["parts"], partial["parts"]):
+                    expected = before["cases"] + (selected if before["index"] == fixture else [])
+                    self.assertEqual(after["cases"], sorted(expected))
 
     def test_an_unknown_case_counts_with_the_middle_weight(self):
         text = GATE.read_text(encoding="utf-8")
