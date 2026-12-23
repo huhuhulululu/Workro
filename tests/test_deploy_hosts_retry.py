@@ -83,11 +83,15 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(result, ("ok", [("A", dict(GOOD, tries=4)), ("B", dict(GOOD, tries=1))]))
 
     def test_b_time_of_the_first_call_is_not_counted(self):
-        for mains in ([], [UNREAD]):
-            with self.subTest(failed_reads=len(mains)):
-                reason, records = self.deploy(mains=mains, answers=[DROPPED], seconds=[300])
-                self.assertEqual((reason, records[0]), ("ok", ("A", dict(GOOD, tries=2))))
-                self.assertEqual(self.calls, ["main"] * len(mains) + ["main", "A", "main", "A", "main", "B"])
+        result = self.deploy(answers=[DROPPED], seconds=[300])
+        self.assertEqual(result, ("ok", [("A", dict(GOOD, tries=2)), ("B", dict(GOOD, tries=1))]))
+        self.assertEqual(self.calls, ["main", "A", "main", "A", "main", "B"])
+
+    def test_b_unconfirmed_main_starts_window_before_first_host_call(self):
+        result = self.deploy(mains=[UNREAD], answers=[DROPPED], seconds=[300])
+        self.assertEqual(result, ("host_unconfirmed", [("A", dict(failed("host_unconfirmed"), tries=1))]))
+        self.assertEqual(self.calls, ["main", "main", "A"])
+        self.assertEqual(self.pauses, [RETRY_DELAYS[0]])
 
     def test_b_time_of_a_repeated_call_is_counted(self):
         reason, records = self.deploy(host=DROPPED, seconds=[300, RETRY_WINDOW])

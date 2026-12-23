@@ -432,8 +432,8 @@ class DeployHostsTests(Fixture):
         env = dict(HOME=str(self.tmp), WORKRO_CONFIG_DIR=str(self.tmp), PYTHONPATH=str(ROOT / "src"),
                    PATH=str(self.tmp / "bin") + os.pathsep + os.environ["PATH"])
         line = json.dumps(GOOD) + "\n"
-        # Same entry and default runner as "-m workro.deploy_hosts", without the real pause between repeats.
-        code = "from workro.deploy_hosts import main; raise SystemExit(main(pause=lambda seconds: None))"
+        code = ("from workro.deploy_hosts import main\n"
+                "raise SystemExit(main(clock=lambda: 0.0, pause=lambda seconds: None))")
         for raw in (line, "", canary, line + line, " " * 100000 + line, json.dumps(dict(GOOD, reason=canary)),
                     json.dumps(dict(GOOD, pointer=canary)), json.dumps(dict(GOOD, extra=canary))):
             with self.subTest(length=len(raw)):
@@ -450,6 +450,7 @@ class DeployHostsTests(Fixture):
                 expected = "ok" if raw == line else "host_unconfirmed"
                 self.assertEqual(report["reason"], expected)
                 self.assertEqual(report["hosts"][0]["reason"], expected)
+                self.assertEqual(report["hosts"][0]["tries"], 1 if raw == line else 4)
 
     def test_d11_lock_pointer_and_cleanup(self):
         home = self.install()

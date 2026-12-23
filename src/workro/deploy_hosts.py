@@ -148,7 +148,6 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
                     break
             reason = _check_main(repo, commit, runner)
             if reason is None:
-                started = clock()
                 # Safe to repeat: the command is the same, and the lock on the host answers host_busy.
                 try:
                     rc, output, error = runner(cmd, 600, LIMIT)
@@ -157,9 +156,6 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
                 tries += 1
                 answer = checked_answer(commit, rc, "" if error else output)
                 reason = answer["reason"]
-                if tries == 1 and origin is not None:
-                    # A failed read of main opened the window; leave out the first deployment call.
-                    origin += clock() - started
             if reason not in RETRY_REASONS:
                 break
             if origin is None:
