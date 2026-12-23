@@ -1,11 +1,10 @@
 """Ship reviewed child PRs in journal order, then deploy the last merge."""
 
-import hashlib
 import json
-import os
 import time
 from pathlib import Path
 
+from . import entry, entry_bot_repo
 from .accept_core import _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
@@ -13,62 +12,29 @@ from .ledger import Ledger
 from .plan_check import _spec_allowed_files
 
 SIGNATURE_WAIT_SECONDS = 12 * 60 * 60
-SIGNATURE_POLL_SECONDS = 15.0
+SIGNATURE_POLL_SECONDS = 60.0
+_SIGNATURE_PENDING = {"awaiting_signature", "statuses_unverified", "comments_unverified", "pr_unverified",
+                      "merger_missing", "statuses_snapshot_unstable"}
 _monotonic = time.monotonic
 _sleep = time.sleep
 
 
-def _signature_wait_marker(run_dir: Path, pr, head) -> Path:
-    sha = _normalize_git_sha(head) or hashlib.sha256(str(head).encode("utf-8")).hexdigest()
-    return run_dir / f"signature-wait-{pr}-{sha}.json"
-
-
-def _await_signature(
-    run_dir: Path, deps, repo: str, pr, head: str, risk: str, *, deadline_box: list,
-    wait_seconds=None, poll_seconds=None, monotonic=None, sleep=None,
-):
-    marker = _signature_wait_marker(run_dir, pr, head)
-    if marker.is_symlink():
-        return "entry_state_unavailable"
-    created = False
+def _signature_check(deps, repo, child):
+    pr, head = child["pr"], child["head"]
     try:
-        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
-        created = True
-    except FileExistsError:
-        pass
-    except OSError:
-        return "entry_state_unavailable"
-
-    now_fn = _monotonic if monotonic is None else monotonic
-    sleep_fn = _sleep if sleep is None else sleep
-    limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
-    interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
-
-    started = now_fn() if created and deadline_box[0] is None else None
-
-    response = deps.request_signature(repo, pr, head, risk)
-    signature = response.get("state") if isinstance(response, dict) else None
-    if signature != "awaiting_signature":
-        if created:
-            marker.unlink(missing_ok=True)
-        return signature
-
-    if not created:
-        return signature
-    if started is not None:
-        deadline_box[0] = started + max(0.0, float(limit))
-
-    while signature == "awaiting_signature":
-        remaining = deadline_box[0] - now_fn()
-        if remaining <= 0:
-            break
-        sleep_fn(min(max(0.0, float(interval)), remaining))
-        if now_fn() >= deadline_box[0]:
-            break
-        response = deps.request_signature(repo, pr, head, risk)
-        signature = response.get("state") if isinstance(response, dict) else None
-    return signature
+        info = entry_bot_repo.pull_child(repo, child, deps)
+    except entry.PhaseRefused as exc:
+        if exc.reason == "pr_unverified":
+            return None, exc.reason
+        raise
+    if (info.get("head") or {}).get("sha") != head:
+        return info, "head_moved"
+    if info.get("merged"):
+        return info, "merged"
+    if info.get("state") == "closed":
+        return info, "pr_not_open"
+    response = deps.request_signature(repo, pr, head, child["risk"])
+    return info, (response.get("state") if isinstance(response, dict) else None) or "signature_request_unverified"
 
 
 def _verdicts(state_dir, repo, child):
@@ -131,7 +97,10 @@ def run(
     run_dir: Path, journal: dict, *, deps,
     wait_seconds=None, poll_seconds=None, monotonic=None, sleep=None,
 ) -> dict:
+    if journal["repo"] not in entry.GO_REPOS:
+        return entry_bot_repo.run(run_dir, journal, deps=deps)
     repo, state_dir = journal["repo"], journal["state_dir"]
+    children = [dict(child) for child in journal["children"]]
     merges = dict(journal["merges"])
     hosts = {answer["name"]: answer for answer in journal["hosts"]}
     fields = {"phase": "ship", "repo": repo}
@@ -143,33 +112,65 @@ def run(
         fields["hosts"] = [dict(label=h["name"], commit=h["commit"], drift=int(h["drift"]),
                                release_hash=h["release_sha256"] or "unknown") for h in hosts.values()]
         try:
+            entry_bot_repo.add_links(fields, repo, children)
             deps.notify(run_dir, fields, journal["origin"], "status")
         except Exception:
             pass  # Notification delivery must not change the recorded phase outcome.
-        return dict(phase="ship", status=status, reason=reason, next_command=command,
-                    updates=dict(merges=merges, hosts=list(hosts.values())))
+        updates = dict(merges=merges, hosts=list(hosts.values()))
+        if children != journal["children"]:
+            updates["children"] = children
+        return dict(phase="ship", status=status, reason=reason, next_command=command, updates=updates)
+
+    def check_later(children):
+        for child in children:
+            _, state = _signature_check(deps, repo, child)
+            if state not in _SIGNATURE_PENDING and state not in ("signed", "merged"):
+                fields.update(pr=child["pr"], head=child["head"])
+                return state
+        return None
 
     commit = None
-    deadline_box = [None]
-    for child in journal["children"]:
+    deadline = None
+    now = _monotonic if monotonic is None else monotonic
+    pause = _sleep if sleep is None else sleep
+    limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
+    interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
+    for index, child in enumerate(children):
         pr, head, risk = child["pr"], child["head"], child["risk"]
         child_state_dir = child.get("engine_state_dir") or state_dir
         fields.update(pr=pr, head=head, merge_commit=None)
-        info = deps.pull(repo, pr)
-        if (info.get("head") or {}).get("sha") != head:
-            return finish("refused", "head_moved")
-        if not info.get("merged"):
-            if info.get("state") == "closed":
-                return finish("refused", "pr_not_open")
-            signature = _await_signature(
-                run_dir, deps, repo, pr, head, risk, deadline_box=deadline_box,
-                wait_seconds=wait_seconds, poll_seconds=poll_seconds,
-                monotonic=monotonic, sleep=sleep,
-            )
-            if signature == "awaiting_signature":
-                return finish("waiting", signature, deps.resume_command())
-            if signature != "signed":
-                return finish("refused", signature or "signature_request_unverified")
+        try:
+            started = now()
+            info, signature = _signature_check(deps, repo, child)
+            later = children[index + 1:]
+            if signature in _SIGNATURE_PENDING or signature == "signed":
+                # Ask the whole remaining wave before sleeping or shipping its first PR.
+                if refusal := check_later(later):
+                    return finish("refused", refusal)
+                if later and signature == "signed":
+                    info, signature = _signature_check(deps, repo, child)
+            if signature in _SIGNATURE_PENDING:
+                if deadline is None:
+                    deadline = started + max(0.0, float(limit))
+                while signature in _SIGNATURE_PENDING:
+                    remaining = deadline - now()
+                    if remaining <= 0:
+                        break
+                    pause(min(max(0.0, float(interval)), remaining))
+                    if now() >= deadline:
+                        break
+                    if refusal := check_later(later):
+                        return finish("refused", refusal)
+                    if now() >= deadline:
+                        break
+                    info, signature = _signature_check(deps, repo, child)
+        except entry.PhaseRefused as exc:
+            return finish("refused", exc.reason, exc.next_command)
+        if signature in _SIGNATURE_PENDING:
+            return finish("waiting", "awaiting_signature", deps.resume_command())
+        if signature not in ("signed", "merged"):
+            return finish("refused", signature)
+        if signature == "signed":
             try:
                 spec = json.loads(Path(child["spec"]).read_text(encoding="utf-8"))
                 allowed = _spec_allowed_files(spec, child["spec"]) if isinstance(spec, dict) else []
@@ -190,7 +191,10 @@ def run(
             for path in paths:
                 argv.extend(["--verdict", path])
             rc, output = deps.ship(argv)
-            info = deps.pull(repo, pr)
+            try:
+                info = entry_bot_repo.pull_child(repo, child, deps)
+            except entry.PhaseRefused as exc:
+                return finish("refused", exc.reason, exc.next_command)
             if not info.get("merged") or (info.get("head") or {}).get("sha") != head:
                 if rc:
                     lines = output.rstrip().splitlines()

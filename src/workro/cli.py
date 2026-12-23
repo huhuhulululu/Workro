@@ -17,7 +17,7 @@ import tempfile
 import sys
 from datetime import datetime, timezone
 
-from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_handoff, entry_ship, notify, plane_status, ship, signature_request
+from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
@@ -2371,17 +2371,22 @@ class _GoDeps:
         return notify.notify(run_dir, fields, origin, message_type, env=env)
 
 
-def _go_deferred(state_root, run_id):
+def _go_journal(state_root, run_id):
     if not state_root or not run_id or Path(run_id).name != run_id or run_id == "..":
-        return []
+        return {}
     path = Path(state_root) / "entry" / run_id / "journal.json"
     try:
         if path.is_symlink() or not path.is_file():
-            return []
-        deferred = json.loads(path.read_text(encoding="utf-8")).get("deferred")
-        return list(deferred) if isinstance(deferred, list) else []
+            return {}
+        journal = json.loads(path.read_text(encoding="utf-8"))
+        return journal if isinstance(journal, dict) else {}
     except (OSError, ValueError):
-        return []
+        return {}
+
+
+def _go_deferred(state_root, run_id):
+    deferred = _go_journal(state_root, run_id).get("deferred")
+    return list(deferred) if isinstance(deferred, list) else []
 
 
 def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
@@ -2396,8 +2401,10 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
         print(delivery.accept._redact_error_text(str(exc)), file=sys.stderr)
         result = entry._refused("handoff", "entry_state_unavailable")
     run_id = deps._run if deps else args.resume or ""
+    journal = _go_journal(state_root, run_id)
     _emit({"run": run_id, **{k: result[k] for k in ("phase", "status", "reason", "next_command")},
-           "deferred": _go_deferred(state_root, run_id)})
+           "deferred": _go_deferred(state_root, run_id),
+           "prs": entry_bot_repo.pr_links(journal.get("repo"), journal.get("children") or [])})
     return entry.exit_code(result)
 
 

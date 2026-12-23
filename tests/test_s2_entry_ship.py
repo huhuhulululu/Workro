@@ -3,14 +3,14 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
-from workro import entry_ship, notify
+from workro import entry, entry_ship, notify
 from workro.accept_policy import HIGH_RISK_REVIEW_ROLES
 from workro.deploy_hosts import checked_answer
 from workro.ledger import Ledger
 
-REPO, BASE, HEAD, MERGE, LAST = "org/demo", "b" * 40, "c" * 40, "d" * 40, "e" * 40
+REPO, BASE, HEAD, MERGE, LAST = entry.GO_REPOS[0], "b" * 40, "c" * 40, "d" * 40, "e" * 40
 
 
 def pull(merge=None, *, head=HEAD, closed=False):
@@ -23,6 +23,9 @@ class EntryShipTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.run_dir = Path(os.path.realpath(temp.name))
+        config = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.run_dir / "config")})
+        config.start()
+        self.addCleanup(config.stop)
         self.engine = self.run_dir / "engine"
         self.ledger = Ledger(str(self.engine))
         spec = self.run_dir / "spec.json"
@@ -196,7 +199,7 @@ class EntryShipTests(unittest.TestCase):
                                dict(row2, type="accept", status="accepted", commit=BASE, sha=HEAD)])
         child2 = dict(self.child, child_run="c2", task="b", pr=8, engine_state_dir=str(engine_w2))
         self.journal["children"] = [self.child, child2]
-        self.deps.pull.side_effect = [pull(), pull(MERGE), pull(), pull(LAST)]
+        self.deps.pull.side_effect = [pull(), pull(), pull(), pull(MERGE), pull(), pull(LAST)]
         result = self.phase("done", "ok")
         self.assertEqual(result["updates"]["merges"], {"7": MERGE, "8": LAST})
         self.assertEqual(self.deps.ship.call_args_list, [
@@ -215,8 +218,9 @@ class EntryShipTests(unittest.TestCase):
 
     def test_signature_poll_merges_in_one_call_and_stops_on_refusals(self):
         self.assertEqual(entry_ship.SIGNATURE_WAIT_SECONDS, 12 * 60 * 60)
+        self.assertEqual(entry_ship.SIGNATURE_POLL_SECONDS, 60.0)
         self.review()
-        self.deps.pull.side_effect = [pull(), pull(MERGE)]
+        self.deps.pull.side_effect = [pull(), pull(), pull(), pull(MERGE)]
         self.deps.request_signature.side_effect = [
             {"state": "awaiting_signature"}, {"state": "awaiting_signature"}, {"state": "signed"},
         ]
@@ -259,12 +263,13 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual((res["next_command"], res["updates"]["merges"]), ("workro resume --run r1", {}))
         self.assertEqual((sleeps, self.deps.request_signature.call_count), ([10.0, 10.0, 5.0], 3))
         self.deps.ship.assert_not_called()
-        # Subsequent resume after outer limit does a single check and does not open another 12h poll.
+        # Resume after the outer limit starts a fresh wait.
         sleeps.clear()
         self.deps.request_signature.reset_mock()
-        res2 = self.phase("waiting", "awaiting_signature", wait_seconds=12 * 60 * 60, poll_seconds=15,
+        res2 = self.phase("waiting", "awaiting_signature", wait_seconds=25, poll_seconds=10,
                           monotonic=lambda: now[0], sleep=fake_sleep)
-        self.assertEqual((res2["next_command"], sleeps, self.deps.request_signature.call_count), ("workro resume --run r1", [], 1))
+        self.assertEqual((res2["next_command"], sleeps, self.deps.request_signature.call_count),
+                         ("workro resume --run r1", [10.0, 10.0, 5.0], 3))
 
         # Deadline already due after an unanswered check returns waiting without sleeping.
         due_dir = self.run_dir / "due"
@@ -281,7 +286,7 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual((res_due["status"], res_due["reason"], sleeps, self.deps.request_signature.call_count),
                          ("waiting", "awaiting_signature", [], 1))
 
-        # Kill mid-poll and resume: single check only, no second 12h poll while unsigned.
+        # Kill mid-poll and resume: an old wait marker does not prevent polling.
         kill_dir = self.run_dir / "killed"
         kill_dir.mkdir()
         class _Kill(BaseException):
@@ -295,16 +300,19 @@ class EntryShipTests(unittest.TestCase):
             entry_ship.run(kill_dir, self.journal, deps=self.deps, wait_seconds=12 * 60 * 60, poll_seconds=15,
                            monotonic=lambda: 0.0, sleep=kill_on_sleep)
         self.assertEqual(self.deps.request_signature.call_count, 1)
-        res_resume = entry_ship.run(kill_dir, self.journal, deps=self.deps, wait_seconds=12 * 60 * 60, poll_seconds=15,
-                                    monotonic=lambda: 0.0, sleep=lambda _: self.fail("resume must not poll"))
+        (kill_dir / f"signature-wait-7-{HEAD}.json").touch()
+        sleeps.clear()
+        res_resume = entry_ship.run(kill_dir, self.journal, deps=self.deps, wait_seconds=25, poll_seconds=10,
+                                    monotonic=lambda: now[0], sleep=fake_sleep)
         self.assertEqual((res_resume["status"], res_resume["reason"], res_resume["next_command"],
                           self.deps.request_signature.call_count),
-                         ("waiting", "awaiting_signature", "workro resume --run r1", 2))
+                         ("waiting", "awaiting_signature", "workro resume --run r1", 4))
+        self.assertEqual(sleeps, [10.0, 10.0, 5.0])
         self.deps.ship.assert_not_called()
 
     def test_signature_is_not_polled_after_sleep_crosses_deadline(self):
         self.review()
-        self.deps.pull.side_effect = [pull(), pull(MERGE)]
+        self.deps.pull.return_value = pull()
         now, sleeps = [0.0], []
 
         def oversleep(seconds):
@@ -326,16 +334,17 @@ class EntryShipTests(unittest.TestCase):
         head2 = "f" * 40
         self.journal["children"].append(dict(self.child, child_run="c2", task="b", pr=8, head=head2))
         self.review("c2-rev", head=head2)
+        self.deps.pull.side_effect = [pull(), pull(head=head2)]
         self.deps.request_signature.return_value = {"state": "awaiting_signature"}
         first = self.phase("waiting", "awaiting_signature", wait_seconds=0)
         self.journal.update(reason=first["reason"], **first["updates"])
-        self.deps.pull.side_effect = [pull(MERGE), pull(head=head2), pull(LAST, head=head2)]
+        self.deps.pull.side_effect = [pull(MERGE), pull(head=head2), pull(head=head2), pull(LAST, head=head2)]
         self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}, {"state": "signed"}]
         sleep = Mock()
         result = self.phase("done", "ok", wait_seconds=25, poll_seconds=10, monotonic=lambda: 0.0, sleep=sleep)
         sleep.assert_called_once_with(10.0)
-        self.assertEqual(self.deps.request_signature.call_args_list, [call(REPO, 7, HEAD, "normal"),
-                         call(REPO, 8, head2, "normal"), call(REPO, 8, head2, "normal")])
+        self.assertEqual(self.deps.request_signature.call_args_list, [call(REPO, 7, HEAD, "normal")]
+                         + [call(REPO, 8, head2, "normal")] * 3)
         self.assertEqual(result["updates"]["merges"], {"7": MERGE, "8": LAST})
         self.deps.ship.assert_called_once()
         self.deps.deploy.assert_called_once()
@@ -346,7 +355,7 @@ class EntryShipTests(unittest.TestCase):
         first = self.phase("refused", "ship_refused: workro-ship: ship_busy")
         self.journal.update(reason=first["reason"], **first["updates"])
         self.deps.deploy.assert_not_called()
-        self.deps.pull.side_effect = [pull(), pull(MERGE)]
+        self.deps.pull.side_effect = [pull(), pull(), pull(MERGE)]
         self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}, {"state": "signed"}]
         sleep = Mock()
         result = self.phase("done", "ok", wait_seconds=25, poll_seconds=10, monotonic=lambda: 0.0, sleep=sleep)
@@ -355,3 +364,44 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual(result["updates"]["merges"], {"7": MERGE})
         self.assertEqual(self.deps.ship.call_count, 2)
         self.deps.deploy.assert_called_once()
+
+    def test_retries_signature_reads_from_first_check_to_deadline(self):
+        self.review()
+        now, sleeps = [0.0], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        for failures in (("statuses_unverified",), ("awaiting_signature", "comments_unverified"),
+                         ("pr_unverified", "merger_missing", "statuses_snapshot_unstable")):
+            with self.subTest(failures=failures):
+                now[0] = 0
+                sleeps.clear()
+                self.deps.pull.return_value = pull()
+                self.deps.request_signature.side_effect = [{"state": state} for state in (*failures, "signed")]
+                self.deps.ship.side_effect = lambda _: setattr(self.deps.pull, "return_value", pull(MERGE)) or (0, "")
+                result = self.phase("done", "ok", wait_seconds=300, monotonic=lambda: now[0], sleep=sleep)
+                self.assertEqual(result["updates"]["merges"], {"7": MERGE})
+                self.assertEqual(sleeps, [60.0] * len(failures))
+
+        self.deps.pull.return_value = pull()
+        self.deps.request_signature.side_effect = None
+        self.deps.request_signature.return_value = {"state": "statuses_unverified"}
+        self.deps.ship.reset_mock()
+        self.deps.deploy.reset_mock()
+        result = self.phase("waiting", "awaiting_signature", wait_seconds=125, monotonic=lambda: now[0], sleep=sleep)
+        self.assertEqual((result["next_command"], result["updates"]["merges"], sleeps[-3:]),
+                         ("workro resume --run r1", {}, [60.0, 60.0, 5.0]))
+        self.deps.ship.assert_not_called()
+        self.deps.deploy.assert_not_called()
+
+    def test_poll_detects_rejection_of_later_pr_before_first_is_signed(self):
+        self.journal["children"].append(dict(self.child, child_run="c2", task="b", pr=8))
+        self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}] * 2 + [{"state": "rejected"}]
+        sleep = Mock()
+        result = self.phase("refused", "rejected", monotonic=lambda: 0.0, sleep=sleep)
+        sleep.assert_called_once_with(60.0)
+        self.assertEqual(result["updates"]["merges"], {})
+        self.assertEqual([args[1] for args, _ in self.deps.request_signature.call_args_list], [7, 8, 8])
+        self.deps.ship.assert_not_called()

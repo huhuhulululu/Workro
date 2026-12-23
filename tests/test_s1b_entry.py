@@ -184,8 +184,11 @@ class EntryAcceptanceTests(unittest.TestCase):
                     self.assertEqual([c["child_run"] for c in journal["children"]], [f"{run}-1", f"{run}-w2-1"])
 
     def test_repo_not_enabled(self):
-        end = entry.start(GOAL, "other/Repo", risk="normal", state_root=self.root, deps=self.deps)
-        self.assertEqual(end["reason"], "repo_not_enabled")
+        config = self.root.parent / "config"
+        config.mkdir()
+        with mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(config)}):
+            end = entry.start(GOAL, "other/Repo", risk="normal", state_root=self.root, deps=self.deps)
+        self.assertEqual(end["reason"], "repo_policy_missing")
         self.assertFalse(self.root.exists())
 
     def test_missing_phase(self):
