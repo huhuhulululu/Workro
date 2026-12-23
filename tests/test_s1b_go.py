@@ -8,7 +8,7 @@ from unittest import mock
 from tests._helpers_cli_run import any_stages, ensure_bare, git_identity_env, plane_limits, policy_docs, readings_without_valid, write_exec, write_json_docs
 from tests.test_s9_intake_split import _task
 from tests.test_workro_run import FAKE_CAPACITY_SCRIPT
-from workro import cli, engine_checkout, entry, intake_split, ship, split_worker
+from workro import cli, engine_checkout, entry, entry_ship, intake_split, ship, split_worker
 
 REPO = entry.GO_REPOS[0]
 ROOT_TREE = Path(__file__).resolve().parent.parent
@@ -52,9 +52,14 @@ if args[:2] == ["orchestration", "worker-start"]:
     if m := re.search(r"verdict json to (\\S+\\.verdict\\.json)", spec):
         vp = Path(m.group(1)); vp.parent.mkdir(parents=True, exist_ok=True)
         base, tip = re.search(r"\\(([0-9a-f]{{40}})\\.\\.([0-9a-f]{{40}})\\)", spec).groups(); wt = upd(lambda st: st["wts"][tip])
-        vp.write_text(json.dumps({{"repo": {repo!r}, "base": base, "tip": tip, "diff_sha256": accept.compute_diff_sha256(wt, base, tip)[0], "verdict": "approve"}}), encoding="utf-8")
+        verdict = "reject: needs fix" if ctrl.get("reject_review") and n <= 3 else "approve"
+        vp.write_text(json.dumps({{"repo": {repo!r}, "base": base, "tip": tip, "diff_sha256": accept.compute_diff_sha256(wt, base, tip)[0], "verdict": verdict}}), encoding="utf-8")
         rec("succeeded", wt, str(vp))
     if ctrl.get("fail_writer"): rec("failed", ctrl["repo"])
+    if ctrl.get("hang_writer") or (ctrl.get("hang_rework_writer") and n >= 4):
+        upd(lambda st: st["d"].__setitem__(did, {{"state": "running", "liveness": "running", "term": term}}))
+        print(orca_probe.format_receipt_line(did, task_id=tid, agent=flag("--agent"), model=flag("--model"), terminal=term, workspace=f"{proj}::{{ctrl['repo']}}"))
+        sys.exit(0)
     wt = R / f"wt-{{n}}"; env = {{**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "workro-test.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "workro-test.invalid"}}
     upd(lambda st: subprocess.run(["git", "-C", ctrl["repo"], "worktree", "add", "-q", "-b", f"wt-{{n}}", str(wt), flag("--base-branch")], check=True, env=env))
     target = re.search(r"Allowed files: ([^,\\n]+)", spec).group(1).strip(); (wt / target).write_text(f"updated {{n}}\\n", encoding="utf-8")
@@ -175,6 +180,7 @@ class GoEndToEndTests(unittest.TestCase):
         self.engine_src, self.engine_sha = self._engine_src, self._engine_sha
         self.engine_sha_2, self.engine_sha_3 = self._engine_sha_2, self._engine_sha_3
         self._drive_cmds = []
+        self._drive_kw = []
         self.git_env = git_identity_env(self.home, isolate_config=True)
         git = self._git
         ensure_bare(self.remote)
@@ -233,11 +239,14 @@ class GoEndToEndTests(unittest.TestCase):
         def b_sub(cmd, *a, **kw):
             if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
                 self._drive_cmds.append((list(cmd), kw.get("cwd")))
+                self._drive_kw.append(dict(kw))
                 cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "60"]
                 kw["timeout"] = 90
             return orig_sub(cmd, *a, **kw)
         for p in (mock.patch.object(ship, "parse_args", side_effect=b_ship),
                   mock.patch.object(split_worker, "worker_reply_source", side_effect=lambda *a, **kw: orig_src(*a, timeout_s=15.0, poll_s=0.05, **kw)),
+                  mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0.0),
+                  mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 0.01),
                   mock.patch.object(cli.subprocess, "run", side_effect=b_sub)):
             p.start(); self.addCleanup(p.stop)
 
@@ -576,6 +585,8 @@ sys.exit(cli.main())
         self._assert_no_sentinel(sentinel, hcfg / "state", p_sp.stdout, p_sp.stderr, p_go.stdout, p_go.stderr)
         deploy = json.loads((hcfg / "deploy.json").read_text(encoding="utf-8")); deploy.pop("vendor_env_file")
         (hcfg / "deploy.json").write_text(json.dumps(deploy), encoding="utf-8")
+        ship_copy = copy_tree / "src" / "workro" / "entry_ship.py"
+        ship_copy.write_text(ship_copy.read_text(encoding="utf-8").replace("SIGNATURE_WAIT_SECONDS = 12 * 60 * 60", "SIGNATURE_WAIT_SECONDS = 0", 1), encoding="utf-8")
         p_sh, d_sh = self._run_bin(copy_tree / "bin" / "workro", ["go", "--resume", d_go["run"]], outside, min_env, timeout=30)
         self.assertEqual((p_sh.returncode, d_sh["phase"], d_sh["status"], d_sh["reason"]), (20, "ship", "waiting", "awaiting_signature"), p_sh.stderr)
 
@@ -1175,6 +1186,109 @@ sys.exit(cli.main())
         e1 = json.loads((self.state / "entry" / run1 / "engine" / "runs" / f"{run1}-1" / "engine.json").read_text())
         e2 = json.loads((self.state / "entry" / run2 / "engine" / "runs" / f"{run2}-1" / "engine.json").read_text())
         self.assertEqual((e1["commit"], e2["commit"]), (self.engine_sha, self.engine_sha_2))
+
+    def test_ship_signature_poll_and_kill_resume_end_to_end(self):
+        class _Kill(BaseException):
+            pass
+
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
+            dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"]),
+        ]})
+        rc, doc, _, err = self._go("Update alpha and beta.", "--repo", REPO)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
+        run_id = doc["run"]
+        cmd = self._drive_cmds[-1][0]
+        self.assertIn("--timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--timeout") + 1], "5400")
+        self.assertNotIn("timeout", self._drive_kw[-1])
+        journal = json.loads((self.state / "entry" / run_id / "journal.json").read_text())
+        pr1, head1 = str(journal["children"][0]["pr"]), journal["children"][0]["head"]
+        pr2, head2 = str(journal["children"][1]["pr"]), journal["children"][1]["head"]
+
+        # Poll PR 1 until signed -> merges PR 1 in this call; then post PR 2 request and kill during PR 2 poll.
+        now, sleeps = [0.0], []
+        def poll_step(dt):
+            sleeps.append(dt); now[0] += dt
+            if len(sleeps) == 2:
+                self._sign(head1)
+            elif len(sleeps) == 3:
+                raise _Kill()
+        with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 12 * 60 * 60), \
+                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 15.0), \
+                mock.patch.object(entry_ship, "_monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(entry_ship, "_sleep", side_effect=poll_step), \
+                self.assertRaises(_Kill):
+            self._run_next(doc)
+        gh_mid = self._gh_state()
+        sig_comments = lambda pr: [c for c in gh_mid["comments"].get(pr, []) if "workro-signature-request" in c["body"]]
+        self.assertEqual((sleeps, gh_mid["merges"], len(sig_comments(pr1)), len(sig_comments(pr2))),
+                         ([15.0, 15.0, 15.0], 1, 1, 1))
+
+        # Resume while PR 2 is still unsigned: single check only, no second request, no 12h poll.
+        with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 12 * 60 * 60), \
+                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 15.0), \
+                mock.patch.object(entry_ship, "_sleep", side_effect=AssertionError("resume must not poll")):
+            rc_r, d_r, _, err_r = self._go("--resume", run_id)
+        self.assertEqual((rc_r, d_r["phase"], d_r["status"], d_r["reason"]), (20, "ship", "waiting", "awaiting_signature"), err_r)
+        self.assertIn(f"--resume {run_id}", d_r["next_command"])
+        gh_after = self._gh_state()
+        pr2_sig = [c for c in gh_after["comments"].get(pr2, []) if "workro-signature-request" in c["body"]]
+        self.assertEqual((gh_after["merges"], len(pr2_sig)), (1, 1))
+        # Sign PR 2 and resume -> merges PR 2 and finishes at deploy_by_hand.
+        self._sign(head2)
+        rc_end, d_end, _, err_end = self._run_next(d_r)
+        self.assertEqual((rc_end, d_end["phase"], d_end["status"], d_end["reason"]), (20, "ship", "waiting", "deploy_by_hand"), err_end)
+        self.assertEqual(self._gh_state()["merges"], 2)
+
+    def test_drive_timeout_and_writer_budget_cutoff_reasons(self):
+        class _Kill(BaseException):
+            pass
+
+        orig_sub = subprocess.run
+        recorded = []
+        def short_timeout_sub(cmd, *a, **kw):
+            if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                recorded.append((list(cmd), dict(kw)))
+                cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "0.2"]
+                kw["timeout"] = 60
+            return orig_sub(cmd, *a, **kw)
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]}, hang_writer=True)
+        with mock.patch.object(cli.subprocess, "run", side_effect=short_timeout_sub):
+            rc, doc, _, err = self._go("Cut off by timeout.", "--repo", REPO)
+        self.assertEqual((rc, doc["phase"], doc["status"]), (1, "drive", "refused"), err)
+        cmd, kw = recorded[-1]
+        self.assertEqual(cmd[cmd.index("--timeout") + 1], "5400")
+        self.assertNotIn("timeout", kw)
+        self.assertIn("5400", doc["reason"])
+        self.assertIn("timed out", doc["reason"])
+        self.assertNotIn("slot ended with the driver", doc["reason"])
+        self.assertIn("slot ended with the driver", err)
+
+        # Writer budget cut-off: round 1 rejected, round 2 rework writer hangs until persisted writer budget expires.
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]},
+                       reject_review=True, hang_rework_writer=True)
+        (self.root / "orca-state.json").unlink(missing_ok=True)
+        budget_wrapper = (
+            "import pathlib, runpy, sys; "
+            "sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parent.parent / 'src')); "
+            "from workro import accept, accept_policy; "
+            "orig = accept_policy.pause_review_clock; "
+            "f = lambda p, s, att, _b: orig(p, s, att, 0.1); "
+            "accept.pause_review_clock = accept_policy.pause_review_clock = f; "
+            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        def short_budget_sub(cmd, *a, **kw):
+            if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                cmd = [cmd[0], "-B", "-c", budget_wrapper, *cmd[2:], "--poll-interval", "0.05", "--timeout", "60"]
+                kw["timeout"] = 90
+            return orig_sub(cmd, *a, **kw)
+        with mock.patch.object(cli.subprocess, "run", side_effect=short_budget_sub):
+            rc_wb, doc_wb, _, err_wb = self._go("Cut off by writer budget.", "--repo", REPO)
+        self.assertEqual((rc_wb, doc_wb["phase"], doc_wb["status"]), (1, "drive", "refused"), err_wb)
+        self.assertIn("writer budget", doc_wb["reason"].lower())
+        self.assertNotIn("slot ended with the driver", doc_wb["reason"])
+        self.assertIn("slot ended with the driver", err_wb)
 
 
 if __name__ == "__main__":
