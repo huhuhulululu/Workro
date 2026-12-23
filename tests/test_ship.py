@@ -181,6 +181,7 @@ class ShipTest(unittest.TestCase):
             if args[2] == "--pre-check-only":
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
             self.assertEqual(args[:1], ["--tier"], args)
+            self.interrupt("before_merge")
             expected_tier = "high" if self.task["risk"] == "high" else "normal"
             self.assertEqual(args[1], expected_tier)
             self.merge_tiers.append(args[1])
@@ -300,7 +301,9 @@ class ShipTest(unittest.TestCase):
             return self.run
         if endpoint == "issues/7/comments":
             if not data:
-                return self.comments
+                page = int(args[1].split("&page=")[1])
+                return self.comments[(page - 1) * 100:page * 100]
+            self.interrupt("before_comment")
             self.comments.append(data)
             self.calls.append("comment")
             if self.on_comment:
@@ -706,8 +709,8 @@ class ShipTest(unittest.TestCase):
 
     def test_s6_interrupted_merge_still_open(self):
         self.interrupt_at("merge")
-        self.refuse("merge_unverified")
-        self.assertEqual(len(self.merges), 1)
+        self.success()
+        self.assertEqual((len(self.merges), len(self.dispatches), len(self.comments)), (2, 1, 1))
 
     def test_s6_interrupted_after_merge(self):
         self.interrupt_at("after_merge")

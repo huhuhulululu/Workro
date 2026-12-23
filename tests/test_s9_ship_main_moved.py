@@ -136,7 +136,7 @@ class ShipMainMoved(unittest.TestCase):
         self.assertEqual((len(self.cli.dispatches), len(self.cli.merges)), (1, 1))
         self.assert_completed(MAIN, RUN, mail)
 
-    def test_m3_merging_with_open_pr_stays_unverified(self):
+    def test_m3_merging_with_open_pr_rechecks_signatures_before_rebind(self):
         self.cli.merge_result = "open"
         self.fix.merge_exit = 9
         gh = self.cli.gh
@@ -151,10 +151,15 @@ class ShipMainMoved(unittest.TestCase):
         self.assertEqual(self.fix.phase(), "merging")
         self.cli.gh = gh
         self.move_main(OTHER)
-        self.cli.refuse("merge_unverified")
-        self.assertEqual(self.fix.phase(), "merging")
-        self.assertEqual(self.record()["binding"]["main"], MAIN)
-        self.assertEqual((len(self.cli.dispatches), len(self.cli.merges)), (1, 1))
+        before = self.record()
+        self.cli.blind = "failure"
+        self.cli.refuse("blind_not_success")
+        self.assertEqual(self.record(), dict(before, phase="commented"))
+        self.assertEqual((len(self.cli.dispatches), len(self.cli.comments), len(self.cli.merges)), (1, 1, 1))
+        self.cli.blind, self.cli.merge_result, self.fix.merge_exit = "success", "merged", 0
+        self.assert_completed(OTHER, RUN + 1, self.cli.success())
+        self.assertEqual([item["base_sha"] for item in self.cli.dispatches], [MAIN, OTHER])
+        self.assertEqual(len(self.cli.merges), 2)
 
     def test_m4_interrupted_gate_then_main_moved_rebinds(self):
         self.cli.interrupt_at("gate")
