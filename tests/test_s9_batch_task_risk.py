@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
+import shlex
 import json
 import os
 from pathlib import Path
@@ -556,6 +557,7 @@ class BatchTaskRiskTests(unittest.TestCase):
             implement_placement=None,
             no_rework=False,
             scope_check_off=True,
+            no_auto_merge=False,
             retry_failed=False,
         )
         with redirect_stdout(io.StringIO()):
@@ -640,6 +642,137 @@ class BatchTaskRiskTests(unittest.TestCase):
                 Mock(),
             )
         spy.assert_not_called()
+
+    def test_independent_batch_failure_resume_command_preserves_no_auto_merge(self) -> None:
+        s_ok = self._write_spec("noam-ok.json", {
+            "task_file": "task.txt",
+            "allowed_files": ["a.txt"],
+            "verify": ["true"],
+            "title": "Ok task",
+        })
+        s_fail = self._write_spec("noam-fail.json", {
+            "task_file": "task.txt",
+            "allowed_files": ["b.txt"],
+            "verify": ["true"],
+            "title": "Fail task",
+        })
+
+        def fake_run_task(args, raw_argv, batch=False):
+            if args.title == "Fail task":
+                raise RuntimeError("simulated failure")
+            return TIP_SHA
+
+        base_ns = dict(
+            task_spec=[str(s_ok), str(s_fail)],
+            repo=REPO_KEY,
+            data_level="normal",
+            config_dir=str(self.cfg_dir),
+            state_dir=str(self.state_dir),
+            risk="normal",
+            base_branch="main",
+            base_sha=None,
+            plan_file=None,
+            poll_interval=0.01,
+            timeout=10.0,
+            implement_placement=None,
+            no_rework=False,
+            scope_check_off=False,
+            retry_failed=False,
+        )
+        for no_auto_merge, run_id in ((True, "noam-on"), (False, "noam-off")):
+            with self.subTest(no_auto_merge=no_auto_merge):
+                stderr = io.StringIO()
+                ns = argparse.Namespace(**base_ns, run_id=run_id, no_auto_merge=no_auto_merge)
+                raw_argv = ["--repo", REPO_KEY, "--data-level", "normal", "--risk", "normal"]
+                if no_auto_merge:
+                    raw_argv.append("--no-auto-merge")
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    ok = plan_check.run_task_specs(
+                        ns,
+                        raw_argv,
+                        ("normal", "local_only", "phi"),
+                        self.driver,
+                        fake_run_task,
+                        ThreadPoolExecutor,
+                        Mock(),
+                    )
+                self.assertFalse(ok)
+                err = stderr.getvalue()
+                prefix = f"[{run_id}-2] Next command:"
+                next_lines = [ln for ln in err.splitlines() if ln.startswith(prefix)]
+                self.assertEqual(len(next_lines), 1, err)
+                toks = shlex.split(next_lines[0].split("Next command:", 1)[1].strip())
+                count = toks.count("--no-auto-merge")
+                if no_auto_merge:
+                    self.assertEqual(count, 1, toks)
+                else:
+                    self.assertEqual(count, 0, toks)
+
+    def test_dependency_batch_failure_resume_command_unchanged_with_no_auto_merge(self) -> None:
+        dep_parent = self._write_spec("noam-dag-parent.json", {
+            "id": "noam-dag-parent",
+            "task_file": "task.txt",
+            "allowed_files": ["a.txt"],
+            "verify": ["true"],
+            "title": "DAG parent fail",
+            "owned_interfaces": ["api.noam_dag"],
+            "depends_on": [],
+        })
+        dep_child = self._write_spec("noam-dag-child.json", {
+            "id": "noam-dag-child",
+            "task_file": "task.txt",
+            "allowed_files": ["b.txt"],
+            "verify": ["true"],
+            "title": "DAG child",
+            "imports": ["api.noam_dag"],
+            "depends_on": [{"id": "noam-dag-parent", "evidence": {"kind": "interface", "ref": "api.noam_dag"}}],
+        })
+
+        def fake_run_task(args, raw_argv, batch=False):
+            if args.title == "DAG parent fail":
+                raise RuntimeError("simulated failure")
+            return TIP_SHA
+
+        stderr = io.StringIO()
+        ns = argparse.Namespace(
+            task_spec=[str(dep_parent), str(dep_child)],
+            repo=REPO_KEY,
+            data_level="normal",
+            config_dir=str(self.cfg_dir),
+            state_dir=str(self.state_dir),
+            risk="normal",
+            run_id="noam-dag",
+            base_branch="main",
+            base_sha=None,
+            plan_file=None,
+            poll_interval=0.01,
+            timeout=10.0,
+            implement_placement=None,
+            no_rework=False,
+            scope_check_off=False,
+            no_auto_merge=True,
+            retry_failed=False,
+        )
+        raw_argv = ["--repo", REPO_KEY, "--data-level", "normal", "--risk", "normal", "--no-auto-merge"]
+        with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            ok = plan_check.run_task_specs(
+                ns,
+                raw_argv,
+                ("normal", "local_only", "phi"),
+                self.driver,
+                fake_run_task,
+                ThreadPoolExecutor,
+                Mock(),
+            )
+        self.assertFalse(ok)
+        err = stderr.getvalue()
+        prefix = "[noam-dag-1] Next command:"
+        next_lines = [ln for ln in err.splitlines() if ln.startswith(prefix)]
+        self.assertEqual(len(next_lines), 1, err)
+        toks = shlex.split(next_lines[0].split("Next command:", 1)[1].strip())
+        self.assertEqual(toks.count("--no-auto-merge"), 1, toks)
+        self.assertIn("--run-id", toks)
+        self.assertEqual(toks[toks.index("--run-id") + 1], "noam-dag")
 
 
 if __name__ == "__main__":
