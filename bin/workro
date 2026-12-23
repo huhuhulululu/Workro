@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+unset CDPATH
 self=$0
 case "$self" in */*) ;; *) self=$(command -v -- "$self" || printf '%s\n' "./$self") ;; esac
 case "$self" in -*) self="./$self" ;; esac

@@ -24,7 +24,7 @@ sp, lp, log = R / "orca-state.json", R / "orca.lock", R / "orca-log.jsonl"
 def upd(fn):
     with lp.open("a+") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        st = json.loads(sp.read_text()) if sp.exists() else {{"n": 0, "d": {{}}, "inbox": {{}}, "wts": {{}}}}
+        st = json.loads(sp.read_text()) if sp.exists() else {{"n": 0, "d": {{}}, "inbox": {{}}, "wts": {{}}, "terms": {{}}, "launch_n": 0}}
         res = fn(st); tmp = sp.with_suffix(".tmp"); tmp.write_text(json.dumps(st)); tmp.replace(sp); return res
 upd(lambda st: log.open("a").write(json.dumps(args) + "\\n"))
 ctrl = json.loads((R / "orca-ctrl.json").read_text())
@@ -32,10 +32,23 @@ flag = lambda k: args[args.index(k) + 1] if k in args else None
 out = lambda obj: (print(json.dumps(obj)), sys.exit(0))
 if args[:3] == ["orchestration", "worker-start", "--help"]: print(orca_probe.build_fake_worker_start_help()); sys.exit(0)
 if args[:2] == ["repo", "list"]: print(orca_probe.build_fake_repo_list_json([{{"id": {proj!r}, "path": ctrl["repo"], "displayName": "w"}}])); sys.exit(0)
-if args[:2] == ["agent", "launch"]: out({{"ok": True, "result": {{"operationId": "op-go-1", "outcome": {{"sessionId": "sess-go-1"}}}}}})
-if args[:2] in (["orchestration", "send"], ["orchestration", "worker-release"], ["orchestration", "worker-stop"]): out({{"ok": True}})
+if args[:2] == ["agent", "launch"]:
+    if ctrl.get("refuse_launch_selector"):
+        n = upd(lambda st: st.__setitem__("launch_n", st.get("launch_n", 0) + 1) or st["launch_n"])
+        if n == 1:
+            print(json.dumps({{"id": "req-1", "ok": False, "error": {{"code": "selector_not_found", "data": {{"selector": "path:/missing", "validSelectorForms": ["path:<path>"], "suggestions": [], "nextSteps": []}}}}}}))
+            sys.exit(1)
+    out({{"ok": True, "result": {{"operationId": "op-go-1", "outcome": {{"kind": "synthetic-session", "sessionId": "sess-go-1", "handle": "handle-go-1", "tabId": "tab-go-1"}}}}}})
+if args[:2] in (["orchestration", "send"], ["orchestration", "worker-stop"]): out({{"ok": True}})
+if args[:2] == ["orchestration", "worker-release"]:
+    upd(lambda st: (st.get("terms", {{}}).pop(st["d"][flag("--dispatch")]["term"], None), st)[1]); out({{"ok": True}})
 if args[:2] == ["orchestration", "worker-list"]: out({{"ok": True, "result": {{"workers": []}}}})
-if args[:2] == ["terminal", "close"]: out({{"ok": True, "result": {{"close": {{"handle": flag("--terminal"), "ptyKilled": True}}}}}})
+if args[:2] == ["terminal", "close"]:
+    term = flag("--terminal")
+    terms = upd(lambda st: st.setdefault("terms", {{}}))
+    if term not in terms:
+        print(json.dumps({{"ok": False, "error": {{"code": "terminal_handle_stale"}}}})); sys.exit(1)
+    out({{"ok": True, "result": {{"close": {{"handle": term, "ptyKilled": True}}}}}})
 if args[:2] == ["orchestration", "worker-show"]:
     d = upd(lambda st: st["d"][flag("--dispatch")])
     out({{"ok": True, "result": {{"dispatchId": flag("--dispatch"), "runId": "r1", "taskId": "t1", "state": d["state"], "liveness": d["liveness"], "terminal": d["term"], "stage": "settled"}}}})
@@ -46,7 +59,7 @@ if args[:2] == ["orchestration", "worker-start"]:
     spec = Path(flag("--spec-file")).read_text(encoding="utf-8")
     n = upd(lambda st: st.__setitem__("n", st["n"] + 1) or st["n"])
     did, tid, term = f"ctx_go_{{n}}", f"task_go_{{n}}", f"term_go_{{n}}"
-    rec = lambda s, ws, rp=None, tip=None: (upd(lambda st: ((tip and st["wts"].__setitem__(tip, ws)), st["d"].__setitem__(did, {{"state": s, "liveness": "exited", "term": term}}), st["inbox"].__setitem__(did, {{"dispatchId": did, "taskId": tid, "outcome": s, **({{"reportPath": rp}} if rp else {{}})}}))), print(orca_probe.format_receipt_line(did, task_id=tid, agent=flag("--agent"), model=flag("--model"), terminal=term, workspace=f"{proj}::{{ws}}")), sys.exit(0))
+    rec = lambda s, ws, rp=None, tip=None: (upd(lambda st: ((tip and st["wts"].__setitem__(tip, ws)), st["d"].__setitem__(did, {{"state": s, "liveness": "exited", "term": term}}), st.setdefault("terms", {{}}).__setitem__(term, did), st["inbox"].__setitem__(did, {{"dispatchId": did, "taskId": tid, "outcome": s, **({{"reportPath": rp}} if rp else {{}})}}))), print(orca_probe.format_receipt_line(did, task_id=tid, agent=flag("--agent"), model=flag("--model"), terminal=term, workspace=f"{proj}::{{ws}}")), sys.exit(0))
     if m := re.search(r"^Write the plan JSON reply to: (.+)$", spec, re.M):
         Path(m.group(1).strip()).write_text(json.dumps(ctrl["plan"]), encoding="utf-8"); rec("succeeded", ctrl["repo"])
     if m := re.search(r"verdict json to (\\S+\\.verdict\\.json)", spec):
@@ -505,6 +518,16 @@ sys.exit(cli.main())
         for exe in (ROOT_TREE / "bin" / "workro", link):
             proc, doc = self._run_bin(exe, ["go", "--resume", "unknown-run-id"], outside, min_env, timeout=15)
             self.assertEqual((proc.returncode, len(proc.stdout.splitlines()), doc["phase"], doc["status"], doc["reason"]), (1, 1, "handoff", "refused", "unknown_run"), proc.stderr)
+        nest = outside / "nest"; tools = nest / "tools"
+        tools.mkdir(parents=True)
+        shutil.copy(ROOT_TREE / "bin" / "workro", tools / "workro")
+        (tools / "workro").chmod(0o755)
+        shutil.copytree(ROOT_TREE / "src", nest / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        cdpath_env = {**min_env, "CDPATH": f".:{outside}:.{os.pathsep}/tmp"}
+        for exe, cwd in ((link, outside), ("./workro", tools)):
+            proc, doc = self._run_bin(exe, ["go", "--resume", "unknown-run-id"], cwd, cdpath_env, timeout=15)
+            self.assertEqual((proc.returncode, len(proc.stdout.splitlines()), doc["phase"], doc["status"], doc["reason"]),
+                             (1, 1, "handoff", "refused", "unknown_run"), proc.stderr)
         decoy = self.root / "decoy-pkg"; (decoy / "workro").mkdir(parents=True)
         (decoy / "workro" / "__init__.py").write_text('raise RuntimeError("wrong workro")\n', encoding="utf-8")
         probe, seen = self.root / "orca-pp.py", self.root / "seen-pp.json"
@@ -515,6 +538,26 @@ sys.exit(cli.main())
         proc, doc = self._run_bin(ROOT_TREE / "bin" / "workro", ["go", "Check path.", "--repo", REPO], outside, {**min_env, "PYTHONPATH": str(decoy)}, timeout=15)
         rec = json.loads(seen.read_text(encoding="utf-8"))
         self.assertEqual((proc.returncode, doc["status"], rec["pp"].split(os.pathsep), rec["cwd"]), (20, "waiting", [str(ROOT_TREE / "src"), str(decoy)], str(outside)), proc.stderr)
+
+    def test_bare_env_selector_not_found_handoff_on_resume(self):
+        outside, hcfg, _, min_env = self._bare_setup()
+        for key in ("ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN"):
+            min_env.pop(key, None)
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]},
+                       refuse_launch_selector=True)
+        launches = lambda: [a for line in (self.root / "orca-log.jsonl").read_text().splitlines()
+                            if (a := json.loads(line))[:2] == ["agent", "launch"]]
+        proc, doc = self._run_bin(ROOT_TREE / "bin" / "workro", ["go", "Update alpha.", "--repo", REPO], outside, min_env, timeout=15)
+        self.assertEqual((proc.returncode, doc["phase"], doc["status"], doc["reason"]), (1, "handoff", "refused", "selector_not_found"), proc.stderr)
+        run_id = doc["run"]
+        handoff_path = hcfg / "state" / "entry" / run_id / "handoff.json"
+        self.assertFalse(handoff_path.exists())
+        self.assertEqual(len(launches()), 1)
+        nxt = shlex.split(doc["next_command"])
+        proc2, doc2 = self._run_bin(nxt[0], nxt[1:], outside, min_env, timeout=15)
+        self.assertEqual((proc2.returncode, doc2["phase"], doc2["status"]), (20, "handoff", "waiting"), proc2.stderr)
+        self.assertEqual(len(launches()), 2)
+        self.assertNotIn("--retry-launch", launches()[-1])
 
     def test_bare_env_handoff_refusals_and_sentinel(self):
         sentinel = "vendor-sentinel-9901"
