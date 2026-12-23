@@ -318,6 +318,48 @@ class ClaudeCloudAskTests(cc.ClaudeCloudAdapterTests):
                          [[a for a in argv if not a.startswith(str(self.root))] for argv in base_calls])
         self.assertFalse(any(ev.get("status") == "needs_human" for ev in after))
 
+    # h
+    def test_h_confirm_claude_ask_end_requires_closed_or_idle_session_and_ask_only_diff(self) -> None:
+        ledger, res, spec = self._dispatch("ask-h")
+        calls: List[List[str]] = []
+        cres, _, _ = self._collect(ledger, res, self._ask_git(spec, diff=_ASK_ROW, calls=calls))
+        self.assertEqual(cres.outcome, "needs_human")
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 1)
+        mono, slp = self._clock(200.0)
+        # Missing session or running session keeps the attempt unconfirmed and held.
+        self.assertIsNone(cursor_cloud.confirm_claude_ask_end(
+            ledger, "ask-h", config_dir=self.config_dir, git_runner=self._ask_git(spec, diff=_ASK_ROW, calls=[]),
+            now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
+        ))
+        self._write_session(ledger.state_dir, res.dispatch_id, "running")
+        self.assertIsNone(cursor_cloud.confirm_claude_ask_end(
+            ledger, "ask-h", config_dir=self.config_dir, git_runner=self._ask_git(spec, diff=_ASK_ROW, calls=[]),
+            now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
+        ))
+        # Idle session with second file, modified/symlink CLOUD_ASK.md, or wrong trailer keeps the attempt held.
+        self._write_session(ledger.state_dir, res.dispatch_id, "idle")
+        mod_ask = f":100644 100644 {'a' * 40} {'c' * 40} M\x00CLOUD_ASK.md\x00"
+        sym_ask = f":000000 120000 {'0' * 40} {'c' * 40} A\x00CLOUD_ASK.md\x00"
+        for bad_diff, bad_trailer in ((_ASK_PLUS_SRC, None), (mod_ask, None), (sym_ask, None), (_ASK_ROW, _WRONG_UUID)):
+            self.assertIsNone(cursor_cloud.confirm_claude_ask_end(
+                ledger, "ask-h", config_dir=self.config_dir,
+                git_runner=self._ask_git(spec, diff=bad_diff, trailer=bad_trailer, calls=[]),
+                now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
+            ))
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 1)
+        # Positive evidence (idle session + CLOUD_ASK.md alone + matching trailer) confirms end and frees seat.
+        confirm_calls: List[List[str]] = []
+        pointer = f"question in CLOUD_ASK.md on branch {spec['branch_out']} at {_SHA_A}"
+        self.assertEqual(cursor_cloud.confirm_claude_ask_end(
+            ledger, "ask-h", config_dir=self.config_dir, git_runner=self._ask_git(spec, diff=_ASK_ROW, calls=confirm_calls),
+            now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
+        ), pointer)
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 0)
+        self.assertFalse(any("show" in argv or any("CLOUD_ASK" in a for a in argv) for argv in confirm_calls))
+        # A subsequent collect on the same branch is refused without reading git.
+        again, _, _ = self._collect(ledger, res, self._ask_git(spec, diff=_SRC_ROW, calls=[]))
+        self.assertEqual((again.outcome, again.reason), ("refused", "claude_cloud_stale_attempt"))
+
 
 for _name in dir(cc.ClaudeCloudAdapterTests):
     if _name.startswith("test_"):

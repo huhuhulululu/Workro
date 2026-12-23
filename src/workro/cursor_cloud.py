@@ -405,7 +405,7 @@ def _claude_ask_pointer(branch: str, commit_sha: str) -> Tuple[List[str], bool]:
     """
     line = f"question in {CLOUD_ASK_FILE} on branch {branch} at {commit_sha}"
     try:
-        _ledger._validate_dict_against_schema({"ask_lines": [line]}, _ledger._FIELD_SCHEMAS)
+        _ledger._validate_dict_against_schema({"ask_lines": [line], "reason": line}, _ledger._FIELD_SCHEMAS)
     except _ledger.LedgerError:
         return [f"question in {CLOUD_ASK_FILE} at {commit_sha}; branch name too long or fails ledger validation, not recorded"], False
     return [line], True
@@ -1210,6 +1210,14 @@ def _poll_cursor_branch(
         slp(min(poll_s, rem))
 _CLAUDE_SESSION_ACTIVE = frozenset({"running", "queued", "pending", "in_progress", "starting"})
 _CLAUDE_SESSION_TERMINAL = frozenset({"ended", "finished", "stopped"})
+_CLAUDE_ASK_ENDED_STATUSES = _CLAUDE_SESSION_TERMINAL | frozenset({"closed", "idle"})
+def _claude_ask_session_ended(state_dir: str, dispatch_id: Optional[str]) -> bool:
+    """True when the Claude session receipt explicitly answers closed, idle, or terminal."""
+    doc = _claude_session_doc(state_dir, dispatch_id)
+    if doc is None:
+        return False
+    status = doc.get("status")
+    return isinstance(status, str) and status in _CLAUDE_ASK_ENDED_STATUSES
 def _claude_session_doc(state_dir: str, dispatch_id: Optional[str]) -> Optional[Mapping[str, Any]]:
     if not isinstance(dispatch_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", dispatch_id) or ".." in dispatch_id:
         return None
@@ -1955,6 +1963,167 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason=timeout_reason, exit_code=124), None
     if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
     return remote_dispatch.CollectResult(outcome, aid, tid, br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
+
+
+def _latest_claude_ask_state(
+    events: Sequence[Mapping[str, Any]], node_id: str,
+) -> Tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]], List[Mapping[str, Any]]]:
+    """Return (submit, latest bound receipt, post_sub) for a claude_cloud implement node, or (None, None, [])."""
+    from . import dispatch as _dispatch, scheduler as _scheduler
+    tail, _, sub_pair = remote_dispatch._latest_claim_submit(events, node_id)
+    if sub_pair is None:
+        return None, None, []
+    sub_idx, sub_ev = sub_pair
+    if sub_ev.get("placement") != "claude_cloud" or sub_ev.get("node_type") != "implement":
+        return None, None, []
+    post_sub = [e for e in tail[sub_idx + 1:] if e.get("node") == node_id]
+    sub_fence = sub_ev.get("fence")
+    if any(e.get("type") == "unknown_submitted" and (sub_fence is None or e.get("fence") in (None, sub_fence)) for e in post_sub):
+        return None, None, []
+    sub_id = (sub_ev.get("attempt"), sub_ev.get("sample_ref"), sub_fence)
+    rec_ev = next(
+        (
+            e for e in reversed(post_sub)
+            if e.get("type") == "receipt"
+            and (not _dispatch.is_before_submit_receipt(e) or _scheduler.is_needs_human_receipt(e))
+            and (e.get("attempt"), e.get("sample_ref"), e.get("fence")) == sub_id
+        ),
+        None,
+    )
+    return sub_ev, rec_ev, post_sub
+
+
+def _verify_claude_ask_head(
+    git_cmd: str, url: str, branch: str, base_sha: str, expected_uuid: str,
+    state_dir: str, repo_roots: Sequence[str], git_runner, read_t: float,
+    *, push_credential=None, reread=_read_once,
+) -> Optional[str]:
+    """Read branch head and verify it is a matching-trailer descendant adding CLOUD_ASK.md alone."""
+    head_sha, ls_err = reread(
+        lambda t: _poll_ls_remote(git_cmd, url, branch, git_runner, t, repo_roots, strict=True, push_credential=push_credential),
+        _LS_NO_ANSWER, read_t,
+    )
+    if ls_err or not head_sha or head_sha == base_sha:
+        return None
+    ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+    with _fetched_bare(
+        git_cmd, url, branch, head_sha, state_dir, repo_roots, git_runner, read_t,
+        push_credential=push_credential, extra_fetch_args=("--filter=blob:none",), reread=reread,
+    ) as (bare, _, _, run, ferr):
+        if ferr or not bare or not run or not ok(cat := run("-C", bare, "cat-file", "-p", head_sha)):
+            return None
+        msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
+        if not _trailer_matches_attempt(msg, expected_uuid) or not ok(run("-C", bare, "merge-base", "--is-ancestor", base_sha, head_sha)):
+            return None
+        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{head_sha}")):
+            return None
+        out = dif[0].stdout
+        if not out or not out.endswith("\x00"):
+            return None
+        rows, perr = accept._parse_git_diff_raw_z(out)
+        if perr or len(rows) != 1 or rows[0] not in _CLOUD_ASK_ADD_ROWS:
+            return None
+    return head_sha
+
+
+def confirm_claude_ask_end(
+    ledger: _ledger.Ledger,
+    node_id: str,
+    *,
+    config_dir=None,
+    git_runner=None,
+    now=None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    monotonic_fn: Optional[Callable[[], float]] = None,
+    timeout_s: Optional[float] = None,
+) -> Optional[str]:
+    """Confirm and record a Claude cloud ask attempt as failed with a confirmed end on same-look evidence.
+
+    Requires session closed/idle/ended, readable branch head, and base..head adding CLOUD_ASK.md alone
+    with this attempt's Workro-Attempt-UUID trailer. Never reads CLOUD_ASK.md content.
+    """
+    from . import scheduler as _scheduler
+    try:
+        state_dir = _ledger.resolve_state_dir(ledger.state_dir)
+        sub_ev, rec_ev, post_sub = _latest_claude_ask_state(ledger.read_events(), node_id)
+        if (
+            sub_ev is None or rec_ev is None
+            or not _scheduler.is_needs_human_receipt(rec_ev)
+            or not _scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub)
+        ):
+            return None
+        dispatch_id, task_id, attempt_id, sub_fence = sub_ev.get("sample_ref"), (sub_ev.get("graph") or sub_ev.get("feature")), sub_ev.get("attempt"), sub_ev.get("fence")
+        repo_key, branch = sub_ev.get("repo"), (rec_ev.get("branch") or sub_ev.get("branch"))
+        if (
+            not isinstance(dispatch_id, str) or not _valid_agent_id(dispatch_id)
+            or not isinstance(task_id, str) or not exec_local._is_canonical_str(task_id)
+            or type(attempt_id) is not int or attempt_id < 1
+            or not isinstance(repo_key, str) or not repo_key
+            or not isinstance(branch, str) or not branch.startswith(("workro/", "claude/"))
+            or not accept._is_valid_branch_name(branch) or exec_local._contains_sensitive_ledger_value(branch)
+        ):
+            return None
+        cfg, cfg_err = load_cursor_cloud_config(config_dir=config_dir, require_script=False, config_key="claude_cloud", _validate_cursor_env=False)
+        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+        url, repo_roots = lcfg.repo_push_urls.get(repo_key), tuple(lcfg.repos.values())
+        if cfg_err or not cfg or not accept._is_valid_push_url(url) or _unsafe_tmpdir(repo_roots):
+            return None
+        mp = _meta_path(state_dir, task_id, node_id, attempt_id)
+        if not os.path.lexists(mp):
+            return None
+        meta = policy.read_config_object(pathlib.Path(mp), allow_checkout=True)
+        tok = meta.get("attempt_token")
+        if not isinstance(tok, str) or not tok or not os.path.lexists(ap := _claude_contract_path(state_dir, "attempts", tok)):
+            return None
+        att_doc = policy.read_config_object(pathlib.Path(ap), allow_checkout=True)
+        att_map = att_doc.get("attempt") if isinstance(att_doc, Mapping) else None
+        if not isinstance(att_map, Mapping) or lane_contract.validate_attempt(att_map) is not None:
+            return None
+        attempt_rec = lane_contract.Attempt(**{f.name: att_map[f.name] for f in dataclasses.fields(lane_contract.Attempt)})
+        base_sha = _valid_sha(sub_ev.get("sha") or meta.get("base_sha") or attempt_rec.base_sha)
+        if (
+            att_doc.get("node_id") != node_id or attempt_rec.task_id != task_id
+            or attempt_rec.attempt != attempt_id or not base_sha or base_sha != attempt_rec.base_sha.lower()
+            or not _claude_ask_session_ended(state_dir, dispatch_id)
+        ):
+            return None
+        eff_t = float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s)
+        if not remote_dispatch._valid_wait_timeout(eff_t):
+            return None
+        mono, slp = (time.monotonic if monotonic_fn is None else monotonic_fn), (time.sleep if sleep_fn is None else sleep_fn)
+        head_sha = _verify_claude_ask_head(
+            lcfg.git_cmd, url, branch, base_sha, attempt_rec.attempt_token,
+            state_dir, repo_roots, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, eff_t),
+            push_credential=lcfg.push_credential, reread=_reread_before(mono() + eff_t, mono, slp),
+        )
+        if not head_sha or not _claude_ask_session_ended(state_dir, dispatch_id):
+            return None
+        ask_lines, br_fits = _claude_ask_pointer(branch, head_sha)
+        question, adopted_br, rec_ts = ask_lines[0], (branch if br_fits else (sub_ev.get("branch") or branch)), exec_local._resolve_now(now)
+        with ledger.exclusive_lock():
+            cur_sub, cur_rec, cur_post = _latest_claude_ask_state(ledger.read_events(), node_id)
+            if cur_sub is None or cur_rec is None or (cur_sub.get("attempt"), cur_sub.get("sample_ref"), cur_sub.get("fence")) != (attempt_id, dispatch_id, sub_fence):
+                return None
+            if not _scheduler.is_needs_human_receipt(cur_rec) or not _scheduler.is_unconfirmed_writer_receipt(cur_rec, cur_sub, following_events=cur_post):
+                if cur_rec.get("exit_code") == 20 and isinstance(cur_rec.get("reason"), str) and cur_rec.get("ask_lines") and _scheduler.is_confirmed_released_failed_writer(cur_rec, cur_sub, cur_post):
+                    return cur_rec["reason"]
+                return None
+            copied = {
+                k: cur_sub[k]
+                for k in ("node", "graph", "feature", "node_type", "placement", "lane", "agent", "model", "launch_model", "effort", "account", "family", "attempt", "fence", "sample_ref", "repo", "sha", "rules_digest")
+                if k in cur_sub and cur_sub[k] is not None
+            }
+            ledger.append_many([
+                {**copied, "type": "receipt", "state": "failed", "status": "failed", "reason": question, "exit_code": 20, "branch": adopted_br, "ask_lines": ask_lines, "timestamp": rec_ts},
+                {**copied, "type": "worker_release", "status": "released", "reason": question, "branch": adopted_br, "timestamp": rec_ts},
+                {**copied, "type": "release", "status": "attempt_failed", "reason": question, "branch": adopted_br, "timestamp": rec_ts},
+            ])
+            fin_ts = min(max(rec_ts, attempt_rec.started_at), attempt_rec.deadline)
+            _save_claude_receipt(state_dir, lane_contract.Receipt(attempt_token=tok, kind="write", outcome="failed", finished_at=fin_ts, base_sha=attempt_rec.base_sha, head_sha=head_sha), attempt_rec)
+            _fence_claude_attempt(state_dir, tok)
+        return question
+    except (exec_local.ExecLocalError, policy.ConfigFileError, _ledger.LedgerError, OSError, KeyError, TypeError, ValueError):
+        return None
 
 REVIEW_NONCE_BYTES, DEFAULT_REVIEW_VERDICT_FILE, REVIEW_VERDICT_MAX_BYTES = 12, "REVIEW_VERDICT.txt", 65536
 REVIEW_BRANCH_HASH_HEX, REVIEW_BRANCH_SLUG_MAX, REVIEW_BRANCH_MAX_LEN = 32, 64, 239

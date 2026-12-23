@@ -406,7 +406,13 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         si = next((i for i in range(len(tail) - 1, -1, -1) if tail[i].get("node") == nid and tail[i].get("type") == "submit" and tail[i].get("status") == "submitted"), -1)
         sub_ev, post_claim, post_sub = (tail[si] if si >= 0 else {}), [e for e in tail if e.get("node") == nid], ([e for e in tail[si + 1:] if e.get("node") == nid] if si >= 0 else [])
         rec_ev = next((e for e in reversed(post_sub) if e.get("type") == "receipt" and (not dispatch.is_before_submit_receipt(e) or scheduler.is_needs_human_receipt(e))), {})
-        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub): fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
+        if rec_ev and scheduler.is_unconfirmed_writer_receipt(rec_ev, sub_ev, following_events=post_sub):
+            if (not is_review and sub_ev.get("placement") == "claude_cloud"
+                    and sub_ev.get("node_type") == "implement" and scheduler.is_needs_human_receipt(rec_ev)
+                    and (question := cursor_cloud.confirm_claude_ask_end(history, nid, config_dir=cfg_dir)) is not None):
+                task.hook = None
+                fail(f"{nid} stopped (exit_code=20): {question}", fmt_cmd(resume_cmd, cfg_dir), 1)
+            fail(f"{nid} writer not confirmed stopped: {rec_ev.get('reason')}", fmt_cmd(st_cmd, cfg_dir))
         pending_sub = bool(sub_ev) and not rec_ev and not any(e.get("type") in ("release", "reject") for e in post_sub)
         if nid == impl_id and not pending_sub: task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s); review_time_left()
         if sub_ev and dispatch.remote_writer_ok(rec_ev, any(e.get("type") == "reject" for e in post_sub)):
@@ -418,6 +424,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             raise MalformedVerdict(f"{nid}: {recorded_reason}")
         renewed = bool(rec_ev) and not dispatch.remote_writer_ok(rec_ev, False) and renewable(nid)
         if rec_ev and not a.retry_failed and not renewed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
+            if rec_ev.get("exit_code") == 20 and rec_ev.get("ask_lines"):
+                task.hook = None
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
         if renewed:
@@ -549,6 +557,15 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
                 if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
             if renewable(nid): raise _WriterUndelivered
+            if (not is_review and placement == "claude_cloud"
+                    and ((col.get("status") == "needs_human" and col.get("exit_code") == 20)
+                         or col.get("reason") == "already_collected")
+                    and (question := cursor_cloud.confirm_claude_ask_end(history, nid, config_dir=cfg_dir)) is not None):
+                holds.settle(nid, attempt)
+                task.hook = None
+                if reworking and accept.paused_writer_finished(history.read_events(), nid, attempt):
+                    task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
+                fail(f"collect {nid} did not complete (status='failed', rc={p.returncode}): {question}", fmt_cmd(resume_cmd, cfg_dir), p.returncode or 1)
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"
             if col.get("status") == "needs_human" and col.get("exit_code") == 20 and (ask := remote_dispatch.latest_ask_lines(history.read_events(), nid)) is not None:
                 task.hook = None
