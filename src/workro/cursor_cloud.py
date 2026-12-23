@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 from . import accept, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
 MAX_TASK_LEN = 48
@@ -627,7 +628,7 @@ _CLOUD_ASK_ADD_ROWS = frozenset({
 })
 _CO_AUTHORED_BY_LINE_RE = re.compile(r"^\s*Co-authored-by\s*:", re.IGNORECASE)
 _CURSOR_API_BASE_ASSIGN_RE = re.compile(
-    r'^[ \t]*C_API_BASE=(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^\s#"\'\r\n]+))[ \t]*(?:#.*)?$'
+    r'^[ \t]*C_API_BASE=(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^\s"\'\r\n]+))(?:[ \t]+#.*)?[ \t]*$'
 )
 _CURSOR_STATUS_TIMEOUT_S = 5.0
 _CURSOR_STATUS_MAX_BYTES = 1 << 20
@@ -705,8 +706,8 @@ def _extract_cursor_api_base(script_path: Optional[str]) -> Optional[str]:
             base = m.group(1) or m.group(2) or m.group(3)
     if not base or any(ch.isspace() for ch in base) or _ledger.has_disallowed_control_or_format_char(base):
         return None
-    parsed = urllib.parse.urlparse(base)
     try:
+        parsed = urllib.parse.urlsplit(base)
         _ = parsed.port
     except ValueError:
         return None
@@ -717,8 +718,8 @@ def _extract_cursor_api_base(script_path: Optional[str]) -> Optional[str]:
         or parsed.password is not None
         or "@" in parsed.netloc
         or parsed.path not in ("", "/")
-        or parsed.query
-        or parsed.fragment
+        or "?" in base
+        or "#" in base
     ):
         return None
     return base.rstrip("/")
@@ -743,19 +744,16 @@ def _cursor_status_agent_id(
             for ev in reversed(events)
             if ev.get("type") == "submit"
             and ev.get("node") == execution.node_id
+            and ev.get("placement") in (None, PLACEMENT)
+            and ev.get("attempt") == execution.attempt_id
+            and ev.get("fence") == execution.fence
+            and ev.get("branch") == branch
             and ev.get("status") in (None, "submitted")
             and ev.get("state") in (None, "submitted")
         ),
         None,
     )
     if current is None:
-        return None
-    if (
-        current.get("placement") not in (None, PLACEMENT)
-        or current.get("attempt") != execution.attempt_id
-        or current.get("fence") != execution.fence
-        or current.get("branch") != branch
-    ):
         return None
     aid = current.get("sample_ref")
     return aid if _valid_agent_id(aid) else None
@@ -842,12 +840,16 @@ def _read_cursor_api_key_for_status(
 
 
 def _json_echoes_secret(obj: Any, key: str, b64: str) -> bool:
-    if isinstance(obj, str):
-        return (key in obj) or (b64 in obj)
-    if isinstance(obj, dict):
-        return any(_json_echoes_secret(k, key, b64) or _json_echoes_secret(v, key, b64) for k, v in obj.items())
-    if isinstance(obj, list):
-        return any(_json_echoes_secret(item, key, b64) for item in obj)
+    pending = [obj]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str) and (key in value or b64 in value):
+            return True
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
     return False
 
 
@@ -876,20 +878,31 @@ def _fetch_cursor_agent_status(
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=_CURSOR_STATUS_TIMEOUT_S) as resp:
-            data = resp.read(_CURSOR_STATUS_MAX_BYTES + 1)
+            length = resp.headers.get("Content-Length")
+            expected = None
+            if length is not None:
+                if not re.fullmatch(r"[0-9]+", length):
+                    return "error"
+                expected = int(length)
+                if expected > _CURSOR_STATUS_MAX_BYTES:
+                    return "error"
+            data = resp.read(_CURSOR_STATUS_MAX_BYTES)
+            if expected is not None and len(data) != expected:
+                return "error"
+            # Without a declared length a full buffer could be a truncated prefix.
+            if expected is None and len(data) == _CURSOR_STATUS_MAX_BYTES:
+                return "error"
     except urllib.error.HTTPError as exc:
         with contextlib.suppress(Exception):
             exc.close()
         return "error"
     except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError):
         return "error"
-    if len(data) > _CURSOR_STATUS_MAX_BYTES:
-        return "error"
     if key.encode("utf-8") in data or b64.encode("ascii") in data:
         return "error"
     try:
-        obj = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        obj = json.loads(data.decode("utf-8"), parse_constant=accept._reject_json_constant, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
         return "error"
     if type(obj) is not dict:
         return "error"
@@ -899,7 +912,7 @@ def _fetch_cursor_agent_status(
     resp_status = obj.get("status")
     if type(resp_id) is not str or type(resp_status) is not str:
         return "error"
-    if not secrets.compare_digest(resp_id, agent_id):
+    if resp_id != agent_id:
         return "error"
     if resp_status == "FINISHED":
         return "FINISHED"
@@ -1060,7 +1073,9 @@ def _poll_cursor_branch(
         cur_deadline = finished_deadline if finished_deadline is not None else orig_deadline
         sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, cur_deadline - mono())), repo_roots, push_credential=push_credential)
         if poll_err: return "refused", None, poll_err
-        if sha is not None and sha == prev_sha:
+        # During the grace period the final poll can be the first to see the
+        # delivery. The inspection itself verifies the fetched tip against sha.
+        if sha is not None and (sha == prev_sha or finished_deadline is not None):
             # Publishing the base can be the first step of a new dispatch.
             if sha in stale_set and sha != base_sha:
                 return "failed", sha, "cursor_stale_head"

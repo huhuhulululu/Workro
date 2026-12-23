@@ -529,7 +529,8 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 self.send_response(code)
                 for k, v in hdrs.items():
                     self.send_header(k, v)
-                self.send_header("Content-Length", str(len(body)))
+                if "Content-Length" not in hdrs:
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 if body:
                     try:
@@ -575,7 +576,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
             'while [ "$#" -gt 0 ]; do\n'
             '  if [ "$1" = "--task" ] && [ "$#" -ge 2 ]; then TASK="$2"; shift 2; else shift; fi\n'
             "done\n"
-            f'printf "agent=%s branch=workro/%s url=https://cursor.example/agents/%s\\n" "{agent_id}" "$TASK" "{agent_id}"\n',
+            f'printf "agent=%s branch=workro/%s url=http://127.0.0.1/agents/%s\\n" "{agent_id}" "$TASK" "{agent_id}"\n',
             encoding="utf-8",
         )
         script_path.chmod(0o700)
@@ -847,7 +848,10 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
             (receipts[0]["state"], receipts[0]["status"], receipts[0]["exit_code"], receipts[0]["reason"]),
             ("retryable_failed", "backpressure", 124, "cursor_finished_without_marker"),
         )
-        # Later collect of the SAME attempt succeeds when a marker arrives.
+        # The later collect must still query this attempt after a newer submit.
+        submit = next(ev for ev in ledger.read_events() if ev["type"] == "submit")
+        ledger.append(dict(submit, attempt=2, fence=2, branch="workro/f-grace-2",
+                           sample_ref="ag_next_attempt", timestamp=1700000100.0))
         reqs.clear()
         later_git = self._make_fake_git(
             lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/{ex.branch}\n", ""),
@@ -856,24 +860,26 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         cres2, receipts2, _ = self._collect(ledger, ex, later_git, now=1700000200.0)
         self.assertEqual((cres2.outcome, cres2.reason, cres2.exit_code, cres2.commit), ("pushed", "pushed", 0, _SHA_B))
         self.assertEqual([r["status"] for r in receipts2], ["backpressure", "completed"])
-        self.assertEqual(len(reqs), 1)
+        self.assertEqual([req["path"] for req in reqs], [f"/v0/agents/{agent_id}"])
 
-        # 2. A last-line marker arriving within the 60s window is collected with NO further status request.
+        # 2. A last-line marker arrives between the penultimate and final grace polls.
         reqs.clear()
         ledger_arr, ex_arr, _ = self._configure_status_dispatch(
             "f-arr-last", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=600.0, poll_s=15.0,
         )
-        arr_seq = [_SHA_A, _SHA_A, _SHA_A, _SHA_B, _SHA_B]
-        arr_git = self._make_fake_git(
-            lambda *a, **kw: exec_local.CommandResult(0, f"{arr_seq.pop(0) if arr_seq else _SHA_B}\trefs/heads/{ex_arr.branch}\n", ""),
-            commits={
-                _SHA_A: ("wip\n", (_SRC_MOD,), True),
-                _SHA_B: ("done\n\nCursor-Task: f-arr-last done\n", (_SRC_MOD,), True),
-            },
-        )
-        cres_arr, _, clock_arr = self._collect(ledger_arr, ex_arr, arr_git)
-        self.assertEqual((cres_arr.outcome, cres_arr.reason, cres_arr.commit), ("pushed", "pushed", _SHA_B))
-        self.assertLess(clock_arr["now"], 175.0)
+        self.git(self.bare_remote, "update-ref", f"refs/heads/{ex_arr.branch}", self.base_sha)
+        clock_arr, mono, sleep = self._fake_clock(0.0)
+        delivered = []
+
+        def push_during_sleep(dt):
+            if mono() < 65.0 <= mono() + dt:
+                delivered.append(self._make_clone_and_push(ex_arr.branch, files={"src/app.py": "VALUE = 2\n"}))
+            sleep(dt)
+
+        cres_arr, _, _ = self._collect(ledger_arr, ex_arr, None, fake_clock=(clock_arr, mono, push_during_sleep))
+        self.assertEqual((cres_arr.outcome, cres_arr.reason), ("pushed", "pushed"))
+        self.assertEqual(delivered, [cres_arr.commit])
+        self.assertEqual(mono(), 75.0)
         self.assertEqual(len(reqs), 1)
 
         # 3. A trailing-Co-authored-by marker arriving within the 60s window requires a fresh FINISHED + head read.
@@ -1003,22 +1009,14 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         ):
             with self.subTest(ledger_case=label):
                 reqs_fin.clear()
-                _, ex_base, _ = self._configure_status_dispatch(
+                submitted, ex_base, _ = self._configure_status_dispatch(
                     "g-led", api_base=f"http://127.0.0.1:{port_fin}", agent_id=agent_id,
                     wait_timeout_s=10.0, poll_s=5.0, state_tag=f"_{label}",
                 )
                 led_m = Ledger(str(self.root / f"state_g_led_only_{label}"))
                 if sub_override is not None:
-                    ev = {
-                        "type": "submit", "node": "g-led", "graph": "g-led", "feature": "g-led",
-                        "node_type": "implement", "placement": "cursor_cloud", "lane": "cursor-cloud",
-                        "agent": "cursor", "model": "composer-2.5", "effort": "high", "account": "acct-c1",
-                        "family": "cursor", "attempt": 1, "fence": 1, "repo": self.REPO, "sha": self.base_sha,
-                        "branch": "workro/g-led", "sample_ref": agent_id, "state": "submitted",
-                        "status": "submitted", "reason": "pre_head:absent", "timestamp": 1700000001.0,
-                    }
-                    ev.update(sub_override)
-                    led_m.append(ev)
+                    ev = next(ev for ev in submitted.read_events() if ev["type"] == "submit")
+                    led_m.append({**ev, **sub_override})
                 fake_git_m = self._make_fake_git(
                     lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/g-led\n", ""),
                     commits={_SHA_A: ("work\n\nCursor-Task: g-led done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
@@ -1033,6 +1031,9 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
             ("userinfo", f"http://user:pw@127.0.0.1:{port_fin}"),
             ("ftp_scheme", f"ftp://127.0.0.1:{port_fin}"),
             ("extra_path", f"http://127.0.0.1:{port_fin}/prefix"),
+            ("empty_query", f"http://127.0.0.1:{port_fin}?"),
+            ("empty_fragment", f"http://127.0.0.1:{port_fin}#"),
+            ("broken_ipv6", "http://[::1"),
         ):
             with self.subTest(bad_base=label):
                 reqs_fin.clear()
@@ -1046,7 +1047,42 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 )
                 cres_b, _, _ = self._collect(ledger_b, ex_b, fake_git_b)
                 self.assertEqual((cres_b.outcome, cres_b.reason), ("timeout", "cursor_cloud_collect_timeout"))
+                valid_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/{ex_b.branch}\n", ""),
+                    commits={_SHA_B: ("work\n\nCursor-Task: g-base done\n", (_SRC_MOD,), True)},
+                )
+                cres_valid, _, _ = self._collect(ledger_b, ex_b, valid_git)
+                self.assertEqual((cres_valid.outcome, cres_valid.commit), ("pushed", _SHA_B))
                 self.assertEqual(reqs_fin, [])
+
+    def test_malformed_status_reply_retries_same_head_then_accepts_complete_json(self) -> None:
+        agent_id = "ag_neutral_001"
+        finished = json.dumps({"id": agent_id, "status": "FINISHED"}).encode()
+        # Also exercise the echo scan on a valid deeply nested response.
+        nested = finished[:-1] + b',"extra":' + b'[' * 550 + b'0' + b']' * 550 + b'}'
+        cases = (
+            ("non_ascii_id", {}, json.dumps({"id": "caf\u00e9", "status": "FINISHED"}).encode()),
+            ("short_body", {"Content-Length": str(len(finished) + 4), "Connection": "close"}, finished),
+            ("non_json_number", {}, finished[:-1] + b',"usage":NaN}'),
+            ("deep_invalid_json", {}, b'[' * 10000),
+            ("oversize", {}, finished.ljust((1 << 20) + 1)),
+        )
+        for label, headers, malformed in cases:
+            with self.subTest(response=label):
+                port, requests = self._start_status_standin(
+                    lambda path, auth, idx: (200, headers, malformed) if idx == 0 else (200, {}, nested)
+                )
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "g-retry", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, state_tag=f"_{label}",
+                )
+                git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: g-retry done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                )
+                result, _, clock = self._collect(ledger, ex, git)
+                self.assertEqual((result.outcome, result.commit), ("pushed", _SHA_A))
+                self.assertEqual(clock["sleeps"], [5.0, 5.0])
+                self.assertEqual([r["path"] for r in requests], [f"/v0/agents/{agent_id}"] * 2)
 
     # Acceptance H: key and its Basic encoding never appear in argv, log, ledger, or error text; echoed secret is API error.
     def test_h_key_and_basic_encoding_never_leak_and_echo_is_api_error(self) -> None:

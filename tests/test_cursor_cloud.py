@@ -2707,7 +2707,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         ex = cursor_cloud.execute_cursor_cloud(
             self._make_record(), placement="cursor_cloud", ledger=ledger,
             handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0,
-            runner=lambda argv, **kw: exec_local.CommandResult(0, f"agent={agent_id} branch=workro/impl-1 url=https://cursor.example/a\n"),
+            runner=lambda argv, **kw: exec_local.CommandResult(0, f"agent={agent_id} branch=workro/impl-1 url=http://127.0.0.1:{port}/a\n"),
         )
         self.assertEqual(ex.status, "submitted")
 

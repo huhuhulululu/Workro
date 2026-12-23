@@ -801,7 +801,7 @@ if args[:2] == ["run", "download"]:
     dest = Path(args[args.index("-D") + 1])
     (dest / "record.txt").write_text(os.environ["FAKE_GATE_BODY"], encoding="utf-8")
     sys.exit(0)
-assert args[0] == "api" and args[2] == "--hostname" and args[3] == "github.com", args
+assert args[0] == "api" and args[2:] == ["--hostname", os.environ["GH_HOST"]], args
 ep = args[1]
 if ep == "user":
     print(json.dumps({{"login": "operator", "type": "User"}})); sys.exit(0)
@@ -850,7 +850,7 @@ sys.stderr.write("unexpected gh call: " + repr(args) + "\\n"); sys.exit(1)
                         env = {
                             "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
                             "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
-                            "GH_HOST": "alt-gh.invalid",
+                            "GH_HOST": test_ops_scripts.SYNTH_HOST,
                             "WORKRO_OPS_REPO": REPO, "WORKRO_OPS_ENGINE": str(engine),
                             "WORKRO_CONFIG_DIR": str(cfg), "WORKRO_DEPLOY_ROOT": str(deploy_root),
                             "FAKE_GH_CALLS": str(calls_log), "FAKE_GH_ENV": str(env_log),
@@ -868,15 +868,18 @@ sys.stderr.write("unexpected gh call: " + repr(args) + "\\n"); sys.exit(1)
                         merges = [c for c in calls if c[:2] == ["pr", "merge"]]
                         self.assertEqual(len(merges), 1, calls)
                         m = merges[0]
-                        self.assertEqual(m[m.index("-R") + 1], f"github.com/{REPO}")
+                        env_recs = [json.loads(ln) for ln in env_log.read_text(encoding="utf-8").splitlines()]
+                        pinned_host = env_recs[0]["gh_host"]
+                        self.assertTrue(pinned_host)
+                        self.assertNotEqual(pinned_host, env["GH_HOST"])
+                        self.assertTrue(all(r["gh_host"] == pinned_host for r in env_recs), env_recs)
+                        self.assertEqual(m[m.index("-R") + 1], f"{pinned_host}/{REPO}")
                         self.assertIn("--squash", m)
                         self.assertEqual(m[m.index("--match-head-commit") + 1], target_head)
                         self.assertEqual(m[m.index("--subject") + 1], "synthetic pr title (#42)")
                         self.assertEqual(m[m.index("--body") + 1], expected_body)
                         for forbidden in ("Helper One", "Helper Two", "sess-1", "task-1 done", "00000000-0000-0000-0000-000000000001"):
                             self.assertNotIn(forbidden, m[m.index("--body") + 1])
-                        env_recs = [json.loads(ln) for ln in env_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                        self.assertTrue(all(r["gh_host"] == "github.com" for r in env_recs), env_recs)
 
             # Negative check: gate checks stay intact (missing 88/review refuses with zero merge calls in both modes).
             gate_file_neg = root / "gate-neg.txt"

@@ -980,7 +980,7 @@ def _build_squash_subject() -> str:
     if not isinstance(pr_title, str) or not pr_title.strip() or "\n" in pr_title or "\r" in pr_title or "\x00" in pr_title:
         print(f"merge-pr: cannot read PR {pr_num} title")
         sys.exit(9)
-    return f"{pr_title.strip()} (#{pr_num})"
+    return f"{pr_title} (#{pr_num})"
 
 
 def _build_squash_body() -> str:
@@ -1045,14 +1045,17 @@ if gate_mode == "run":
     if github_main != merge_base:
         print(f"merge-pr: main moved before merge ({merge_base} -> {github_main}), refusing")
         sys.exit(9)
-    sys.stdout.flush()
-    try:
-        merged = subprocess.run(merge_cmd, timeout=deploy_gate.GH_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired):
-        print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
-        sys.exit(9)
-    if merged.returncode != 0:
-        sys.exit(merged.returncode)
+
+sys.stdout.flush()
+try:
+    merged = subprocess.run(merge_cmd, timeout=deploy_gate.GH_TIMEOUT_SECONDS)
+except (OSError, subprocess.TimeoutExpired):
+    print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
+    sys.exit(9)
+if merged.returncode != 0:
+    sys.exit(merged.returncode)
+
+if gate_mode == "run":
     squash = _read_squash_commit()
     if squash is None:
         print(f"merge-pr: cannot verify resulting squash for PR {pr_num}; inspect main and PR merge status")
@@ -1064,12 +1067,4 @@ if gate_mode == "run":
     ):
         print(f"merge-pr: PR {pr_num} was merged, but squash {squash['sha']} does not match the gated parent/tree; inspect main")
         sys.exit(9)
-else:
-    sys.stdout.flush()
-    try:
-        merged = subprocess.run(merge_cmd, timeout=deploy_gate.GH_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired):
-        print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
-        sys.exit(9)
-    sys.exit(merged.returncode)
 PY
