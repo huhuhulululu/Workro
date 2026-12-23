@@ -581,10 +581,65 @@ def _pid_alive(pid: int) -> bool:
 
 def _wait_for_file(path: Path, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
-    while not path.exists():
+    while True:
+        if path.exists() and path.stat().st_size > 0:
+            return
         if time.monotonic() >= deadline:
             raise AssertionError(f"timed out waiting for {path}")
         time.sleep(0.01)
+
+
+class WaitForFileTests(unittest.TestCase):
+    def test_wait_for_file_polls_until_nonempty(self):
+        from unittest.mock import patch
+
+        with config_test_dir() as td:
+            path = Path(os.path.realpath(td)) / "marker"
+            path.touch()
+
+            saw_poll_while_empty = threading.Event()
+            write_monotonic = [None]
+            done_monotonic = [None]
+            real_sleep = time.sleep
+
+            def tracking_sleep(seconds: float) -> None:
+                if path.exists() and path.stat().st_size == 0:
+                    saw_poll_while_empty.set()
+                real_sleep(seconds)
+
+            def waiter() -> None:
+                with patch("tests.test_keyless_entry.time.sleep", tracking_sleep):
+                    _wait_for_file(path, timeout=2.0)
+                done_monotonic[0] = time.monotonic()
+
+            thread = threading.Thread(target=waiter)
+            thread.start()
+            self.assertTrue(
+                saw_poll_while_empty.wait(timeout=1.5),
+                "helper must poll while the file exists but is still empty",
+            )
+            write_monotonic[0] = time.monotonic()
+            path.write_text("pid-12345")
+            thread.join(timeout=2.0)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNotNone(done_monotonic[0])
+            self.assertGreaterEqual(done_monotonic[0], write_monotonic[0])
+            self.assertEqual(path.read_bytes(), b"pid-12345")
+
+    def test_wait_for_file_empty_file_times_out(self):
+        with config_test_dir() as td:
+            path = Path(os.path.realpath(td)) / "empty"
+            path.touch()
+            with self.assertRaises(AssertionError) as ctx:
+                _wait_for_file(path, timeout=0.15)
+            self.assertEqual(str(ctx.exception), f"timed out waiting for {path}")
+
+    def test_wait_for_file_missing_times_out(self):
+        with config_test_dir() as td:
+            path = Path(os.path.realpath(td)) / "missing"
+            with self.assertRaises(AssertionError) as ctx:
+                _wait_for_file(path, timeout=0.15)
+            self.assertEqual(str(ctx.exception), f"timed out waiting for {path}")
 
 
 class InstaboxEntryTests(unittest.TestCase):
