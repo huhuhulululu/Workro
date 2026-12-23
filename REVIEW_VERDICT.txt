@@ -1,0 +1,17 @@
+VERDICT: REJECT
+NONCE: e4b4f0d86152acce8eb39ad1
+SHA: dd3d08946e5be1460a42595cbbc4ce45ddefa2a0
+BLOCK src/workro/engine_checkout.py:289 - the new fetch can still prompt on the terminal when origin is an ssh remote.
+Invariant (goal): "It asks nothing on the terminal, has a limit of 60 seconds and uses the existing helper for git with its clean environment and disabled hooks." The task text also says "It must not prompt on the terminal."
+Cause: GIT_TERMINAL_PROMPT=0 only stops prompts by git itself. The ssh child opens the controlling terminal directly, and capture_output does not prevent that. The helper sets neither ssh batch mode nor a new session.
+Reproducer (run here, git 2.43.0): source repository with an ssh origin on a loopback sshd whose host key is not yet known, pointer commit missing locally, _create_detached_checkout called under a pseudo-terminal. The terminal showed "Are you sure you want to continue connecting (yes/no/[fingerprint])?", waited 60.1 s, then refused with "git fetch failed (TimeoutExpired)". By the same mechanism a passphrase-protected key without an agent should also prompt (not run).
+Task text versus goal: the task text prescribes GIT_TERMINAL_PROMPT=0 "so this fetch cannot ask on the terminal". Following only that gives a prompt and a 60 s wait; the goal requires no prompt, so an immediate refusal. The goal takes precedence.
+Fix direction: run ssh for this fetch non-interactively (batch mode, keeping any configured ssh command), or run the helper's git without a controlling terminal. Add a test that covers the ssh child, not only the value of GIT_TERMINAL_PROMPT.
+
+NOTE src/workro/engine_checkout.py:501 - with git 2.49.0 the prescribed fetch creates refs/remotes/origin/HEAD when that ref is absent and refs/remotes/origin/main exists. Reproduced with 2.49.0; not seen with 2.43.0 or 2.52.0. 2.50.1, the version named by the task, was not available to run. The fixtures use a plain clone that already has origin/HEAD, so the tests cannot see it. Setting remote.origin.followRemoteHEAD=never for this call should avoid it (not run).
+NOTE src/workro/engine_checkout.py:528 - with a shallow source repository the fetch succeeds but the later checkout refuses with engine_checkout_create_failed, because the local clone of a shallow repository does not carry the unreferenced fetched commit. Reproduced with 2.49.0 and 2.52.0.
+NOTE src/workro/engine_checkout.py:497 - the extra remote.origin.url check and errors="replace" are not in the task text. They make a missing origin and undecodable git output refuse cleanly; no objection.
+
+Checked without findings: fetch arguments match the task text; one attempt, 60 s limit; fetch only on the create path after a missing-object result; the checked out commit stays the pointer or the explicit commit; refusal details carry no address and no git output; only the two allowed files changed.
+Checks run: tests.test_s1b_engine_checkout 30 tests OK in 63.3 s; tests.test_engine_pin_start 25 tests OK in 13.9 s; both under nice -n 15, one at a time. With the base source, new tests A and B fail as required.
+Gap: the tests ran as root, so chmod 000 does not make an origin unreadable here; the deleted-origin case does cover a failed fetch.
