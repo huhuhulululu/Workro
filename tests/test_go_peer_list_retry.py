@@ -14,7 +14,7 @@ from unittest import mock
 
 from tests._helpers_cli_run import git_identity_env
 from tests.test_s1b_entry import pause_after_drive
-from workro import cli, entry, entry_wait, host_reservations
+from workro import cli, entry, host_reservations
 
 REPO = entry.GO_REPOS[0]
 GOAL = "Deliver one focused change."
@@ -39,7 +39,6 @@ class _PeerRetryGoDeps:
     def __init__(
         self,
         root: Path,
-        cfg_dir: Path,
         repo_path: Path,
         *,
         clock: _FakeClock,
@@ -53,15 +52,15 @@ class _PeerRetryGoDeps:
         self._repo_path = repo_path
         self._specs = specs
         self._base_sha_fn = base_sha_fn
-        self.wait_deadline = deadline
         self.wait_poll_interval = poll_interval
         self.calls: list[tuple] = []
-        self.peer_reads: list[float] = []
+        self.peer_patch = contextlib.nullcontext()
         self.phases = {"handoff": self.handoff, "ship": self.ship}
         args = mock.Mock(resume=None, repo=REPO)
         self._go = cli._GoDeps(args, root, None, None, None, None)
         self._go.wait_deadline = deadline
         self._go.wait_poll_interval = poll_interval
+        self._go.clock, self._go.sleep = self.clock, self.sleep
 
     def clock(self) -> float:
         return self._test_clock()
@@ -69,24 +68,20 @@ class _PeerRetryGoDeps:
     def sleep(self, seconds: float) -> None:
         self._test_clock.sleep(seconds)
 
-    def _wire_go(self) -> None:
-        self._go.clock = self.clock
-        self._go.sleep = self.sleep
-        self._go.wait_deadline = self.wait_deadline
-        self._go.wait_poll_interval = self.wait_poll_interval
+    @property
+    def wait_deadline(self):
+        return self._go.wait_deadline
 
     def announce_state_dir(self, state_dir: str) -> None:
-        self._wire_go()
         self._go.announce_state_dir(state_dir)
 
     def peer_state_dirs(self):
-        self.peer_reads.append(self.clock())
-        self._wire_go()
-        return self._go.peer_state_dirs()
+        with self.peer_patch:
+            return self._go.peer_state_dirs()
 
     def lock(self, run_dir: Path):
-        create = not (run_dir / "journal.json").exists()
-        return cli._GoRunLock(Path(run_dir), create=create)
+        self._go._resuming = (run_dir / "journal.json").exists()
+        return self._go.lock(run_dir)
 
     def checkout(self, repo: str) -> str:
         return str(self._repo_path)
@@ -248,7 +243,6 @@ class GoPeerListRetryTests(unittest.TestCase):
         specs = kw.pop("specs", [{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}])
         return _PeerRetryGoDeps(
             self.state,
-            self.cfg,
             self.repo,
             clock=clock,
             specs=specs,
@@ -275,123 +269,81 @@ class GoPeerListRetryTests(unittest.TestCase):
                     res = entry.resume(resume, state_root=self.state, deps=deps)
         return res, err.getvalue()
 
-    def _install_peer_list_lock_gate(
-        self,
-        deps,
-        *,
-        failures: int | None = None,
-        fail_until_deadline: bool = False,
-        on_peer_attempt=None,
-    ):
-        """Gate only host-lock attempts made while :meth:`peer_state_dirs` runs."""
-        peer_list_read = [False]
-        remaining = [failures] if failures is not None else None
-        peer_lock_attempts = [0]
+    def _fail_peer_locks(self, deps, failures):
         real_lock = host_reservations._host_lock
-        real_peer = deps.peer_state_dirs
 
-        def peer_list():
-            if on_peer_attempt is not None:
-                on_peer_attempt(remaining)
-            peer_list_read[0] = True
-            try:
-                return real_peer()
-            finally:
-                peer_list_read[0] = False
+        def acquire(cfg_dir, timeout):
+            if lock.call_count <= failures:
+                raise host_reservations.HostReservationError("busy", code="reservation_lock_timeout")
+            return real_lock(cfg_dir, timeout)
 
-        deps.peer_state_dirs = peer_list
-
-        @contextlib.contextmanager
-        def gated_lock(cfg_dir, timeout):
-            if peer_list_read[0]:
-                peer_lock_attempts[0] += 1
-            if peer_list_read[0] and (fail_until_deadline or (remaining is not None and remaining[0] > 0)):
-                if remaining is not None:
-                    remaining[0] -= 1
-                raise host_reservations.HostReservationError(
-                    "timed out acquiring reservation lock", code="reservation_lock_timeout"
-                )
-            with real_lock(cfg_dir, timeout):
-                yield
-
-        return peer_list_read, remaining, peer_lock_attempts, gated_lock
+        lock = mock.Mock(side_effect=acquire)
+        deps.peer_patch = mock.patch.object(host_reservations, "_host_lock", lock)
+        return lock
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_a_two_blocked_reads_then_continue(self) -> None:
-        clock = _FakeClock(1_700_000_100.0)
-        deps = self._deps(clock, deadline=60.0, poll_interval=5.0)
-        _watch, remaining, attempts, gated_lock = self._install_peer_list_lock_gate(deps, failures=2)
-
-        with mock.patch.object(host_reservations, "_host_lock", gated_lock):
-            res, stderr = self._run(deps)
+        clock = _FakeClock()
+        deps = self._deps(clock)
+        lock = self._fail_peer_locks(deps, 2)
+        res, stderr = self._run(deps)
         self.assertEqual(res["reason"], "awaiting_ship")
-        self.assertEqual(attempts[0], 3)
-        self.assertEqual(remaining[0], 0)
-        self.assertEqual(sum(1 for c in deps.calls if c[0] == "drive"), 1)
-        self.assertEqual(stderr.count("reservation_lock_timeout"), 1)
-        self.assertEqual(stderr.count("workro go:"), 1)
+        self.assertEqual(lock.call_count, 3)
+        self.assertEqual(sum(c[0] == "drive" for c in deps.calls), 1)
+        self.assertEqual(stderr.splitlines(), ["workro go: reservation_lock_timeout"])
 
     def test_b_lock_held_until_deadline(self) -> None:
-        clock = _FakeClock(1_700_000_100.0)
-        deadline = 20.0
-        poll = 5.0
-        deps = self._deps(clock, deadline=deadline, poll_interval=poll)
-        _watch, _rem, _att, gated_lock = self._install_peer_list_lock_gate(deps, fail_until_deadline=True)
+        for announcing in (False, True):
+            # The next lock would be free exactly at expiry, a successful lock
+            # returns late, or the first failure consumes the entire budget.
+            for failures, cost, poll in ((2, 0, 5), (1, 5, 4), (1, 10, 5)):
+                with self.subTest(announcing=announcing, failures=failures, cost=cost):
+                    clock = _FakeClock(0)
+                    deps = self._deps(clock, deadline=10, poll_interval=poll)
+                    starts = []
 
-        with mock.patch.object(host_reservations, "_host_lock", gated_lock):
-            res, stderr = self._run(deps)
-        self.assertIn(res["reason"], ("awaiting_files",))
-        self.assertEqual(res["status"], "refused")
-        self.assertFalse(any(c[0] == "drive" for c in deps.calls))
-        self.assertLessEqual(sum(clock.sleeps), deadline)
-        self.assertGreaterEqual(clock.now - 1_700_000_100.0, deadline)
-        self.assertEqual(stderr.count("workro go:"), 1)
+                    def acquire(cfg_dir, timeout):
+                        starts.append(clock())
+                        clock.now += cost if len(starts) <= failures else 2
+                        if len(starts) <= failures:
+                            raise host_reservations.HostReservationError("busy", code="reservation_lock_timeout")
+                        return contextlib.nullcontext()
+
+                    lock_patch = mock.patch.object(host_reservations, "_host_lock", acquire)
+                    if not announcing:
+                        deps.peer_patch = lock_patch
+                    with lock_patch if announcing else contextlib.nullcontext():
+                        res, stderr = self._run(deps)
+                    self.assertEqual(res["reason"], "awaiting_files")
+                    self.assertEqual(res["phase"], "handoff" if announcing else "drive")
+                    self.assertEqual(starts, {0: [0, 5], 5: [0, 9], 10: [0]}[cost])
+                    self.assertEqual(clock.sleeps, {0: [5, 5], 5: [4], 10: []}[cost])
+                    self.assertFalse(any(c[0] == "drive" for c in deps.calls))
+                    self.assertEqual(stderr.splitlines(), ["workro go: reservation_lock_timeout"])
 
     def test_c_no_dispatch_until_list_readable_then_wait_peer(self) -> None:
         clock = _FakeClock(1_700_000_200.0)
-        peer_dir = self._make_peer("older", started_at=1_700_000_000.0, allowed_files=["src/pkg/alpha.py"])
-        deps = self._deps(clock, deadline=40.0, poll_interval=4.0)
-        drive_during_fail: list[bool] = []
-
-        def on_peer(remaining):
-            if remaining is not None and remaining[0] > 0:
-                drive_during_fail.append(any(c[0] == "drive" for c in deps.calls))
-
-        _watch, remaining, _att, gated_lock = self._install_peer_list_lock_gate(
-            deps, failures=2, on_peer_attempt=on_peer
-        )
-
-        with self._hold_run_lock(peer_dir):
-            with mock.patch.object(host_reservations, "_host_lock", gated_lock):
-                res, stderr = self._run(deps)
+        peer_dir = self._make_peer("older", allowed_files=["src/pkg/alpha.py"])
+        deps = self._deps(clock, deadline=40, poll_interval=4)
+        lock = self._fail_peer_locks(deps, 2)
+        with self._hold_run_lock(peer_dir), mock.patch.object(entry, "_drive", wraps=entry._drive) as drive:
+            res, stderr = self._run(deps)
         self.assertEqual(res["reason"], "awaiting_files")
-        self.assertEqual(res["status"], "waiting")
-        self.assertFalse(any(c[0] == "drive" for c in deps.calls))
-        self.assertFalse(any(drive_during_fail))
-        self.assertIn("older", stderr)
-        self.assertEqual(remaining[0], 0)
+        self.assertGreater(lock.call_count, 2)
+        self.assertIn("waiting for run older", stderr)
+        drive.assert_not_called()
+        self.assertEqual([c[0] for c in deps.calls if c[0] in ("split", "drive")], ["split"])
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_d_damaged_registry_once_then_continue(self) -> None:
-        clock = _FakeClock(1_700_000_300.0)
-        deps = self._deps(clock, deadline=30.0, poll_interval=3.0)
-        peer_list_read, _remaining, _att, _gate = self._install_peer_list_lock_gate(deps)
-        real_read = host_reservations._read_registry_locked
-        fails = [1]
-
-        def flaky_read(cfg_dir):
-            if not peer_list_read[0]:
-                return real_read(cfg_dir)
-            if fails[0] > 0:
-                fails[0] -= 1
-                raise host_reservations.HostReservationError("corrupt", code="registry_unreadable")
-            return real_read(cfg_dir)
-
-        with mock.patch.object(host_reservations, "_read_registry_locked", flaky_read):
-            res, stderr = self._run(deps)
+        deps = self._deps(_FakeClock())
+        error = host_reservations.HostReservationError("corrupt", code="registry_unreadable")
+        deps.peer_patch = mock.patch.object(host_reservations, "_read_registry_locked",
+                                            side_effect=[error, {"state_dirs": []}])
+        res, stderr = self._run(deps)
         self.assertEqual(res["reason"], "awaiting_ship")
-        self.assertEqual(sum(1 for c in deps.calls if c[0] == "drive"), 1)
-        self.assertEqual(stderr.count("registry_unreadable"), 1)
+        self.assertEqual(sum(c[0] == "drive" for c in deps.calls), 1)
+        self.assertEqual(stderr.splitlines(), ["workro go: registry_unreadable"])
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_e_announce_lock_once_then_other_failure_refused(self) -> None:
@@ -431,31 +383,63 @@ class GoPeerListRetryTests(unittest.TestCase):
         clock = _FakeClock(1_700_000_600.0)
         deadline = 15.0
         deps = self._deps(clock, deadline=deadline, poll_interval=5.0)
-        peer_list_read, _rem, _att, _gated = self._install_peer_list_lock_gate(deps, fail_until_deadline=True)
-        busy = [True]
-        real_lock_ref = host_reservations._host_lock
-
-        @contextlib.contextmanager
-        def lock_while_busy(cfg_dir, timeout):
-            if peer_list_read[0] and busy[0]:
-                raise host_reservations.HostReservationError(
-                    "timed out acquiring reservation lock", code="reservation_lock_timeout"
-                )
-            with real_lock_ref(cfg_dir, timeout):
-                yield
-
-        with mock.patch.object(host_reservations, "_host_lock", lock_while_busy):
-            res, _ = self._run(deps)
+        self._fail_peer_locks(deps, 3)
+        res, _ = self._run(deps)
         self.assertEqual(res["reason"], "awaiting_files")
-        run_id = next(p.name for p in (self.state / "entry").iterdir())
+        run_id, = (p.name for p in (self.state / "entry").iterdir())
+        self.assertTrue(res["next_command"].endswith(f"go --resume {run_id}"))
+        self.assertFalse(any(c[0] == "drive" for c in deps.calls))
 
-        busy[0] = False
-        clock2 = _FakeClock(clock.now)
-        deps2 = self._deps(clock2, deadline=deadline, poll_interval=5.0)
+        deps2 = self._deps(clock, deadline=deadline)
         with mock.patch.object(entry, "_drive", pause_after_drive):
-            with mock.patch.object(host_reservations, "_host_lock", real_lock_ref):
-                res2, _ = self._run(deps2, resume=run_id)
+            res2, _ = self._run(deps2, resume=run_id)
         self.assertEqual(res2["reason"], "awaiting_ship")
+        self.assertEqual([c[0] for c in deps2.calls if c[0] in ("split", "drive")], ["drive"])
+
+    def test_announcement_and_older_run_share_deadline(self):
+        peer = self._make_peer("older", started_at=0, allowed_files=["src/pkg/alpha.py"])
+        clock = _FakeClock(1)
+        deps = self._deps(clock, deadline=10, poll_interval=5)
+        real_register, real_sleep = host_reservations.register_state_dir, clock.sleep
+
+        def register(*args, **kwargs):
+            if clock() == 1:
+                clock.now += 2
+                raise host_reservations.HostReservationError("busy", code="reservation_lock_timeout")
+            return real_register(*args, **kwargs)
+
+        def sleep(seconds):
+            real_sleep(seconds)
+            if len(clock.sleeps) == 2:
+                fcntl.flock(peer_fd, fcntl.LOCK_UN)
+
+        with self._hold_run_lock(peer) as peer_fd, mock.patch.object(clock, "sleep", sleep):
+            with mock.patch.object(host_reservations, "register_state_dir", register):
+                res, stderr = self._run(deps)
+        self.assertIn("waiting for run older", stderr)
+        self.assertEqual(res["reason"], "awaiting_files")
+        self.assertEqual(clock.sleeps, [5, 3])
+        self.assertFalse(any(c[0] == "drive" for c in deps.calls))
+
+    def test_missing_config_dir_ends_failure_series(self):
+        clock = _FakeClock()
+        deps = self._deps(clock)
+        moved = self.tmp / "moved"
+        stderr = io.StringIO()
+        real_sleep = clock.sleep
+
+        def remove_during_pause(seconds):
+            real_sleep(seconds)
+            self.cfg.rename(moved)
+
+        with mock.patch.dict(os.environ, WORKRO_CONFIG_DIR=str(self.cfg)), contextlib.redirect_stderr(stderr):
+            self._fail_peer_locks(deps, 1)
+            with mock.patch.object(clock, "sleep", remove_during_pause):
+                self.assertEqual(deps.peer_state_dirs(), [])
+            moved.rename(self.cfg)
+            self._fail_peer_locks(deps, 1)
+            self.assertEqual(deps.peer_state_dirs(), [])
+        self.assertEqual(stderr.getvalue().splitlines(), ["workro go: reservation_lock_timeout"] * 2)
 
 
 if __name__ == "__main__":
