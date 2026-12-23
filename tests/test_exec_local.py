@@ -530,7 +530,7 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertEqual([e["type"] for e in h.ledger.read_events()], ["claim", "submit", "receipt", "worker_release"])
             self.assertNotIn("accept", [e["type"] for e in h.ledger.read_events()])
             rel_calls = [c["argv"] for c in runner.calls if len(c["argv"]) >= 3 and c["argv"][2] == "worker-release"]  # type: ignore[attr-defined]
-            self.assertEqual(rel_calls, [["orca", "orchestration", "worker-release", "--dispatch", "ctx_worker_0001"]])
+            self.assertEqual(rel_calls, [["orca", "orchestration", "worker-release", "--dispatch", "ctx_worker_0001", "--json"]])
 
     def test_negative_invalid_dispatch_never_invokes_runner_or_ledger_submit(self) -> None:
         with fake_env() as h:
@@ -827,7 +827,7 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertEqual(failed.status, "failed")
             self.assertEqual(failed.release_status, "released")
             rel_calls = [c["argv"] for c in runner_fail.calls if len(c["argv"]) >= 3 and c["argv"][2] == "worker-release"]  # type: ignore[attr-defined]
-            self.assertEqual(rel_calls, [["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id]])
+            self.assertEqual(rel_calls, [["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id, "--json"]])
             ev_types = [e["type"] for e in h.ledger.read_events()]
             self.assertIn("worker_release", ev_types)
             self.assertIn("release", ev_types)
@@ -894,9 +894,9 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertEqual(
                 cleanup_calls,
                 [
-                    ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id],
+                    ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id, "--json"],
                     ["orca", "orchestration", "worker-stop", "--dispatch", sub.dispatch_id],
-                    ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id],
+                    ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id, "--json"],
                 ],
             )
             rel_ev = h.ledger.read_events()[-1]
@@ -931,7 +931,7 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertEqual(
                 cleanup_calls,
                 [
-                    ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id],
+                    ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id, "--json"],
                     ["orca", "orchestration", "worker-stop", "--dispatch", sub.dispatch_id],
                 ],
             )

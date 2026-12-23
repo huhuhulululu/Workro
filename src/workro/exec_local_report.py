@@ -22,17 +22,72 @@ def _resolve_cmds_for_report(
         return (env_orca if env_orca else "orca"), "git", {}
 
 
+_CONFIRMED_RELEASE_STATES: FrozenSet[str] = frozenset({"released", "already_released"})
+_RELEASE_STATE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_CLEANUP_CMD_ERRORS: FrozenSet[str] = frozenset({"nonzero", "timeout", "failed"})
+
+
+def _safe_release_state_token(raw_state: str) -> str:
+    if _RELEASE_STATE_TOKEN_RE.fullmatch(raw_state) and not _contains_sensitive_ledger_value(raw_state):
+        return raw_state
+    return "invalid"
+
+
+def _check_worker_release_output(stdout: str, dispatch_id: str) -> Optional[str]:
+    doc = _try_parse_json_obj(stdout)
+    if doc is None:
+        return None
+    result = doc.get("result")
+    raw_state: Any = None
+    if isinstance(result, Mapping):
+        raw_did = result.get("dispatchId")
+        if raw_did is not None and raw_did != dispatch_id:
+            return "dispatch_mismatch"
+        raw_state = result.get("state")
+    if raw_state is None:
+        if "ok" in doc and doc.get("ok") is not True:
+            return "not_ok"
+        return None
+    if not _is_canonical_str(raw_state):
+        return "invalid_state"
+    state_token = _safe_release_state_token(raw_state)
+    if doc.get("ok") is not True:
+        return f"not_ok_state_{state_token}"
+    if raw_state in _CONFIRMED_RELEASE_STATES:
+        return None
+    return f"state_{state_token}"
+
+
+def _run_cleanup_cmd(
+    runner: RunnerFn,
+    argv: Sequence[str],
+) -> Tuple[Optional[int], str, Optional[str]]:
+    try:
+        res = _invoke_runner(runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=15.0)
+        return res.returncode, res.stdout, (None if res.returncode == 0 else "nonzero")
+    except subprocess.TimeoutExpired:
+        return None, "", "timeout"
+    except (OSError, ExecLocalError, Exception):
+        return None, "", "failed"
+
+
 def _invoke_cleanup_cmd(
     runner: RunnerFn,
     argv: Sequence[str],
 ) -> Tuple[Optional[int], Optional[str]]:
-    try:
-        res = _invoke_runner(runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=15.0)
-        return res.returncode, (None if res.returncode == 0 else "nonzero")
-    except subprocess.TimeoutExpired:
-        return None, "timeout"
-    except (OSError, ExecLocalError, Exception):
-        return None, "failed"
+    rc, _stdout, err = _run_cleanup_cmd(runner, argv)
+    return rc, err
+
+
+def _invoke_worker_release(
+    runner: RunnerFn,
+    argv: Sequence[str],
+    dispatch_id: str,
+) -> Tuple[Optional[int], Optional[str]]:
+    rc, stdout, err = _run_cleanup_cmd(runner, argv)
+    if err is not None:
+        return rc, err
+    return rc, _check_worker_release_output(stdout, dispatch_id)
 
 
 def _worktree_has_git_entry(worktree_path: Optional[str]) -> bool:
@@ -553,11 +608,12 @@ def record_worker_report(
         ledger.append(receipt_event)
 
     # Release the Orca worker after reporting (both completed and failed); on any release failure
-    # (nonzero, timeout, or error) invoke worker-stop then retry release. If stop fails or release
-    # still fails after stop, append unknown_submitted so the node stays occupied and is never re-dispatched.
+    # (nonzero, timeout, error, or unconfirmed JSON state) invoke worker-stop then retry release.
+    # If stop fails or release is still not confirmed after stop, append unknown_submitted so the
+    # node stays occupied and is never re-dispatched.
     cleanup_t0 = time.monotonic()
-    release_argv = orca_probe.build_worker_release_argv(orca_cmd, execution.dispatch_id)
-    release_rc, rel_err = _invoke_cleanup_cmd(active_runner, release_argv)
+    release_argv = [*orca_probe.build_worker_release_argv(orca_cmd, execution.dispatch_id), "--json"]
+    release_rc, rel_err = _invoke_worker_release(active_runner, release_argv, execution.dispatch_id)
     if rel_err is None:
         release_status = "released"
         release_reason: Optional[str] = None
@@ -565,7 +621,7 @@ def record_worker_report(
         stop_argv = [orca_cmd, "orchestration", "worker-stop", "--dispatch", execution.dispatch_id]
         stop_rc, stop_err = _invoke_cleanup_cmd(active_runner, stop_argv)
         if stop_err is None:
-            retry_rc, retry_err = _invoke_cleanup_cmd(active_runner, release_argv)
+            retry_rc, retry_err = _invoke_worker_release(active_runner, release_argv, execution.dispatch_id)
             release_rc = retry_rc
             if retry_err is None:
                 release_status = "stopped_and_released"
@@ -576,7 +632,11 @@ def record_worker_report(
         else:
             release_rc = stop_rc
             release_status = "release_failed"
-            release_reason = f"worker_stop_{stop_err}"
+            release_reason = (
+                f"worker_stop_{stop_err}"
+                if rel_err in _CLEANUP_CMD_ERRORS
+                else f"worker_stop_{stop_err}_after_{rel_err}"
+            )
 
     cleanup_event = _build_report_event(
             "worker_release",
