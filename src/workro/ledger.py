@@ -1,6 +1,6 @@
 """Append-only JSONL ledger with single-writer flock and strict whitelist validation."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import json
 import math
@@ -613,6 +613,14 @@ def resolve_state_dir(state_dir=None):
     return resolved
 
 
+def is_append_fragment(tail):
+    """True when the bytes after the last newline are no complete JSON object."""
+    try:
+        return not isinstance(json.loads(tail.decode("utf-8")), dict)
+    except (ValueError, RecursionError):
+        return True
+
+
 class Ledger:
     """Single-writer flock-protected append-only JSONL ledger."""
 
@@ -665,7 +673,10 @@ class Ledger:
         self.append_many([*events, *following])
 
     def append_many(self, events):
-        """Validate all events up front and append them atomically under flock."""
+        """Validate all events up front and append them atomically under flock.
+
+        A failed append is cut off again. A fragment that an earlier one left is removed first.
+        """
         if not isinstance(events, (list, tuple)):
             raise LedgerError("events must be a list or tuple")
         if not events:
@@ -676,12 +687,31 @@ class Ledger:
             lines.append(
                 json.dumps(ev, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
             )
-        payload = "\n".join(lines) + "\n"
+        data = ("\n".join(lines) + "\n").encode("utf-8")
         with self.exclusive_lock():
-            with open(self.path, "a", encoding="utf-8") as out:
-                out.write(payload)
-                out.flush()
-                os.fsync(out.fileno())
+            # Unbuffered, so that closing the file cannot write the rest of a failed append again.
+            with open(self.path, "a+b", buffering=0) as out:
+                size = out.seek(0, os.SEEK_END)
+                if size:
+                    out.seek(size - 1)
+                    if out.read(1) != b"\n":
+                        out.seek(0)
+                        tail = out.read().rpartition(b"\n")[2]
+                        if is_append_fragment(tail):
+                            size -= len(tail)
+                            out.truncate(size)
+                        else:
+                            data = b"\n" + data
+                try:
+                    rest = memoryview(data)
+                    while rest:
+                        rest = rest[out.write(rest):]
+                    os.fsync(out.fileno())
+                except BaseException:
+                    with suppress(OSError):
+                        out.truncate(size)
+                        os.fsync(out.fileno())
+                    raise
 
     def read_events(self):
         """Read all committed ledger events under the single-writer lock."""

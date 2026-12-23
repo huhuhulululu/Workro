@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -25,7 +26,7 @@ import subprocess
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from .ledger import EVENT_TYPES
+from .ledger import EVENT_TYPES, is_append_fragment
 from .orca_probe import is_valid_dispatch_id
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _parse_local_workers
@@ -780,8 +781,11 @@ def _resolve_pool_cap(
 # ---------- Read-Only Ledger Scanning & Reconciliation ----------
 
 
-def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
-    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock."""
+def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = False) -> List[Dict[str, Any]]:
+    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock.
+
+    ``ignore_fragment`` drops a last line that an unfinished append left without its newline.
+    """
     ledger_file = os.path.join(state_dir, "ledger.jsonl")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -789,16 +793,20 @@ def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
     except FileNotFoundError:
         return []
     except OSError as exc:
-        raise HostReservationError(f"cannot read ledger: {exc}", code="ledger_unreadable") from exc
+        raise HostReservationError(f"cannot read ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
 
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise HostReservationError("ledger.jsonl must be a regular file", code="ledger_unreadable")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raise HostReservationError(f"ledger must be a regular file: {ledger_file}", code="ledger_unreadable")
+        with os.fdopen(fd, "rb") as fh:
             fd = -1
-            lines = fh.readlines()
+            data = fh.read()
+        tail = data.rpartition(b"\n")[2]
+        if ignore_fragment and tail and is_append_fragment(tail):
+            data = data[:-len(tail)]
+        lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
     except (OSError, UnicodeDecodeError) as exc:
-        raise HostReservationError(f"failed reading ledger: {exc}", code="ledger_unreadable") from exc
+        raise HostReservationError(f"failed reading ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
     finally:
         if fd >= 0:
             os.close(fd)
@@ -811,12 +819,12 @@ def _read_ledger_events_readonly(state_dir: str) -> List[Dict[str, Any]]:
         try:
             obj = json.loads(line, parse_constant=_reject_json_constant)
         except (ValueError, RecursionError) as exc:
-            raise HostReservationError(f"corrupt JSONL at line {lineno}: {exc}", code="ledger_unreadable") from exc
+            raise HostReservationError(f"corrupt JSONL at line {lineno} of {ledger_file}: {exc}", code="ledger_unreadable") from exc
         if not isinstance(obj, dict):
-            raise HostReservationError(f"non-dict ledger line at {lineno}", code="ledger_unreadable")
+            raise HostReservationError(f"non-dict ledger line at {lineno} of {ledger_file}", code="ledger_unreadable")
         ev_type = obj.get("type")
         if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
-            raise HostReservationError(f"unknown ledger event type at line {lineno}", code="ledger_unreadable")
+            raise HostReservationError(f"unknown ledger event type at line {lineno} of {ledger_file}", code="ledger_unreadable")
         events.append(obj)
     return events
 
@@ -1206,7 +1214,7 @@ def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mappin
     directories = set(doc["state_dirs"])
     directories.update(entry["state_dir"] for entry in doc["entries"].values())
     for state_dir in sorted(directories):
-        events = _read_ledger_events_readonly(state_dir)
+        events = _read_ledger_events_readonly(state_dir, ignore_fragment=True)
         for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
             yield state_dir, attempt["placement"], attempt["event"]
 
@@ -1240,7 +1248,7 @@ def _reconcile_registry(
             # Missing directory never frees an active entry; if no entries reference it we prune below.
             events_by_dir[sd] = []
             continue
-        events_by_dir[sd] = _read_ledger_events_readonly(sd)
+        events_by_dir[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True)
 
     # 1. Reconcile each registry entry against its own ledger.
     surviving_entries: Dict[str, Dict[str, Any]] = {}
@@ -1608,7 +1616,7 @@ def release(
             rel_sd = released_entry["state_dir"]
             if launch_id is None and os.path.isdir(rel_sd):
                 try:
-                    sd_events = _read_ledger_events_readonly(rel_sd)
+                    sd_events = _read_ledger_events_readonly(rel_sd, ignore_fragment=True)
                 except HostReservationError:
                     sd_events = []
                 unsettled = _extract_unsettled_ledger_attempts(sd_events)
