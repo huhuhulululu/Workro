@@ -102,15 +102,12 @@ def _unavailable(placement, config_dir, detail=None):
 
 
 def check_route_failure(cmd, config_dir, doc, detail):
-    reason = doc.get("reason")
-    no_legal = isinstance(reason, str) and reason in _NO_LEGAL_WRITER
     if EXCLUDE_WRITER_FAMILY in cmd:
-        if no_legal:
-            raise _PeerRouteRefused(f"no peer writer available: {detail}")
-        raise ReviewNeedsHuman(f"no peer writer available: {detail}")
+        raise _PeerRouteRefused(f"no peer writer available: {detail}")
     if "--codex-rewrite" not in cmd:
         return
-    if no_legal:
+    reason = doc.get("reason")
+    if isinstance(reason, str) and reason in _NO_LEGAL_WRITER:
         placement = cmd[cmd.index("--placement") + 1] if "--placement" in cmd else None
         raise _unavailable(placement, config_dir, detail)
     raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
@@ -193,7 +190,7 @@ def _try_claude_first(request, events, node, rejected):
         return None
     try:
         candidate = request(*_CLAUDE_EXCLUDE_FLAGS, wait=0)
-    except _PeerRouteRefused:
+    except ReviewNeedsHuman:
         return None
     placement = candidate.get("placement")
     if isinstance(placement, str) and placement.strip() and candidate.get("family") == _CLAUDE_FAMILY:

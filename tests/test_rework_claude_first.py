@@ -239,12 +239,15 @@ class WriterDecisionClaudeFirstUnitTests(unittest.TestCase):
         self.assertEqual(chosen, codex)
         self.assertEqual(calls, [{"flags": ["--codex-rewrite"], "capacity_wait": 30.0}])
 
-    def test_f_non_choice_refusal_stops_without_second_question(self):
+    def test_f_non_choice_refusal_stops_after_present_first_question(self):
         cases = (
             ("already_submitted", {"routed": False, "reason": "already_submitted"}, "already_submitted"),
             ("unreadable ledger", {}, "ledger unreadable"),
         )
-        for family, model in (("google", GEMINI), ("openai", CODEX)):
+        for family, model, present_first in (
+            ("google", GEMINI, ["--codex-rewrite"]),
+            ("openai", CODEX, [EXCLUDE, "openai"]),
+        ):
             events = _round_events("r-impl", 1, 1, family, model)
             for name, doc, detail in cases:
                 with self.subTest(refused=family, refusal=name):
@@ -261,9 +264,38 @@ class WriterDecisionClaudeFirstUnitTests(unittest.TestCase):
                             run_json=fake_run_json, capacity_wait=lambda: 30.0, wait_lock=None,
                             events=events, step="route r-impl",
                         )
-                    self.assertNotIsInstance(ctx.exception, rework_writer.StrongerWriterUnavailable)
+                    if family == "google":
+                        self.assertNotIsInstance(ctx.exception, rework_writer.StrongerWriterUnavailable)
                     self.assertIn(detail, str(ctx.exception))
-                    self.assertEqual(calls, [{"flags": CLAUDE_FLAGS, "capacity_wait": 0}])
+                    self.assertEqual(calls, [
+                        {"flags": CLAUDE_FLAGS, "capacity_wait": 0},
+                        {"flags": present_first, "capacity_wait": 30.0},
+                    ])
+
+    def test_g_seats_unreadable_on_claude_question_falls_through_to_present_order(self):
+        codex = _route_decision("openai", CODEX, agent="codex")
+        google = _route_decision("google", GEMINI)
+        reply = (1, {"routed": False, "reason": "seats_unreadable"}, "seats_unreadable")
+        for family, model, present_first, expected in (
+            ("google", GEMINI, ["--codex-rewrite"], codex),
+            ("openai", CODEX, [EXCLUDE, "openai"], google),
+        ):
+            with self.subTest(refused=family):
+                events = _round_events("r-impl", 1, 1, family, model)
+
+                def respond(flags, _wait, next_flags=present_first, winner=expected):
+                    if flags == CLAUDE_FLAGS:
+                        return reply
+                    self.assertEqual(flags, next_flags)
+                    return 0, {"routed": True, "decision": winner}, ""
+
+                chosen, calls, sleeps = self._run_decision(events, respond, wait_s=45.0)
+                self.assertEqual(chosen, expected)
+                self.assertEqual(calls, [
+                    {"flags": CLAUDE_FLAGS, "capacity_wait": 0},
+                    {"flags": present_first, "capacity_wait": 45.0},
+                ])
+                self.assertEqual(sleeps, [])
 
 
 class ReworkClaudeFirstEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
