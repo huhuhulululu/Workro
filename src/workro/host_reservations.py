@@ -63,6 +63,10 @@ _SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)")
 DEFAULT_TERMINAL_CLOSE_TIMEOUT_S = 30.0
 
+# Per attempt token: the entry as it was when Orca was asked about it, and whether its worker had exited.
+WorkerAnswers = Mapping[str, Tuple[Mapping[str, Any], bool]]
+
+
 class HostReservationError(ValueError):
     """Fail-closed error raised when host reservation state is ambiguous or unavailable."""
 
@@ -1087,20 +1091,8 @@ def _settles(activity: Dict[str, Any], ev: Mapping[str, Any], *, host_seat: bool
     return activity.get("failed", False) and activity.get("worker_released", False)
 
 
-def _evaluate_entry_against_events(
-    entry: Mapping[str, Any],
-    events: Sequence[Mapping[str, Any]],
-    *,
-    now: float,
-    cfg_dir: Path,
-    runner: Optional[Callable[..., Any]] = None,
-    terminal_closer: Optional[Callable[[str, str], bool]] = None,
-    reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-) -> Tuple[Optional[Dict[str, Any]], bool]:
-    """Replay events for this reservation generation; return (surviving_entry_or_None, needs_release_marker)."""
-    if _launch_lock_held(cfg_dir, entry.get("launch_id")):
-        return dict(entry), False
-
+def _replay_entry_state(entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Replay events for this reservation generation; return its state, or None once the ledger settled it."""
     state = entry["state"]
     activity: Dict[str, Any] = {"event": {"sample_ref": entry.get("dispatch_id")}}
     for ev in events[entry.get("ledger_start", 0):]:
@@ -1128,10 +1120,43 @@ def _evaluate_entry_against_events(
         if known.get("sample_ref") is not None and ev.get("sample_ref") != known["sample_ref"]:
             continue
         if _settles(activity, ev):
-            return None, False
+            return None
+    return state
+
+
+def _worker_answer(entry: Mapping[str, Any], answers: WorkerAnswers) -> Optional[bool]:
+    """Return whether Orca said this worker exited, or None when no answer applies to the entry as it is now."""
+    asked = answers.get(entry["attempt_token"])
+    if asked is None:
+        return None if _uses_local_worker_liveness(entry) else False
+    asked_entry, exited = asked
+    return exited if asked_entry == entry else None
+
+
+def _evaluate_entry_against_events(
+    entry: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    now: float,
+    cfg_dir: Path,
+    answers: WorkerAnswers,
+    runner: Optional[Callable[..., Any]] = None,
+    terminal_closer: Optional[Callable[[str, str], bool]] = None,
+    reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Replay events for this reservation generation; return (surviving_entry_or_None, needs_release_marker)."""
+    if _launch_lock_held(cfg_dir, entry.get("launch_id")):
+        return dict(entry), False
+
+    state = _replay_entry_state(entry, events)
+    if state is None:
+        return None, False
+    worker_exited = _worker_answer(entry, answers)
+    if worker_exited is None:
+        # New or changed since Orca was asked: held for this request.
+        return dict(entry, state=state), False
 
     terminal_handle = entry.get("terminal_handle")
-    worker_exited = _uses_local_worker_liveness(entry) and _local_worker_exited(entry, runner=runner)
     if terminal_handle is not None and _entry_is_expired_or_dead(entry, now=now, state=state, worker_exited=worker_exited):
         closed = _close_reservation_terminal(
             entry["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer, worker_exited=worker_exited,
@@ -1219,11 +1244,61 @@ def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mappin
             yield state_dir, attempt["placement"], attempt["event"]
 
 
+@contextmanager
+def _registry_with_answers(
+    cfg_dir: Path,
+    lock_timeout_s: float,
+    *,
+    runner: Optional[Callable[..., Any]],
+    launch_id: Optional[str] = None,
+    only: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+) -> Iterator[Tuple[Dict[str, Any], WorkerAnswers]]:
+    """Hold the host lock with a fresh registry and Orca's answers, which are asked for without the lock.
+
+    With nothing to ask, the first hold is the only one. ``launch_id`` must still be locked by its launcher in
+    each hold. ``only`` selects the entries to ask about; without it, those the ledger already settled are skipped.
+    """
+    def read() -> Dict[str, Any]:
+        if launch_id is not None and not _launch_lock_held(cfg_dir, launch_id):
+            raise HostReservationError("launch lock is not held", code="reservation_lock_invalid")
+        return _read_registry_locked(cfg_dir)
+
+    with _host_lock(cfg_dir, lock_timeout_s):
+        doc = read()
+        to_ask = [
+            entry for entry in doc["entries"].values()
+            if _uses_local_worker_liveness(entry) and (only is None or only(entry))
+            and not _launch_lock_held(cfg_dir, entry["launch_id"])
+        ]
+        if not to_ask:
+            yield doc, {}
+            return
+
+    answers: Dict[str, Tuple[Mapping[str, Any], bool]] = {}
+    events_by_dir: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in to_ask:
+        if only is None:
+            sd = entry["state_dir"]
+            try:
+                if sd not in events_by_dir:
+                    events_by_dir[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True)
+            except HostReservationError:
+                # No answer keeps the seat; the read under the lock reports a ledger that stays unreadable.
+                continue
+            if _replay_entry_state(entry, events_by_dir[sd]) is None:
+                continue
+        answers[entry["attempt_token"]] = (entry, _local_worker_exited(entry, runner=runner))
+
+    with _host_lock(cfg_dir, lock_timeout_s):
+        yield read(), answers
+
+
 def _reconcile_registry(
     doc: Dict[str, Any],
     *,
     cfg_dir: Path,
     now: float,
+    answers: WorkerAnswers,
     extra_state_dirs: Sequence[str] = (),
     runner: Optional[Callable[..., Any]] = None,
     terminal_closer: Optional[Callable[[str, str], bool]] = None,
@@ -1255,7 +1330,7 @@ def _reconcile_registry(
     for token, entry in entries.items():
         sd = entry["state_dir"]
         updated, add_marker = _evaluate_entry_against_events(
-            entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir,
+            entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir, answers=answers,
             runner=runner, terminal_closer=terminal_closer, reap_report=reap_report,
         )
         if updated is None:
@@ -1417,12 +1492,9 @@ def reserve(
         cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
         eff_cap = _resolve_pool_cap(host, pool, cap=cap, cfg_dir=cfg_dir, limits_path=limits_path)
 
-        with _host_lock(cfg_dir, timeout):
-            if launch_id is not None and not _launch_lock_held(cfg_dir, launch_id):
-                return False, "reservation_lock_invalid"
-            doc = _read_registry_locked(cfg_dir)
+        with _registry_with_answers(cfg_dir, timeout, runner=runner, launch_id=launch_id) as (doc, answers):
             reconciled, pair_counts, unsettled_by_dir, ledger_sizes, dirty = _reconcile_registry(
-                doc, cfg_dir=cfg_dir, extra_state_dirs=(norm_state_dir,), now=ts,
+                doc, cfg_dir=cfg_dir, extra_state_dirs=(norm_state_dir,), now=ts, answers=answers,
                 runner=runner, terminal_closer=terminal_closer,
             )
             entries = reconciled["entries"]
@@ -1587,8 +1659,11 @@ def release(
         if not cfg_dir.exists():
             return False, "not_found"
 
-        with _host_lock(cfg_dir, timeout):
-            doc = _read_registry_locked(cfg_dir)
+        def releasing(entry: Mapping[str, Any]) -> bool:
+            return (entry["attempt_token"] == attempt_token and entry["fence"] == fence
+                    and (launch_id is None or entry["launch_id"] == launch_id))
+
+        with _registry_with_answers(cfg_dir, timeout, runner=runner, only=releasing) as (doc, answers):
             entries = doc["entries"]
             existing = entries.get(attempt_token)
             if existing is None:
@@ -1602,7 +1677,10 @@ def release(
             if _launch_lock_held(cfg_dir, existing.get("launch_id")):
                 return False, "reservation_live"
             terminal_handle = existing.get("terminal_handle")
-            worker_exited = _uses_local_worker_liveness(existing) and _local_worker_exited(existing, runner=runner)
+            worker_exited = _worker_answer(existing, answers)
+            if worker_exited is None:
+                # New or changed since Orca was asked: held for this request.
+                return False, "reservation_live"
             if terminal_handle is not None and (close_terminal or _entry_is_expired_or_dead(
                 existing, now=ts, state=existing["state"], worker_exited=worker_exited,
             )):
@@ -1696,10 +1774,9 @@ def counts(
     if not cfg_dir.exists():
         return {}
 
-    with _host_lock(cfg_dir, timeout):
-        doc = _read_registry_locked(cfg_dir)
+    with _registry_with_answers(cfg_dir, timeout, runner=runner) as (doc, answers):
         reconciled, pair_counts, _, _, dirty = _reconcile_registry(
-            doc, cfg_dir=cfg_dir, now=ts, runner=runner, terminal_closer=terminal_closer,
+            doc, cfg_dir=cfg_dir, now=ts, answers=answers, runner=runner, terminal_closer=terminal_closer,
         )
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
@@ -1730,10 +1807,9 @@ def reap_expired_reservations(
     if not cfg_dir.exists():
         return report
 
-    with _host_lock(cfg_dir, timeout):
-        doc = _read_registry_locked(cfg_dir)
+    with _registry_with_answers(cfg_dir, timeout, runner=runner) as (doc, answers):
         reconciled, _, _, _, dirty = _reconcile_registry(
-            doc, cfg_dir=cfg_dir, now=ts, runner=runner, terminal_closer=terminal_closer, reap_report=report,
+            doc, cfg_dir=cfg_dir, now=ts, answers=answers, runner=runner, terminal_closer=terminal_closer, reap_report=report,
         )
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
