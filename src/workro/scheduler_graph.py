@@ -598,6 +598,8 @@ class _ReviewUpstreams(dict):
                          for nid, node in nodes.items() if node["type"] == "review")
         self.high_writers = {nid for nid, node in nodes.items()
                              if node["type"] == "implement" and node.get("risk") == "high"}
+        self.blind_reviews = {nid for nid, writers in self.items() if self.high_writers & writers
+                              and nodes[nid].get("review_role") in BLIND_REVIEW_ROLES}
 
 def review_upstream_map(nodes, ancestors, writer_bindings=None):
     return _ReviewUpstreams(nodes, ancestors, writer_bindings)
@@ -635,7 +637,7 @@ def _clear_reviews(nid, upstreams, live):
     for review, writers in (upstreams or {}).items():
         if nid in writers and (nid in high_writers or high_writers.isdisjoint(writers)):
             row = live.pop(review, {})
-            if (nid in high_writers and row.get("family") and (row.get("submit") or row.get("unknown"))
+            if (nid in high_writers and (row.get("submit") or row.get("unknown"))
                     and not _seat_ended(row)):
                 live[review] = _lineage_row(row, refused=True)
 
@@ -644,17 +646,20 @@ def replay_lineage(events, upstreams=None, *, completed=None):
 
     A completed list also collects (node, row) for every completed attempt, superseded ones included.
     """
-    from .host_reservations import _is_explicit_terminal_receipt, _is_unknown_receipt, replay_activity
+    from .host_reservations import _is_explicit_terminal_receipt, _is_unknown_receipt, _same_attempt, replay_activity
 
     if iter(events) is events:
         events = list(events)
     claims, claim_pos, live = {}, {}, {}
+    blind_reviews = getattr(upstreams, "blind_reviews", ())
+    failed_blind = {}
     for idx, ev in replay_activity(events):
         nid, kind = ev.get("node"), ev.get("type")
         if kind == "claim" and not ({ev.get("state"), ev.get("status")} & {"heartbeat", "write_ahead"}):
             claims[nid] = (ev.get("attempt"), ev.get("fence"))
             claim_pos[nid] = idx
             live.pop(nid, None)
+            failed_blind.pop(nid, None)
             continue
         attempt, fence = claims.get(nid, (None, None))
         if ((attempt is not None and ev.get("attempt", attempt) != attempt)
@@ -665,16 +670,24 @@ def replay_lineage(events, upstreams=None, *, completed=None):
             continue
         if kind in ("release", "reject"):
             live.pop(nid, None)
+            failed_blind.pop(nid, None)
             if kind == "reject" and ev.get("reason") == "review_rework":
                 _clear_reviews(nid, upstreams, live)
         elif kind == "unknown_submitted":
+            # A failed worker cleanup can reopen a failed submit on this attempt.
+            failed = failed_blind.pop(nid, None)
+            if not state and failed and _same_attempt(failed["submit"], ev, observation=True):
+                state = failed
             updates = {"unknown": True, "receipt": None, "ended": False}
+            if nid in blind_reviews and not state.get("submit") and ev.get("sample_ref"):
+                updates["unknown_sample"] = ev
             if "start_idx" not in state:
                 updates["start_idx"] = claim_pos.get(nid, idx)
             live[nid] = _lineage_row(state, **updates)
         elif kind == "receipt" and (state.get("unknown") or state.get("refused")):
             # The seat has ended, but this receipt never becomes review evidence.
-            if not _is_unknown_receipt(ev) and _is_explicit_terminal_receipt(ev, state.get("submit")):
+            binding = state.get("submit") or state.get("unknown_sample")
+            if not _is_unknown_receipt(ev) and _is_explicit_terminal_receipt(ev, binding):
                 live[nid] = _lineage_row(state, ended=True)
         elif not state.get("unknown"):
             if kind == "route" and not state.get("receipt"):
@@ -687,13 +700,14 @@ def replay_lineage(events, upstreams=None, *, completed=None):
                     "account": _stripped(ev.get("account")),
                     "last_resort": _route_is_last_resort(ev),
                     "start_idx": claim_pos.get(nid, idx),
+                    "dispatch_idx": idx,
                 }
             elif kind == "submit" and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
                 family = _agreed_family(
                     ev.get("model", state.get("route_model")), ev.get("family"),
                     state.get("family") if state else None, check_prior=bool(state),
                 )
-                updates = {"family": family, "submit": ev, "receipt": None}
+                updates = {"family": family, "submit": ev, "receipt": None, "dispatch_idx": idx}
                 if "start_idx" not in state:
                     updates["start_idx"] = claim_pos.get(nid, idx)
                 acct = _stripped(ev.get("account"))
@@ -702,7 +716,11 @@ def replay_lineage(events, upstreams=None, *, completed=None):
                 live[nid] = _lineage_row(state, **updates)
             elif kind == "receipt":
                 result = classify_bound_receipt(ev, state.get("submit"))
+                if nid in blind_reviews and _is_unknown_receipt(ev):
+                    continue
                 if result in ("failed", "needs_human"):
+                    if nid in blind_reviews:
+                        failed_blind[nid] = state
                     live.pop(nid, None)
                 elif result == "done" and not state.get("receipt"):
                     submit_model = state["submit"].get("model", state.get("route_model"))
@@ -835,16 +853,26 @@ def _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage):
         family, _err = _resolve_actual_obj(actual)
     return family, True
 
-def _for_current_writer_attempt(evidence, shared_writers, lineage):
+def _for_current_writer_attempt(evidence, shared_writers, lineage, *, blind_upstreams=None):
+    from .accept_core import _normalize_git_sha
+
     if evidence.get("refused"):
         return False
     start = evidence.get("start_idx")
+    if blind_upstreams is not None:
+        start = evidence.get("dispatch_idx", start)
     if start is None:
         return True
     for wid in shared_writers:
         writer_ev = lineage.get(wid)
         if not writer_ev:
             continue
+        if blind_upstreams == {wid}:
+            # An older pinned tip can still be submitted after the next delivery.
+            reviewed_tip = _normalize_git_sha(evidence.get("submit", {}).get("commit"))
+            writer_tip = _normalize_git_sha((writer_ev.get("receipt") or {}).get("commit"))
+            if reviewed_tip and writer_tip and reviewed_tip != writer_tip:
+                return False
         w_pos = writer_ev.get("receipt_idx")
         if w_pos is None:
             w_pos = writer_ev.get("start_idx")
@@ -915,17 +943,18 @@ def _latest_writer_exclusion(
             if role not in BLIND_REVIEW_ROLES:
                 continue
             seat = (lineage or {}).get(nid)
-            if seat and _seat_ended(seat) and not _for_current_writer_attempt(seat, shared, lineage):
+            current = not seat or _for_current_writer_attempt(seat, shared, lineage, blind_upstreams=other_writers)
+            if not current and _seat_ended(seat):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:
                 continue
             if sibling_family is None or nid in err_map:
                 return _exclusion_result(True, "unverifiable_sibling_family", excluded)
-            live_sibling = True
+            live_sibling = live_sibling or current
             excluded.add(sibling_family)
             if lineage is not None and nid in lineage:
-                if lineage[nid].get("last_resort") is True:
+                if current and lineage[nid].get("last_resort") is True:
                     sibling_last_resort = True
                 acct = _stripped(lineage[nid].get("account"))
                 if acct is not None:

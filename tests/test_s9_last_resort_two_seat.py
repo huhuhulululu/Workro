@@ -1314,7 +1314,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
         self._rework_to_attempt_2(state_dir, config_dir, reject_reason=reject_reason)
         return state_dir, config_dir, ho_dir
 
-    def test_verify_retry_keeps_prior_blind_sibling_exclusions(self):
+    def test_verify_retry_releases_finished_blind_sibling_exclusions(self):
         routing, lanes, snapshot = self._background_bundle()
         state, config, handovers = self._seed_rev1_and_rework(_strip_last_resort_routing(routing), lanes)
         target = "task-1-rev-attempt-2-blind_primary"

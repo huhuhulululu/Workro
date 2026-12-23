@@ -31,10 +31,12 @@ class ReviewRoundSiblingTests(unittest.TestCase):
         self.h.setUp()
         self.addCleanup(self.h.tearDown)
 
-    def start(self, family="anthropic", **bundle):
+    def start(self, family="anthropic", *, allow_last_resort=False, **bundle):
         routing, lanes, self.snapshot = self.h._background_bundle(**bundle)
         self.state, self.config, self.handovers = self.h._new_case_dirs()
-        self.h._write_configs(self.config, routing=two_seat._strip_last_resort_routing(routing), lanes=lanes)
+        if not allow_last_resort:
+            routing = two_seat._strip_last_resort_routing(routing)
+        self.h._write_configs(self.config, routing=routing, lanes=lanes)
         self.ledger = Ledger(self.state)
         self.round, self.family = 1, family
         lane, _, model, account = SEATS[family]
@@ -81,6 +83,12 @@ class ReviewRoundSiblingTests(unittest.TestCase):
         submit = [ev for ev in self.ledger.read_events() if ev["type"] == "submit" and ev["node"] == claim["node"]][-1]
         self.ledger.append({**{key: submit[key] for key in ("node", "attempt", "fence", "family", "model", "sample_ref")},
                             "type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, **fields})
+
+    def submit(self, claim, family, **fields):
+        bound = {key: claim[key] for key in ("node", "attempt", "fence")}
+        self.ledger.append({**bound, "type": "submit", "status": "submitted", "state": "submitted",
+                            "repo": two_seat.REPO, "sample_ref": f"ctx_{claim['node']}", "family": family,
+                            "model": SEATS[family][2], **fields})
 
     def route(self, claim, *, exhausted=()):
         snapshot = copy.deepcopy(self.snapshot)
@@ -141,7 +149,7 @@ class ReviewRoundSiblingTests(unittest.TestCase):
                     self.start()
                     self.next_round("review_rework")
                     self.seat("blind_primary", "google")
-                    old = self.seat("blind_secondary", "xai", with_receipt=False, with_submit=True)
+                    old = self.seat("blind_secondary", "xai", last_resort=True, with_receipt=False, with_submit=True)
                     if unknown:
                         self.ledger.append({"type": "unknown_submitted", "state": "unknown_submitted",
                                             "status": "needs_you", "reason": "lost_reply",
@@ -152,8 +160,87 @@ class ReviewRoundSiblingTests(unittest.TestCase):
                     detail = self.detail(claim)
                     self.assertEqual(detail["excluded"], {"anthropic", "openai", "xai"})
                     self.assertEqual(detail["sibling_accounts"], {"acct-cursor-1"})
+                    self.assertEqual((detail["live_sibling"], detail["sibling_last_resort"],
+                                      detail["required_reviewer_families"]), (False, False, 2))
                     self.end(old)
                     self.assertEqual(self.detail(claim)["excluded"], {"anthropic", "openai"})
+
+    def test_old_submit_does_not_unlock_a_single_last_resort(self):
+        self.start("openai", allow_last_resort=True)
+        self.seat("blind_primary", "google")
+        self.seat("blind_secondary", "xai", with_receipt=False, with_submit=True)
+        self.next_round("review_rework")
+        target = self.claim("blind_primary")
+        for account in self.snapshot["accounts"]:
+            if account["lane"] != "claude":
+                account.update(state="exhausted", windows={"5h": 0, "7d": 0})
+        code, rows, err = self.h._route_cli(self.state, self.config, target["node"], self.snapshot)
+        self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"), (rows, err))
+
+    def test_rework_preserves_unverifiable_pending_seats(self):
+        for unknown in (True, False):
+            with self.subTest(unknown=unknown):
+                self.start("openai")
+                old, target = self.claim("blind_secondary"), self.claim("blind_primary")
+                bound = {key: old[key] for key in ("node", "attempt", "fence")}
+                if unknown:
+                    self.ledger.append({**bound, "type": "unknown_submitted", "state": "unknown_submitted",
+                                        "sample_ref": "ctx_pending"})
+                else:
+                    self.submit(old, "xai", model=SEATS["openai"][2])
+                self.next_round("review_rework")
+                terminal = {**bound, "type": "receipt", "status": "completed", "exit_code": 0}
+                self.ledger.append({**terminal, "sample_ref": "ctx_other"})
+                code, rows, err = self.h._route_cli(self.state, self.config, target["node"], self.snapshot)
+                self.assertEqual((code, rows[0].get("reason")), (1, "unverifiable_sibling_family"), (rows, err))
+                if unknown:
+                    self.ledger.append({**terminal, "sample_ref": "ctx_pending"})
+                else:
+                    self.end(old)
+                self.assertEqual(self.route(target), "google")
+
+    def test_failed_cleanup_keeps_the_submitted_family_until_a_bound_terminal(self):
+        self.start("openai")
+        old = self.seat("blind_primary", "google", with_receipt=False, with_submit=True)
+        self.end(old, status="failed", state="failed", exit_code=1)
+        failed = self.ledger.read_events()[-1]
+        bound = {key: failed[key] for key in ("node", "attempt", "fence", "sample_ref")}
+        self.ledger.append_many([{**bound, "type": "worker_release", "status": "release_failed"},
+                                 {**bound, "type": "unknown_submitted", "state": "unknown_submitted"}])
+        self.next_round("review_rework")
+        target = self.claim("blind_secondary")
+        self.end(old, sample_ref="ctx_other")
+        detail = self.detail(target)
+        self.assertEqual(detail["excluded"], {"openai", "google"})
+        self.assertEqual(detail["sibling_accounts"], {SEATS["google"][3]})
+        self.end(old)
+        self.assertEqual(self.route(target), "google")
+
+    def test_claim_before_delivery_routes_against_the_new_revision(self):
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                self.start("openai")
+                first = self.claim("blind_primary")
+                self.next_round("new_delivery")
+                family = self.route(first)
+                second = self.claim("blind_secondary")
+                self.assertTrue(self.detail(second)["live_sibling"])
+                self.submit(first, family, **({"commit": "2" * 40} if pinned else {}))
+                self.end(first)
+                self.assertNotEqual(self.route(second), family)
+
+    def test_delayed_submit_for_old_tip_does_not_fill_the_new_seat(self):
+        self.start("openai")
+        first = self.claim("blind_primary")
+        family = self.route(first)
+        self.next_round("new_delivery")
+        self.submit(first, family, commit="1" * 40)
+        target = self.claim("blind_secondary")
+        detail = self.detail(target)
+        self.assertFalse(detail["live_sibling"])
+        self.assertIn(family, detail["excluded"])
+        self.end(first)
+        self.assertEqual(self.route(target), family)
 
     def test_seat_that_ended_after_unknown_still_excludes_in_its_own_round(self):
         self.start("openai")
