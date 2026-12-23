@@ -81,8 +81,13 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
     def _show(self, cmd):
         did = cmd[cmd.index("--dispatch") + 1]
-        state = self.script[self.bound["attempt"] - 1].get("worker_state", "running")
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": state}}), "")
+        script = self.script[self.bound["attempt"] - 1]
+        result = {"dispatchId": did, "state": script.get("worker_state", "running"), "waitingOnHuman": self._waits(script)}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": result}), "")
+
+    def _waits(self, script):
+        start, end = script.get("waits", (0, 0))
+        return start <= self.now < end
 
     def _sh(self, cmd, env, **_kwargs):
         reply = lambda code, **doc: subprocess.CompletedProcess(cmd, code, json.dumps(doc), "")
@@ -195,12 +200,11 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             if "inbox" in cmd:
                 done = {"taskId": NODE, "dispatchId": self.submit["sample_ref"], "outcome": "succeeded" if script.get("delivers") else "failed"}
                 return json.dumps({"ok": True, "result": {"messages": [{"type": "worker_done", "payload": done}]}})
-            state = "succeeded" if script.get("delivers") else "failed" if script.get("ends") else "running"
-            return json.dumps({"ok": True, "result": {"state": state}})
+            state = "succeeded" if script.get("delivers") else "failed" if script.get("ends") or self.now >= script.get("ends_at", 1e9) else "running"
+            return json.dumps({"ok": True, "result": {"state": state, "waitingOnHuman": self._waits(script)}})
 
         def collect_local(*args, **kwargs):
-            return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=driver["fail"], review_time_left=time_left,
-                                                     sleep=self._sleep, **kwargs)
+            return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=driver["fail"], review_time_left=time_left, **kwargs)
 
         owner = slot_hold._DriverSlots(self.history, str(self.config_dir))
         with patch.object(slot_hold, "_DriverSlots", return_value=owner):
@@ -298,6 +302,43 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assert_stopped(1, "collect_timeout (writer stopped)")
         self.assertIsNone(self.drive())
         self.assert_stopped(1, slot_hold.WRITER_TIME_LIMIT)
+
+    def test_writer_that_waits_on_a_question_is_neither_stopped_nor_replaced(self):
+        always = (0, 1e9)
+        cases = {"local": dict(LOCAL, waits=always), "paired": dict(PAIRED, waits=always),
+                 "paired, succeeded": dict(PAIRED, waits=always, worker_state="succeeded")}
+        for name, first in cases.items():
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                self.assertIsNone(self.drive(first, DELIVERS))
+                self.assert_stopped(1, "waiting_on_human")
+                if first["placement"] == "local":  # the fixture has no host, and so no slot, for the paired placement
+                    self.assertEqual(self.held, 1)
+                self.assertNotIn("stop", [call[0] for call in self.calls])
+                self.assertEqual([ev["status"] for ev in self.events("supervisor_message")], ["waiting_on_human"])
+                self.assertIsNone(self.drive())
+                self.assertEqual(self.attempts(), [1])
+                self.assertEqual(len(self.events("supervisor_message")), 1)
+
+    def test_local_question_can_be_answered_after_the_run_stopped(self):
+        self.assertIsNone(self.drive(dict(LOCAL, waits=(0, 1e9)), DELIVERS))
+        self.assertEqual(self.drive(dict(LOCAL, delivers=True), DELIVERS), "local", self.stderr)
+        self.assertEqual(self.attempts(), [1])
+
+    def test_writer_that_asked_earlier_is_not_replaced(self):
+        # The question was over before the writer reached its limit, or before it failed.
+        cases = {"limit": (dict(LOCAL, waits=(20, 50)), "timed out waiting for ctx_writer1"),
+                 "failure": (dict(LOCAL, waits=(20, 50), ends_at=60), f"report {NODE} failed"),
+                 "paired failure": (dict(PAIRED, waits=(0, 1e9)), "waiting_on_human")}
+        for name, (first, reason) in cases.items():
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                self.assertIsNone(self.drive(first, DELIVERS))
+                self.assert_stopped(1, reason)
+                self.assertIsNone(self.drive(dict(PAIRED, worker_state="failed") if first["placement"] != "local" else first, DELIVERS))
+                self.assertEqual(self.attempts(), [1])
 
     def test_released_paired_writer_is_replaced_only_if_its_branch_is_absent(self):
         failed = dict(PAIRED, worker_state="failed")
@@ -442,8 +483,10 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assertEqual(self.review_state["writer_expiry_attempt"], 3)
 
     def test_rework_writer_at_its_expiry(self):
-        for writer, confirmed in ((LOCAL, True), (LOCAL, False), (PAIRED, True), (PAIRED, False), (cloud(), False)):
-            with self.subTest(writer=writer["placement"], confirmed=confirmed):
+        asks = dict(waits=(0, 1e9))
+        for writer, confirmed in ((LOCAL, True), (LOCAL, False), (PAIRED, True), (PAIRED, False), (cloud(), False),
+                                  (dict(LOCAL, **asks), False), (dict(PAIRED, **asks), False)):
+            with self.subTest(writer=writer["placement"], confirmed=confirmed, asks="waits" in writer):
                 self.tearDown()
                 self.setUp()
                 self.stop_works = confirmed
@@ -459,7 +502,8 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                         with self.assertRaisesRegex(ReviewNeedsHuman, "writer expiry"):
                             self.drive()
                 self.assertEqual(len(self.attempts()), 3 if confirmed else 2)
-                self.assertEqual(any(call[0] == "stop" for call in self.calls), "receipt" not in writer)
+                self.assertEqual(any(call[0] == "stop" for call in self.calls), "receipt" not in writer and "waits" not in writer)
+                self.assertEqual("waiting_on_human" in self.stderr, "waits" in writer)
 
     # I: a kill at each point of the step.
     def test_resume_of_last_round_after_report_before_no_delivery_marker(self):

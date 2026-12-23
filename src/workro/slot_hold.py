@@ -22,6 +22,8 @@ DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
 NONLOCAL_DISPATCH = "nonlocal"
 MAX_UNDELIVERED_RETRIES = 2
 WRITER_TIME_LIMIT = "writer reached its time limit"
+WAITING_ON_HUMAN = "waiting_on_human"
+QUESTION_CHECK_S = 30.0
 
 
 class _WriterUndelivered(Exception):
@@ -294,6 +296,17 @@ def _worktree_untouched(submit, config_dir):
         return False
 
 
+def record_question(history, node, number):
+    """Keep in the ledger that this writer attempt asked a question. Such an attempt is never replaced."""
+    with history.exclusive_lock():
+        rows = [ev for ev in history.read_events() if ev.get("node") == node and ev.get("attempt") == number]
+        submit = next((ev for ev in reversed(rows) if ev.get("type") == "submit"), {})
+        if not any(ev.get("reason") == WAITING_ON_HUMAN and ev.get("fence") == submit.get("fence") for ev in rows):
+            history.append({"type": "supervisor_message", "node": node, "attempt": number, "fence": submit.get("fence"),
+                            "sample_ref": submit.get("sample_ref"), "status": WAITING_ON_HUMAN, "reason": WAITING_ON_HUMAN,
+                            "timestamp": time.time()})
+
+
 def record_undelivered(history, node, config_dir):
     """Return why the node's stopped last attempt delivered nothing, or None when that is not shown.
 
@@ -310,6 +323,8 @@ def record_undelivered(history, node, config_dir):
     if number in known:
         return known[number]
     rows = [ev for ev in events if ev.get("node") == node and ev.get("attempt") == number and ev.get("fence") == fence]
+    if any(ev.get("reason") == WAITING_ON_HUMAN for ev in rows):
+        return None
     last = lambda kind: next((ev for ev in reversed(rows) if ev.get("type") == kind), {})
     receipt, released = last("receipt"), last("worker_release")
     if (receipt.get("status"), receipt.get("state")) != ("failed", "failed") or released.get("status") not in ("released", "stopped_and_released"):
@@ -361,10 +376,37 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         return (nid == impl_id and record_undelivered(history, nid, cfg_dir) is not None
                 and len(undelivered_attempts(history.read_events(), nid)) <= MAX_UNDELIVERED_RETRIES)
 
+    asked = set()
+
+    def note_question(nid, attempt):
+        if (nid, attempt) not in asked:
+            record_question(history, nid, attempt)
+            asked.add((nid, attempt))
+            print(f"workro-run: {nid} attempt {attempt} is {WAITING_ON_HUMAN}", file=sys.stderr)
+
+    def is_asking(nid, attempt, timeout=15.0):
+        """Read whether the writer waits on a person now. An unreadable answer keeps a question that was seen."""
+        submit = dispatch.latest_node(history.read_events(), nid)[0]
+        if orca_remote.is_orca_submit_event(submit):
+            cfg, error = orca_remote.load_orca_remote_config(config_dir=cfg_dir, check_exec=False)
+            if error or cfg is None: return (nid, attempt) in asked
+            show = orca_remote.build_worker_show_argv(cfg, submit["sample_ref"])
+        else:
+            show = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", submit["sample_ref"], "--json"]
+        shown = sh(show, env, timeout=timeout)
+        result = parse_json(shown.stdout).get("result") if shown.returncode == 0 else None
+        if not isinstance(result, dict): return (nid, attempt) in asked
+        worker = result.get("worker")
+        waiting = result.get("waitingOnHuman") is True or isinstance(worker, dict) and worker.get("waitingOnHuman") is True
+        if waiting: note_question(nid, attempt)
+        return waiting
+
     def stop_at_limit(nid, attempt):
-        """Stop a writer as ``workro stop`` does. Return whether the stop was confirmed."""
+        """Stop a writer as ``workro stop`` does. Return whether the stop was confirmed, or None for a writer that
+        waits on a person: it is left as it is, so that the question can still be answered."""
         held, task.review_deadline = task.review_deadline, None
         try:
+            if is_asking(nid, attempt): return None
             stopped = parse_json(sh([*base, "stop", nid, "--reason", WRITER_TIME_LIMIT], env).stdout).get("stopped") is True
             holds.settle(nid, attempt)
             if stopped and renewable(nid):
@@ -393,10 +435,27 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 limit.append(now + a.timeout)
             elif limit[0] is not None and now >= limit[0]:
                 limit[0] = None
-                stop_at_limit(nid, attempt)
+                if stop_at_limit(nid, attempt) is None:
+                    fail(f"collect {nid} did not complete (status='needs_human'): {WAITING_ON_HUMAN}", fmt_cmd(resume_cmd, cfg_dir))
             return now
 
         return read
+
+    def writer_pause(nid, attempt):
+        """The pause between two polls of a local writer. The collector does not look for a question, so this does.
+
+        A question waits for a person, so a look now and then is enough and adds few calls to the polls.
+        """
+        checked = [clock()]
+
+        def pause(seconds):
+            started = clock()
+            if started - checked[0] >= QUESTION_CHECK_S:
+                checked[0] = started
+                is_asking(nid, attempt)
+            time.sleep(max(0.0, seconds - (clock() - started)))
+
+        return pause
 
     def wait_orca_writer(nid, attempt, submit):
         """Stop a paired-host writer at the collect budget. At that limit ``collect`` only records an unknown state."""
@@ -412,16 +471,18 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 if clock() >= deadline: break  # the limit cut this call short
                 return
             poll = orca_remote.parse_worker_show_response(shown.stdout, expected_dispatch_id=submit["sample_ref"])
+            if poll.waiting_on_human: note_question(nid, attempt)
             waiting = poll.status == "needs_human" and poll.raw_state in orca_remote._FAILED_STATES
             if poll.status != "running" and not waiting and not orca_remote.is_non_terminal_unknown_poll(poll):
                 return
             time.sleep(max(0.0, min(cfg.poll_interval_s, deadline - clock())))
         stopped = stop_at_limit(nid, attempt)
+        outcome = WAITING_ON_HUMAN if stopped is None else "writer stopped" if stopped else "stop not confirmed"
         with history.exclusive_lock():
             execution, placement, error = remote_dispatch.load_submitted_remote_execution(history.read_events(), nid)
             if not stopped and execution is not None and not error:
                 remote_dispatch._append_terminal_rows(history, [remote_dispatch._unknown_submitted_row(execution, placement, time.time(), "collect_timeout")])
-        fail(f"collect {nid} did not complete (status='needs_human', rc=1): collect_timeout ({'writer stopped' if stopped else 'stop not confirmed'})", fmt_cmd(resume_cmd, cfg_dir))
+        fail(f"collect {nid} did not complete (status='needs_human', rc=1): collect_timeout ({outcome})", fmt_cmd(resume_cmd, cfg_dir))
 
     def drive(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
         while True:
@@ -611,7 +672,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             if reported.returncode and renewable(nid): raise _WriterUndelivered
             return reported
 
-        collect = partial(collect_local, clock=writer_clock(nid, attempt)) if nid == impl_id else collect_local
+        collect = partial(collect_local, clock=writer_clock(nid, attempt), sleep=writer_pause(nid, attempt)) if nid == impl_id else collect_local
         with writer_expiry(nid, attempt, nid == impl_id), holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind):
             reroute_review = review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect)
             if not reroute_review:
