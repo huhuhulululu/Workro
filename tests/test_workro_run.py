@@ -1492,7 +1492,8 @@ class WorkroRunDriverFlowTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertIn("Next command:", proc.stderr)
         self.assertIn("worker-show", proc.stderr)
         workro_calls = self._read_log(self.workro_log)
-        self.assertEqual(workro_calls[-1][0], "dispatch")
+        # The stub cannot confirm the stop at the time limit, so nothing follows it.
+        self.assertEqual([call[0] for call in workro_calls[-2:]], ["dispatch", "stop"])
         self.assertFalse(any(c[0] == "report" for c in workro_calls))
 
 

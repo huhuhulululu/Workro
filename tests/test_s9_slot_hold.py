@@ -30,6 +30,8 @@ SLOT_ENV = "WORKRO_DRIVER_SLOT"
 LOCAL_A = "local_orca_worker"
 LOCAL_B = "local_alternate"
 REMOTE = "cloud_alternate"
+# A worker that failed with a clean worktree delivered nothing, so the order stops only at the route of the next attempt.
+NO_LANE_LEFT = f"route {NODE} (last attempt: failed) failed"
 
 
 def _fixture(root: Path) -> CliFlowMixin:
@@ -247,7 +249,8 @@ class SlotHoldTests(TestCase):
         self.history = ledger.Ledger(self.fixture.state)
 
     def _claim(self, node):
-        return next(event for event in reversed(self.history.read_events())
+        """The claim of the first attempt."""
+        return next(event for event in self.history.read_events()
                     if event["type"] == "claim" and event.get("status") == "claimed" and event["node"] == node)
 
     def _claim_key(self, node=NODE) -> str:
@@ -351,7 +354,7 @@ class SlotHoldTests(TestCase):
             before = self._keys("before-dispatch")
             polled = self._keys("poll-1")
             (self.root / "finish-worker").touch()
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         key = self._claim_key()
         self.assertEqual(before, {key})
         self.assertEqual(self._keys("at-launch"), {key})
@@ -420,7 +423,7 @@ class SlotHoldTests(TestCase):
             self._keys("poll-1")
             visible = self._wait_for_slot(key)
             (self.root / "finish-worker").touch()
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         self.assertIn(key, visible)
         self.assertFalse((self.root / "before-dispatch").exists())
         self.assertEqual(self._keys("driver-exit"), set())
@@ -430,7 +433,7 @@ class SlotHoldTests(TestCase):
         with self._hold_only_slot() as blocker, self._start_driver() as (proc, err):
             self.assertEqual(self._keys("poll-1"), {blocker.key})
             (self.root / "finish-worker").touch()
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
             self.assertEqual(self._keys("driver-exit"), {blocker.key})
         self.assertFalse((self.root / "before-dispatch").exists())
         self.assertEqual(self._receipts()[-1]["status"], "failed")
@@ -446,7 +449,7 @@ class SlotHoldTests(TestCase):
             blocker.close()
             acquired = self._wait_for_slot(key)
             (self.root / "finish-worker").touch()
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         self.assertIn(key, acquired)
         self.assertEqual(self._keys("driver-exit"), set())
 
@@ -459,7 +462,8 @@ class SlotHoldTests(TestCase):
             time.sleep(0.03)
 
     def _wait_lines(self):
-        return [event for event in self.history.read_events() if event["type"] == "supervisor_message"]
+        return [event for event in self.history.read_events()
+                if event["type"] == "supervisor_message" and event["status"] == "waiting" and event["attempt"] == 1]
 
     def _until(self, proc, ready):
         deadline = time.monotonic() + 10
@@ -481,7 +485,7 @@ class SlotHoldTests(TestCase):
             blocker.close()
             self._keys("before-dispatch")
             (self.root / "finish-worker").touch()
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         self.assertEqual(self._keys("at-launch"), {self._claim_key()})
         self.assertEqual(self._snapshot(), set())
         (line,) = self._wait_lines()
@@ -494,8 +498,8 @@ class SlotHoldTests(TestCase):
         self._set_limits(max_inflight_dispatches_by_lane={LOCAL_A: 1, LOCAL_B: 1})
         (self.root / "finish-worker").touch()
         with slots.take("other-run", placement="local", lane=LOCAL_A, config_dir=self.fixture.config_dir) as other:
-            with self._start_driver() as (proc, err):
-                self._result(proc, err, "report fixture-impl failed")
+            with self._start_driver(timeout=4) as (proc, err):
+                self._result(proc, err, NO_LANE_LEFT)
             self.assertEqual(self._keys(f"dispatch-{NODE}-{LOCAL_B}"), {other.key, self._claim_key()})
             self.assertFalse((self.root / f"dispatch-{NODE}-{LOCAL_A}").exists())
         self.assertEqual(self._wait_lines(), [])
@@ -633,7 +637,7 @@ class SlotHoldTests(TestCase):
         self._add_alternate()
         (self.root / "finish-worker").touch()
         with self._start_driver("reroute", timeout=3) as (proc, err):
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         self.assertEqual(self._keys(f"before-route-{NODE}"), set())
         self.assertEqual(self._keys(f"dispatch-{NODE}-{LOCAL_B}"), {self._claim_key()})
 
@@ -650,7 +654,7 @@ class SlotHoldTests(TestCase):
         self.assertEqual(self._snapshot(), set())
         (self.root / "finish-worker").touch()
         with self._start_driver(specs=(self._batch_spec("src/app.py"),), timeout=4) as (proc, err):
-            self._result(proc, err, f"report {node} failed")
+            self._result(proc, err, NO_LANE_LEFT.replace(NODE, node))
         key = self._claim_key(node)
         self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_A}"), {key})
         self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_B}"), {key})
@@ -693,13 +697,13 @@ class SlotHoldTests(TestCase):
             self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:pool_cap_reached")
             self._set_limits(host_pool_caps={"value": {"local": {"local": 1}}})
             (self.root / "finish-worker").touch()
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         self.assertEqual(self._snapshot(), set())
 
     def test_r6_slot_take_retries_after_ledger_lock_and_read_failures(self):
         (self.root / "finish-worker").touch()
         with self._start_driver("take-io") as (proc, err):
-            self._result(proc, err, "report fixture-impl failed")
+            self._result(proc, err, NO_LANE_LEFT)
         self.assertTrue((self.root / "exclusive_lock").is_file())
         self.assertTrue((self.root / "read_events").is_file())
         self.assertEqual(self._keys("at-launch"), {self._claim_key()})
