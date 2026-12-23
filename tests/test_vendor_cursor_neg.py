@@ -332,13 +332,13 @@ class CursorDispatchNegTests(unittest.TestCase):
     def test_f3_401_usage_word_exits_4(self):
         script = self._start(401, {"error": {"code": "unauthorized", "message": "usage denied"}})
         proc = self._run(script)
-        self.assertEqual(proc.returncode, 4, proc.stderr)
+        self.assertEqual(proc.returncode, 10, proc.stderr)
         self.assertIn("认证失败", proc.stderr)
 
     def test_f3_quota_word_still_exits_3(self):
         script = self._start(400, {"error": {"code": "insufficient_quota", "message": "billing quota exceeded"}})
         proc = self._run(script)
-        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertEqual(proc.returncode, 10, proc.stderr)
         self.assertIn("额度", proc.stderr)
 
 

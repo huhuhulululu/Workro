@@ -34,6 +34,7 @@ _EXIT_REASONS: Mapping[int, str] = {2: "cursor_cloud_env", 3: "cursor_cloud_quot
 # Lines 454, 686-688 and 538 reject secret-shaped input with 65 before opener.open at line 573.
 # Line 206 rejects egress with 66 before the send phase, which only propagates 65 of these codes (736).
 _CURSOR_PRE_SUBMIT_CODES = frozenset({64, 65, 66})
+_CURSOR_REFUSED_CODE = 10
 _RETRYABLE_CODES, _SYS_SYMLINKS = frozenset({8}), frozenset({"/tmp", "/var", "/etc"})
 # Claude CLI uses USER to locate the subscription login in the macOS Keychain.
 _ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "TMPDIR", "WORKRO_CONFIG_DIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
@@ -431,13 +432,18 @@ def _parse_claude_stdout(stdout: str, expected_branch: str) -> Tuple[Optional[st
     if not isinstance(br, str) or not br or br != expected_branch or not accept._is_valid_branch_name(br) or exec_local._contains_sensitive_ledger_value(br): return aid, None, ("missing_claude_branch" if not isinstance(br, str) or not br else "invalid_claude_branch")
     return aid, br, None
 def _failure_reason(rc: int, stderr: str, *, redact_literals: Sequence[str] = (), prefix: str = "cursor_cloud") -> str:
-    b = (_CLAUDE_EXTRA_EXIT_REASONS.get(rc) if prefix == "claude_cloud" else None) or _EXIT_REASONS.get(rc, "cursor_cloud_nonzero_after_submit")
+    b = (_CLAUDE_EXTRA_EXIT_REASONS.get(rc) if prefix == "claude_cloud" else None) or (
+        "cursor_cloud_refused" if (prefix == "cursor_cloud" and rc == _CURSOR_REFUSED_CODE) else _EXIT_REASONS.get(rc, "cursor_cloud_nonzero_after_submit")
+    )
     if prefix != "cursor_cloud" and b.startswith("cursor_cloud"): b = prefix + b[len("cursor_cloud"):]
     if rc == 9:
         return b
-    if (pat := _HTTP_ERR_RES.get(rc)) is not None and (lines := [ln.rstrip("\r") for ln in stderr.split("\n") if ln.strip()]) and (m := pat.fullmatch(lines[-1])):
-        code = m.group(2) if (_HTTP_CODE_RE.fullmatch(m.group(2)) and not any(p.search(m.group(2)) for _, p in _ledger._SENSITIVE_PATTERNS)) else "unknown"
-        return f"{b}: HTTP {m.group(1)} {code}"
+    pats = (_HTTP_ERR_RES[3], _HTTP_ERR_RES[4], _HTTP_ERR_RES[5]) if (prefix == "cursor_cloud" and rc == _CURSOR_REFUSED_CODE) else ((p,) if (p := _HTTP_ERR_RES.get(rc)) is not None else ())
+    if pats and (lines := [ln.rstrip("\r") for ln in stderr.split("\n") if ln.strip()]):
+        for pat in pats:
+            if (m := pat.fullmatch(lines[-1])) is not None:
+                code = m.group(2) if (_HTTP_CODE_RE.fullmatch(m.group(2)) and not any(p.search(m.group(2)) for _, p in _ledger._SENSITIVE_PATTERNS)) else "unknown"
+                return f"{b}: HTTP {m.group(1)} {code}"
     return f"{b}: {t}" if (t := remote_dispatch._scrub_stderr_tail(stderr, redact_literals)) else b
 def _pg_alive(pgid: int) -> bool:
     try:
@@ -1626,6 +1632,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=False, slot_kept=False, submit_point=submit_point, reason=plane_err, receipt=_before_submit_receipt(dispatch, submit_point, plane_err)), out_info
         start_sha: Optional[str] = None
         verified_digest: Optional[str] = None
+        is_rw, rw_br = False, None
         mono, read_t = (time.monotonic if monotonic_fn is None else monotonic_fn), min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t))
         reread = _reread_before(mono() + float(eff_t), mono, time.sleep if sleep_fn is None else sleep_fn)
         if review_spec is not None:
@@ -1694,7 +1701,8 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=is_cl, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else ("prior_attempt_pending_claim" if is_cl else "spec_setup_failed")))), out_info
         ev_disp = dataclasses.replace(dispatch, branch=expected_br, **({"tip_sha": review_spec["receipt_sha"]} if claude else {})) if review_spec is not None else dispatch
         claim_ev, redacts = remote_dispatch._event(ev_disp, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg["dispatch_script"])), _cursor_redact_literals(cfg, cfg["dispatch_script"], spec_file)
-        argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", start_sha, "--purpose", eff_p, *(("--environment", cursor_env) if cursor_env is not None else ())])
+        cursor_base = rw_br if (not claude and review_spec is None and is_rw and rw_br and cursor_env is None) else start_sha
+        argv = ([cfg["dispatch_script"], "--spec-file", spec_file, "--lane", "claude-cloud"] if claude else [cfg["dispatch_script"], "--repo", dispatch.target_repo_key, "--task", task, "--prompt-file", spec_file, "--model", dispatch.model, "--base", cursor_base, "--purpose", eff_p, *(("--environment", cursor_env) if cursor_env is not None else ())])
         before_load = load_telemetry.sample_local_load()
         run_timeout = min(float(eff_t), eff_deadline_s) if claude else float(eff_t)
         child_env = _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=state_dir) if claude else _cursor_child_env(cfg)
@@ -1710,6 +1718,17 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             return exec_local._result_from_dispatch(
                 dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False,
                 submit_point=submit_point, reason=reason, exit_code=rc,
+            ), out_info
+        if placement == PLACEMENT and run_err is None and rc == _CURSOR_REFUSED_CODE and not stdout:
+            reason = _failure_reason(rc, stderr, redact_literals=redacts)
+            ledger.append(remote_dispatch._event(
+                dispatch, placement, ts, "receipt", state="before_submit_point",
+                status="submit_not_started", reason=f"before_submit_point:{reason}", exit_code=rc,
+            ))
+            _unlink_quiet(claim_file, spec_file)
+            return exec_local._result_from_dispatch(
+                dispatch, status="before_submit_point", submitted=False, retryable=False, slot_kept=False,
+                dispatch_id=None, submit_point=submit_point, reason=reason, exit_code=rc,
             ), out_info
         is_claude_pre = claude and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]
         if run_err == "entry_exec_failed" or is_claude_pre or (run_err is None and rc in _RETRYABLE_CODES and not parse_out(stdout, expected_br)[0]):

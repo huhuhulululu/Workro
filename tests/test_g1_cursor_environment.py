@@ -655,7 +655,7 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 proc = self._run_script(api_script, extra_args=extra_args)
-                self.assertEqual(proc.returncode, 5, proc.stderr)
+                self.assertEqual(proc.returncode, 10, proc.stderr)
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn("environment not found", proc.stdout)
                 self.assertNotIn("environment not found", proc.stderr)
