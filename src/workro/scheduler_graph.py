@@ -563,9 +563,17 @@ def review_upstreams(node, by_id, ancestors, writer_bindings=None):
         upstream.add(writer)
     return upstream or {dep for dep in ancestors[node["id"]] if by_id[dep]["type"] == "implement"}
 
+class _ReviewUpstreams(dict):
+    """Keep all dependencies for family exclusion and identify high-risk writers for rework."""
+
+    def __init__(self, nodes, ancestors, writer_bindings):
+        super().__init__((nid, review_upstreams(node, nodes, ancestors, writer_bindings))
+                         for nid, node in nodes.items() if node["type"] == "review")
+        self.high_writers = {nid for nid, node in nodes.items()
+                             if node["type"] == "implement" and node.get("risk") == "high"}
+
 def review_upstream_map(nodes, ancestors, writer_bindings=None):
-    return {nid: review_upstreams(node, nodes, ancestors, writer_bindings)
-            for nid, node in nodes.items() if node["type"] == "review"}
+    return _ReviewUpstreams(nodes, ancestors, writer_bindings)
 def _agreed_family(model, claimed, prior=None, *, check_prior=False):
     family = infer_family_from_model(model)
     if family != claimed or (check_prior and family != prior):
@@ -592,8 +600,9 @@ def _route_is_last_resort(ev):
     return True if type(val) is not bool else val
 
 def _clear_reviews(nid, upstreams, live):
+    high_writers = getattr(upstreams, "high_writers", frozenset())
     for review, writers in (upstreams or {}).items():
-        if nid in writers:
+        if nid in writers and (nid in high_writers or high_writers.isdisjoint(writers)):
             live.pop(review, None)
 
 def replay_lineage(events, upstreams=None):
@@ -609,7 +618,6 @@ def replay_lineage(events, upstreams=None):
             claims[nid] = (ev.get("attempt"), ev.get("fence"))
             claim_pos[nid] = idx
             live.pop(nid, None)
-            _clear_reviews(nid, upstreams, live)
             continue
         attempt, fence = claims.get(nid, (None, None))
         if ((attempt is not None and ev.get("attempt", attempt) != attempt)
@@ -620,7 +628,7 @@ def replay_lineage(events, upstreams=None):
             continue
         if kind in ("release", "reject"):
             live.pop(nid, None)
-            if kind == "reject":
+            if kind == "reject" and ev.get("reason") == "review_rework":
                 _clear_reviews(nid, upstreams, live)
         elif kind == "unknown_submitted":
             updates = {"unknown": True, "receipt": None}
@@ -860,8 +868,6 @@ def resolve_review_exclusion(
                         sibling_last_resort = True
                 continue
             if role not in BLIND_REVIEW_ROLES:
-                continue
-            if lineage is not None and (nid not in lineage or not _for_current_writer_attempt(lineage[nid], shared, lineage)):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:

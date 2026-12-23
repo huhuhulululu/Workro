@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_cli_run import impl_node, receipt_event, review_node, submit_event
 from tests.cli_harness import write_synthetic_repo_policy
 from workro import accept_policy, cli
 from workro import dispatch as workro_dispatch
@@ -1313,6 +1314,69 @@ class LastResortTwoSeatTests(unittest.TestCase):
         self._rework_to_attempt_2(state_dir, config_dir, reject_reason=reject_reason)
         return state_dir, config_dir, ho_dir
 
+    def test_verify_retry_keeps_prior_blind_sibling_exclusions(self):
+        routing, lanes, snapshot = self._background_bundle()
+        state, config, handovers = self._seed_rev1_and_rework(_strip_last_resort_routing(routing), lanes)
+        target = "task-1-rev-attempt-2-blind_primary"
+        self._intake_plan_claim_review(state, config, handovers, review_id=target,
+                                       role="blind_primary", writer_family="openai")
+        code, rows, _ = self._route_cli(state, config, target, snapshot)
+        self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"))
+        self.assertEqual(sum(row["reason"] == "writer_family" for row in rows[0]["excluded"]), 2)
+
+    def test_extra_writer_retry_preserves_shared_high_risk_reviews(self):
+        for reason in ("verify_failed", "review_rework"):
+            with self.subTest(reason=reason):
+                self._check_extra_writer_retry(reason)
+
+    def _check_extra_writer_retry(self, reason):
+        state, config, handovers = self._new_case_dirs()
+        routing, lanes, snapshot = self._background_bundle()
+        self._write_configs(config, routing=routing, lanes=lanes)
+        split = [impl_node(risk, [f"src/{risk}.py"], risk=risk, plan_sha=PLAN_SHA) for risk in ("high", "normal")]
+        for role in ("blind_primary", "blind_secondary", "security"):
+            deps = ["high"] if role == "blind_secondary" else ["high", "normal"]
+            split.append(dict(review_node(role, deps, risk="high", review_of="high"), review_role=role))
+        path = handovers / "split.json"
+        path.write_text(json.dumps({
+            "item_ref": "split", "repo": REPO, "acceptance": ["checks pass"], "risk_tier": "high",
+            "handed_at": HANDED_AT, "kind": "implement", "data_level": "local_only", "draft_split": split,
+        }), encoding="utf-8")
+        self.assertEqual(self._invoke(state, config, "intake-handover", str(path))[0], 0)
+        self.assertEqual(self._invoke(state, config, "plan", "split")[0], 0)
+        ledger = Ledger(state)
+
+        def claim(node):
+            code, rows, err = self._invoke(state, config, "next", extra_env={"WORKRO_NEXT_NODE": node})
+            self.assertEqual((code, rows[0].get("node")), (0, node), (rows, err))
+            return rows[0]["fence"]
+
+        fences = {}
+        for item in split:
+            node = item["id"]
+            fences[node] = claim(node)
+            if item["type"] == "review":
+                code, rows, err = self._route_cli(state, config, node, snapshot)
+                self.assertEqual(code, 0, (rows, err))
+                decision = rows[0]["decision"]
+                actual = {key: decision[key] for key in ("family", "model", "account")}
+                self.assertEqual(decision.get("last_resort", False), node == "security")
+            else:
+                actual = {"family": "openai", "model": "gpt-5.4"}
+            common = {"node": node, "sample_ref": f"ctx_{node}", "fence": fences[node], **actual}
+            ledger.append_many([submit_event(**common), receipt_event(**common)])
+
+        ledger.append({"type": "reject", "node": "blind_secondary", "reason": "invalid_verdict",
+                       "attempt": 1, "fence": fences["blind_secondary"]})
+        claim("blind_secondary")
+        self._rework_to_attempt_2(state, config, impl_id="normal", reject_reason=reason)
+        code, rows, err = self._route_cli(state, config, "blind_secondary", snapshot)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["decision"]["family"], "xai")
+        _, _, exhausted = self._background_bundle(cursor_state="exhausted")
+        code, rows, _ = self._route_cli(state, config, "blind_secondary", exhausted)
+        self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"))
+
     def test_security_seat_rework_ignores_rev1_and_allows_rev2_blind_receipts(self) -> None:
         """A & B: rev-2 security seat ignores rev-1 blind receipts (last_resort, family, account) and uses rev-2 receipts."""
         for reject_reason in ("verify_failed", "review_rework"):
@@ -1567,6 +1631,25 @@ class LastResortTwoSeatTests(unittest.TestCase):
         }
         Ledger(state_dir).append(inflight_ev)
         return state_dir, config_dir, target
+
+    def test_capped_ordinary_candidate_holds_pair_even_with_one_ordinary_family(self):
+        for cap_kind, capped_lane in (("lane", "agy-local"), ("plane", "claude-cloud")):
+            with self.subTest(cap_kind=cap_kind):
+                routing, lanes, snapshot, limits = self._cap_bundle(cap_kind=cap_kind)
+                for rating in routing["ratings"]:
+                    if rating["task_type"] == "review":
+                        rating["last_resort"] = rating["family"] == "xai"
+                state, config, target = self._setup_cap_seat(
+                    seat="pair", cap_kind=cap_kind, routing=_strip_last_resort_routing(routing), lanes=lanes, limits=limits,
+                )
+                code, rows, _ = self._route_cli(state, config, target, snapshot)
+                self.assertEqual((code, rows[0].get("reason")), (1, "two_reviewer_families_unavailable"))
+                self._write_configs(config, routing=routing, lanes=lanes, limits=limits)
+                self.assertEqual(self._route_cli(state, config, target, snapshot)[:2], (code, rows))
+                Ledger(state).append(receipt_event("other-inflight", "ctx_other_cap", fence=99))
+                code, rows, err = self._route_cli(state, config, target, snapshot)
+                self.assertEqual(code, 0, (rows, err))
+                self.assertEqual(rows[0]["decision"]["lane_id"], capped_lane)
 
     def test_inflight_caps_hold_back_last_resort_unless_ordinary_otherwise_refused(self) -> None:
         """E, F, G: lane and plane caps hold back last_resort for pair, single blind, and security; lifted cap takes ordinary; exhausted ordinary takes last_resort."""
