@@ -1,21 +1,32 @@
 """Route a stronger writer and reopen that round after a placement change."""
+import json
 from pathlib import Path
+import subprocess
 import sys
+import weakref
 
 from . import accept_policy, dispatch, ledger, policy, readings, route
 from .accept_policy import ReviewNeedsHuman
+from .model_lineage import infer_family_from_model
+from .types import VALID_FAMILIES
 
 
 _CAPACITY_REASONS = frozenset({"plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", "local_busy"})
 _NO_LEGAL_WRITER = frozenset({"no_legal_candidate", "all_lanes_failed", "data_level_local_only"})
+_CLAUDE_FAMILY = "anthropic"
+_CODEX_REWRITE = "--codex-rewrite"
 _PLACEMENT_AT_STOP = "stronger_writer_placement"
 _REROUTE_REASON = "implement_placement_changed"
 EXCLUDE_WRITER_FAMILY = "--exclude-writer-family"
 _WRITER_FIELDS = ("family", "model", "effort")
 _WRITER_MIN_TIER_PREFIX = "writer_min_tier:"
+# Each drive of a node has its own capacity_wait callable; a drive gets its recorded route back only once.
+_RESUMED_DRIVES = weakref.WeakSet()
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
+    refusal = None
+
     def __init__(self, reason, placement):
         super().__init__(reason)
         self.placement = placement
@@ -26,7 +37,7 @@ class _ReplayWriterStop(ReviewNeedsHuman):
 
 
 class _PeerRouteRefused(ReviewNeedsHuman):
-    pass
+    refusal = None  # The route command's answer, only when it found no legal writer for this choice.
 
 
 def _remote_load_can_clear(candidates, config_dir):
@@ -97,15 +108,21 @@ def _unavailable(placement, config_dir, detail=None):
 
 
 def check_route_failure(cmd, config_dir, doc, detail):
-    if EXCLUDE_WRITER_FAMILY in cmd:
-        raise _PeerRouteRefused(f"no peer writer available: {detail}")
-    if "--codex-rewrite" not in cmd:
+    peer = EXCLUDE_WRITER_FAMILY in cmd
+    if not peer and _CODEX_REWRITE not in cmd:
         return
     reason = doc.get("reason")
-    if isinstance(reason, str) and reason in _NO_LEGAL_WRITER:
+    no_legal_writer = isinstance(reason, str) and reason in _NO_LEGAL_WRITER
+    if peer:
+        error = _PeerRouteRefused(f"no peer writer available: {detail}")
+    elif no_legal_writer:
         placement = cmd[cmd.index("--placement") + 1] if "--placement" in cmd else None
-        raise _unavailable(placement, config_dir, detail)
-    raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
+        error = _unavailable(placement, config_dir, detail)
+    else:
+        raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
+    if no_legal_writer:
+        error.refusal = doc
+    raise error
 
 
 def _last_rejected_writer(events, node):
@@ -173,27 +190,75 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
     if placement is not None:
         cmd.extend(("--placement", placement))
 
-    def request(*flags):
-        response = run_json([*cmd, *flags], env, config_dir, step, status_cmd,
+    def request():
+        response = run_json(cmd, env, config_dir, step, status_cmd,
                             capacity_wait=capacity_wait(), wait_lock=wait_lock)
         return response.get("decision") or {}
 
     if not rewrite:
         return decision if decision.get("placement") else request()
-    if decision.get("placement") and decision.get("step") == "peer":
+    if not decision.get("placement") and placement is not None and capacity_wait not in _RESUMED_DRIVES:
+        # The driver drops the recorded route whenever a pin is given.
+        _RESUMED_DRIVES.add(capacity_wait)
+        decision = _recorded_route(events, node, placement, config_dir)
+    recorded = bool(decision.get("placement"))
+    if recorded and decision.get("step") == "peer":
         return decision
     rejected = _last_rejected_writer(events, node)
-    if rejected is not None and rejected["family"] == "openai":
-        # A codex rewrite would route the rejected family again, so go straight to a peer.
-        return _peer_decision(request, events, node, rejected, placement, None)
-    try:
-        if not decision.get("placement"):
-            decision = request("--codex-rewrite")
-        if decision.get("family") == "openai" and decision.get("agent") == "codex":
+    # A choice is the list of families it excludes; None is the codex rewrite.
+    choices, stronger = [], None
+    if not recorded and rejected is not None and _claude_can_write(events, node, config_dir):
+        choices.append(sorted(VALID_FAMILIES - {_CLAUDE_FAMILY}))
+    # A codex rewrite would route a rejected openai family again.
+    if rejected is None or rejected["family"] != "openai":
+        if not recorded:
+            choices.append(None)
+        elif _is_codex(decision):
             return decision
-        raise _unavailable(placement, config_dir)
-    except StrongerWriterUnavailable as stronger:
-        return _peer_decision(request, events, node, rejected, placement, stronger)
+        else:
+            stronger = _unavailable(placement, config_dir)
+    if rejected is not None:
+        choices.extend(_peer_exclusions(events, node, rejected))
+    return _ask_in_turn(choices, stronger, cmd, events, node, placement, env, config_dir, status_cmd,
+                        run_json=run_json, capacity_wait=capacity_wait, wait_lock=wait_lock, step=step)
+
+
+def _is_codex(decision):
+    return decision.get("family") == "openai" and decision.get("agent") == "codex"
+
+
+def _recorded_route(events, node, placement, config_dir):
+    """The undispatched route of the node's open claim if it satisfies the pin, else an empty decision."""
+    claim = dispatch.latest_scheduler_claim_index(events, node)
+    tail = [event for event in events[claim + 1:] if event.get("node") == node] if claim >= 0 else []
+    index, recorded = dispatch.latest_route_event(tail, node)
+    if (not recorded or not recorded.get("placement")
+            or any(event.get("type") in ("release", "reject") for event in tail)
+            or any(event.get("type") in ("submit", "receipt", "unknown_submitted") for event in tail[index + 1:])):
+        return {}
+    try:
+        lanes = policy.read_config_object(Path(config_dir, "lanes.json"))
+    except policy.ConfigFileError:
+        return {}
+    return {} if route.check_route_satisfies_constraint(recorded, placement, lanes) else recorded
+
+
+def _writer_family(submit):
+    return accept_policy.normalize_family(submit.get("family")) or infer_family_from_model(submit.get("model"))
+
+
+def _claude_can_write(events, node, config_dir):
+    """True when no submitted round of this node is Claude's and the routing config rates a Claude writer."""
+    if any(event.get("node") == node and event.get("type") == "submit"
+           and _writer_family(event) == _CLAUDE_FAMILY for event in events):
+        return False
+    try:
+        ratings = policy.read_config_object(Path(config_dir, "routing.json")).get("ratings")
+    except policy.ConfigFileError:
+        return True
+    return not isinstance(ratings, list) or any(
+        isinstance(rating, dict) and rating.get("task_type") == "implement"
+        and accept_policy.normalize_family(rating.get("family")) == _CLAUDE_FAMILY for rating in ratings)
 
 
 def _review_round(events, node):
@@ -203,9 +268,9 @@ def _review_round(events, node):
 
 def _rejected_families(events, node):
     """Families of this node's writers already rejected for rework, oldest first."""
-    submitted = {event.get("fence"): event.get("family") for event in events
+    submitted = {event.get("fence"): _writer_family(event) for event in events
                  if event.get("node") == node and event.get("type") == "submit"}
-    families = (accept_policy.normalize_family(submitted.get(event.get("fence"))) for event in events
+    families = (submitted.get(event.get("fence")) for event in events
                 if event.get("node") == node and event.get("type") == "reject"
                 and event.get("reason") == "review_rework")
     return list(dict.fromkeys(family for family in families if family))
@@ -221,31 +286,49 @@ def _peer_exclusions(events, node, rejected):
     return [excluded]
 
 
-def _peer_decision(request, events, node, rejected, placement, stronger):
-    round_number = _review_round(events, node)
-    excluded = [rejected["family"]] if rejected is not None else []
-    try:
-        if rejected is None:
-            raise _PeerRouteRefused("no peer writer available: rejected writer identity unavailable")
-        options = _peer_exclusions(events, node, rejected)
-        for index, excluded in enumerate(options):
-            flags = [flag for family in excluded for flag in (EXCLUDE_WRITER_FAMILY, family)]
-            last = index + 1 == len(options)
+def _ask_in_turn(choices, stronger, cmd, events, node, placement, env, config_dir, status_cmd, *,
+                 run_json, capacity_wait, wait_lock, step):
+    """Ask every choice once per turn; pause between turns only while a refused choice can still clear."""
+    peer, excluded = _PeerRouteRefused("no peer writer available: rejected writer identity unavailable"), []
+
+    def choice_cmd(families):
+        flags = [_CODEX_REWRITE] if families is None else [
+            flag for family in families for flag in (EXCLUDE_WRITER_FAMILY, family)]
+        return [*cmd, *flags]
+
+    def turn(turn_cmd, _env):
+        nonlocal stronger, peer, excluded
+        refusals = []
+        for families in choices:
             try:
-                # Each choice waits for capacity that can clear, so a transient cap on the preferred
-                # family never hands the round to a fallback; only a route without a legal writer
-                # in that choice falls through.
-                decision = request(*flags)
-            except _PeerRouteRefused:
-                if last:
+                doc = run_json(choice_cmd(families), env, config_dir, step, status_cmd, capacity_wait=0)
+                decision = doc.get("decision") or {}
+                if families is None:
+                    if not _is_codex(decision):
+                        raise _unavailable(placement, config_dir)
+                elif not decision.get("placement") or decision.get("family") not in VALID_FAMILIES - set(families):
+                    raise _PeerRouteRefused("no peer writer available: invalid peer route")
+                return subprocess.CompletedProcess(turn_cmd, 0, json.dumps(doc), "")
+            except StrongerWriterUnavailable as error:
+                stronger, refusal = error, error.refusal or {"reason": "no_legal_candidate"}
+            except _PeerRouteRefused as error:
+                peer, excluded, refusal = error, families, error.refusal
+                if refusal is None:
+                    # This answer is not about the choice of a writer, so no other choice is asked.
                     raise
-                continue
-            if not decision.get("placement") or decision.get("family") in excluded:
-                raise _PeerRouteRefused("no peer writer available: invalid peer route")
-            return decision
-        raise _PeerRouteRefused("no peer writer available")
-    except _PeerRouteRefused as peer:
-        scope = (f"round {round_number} rewrite excluding writer family "
+            refusals.append(refusal)
+        # run_json pauses and starts the next turn only for a refusal that can clear.
+        shown = next((doc for doc in refusals if doc.get("reason") == "no_legal_candidate"
+                      and capacity_exclusion_can_clear(doc.get("excluded") or (), config_dir)), refusals[-1])
+        return subprocess.CompletedProcess(turn_cmd, 1, json.dumps(shown), "")
+
+    try:
+        if not choices:
+            raise peer
+        return run_json(choice_cmd(choices[-1]), env, config_dir, step, status_cmd, capacity_wait=capacity_wait(),
+                        wait_lock=wait_lock, invoke=turn)["decision"]
+    except (StrongerWriterUnavailable, _PeerRouteRefused):
+        scope = (f"round {_review_round(events, node)} rewrite excluding writer family "
                  f"{', '.join(excluded) if excluded else '(unknown)'}")
         reason = f"{peer} ({scope})" if stronger is None else f"{stronger}. {peer} ({scope})"
         raise StrongerWriterUnavailable(reason, placement) from peer

@@ -266,14 +266,14 @@ raise SystemExit(process.returncode)
         self.assertEqual(self.writers(), [(1, "anthropic", "agy"), (2, "openai", "codex"), (3, "google", "agy")])
         self.assertEqual(self._writer_events("route")[-1]["step"], "peer")
 
-    def test_w7_transient_cap_on_preferred_family_does_not_fall_back(self):
+    def test_w7_transient_cap_asks_the_next_choice_before_the_pause(self):
         self.configure_family(codex=True, decisions=("block", "block", "approve"))
-        # Synthetic: the first two round-3 peer routes see both non-openai writer lanes capped.
+        # Synthetic: both choices of the first round-3 turn see both non-openai writer lanes capped.
         write_json(self.peer_caps, {"remaining": 2, "lanes": ["rejected-writer", "fixture-writer", "local-google"]})
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         preferred = [EXCLUDE, "anthropic", EXCLUDE, "openai"]
-        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], preferred, preferred, preferred])
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"], preferred, [EXCLUDE, "openai"], preferred])
         capped = [json.loads(call["body"]) for call in self.route_calls("r-impl")[2:4]]
         for doc in capped:
             self.assertEqual(doc["reason"], "no_legal_candidate")
