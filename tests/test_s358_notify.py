@@ -244,6 +244,17 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(report_path.stat().st_mode), 0o600)
         self.assertEqual([p.name for p in self.run_dir.iterdir()], ["report.md"])
 
+    def test_go_deps_send_every_message_as_handoff(self):
+        from workro import cli
+
+        deps = cli._GoDeps.__new__(cli._GoDeps)
+        deps.env = self._env(session="caller-8")
+        for message_type in ("status", "handoff"):
+            self.log_path.unlink(missing_ok=True)
+            self.assertEqual(deps.notify(self.run_dir, _fields(reason=f"case_{message_type}"), "origin-8", message_type), "sent")
+            (call,) = self._calls()
+            self.assertEqual(call["argv"][call["argv"].index("--type") + 1], "handoff")
+
     def test_n5_message_type_has_no_default_and_doc_warns_about_status(self):
         from workro import notify
 

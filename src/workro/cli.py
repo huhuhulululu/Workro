@@ -2411,7 +2411,8 @@ class _GoDeps:
     def notify(self, run_dir, fields, origin, message_type):
         env = dict(self.env)
         if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd
-        return notify.notify(run_dir, fields, origin, message_type, env=env)
+        # Every message of a run ends a wait of its starter, and a status message wakes nobody.
+        return notify.notify(run_dir, fields, origin, "handoff", env=env)
 
 
 def _go_journal(state_root, run_id):
