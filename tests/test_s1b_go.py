@@ -298,6 +298,43 @@ class GoEndToEndTests(unittest.TestCase):
             st["signed"] = cur
         (self.root / "gh-state.json").write_text(json.dumps(st), encoding="utf-8")
 
+    @contextlib.contextmanager
+    def _ship_wait(self, on_pause):
+        """Give the ship phase a positive limit on a replaced clock. Each pause calls on_pause instead of sleeping."""
+        now, sleeps = [0.0], []
+        def pause(seconds):
+            sleeps.append(seconds); now[0] += seconds
+            on_pause()
+        with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 60.0), \
+                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 10.0), \
+                mock.patch.object(entry_ship, "_monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(entry_ship, "_sleep", side_effect=pause):
+            yield sleeps
+
+    def _hold_ship_lock(self):
+        """Hold the real ship lock in another process that starts no child. It ends when its stdin closes."""
+        directory = self.home / ".local/state/workro-ship" / ship.accept_core._canonical_sha256(REPO.lower())
+        main_sha = self._git(self.remote, "rev-parse", "refs/heads/main")
+        script = ("import sys\nfrom pathlib import Path\nfrom workro import ship\n"
+                  "with ship.ship_lock(Path(sys.argv[1]), sys.argv[2], readonly=False):\n"
+                  "    print('held', flush=True); sys.stdin.read()\n")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script, str(directory), main_sha], text=True,
+                                env=dict(os.environ, PYTHONPATH=str(ROOT_TREE / "src")), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        def stop():
+            if proc.poll() is None: proc.kill()
+            proc.wait(timeout=15); proc.stdin.close(); proc.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(proc.stdout.readline(), "held\n")
+        return proc
+
+    def _awaiting_ship(self, name):
+        """Drive one run for one file up to its ship phase and return its id and pull request."""
+        self._set_orca({"tasks": [dict(_task(name, [f"src/pkg/{name}.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        rc, doc, _, err = self._go(f"Update {name}.", "--repo", REPO)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
+        child, = json.loads((self.state / "entry" / doc["run"] / "journal.json").read_text())["children"]
+        return doc["run"], child
+
     def _is_ancestor(self, ancestor, descendant):
         proc = subprocess.run(["git", "--git-dir", str(self.remote), "merge-base", "--is-ancestor", ancestor, descendant],
                               env=self.git_env, capture_output=True, text=True, check=False, timeout=15)
@@ -355,14 +392,16 @@ class GoEndToEndTests(unittest.TestCase):
         gh_st = json.loads((self.root / "gh-state.json").read_text()); gh_st["signed"] = True
         (self.root / "gh-state.json").write_text(json.dumps(gh_st))
         directory = self.home / ".local/state/workro-ship" / ship.accept_core._canonical_sha256(REPO.lower())
-        with ship.ship_lock(directory, remote_head, readonly=False):
-            rc, busy, _, _ = self._go("--resume", run_id)
-        self.assertEqual((rc, busy["status"]), (1, "refused"))
-        self.assertIn("ship_busy", busy["reason"])
-        self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 0)
-        rc, doc, _, err = self._go("--resume", run_id)
+        # Another ship holds the lock. The same resume waits, and the release during that wait lets it merge.
+        held = contextlib.ExitStack(); self.addCleanup(held.close)
+        held.enter_context(ship.ship_lock(directory, remote_head, readonly=False))
+        def release():
+            self.assertEqual(self._gh_state()["merges"], 0)
+            held.close()
+        with self._ship_wait(release) as sleeps:
+            rc, doc, _, err = self._go("--resume", run_id)
         self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]), (20, "drive", "waiting", "awaiting_ship", []), err)
-        self.assertEqual(self._gh_state()["merges"], 1)
+        self.assertEqual((sleeps, self._gh_state()["merges"]), ([10.0], 1))
         j2 = json.loads(jpath.read_text())
         self.assertEqual((j2["wave"], [c["child_run"] for c in j2["children"]]), (2, [f"{run_id}-1", f"{run_id}-w2-1"]))
         rc, doc, _, err = self._go("--resume", run_id)
@@ -372,6 +411,64 @@ class GoEndToEndTests(unittest.TestCase):
         subprocess.run(shlex.split(doc["next_command"]), check=True, timeout=5)
         self.assertEqual((self.home / "deployed").read_text().strip(), commit)
         self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 2)
+
+    def _gate_main(self, child):
+        directory = self.home / ".local/state/workro-ship" / ship.accept_core._canonical_sha256(REPO.lower())
+        return json.loads((directory / f"ship-{child['head']}.json").read_text())["binding"]["main"]
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_two_signed_runs_merge_after_ship_lock(self):
+        # The first run's pause runs the second run, so both wait on the same held lock before either can merge.
+        (run1, child1), (run2, child2) = self._awaiting_ship("alpha"), self._awaiting_ship("beta")
+        pr1, pr2 = str(child1["pr"]), str(child2["pr"])
+        self._sign([child1["head"], child2["head"]])
+        holder = self._hold_ship_lock()
+        seen = {}
+
+        def release():
+            self.assertEqual(self._gh_state()["merges"], 0)
+            # Main also moves while both runs wait.
+            work = self.root / "ahead"; self._git(self.root, "clone", "-q", "-b", "main", str(self.remote), str(work))
+            (work / "AGENTS.md").write_text("# Rules v2\n", encoding="utf-8")
+            self._git(work, "commit", "-q", "-am", "ahead"); self._git(work, "push", "-q", "origin", "main")
+            seen["ahead"] = self._git(work, "rev-parse", "HEAD")
+            holder.stdin.close()
+            self.assertEqual(holder.wait(timeout=15), 0)
+
+        def second_run():
+            with self._ship_wait(release) as seen["sleeps"]:
+                seen["result"] = self._go("--resume", run2)
+            self.assertEqual(self._gh_state()["merges"], 1)
+
+        with self._ship_wait(second_run) as sleeps:
+            rc1, doc1, _, err1 = self._go("--resume", run1)
+        rc2, doc2, _, err2 = seen["result"]
+        for rc, doc, err in ((rc1, doc1, err1), (rc2, doc2, err2)):
+            self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "deploy_by_hand"), err)
+        self.assertEqual((sleeps, seen["sleeps"]), ([10.0], [10.0]))
+        state = self._gh_state()
+        self.assertEqual((state["merges"], state["prs"][pr1]["merged"], state["prs"][pr2]["merged"]), (2, True, True))
+        merge1, merge2 = state["prs"][pr1]["merge_commit_sha"], state["prs"][pr2]["merge_commit_sha"]
+        # Each gate ran on the main that the run's own new ship call found after its wait.
+        self.assertNotEqual(seen["ahead"], self.base)
+        self.assertEqual((self._gate_main(child2), self._gate_main(child1)), (seen["ahead"], merge2))
+        self.assertEqual(self._git(self.remote, "rev-parse", "refs/heads/main"), merge1)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_killed_ship_lock_holder_unblocks_next_try(self):
+        run_id, child = self._awaiting_ship("alpha")
+        self._sign(child["head"])
+        holder = self._hold_ship_lock()
+
+        def kill():
+            self.assertEqual((holder.poll(), self._gh_state()["merges"]), (None, 0))
+            holder.kill()
+            self.assertEqual(holder.wait(timeout=15), -signal.SIGKILL)
+
+        with self._ship_wait(kill) as sleeps:
+            rc, doc, _, err = self._go("--resume", run_id)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "deploy_by_hand"), err)
+        self.assertEqual((sleeps, self._gh_state()["merges"]), ([10.0], 1))
 
     def test_handoff_relative_state_directory(self):
         env = dict(os.environ, PYTHONPATH=str(ROOT_TREE / "src"), PATH=f"{ROOT_TREE / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
