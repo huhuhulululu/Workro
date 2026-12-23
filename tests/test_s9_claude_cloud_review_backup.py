@@ -1446,6 +1446,10 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 "Verification commands:\nVERIFY_CMD_SENTINEL\n"
                 "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n",
             ),
+            (
+                "stops_at_dispatch_footer",
+                f"Task acceptance instructions:\n{task_text}\n",
+            ),
         )
         for label, spec_text in spec_cases:
             with self.subTest(case=label):

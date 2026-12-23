@@ -1920,8 +1920,13 @@ def review_branch_name(node_id: str, nonce: str) -> str:
     if len(branch) > REVIEW_BRANCH_MAX_LEN or _has_bad_prompt_chars(branch) or not accept._is_valid_branch_name(branch) or exec_local._contains_sensitive_ledger_value(branch): raise ValueError("invalid_review_branch")
     return branch
 
-_TASK_ACCEPTANCE_HEADER = "Task acceptance instructions:\n"
-_TASK_ACCEPTANCE_END_HEADERS = ("Original go goal:", "Verification commands:")
+_TASK_ACCEPTANCE_HEADER = re.compile(r"^Task acceptance instructions:\r?\n", re.MULTILINE)
+_TASK_ACCEPTANCE_END = re.compile(
+    r"^(?:Original go goal|Verification commands):\r?$"
+    # dispatch._compose_spec appends this footer even when the task is the last section.
+    r"|^\n---\nnode_id: .+\ntask_id: .+\nattempt_id: [0-9]+\nbranch: .+\n?\Z",
+    re.MULTILINE,
+)
 _CLOUD_REVIEW_GOAL_REJECT_SENTENCE = (
     "A departure from the goal under this rule is a reason for VERDICT: REJECT, "
     "and the finding is written from line 4 on.\n"
@@ -1929,31 +1934,14 @@ _CLOUD_REVIEW_GOAL_REJECT_SENTENCE = (
 
 def _extract_task_acceptance_section(spec_text: Optional[str]) -> str:
     """Extract only the Task acceptance instructions section from a review spec."""
-    if not isinstance(spec_text, str) or not spec_text:
+    if not isinstance(spec_text, str):
         return ""
-    if spec_text.startswith(_TASK_ACCEPTANCE_HEADER):
-        start = 0
-    else:
-        idx = spec_text.find("\n" + _TASK_ACCEPTANCE_HEADER)
-        if idx < 0:
-            return ""
-        start = idx + 1
-    body_start = start + len(_TASK_ACCEPTANCE_HEADER)
-    end = len(spec_text)
-    for header in _TASK_ACCEPTANCE_END_HEADERS:
-        hdr_nl = header + "\n"
-        if spec_text.startswith(hdr_nl, body_start) or spec_text[body_start:] == header:
-            end = min(end, body_start)
-        else:
-            pos = spec_text.find("\n" + hdr_nl, body_start)
-            if pos >= 0:
-                end = min(end, pos + 1)
-            elif spec_text.endswith("\n" + header):
-                tail_pos = len(spec_text) - len(header)
-                if tail_pos >= body_start:
-                    end = min(end, tail_pos)
-    section = spec_text[start:end]
-    return section if section.endswith("\n") else (section + "\n")
+    header = _TASK_ACCEPTANCE_HEADER.search(spec_text)
+    if header is None:
+        return ""
+    end = _TASK_ACCEPTANCE_END.search(spec_text, header.end())
+    section = spec_text[header.start():end.start() if end else len(spec_text)]
+    return section if section.endswith("\n") else section + "\n"
 
 def compose_cloud_review_prompt(*, repo: str, base: str, branch_to_review: str, receipt_sha: str, nonce: str, verdict_file: str = DEFAULT_REVIEW_VERDICT_FILE) -> str:
     """Compose the fixed cloud review prompt containing only whitelisted fields."""

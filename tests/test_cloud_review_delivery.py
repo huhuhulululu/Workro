@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from tests import synthetic_shapes
 from tests.cli_harness import CliFlowMixin
-from workro import accept_policy, cursor_cloud, exec_local, review_entry
+from workro import accept_policy, cursor_cloud, dispatch, exec_local, review_entry
 from workro.export import _read_ledger_events, export_json
 from workro.ledger import Ledger
 from workro.policy import policy_digest
@@ -551,7 +551,8 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         """
         real_git = shutil.which("git")
         self.assertIsNotNone(real_git, "git not found")
-        with tempfile.TemporaryDirectory(prefix="slow-git-") as wrap_dir:
+        with tempfile.TemporaryDirectory(prefix="slow-git-") as raw_dir:
+            wrap_dir = os.path.realpath(raw_dir)
             wrapper = Path(wrap_dir) / "git"
             wrapper.write_text(
                 "#!/bin/sh\n"
@@ -633,7 +634,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(ledger2.read_events(), [])
 
     def test_go_run_cursor_review_prompt_includes_task_goal_and_shared_comparison_rule(self) -> None:
-        task_text = "Use a limit of one second."
+        task_text = "Use a limit of one second.\n\n---\nRetain the recorded time."
         original = "  Record the one second run.\r\nRetain its résumé.\n"
         spec_cases = (
             (
@@ -652,8 +653,12 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 "Verification commands:\nVERIFY_CMD_SENTINEL\n"
                 "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n",
             ),
+            (
+                "stops_at_dispatch_footer",
+                f"Task acceptance instructions:\n{task_text}\n",
+            ),
         )
-        for idx, (label, spec_text) in enumerate(spec_cases, start=1):
+        for idx, (label, raw_spec) in enumerate(spec_cases, start=1):
             with self.subTest(case=label):
                 go_root = Path(os.path.realpath(str(self.root / f"go_cursor_{idx}")))
                 go_state = go_root / "engine"
@@ -665,8 +670,12 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
 
                 ledger = Ledger(str(go_state))
                 node_id = f"rev-go-{idx}"
+                branch = f"workro/{node_id}"
+                spec_text = dispatch._compose_spec(
+                    raw_spec, node_id=node_id, task_id=node_id, attempt_id=1, branch=branch,
+                )
                 res = cursor_cloud.execute_cursor_cloud_review(
-                    self._make_review_record(node_id=node_id, task_id=node_id, spec_text=spec_text),
+                    self._make_review_record(node_id=node_id, task_id=node_id, branch=branch, spec_text=spec_text),
                     receipt_sha=self.receipt_sha,
                     branch_to_review=self.writer_branch,
                     ledger=ledger,
