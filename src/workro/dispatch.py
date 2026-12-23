@@ -1298,6 +1298,9 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
                            kind="heavy", driver_slot=driver_slot)
         except (slots.SlotError, host_reservations.HostReservationError) as exc:
             return _refuse_dispatch_seat(exc)
+        # Acquiring the lease invokes the provider before on_submit can recheck policy.
+        if error := _vm_accept_egress(ctx, record, lane):
+            return _refuse_dispatch(error)
         ledger.append(event("claim", state="write_ahead", status="write_ahead", reason="vm_acquire"))
         # Never hold the global ledger lock while a VM is acquired or provisioned.
         unlock()

@@ -703,6 +703,34 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
         self.assertEqual([ev for ev in hist4.read_events() if ev.get("type") == "submit"], [])
         self.assertFalse(self.launch_log.exists())
 
+    def test_vm_policy_changes_after_first_check_before_acquire(self) -> None:
+        hist, node_id, spec = self._seed_routed_node(
+            "vm-change", kind="vm_accept", placement="vm_pro", lane="instabox-vm",
+        )
+        (self.cfg_dir / "config.json").write_text(
+            json.dumps({"vm_lease_entry": str(self.fake_launch)}), encoding="utf-8",
+        )
+        original_events = hist.read_events()
+        load_policy = route.load_repo_policy
+
+        def change_after_read(*args, **kwargs):
+            current = load_policy(*args, **kwargs)
+            if read_policy.call_count == 1:
+                write_synthetic_repo_policy(
+                    self.cfg_dir, REPO_KEY,
+                    entry={"local_only": False, "repo_class": "normal", "denied_placements": ["vm_pro"]},
+                )
+            else:
+                self.assertGreater(hist._lock_depth, 0, "recheck must hold the ledger lock")
+            return current
+
+        with patch.object(route, "load_repo_policy", side_effect=change_after_read) as read_policy:
+            rc, out = self._run_dispatch(hist, node_id, spec)
+
+        self.assertEqual((rc, out["dispatched"], out["reason"]), (1, False, policy.PLACEMENT_DENIED_BY_POLICY_REASON))
+        self.assertFalse(self.launch_log.exists())
+        self.assertEqual(hist.read_events(), original_events)
+
 
 if __name__ == "__main__":
     unittest.main()
