@@ -1,0 +1,21 @@
+VERDICT: REJECT
+NONCE: 323e47716123c0fd91b66700
+SHA: 1eed4450be454a3a1fb38b70e411e46737962400
+BLOCK 1: a finished earlier blind seat closes the next round when its last row is the routing-only unknown marker (regression after review_rework)
+Location: src/workro/scheduler_graph.py, _clear_reviews (row.get("unknown") keeps the row as refused) and the unknown_submitted branch of replay_lineage.
+Invariant: Goal 1: "a blind seat of an earlier writer round that has a final state (a receipt that ends it, or a reject or release after it) no longer excludes its family and its account, and no longer counts as a live sibling or as a last resort of the present round. This holds for every reason why there is a new round".
+Cause: when all lanes of a review have failed, `workro route` itself appends unknown_submitted with reason "needs_human: no_eligible_review_lane" and no sample_ref. No worker belongs to that row; host_reservations._is_non_submitted_unknown_marker exists for exactly this case. replay_lineage treats it as a worker that may still run.
+Reproducer (high risk, openai writer, CLI harness of tests/test_review_round_siblings.py):
+  1. Claim and route blind_primary; append its submit and a bound failed receipt (status and state failed, exit_code 1).
+  2. `next` claims the seat again (attempt 2); `route` answers needs_human: no_eligible_review_lane and writes the marker.
+  3. Reject the writer with review_rework, claim it, deliver round two, then intake and plan blind_secondary of round two.
+  Base 6d69fc7: the round-two seat is claimed and routed to google.
+  This commit: blocked_reviews gives unverifiable_sibling_family, and `next` answers "nothing claimable".
+  No terminal receipt can follow, because no worker was started, and `release` with and without --verify-stopped refuses with unknown_submitted. The run cannot continue.
+  With verify_failed and new_delivery this commit is blocked in the same way. Base is blocked there too, but Goal 1 asks for these cases as well.
+Second form, same cause: if the marker is on the same attempt as the failed receipt (no new claim between), _same_attempt accepts it because it has no sample_ref, failed_blind restores the finished submit with ended False, and google and its account stay excluded for all three reasons. With two free families the route fails with two_reviewer_families_unavailable; base routes google after review_rework.
+Suggested fix: do not let a marker matched by _is_non_submitted_unknown_marker reopen a failed submit or keep an earlier-round seat reserved; add a test for both forms.
+
+NOTE 1: The task text and the original goal agree; no departure found.
+NOTE 2: The four named verify commands pass on this commit (12, 17, 81 and 20 tests). None of them covers the marker in a later round.
+NOTE 3: The change is 354 added lines against a stated size of about 160 including tests.
