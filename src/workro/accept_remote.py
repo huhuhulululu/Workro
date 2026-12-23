@@ -1,6 +1,8 @@
 """Accept guard for non-local writer lanes."""
 from __future__ import annotations
 
+import sys
+
 from .accept_core import *
 from .accept_paths import *
 from .accept_policy import *
@@ -369,19 +371,31 @@ def guard_remote_snapshot(
                 **fields,
             )
         cmd_limit = min(rem, eff_verify_timeout_s)
-        remaining_output = max(0, output_cap_bytes - len(out))
-        # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
-        capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
-        t0 = time.monotonic()
-        rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
-                                                   cap_bytes=capture_limit + 1)
-        elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
-        failure_output = chunk
-        if rc and len(chunk) > capture_limit:
-            preceding, chunk = chunk[:1], chunk[1:]
-            # A partial first line may be missing the key or prefix needed to redact a value.
-            failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
-        retained = chunk[:remaining_output]
+        for attempt in (0, 1):
+            if attempt == 1:
+                sys.stderr.write("verify command repeated\n")
+                cmd_limit = eff_verify_timeout_s
+            remaining_output = max(0, output_cap_bytes - len(out))
+            # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
+            capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
+            t0 = time.monotonic()
+            rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
+                                                       cap_bytes=capture_limit + 1)
+            elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+            failure_output = chunk
+            if rc and len(chunk) > capture_limit:
+                preceding, chunk = chunk[:1], chunk[1:]
+                # A partial first line may be missing the key or prefix needed to redact a value.
+                failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
+            retained = chunk[:remaining_output]
+            if (
+                timed_out
+                and attempt == 0
+                and cmd_limit == eff_verify_timeout_s
+                and (deadline - time.monotonic()) >= eff_verify_timeout_s
+            ):
+                continue
+            break
         out += retained
         if timed_out:
             reported_limit = (

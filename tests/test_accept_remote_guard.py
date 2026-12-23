@@ -852,6 +852,37 @@ class GuardSnapshotUnitTests(unittest.TestCase):
             self.assertIn(res.reason, accept.REMOTE_ACCEPT_REASONS)
             self.assertEqual(set(res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
 
+    def test_verify_own_limit_timeout_retry(self) -> None:
+        marker = self.repo / ".verify_attempt"
+        bump = "import os,sys;p='.verify_attempt';n=int(open(p).read()) if os.path.isfile(p) else 0;open(p,'w').write(str(n+1));"
+        cases = (
+            ("retry_ok", bump + "import time;time.sleep(10) if n<1 else None;sys.exit(0)", 0.25, 5.0, "ok", "2", True),
+            ("retry_timeout", "import time;time.sleep(10)", 0.2, 5.0, "verify_timeout", None, True),
+            ("fail_no_retry", bump + "sys.exit(1)", 0.5, 5.0, "verify_failed", "1", False),
+            ("total_no_retry", bump + "import time;time.sleep(10)", 10.0, 0.15, "verify_timeout", "1", False),
+            ("short_total", bump + "import time;time.sleep(10)", 0.2, 0.35, "verify_timeout", "1", False),
+        )
+        for name, code, own, total, reason, starts, repeated in cases:
+            with self.subTest(case=name):
+                if marker.exists():
+                    marker.unlink()
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    res = self._guard(verify_commands=[_py(code)], verify_timeout_s=own, timeout_s=total)
+                self.assertEqual(res.reason, reason, res.decision)
+                if reason == "ok":
+                    self.assertTrue(res.accepted)
+                if starts is not None:
+                    self.assertEqual(marker.read_text(), starts)
+                if repeated:
+                    self.assertEqual(err.getvalue().splitlines(), ["verify command repeated"])
+                else:
+                    self.assertEqual(err.getvalue(), "")
+                    if name == "total_no_retry":
+                        self.assertLess(res.decision["timeout_s"], own)
+                    if name in ("retry_timeout", "short_total"):
+                        self.assertEqual(res.decision["timeout_s"], own)
+
 
 def _local_decisions(tmp: Path) -> List[Dict[str, Any]]:
     """Run today's local accept path on fixed fixtures and return comparable decision JSON."""
