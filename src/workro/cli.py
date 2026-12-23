@@ -2098,18 +2098,50 @@ class _GoDeps:
 
     def clock(self): return time.time()
     def sleep(self, seconds): time.sleep(seconds)
+
+    def _peer_wait_deadline(self):
+        deadline = getattr(self, "_peer_wait_deadline_at", None)
+        if deadline is None:
+            deadline = self.clock() + self.wait_deadline
+            self._peer_wait_deadline_at = deadline
+        return deadline
+
+    def _peer_reservation_pause(self, deadline, exc, warned_attr):
+        if self.clock() >= deadline:
+            raise entry.PhaseRefused("awaiting_files", self.resume_command()) from exc
+        if not getattr(self, warned_attr, False):
+            print(f"workro go: {exc.code}", file=sys.stderr)
+            setattr(self, warned_attr, True)
+        remaining = deadline - self.clock()
+        if remaining <= 0:
+            raise entry.PhaseRefused("awaiting_files", self.resume_command()) from exc
+        self.sleep(min(self.wait_poll_interval, remaining))
+
     def announce_state_dir(self, state_dir):
-        try: host_reservations.register_state_dir(state_dir, config_dir=resolve_config_dir())
-        except host_reservations.HostReservationError as exc: raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
+        deadline = self._peer_wait_deadline()
+        while True:
+            try:
+                host_reservations.register_state_dir(state_dir, config_dir=resolve_config_dir())
+                self._announce_reservation_warned = False
+                return
+            except host_reservations.HostReservationError as exc:
+                if exc.code != "reservation_lock_timeout":
+                    raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
+                self._peer_reservation_pause(deadline, exc, "_announce_reservation_warned")
+
     def peer_state_dirs(self):
-        try:
-            cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
-            if not cfg_dir.exists(): return []
-            with host_reservations._host_lock(cfg_dir, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
-                doc = host_reservations._read_registry_locked(cfg_dir)
-            return list(doc["state_dirs"])
-        except host_reservations.HostReservationError as exc:
-            raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
+        deadline = self._peer_wait_deadline()
+        while True:
+            try:
+                cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
+                if not cfg_dir.exists():
+                    return []
+                with host_reservations._host_lock(cfg_dir, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
+                    doc = host_reservations._read_registry_locked(cfg_dir)
+                self._peer_list_reservation_warned = False
+                return list(doc["state_dirs"])
+            except host_reservations.HostReservationError as exc:
+                self._peer_reservation_pause(deadline, exc, "_peer_list_reservation_warned")
 
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
