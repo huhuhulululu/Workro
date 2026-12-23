@@ -17,7 +17,8 @@ from workro.intake_split import ReplySource, SplitRefused, _derive_split_data_le
 from workro.policy import resolve_config_dir
 from workro.slot_hold import DRIVER_SLOT_ENV
 
-DEFAULT_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 2.0, 1024 * 1024
+# Seat wait keeps DEFAULT_TIMEOUT_S. The plan worker counts its own limit from when that wait starts.
+DEFAULT_TIMEOUT_S, DEFAULT_WORKER_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 900.0, 2.0, 1024 * 1024
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
 _REPLY_ERRS = {"symlink": "split_reply_symlink", "too_large": "split_reply_too_large"}
 
@@ -127,7 +128,7 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
     return reply
 
 
-def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, runner, launch_runner, timeout_s, poll_s, clock, sleep, on_stage):
+def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, runner, launch_runner, seat_timeout_s, worker_timeout_s, poll_s, clock, sleep, on_stage):
     repo = node["repo"]
     repo_selector = cfg.repo_selectors.get(repo)
     if not orca_probe.is_valid_repo_selector(repo_selector):
@@ -153,7 +154,7 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
     env.pop(DRIVER_SLOT_ENV, None)
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
-    wait_deadline = clock() + timeout_s
+    wait_deadline = clock() + seat_timeout_s
     while True:
         reserved = started = False
         try:
@@ -177,7 +178,7 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         raise
                     started = True
                     try:
-                        output = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=timeout_s).stdout
+                        output = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=worker_timeout_s).stdout
                     except subprocess.TimeoutExpired as exc:
                         output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
                     except (OSError, exec_local.ExecLocalError) as exc:
@@ -220,9 +221,22 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
 
 
 def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optional[os.PathLike[str] | str] = None,
-                        runner: Optional[Callable[..., Any]] = None, timeout_s: float = DEFAULT_TIMEOUT_S, poll_s: float = DEFAULT_POLL_S,
-                        clock=None, sleep=None, on_stage=None) -> ReplySource:
-    """Return an ``intake_split.ReplySource`` backed by one read-only local Orca worker."""
+                        runner: Optional[Callable[..., Any]] = None, timeout_s: Optional[float] = None,
+                        seat_timeout_s: Optional[float] = None, worker_timeout_s: Optional[float] = None,
+                        poll_s: float = DEFAULT_POLL_S, clock=None, sleep=None, on_stage=None) -> ReplySource:
+    """Return an ``intake_split.ReplySource`` backed by one read-only local Orca worker.
+
+    An omitted ``timeout_s`` leaves the seat default and the worker default. An explicit
+    ``timeout_s`` sets both limits; ``seat_timeout_s`` or ``worker_timeout_s`` then replaces only its side.
+    """
+    # Resolve once per source. Each call below starts its own wait from this full limit.
+    seat_limit = DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s
+    worker_limit = DEFAULT_WORKER_TIMEOUT_S if timeout_s is None else timeout_s
+    if seat_timeout_s is not None:
+        seat_limit = seat_timeout_s
+    if worker_timeout_s is not None:
+        worker_limit = worker_timeout_s
+
     def source(brief: str, node: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
         placement = decision.get("placement") if isinstance(decision, Mapping) else None
         if placement != "local":
@@ -257,8 +271,8 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                 cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
                 if not state or state["status"] == "closed":
                     state = _start(work_dir, state.get("attempt", 0) + 1, brief, base_sha, node, decision,
-                                   cfg, cfg_dir, run, runner, timeout_s, poll_s, clock, sleep, on_stage)
-                return _settle(work_dir, state, cfg, cfg_dir, run, timeout_s=timeout_s, poll_s=poll_s,
+                                   cfg, cfg_dir, run, runner, seat_limit, worker_limit, poll_s, clock, sleep, on_stage)
+                return _settle(work_dir, state, cfg, cfg_dir, run, timeout_s=worker_limit, poll_s=poll_s,
                                clock=clock, sleep=sleep, on_stage=on_stage)
         except (exec_local.ExecLocalError, host_reservations.HostReservationError) as exc:
             raise SplitRefused(exc.code, str(exc)) from exc
