@@ -1716,6 +1716,35 @@ class EarlierWriterAttemptExclusionTests(unittest.TestCase):
             self.assertFalse(detail["blocked"])
             self.assertEqual(detail["excluded"], frozenset({"google", "openai"}))
 
+    def test_rework_excludes_earlier_delivery_and_commitless_current_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.realpath(tmp))
+            writer = make_node("w1", ["src/a.py"], risk="normal")
+            review = make_node("r1", [], deps=["w1"], typ="review", risk="normal", review_of="w1")
+            sched = Scheduler([writer, review], ledger)
+
+            first = sched.claim("w1", now=10.0)
+            self._record_delivered_attempt(
+                ledger, sched, "w1", first, family="google", model="gemini-3", commit="1" * 40, now=15.0,
+            )
+            ledger.append({
+                "type": "reject", "node": "w1", "graph": "g-1", "reason": "review_rework",
+                "attempt": first["attempt"], "fence": first["fence"],
+            })
+            current = sched.claim("w1", now=20.0)
+            _, receipt = self._record_delivered_attempt(
+                ledger, sched, "w1", current, family="openai", model="gpt-5.4", now=25.0,
+            )
+            self.assertNotIn("commit", receipt)
+
+            # Google delivered the earlier commit. OpenAI is the current writer, so its
+            # completed receipt excludes its family even when the receipt omits the commit.
+            ready = sched.ready(now=30.0)
+            self.assertEqual([(node["id"], node["exclude_families"]) for node in ready], [
+                ("r1", ["google", "openai"]),
+            ])
+            self.assertEqual(sched.review_exclusion("r1", now=30.0)["excluded"], {"google", "openai"})
+
     def test_b_high_risk_rework_excludes_both_delivered_families_and_keeps_sibling_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Ledger(os.path.realpath(tmp))
