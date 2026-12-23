@@ -7,6 +7,7 @@ import re
 import time
 
 from workro.ledger import (
+    _GIT_SHA_RE,
     _NODE_TYPES as NODE_TYPES,
     _RISK_LEVELS as RISK_LEVELS,
     _is_finite_number,
@@ -839,6 +840,25 @@ def _for_current_writer_attempt(evidence, shared_writers, lineage):
             return False
     return True
 
+def _full_commit_id(value):
+    cleaned = value.lower() if isinstance(value, str) and value == value.strip() else ""
+    return cleaned if _GIT_SHA_RE.fullmatch(cleaned) and cleaned.strip("0") else None
+
+def _reviewed_earlier_commit(nid, other_writers, writer_ids, lineage):
+    shared = writer_ids & other_writers
+    if lineage is None or len(shared) != 1 or other_writers != shared:
+        return False
+    row, writer_row = lineage.get(nid), lineage.get(next(iter(shared)))
+    if not (isinstance(row, dict) and isinstance(writer_row, dict)) or row.get("unknown") or writer_row.get("unknown"):
+        return False
+    submit, receipt, writer_receipt = row.get("submit"), row.get("receipt"), writer_row.get("receipt")
+    if not (isinstance(submit, dict) and isinstance(receipt, dict) and isinstance(writer_receipt, dict)):
+        return False
+    if classify_bound_receipt(receipt, submit) != "done":
+        return False
+    reviewed, current = _full_commit_id(submit.get("commit")), _full_commit_id(writer_receipt.get("commit"))
+    return reviewed is not None and current is not None and reviewed != current
+
 def _latest_writer_exclusion(
     review_node, nodes_by_id, *, gateway_groups=None, candidate_families=None, actual_families=None,
     ancestors=None, actual_errors=None, upstreams=None, lineage=None,
@@ -900,6 +920,8 @@ def _latest_writer_exclusion(
                         sibling_last_resort = True
                 continue
             if role not in BLIND_REVIEW_ROLES:
+                continue
+            if _reviewed_earlier_commit(nid, other_writers, writer_ids, lineage):
                 continue
             sibling_family, usable = _sibling_family(nid, nodes_by_id, actual_map, err_map, lineage)
             if not usable:
