@@ -13,19 +13,19 @@ Goal: 在 README.md 的新读者入口中加入 docs/go.md 的链接。
 Acceptance: 从该列表点击链接可打开运行指南，Verify 命令通过。
 ```
 
-解析器允许省略 `Title:` 和 `Size:`，但缺少单任务声明、与命令匹配的 `Tier:` 或 `Repo:`、`Allowed files:`，或没有任何 `Verify:` 行，都会转交模型拆分。
+解析器允许省略 `Title:` 和 `Size:`，但缺少单任务声明、与命令匹配的 `Tier:` 或 `Repo:`、`Allowed files:`，或没有任何 `Verify:` 行，都会转交模型拆分。单任务直通支持 `normal`（默认）和 `high`，`small` 走模型拆分。
 
 ## 启动并看进度
 
+一次运行可能持续一小时或更久。在 Orca 会话内，或在命令有时限的 agent shell 中，用下面的命令在后台启动，把输出写入文件。命令若被终止，就要续跑才能继续。
 ```sh
-workro go "$(cat order.md)" --repo owner/name --risk normal
+nohup workro go "$(cat order.md)" --repo owner/name --risk normal > go.out 2> go.err < /dev/null &
 ```
 
-`--risk` 默认为 `normal`。单任务直通支持 `normal` 和 `high`，须与 `Tier:` 一致。CLI 也接受 `small`，此时走模型拆分。
-要让运行在关闭终端后继续，从 Orca 会话外的 shell 启动。看到 `waiting` 和 `handed_off:` 后即可退出，新会话接手续跑。在 Orca 会话内启动则由当前会话执行。
+在同一 Orca 会话发起并执行时，发起人收不到消息，等后台进程结束再读 `go.out`。若由另一 Orca 会话执行，运行结束时会向发起会话发一条唤醒消息，包括因 `refused` 或 `waiting` 停下时。
+在 Orca 会话外发起时没有消息，可看输出或 `journal.json`。若 shell 没有命令时限，也可前台执行 `workro go "$(cat order.md)" --repo owner/name --risk normal`。
 
-启动命令尚未返回时，可在另一终端查看状态目录（默认 `~/.config/workro/state`）下 `entry` 中的新文件夹。文件夹名就是运行 ID，可用其中的 `goal.md` 核对订单。命令返回时末行 JSON 的 `run` 也给出这个 ID。
-
+标准输出的最后一行是 JSON 结果，前面可能有报告。程序只解析末行，其中的 `run` 就是运行 ID。进程尚未结束时，可在另一终端列出状态目录下 `entry` 中的新文件夹，文件夹名就是运行 ID，可用其中的 `goal.md` 核对订单。
 ```sh
 state=${WORKRO_STATE_DIR:-"$HOME/.config/workro/state"}
 ls -t "$state/entry"
@@ -33,11 +33,11 @@ run=替换为上面查到的运行ID
 cat "$state/entry/$run/journal.json"
 ```
 
-`phase` 依次为 `handoff`（交接）、`split`（拆单）、`drive`（执行并开 PR）、`ship`（交付）。`status` 显示当前状态，`reason` 说明原因，`next_command` 在需要时给出下一条命令。最后一阶段的 `done` 表示完成。
+`journal.json` 里 `phase` 依次为 `handoff`、`split`、`drive`、`ship`，`status`/`reason`/`next_command` 说明进展，末阶段 `done` 即完成。
 
 ## 停下后怎么做
 
-下表的“续跑”指在同一状态目录下执行 `workro go --resume "$run"`，只传运行 ID。若启动被拒且 `run` 为空，修复原因后重跑上面的完整启动命令，保留原 `--repo` 和 `--risk`。
+下表的“续跑”指在同一状态目录下执行 `workro go --resume "$run"`，只传运行 ID。若启动被拒且 `run` 为空，修复原因后重跑完整启动命令，保留原 `--repo` 和 `--risk`。
 
 | reason | 下一步 |
 | --- | --- |
@@ -57,4 +57,4 @@ cat "$state/entry/$run/journal.json"
 | `deploy_unconfirmed` | 请部署方对照各目标的实际提交查明上次部署的结果。空回执会在续跑时再次触发此原因，由部署方根据核实的结果恢复。 |
 | `deploy_refused`、`main_moved`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
 
-在自动交付的工作流仓库中，发起人只需跟进 PR。审阅控制器以可信签名者身份，在运行记录的 PR head 提交上签发 commit status。`--risk high` 要求 `88/review` 和 `88/blind` 均为 `success`。运行等待两项通过，再自动合并并按配置部署。获准以 `local_only`、`no_self_merge` 运行的产品仓在 `done` / `prs_open` 时交回开放的 PR，由产品 bot 做真机验收和合并。
+在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open` 时交回开放 PR，由产品 bot 真机验收并合并。
