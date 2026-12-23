@@ -848,6 +848,57 @@ raise SystemExit(1)
         self.assertNotIn("runs", metadata)
         self.assertIn("ci_run_map not recorded", proc.stderr)
 
+    def test_hand_ci_wait_polls_until_limit_with_and_without_no_auto_merge(self):
+        self._write_stubs(
+            orca_overrides={"polls_until_done": 1},
+            workro_overrides={"pr_numbers": {"hand-noam-1-impl": 103, "hand-auto-1-impl": 104, "hand-other-1-impl": 105}},
+        )
+        for no_auto_merge, run_id, env_val in ((True, "hand-noam", None), (False, "hand-auto", None), (True, "hand-other", "ONCE")):
+            with self.subTest(no_auto_merge=no_auto_merge, ci_observe=env_val):
+                state = self.tmp / f"state-{run_id}"
+                calls_file = self.tmp / f"gh-calls-{run_id}.log"
+                _write_exec(
+                    self.stub_bin / "gh",
+                    f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ["run", "list"]:
+    sha = args[args.index("--commit") + 1]
+    with Path({str(calls_file)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(sha + "\\n")
+    print(json.dumps([{{
+        "databaseId": 88501,
+        "headSha": sha,
+        "status": "in_progress",
+        "conclusion": None,
+        "startedAt": "2026-12-14T10:00:00Z",
+        "createdAt": "2026-12-14T09:59:55Z",
+        "updatedAt": "2026-12-14T10:00:05Z",
+    }}]))
+    raise SystemExit(0)
+print("unexpected gh call", args, file=sys.stderr)
+raise SystemExit(2)
+""",
+                )
+                cmd = [*self._batch_cmd({"id": "solo", "depends_on": []}, run_id=run_id, state=state),
+                       "--timeout", "1", "--poll-interval", "0.2"]
+                if no_auto_merge:
+                    cmd.append("--no-auto-merge")
+                env = self._fixture_env()
+                if env_val is None:
+                    env.pop("WORKRO_CI_OBSERVE", None)
+                else:
+                    env["WORKRO_CI_OBSERVE"] = env_val
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                calls = calls_file.read_text(encoding="utf-8").splitlines() if calls_file.exists() else []
+                self.assertGreaterEqual(len(calls), 3, proc.stderr)
+                metadata = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+                self.assertNotIn("ci_run_map", metadata)
+                self.assertNotIn("runs", metadata)
+                self.assertIn("ci_run_map not recorded", proc.stderr)
+
     def test_accept_rechecks_policy_digest_before_each_invocation(self):
         proc = subprocess.run(self._batch_cmd({}), env=self._fixture_env(FIXTURE_POLICY_TAMPER="1"),
                               capture_output=True, text=True, timeout=60)

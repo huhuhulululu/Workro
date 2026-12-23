@@ -2353,11 +2353,12 @@ class _GoDeps:
                "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir),
                "--engine-pin", info.commit, "--timeout", str(DRIVE_TIMEOUT_SECONDS), "--no-auto-merge"]
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])
-        proc = subprocess.run(cmd, cwd=str(info.checkout), env=launch_env, capture_output=True, text=True, check=False)
+        drive_env = dict(launch_env, WORKRO_CI_OBSERVE="once")
+        proc = subprocess.run(cmd, cwd=str(info.checkout), env=drive_env, capture_output=True, text=True, check=False)
         children = self._children_from_ledger(run, specs, journal)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr if proc.stderr.endswith("\n") else proc.stderr + "\n")
         if children is None:
-            if proc.stderr:
-                sys.stderr.write(proc.stderr if proc.stderr.endswith("\n") else proc.stderr + "\n")
             raise entry.PhaseRefused(
                 _drive_failure_reason(proc.stderr, proc.returncode, timeout_s=DRIVE_TIMEOUT_SECONDS),
                 self.resume_command(journal),

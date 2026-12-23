@@ -98,7 +98,11 @@ if args[:2] == ["pr", "merge"]:
     git("update-ref", "refs/heads/main", squash)
     upd(lambda st: (st["prs"][str(num)].update(state="closed", merged=True, merge_commit_sha=squash), st.__setitem__("merges", st["merges"] + 1))); sys.exit(0)
 if args[:2] == ["run", "list"]:
-    head = flag("--commit"); pr = upd(lambda st: next(p for p in st["prs"].values() if p["head"]["sha"] == head))
+    head = flag("--commit")
+    pr = upd(lambda st: (st.setdefault("run_list_calls", []).append(head), next(p for p in st["prs"].values() if p["head"]["sha"] == head))[1])
+    mode = (R / "gh-ci-mode.txt").read_text(encoding="utf-8").strip() if (R / "gh-ci-mode.txt").exists() else ""
+    if mode == "fail": print("gh run list failed", file=sys.stderr); sys.exit(1)
+    if mode == "in_progress": out([dict(databaseId=1000 + pr["number"], headSha=head, status="in_progress", conclusion=None, startedAt=1, updatedAt=2)])
     out([dict(databaseId=1000 + pr["number"], headSha=head, status="completed", conclusion="success", startedAt=1, updatedAt=2)])
 if args[:2] == ["run", "download"]:
     d = Path(flag("-D")); d.mkdir(parents=True, exist_ok=True); run = upd(lambda st: st["run"])
@@ -1393,6 +1397,88 @@ sys.exit(cli.main())
         self.assertIn("writer budget", doc_wb["reason"].lower())
         self.assertNotIn("slot ended with the driver", doc_wb["reason"])
         self.assertIn("slot ended with the driver", err_wb)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_go_in_progress_ci_does_not_sleep(self):
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
+            dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"]),
+        ]})
+        (self.root / "gh-ci-mode.txt").write_text("in_progress\n", encoding="utf-8")
+        ci_log = self.root / "ci-observe.jsonl"
+        spy_wrapper = "\n".join([
+            "import fcntl, json, pathlib, runpy, sys, time",
+            "sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parent.parent / 'src'))",
+            "from workro import plan_check",
+            f"log = pathlib.Path({str(ci_log)!r})",
+            "orig = plan_check.observe_pr_ci_run",
+            "def spy(*a, **kw):",
+            "    sleeps = []",
+            "    def rec_sleep(dt):",
+            "        sleeps.append(dt)",
+            "        time.sleep(dt)",
+            "    res = orig(*a, sleep_fn=rec_sleep, **kw)",
+            "    with log.open('a', encoding='utf-8') as fh:",
+            "        fcntl.flock(fh, fcntl.LOCK_EX)",
+            "        fh.write(json.dumps({'timeout_s': kw.get('timeout_s'), 'sleeps': sleeps}) + '\\n')",
+            "    return res",
+            "plan_check.observe_pr_ci_run = spy",
+            "sys.argv = sys.argv[1:]",
+            "runpy.run_path(sys.argv[0], run_name='__main__')",
+        ])
+        orig_sub, recorded, cached_envs = subprocess.run, [], []
+        orig_prep = cli._GoDeps._prepare_launch
+        def spy_prep(deps_self, *a, **kw):
+            res = orig_prep(deps_self, *a, **kw)
+            cached_envs.append(res[1])
+            return res
+        def spy_sub(cmd, *a, **kw):
+            if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                recorded.append((list(cmd), dict(kw)))
+                cmd = [cmd[0], "-B", "-c", spy_wrapper, *cmd[2:], "--poll-interval", "0.05", "--timeout", "60"]
+                kw["timeout"] = 90
+            return orig_sub(cmd, *a, **kw)
+        with mock.patch.object(cli.subprocess, "run", side_effect=spy_sub), \
+                mock.patch.object(cli._GoDeps, "_prepare_launch", spy_prep):
+            rc, doc, _, err = self._go("Update alpha and beta.", "--repo", REPO)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
+        run_id = doc["run"]
+        journal = json.loads((self.state / "entry" / run_id / "journal.json").read_text(encoding="utf-8"))
+        metadata = json.loads((Path(journal["state_dir"]) / "run-metadata.json").read_text(encoding="utf-8"))
+        self.assertNotIn("ci_run_map", metadata)
+        self.assertNotIn("runs", metadata)
+        heads = [c["head"] for c in journal["children"]]
+        self.assertEqual(sorted(self._gh_state().get("run_list_calls", [])), sorted(heads))
+        obs_rows = [json.loads(ln) for ln in ci_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(obs_rows), len(heads))
+        self.assertEqual([r["sleeps"] for r in obs_rows], [[] for _ in heads])
+        self.assertEqual([r["timeout_s"] for r in obs_rows], [0 for _ in heads])
+        cmd, kw = recorded[-1]
+        expected_cmd = [
+            sys.executable, "-B", str(self.droot / "checkouts" / self.engine_sha / "bin" / "workro-run"),
+            "--repo", REPO, "--run-id", run_id, "--state-dir", journal["state_dir"],
+            "--base-sha", journal["base_sha"], "--risk", journal["risk"],
+            "--data-level", "local_only", "--config-dir", str(self.cfg),
+            "--engine-pin", self.engine_sha, "--timeout", str(cli.DRIVE_TIMEOUT_SECONDS),
+            "--no-auto-merge",
+            *[x for spec_path in journal["specs"] for x in ("--task-spec", spec_path)],
+        ]
+        self.assertEqual(cmd, expected_cmd)
+        self.assertEqual(kw["env"].get("WORKRO_CI_OBSERVE"), "once")
+        self.assertTrue(cached_envs and all("WORKRO_CI_OBSERVE" not in env for env in cached_envs))
+        self.assertIn("workro: ci_run_map not recorded for ", err)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_go_gh_read_failure_still_reaches_ship(self):
+        (self.root / "gh-ci-mode.txt").write_text("fail\n", encoding="utf-8")
+        rc, doc, _, err = self._go("Update alpha module.", "--repo", REPO)
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "drive", "waiting", "awaiting_ship"), err)
+        journal = json.loads((self.state / "entry" / doc["run"] / "journal.json").read_text(encoding="utf-8"))
+        metadata = json.loads((Path(journal["state_dir"]) / "run-metadata.json").read_text(encoding="utf-8"))
+        self.assertNotIn("ci_run_map", metadata)
+        self.assertNotIn("runs", metadata)
+        self.assertEqual(len(self._gh_state().get("run_list_calls", [])), 1)
+        self.assertIn("ci_run_map not recorded", err)
 
 
 if __name__ == "__main__":

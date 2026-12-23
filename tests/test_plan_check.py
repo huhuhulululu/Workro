@@ -1094,6 +1094,86 @@ raise SystemExit(1)
             self.assertNotIn("ci_run_map", meta)
             self.assertNotIn("runs", meta)
 
+    def test_observe_pr_ci_run_timeout_zero_single_read_and_defaults(self) -> None:
+        from functools import partial
+        from workro import cli
+
+        self.assertEqual(plan_check.DEFAULT_PR_CI_WAIT_S, 300)
+        self.assertEqual(plan_check.DEFAULT_PR_CI_POLL_S, 5)
+        self.assertEqual(cli.DRIVE_TIMEOUT_SECONDS, 5400)
+
+        head_sha = "c" * 40
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            state = tmp / "state"
+            history = Ledger(str(state))
+            plan_check.record_manifest_nodes(history, "batch", {"t01": (1, "t01.json", {})})
+            on_complete = partial(plan_check.record_ci_run, history, "t01", "batch-1-impl")
+
+            # 1. timeout_s=0 with in_progress: one read, zero sleeps, no record, same message.
+            calls, sleeps, timeouts = [], [], []
+            def run_in_progress(cmd, *, env, timeout):
+                calls.append(cmd); timeouts.append(timeout)
+                return (0, json.dumps([{"databaseId": 99001, "headSha": head_sha, "status": "in_progress",
+                                        "conclusion": None, "startedAt": "2026-12-14T10:00:00Z", "updatedAt": "2026-12-14T10:00:05Z"}]), "")
+            err_buf = io.StringIO()
+            res = plan_check.observe_pr_ci_run(
+                repo="owner/repo", head_sha=head_sha, pr_number=42, on_ci_complete=on_complete,
+                timeout_s=0, poll_interval_s=5.0, runner=run_in_progress, sleep_fn=sleeps.append,
+                monotonic_fn=lambda: 10.0, err_stream=err_buf,
+            )
+            self.assertIsNone(res)
+            self.assertEqual((len(calls), sleeps, timeouts), (1, [], [plan_check.DEFAULT_GH_CMD_TIMEOUT_S]))
+            self.assertIn("workro: ci_run_map not recorded for owner/repo PR #42:", err_buf.getvalue())
+            meta = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertNotIn("ci_run_map", meta)
+            self.assertNotIn("runs", meta)
+
+            # 2. timeout_s=0 when gh exits non-zero: one read, zero sleeps, no record, does not fail caller.
+            calls.clear(); sleeps.clear(); err_buf = io.StringIO()
+            res_err = plan_check.observe_pr_ci_run(
+                repo="owner/repo", head_sha=head_sha, pr_number=42, on_ci_complete=on_complete,
+                timeout_s=0, poll_interval_s=5.0,
+                runner=lambda cmd, *, env, timeout: (calls.append(cmd), (1, "", "gh api error"))[1],
+                sleep_fn=sleeps.append, monotonic_fn=lambda: 10.0, err_stream=err_buf,
+            )
+            self.assertIsNone(res_err)
+            self.assertEqual((len(calls), sleeps), (1, []))
+            self.assertIn("workro: ci_run_map not recorded for owner/repo PR #42:", err_buf.getvalue())
+            meta = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertNotIn("ci_run_map", meta)
+
+            # 3. observe_pr_ci_run does not read WORKRO_CI_OBSERVE from env (positive timeout still sleeps).
+            now, env_sleeps, env_calls = [0.0], [], []
+            def advance(dt: float) -> None:
+                env_sleeps.append(dt); now[0] += dt
+            res_env = plan_check.observe_pr_ci_run(
+                repo="owner/repo", head_sha=head_sha, pr_number=42, on_ci_complete=on_complete,
+                env={"WORKRO_CI_OBSERVE": "once"}, timeout_s=2.0, poll_interval_s=1.0,
+                runner=lambda cmd, *, env, timeout: (env_calls.append(cmd), run_in_progress(cmd, env=env, timeout=timeout))[1],
+                sleep_fn=advance, monotonic_fn=lambda: now[0], err_stream=io.StringIO(),
+            )
+            self.assertIsNone(res_env)
+            self.assertGreaterEqual(len(env_sleeps), 1)
+            self.assertGreaterEqual(len(env_calls), 2)
+
+            # 4. timeout_s=0 when that one read is already completed: writes ci_run_map, zero sleeps.
+            calls.clear(); sleeps.clear(); err_buf = io.StringIO()
+            def run_completed(cmd, *, env, timeout):
+                calls.append(cmd)
+                return (0, json.dumps([{"databaseId": 99002, "headSha": head_sha, "status": "completed",
+                                        "conclusion": "success", "startedAt": "2026-12-14T10:00:00Z", "updatedAt": "2026-12-14T10:01:00Z"}]), "")
+            rec = plan_check.observe_pr_ci_run(
+                repo="owner/repo", head_sha=head_sha, pr_number=42, on_ci_complete=on_complete,
+                timeout_s=0, poll_interval_s=5.0, runner=run_completed, sleep_fn=sleeps.append,
+                monotonic_fn=lambda: 10.0, err_stream=err_buf,
+            )
+            self.assertIsNotNone(rec)
+            self.assertEqual((len(calls), sleeps, err_buf.getvalue()), (1, [], ""))
+            meta = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["ci_run_map"], {"t01": 99002})
+            self.assertEqual(len(meta["runs"]), 1)
+
 
 
 class PinTaskBaseTests(unittest.TestCase):
