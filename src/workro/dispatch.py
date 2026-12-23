@@ -56,8 +56,8 @@ _REVIEW_LEG_FAILURE_COPY_FIELDS: Tuple[str, ...] = (
     "branch", "repo", "sha", "rules_digest",
 )
 _FAILURE_EXCLUSION_REASONS = (
-    "no_legal_candidate", "data_level_local_only", "unknown_placement_constraint",
-    "ambiguous_placement_constraint", "invalid_placement_constraint",
+    "no_legal_candidate", "data_level_local_only", policy.PLACEMENT_DENIED_BY_POLICY_REASON,
+    "unknown_placement_constraint", "ambiguous_placement_constraint", "invalid_placement_constraint",
 )
 _SEAT_CAP_REASONS = ("lane_inflight_cap", "plane_inflight_cap")
 # Refusals a driver polls while a cap exclusion is present.
@@ -1176,8 +1176,10 @@ def _vm_accept_egress(ctx, record, lane):
         return "invalid_vm_accept_lane"
     if error:
         return error
+    denied = policy.policy_denied_placements(projected.get("repo"), config.get("repo_policy"))
     reason = route._placement_rule_reason(current_lane, restricted=False, constraint=stage,
-                                          node_type="vm_accept", orca_remote_cfg=None)
+                                          node_type="vm_accept", orca_remote_cfg=None,
+                                          denied_placements=denied)
     if reason == "vm_accept_requires_vm_pro" and current_lane.get("placement") in _VM_ACCEPT_PLACEMENTS:
         return None
     return reason
@@ -1489,7 +1491,7 @@ def dispatch_node(
             cur_record = handover_record_loader(cur["handover"], ledger.state_dir)
         except (OSError, ValueError, KeyError, TypeError, _scheduler.GraphError):
             return "malformed_handover_record"
-        eff_level, dl_err, _ = cli.resolve_node_effective_data_level(
+        eff_level, dl_err, merged_policy = cli.resolve_node_effective_data_level(
             cur["node"], cur_record, cur["handover"], None, cur["events"],
             ledger.state_dir, cur["scheduler"].nodes,
         )
@@ -1504,6 +1506,19 @@ def dispatch_node(
             return policy.DATA_LEVEL_NO_MODEL_REASON
         if tightest_data_level[0] == "local_only" and target_placement != "local":
             return "data_level_local_only"
+        if target_placement != "local" and merged_policy is not None:
+            repos_to_check = []
+            own_repo = (cur["node"].get("repo") if isinstance(cur["node"], Mapping) else None) or (
+                cur["handover"].get("repo") if isinstance(cur["handover"], Mapping) else None
+            )
+            if own_repo:
+                repos_to_check.append(own_repo)
+            for wrepo in cli._writer_repos_for_review(cur["node"], cur_record, None, cur["events"], ledger.state_dir):
+                if wrepo and wrepo not in repos_to_check:
+                    repos_to_check.append(wrepo)
+            for check_repo in repos_to_check:
+                if target_placement in policy.policy_denied_placements(check_repo, merged_policy):
+                    return policy.PLACEMENT_DENIED_BY_POLICY_REASON
         return None
 
     def _recheck_under_lock() -> Optional[str]:
@@ -1538,6 +1553,8 @@ def dispatch_node(
             "now": now, "pre_submit_check": _recheck_under_lock,
             **({"timeout_s": float(timeout_s)} if timeout_s is not None else {}),
         }
+    if pre_dl_err := _check_dispatch_data_level(ctx):
+        return _refuse_dispatch(pre_dl_err)
     with ExitStack() as locks:
         locks.enter_context(ledger.exclusive_lock())
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)
