@@ -96,7 +96,8 @@ class SplitVerifyCommandsTests(unittest.TestCase):
             ("echo a | echo b", False),
             ("python3 -m unittest; echo chained", False),
             ("python3 -m unittest > /tmp/x", False),
-            ("python3 -m unittest $TARGET", False),
+            ("python3 -m unittest $TARGET", True),
+            ("python3 -m unittest $(cat targets)", False),
             ('python3 -c "print(1)', False),
             ("FOO=bar", False),
         )
