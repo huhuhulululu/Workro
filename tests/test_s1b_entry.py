@@ -10,7 +10,7 @@ from pathlib import Path
 from workro import entry
 
 GOAL = "Deliver one small module."
-KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts".split())
+KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared".split())
 PHASES = ("handoff", "split", "drive", "ship")
 SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef", "2": "feedface"}})
 
@@ -128,11 +128,12 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertEqual(set(journal), KEYS)
         self.assertNotIn(GOAL, raw)
         self.assertEqual((journal["phase"], journal["deferred"], journal["wave"]), ("ship", ["b"], 1))
+        self.assertEqual((journal["engine_commit"], journal["engine_prepared"], journal["state_dir"]), ("", False, str(run / "engine")))
         spec, = journal["specs"]
         self.assertEqual(json.loads(Path(spec).read_text()),
                          dict(id="a", risk="normal", task_file="plan/a.md", verify=[*entry.PINNED_VERIFY, "echo ok"]))
         child, = journal["children"]
-        self.assertEqual((child["pr"], child["head"]), (1, "deadbeef"))
+        self.assertEqual((child["pr"], child["head"], child["engine_state_dir"]), (1, "deadbeef", str(run / "engine")))
         # Wave 1 ship merges a, advances into wave 2 drive in the same call, and does not write the final receipt yet.
         wave2 = entry.resume(run.name, state_root=self.root, deps=self.deps)
         self.assertEqual((wave2["phase"], wave2["status"], wave2["reason"]), ("drive", "waiting", "awaiting_ship"))
@@ -140,6 +141,9 @@ class EntryAcceptanceTests(unittest.TestCase):
         j2 = json.loads((run / "journal.json").read_text())
         self.assertEqual((j2["wave"], j2["deferred"], [c["child_run"] for c in j2["children"]]),
                          (2, [], [f"{run.name}-1", f"{run.name}-w2-1"]))
+        self.assertEqual((j2["state_dir"], Path(j2["state_dir"]).stat().st_mode & 0o777), (str(run / "engine-w2"), 0o700))
+        self.assertEqual([c["engine_state_dir"] for c in j2["children"]], [str(run / "engine"), str(run / "engine-w2")])
+        self.assertEqual((j2["engine_commit"], j2["engine_prepared"]), ("", False))
         b_spec = json.loads(Path(j2["wave_specs"][0]).read_text())
         self.assertEqual(b_spec, dict(id="b", risk="normal", task_file="plan/b.md", depends_on=[], verify=[*entry.PINNED_VERIFY, "echo b"]))
         end = entry.resume(run.name, state_root=self.root, deps=self.deps)
@@ -334,3 +338,73 @@ class EntryAcceptanceTests(unittest.TestCase):
             self.assertEqual(res["reason"], "awaiting_ship")
             j2 = json.loads(jpath.read_text())
             self.assertEqual((j2["base_sha"], j2["children"][-1]["base_sha"]), (pinned, pinned))
+
+    def test_engine_commit_hooks_pre_worker_writes_and_wave_state_dirs(self):
+        sha1, sha2 = "1" * 40, "2" * 40
+        observed = []
+
+        class PinnedDeps(EntryDeps):
+            def __init__(self, root):
+                super().__init__(root)
+                self.pointer = sha1
+                self.fail_next_drive = False
+
+            def engine_commit(self, journal):
+                self.record("engine_commit", journal["wave"], self.pointer)
+                return self.pointer
+
+            def prepare_engine(self, run_dir, journal, *, phase):
+                self.record("prepare_engine", phase, journal["wave"], journal["engine_commit"], journal["engine_prepared"])
+                commit = journal["engine_commit"] or self.pointer
+                return commit, True
+
+            def split(self, *args):
+                j = json.loads((Path(args[0]).parent / "journal.json").read_text())
+                observed.append(("split_disk", j["engine_commit"], j["engine_prepared"]))
+                return super().split(*args)
+
+            def drive(self, run, specs, journal):
+                run_dir = Path(journal["state_dir"]).parent
+                j = json.loads((run_dir / "journal.json").read_text())
+                observed.append(("drive_disk", j["wave"], j["engine_commit"], j["engine_prepared"], j["state_dir"]))
+                if self.fail_next_drive:
+                    self.fail_next_drive = False
+                    raise entry.PhaseRefused("drive_boom", self.manual_command("resume", journal))
+                return super().drive(run, specs, journal)
+
+        deps = PinnedDeps(self.root)
+        deps.fail_next_drive = True
+        refused = start(self.root, deps)
+        run_dir = next((self.root / "entry").iterdir())
+        jpath = run_dir / "journal.json"
+        self.assertEqual((refused["phase"], refused["status"], refused["reason"]), ("drive", "refused", "drive_boom"))
+        j_ref = json.loads(jpath.read_text())
+        self.assertEqual((j_ref["engine_commit"], j_ref["engine_prepared"]), (sha1, True))
+        self.assertEqual(observed[0], ("split_disk", sha1, True))
+        self.assertEqual(observed[1], ("drive_disk", 1, sha1, True, str(run_dir / "engine")))
+        deps.pointer = sha2
+        res1 = entry.resume(run_dir.name, state_root=self.root, deps=deps)
+        self.assertEqual(res1["reason"], "awaiting_ship")
+        # Strip engine keys to confirm _run setdefault resumes an old journal.
+        old = json.loads(jpath.read_text())
+        old.pop("engine_commit")
+        old.pop("engine_prepared")
+        jpath.write_text(json.dumps(old))
+        # Stop right after _next_wave journal write to inspect wave 2 before wave 2 drive prepares checkout.
+        deps.checkpoint = lambda stage, *, phase, **kw: (_ for _ in ()).throw(RuntimeError("stop_w2")) if (stage == "after_write" and phase == "ship") else None
+        with self.assertRaises(RuntimeError):
+            entry.resume(run_dir.name, state_root=self.root, deps=deps)
+        deps.checkpoint = None
+        j_w2_pre = json.loads(jpath.read_text())
+        self.assertEqual((j_w2_pre["wave"], j_w2_pre["phase"], j_w2_pre["engine_commit"], j_w2_pre["engine_prepared"]),
+                         (2, "drive", sha2, False))
+        self.assertEqual((j_w2_pre["state_dir"], Path(j_w2_pre["state_dir"]).stat().st_mode & 0o777),
+                         (str(run_dir / "engine-w2"), 0o700))
+        res2 = entry.resume(run_dir.name, state_root=self.root, deps=deps)
+        self.assertEqual(res2["reason"], "awaiting_ship")
+        self.assertEqual(observed[-1], ("drive_disk", 2, sha2, True, str(run_dir / "engine-w2")))
+        prep_phases = [c[1] for c in deps.calls() if c[0] == "prepare_engine"]
+        self.assertNotIn("ship", prep_phases)
+        end = entry.resume(run_dir.name, state_root=self.root, deps=deps)
+        self.assertEqual(end["status"], "done")
+        self.assertNotIn("ship", [c[1] for c in deps.calls() if c[0] == "prepare_engine"])

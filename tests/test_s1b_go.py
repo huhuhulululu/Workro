@@ -8,7 +8,7 @@ from unittest import mock
 from tests._helpers_cli_run import any_stages, ensure_bare, git_identity_env, plane_limits, policy_docs, readings_without_valid, write_exec, write_json_docs
 from tests.test_s9_intake_split import _task
 from tests.test_workro_run import FAKE_CAPACITY_SCRIPT
-from workro import cli, entry, intake_split, ship, split_worker
+from workro import cli, engine_checkout, entry, intake_split, ship, split_worker
 
 REPO = entry.GO_REPOS[0]
 ROOT_TREE = Path(__file__).resolve().parent.parent
@@ -155,6 +155,15 @@ class GoEndToEndTests(unittest.TestCase):
             subprocess.check_output(["git", *args], cwd=eng, env=env, text=True, timeout=15)
         cls._engine_src = eng
         cls._engine_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=eng, env=env, text=True, timeout=15).strip()
+        rev_file = eng / "scripts" / "engine_rev.txt"
+        rev_file.write_text("v2\n", encoding="utf-8")
+        subprocess.check_output(["git", "add", "scripts/engine_rev.txt"], cwd=eng, env=env, text=True, timeout=15)
+        subprocess.check_output(["git", "commit", "-q", "-m", "engine-v2"], cwd=eng, env=env, text=True, timeout=15)
+        cls._engine_sha_2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=eng, env=env, text=True, timeout=15).strip()
+        rev_file.write_text("v3\n", encoding="utf-8")
+        subprocess.check_output(["git", "add", "scripts/engine_rev.txt"], cwd=eng, env=env, text=True, timeout=15)
+        subprocess.check_output(["git", "commit", "-q", "-m", "engine-v3"], cwd=eng, env=env, text=True, timeout=15)
+        cls._engine_sha_3 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=eng, env=env, text=True, timeout=15).strip()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="workro-go-")
@@ -164,6 +173,8 @@ class GoEndToEndTests(unittest.TestCase):
         for d in (self.home, self.cfg, self.state, self.bin): d.mkdir()
         self.remote, self.target, self.droot = (self.root / n for n in ("remote.git", "target", "deploy-root"))
         self.engine_src, self.engine_sha = self._engine_src, self._engine_sha
+        self.engine_sha_2, self.engine_sha_3 = self._engine_sha_2, self._engine_sha_3
+        self._drive_cmds = []
         self.git_env = git_identity_env(self.home, isolate_config=True)
         git = self._git
         ensure_bare(self.remote)
@@ -221,6 +232,7 @@ class GoEndToEndTests(unittest.TestCase):
             a = orig_ship(argv); a.timeout, a.poll_interval = min(a.timeout, 5.0), min(a.poll_interval, 0.05); return a
         def b_sub(cmd, *a, **kw):
             if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                self._drive_cmds.append((list(cmd), kw.get("cwd")))
                 cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "60"]
                 kw["timeout"] = 90
             return orig_sub(cmd, *a, **kw)
@@ -277,6 +289,11 @@ class GoEndToEndTests(unittest.TestCase):
         installed.parent.mkdir(exist_ok=True)
         write_exec(installed, '#!/bin/sh\n[ "$1" = deploy ] && echo "$2" >> "$HOME/deployed"\n')
         return installed
+
+    def _write_pointer(self, sha):
+        p = self.droot / "state" / "deploy-main" / "last-deployed"
+        p.write_text(sha + "\n", encoding="utf-8")
+        p.chmod(0o600)
 
     def test_e2e_sentence_to_deploy_by_hand_no_automerge(self):
         # Advance remote main ahead of local target checkout without moving local main/HEAD
@@ -563,29 +580,55 @@ sys.exit(cli.main())
         self.assertEqual((p_sh.returncode, d_sh["phase"], d_sh["status"], d_sh["reason"]), (20, "ship", "waiting", "awaiting_signature"), p_sh.stderr)
 
     def test_gowave_three_waves_risk_checkout_and_no_deps(self):
-        # Acceptances A, H, K: 3 waves via only next_command and signatures, risk floor + pinned verify, checkout unchanged.
+        # Acceptance I (plus existing risk, pinned verify, cleared dep, checkout): beta and gamma both edit src/pkg/alpha.py;
+        # kill between waves and resume in a new invocation -> 3 waves, 3 merges, 1 deployment.
         before_wt = (self._git(self.target, "rev-parse", "HEAD"),
                      self._git(self.target, "symbolic-ref", "HEAD"),
                      self._git(self.target, "status", "--porcelain"))
         self._set_orca({"tasks": [
             dict(_task("alpha", ["src/pkg/alpha.py"]), risk="small", verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
-            dict(_task("beta", ["src/pkg/beta.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+            dict(_task("beta", ["src/pkg/alpha.py", "src/pkg/beta.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
                  risk="small", verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"], owned_interfaces=["pkg.beta"]),
-            dict(_task("gamma", ["src/pkg/gamma.py"], depends_on=[{"id": "beta", "evidence": {"kind": "interface", "ref": "pkg.beta"}}]),
+            dict(_task("gamma", ["src/pkg/alpha.py", "src/pkg/gamma.py"], depends_on=[{"id": "beta", "evidence": {"kind": "interface", "ref": "pkg.beta"}}]),
                  risk="small", verify=["python3 scripts/leak_scan.py"], imports=["pkg.beta"]),
         ]})
         rc, doc, _, err = self._go("Ship alpha, beta, gamma.", "--repo", REPO, "--risk", "normal")
         self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
                          (20, "drive", "waiting", "awaiting_ship", ["beta", "gamma"]), err)
         run_id = doc["run"]
-        jpath = self.state / "entry" / run_id / "journal.json"
+        run_dir = self.state / "entry" / run_id
+        jpath = run_dir / "journal.json"
         deploy_cmds = []
+        kill_between_waves = """import os, sys
+from workro import cli, entry, ship
+orig_parse = ship.parse_args
+def b_ship(argv):
+    a = orig_parse(argv); a.timeout, a.poll_interval = min(a.timeout, 5.0), min(a.poll_interval, 0.05); return a
+ship.parse_args = b_ship
+orig_write = entry._write_json
+def stop_on_wave2(path, data):
+    orig_write(path, data)
+    if path.name == "journal.json" and data.get("wave") == 2 and data.get("phase") == "drive":
+        os._exit(77)
+entry._write_json = stop_on_wave2
+sys.exit(cli.main())
+"""
         for wave_idx, expected_deferred in ((1, ["gamma"]), (2, []), (3, [])):
             rc, doc, _, err = self._run_next(doc)
             self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "awaiting_signature"), err)
             journal = json.loads(jpath.read_text())
             self._sign(journal["children"][-1]["head"])
-            rc, doc, _, err = self._run_next(doc)
+            if wave_idx == 1:
+                stopped = subprocess.run([sys.executable, "-B", "-c", kill_between_waves, *shlex.split(doc["next_command"])[1:]],
+                                         timeout=60, capture_output=True, text=True)
+                self.assertEqual(stopped.returncode, 77, stopped.stderr)
+                j_between = json.loads(jpath.read_text())
+                self.assertEqual((j_between["wave"], j_between["phase"], j_between["state_dir"]),
+                                 (2, "drive", str(run_dir / "engine-w2")))
+                self.assertEqual(Path(j_between["state_dir"]).stat().st_mode & 0o777, 0o700)
+                rc, doc, _, err = self._go("--resume", run_id)
+            else:
+                rc, doc, _, err = self._run_next(doc)
             if wave_idx < 3:
                 self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
                                  (20, "drive", "waiting", "awaiting_ship", expected_deferred), err)
@@ -598,6 +641,10 @@ sys.exit(cli.main())
         journal = json.loads(jpath.read_text())
         self.assertEqual((len(gh_st["prs"]), gh_st["merges"], len(deploy_cmds)), (3, 3, 1))
         by_task = {c["task"]: c for c in journal["children"]}
+        self.assertEqual([by_task[n]["engine_state_dir"] for n in ("alpha", "beta", "gamma")],
+                         [str(run_dir / "engine"), str(run_dir / "engine-w2"), str(run_dir / "engine-w3")])
+        for name in ("engine", "engine-w2", "engine-w3"):
+            self.assertEqual((run_dir / name).stat().st_mode & 0o777, 0o700)
         m_alpha = journal["merges"][str(by_task["alpha"]["pr"])]
         m_beta = journal["merges"][str(by_task["beta"]["pr"])]
         m_gamma = journal["merges"][str(by_task["gamma"]["pr"])]
@@ -774,6 +821,290 @@ sys.exit(cli.main())
         gh_st = self._gh_state()
         self.assertEqual((len(gh_st["prs"]), gh_st["merges"]), (2, 2))
         self.assertEqual([c["child_run"] for c in json.loads(jpath.read_text())["children"]], [f"{run_id}-1", f"{run_id}-w2-1"])
+
+    def _pin_from_cmd(self, cmd):
+        return cmd[cmd.index("--engine-pin") + 1] if "--engine-pin" in cmd else None
+
+    def test_engine_pin_pointer_move_waves_ship_and_same_wave_overlap(self):
+        # Acceptances A, D, H, J.
+        # J: two tasks of the same wave owning one file are refused; no worker for that pair starts.
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
+            dict(_task("beta", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"]),
+        ]})
+        rc_j, d_j, _, _ = self._go("Overlap in wave 1.", "--repo", REPO)
+        self.assertEqual((rc_j, d_j["phase"], d_j["status"]), (1, "split", "refused"))
+        self.assertEqual(len(self._drive_cmds), 0)
+        self.assertEqual(len(self._orca_starts()), 1)  # only the split worker; zero drive workers
+
+        # A + D + H: move pointer after split and before drive (A); ship does not prepare checkout (H);
+        # wave 2 records and uses new commit while wave 1 keeps old commit (D).
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
+            dict(_task("beta", ["src/pkg/beta.py"], depends_on=[{"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"]),
+        ]})
+        orig_write = entry._write_json
+        moved_after_split = [False]
+
+        def move_after_split(path, data):
+            orig_write(path, data)
+            if not moved_after_split[0] and path.name == "journal.json" and data.get("phase") == "drive" and data.get("wave") == 1:
+                moved_after_split[0] = True
+                self._write_pointer(self.engine_sha_2)
+
+        with mock.patch.object(entry, "_write_json", side_effect=move_after_split):
+            rc, doc, _, err = self._go("Pin across waves.", "--repo", REPO)
+        self.assertTrue(moved_after_split[0])
+        self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"], doc["deferred"]),
+                         (20, "drive", "waiting", "awaiting_ship", ["beta"]), err)
+        run_id = doc["run"]
+        run_dir = self.state / "entry" / run_id
+        jpath = run_dir / "journal.json"
+        j1 = json.loads(jpath.read_text())
+        self.assertEqual((j1["engine_commit"], j1["engine_prepared"]), (self.engine_sha, True))
+        cmd1, cwd1 = self._drive_cmds[-1]
+        self.assertEqual((self._pin_from_cmd(cmd1), cwd1), (self.engine_sha, str(self.droot / "checkouts" / self.engine_sha)))
+        w1_eng = json.loads((run_dir / "engine" / "runs" / f"{run_id}-1" / "engine.json").read_text())
+        self.assertEqual(w1_eng["commit"], self.engine_sha)
+
+        # H: ship phase must not prepare an engine checkout.
+        with mock.patch.object(engine_checkout, "prepare_engine_checkout", wraps=engine_checkout.prepare_engine_checkout) as spy:
+            rc_sig, d_sig, _, err_sig = self._go("--resume", run_id)
+            self.assertEqual((rc_sig, d_sig["phase"], d_sig["reason"]), (20, "ship", "awaiting_signature"), err_sig)
+            self.assertEqual(spy.call_count, 0)
+
+        # D: sign wave 1 -> merges alpha -> wave 2 records and uses engine_sha_2; wave 1 keeps engine_sha.
+        self._sign(j1["children"][0]["head"])
+        rc2, d2, _, err2 = self._go("--resume", run_id)
+        self.assertEqual((rc2, d2["phase"], d2["status"], d2["reason"], d2["deferred"]),
+                         (20, "drive", "waiting", "awaiting_ship", []), err2)
+        j2 = json.loads(jpath.read_text())
+        self.assertEqual((j2["wave"], j2["engine_commit"], j2["engine_prepared"]), (2, self.engine_sha_2, True))
+        cmd2, cwd2 = self._drive_cmds[-1]
+        self.assertEqual((self._pin_from_cmd(cmd2), cwd2), (self.engine_sha_2, str(self.droot / "checkouts" / self.engine_sha_2)))
+        w2_eng = json.loads((run_dir / "engine-w2" / "runs" / f"{run_id}-w2-1" / "engine.json").read_text())
+        self.assertEqual((w1_eng["commit"], w2_eng["commit"]), (self.engine_sha, self.engine_sha_2))
+
+        # H: ship wave 2 with no deployment does not prepare checkout and finishes at deploy_by_hand.
+        self._sign(j2["children"][1]["head"])
+        with mock.patch.object(engine_checkout, "prepare_engine_checkout", wraps=engine_checkout.prepare_engine_checkout) as spy:
+            rc_end, d_end, _, err_end = self._go("--resume", run_id)
+            self.assertEqual((rc_end, d_end["phase"], d_end["status"], d_end["reason"]),
+                             (20, "ship", "waiting", "deploy_by_hand"), err_end)
+            self.assertEqual(spy.call_count, 0)
+
+    def test_engine_pin_kill_resume_refusals_and_old_journals(self):
+        # Acceptances B, C, E, F.
+        class _Kill(BaseException):
+            pass
+
+        orig_sub = cli.subprocess.run
+
+        def kill_mid_drive_once(target_run, *, before_kill=None):
+            killed = [False]
+
+            def wrapped(cmd, *a, **kw):
+                if not killed[0] and isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+                    self._drive_cmds.append((list(cmd), kw.get("cwd")))
+                    killed[0] = True
+                    if before_kill is not None:
+                        before_kill()
+                    with subprocess.Popen([*cmd, "--poll-interval", "0.05", "--timeout", "60"],
+                                          cwd=kw.get("cwd"), env=kw.get("env"),
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                        sd = Path(cmd[cmd.index("--state-dir") + 1])
+                        ledger_p = sd / "ledger.jsonl"
+                        for _ in range(200):
+                            if ledger_p.exists() and f"{target_run()}-1-impl" in ledger_p.read_text(encoding="utf-8"):
+                                break
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(0.05)
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    raise _Kill()
+                return orig_sub(cmd, *a, **kw)
+
+            return killed, wrapped
+
+        # B: kill during drive, pointer moves after kill, resume uses sha1, continues same child, 1 PR.
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        known_runs = set()
+        next_run = lambda: next(p.name for p in (self.state / "entry").iterdir() if p.name not in known_runs)
+        killed_b, kill_b = kill_mid_drive_once(next_run)
+        with mock.patch.object(cli.subprocess, "run", side_effect=kill_b), self.assertRaises(_Kill):
+            self._go("Kill during drive (B).", "--repo", REPO)
+        self.assertTrue(killed_b[0])
+        run_b = next_run()
+        known_runs.add(run_b)
+        self._write_pointer(self.engine_sha_2)
+        rc_b, d_b, _, err_b = self._go("--resume", run_b)
+        self.assertEqual((rc_b, d_b["phase"], d_b["status"], d_b["reason"]), (20, "drive", "waiting", "awaiting_ship"), err_b)
+        self.assertEqual((len(self._gh_state()["prs"]), self._pin_from_cmd(self._drive_cmds[-1][0])), (1, self.engine_sha))
+
+        # C: pointer moves twice — once before kill (sha2) and once after kill (sha3); resume uses sha1, same child, 1 new PR.
+        self._write_pointer(self.engine_sha)
+        self._set_orca({"tasks": [dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        killed, kill_fn = kill_mid_drive_once(next_run, before_kill=lambda: self._write_pointer(self.engine_sha_2))
+        with mock.patch.object(cli.subprocess, "run", side_effect=kill_fn), self.assertRaises(_Kill):
+            self._go("Kill during drive (C).", "--repo", REPO)
+        self.assertTrue(killed[0])
+        run_id = next_run()
+        known_runs.add(run_id)
+        jpath = self.state / "entry" / run_id / "journal.json"
+        self.assertEqual((json.loads(jpath.read_text())["engine_commit"], json.loads(jpath.read_text())["engine_prepared"]),
+                         (self.engine_sha, True))
+        self._write_pointer(self.engine_sha_3)
+
+        # E: before resuming, verify missing, dirty, attached, and wrong-commit checkouts all refuse without starting workers.
+        co = self.droot / "checkouts" / self.engine_sha
+        backup = self.root / "co-backup"
+        shutil.move(str(co), str(backup))
+        starts_before_e = len(self._orca_starts())
+        rc_m, d_m, _, err_m = self._go("--resume", run_id)
+        self.assertEqual((rc_m, d_m["phase"], d_m["status"], d_m["reason"]),
+                         (1, "drive", "refused", "engine_pinned_checkout_missing"))
+        self.assertIn(self.engine_sha, err_m)
+        self.assertFalse(co.exists())
+        self.assertEqual(len(self._orca_starts()), starts_before_e)
+
+        shutil.move(str(backup), str(co))
+        stray = co / "dirty.tmp"
+        stray.write_text("dirty\n", encoding="utf-8")
+        rc_d, d_d, _, _ = self._go("--resume", run_id)
+        self.assertEqual((rc_d, d_d["phase"], d_d["reason"]), (1, "drive", "engine_checkout_dirty"))
+        self.assertTrue(stray.is_file())
+        self.assertEqual(len(self._orca_starts()), starts_before_e)
+        stray.unlink()
+
+        self._git(co, "checkout", "-q", "-b", "branch-drift")
+        rc_a, d_a, _, _ = self._go("--resume", run_id)
+        self.assertEqual((rc_a, d_a["phase"], d_a["reason"]), (1, "drive", "engine_checkout_not_detached"))
+        self.assertEqual(self._git(co, "symbolic-ref", "--short", "HEAD"), "branch-drift")
+        self.assertEqual(len(self._orca_starts()), starts_before_e)
+
+        self._git(co, "checkout", "-q", "--detach", self.engine_sha_2)
+        rc_h, d_h, _, _ = self._go("--resume", run_id)
+        self.assertEqual((rc_h, d_h["phase"], d_h["reason"]), (1, "drive", "engine_checkout_head_moved"))
+        self.assertEqual(self._git(co, "rev-parse", "HEAD"), self.engine_sha_2)
+        self.assertEqual(len(self._orca_starts()), starts_before_e)
+
+        # Restore checkout at sha1 and resume -> continues the same child on sha1, 1 PR for this run (completes C, E).
+        self._git(co, "checkout", "-q", "--detach", self.engine_sha)
+        self._git(co, "branch", "-D", "branch-drift")
+        rc_res, d_res, _, err_res = self._go("--resume", run_id)
+        self.assertEqual((rc_res, d_res["phase"], d_res["status"], d_res["reason"]),
+                         (20, "drive", "waiting", "awaiting_ship"), err_res)
+        self.assertEqual((len(self._gh_state()["prs"]), len(json.loads(jpath.read_text())["children"])), (2, 1))
+        self.assertEqual(self._pin_from_cmd(self._drive_cmds[-1][0]), self.engine_sha)
+
+        # F1: old-form journal sitting in drive with runs/<batch-id>/engine.json and moved pointer.
+        self._write_pointer(self.engine_sha)
+        self._set_orca({"tasks": [dict(_task("gamma", ["src/pkg/gamma.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=_Kill), self.assertRaises(_Kill):
+            self._go("Old journal with engine.json.", "--repo", REPO)
+        run_f1 = next_run()
+        known_runs.add(run_f1)
+        j_f1_path = self.state / "entry" / run_f1 / "journal.json"
+        j_f1 = json.loads(j_f1_path.read_text())
+        j_f1.pop("engine_commit", None)
+        j_f1.pop("engine_prepared", None)
+        j_f1_path.write_text(json.dumps(j_f1), encoding="utf-8")
+        batch_eng = Path(j_f1["state_dir"]) / "runs" / run_f1 / "engine.json"
+        batch_eng.parent.mkdir(parents=True, exist_ok=True)
+        batch_eng.write_text(json.dumps({"commit": self.engine_sha, "root": str(co), "source": "last_deployed"}), encoding="utf-8")
+        self._write_pointer(self.engine_sha_2)
+        shutil.move(str(co), str(backup))
+        rc_fm, d_fm, _, err_fm = self._go("--resume", run_f1)
+        self.assertEqual((rc_fm, d_fm["phase"], d_fm["reason"]), (1, "drive", "engine_pinned_checkout_missing"))
+        self.assertIn(self.engine_sha, err_fm)
+        self.assertFalse(co.exists())
+        shutil.move(str(backup), str(co))
+        rc_f1, d_f1, _, err_f1 = self._go("--resume", run_f1)
+        self.assertEqual((rc_f1, d_f1["phase"], d_f1["status"], d_f1["reason"]),
+                         (20, "drive", "waiting", "awaiting_ship"), err_f1)
+        self.assertEqual(self._pin_from_cmd(self._drive_cmds[-1][0]), self.engine_sha)
+        j_f1_after = json.loads(j_f1_path.read_text())
+        self.assertEqual((j_f1_after["engine_commit"], j_f1_after["engine_prepared"]), (self.engine_sha, True))
+
+        # F2: old-form journal sitting in drive WITHOUT engine.json takes pointer (sha2), creates checkout, and records it.
+        self._write_pointer(self.engine_sha)
+        self._set_orca({"tasks": [dict(_task("delta", ["src/pkg/delta.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=_Kill), self.assertRaises(_Kill):
+            self._go("Old journal without engine.json.", "--repo", REPO)
+        run_f2 = next_run()
+        known_runs.add(run_f2)
+        j_f2_path = self.state / "entry" / run_f2 / "journal.json"
+        j_f2 = json.loads(j_f2_path.read_text())
+        j_f2.pop("engine_commit", None)
+        j_f2.pop("engine_prepared", None)
+        j_f2_path.write_text(json.dumps(j_f2), encoding="utf-8")
+        self._write_pointer(self.engine_sha_2)
+        co2 = self.droot / "checkouts" / self.engine_sha_2
+        self.assertFalse(co2.exists())
+        rc_f2, d_f2, _, err_f2 = self._go("--resume", run_f2)
+        self.assertEqual((rc_f2, d_f2["phase"], d_f2["status"], d_f2["reason"]),
+                         (20, "drive", "waiting", "awaiting_ship"), err_f2)
+        self.assertTrue(co2.is_dir())
+        self.assertEqual((self._pin_from_cmd(self._drive_cmds[-1][0]), self._drive_cmds[-1][1]),
+                         (self.engine_sha_2, str(co2)))
+        j_f2_after = json.loads(j_f2_path.read_text())
+        self.assertEqual((j_f2_after["engine_commit"], j_f2_after["engine_prepared"]), (self.engine_sha_2, True))
+
+    def test_engine_pin_two_concurrent_go_runs(self):
+        # Acceptance G: two go runs on two engine commits work at the same time from their own checkouts and --engine-pin.
+        class _Stop(BaseException):
+            pass
+
+        self._write_pointer(self.engine_sha)
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=_Stop), self.assertRaises(_Stop):
+            self._go("Run 1 on sha1.", "--repo", REPO)
+        run1, = (p.name for p in (self.state / "entry").iterdir())
+
+        self._write_pointer(self.engine_sha_2)
+        self._set_orca({"tasks": [dict(_task("beta", ["src/pkg/beta.py"]), verify=["python3 scripts/leak_scan.py"])]})
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=_Stop), self.assertRaises(_Stop):
+            self._go("Run 2 on sha2.", "--repo", REPO)
+        run2, = (p.name for p in (self.state / "entry").iterdir() if p.name != run1)
+
+        log_path = self.root / "concurrent-drives.jsonl"
+        runner_script = f"""import fcntl, json, sys
+from pathlib import Path
+from workro import cli
+orig = cli.subprocess.run
+log = Path({str(log_path)!r})
+def rec(cmd, *a, **kw):
+    if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
+        with log.open("a", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.write(json.dumps({{"cmd": cmd, "cwd": kw.get("cwd")}}) + "\\n")
+        cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "60"]
+        kw["timeout"] = 90
+    return orig(cmd, *a, **kw)
+cli.subprocess.run = rec
+sys.exit(cli.main())
+"""
+        p1 = subprocess.Popen([sys.executable, "-B", "-c", runner_script, "go", "--resume", run1],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen([sys.executable, "-B", "-c", runner_script, "go", "--resume", run2],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, err1 = p1.communicate(timeout=120)
+        out2, err2 = p2.communicate(timeout=120)
+        d1 = json.loads(out1.splitlines()[-1])
+        d2 = json.loads(out2.splitlines()[-1])
+        self.assertEqual((p1.returncode, d1["phase"], d1["reason"]), (20, "drive", "awaiting_ship"), err1)
+        self.assertEqual((p2.returncode, d2["phase"], d2["reason"]), (20, "drive", "awaiting_ship"), err2)
+        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        by_run = {r["cmd"][r["cmd"].index("--run-id") + 1]: r for r in rows}
+        self.assertEqual((self._pin_from_cmd(by_run[run1]["cmd"]), by_run[run1]["cwd"]),
+                         (self.engine_sha, str(self.droot / "checkouts" / self.engine_sha)))
+        self.assertEqual((self._pin_from_cmd(by_run[run2]["cmd"]), by_run[run2]["cwd"]),
+                         (self.engine_sha_2, str(self.droot / "checkouts" / self.engine_sha_2)))
+        e1 = json.loads((self.state / "entry" / run1 / "engine" / "runs" / f"{run1}-1" / "engine.json").read_text())
+        e2 = json.loads((self.state / "entry" / run2 / "engine" / "runs" / f"{run2}-1" / "engine.json").read_text())
+        self.assertEqual((e1["commit"], e2["commit"]), (self.engine_sha, self.engine_sha_2))
 
 
 if __name__ == "__main__":

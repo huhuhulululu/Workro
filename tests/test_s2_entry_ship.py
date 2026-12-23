@@ -180,3 +180,34 @@ class EntryShipTests(unittest.TestCase):
             self.assertEqual(refused["next_command"], "workro resume --run r1")
             self.assertEqual(refused["updates"]["merges"], {"7": MERGE})
         self.deps.deploy.assert_not_called()
+
+    def test_wave_child_engine_state_dir_and_old_journal_fallback(self):
+        # Acceptance K: ship reads wave-2 child verdicts from its engine_state_dir; child without it falls back to journal state_dir.
+        engine_w2 = self.run_dir / "engine-w2"
+        engine_w2.mkdir(mode=0o700)
+        ledger_w2 = Ledger(str(engine_w2))
+        v1 = self.review("c1-rev")
+        v2 = "c2-rev-1.json"
+        (engine_w2 / v2).write_text("{}", encoding="utf-8")
+        row2 = dict(node="c2-rev", node_type="review", repo=REPO, attempt=1, fence=1)
+        ledger_w2.append_many([dict(row2, type="submit", status="submitted"),
+                               dict(row2, type="receipt", status="completed", exit_code=0, report_path=v2),
+                               dict(row2, type="accept", status="accepted", commit=BASE, sha=HEAD)])
+        child2 = dict(self.child, child_run="c2", task="b", pr=8, engine_state_dir=str(engine_w2))
+        self.journal["children"] = [self.child, child2]
+        self.deps.pull.side_effect = [pull(), pull(MERGE), pull(), pull(LAST)]
+        result = self.phase("done", "ok")
+        self.assertEqual(result["updates"]["merges"], {"7": MERGE, "8": LAST})
+        self.assertEqual(self.deps.ship.call_args_list, [
+            call(["--repo", REPO, "--pr", "7", "--head", HEAD, "--base-sha", BASE, "--risk", "normal",
+                  "--engine-state-dir", str(self.engine), "--allowed-file", "src/a", "--allowed-file", "src/b", "--verdict", v1]),
+            call(["--repo", REPO, "--pr", "8", "--head", HEAD, "--base-sha", BASE, "--risk", "normal",
+                  "--engine-state-dir", str(engine_w2), "--allowed-file", "src/a", "--allowed-file", "src/b", "--verdict", v2]),
+        ])
+        # Negative check: child2 pointing to an empty directory does not pick up verdicts from self.engine.
+        empty_w3 = self.run_dir / "engine-w3"
+        empty_w3.mkdir(mode=0o700)
+        self.journal["children"] = [dict(self.child, engine_state_dir=str(empty_w3))]
+        self.deps.pull.side_effect = None
+        self.deps.pull.return_value = pull()
+        self.phase("refused", "missing_verdict_file")
