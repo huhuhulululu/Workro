@@ -214,8 +214,11 @@ def _is_local_lane_submit(submit):
     # Imported here because these modules import scheduler, which exports this module.
     from workro import dispatch, exec_local_report, exec_local_validate
 
+    # A remote placement can reuse a built-in local lane name. Its submit
+    # records the actual lane separately even when placement_of returns local.
     placement = submit.get("placement")
-    return (dispatch.placement_of({}, submit) == "local"
+    return ("lane" not in submit
+            and dispatch.placement_of({}, submit) == "local"
             and placement not in exec_local_report._KNOWN_REMOTE_PLACEMENTS
             and placement not in exec_local_validate._VM_PLACEMENTS)
 

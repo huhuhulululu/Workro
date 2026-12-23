@@ -404,6 +404,19 @@ class LocalLaneWriterStopTests(unittest.TestCase):
         self.assertIs(self._unconfirmed(submit, self._receipt(), self._release()), True)
         self.assertIs(self._unconfirmed(submit, self._receipt(), self._release(), self.ATTEMPT_FAILED), False)
 
+    def test_remote_placement_named_like_a_local_lane_keeps_remote_proof(self):
+        submit = self._submit("local_audit", lane="codex-vm")
+        release = self._release(status="stopped_and_released")
+        self.assertEqual(dispatch.placement_of({}, submit), "local")
+        self.assertNotIn(submit["placement"], self._remote_names())
+        for state in ("failed", "writer_unconfirmed"):
+            with self.subTest(state=state):
+                receipt = self._receipt(state=state)
+                self.assertTrue(self._unconfirmed(submit, receipt, release))
+                self.assertIs(self._unconfirmed(submit, receipt, release, self.ATTEMPT_FAILED),
+                              state == "writer_unconfirmed")
+        self.assertFalse(self._unconfirmed(self._submit("local_audit"), self._receipt(), release))
+
     def test_writer_unconfirmed_clears_only_on_local_lane(self):
         receipt = self._receipt(state="writer_unconfirmed")
         for placement in ("agy-local", "local", "local_orca_worker", None):
