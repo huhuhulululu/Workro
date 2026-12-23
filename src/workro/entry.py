@@ -8,7 +8,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from . import entry_bot_repo, entry_wait
+from . import entry_bot_repo, entry_wait, notify
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -262,6 +262,48 @@ def _check_drive_policy(journal, deps):
         raise PhaseRefused(refusal, deps.manual_command("resume", journal))
 
 
+class _HeldNotify:
+    """Pass deps to the ship phase, but keep its message until the outcome of the wave is known."""
+
+    def __init__(self, deps):
+        self._deps, self.message = deps, None
+
+    def __getattr__(self, name):
+        return getattr(self._deps, name)
+
+    def notify(self, run_dir, fields, origin, message_type):
+        self.message = (run_dir, fields, origin, message_type)
+
+
+def _send(deps, run_dir, fields, origin, message_type="handoff"):
+    """Send one report to the origin. No failure here may change the outcome of the run."""
+    try:
+        send = getattr(deps, "notify", None)
+        if not callable(send):
+            return
+        # The report requires a reason, so keep the printable part of one that it would refuse.
+        reason = notify._CTRL_RE.sub(" ", str(fields["reason"] or "")).encode("utf-8", "replace").decode("utf-8")
+        fields = dict(fields, reason=reason.strip() or "unspecified")
+        for key in ("resume_command", "next_step"):
+            try:
+                if fields.get(key) is not None:
+                    notify._check_str(fields[key], key).encode("utf-8")
+            except ValueError:
+                del fields[key]
+        send(run_dir, fields, origin, message_type)
+    except Exception:
+        pass
+
+
+def _tell(run_dir, journal, result, deps):
+    # After a handoff the run goes on in another session, so that is not an end.
+    if (result["phase"], result["status"]) != ("handoff", "waiting"):
+        state = "succeeded" if result["status"] == "done" else result["status"]
+        _send(deps, run_dir, dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
+                                  resume_command=result["next_command"] or None), journal.get("origin"))
+    return result
+
+
 def _run(run_dir, journal, deps, publish_start=None):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
@@ -281,6 +323,7 @@ def _run(run_dir, journal, deps, publish_start=None):
     while True:
         name = journal["phase"]
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
+        phase_deps = _HeldNotify(deps) if name == "ship" else deps
         try:
             try:
                 if name == "drive":
@@ -298,7 +341,7 @@ def _run(run_dir, journal, deps, publish_start=None):
                     result = dict(phase=name, status="waiting", reason="phase_not_installed",
                                   next_command=deps.manual_command(name, work_journal), updates={})
                 else:
-                    result = phase(run_dir, work_journal, deps=deps)
+                    result = phase(run_dir, work_journal, deps=phase_deps)
         except PhaseRefused as exc:
             result = dict(phase=name, status="refused", reason=exc.reason, next_command=exc.next_command, updates={})
         except Exception as exc:
@@ -308,7 +351,8 @@ def _run(run_dir, journal, deps, publish_start=None):
         if not (isinstance(result, dict) and result.keys() == RESULT_KEYS and result["phase"] == name
                 and result["status"] in ("done", "waiting", "refused") and isinstance(result["updates"], dict)
                 and result["updates"].keys() <= journal.keys()):
-            return _refused(name, "invalid_phase_result")
+            return _tell(run_dir, journal, _refused(name, "invalid_phase_result"), deps)
+        phase_result = result
         journal.update(result["updates"])
         journal.update((key, result[key]) for key in ("status", "reason", "next_command"))
         advance = result["status"] == "done" and name != "ship"
@@ -329,17 +373,23 @@ def _run(run_dir, journal, deps, publish_start=None):
             if name == "drive":
                 # Ship uses a done journal to replay the final receipt on resume.
                 journal["status"] = "running"
+        # A refused next wave replaces the ship result. Sending both would repeat both on every resume.
+        told = name == "ship" and phase_deps.message is not None and result is phase_result
+        if told:
+            # Before the journal write: a resume of a finished run only replays the receipt.
+            _send(deps, *phase_deps.message)
         try:
             if name == "ship" and result["status"] == "done" and not advance:
                 # The journal commits completion. Ignore any receipt until that write succeeds.
                 _write_json(receipt, result)
             _write_json(path, journal)
         except OSError:
-            return dict(_refused(name, "entry_state_unavailable"), next_command=deps.manual_command("resume", journal))
+            return _tell(run_dir, journal, dict(_refused(name, "entry_state_unavailable"),
+                                                next_command=deps.manual_command("resume", journal)), deps)
         if checkpoint:
             checkpoint("after_write", phase=name, journal=dict(journal))
         if not advance:
-            return result
+            return result if told else _tell(run_dir, journal, result, deps)
 
 
 def start(requirement, repo, *, risk, state_root, deps) -> dict:
