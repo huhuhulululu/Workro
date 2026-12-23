@@ -83,9 +83,11 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
         snapshot, out = self.fixture.fresh_snapshot(), io.StringIO()
         if verb == "dispatch":
             snapshot["local"]["external_procs"] = self.procs
-        with (patch.object(readings, "snapshot", return_value=snapshot), patch.dict(os.environ, env),
-              patch.object(exec_local, "default_runner", side_effect=self._orca),
-              redirect_stdout(out), redirect_stderr(io.StringIO())):
+        with ExitStack() as call_stack:
+            for ctx in (patch.object(readings, "snapshot", return_value=snapshot), patch.dict(os.environ, env),
+                        patch.object(exec_local, "default_runner", side_effect=self._orca),
+                        redirect_stdout(out), redirect_stderr(io.StringIO())):
+                call_stack.enter_context(ctx)
             code = cli.main(cmd[1:], runner=self._orca)
         if self.kill_after == verb:
             self.kill_after = None
@@ -231,46 +233,86 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
 
     # C
     def test_wait_for_a_seat_or_for_capacity_is_not_counted(self):
-        for wait in ("seat", "pool"):
+        for wait in ("seat", "pool", "dispatch_seat"):
             with self.subTest(wait=wait):
                 self.setUp()
-                start, seat = self.now, None
+                start, seat, held_after_route = self.now, None, []
                 if wait == "seat":
                     self.limits(max_inflight_dispatches={"value": 1})
                     seat = slots.take("other-run", placement="local", lane="other", config_dir=self.fixture.config_dir)
                     self.addCleanup(seat.close)
                     freed = seat.close
-                else:
+                elif wait == "pool":
                     self.limits(host_pool_caps={"value": {"local": {"local": 0}}})
                     freed = lambda: self.limits(host_pool_caps={"value": {"local": {"local": 1}}})
+                else:
+                    self.limits(max_inflight_dispatches={"value": 1})
+                    freed = lambda: held_after_route and held_after_route.pop().close()
 
-                def free_during_wait(_seconds):
-                    self.advance(20 * MINUTE)
-                    freed()
+                released, sleeps = False, 0
 
-                self.cost = {"route": 20, "dispatch": 20}
+                def pause(seconds):
+                    nonlocal released, sleeps
+                    self.assertGreaterEqual(seconds, 0)
+                    self.assertLessEqual(seconds, 0.25)
+                    sleeps += 1
+                    self.advance(seconds)
+                    if not released and self.now >= start + 20 * MINUTE:
+                        released = True
+                        freed()
+
+                orig_sh = self._sh
+
+                def sh_with_seat_race(cmd, env, **kwargs):
+                    result = orig_sh(cmd, env, **kwargs)
+                    if wait == "dispatch_seat" and cmd[3] == "route" and result.returncode == 0 and not released and not held_after_route:
+                        blocker = slots.take("other-run", placement="local", lane="other", config_dir=self.fixture.config_dir)
+                        self.addCleanup(blocker.close)
+                        held_after_route.append(blocker)
+                    return result
+
+                self.cost = {"route": 10, "dispatch": 10}
                 self.state(started=self.now, seen=self.now)
-                self.assertEqual(self.drive(feedback=" Fix it.", pause=free_during_wait), "local", self.stderr)
-                self.assertGreater(self.now, start + 20 * MINUTE)
+                with patch.object(self, "_sh", sh_with_seat_race if wait == "dispatch_seat" else orig_sh):
+                    self.assertEqual(self.drive(feedback=" Fix it.", pause=pause), "local", self.stderr)
+                self.assertGreaterEqual(self.now, start + 20 * MINUTE)
+                self.assertGreater(sleeps, 50)
+                if wait == "seat":
+                    self.assertGreater(self.calls.count("route"), 100)
+                elif wait == "pool":
+                    self.assertGreater(self.calls.count("route"), 50)
+                    self.assertGreater(self.calls.count("dispatch"), 50)
                 self.assert_one_dispatch()
                 state = self.saved()
-                self.assertEqual(state["spent"], sum(self.cost.get(verb, 0) for verb in self.calls))
+                expected_spent = 10 if wait == "dispatch_seat" else 20
+                self.assertEqual(state["spent"], expected_spent)
                 accept.start_review(self.state_path, state, "c" * 40, submit=self.rows("submit")[0],
                                     events=self.history.read_events())
                 self.assertTrue(self.saved()["reviewing"])
 
     def test_wait_stays_bounded_and_a_resume_goes_on(self):
         self.limits(max_inflight_dispatches={"value": 1})
-        self.cost = {"route": 0.25}
-        start = self.now
+        self.cost = {"route": 10}
+        start, sleeps = self.now, 0
+
+        def pause(seconds):
+            nonlocal sleeps
+            self.assertGreaterEqual(seconds, 0)
+            self.assertLessEqual(seconds, 0.25)
+            sleeps += 1
+            self.advance(seconds)
+
         self.state(started=self.now, seen=self.now)
         with slots.take("other-run", placement="local", lane="other", config_dir=self.fixture.config_dir):
-            self.assertIsNone(self.drive(feedback=" Fix it.", timeout=2))
-        self.assertEqual(self.now - start, 2)
-        spent = self.calls.count("route") * self.cost["route"]
+            self.assertIsNone(self.drive(feedback=" Fix it.", pause=pause))
+        self.assertGreaterEqual(self.now - start, 1800)
+        self.assertLess(self.now - start, 1815)
+        self.assertGreater(sleeps, 150)
+        self.assertNotIn("started", self.saved())
+        self.assertEqual(self.saved()["spent"], self.cost["route"])
         self.advance(60 * MINUTE)
         self.assertEqual(self.drive(feedback=" Fix it."), "local", self.stderr)
-        self.assertEqual(self.left_at_start, BUDGET - spent)
+        self.assertEqual(self.left_at_start, BUDGET - self.cost["route"])
 
     # D
     def test_stopped_time_is_not_counted(self):
@@ -318,22 +360,53 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
         self.assertAlmostEqual(self.saved()["spent"], 100, delta=accept_policy.REVIEW_CLOCK_STEP_S)
 
     # E
-    def test_repeated_capacity_refusals_charge_route_and_dispatch_time(self):
-        self.limits(host_pool_caps={"value": {"local": {"local": 0}}})
+    def test_coordination_around_a_capacity_wait_still_expires(self):
+        # 5 minutes of coordination before a 20-minute seat wait plus 8 minutes after it still trip the 12-minute budget.
+        self.limits(max_inflight_dispatches={"value": 1})
+        seat = slots.take("other-run", placement="local", lane="other", config_dir=self.fixture.config_dir)
+        self.addCleanup(seat.close)
+        start, released = self.now, False
         self.state(started=self.now, seen=self.now)
-        self.cost = {"route": 20}
-        charges = []
+        self.cost = {"route": 5 * MINUTE, "dispatch": 8 * MINUTE}
 
         def pause(seconds):
-            charges.append(self.saved()["spent"])
+            nonlocal released
+            self.assertLessEqual(seconds, 0.25)
+            self.cost["route"] = 10
             self.advance(seconds)
-            # The next two route/dispatch retries take 360 and 340 seconds.
-            self.cost["dispatch"] = 340 if len(charges) == 1 else 320
+            if not released and self.now >= start + 25 * MINUTE:
+                released = True
+                seat.close()
 
         with self.assertRaisesRegex(accept.ReviewNeedsHuman, "coordination budget"):
             self.drive(feedback=" Fix it.", pause=pause)
-        self.assertEqual(charges, [20, 380])
-        self.assertEqual(self.calls.count("dispatch"), 3)
+        self.assertGreaterEqual(self.now, start + 25 * MINUTE)
+
+        # A pre-submit failure after a pool wait resumes the clock so further routing counts toward the 12-minute budget.
+        self.setUp()
+        lanes_path = self.fixture.config_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text())
+        lanes_doc["lanes"].append(dict(lanes_doc["lanes"][0], id="local_alternate", priority=2))
+        lanes_path.write_text(json.dumps(lanes_doc))
+        self.limits(host_pool_caps={"value": {"local": {"local": 0}}})
+        start, released = self.now, False
+        self.state(started=self.now, seen=self.now)
+        self.cost = {"route": 5 * MINUTE, "dispatch": 10}
+
+        def release_pool(seconds):
+            nonlocal released
+            self.assertLessEqual(seconds, 0.25)
+            self.cost["route"] = 10
+            self.advance(seconds)
+            if not released and self.now >= start + 25 * MINUTE:
+                released = True
+                self.probe_failures = 1
+                self.cost["route"] = 8 * MINUTE
+                self.limits(host_pool_caps={"value": {"local": {"local": 1}}})
+
+        with self.assertRaisesRegex(accept.ReviewNeedsHuman, "coordination budget"):
+            self.drive(feedback=" Fix it.", pause=release_pool)
+        self.assertGreaterEqual(self.now, start + 25 * MINUTE)
         self.assertEqual(self.launches, 0)
 
     def test_twelve_minutes_of_coordination_need_a_human(self):

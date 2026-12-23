@@ -4,7 +4,6 @@ from __future__ import annotations
 import atexit
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from functools import partial
 import json
 import subprocess
 import sys
@@ -397,18 +396,19 @@ def reopen_refused_claim(history, node, events):
 
 
 class _CapacityWait:
-    """The lock that run_json gives up while it waits for capacity. The review clock stands still in that time."""
+    """The lock that run_json gives up while it waits for capacity. The review clock stands still until capacity clears."""
 
-    def __init__(self, lock, hold, resume):
-        self._lock, self._hold, self._resume = lock, hold, resume
+    def __init__(self, lock, hold):
+        self._lock, self._hold = lock, hold
+        self.held = False
 
     def release(self):
-        self._hold()
+        if self._hold():
+            self.held = True
         if self._lock is not None: self._lock.release()
 
     def acquire(self):
         if self._lock is not None: self._lock.acquire()
-        self._resume()
 
 
 def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
@@ -421,6 +421,12 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
 
     holds = _DriverSlots(history, cfg_dir)
     parse_json = accept.parse_driver_response
+
+    def hold_clock():
+        if accept.hold_review_clock(review_state_path, review_state):
+            task.review_deadline = None
+            return True
+        return False
 
     def resume_clock():
         task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
@@ -530,10 +536,16 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             reroute_on_cap = batch_writer or is_review
             lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             capacity_left = lambda: max(0.0, deadline - clock())
-            wait_lock = lock
-            if nid == impl_id:
-                wait_lock = _CapacityWait(lock, partial(accept.hold_review_clock, review_state_path, review_state), resume_clock)
+            wait_lock = _CapacityWait(lock, hold_clock) if nid == impl_id else lock
+
+            def resume_if_held():
+                if nid == impl_id and wait_lock.held:
+                    wait_lock.held = False
+                    resume_clock()
+                    review_time_left()
+
             noted_branches = set()  # A capacity wait repeats the dispatch, also through a new route. Look once per claim.
+            dispatch_cap_retry = False
             while True:
                 if lock is not None: lock.acquire()
                 try:
@@ -550,6 +562,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                             fail(str(exc), fmt_cmd(resume_cmd, cfg_dir))
                         if last_reason: exc.args = (f"{exc} (last attempt: {last_reason})",)
                         raise
+                    if not dispatch_cap_retry:
+                        resume_if_held()
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
@@ -565,6 +579,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                             branch = dispatch.default_branch_for_node(nid)
                         if branch in used_branches:
                             # This lane cannot use a fresh, publishable branch for the claim. Route another.
+                            dispatch_cap_retry = False
+                            resume_if_held()
                             history.append({"type": "dispatch_failed", "status": "pre_submit_failure", "node": nid,
                                             "attempt": attempt, "fence": claim["fence"], "lane": decision.get("lane_id") or decision["lane"],
                                             "reason": "writer_branch_already_used", "timestamp": time.time()})
@@ -598,8 +614,15 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
-                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")): break
+                cap_reroute = accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")
+                if not (pre_submit_failure or cap_reroute): break
+                dispatch_cap_retry = cap_reroute
+                if pre_submit_failure:
+                    resume_if_held()
                 decision = {}
+            if not (reworking and disp.get("status") == "submitted"
+                    and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip())))):
+                resume_if_held()
         if disp.get("status") == "completed": return placement
         if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
         did = disp.get("dispatch_id")

@@ -1153,11 +1153,13 @@ def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: flo
     return resume_review(state, 0)
 
 
-def hold_review_clock(path: Path, state: dict) -> None:
-    """Charge coordination through the latest refusal, then pause for the capacity wait."""
+def hold_review_clock(path: Path, state: dict) -> bool:
+    """Pause the running coordination clock while waiting for capacity; return whether it was running."""
     if "started" in state and not _clock_closed(state):
         _stop_clock(state, time.time())
         write_json(path, state)
+        return True
+    return False
 
 
 def resume_review_clock(path: Path, state: dict, budget: float):
