@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 5c92ff968d3a3eb68682c966
+SHA: 674b7e15f71da4203615d499c3fc1c8383bc7d88
+No blocking findings. The task text matches the original goal; no departure found.
+Checked: acceptance A, B and C hold in lane_limits. Red codes 1 and 123 leave the trial untouched; 124 to 128, 255, -1 and a boolean code cool the lane; a later real failure restarts the trial. The receipt written by _execute_vm_accept has the fields the new check reads.
+Ran: tests.test_plane_status (11 OK), tests.test_m2_vm_free_breaker (14 OK), tests.test_m2_vm_lock (9 OK), plus direct lane_limits probes. The full suite was not run.
+NOTE src/workro/plane_status.py:67 - The reason is compared by its part before the first colon, so "verify_failed: other" with red results is also exempt, while the order names the reason verify_failed and counts any other reason as today. Not a blocker: dispatch.py clears the error suffix whenever results exist, so this writer never produces that row. An exact comparison would be stricter and would remove _reason_head.
+NOTE tests/test_plane_status.py:61 - The boundary codes 1 and 123 have no test (only 7 is used), and no assertion checks that the original trial end is kept after a red receipt. Probes confirm both behave correctly.
+NOTE size - The diff is about 110 added lines against the stated size of about 60; most of it is tests.
