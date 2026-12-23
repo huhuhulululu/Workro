@@ -22,6 +22,7 @@ from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
 HOST = "host-a"
+HOST_B = "host-b"
 REMOTE = "remote-a"
 OTHER_REMOTE = "remote-b"
 
@@ -60,6 +61,47 @@ def _cli(*argv: str) -> tuple:
     with redirect_stdout(out):
         rc = cli.main(list(argv))
     return rc, json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def _write_ledger(state_dir: Path, events: list) -> str:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    resolved = str(Path(os.path.realpath(state_dir)))
+    ledger = Ledger(resolved)
+    ledger.append_many(events)
+    return resolved
+
+
+def _register_state(cfg: Path, state_dir: str) -> str:
+    host_reservations.register_state_dir(state_dir, config_dir=cfg)
+    return state_dir
+
+
+def _submit_row(
+    node: str,
+    placement: str,
+    *,
+    graph: str = "task-fixture",
+    attempt: int = 1,
+    fence: int = 1,
+    timestamp: Any = 1_700_000_000,
+    node_type: Optional[str] = None,
+    **extra: Any,
+) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
+        "type": "submit",
+        "node": node,
+        "graph": graph,
+        "attempt": attempt,
+        "fence": fence,
+        "placement": placement,
+        "timestamp": timestamp,
+        "state": "submitted",
+        "status": "submitted",
+    }
+    if node_type is not None:
+        row["node_type"] = node_type
+    row.update(extra)
+    return row
 
 
 class _History:
@@ -310,6 +352,130 @@ class HostOccupancyTest(unittest.TestCase):
                 with self.assertRaises(SlotRefused) as heavy:
                     take("t:remote:1", placement=REMOTE, lane="lane-r1", config_dir=cfg)
                 self.assertEqual(heavy.exception.code, "host_heavy_full")
+
+
+class EngineSeatsOccupancyTest(unittest.TestCase):
+    """Acceptance for engine_seats rows on occupancy show (order s2seats)."""
+
+    def tearDown(self) -> None:
+        slots._occupancy_observation_hook = None
+
+    def test_a_live_slot_ledger_seat_and_deduped_attempt(self) -> None:
+        with _cfg(_limits(_host(total=3, heavy=3))) as cfg:
+            state = cfg.parent / "state"
+            node = "node-fixture"
+            graph = "task-fixture"
+            fenced = _submit_row(node, REMOTE, graph=graph, timestamp=1_700_000_000.5)
+            resolved = _write_ledger(state, [fenced])
+            key = slots.slot_key(resolved, graph, node, 1, 1)
+            _register_state(cfg, resolved)
+            shown = occupancy(config_dir=cfg, now=1_700_000_010)
+            seats = shown["hosts"][HOST]["engine_seats"]
+            self.assertEqual(len(seats), 1)
+            self.assertEqual(seats[0]["node"], node)
+            self.assertEqual(seats[0]["submit_time"], 1_700_000_000.5)
+            self.assertEqual(seats[0]["age_s"], 9)
+            with take(key, placement=REMOTE, lane="lane-r1", config_dir=cfg):
+                merged = occupancy(config_dir=cfg, now=1_700_000_010)["hosts"][HOST]["engine_seats"]
+                self.assertEqual(len(merged), 1)
+                self.assertEqual((merged[0]["node"], merged[0]["state_dir"]), (node, resolved))
+            with take("slot-only-key", placement="local", lane="lane-l1", config_dir=cfg):
+                live_only = occupancy(config_dir=cfg, now=100)["hosts"][HOST]["engine_seats"]
+                (row,) = [r for r in live_only if r["placement"] == "local"]
+                self.assertEqual((row["node"], row["submit_time"], row["state_dir"]), ("unknown", "unknown", "unknown"))
+
+    def test_b_submit_time_integer_fraction_future_and_missing(self) -> None:
+        cases = (
+            ("integer", 1_700_000_000, 1_700_000_010, 10),
+            ("fraction", 1_700_000_000.5, 1_700_000_010, 9),
+            ("future", 1_700_000_100, 1_700_000_010, 0),
+            ("missing", None, 1_700_000_010, "unknown"),
+        )
+        for label, submit_ts, now_s, age in cases:
+            with self.subTest(label=label), _cfg(_limits(_host(total=4, heavy=4))) as cfg:
+                state = cfg.parent / "state"
+                node = f"node-{label}"
+                row = _submit_row(node, REMOTE, timestamp=1 if submit_ts is None else submit_ts)
+                if submit_ts is None:
+                    row.pop("timestamp")
+                resolved = _write_ledger(state, [row])
+                _register_state(cfg, resolved)
+                seats = occupancy(config_dir=cfg, now=now_s)["hosts"][HOST]["engine_seats"]
+                self.assertEqual(len(seats), 1)
+                if submit_ts is None:
+                    self.assertEqual((seats[0]["submit_time"], seats[0]["age_s"]), ("unknown", "unknown"))
+                else:
+                    self.assertEqual((seats[0]["submit_time"], seats[0]["age_s"]), (submit_ts, age))
+
+    def test_c_holder_ends_and_ledger_grows_without_second_read(self) -> None:
+        with _cfg(_limits(_host(total=3, heavy=3))) as cfg:
+            state = cfg.parent / "state"
+            node = "node-held"
+            graph = "task-held"
+            submit = _submit_row(node, REMOTE, graph=graph)
+            resolved = _write_ledger(state, [submit])
+            _register_state(cfg, resolved)
+            key = slots.slot_key(resolved, graph, node, 1, 1)
+            extra_state = cfg.parent / "state-extra"
+            extra_resolved = _write_ledger(extra_state, [])
+            _register_state(cfg, extra_resolved)
+            ledger_extra = Ledger(extra_resolved)
+            hook_slot: Dict[str, Any] = {}
+
+            def hook() -> None:
+                hook_slot["handle"].close()
+                ledger_extra.append(_submit_row("node-added", "local", graph="task-added"))
+
+            hook_slot["handle"] = take(key, placement=REMOTE, lane="lane-r1", config_dir=cfg)
+            slots._occupancy_observation_hook = hook
+            try:
+                shown = occupancy(config_dir=cfg, now=1_700_000_010)
+            finally:
+                slots._occupancy_observation_hook = None
+            entry = shown["hosts"][HOST]
+            self.assertEqual(entry["engine_total"], len(entry["engine_seats"]))
+            self.assertEqual(entry["engine_total"], 1)
+            self.assertEqual(entry["engine_seats"][0]["node"], node)
+            after = occupancy(config_dir=cfg, now=1_700_000_010)
+            self.assertEqual(after["hosts"][HOST]["engine_total"], 2)
+            self.assertEqual(len(after["hosts"][HOST]["engine_seats"]), 2)
+            self.assertEqual(after["hosts"][HOST]["engine_seats"][0]["state_dir"], resolved)
+
+    def test_d_identity_gap_two_hosts_empty_host_and_spaced_state_dir(self) -> None:
+        hosts = {
+            HOST: {"placements": ["local"], "max_total": 2, "max_heavy": 2},
+            HOST_B: {"placements": [REMOTE], "max_total": 2, "max_heavy": 2},
+        }
+        with _cfg(_limits(hosts)) as cfg:
+            spaced = cfg.parent / "state with space"
+            legacy = _submit_row("node-legacy", REMOTE)
+            legacy.pop("attempt")
+            legacy.pop("fence")
+            spaced_resolved = _write_ledger(spaced, [legacy])
+            _register_state(cfg, spaced_resolved)
+            only_b = occupancy(config_dir=cfg, now=1_700_000_010)["hosts"]
+            self.assertEqual(only_b[HOST]["engine_seats"], [])
+            self.assertEqual(only_b[HOST_B]["engine_total"], 1)
+            (legacy_row,) = only_b[HOST_B]["engine_seats"]
+            self.assertEqual((legacy_row["node"], legacy_row["state_dir"]), ("node-legacy", spaced_resolved))
+            with take("seat-local", placement="local", lane="lane-l1", config_dir=cfg), \
+                    take("seat-remote", placement=REMOTE, lane="lane-r2", config_dir=cfg):
+                both = occupancy(config_dir=cfg, now=1_700_000_010)["hosts"]
+                self.assertEqual(len(both[HOST]["engine_seats"]), 1)
+                self.assertEqual(len(both[HOST_B]["engine_seats"]), 2)
+                self.assertEqual(both[HOST]["engine_total"], len(both[HOST]["engine_seats"]))
+                self.assertEqual(both[HOST_B]["engine_total"], len(both[HOST_B]["engine_seats"]))
+
+    def test_engine_total_minus_one_row_breaks_consistency(self) -> None:
+        """Negative sample: tampering engine_total away from row count is detectable."""
+        with _cfg(_limits(_host(total=2, heavy=2))) as cfg:
+            state = cfg.parent / "state"
+            _register_state(cfg, _write_ledger(state, [_submit_row("node-one", REMOTE)]))
+            shown = occupancy(config_dir=cfg, now=1_700_000_010)["hosts"][HOST]
+            self.assertEqual(shown["engine_total"], len(shown["engine_seats"]))
+            broken = dict(shown)
+            broken["engine_total"] = shown["engine_total"] - 1
+            self.assertNotEqual(broken["engine_total"], len(broken["engine_seats"]))
 
 
 class HostDispatchTest(CliFlowMixin, unittest.TestCase):

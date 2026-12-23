@@ -44,7 +44,7 @@ import re
 import stat
 from threading import RLock
 import time
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, Union
 
 from .host_reservations import (
     DEFAULT_LOCK_TIMEOUT_S,
@@ -93,6 +93,8 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # Config is traversed by name, so opening it need not require listing access.
 _CONFIG_DIR_FLAGS = _DIR_FLAGS | getattr(os, "O_SEARCH", getattr(os, "O_PATH", 0))
 _FD_GUARD = RLock()
+_UNKNOWN = "unknown"
+_occupancy_observation_hook: Optional[Callable[[], None]] = None
 
 
 class SlotError(ValueError):
@@ -660,7 +662,9 @@ def _open_and_probe_slot(
         return None
 
 
-def _scan_slots_locked(dir_fd: int, *, prune_stale: bool) -> SlotSnapshot:
+def _scan_slots_locked(
+    dir_fd: int, *, prune_stale: bool, collect_held: bool = False,
+) -> Union[SlotSnapshot, Tuple[SlotSnapshot, Tuple[Dict[str, str], ...]]]:
     """Scan all ``*.slot`` files on ``dir_fd`` while holding ``_host_lock``.
 
     Because ``_host_lock`` blocks all new slot acquisitions while live holders
@@ -719,7 +723,7 @@ def _scan_slots_locked(dir_fd: int, *, prune_stale: bool) -> SlotSnapshot:
         if meta["kind"] == "heavy":
             heavy_by_placement[pl] = heavy_by_placement.get(pl, 0) + 1
 
-    return SlotSnapshot(
+    snap = SlotSnapshot(
         total=len(held),
         placement=dict(sorted(by_placement.items())),
         lane=dict(sorted(by_lane.items())),
@@ -727,6 +731,106 @@ def _scan_slots_locked(dir_fd: int, *, prune_stale: bool) -> SlotSnapshot:
         keys=frozenset(held_keys),
         heavy_placement=dict(sorted(heavy_by_placement.items())),
     )
+    if collect_held:
+        return snap, tuple(meta for _name, _dev, _ino, meta in held)
+    return snap
+
+
+def _submit_time_from_event(event: Mapping[str, Any]) -> Union[int, float, str]:
+    ts = event.get("timestamp")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return _UNKNOWN
+    return ts
+
+
+def _node_from_event(event: Mapping[str, Any]) -> str:
+    node = event.get("node")
+    return node if _is_canonical_token(node) else _UNKNOWN
+
+
+def _seat_row(
+    *,
+    node: str,
+    placement: str,
+    kind: str,
+    submit_time: Union[int, float, str],
+    state_dir: str,
+    now: int,
+) -> Dict[str, Any]:
+    if submit_time == _UNKNOWN:
+        age: Union[int, str] = _UNKNOWN
+    else:
+        age = max(0, int(now - submit_time))
+    return {
+        "node": node,
+        "placement": placement,
+        "kind": kind,
+        "submit_time": submit_time,
+        "age_s": age,
+        "state_dir": state_dir,
+    }
+
+
+def _ledger_detail_row(
+    *,
+    state_dir: str,
+    placement: str,
+    kind: str,
+    event: Mapping[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "node": _node_from_event(event),
+        "placement": placement,
+        "kind": kind,
+        "submit_time": _submit_time_from_event(event),
+        "state_dir": state_dir,
+    }
+
+
+def _engine_seats_for_host(
+    host: HostCap,
+    *,
+    held_metas: Tuple[Dict[str, str], ...],
+    ledger_rows: Tuple[Dict[str, Any], ...],
+    ledger_by_key: Mapping[str, Dict[str, Any]],
+    now: int,
+) -> List[Dict[str, Any]]:
+    placements = frozenset(host.placements)
+    rows: List[Dict[str, Any]] = []
+    for meta in sorted(held_metas, key=lambda m: (m["placement"], m["key"])):
+        if meta["placement"] not in placements:
+            continue
+        led = ledger_by_key.get(meta["key"])
+        if led is None:
+            rows.append(_seat_row(
+                node=_UNKNOWN,
+                placement=meta["placement"],
+                kind=meta["kind"],
+                submit_time=_UNKNOWN,
+                state_dir=_UNKNOWN,
+                now=now,
+            ))
+        else:
+            rows.append(_seat_row(
+                node=led["node"],
+                placement=meta["placement"],
+                kind=meta["kind"],
+                submit_time=led["submit_time"],
+                state_dir=led["state_dir"],
+                now=now,
+            ))
+    for row in ledger_rows:
+        if row["placement"] not in placements:
+            continue
+        rows.append(_seat_row(
+            node=row["node"],
+            placement=row["placement"],
+            kind=row["kind"],
+            submit_time=row["submit_time"],
+            state_dir=row["state_dir"],
+            now=now,
+        ))
+    return rows
 
 
 def _check_duplicate_and_caps(
@@ -823,30 +927,46 @@ def _check_duplicate_and_caps(
 
 
 def _ledger_seats_locked(
-    cfg_fd: int, snap: SlotSnapshot, *, resuming: Optional[Tuple[str, str, str]] = None,
-) -> Tuple[Tuple[str, str], ...]:
+    cfg_fd: int,
+    snap: SlotSnapshot,
+    *,
+    resuming: Optional[Tuple[str, str, str]] = None,
+    detail: bool = False,
+) -> Union[Tuple[Tuple[str, str], ...], Tuple[Tuple[Tuple[str, str], ...], Tuple[Dict[str, Any], ...], Dict[str, Dict[str, Any]]]]:
     """Count a fenced attempt only once across its live slot and ledger observations."""
     seen = set(snap.keys)
-    seats = []
+    seats: List[Tuple[str, str]] = []
+    ledger_rows: List[Dict[str, Any]] = []
+    ledger_by_key: Dict[str, Dict[str, Any]] = {}
     try:
         for state_dir, placement, event in unsettled_submissions_locked(cfg_fd):
             node = event.get("node")
             task = event.get("graph") or event.get("feature") or node
             kind = "light" if event.get("node_type") == "review" else "heavy"
             number, fence = event.get("attempt"), event.get("fence")
+            row = _ledger_detail_row(state_dir=state_dir, placement=placement, kind=kind, event=event)
             if not (_is_canonical_token(task) and _is_canonical_token(node)
                     and _is_strict_int(number) and number > 0 and _is_strict_int(fence) and fence > 0):
                 # Legacy submissions without a fenced identity cannot match a live slot.
                 seats.append((placement, kind))
+                if detail:
+                    ledger_rows.append(row)
                 continue
             key = slot_key(state_dir, task, node, number, fence)
+            if detail:
+                ledger_by_key[key] = row
             if key in seen or (key, placement, kind) == resuming:
                 continue
             seen.add(key)
             seats.append((placement, kind))
+            if detail:
+                ledger_rows.append(row)
     except HostReservationError as exc:
         raise SlotError(str(exc), code=exc.code) from exc
-    return tuple(seats)
+    packed = tuple(seats)
+    if detail:
+        return packed, tuple(ledger_rows), ledger_by_key
+    return packed
 
 
 def _read_seats_locked(
@@ -1331,18 +1451,37 @@ def _now_s(now: Optional[float]) -> int:
 def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[float] = None) -> Dict[str, Any]:
     """Return per-host occupancy (engine seats plus live holds) and prune expired holds."""
     at = _now_s(now)
+    held_metas: Tuple[Dict[str, str], ...] = ()
+    ledger_rows: Tuple[Dict[str, Any], ...] = ()
+    ledger_by_key: Dict[str, Dict[str, Any]] = {}
     with _locked_capacity(config_dir, create=False) as (caps, cfg_fd, cap_fd):
         if cap_fd is None:
             snap = SlotSnapshot(total=0, placement={}, lane={}, plane={})
             holds: List[Dict[str, Any]] = []
         else:
-            snap = _scan_slots_locked(cap_fd, prune_stale=False)
+            scanned = _scan_slots_locked(cap_fd, prune_stale=False, collect_held=True)
+            assert isinstance(scanned, tuple)
+            snap, held_metas = scanned
             holds = _live_holds_locked(cap_fd, at, prune=True)
-        ledger_seats = _ledger_seats_locked(cfg_fd, snap) if caps.hosts else ()
+        if caps.hosts:
+            ledger_packed = _ledger_seats_locked(cfg_fd, snap, detail=True)
+            assert isinstance(ledger_packed, tuple) and len(ledger_packed) == 3
+            ledger_seats, ledger_rows, ledger_by_key = ledger_packed
+        else:
+            ledger_seats = ()
+        if _occupancy_observation_hook is not None:
+            _occupancy_observation_hook()
     hosts: Dict[str, Any] = {}
     for label, host in sorted(caps.hosts.items()):
         mine = sorted((h for h in holds if h["host"] == label), key=lambda h: (h["expires_at"], h["id"]))
         usage = _host_usage(host, snap, mine, ledger_seats)
+        engine_seats = _engine_seats_for_host(
+            host,
+            held_metas=held_metas,
+            ledger_rows=ledger_rows,
+            ledger_by_key=ledger_by_key,
+            now=at,
+        )
         hosts[label] = {
             "placements": list(host.placements),
             "max_total": host.total,
@@ -1351,6 +1490,7 @@ def occupancy(*, config_dir: Optional[Union[str, Path]] = None, now: Optional[fl
             "full": usage["total"] >= host.total,
             "heavy_full": usage["heavy"] >= host.heavy,
             "hold_entries": [{k: h[k] for k in ("id", "kind", "ref", "expires_at")} for h in mine],
+            "engine_seats": engine_seats,
         }
     return {"now": at, "hosts": hosts}
 
