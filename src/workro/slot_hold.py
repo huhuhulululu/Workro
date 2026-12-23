@@ -286,14 +286,25 @@ def note_branch_before(history, config_dir, node, claim, repo, branch):
     """
     from . import remote_dispatch
 
-    tip, error = remote_dispatch._ls_remote_commit(repo, branch, config_dir=config_dir, git_runner=None)
-    head = "absent" if error == "remote_commit_not_found" else (tip or "unreadable")
-    row = {"type": "supervisor_message", "node": node, "attempt": int(claim.get("attempt") or 1), "fence": claim.get("fence"),
+    failure = None
+    try:
+        tip, error = remote_dispatch._ls_remote_commit(repo, branch, config_dir=config_dir, git_runner=None)
+        head = "absent" if error == "remote_commit_not_found" else (tip or "unreadable")
+    except Exception:
+        head, failure = "unreadable", "branch lookup"
+    row = {"type": "supervisor_message", "node": node, "attempt": claim.get("attempt") or 1,
            "status": WRITER_BRANCH_BEFORE, "branch": branch, "reason": f"pre_head:{head}"}
-    last = next((ev for ev in reversed(history.read_events())
-                 if all(ev.get(key) == row[key] for key in ("type", "node", "attempt", "fence", "status"))), {})
-    if (last.get("branch"), last.get("reason")) != (branch, row["reason"]):
-        history.append({**row, "timestamp": time.time()})
+    if claim.get("fence") is not None:
+        row["fence"] = claim["fence"]
+    try:
+        last = next((ev for ev in reversed(history.read_events())
+                     if all(ev.get(key) == row.get(key) for key in ("type", "node", "attempt", "fence", "status"))), {})
+        if (last.get("branch"), last.get("reason")) != (branch, row["reason"]):
+            history.append({**row, "timestamp": time.time()})
+    except Exception:
+        failure = "ledger access"
+    if failure:
+        print(f"workro-run: writer branch baseline unreadable ({failure})", file=sys.stderr)
 
 
 def record_undelivered(history, node, config_dir):

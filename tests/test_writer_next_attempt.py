@@ -358,6 +358,37 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assertIsNone(self.drive())
         self.assert_stopped(1, STALL)
 
+    def test_baseline_without_fence_is_recorded_once(self):
+        branch = f"workro/{NODE}"
+        for claim in ({"attempt": 1}, {"attempt": 1, "fence": None}, {"attempt": 1, "fence": 2}):
+            slot_hold.note_branch_before(self.history, self.config_dir, NODE, claim, self.REPO, branch)
+        rows = self.events("supervisor_message")
+        self.assertEqual([row["reason"] for row in rows], ["pre_head:absent"] * 2)
+        self.assertNotIn("fence", rows[0])
+        self.assertEqual(rows[1]["fence"], 2)
+
+    def test_failed_lookup_records_unreadable_before_dispatch(self):
+        self.push()
+        self.kill = ("dispatch", 1)
+        with self.assertRaises(Killed):
+            self.drive(stall(), DELIVERS)
+        with patch.object(remote_dispatch, "_ls_remote_commit", side_effect=[OSError(), (self.base, None)]):
+            self.assertIsNone(self.drive())
+        self.assert_stopped(1, STALL)
+        self.assertEqual(len(self.events("submit")), 1)
+        baselines = [ev["reason"] for ev in self.events("supervisor_message") if ev["status"] == slot_hold.WRITER_BRANCH_BEFORE]
+        self.assertEqual(baselines, [f"pre_head:{self.base}", "pre_head:unreadable"])
+        self.assertEqual(self.stderr.count("writer branch baseline unreadable"), 1)
+
+    def test_baseline_ledger_errors_are_diagnostic_only(self):
+        for method, error in (("read_events", ledger.LedgerError("invalid ledger")), ("append", OSError())):
+            with self.subTest(method=method):
+                stderr = io.StringIO()
+                with patch.object(self.history, method, side_effect=error), redirect_stderr(stderr):
+                    slot_hold.note_branch_before(self.history, self.config_dir, NODE, {"attempt": 1}, self.REPO, f"workro/{NODE}")
+                self.assertEqual(stderr.getvalue().splitlines(), ["workro-run: writer branch baseline unreadable (ledger access)"])
+                self.assertEqual(self.events("supervisor_message"), [])
+
     def test_capped_dispatch_looks_at_the_branch_once(self):
         caps = {
             "polled in run_json": dict(dispatched=False, dispatch_outcome="refused", reason="workro_inflight_cap"),
