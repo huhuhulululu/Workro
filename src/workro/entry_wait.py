@@ -258,7 +258,8 @@ def _recheck_after_wait(run_dir, journal, new_base, deps):
             return None
         except intake_split.SplitRefused as exc:
             print(intake_split.render_refusal(exc)[0], file=sys.stderr)
-            reason, command = exc.kind, "go"
+            reason = exc.kind
+            command = "resume" if reason == "scope_unverified" else "go"
         except _READ_ERRORS:
             reason = "plan_dir_incomplete"
     return dict(phase="drive", status="refused", reason=reason, next_command=deps.manual_command(command, journal), updates={})

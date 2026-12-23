@@ -14,7 +14,8 @@ from unittest import mock
 
 from tests._helpers_cli_run import git_identity_env
 from tests.test_s1b_entry import pause_after_drive
-from workro import cli, entry, entry_wait, host_reservations
+from tests.test_split_one_failure import _failing_git
+from workro import cli, entry, entry_wait, host_reservations, intake_split
 
 REPO = entry.GO_REPOS[0]
 GOAL = "Deliver one focused change."
@@ -924,6 +925,9 @@ class EntryWaitTests(unittest.TestCase):
                 lock_ctx.__exit__(None, None, None)
 
         self.assertEqual((res["phase"], res["status"], res["reason"], entry.exit_code(res)), ("drive", "refused", "scope", 1))
+        run2_dir, = [p for p in (self.state / "entry").iterdir() if p != run1_dir]
+        self.assertIn("go '<req>'", res["next_command"])
+        self.assertNotIn(f"--resume {run2_dir.name}", res["next_command"])
         self.assertFalse(any(c[0] == "drive" for c in deps.calls))
         self.assertEqual(sum(c[0] == "split" for c in deps.calls), 1)
 
@@ -996,8 +1000,79 @@ class EntryWaitTests(unittest.TestCase):
                 lock2.__exit__(None, None, None)
 
         self.assertEqual((res2["phase"], res2["status"], res2["reason"]), ("drive", "refused", "file_overlap"))
+        self.assertIn("go '<req>'", res2["next_command"])
+        self.assertNotIn("--resume", res2["next_command"])
         self.assertFalse(any(c[0] == "drive" for c in deps2.calls))
         self.assertEqual(sum(c[0] == "split" for c in deps2.calls), 1)
+
+    def test_g2_post_wait_git_failure_resumes_then_rechecks(self) -> None:
+        run1_dir = self._make_peer_run(
+            "run-g2-peer",
+            started_at=1_700_000_000.0,
+            phase="drive",
+            status="running",
+            plan_specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
+        )
+        clock = _FakeClock(1_700_000_010.0)
+        lock_ctx = self._hold_run_lock(run1_dir)
+        lock_ctx.__enter__()
+        released = [False]
+        sleeps: list[float] = []
+
+        def clear_peer(_poll_no: int, _secs: float) -> None:
+            j1 = json.loads((run1_dir / "journal.json").read_text(encoding="utf-8"))
+            j1.update(
+                phase="ship",
+                status="waiting",
+                children=[{"task": "alpha", "pr": 33, "spec": j1["specs"][0]}],
+                merges={"33": self.current_base},
+            )
+            (run1_dir / "journal.json").write_text(json.dumps(j1), encoding="utf-8")
+            lock_ctx.__exit__(None, None, None)
+            released[0] = True
+
+        deps = _WaitDeps(
+            self.state,
+            self.cfg,
+            self.repo,
+            clock=clock,
+            specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
+            base_sha_fn=lambda: self.current_base,
+            on_sleep=clear_peer,
+        )
+        patcher, git_calls = _failing_git("ls-tree", 1000)
+        sleep_patch = mock.patch.object(intake_split, "_sleep", sleeps.append)
+        try:
+            with patcher, sleep_patch:
+                res, err = self._run_with_stderr(
+                    lambda: entry.start(GOAL, REPO, risk="normal", state_root=self.state, deps=deps)
+                )
+        finally:
+            if not released[0]:
+                lock_ctx.__exit__(None, None, None)
+
+        run2_dir, = [p for p in (self.state / "entry").iterdir() if p != run1_dir]
+        self.assertEqual((res["phase"], res["status"], res["reason"], entry.exit_code(res)),
+                         ("drive", "refused", "scope_unverified", 1))
+        self.assertIn(f"--resume {run2_dir.name}", res["next_command"])
+        self.assertNotIn("go '<req>'", res["next_command"])
+        self.assertIn("split refused (scope_unverified):", err)
+        self.assertFalse(any(c[0] == "drive" for c in deps.calls))
+        self.assertGreaterEqual(len(git_calls), intake_split._SCOPE_TRIES)
+        self.assertEqual(sleeps, [intake_split._SCOPE_PAUSE_S] * (intake_split._SCOPE_TRIES - 1))
+
+        deps2 = _WaitDeps(
+            self.state,
+            self.cfg,
+            self.repo,
+            clock=_FakeClock(1_700_000_020.0),
+            specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
+            base_sha_fn=lambda: self.current_base,
+        )
+        res2, err2 = self._run_with_stderr(lambda: entry.resume(run2_dir.name, state_root=self.state, deps=deps2))
+        self.assertEqual((res2["phase"], res2["status"], res2["reason"]), ("drive", "waiting", "awaiting_ship"), err2)
+        self.assertEqual(len(deps2.drive_journals), 1)
+        self.assertEqual(deps2.drive_journals[0]["base_sha"], self.current_base)
 
     def test_h_killed_during_wait_resumes_and_keeps_started_at(self) -> None:
         class _Killed(BaseException):
