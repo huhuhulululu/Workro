@@ -3,7 +3,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock, local
-import argparse, hashlib, json, os, shlex, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,8 +24,43 @@ def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
 parse_json = accept.parse_driver_response
 def sh(cmd, env, cwd=None, timeout=None):
     return accept.run_review_bounded(cmd, env, cwd, timeout, review_time_left)
+SHOW_CALL_S, SHOW_MISSING_S = 60.0, 120.0  # longest single worker-show; longest run of failed ones
+def dispatch_gone(p, did: str) -> bool:
+    """Whether Orca itself answered that this dispatch does not exist."""
+    doc = next((d for d in map(parse_json, (p.stdout, p.stderr)) if d.get("ok") is False or d.get("error")), None)
+    if doc is None and p.returncode == 0: return False
+    err = doc.get("error") if doc else None
+    parts = [err.get("code"), err.get("message")] if isinstance(err, dict) else [err, doc.get("code"), doc.get("message")] if doc else [p.stdout, p.stderr]
+    if doc and "not_found" in parts: return True  # the call names nothing but the dispatch
+    name = rf"""(?<![a-z])dispatch(?:[ _]?id)?(?:[ :]+["'`]?{re.escape(did)}["'`]?)?"""
+    gone = rf"(?:unknown|no[ _]such)[ _]{name}[ .]*$|{name}[ _:]+(?:was |is )?(?:not[ _]found|does[ _]not[ _]exist)\b"
+    return any(isinstance(part, str) and re.search(gone, part, re.I | re.M) for part in parts)
+def show_tolerant_run_ok(clock):
+    """run_ok for one local wait: a failed worker-show is a missing observation ("{}") for SHOW_MISSING_S at most."""
+    first_failed = None
+    def run(cmd, env, step, next_cmd, cwd=None, timeout=None):
+        nonlocal first_failed
+        if cmd[1:3] != ["orchestration", "worker-show"]: return run_ok(cmd, env, step, next_cmd, cwd=cwd, timeout=timeout)
+        budget_end, p, expired = None if timeout is None else clock() + timeout, None, None
+        try: p = sh(cmd, env, cwd=cwd, timeout=SHOW_CALL_S if timeout is None else min(timeout, SHOW_CALL_S))
+        except subprocess.TimeoutExpired as exc:
+            if budget_end is not None and clock() >= budget_end: raise  # the wait's own budget is spent
+            expired = exc
+        if expired is None:
+            gone = dispatch_gone(p, cmd[cmd.index("--dispatch") + 1])
+            if p.returncode == 0 and not gone:
+                result = parse_json(p.stdout).get("result")
+                if isinstance(result, dict) and result.get("state"): first_failed = None
+                return p.stdout
+            if gone: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
+        now = clock()
+        if first_failed is None: first_failed = now
+        if now - first_failed < SHOW_MISSING_S: return "{}"
+        if expired is not None: raise expired  # the poll loop words it
+        fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
+    return run
 def collect_local(*args, **kwargs):
-    return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left, **kwargs)
+    return accept.collect_local_review_aware(*args, run_ok=show_tolerant_run_ok(kwargs.get("clock") or time.monotonic), fail=fail, review_time_left=review_time_left, **kwargs)
 def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
     return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 _git_err = dispatch.format_git_failure
