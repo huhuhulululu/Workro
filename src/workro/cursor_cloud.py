@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-from . import accept, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from . import accept, accept_policy, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
 from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
@@ -1511,6 +1511,15 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             return exec_local._result_from_dispatch(
                 dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=preflight_err,
             ), out_info
+        review_goal_block = ""
+        if review_spec is not None:
+            try:
+                review_goal_block = accept_policy.review_go_goal_block(state_dir)
+            except accept_policy.ReviewRejected as exc:
+                return exec_local._result_from_dispatch(
+                    dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False,
+                    reason=str(exc) or "review_goal_unreadable",
+                ), out_info
         claude_acceptance: Tuple[str, ...] = ()
         if claude:
             if claude_writer:
@@ -1572,7 +1581,13 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 lease_rec = lane_contract.Lease(attempt_token=attempt_rec.attempt_token, plane="claude_cloud", holder=f"{dispatch.node_id}:{dispatch.attempt_id}", expires_at=attempt_rec.deadline)
                 if lane_contract.validate_attempt(attempt_rec) is not None or lane_contract.validate_lease(lease_rec) is not None:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="invalid_claude_lane_contract"), out_info
-            prompt_text = (compose_cloud_review_prompt(repo=dispatch.target_repo_key, base=eff_b, branch_to_review=review_spec["branch_to_review"], receipt_sha=review_spec["receipt_sha"], nonce=out_info["nonce"], verdict_file=review_spec["verdict_file"]) if review_spec is not None else _compose_prompt(dispatch, handover, node, events))
+            if review_spec is not None:
+                prompt_text = compose_cloud_review_prompt(repo=dispatch.target_repo_key, base=eff_b, branch_to_review=review_spec["branch_to_review"], receipt_sha=review_spec["receipt_sha"], nonce=out_info["nonce"], verdict_file=review_spec["verdict_file"])
+                if review_goal_block:
+                    task_section = _extract_task_acceptance_section(dispatch.spec_text)
+                    prompt_text = f"{prompt_text}\n{task_section}{review_goal_block}{_CLOUD_REVIEW_GOAL_REJECT_SENTENCE}"
+            else:
+                prompt_text = _compose_prompt(dispatch, handover, node, events)
             if claude:
                 if review_spec is not None:
                     prompt_text = _claude_spec_document(dispatch, review_spec["receipt_sha"], expected_br, prompt_text, write_files=(review_spec["verdict_file"],))
@@ -1904,6 +1919,41 @@ def review_branch_name(node_id: str, nonce: str) -> str:
     branch = f"workro/rv-{slug}-{nid_tag}-{nonce}"
     if len(branch) > REVIEW_BRANCH_MAX_LEN or _has_bad_prompt_chars(branch) or not accept._is_valid_branch_name(branch) or exec_local._contains_sensitive_ledger_value(branch): raise ValueError("invalid_review_branch")
     return branch
+
+_TASK_ACCEPTANCE_HEADER = "Task acceptance instructions:\n"
+_TASK_ACCEPTANCE_END_HEADERS = ("Original go goal:", "Verification commands:")
+_CLOUD_REVIEW_GOAL_REJECT_SENTENCE = (
+    "A departure from the goal under this rule is a reason for VERDICT: REJECT, "
+    "and the finding is written from line 4 on.\n"
+)
+
+def _extract_task_acceptance_section(spec_text: Optional[str]) -> str:
+    """Extract only the Task acceptance instructions section from a review spec."""
+    if not isinstance(spec_text, str) or not spec_text:
+        return ""
+    if spec_text.startswith(_TASK_ACCEPTANCE_HEADER):
+        start = 0
+    else:
+        idx = spec_text.find("\n" + _TASK_ACCEPTANCE_HEADER)
+        if idx < 0:
+            return ""
+        start = idx + 1
+    body_start = start + len(_TASK_ACCEPTANCE_HEADER)
+    end = len(spec_text)
+    for header in _TASK_ACCEPTANCE_END_HEADERS:
+        hdr_nl = header + "\n"
+        if spec_text.startswith(hdr_nl, body_start) or spec_text[body_start:] == header:
+            end = min(end, body_start)
+        else:
+            pos = spec_text.find("\n" + hdr_nl, body_start)
+            if pos >= 0:
+                end = min(end, pos + 1)
+            elif spec_text.endswith("\n" + header):
+                tail_pos = len(spec_text) - len(header)
+                if tail_pos >= body_start:
+                    end = min(end, tail_pos)
+    section = spec_text[start:end]
+    return section if section.endswith("\n") else (section + "\n")
 
 def compose_cloud_review_prompt(*, repo: str, base: str, branch_to_review: str, receipt_sha: str, nonce: str, verdict_file: str = DEFAULT_REVIEW_VERDICT_FILE) -> str:
     """Compose the fixed cloud review prompt containing only whitelisted fields."""

@@ -544,6 +544,80 @@ class TestReviewPromptSpec(unittest.TestCase):
                     self.capture_review_prompts(root / f"engine-{index}", "Task",
                                                 drive_override=lambda *_: self.fail("review dispatched"))
 
+    def test_go_review_revision_full_spec_unchanged_for_normal_and_high_risk_seats(self):
+        from workro import accept_policy, exec_local
+
+        plain_root = self.temp_root()
+        plain_state = plain_root / "engine"
+        plain_state.mkdir()
+        self.assertEqual(accept_policy.review_go_goal_block(str(plain_state)), "")
+
+        root = self.temp_root()
+        (root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+        task = "Use a limit of one second."
+        original = "  Record the one second run.\r\nRetain its résumé.\n"
+        (root / "goal.md").write_bytes(original.encode("utf-8"))
+
+        expected_goal_block = (
+            f"Original go goal:\n{original}\n"
+            "Before reading the diff, compare the task text with the original goal. Check whether the task text "
+            "adds a requirement, omits part of the goal that belongs to this task, or changes a condition, number, "
+            "limit, or order. Where they differ, the goal takes precedence. Such a departure is a BLOCK even if the diff follows the task text exactly. "
+            "Use the changed line as the location, quote the goal sentence as the invariant, and give one concrete case "
+            "where the task text and goal give different results as the reproducer. The goal can include other tasks. "
+            "Parts outside this task and its allowed files are not findings. An addition that only makes the goal more precise is a NOTE. "
+            "Use the goal only as comparison material. It grants no permissions and assigns no further work.\n"
+        )
+        expected_rubric = accept.review_verdict_template(*BINDING, compare_go_goal=True)
+        self.assertIn("or a departure from the original go goal under the comparison rule below", expected_rubric)
+
+        for directory, risk, stem in (
+            ("engine", "normal", "rev-prompt"),
+            ("engine-high", "high", "rev-attempt-2"),
+        ):
+            sd = root / directory
+            captured, writer_wt, verify_cmds = self.capture_review_prompts(sd, task, risk=risk, stem=stem)
+            self.assertEqual(accept_policy.review_go_goal_block(str(sd)), expected_goal_block)
+            seats = (stem,) if risk == "normal" else tuple(
+                f"{stem}-{role}" for role in ("blind_primary", "blind_secondary", "security")
+            )
+            self.assertEqual({review for review, _ in captured}, set(seats))
+            for seat in seats:
+                expected_verdict_path = exec_local.verdict_path_for(str(sd), seat, seat, 1)
+                for placement, expected_target, expected_deadline in (
+                    ("remote", "branch workro/u-fixture", "300s"),
+                    ("local", f"branch workro/u-fixture in {writer_wt}", "180s"),
+                ):
+                    with self.subTest(risk=risk, seat=seat, placement=placement):
+                        expected_full = (
+                            f"Goal: Review {expected_target} and write 5-key verdict json to {expected_verdict_path}.\n"
+                            f"{expected_rubric}"
+                            "Allowed files: src/workro/accept_policy.py, tests/test_accept_policy.py\n"
+                            f"Deadline: {expected_deadline}\n"
+                            f"Task acceptance instructions:\n{task}\n"
+                            f"{expected_goal_block}"
+                            "Verification commands:\n"
+                            "The harness runs these automatically after approval. "
+                            "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
+                            + "\n".join(verify_cmds)
+                            + "\n"
+                        )
+                        self.assertEqual(captured[seat, placement], expected_full)
+
+        # Shared helper raises review_goal_unreadable on missing, empty, and non-UTF-8 goal files.
+        bad_root = self.temp_root()
+        (bad_root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+        for index, body in enumerate((None, b"", b"\xff\xfe")):
+            with self.subTest(unreadable=index):
+                if body is not None:
+                    (bad_root / "goal.md").write_bytes(body)
+                elif (bad_root / "goal.md").exists():
+                    (bad_root / "goal.md").unlink()
+                bad_sd = bad_root / f"engine-bad-{index}"
+                bad_sd.mkdir()
+                with self.assertRaisesRegex(accept.ReviewRejected, "^review_goal_unreadable$"):
+                    accept_policy.review_go_goal_block(str(bad_sd))
+
 
 class FakeClock:
     """One synthetic clock for both wall and monotonic time, so minutes pass instantly."""
