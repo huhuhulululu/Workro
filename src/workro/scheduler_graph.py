@@ -646,7 +646,10 @@ def replay_lineage(events, upstreams=None, *, completed=None):
 
     A completed list also collects (node, row) for every completed attempt, superseded ones included.
     """
-    from .host_reservations import _is_explicit_terminal_receipt, _is_unknown_receipt, _same_attempt, replay_activity
+    from .host_reservations import (
+        _is_explicit_terminal_receipt, _is_non_submitted_unknown_marker, _is_unknown_receipt,
+        _same_attempt, replay_activity,
+    )
 
     if iter(events) is events:
         events = list(events)
@@ -674,6 +677,10 @@ def replay_lineage(events, upstreams=None, *, completed=None):
             if kind == "reject" and ev.get("reason") == "review_rework":
                 _clear_reviews(nid, upstreams, live)
         elif kind == "unknown_submitted":
+            if _is_non_submitted_unknown_marker(ev):
+                if not state.get("submit") and not state.get("unknown"):
+                    live.pop(nid, None)
+                continue
             # A failed worker cleanup can reopen a failed submit on this attempt.
             failed = failed_blind.pop(nid, None)
             if not state and failed and _same_attempt(failed["submit"], ev, observation=True):

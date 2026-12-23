@@ -216,6 +216,48 @@ class ReviewRoundSiblingTests(unittest.TestCase):
         self.end(old)
         self.assertEqual(self.route(target), "google")
 
+    def test_routing_only_unknown_marker_leaves_next_round_open(self):
+        for form in ("next_attempt_cli", "same_attempt", "pre_submit_route"):
+            for reason in REASONS:
+                with self.subTest(form=form, reason=reason):
+                    self.start("openai")
+                    old = self.claim("blind_primary")
+                    self.assertEqual(self.route(old), "google")
+                    lane = SEATS["google"][0]
+                    self.submit(old, "google", node_type="review", lane=lane, placement="local")
+                    self.end(old, node_type="review", lane=lane, placement="local",
+                             status="failed", state="failed", exit_code=1)
+                    if form == "next_attempt_cli":
+                        code, rows, err = self.h._invoke(
+                            self.state, self.config, "next", extra_env={"WORKRO_NEXT_NODE": old["node"]})
+                        self.assertEqual((code, rows[0].get("node"), rows[0].get("attempt")),
+                                         (0, old["node"], old["attempt"] + 1), (rows, err))
+                        r_code, r_rows, _ = self.h._route_cli(self.state, self.config, old["node"], self.snapshot)
+                        self.assertEqual((r_code, r_rows[0].get("status"), r_rows[0].get("reason")),
+                                         (1, "needs_human", "needs_human: no_eligible_review_lane"), r_rows)
+                    else:
+                        marker_claim = old
+                        if form == "pre_submit_route":
+                            code, rows, err = self.h._invoke(
+                                self.state, self.config, "next", extra_env={"WORKRO_NEXT_NODE": old["node"]})
+                            self.assertEqual((code, rows[0].get("node")), (0, old["node"]), (rows, err))
+                            marker_claim = rows[0]
+                            self.h._seed_primary_route_event(self.state, marker_claim)
+                        self.ledger.append({
+                            "type": "unknown_submitted", "node": marker_claim["node"], "node_type": "review",
+                            "state": "unknown_submitted", "status": "needs_you",
+                            "reason": "needs_human: no_eligible_review_lane",
+                            "attempt": marker_claim["attempt"], "fence": marker_claim["fence"],
+                        })
+                    self.next_round(reason, "openai")
+                    target = self.claim("blind_secondary")
+                    detail = self.detail(target)
+                    self.assertEqual(
+                        (detail["excluded"], detail["live_sibling"], detail["sibling_last_resort"],
+                         detail["sibling_accounts"]),
+                        ({"openai"}, False, False, frozenset()))
+                    self.assertEqual(self.route(target), "google")
+
     def test_claim_before_delivery_routes_against_the_new_revision(self):
         for pinned in (False, True):
             with self.subTest(pinned=pinned):
