@@ -1,0 +1,18 @@
+VERDICT: REJECT
+NONCE: fdb5a6ad09bf38d134f9da1f
+SHA: 955e0469c6874cd75198c54f29076db0bddc899e
+Task text compared with the original goal: same text, no departure.
+
+BLOCK 1 - src/workro/host_reservations.py:1242 (unsettled_submissions_locked, report_error=False): a seat request can be refused because of a bad ledger of another run without naming that ledger.
+Invariant (goal 3): "When it is the ledger of another run, it is set aside for this request only: one line on standard error names its path, every registry entry of that folder still counts as a held seat". Acceptance C: "the seat request of this run is answered, the path is named once".
+Cause: slots.take counts physical host seats through this function, before reserve() runs. The bad ledger is set aside there silently and the message is left to a later reserve(). When slots.take refuses, reserve() is never called. A mapped non-local seat (for example the VM acceptance path, dispatch.py _dispatch_seat) calls slots.take and never calls reserve() at all.
+Reproducer (run at this SHA): limits.json maps hosts.host-a to placements ["local"] with max_total 1 and max_heavy 1. Another run has one registry entry (node n1) and a ledger with a good submit row, the line "{torn", and another good row. slots.take("own-1", placement="local", ...) raises host_full and standard error is empty. With limit 3 and placements ["local","vm"], slots.take(..., placement="vm") is granted and standard error is also empty. At the base commit both calls failed with ledger_unreadable, so the cause was visible.
+Effect: the entries of the bad folder are never released while the ledger is bad, so the host can stay full for every run, with only host_full reported and nothing pointing to the file to repair.
+The tests fix the wrong behaviour in place: test_local_pool_with_host_alias_still_fills_physical_host and test_host_cap_counts_the_entries_of_a_bad_folder_once assert empty standard error. The head commit message also states that such a request gives no path warning.
+Expected: each request names the bad path exactly once, including when slots.take refuses or is the only check, and still only once when reserve() follows.
+
+NOTE 1 - host_reservations.py:1242: this function does not know the asking run, so a ledger of the asking run with an unknown event type is also set aside silently by slots.take (reproduced with placement "vm": granted; ledger_unreadable at base). Callers read their own ledger before asking, and reserve() still refuses for local seats; I did not show a full dispatch that gets past those checks.
+NOTE 2 - the diff is 401 added lines; the order says about 320.
+
+Checked without findings: append_many rollback, removal of a fragment, a complete last object without newline, the first error kept when the cut fails; in reserve(): own bad ledger refused, entries, release markers and folder registration kept, ledgers that cannot be opened.
+Tests run at this SHA, all passing: tests.test_ledger_torn_append (15), tests.test_ledger (27), tests.test_host_reservations (23), tests.test_s9_slots (31), tests.test_s9_host_occupancy (37), tests.test_s9_slot_hold (27). The full suite was not run.
