@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
-from tests.test_s9_stop_identity import unmaterialized_show
+from tests.test_s9_stop_identity import conflicting_activity, conflicting_row_fields, unmaterialized_show
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
 from workro import (
     accept, cursor_cloud, dispatch, exec_local, exec_local_report, exec_local_validate,
@@ -245,12 +245,15 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         first = (0, {"ok": True, "result": concise})
         proof = (0, {"ok": True, "result": full})
         origin = {**concise, "taskId": full["dispatch"]["taskId"], "runId": full["dispatch"]["runId"]}
+        row = {"dispatchId": self.sample, "projection": {"liveness": full["projection"]["liveness"]}}
         rest = [(0, {"ok": True, "result": result}) for result in (
             origin, [{"id": origin["taskId"], "status": "failed"}],
-            {"workers": [concise]}, {"workers": [concise]},
+            {"workers": [row]}, {"workers": [row]},
         )]
         with patch.dict(full["worker"], worktreeId="wt_x"):
             self.assertEqual(len(self._assert_refused([first, proof, *rest], "submission_live")), 2)
+        with patch.dict(row, concise):
+            self.assertEqual(len(self._assert_refused([first, proof, *rest], "submission_live")), 5)
         with patch.dict(rest[1][1]["result"][0], status="running"):
             unreadable = (1, "show unavailable")
             self.assertEqual(len(self._assert_refused([unreadable, proof, *rest], "submission_live")), 4)
@@ -258,6 +261,35 @@ class ConfirmedStopReleaseTests(CliFlowMixin, unittest.TestCase):
         self._assert_released(result, "orca_worker_show")
         self.assertEqual(calls[1], [*calls[0], "--full"])
         self.assertEqual(calls[2:], clean_stop_calls("orca", self.sample, "local", end_task=False))
+
+    def test_own_unmaterialized_proof_must_agree_with_each_read(self):
+        self._open_submit("local")
+        concise = {"dispatchId": self.sample, "state": "failed", "liveness": "unverifiable"}
+        origin = clean_stop_responses(self.sample)[:2]
+        del origin[0][1]["result"]["terminal"]
+        rows = [{"dispatchId": self.sample, "projection": {}} for _ in range(2)]
+        for stage in ("worktree_create", "released"):
+            full = unmaterialized_show(self.sample, stage)
+            responses = [(0, {"ok": True, "result": value}) for value in (concise, full)] + origin + [
+                (0, {"ok": True, "result": {"workers": [row]}}) for row in rows]
+            for record, count in ((full, 2), (rows[0], 5), (rows[1], 6)):
+                for block, key, value in conflicting_activity(record, stage):
+                    with self.subTest(stage=stage, call=count, key=key, value=value), patch.dict(block, {key: value}):
+                        self.assertEqual(len(self._assert_refused(responses, "submission_live")), count)
+            for row, count in zip(rows, (5, 6)):
+                for fields in conflicting_row_fields():
+                    with self.subTest(call=count, fields=fields), patch.dict(row, fields):
+                        self.assertEqual(len(self._assert_refused(responses, "submission_live")), count)
+        for fields in ({"cached": True}, {"partial": True}, {"stage": "server_record"}):
+            with self.subTest(fields=fields), patch.dict(full, fields):
+                self.assertEqual(len(self._assert_refused(responses, "submission_live")), 2)
+        with patch.dict(concise, waitingOnHuman=True):
+            self._assert_refused(responses, "submission_live")
+        concise.update(stage="released", liveness="exited", waitingOnHuman="unknown")
+        full["projection"]["stage"]["activity"] = "unknown"
+        rows[0].update(liveness="dead", waitingOnHuman=False)
+        result, _ = self._verify(*responses)
+        self._assert_released(result, "orca_worker_show")
 
 
 class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):

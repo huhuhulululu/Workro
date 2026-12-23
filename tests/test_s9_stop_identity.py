@@ -72,6 +72,38 @@ def unmaterialized_show(did: str, stage: str = "worktree_create") -> dict:
     }
 
 
+def conflicting_activity(record, stage):
+    projection = record["projection"]
+    missing = {"verdict": "unverifiable", "reason": "missing_status"}
+    yield record, "liveness", "live"
+    yield record, "liveness", None
+    yield record, "liveness", {"verdict": "dead"}
+    yield record, "liveness", "unverifiable"
+    yield record, "waitingOnHuman", True
+    yield record, "waitingOnHuman", 0
+    yield projection, "stage", None
+    yield projection, "stage", {"worker": "running"}
+    yield projection, "stage", {"dispatch": "dispatched"}
+    yield projection, "outcome", "succeeded"
+    yield projection, "liveness", {"verdict": "live"}
+    yield projection, "liveness", "exited"
+    yield projection, "liveness", {"verdict": False}
+    yield projection, "liveness", dict(missing, reason="other")
+    yield projection, "liveness", dict(missing, extra=True)
+    yield record, "history", [{"liveness": "live"}]
+    if stage == "released":
+        yield projection, "liveness", missing
+
+
+def conflicting_row_fields():
+    return (
+        {"agentTerminalHandle": "term_x"}, {"terminal": {"handle": "term_x"}},
+        {"worktreeId": "wt_x"}, {"resource": {"worktreeId": "wt_x"}},
+        {"projection": {"worktreeId": "wt_x"}}, {"projection": {"resource": {"worktreeId": "wt_x"}}},
+        {"workerState": "running"}, {"workerState": None}, {"dispatchStatus": "dispatched"},
+    )
+
+
 class _OriginOrca(successor.ScenarioOrca):
     def __init__(self, did: str, local_rows: int, remote_rows: int) -> None:
         super().__init__(did, page_size=100, full_pages=True)
@@ -101,6 +133,28 @@ class _OriginOrca(successor.ScenarioOrca):
 
 
 class StopIdentityTests(successor._StopSuccessorCase):
+    def test_conflicting_unmaterialized_activity_keeps_seat(self):
+        orca = self._open_unmaterialized()
+        row = orca.others[0]
+        did = row["dispatchId"]
+        for stage in ("worktree_create", "released"):
+            full = orca.origins[did] = unmaterialized_show(did, stage)
+            for record in (full, row):
+                for block, key, value in conflicting_activity(record, stage):
+                    with self.subTest(stage=stage, full=record is full, key=key, value=value), patch.dict(block, {key: value}):
+                        code, rows, _ = self._release(orca)
+                        self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                        self.assertEqual(self._seats(), 1)
+        for fields in conflicting_row_fields():
+            with self.subTest(fields=fields), patch.dict(row, fields):
+                code, rows, _ = self._release(orca)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(self._seats(), 1)
+        with patch.dict(orca.origins[did], unmaterialized_show(did)), patch.dict(row["projection"], liveness={
+            "verdict": "unverifiable", "reason": "missing_status",
+        }):
+            self._assert_released(self._release(orca))
+
     def _open_unmaterialized(self, count=1):
         orca = self._open_origin(local_rows=count, remote_rows=0)
         for row in orca.others:
@@ -147,6 +201,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
         orca = self._open_unmaterialized()
         _stopped(orca)
         for change in ({"agentTerminalHandle": "term_x"}, {"resource": {"worktreeId": "wt_x"}},
+                       {"agentTerminalHandle": "term_x", "resource": {"worktreeId": "wt_x"}},
                        {"projection": {"resource": {"worktreeId": "wt_x"}}}, {"taskId": None}):
             with self.subTest(change=change), patch.dict(orca.others[0]):
                 orca.read_index = 0
