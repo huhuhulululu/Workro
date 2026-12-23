@@ -140,6 +140,7 @@ def run(
 
     commit = None
     deadline = None
+    lock_wait_pr = None
     now = _monotonic if monotonic is None else monotonic
     pause = _sleep if sleep is None else sleep
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
@@ -195,6 +196,9 @@ def run(
                 argv.extend(["--allowed-file", name])
             for path in paths:
                 argv.extend(["--verdict", path])
+            # Refreshing the wave and its evidence can exhaust the remaining lock wait.
+            if lock_wait_pr == pr and now() >= deadline:
+                return finish("refused", f"ship_refused: {SHIP_BUSY}")
             rc, output = deps.ship(argv)
             lines = output.rstrip().splitlines()
             busy = bool(rc and lines and lines[-1] == SHIP_BUSY)
@@ -209,6 +213,7 @@ def run(
                     if deadline is None:
                         deadline = started + max(0.0, float(limit))
                     if wait():
+                        lock_wait_pr = pr
                         continue
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")

@@ -420,6 +420,25 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual((w.pauses, w.shipped), ([10.0, 10.0, 5.0], [7]))
         self.deps.deploy.assert_not_called()
 
+    def test_busy_retry_expires_while_reading_the_later_signature(self):
+        self.wave()
+        for elapsed in (15, 16):
+            with self.subTest(elapsed=elapsed):
+                w = self.world(busy=99)
+
+                def signature(repo, pr, head, risk):
+                    if pr == 8 and w.pauses:
+                        w.now += elapsed
+                        w.busy = 0
+                    return {"state": "signed"}
+
+                self.deps.request_signature.side_effect = signature
+                result = self.phase("refused", BUSY_REASON, **w.clock)
+                self.assertEqual(result["next_command"], "workro resume --run r1")
+                self.assertEqual((w.now, w.pauses, w.shipped), (10 + elapsed, [10], [7]))
+                self.assertEqual((w.merged, result["updates"]["merges"]), ([], {}))
+                self.deps.deploy.assert_not_called()
+
     def test_changes_during_the_lock_wait(self):
         self.wave()
         for change, reason in ((lambda w: w.prs.update({7: pull(head=LAST)}), "head_moved"),

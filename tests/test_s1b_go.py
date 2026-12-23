@@ -377,41 +377,50 @@ class GoEndToEndTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "gh-state.json").read_text())["merges"], 2)
 
     def test_two_runs_wait_for_the_lock_and_merge_in_turn(self):
-        runs = {}
-        for name in ("alpha", "beta"):
+        def go(name):
             self._set_orca({"tasks": [dict(_task(name, [f"src/pkg/{name}.py"]), verify=["python3 scripts/leak_scan.py"])]})
             rc, doc, _, err = self._go(f"Update {name}.", "--repo", REPO)
-            self.assertEqual((rc, doc["phase"], doc["reason"]), (20, "ship", "awaiting_signature"), err)
-            child, = json.loads((self.state / "entry" / doc["run"] / "journal.json").read_text())["children"]
-            runs[name] = (doc["run"], child["pr"])
-        self._sign()
-        directory = self.home / ".local/state/workro-ship" / ship.accept_core._canonical_sha256(REPO.lower())
-        third = ship.ship_lock(directory, self.base, readonly=False)
-        third.__enter__()
-        merges, done = [], {}
+            self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]),
+                             (20, "ship", "waiting", "deploy_by_hand"), (name, err))
 
-        def pause(_seconds):
-            # Beta starts while alpha waits. The third holder ends while both wait.
-            merges.append(self._gh_state()["merges"])
-            if len(merges) == 1:
-                done["beta"] = self._go("--resume", runs["beta"][0])
+        now = 0.0
+        signed, lock_waits = [], []
+
+        def pause(seconds):
+            nonlocal now
+            now += seconds
+            state = self._gh_state()
+            self.assertEqual(state["merges"], 0)
+            for pr, info in state["prs"].items():
+                if pr not in signed:
+                    self.assertEqual(self._signature_counts(state)[pr], 1)
+                    self._sign(info["head"]["sha"])
+                    signed.append(pr)
+                    return
+            # With its signature present, each order now waits for the third holder.
+            lock_waits.append(signed[-1])
+            if len(lock_waits) == 1:
+                go("beta")
             else:
-                third.__exit__(None, None, None)
+                self.assertEqual(lock_waits, signed)
+                holder.close()
 
-        with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 10.0), \
-                mock.patch.object(entry_ship, "_monotonic", side_effect=lambda: 0.0), \
-                mock.patch.object(entry_ship, "_sleep", side_effect=pause):
-            done["alpha"] = self._go("--resume", runs["alpha"][0])
-        for name, (rc, doc, _, err) in done.items():
-            self.assertEqual((rc, doc["phase"], doc["status"], doc["reason"]), (20, "ship", "waiting", "deploy_by_hand"), (name, err))
+        directory = self.home / ".local/state/workro-ship" / ship.accept_core._canonical_sha256(REPO.lower())
+        with (contextlib.ExitStack() as holder,
+              mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 10.0),
+              mock.patch.object(entry_ship, "_monotonic", side_effect=lambda: now),
+              mock.patch.object(entry_ship, "_sleep", side_effect=pause)):
+            holder.enter_context(ship.ship_lock(directory, self.base, readonly=False))
+            go("alpha")
+        alpha, beta = signed
         state = self._gh_state()
-        self.assertEqual((merges, state["merges"]), ([0, 0], 2))
-        first, second = (state["prs"][str(runs[name][1])]["merge_commit_sha"] for name in ("beta", "alpha"))
+        self.assertEqual((lock_waits, state["merges"]), ([alpha, beta], 2))
+        first, second = (state["prs"][pr]["merge_commit_sha"] for pr in (beta, alpha))
         self.assertEqual([self._git(self.remote, "rev-parse", f"{sha}^") for sha in (first, second)], [self.base, first])
         # Alpha was refused on the old main, and its only gate ran on the main that beta left.
         gates = [json.loads(path.read_text())["binding"] for path in directory.glob("run-*.json")]
         self.assertEqual(sorted((gate["pr"], gate["main"]) for gate in gates),
-                         sorted([(runs["beta"][1], self.base), (runs["alpha"][1], first)]))
+                         sorted([(int(beta), self.base), (int(alpha), first)]))
 
     def test_handoff_relative_state_directory(self):
         env = dict(os.environ, PYTHONPATH=str(ROOT_TREE / "src"), PATH=f"{ROOT_TREE / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
