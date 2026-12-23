@@ -1,0 +1,30 @@
+VERDICT: REJECT
+NONCE: 8271680fc2caa1da9cb76deb
+SHA: d7e928ebb9889aa7a4321fbfd8246cd49edd01e2
+
+Task text against goal: same requirements, numbers, limits and order. No departure found.
+
+BLOCK 1 - src/workro/ship.py, Hosted.pull (files=True: base.sha and changed_files) and its call in Hosted.check_open
+The change breaks an existing caller and an existing test module that passes on BASE.
+Invariant: only the failure handling of the ship reads changes; a record that is accepted today stays accepted. The commit text also says that other callers of Hosted still work as before.
+Cause: with high-tier-paths on, check_open now demands a non-empty base.sha in the pull record, before the verifier runs. The verifier in scripts/lib/deploy_gate.py only compares base.sha of its two reads, so a record without it in both reads is accepted on BASE. signature_request.request_signature also calls check_open and now gets pr_unverified.
+Reproducer: PYTHONPATH=src python3 -B -m unittest tests.test_s358_signature_request
+  BASE: Ran 9 tests, OK. This SHA: FAILED (failures=4):
+  test_r2_high_by_risk_or_path (risk=high and risk=normal): exit 3 instead of 20 (awaiting_signature)
+  test_r9_verifier_errors_pass_through: pr_unverified instead of statuses_unverified
+  test_r10_public_notice_only: exit 3 instead of 20
+Cause confirmed: with base.sha added to the fixture in memory, all 9 tests pass. tests/test_ship.py got exactly this fixture change; the other module was missed.
+The CI runs this module, so the CI would be red. The module is not in the allowed files, so the fix belongs in ship.py: for example, leave the first base.sha to the verifier, or demand it only when Hosted repeats reads (interval is set).
+
+NOTE 1 - src/workro/ship.py, signature_gap: "seen" starts empty for each page of statuses. An older 88/review on page 2 with an empty creator is reported as a gap although the newest one on page 1 is good. Reproduced with 101 statuses: BASE accepts, this SHA refuses with "statuses_unverified empty_field creator.login". Rare, but a resume cannot pass it.
+NOTE 2 - src/workro/ship.py, check_open: the verifier message is no longer printed for wrong values either (merger_untrusted, signature_untrusted, review_not_success). This keeps account names out of the last line, but the operator loses the cause. Say so in the pull request text.
+NOTE 3 - The diff adds 1112 lines; the order says about 200 including tests.
+NOTE 4 - The first commit says that no existing test had to change; a later commit changes the fixture in tests/test_ship.py. The pull request text must state this.
+
+Checks run on this SHA:
+tests.test_ship_read_retry: 26 OK
+tests.test_ship tests.test_s9_ship_fix tests.test_s9_ship_gaps: 71 OK
+tests.test_s9_ship_main_moved: 21 OK
+tests.test_s2_signatures: 11 run, 1 failure (test_earlier_closed_findings_preserved), same on BASE: rsync is not installed in the review environment. Not a finding.
+Also OK: tests.test_merge_gate, tests.test_rule_bundle, tests.test_s1b_bot_repo, tests.test_s2_entry_ship
+Not run: the full suite.
