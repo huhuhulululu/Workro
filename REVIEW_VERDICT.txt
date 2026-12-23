@@ -1,0 +1,25 @@
+VERDICT: REJECT
+NONCE: d8fa4ab993399434ef489588
+SHA: 11ff20e2d2f88b820a3aa5c989c97eb991e7fafa
+
+Task text against goal: no added, missing or changed requirement found.
+
+BLOCK 1: after a capacity refusal, real routes and calls are neither counted nor bounded.
+Location: src/workro/slot_hold.py:427 (hold_clock sets task.review_deadline = None), :565-566 (no resume while dispatch_cap_retry is set), :617-625 (resume only after a dispatch that was not refused, and not at all before a submitted one).
+Invariant: "The clock counts the time in which the driver works on the coordination: the review, the feedback, the routes and the calls." Only "the time in which the rework writer waits for a free seat or for capacity does not count". Acceptance E: "12 minutes of real coordination end with needs_human as today."
+Problem: the first refusal stops the clock. It stays stopped through the later route and dispatch, also when capacity is already free and that route or dispatch is the one that succeeds.
+Reproducer (new test harness, virtual clock, rework state started=seen=now, route and dispatch cost 1 s each):
+  1. local pool cap 0, so the first dispatch is refused with pool_cap_reached;
+  2. the first 0.25 s pause sets the cap to 1 and the cost of the next dispatch (or of the next route) to 780 s;
+  3. result at this commit: placement local, the order goes on, spent = 2.0 after 783.25 s;
+  4. the same probe on the base commit: needs_human, "review stop-loss elapsed (12-minute coordination budget ...)".
+The seat variant (max_inflight_dispatches full, freed after 0.25 s, next route 780 s) also goes on with spent = 2.0; the base commit gives needs_human.
+Second effect: with the deadline at None, run_review_bounded runs the child without any timeout. With a 2 s budget and a real 6 s child, the running clock stops it at 2.0 s with needs_human; after hold_review_clock the child runs its full 6 s. The capacity wait is only checked between calls, so a route or dispatch that hangs in this state is bounded by neither the review clock nor the capacity wait of the driver.
+Expected: refused polls may stay free of charge, but the call that finds capacity must count, and each call made during the wait needs a bound that already exists (for example the time that was left when the clock was held).
+
+NOTE 1: tests/test_resume_after_backpressure.py, test_wait_for_a_seat_or_for_capacity_is_not_counted fixes this behaviour: expected_spent leaves out the last successful route or dispatch. test_coordination_around_a_capacity_wait_still_expires covers a long dispatch after a seat wait, but no long successful route after a wait and no long successful dispatch after a pool refusal.
+NOTE 2: bin/workro-run:330 uses the plain deadline of resume_review, so the short feedback step before drive leaves no "seen" note. A kill there loses only that step. That file is outside this order.
+
+Checked without a finding: goal 1 (backpressure and orca_probe_failed receipts, submit row, open write-ahead claim, other receipts, new fence with the same attempt number), old state files, needs_human latch, writer expiry.
+Tests: test_resume_after_backpressure passed as one module (14). Run one test per process, all passed: test_s9_slot_hold (27), test_s9_rework_writer_fallback with test_s9_review_leg_deadline (23), test_s9_collect_deadline with test_run_local_poll_missing and test_writer_next_attempt (69).
+Gap: test_s9_slot_hold as one module did not finish within 200 s here. A 100 s run of the base commit stopped at the same test as this commit, so this is not a finding. The full suite was not run.
