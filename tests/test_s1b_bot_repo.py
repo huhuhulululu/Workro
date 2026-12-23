@@ -209,6 +209,27 @@ class BotRepoTests(unittest.TestCase):
         self.assertEqual((self.journal()["merges"], self.calls), ({"7": self.main}, [*calls, ("drive", self.main)]))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_later_moved_head_preserves_merges_from_before_resume(self):
+        self.policy(local_only=False)
+        self.specs = [*TWO, {"id": "c", "depends_on": ["a", "b"]}]
+        for first_recorded in (False, True):
+            with self.subTest(first_recorded=first_recorded):
+                self.pulls.clear()
+                self.main = "1" * 40
+                self.begin()
+                self.merge(7)
+                if first_recorded:
+                    self.resume("ship", "waiting", "awaiting_bot_merge")
+                before = self.journal()["merges"]
+                self.assertEqual(before, {"7": self.main} if first_recorded else {})
+                calls = list(self.calls)
+                self.merge(8, head={"sha": "f" * 40})
+                self.resume("ship", "refused", "head_moved")
+                journal = self.journal()
+                self.assertEqual(journal["merges"], before)
+                self.assertEqual((journal["wave"], self.calls), (1, calls))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_every_pull_request_of_the_wave_must_merge(self):
         self.specs = [*TWO, {"id": "c", "depends_on": ["a"]}]
         self.begin()

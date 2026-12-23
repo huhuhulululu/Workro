@@ -85,8 +85,9 @@ def run(run_dir, journal, *, deps):
         merged = info.get("merged")
         if not merged and info.get("state") != "open":
             return refuse("pr_not_open")
-        # A merge of another head holds content that no recorded verdict covers.
         if (info.get("head") or {}).get("sha") != head:
+            # Discard merges observed during this pass, keeping those already recorded.
+            merges = journal["merges"]
             return refuse("head_moved")
         if merged:
             commit = _normalize_git_sha(info.get("merge_commit_sha"))
