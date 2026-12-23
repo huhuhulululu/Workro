@@ -1,0 +1,17 @@
+VERDICT: APPROVE
+NONCE: 591fb4ca68249ee4218bae42
+SHA: 99ec8e02541b649bf9f84d63c2127ff46a3b807b
+No blocking findings. Scope: security review of 19564669..99ec8e02.
+
+Non-blocking:
+1. [low] src/workro/cursor_cloud.py _extract_cursor_api_base: accepts http:// and any host, and the API key is then sent there as Basic auth. The dispatch script's validate_api pins https and api.cursor.com before sending. Confirmed by calling the function: http://api.cursor.com and https://other.example.test are both accepted. Exploiting this needs a changed operator-owned dispatch script, which is already trusted. Suggest requiring https except for 127.0.0.1, and pinning the host.
+2. [low] _fetch_cursor_agent_status: the 5s timeout is per socket operation, not total, so a slowly dripped reply could hold collect past its deadline. Read from code, not reproduced.
+3. [nit] _verify_cursor_branch no longer has any caller in the repository.
+4. [nit] docs/operator-guide.md does not list the new reason cursor_finished_without_marker or the 60s grace period.
+
+Checked by reading: redirects are refused; the reply is size-capped and must match the agent id; replies echoing the key are rejected; key file owner/mode/symlink checks; agent id is bound to the ledger submit's attempt, fence and branch; the head is re-read after FINISHED, and ancestry, mode and scope checks still apply; merge-pr.sh keeps its gate, denylist and signature checks ahead of a single argv-based merge call.
+
+Tests: test_cursor_cloud, test_s2_signatures, test_s9_cursor_done and test_ops_scripts: 101 passed, 2 failed. Both failures also occur on BASE and come from the review container:
+- test_earlier_closed_findings_preserved: rsync is not installed.
+- test_d1_merge_pr_denylist_missing_or_unreadable_refuses: running as root bypasses chmod 000; it passes as a non-root user.
+The full suite was not run, and no live Cursor or GitHub merge call was made.
