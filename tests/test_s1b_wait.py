@@ -532,7 +532,7 @@ class EntryWaitTests(unittest.TestCase):
             plan_specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
         )
         legacy_jpath = legacy_dir / "journal.json"
-        os.utime(legacy_jpath, (1_600_000_000.0, 1_600_000_000.0))
+        os.utime(legacy_dir / "goal.md", (1_600_000_000.0, 1_600_000_000.0))
         legacy_before = legacy_jpath.read_bytes()
         with self._hold_run_lock(legacy_dir):
             deps_new = _WaitDeps(
@@ -547,6 +547,40 @@ class EntryWaitTests(unittest.TestCase):
         self.assertIn("legacy-0", err_new)
         self.assertEqual(legacy_jpath.read_bytes(), legacy_before)
         self.assertNotIn("started_at", json.loads(legacy_jpath.read_text(encoding="utf-8")))
+
+    def test_legacy_order_survives_journal_rewrites_and_resume(self):
+        specs = [{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}]
+        older = self._make_peer_run("older", started_at=100, plan_specs=specs)
+        legacy = self._make_peer_run("legacy", started_at=None, plan_specs=specs)
+        later = self._make_peer_run("later", started_at=300, plan_specs=specs)
+        journal = legacy / "journal.json"
+        os.utime(legacy / "goal.md", (200, 200))
+        os.utime(journal, (200, 200))
+        with self._hold_run_lock(older):
+            result, err = self._resume(legacy.name, self._wait_deps())
+        self.assertEqual(result["reason"], "awaiting_files", err)
+        self.assertNotIn("started_at", json.loads(journal.read_text()))
+        os.utime(journal, (400, 400))
+
+        with self._hold_run_lock(later):
+            deps = self._wait_deps()
+            result, err = self._resume(legacy.name, deps)
+        self.assertEqual(result["reason"], "awaiting_ship", err)
+        self.assertEqual(len(deps.drive_journals), 1)
+
+        doc = json.loads(journal.read_text())
+        doc.update(phase="drive", status="running", children=[])
+        entry._write_json(journal, doc)
+        os.utime(journal, (400, 400))
+        writer = dict(type="submit", node="legacy-1-impl", node_type="implement",
+                      status="submitted", attempt=1, fence=1)
+        (legacy / "engine" / "ledger.jsonl").write_text(json.dumps(writer) + "\n")
+        with self._hold_run_lock(legacy):
+            deps = self._wait_deps()
+            result, err = self._resume(later.name, deps)
+        self.assertEqual(result["reason"], "awaiting_files", err)
+        self.assertIn("legacy", err)
+        self.assertFalse(deps.drive_journals)
 
     def test_d_refused_in_split_does_not_block_but_running_split_does(self) -> None:
         # Refused in split -> finished -> run 2 does not wait.

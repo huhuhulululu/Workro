@@ -37,7 +37,7 @@ def _read_regular_json(path):
 
 def _journal_order_time(journal, path):
     if "started_at" not in journal:
-        return path.stat().st_mtime
+        return path.with_name(journal["goal_file"]).stat().st_mtime
     value = journal["started_at"]
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError("invalid started_at")
