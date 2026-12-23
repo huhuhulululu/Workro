@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from workro import entry
+from workro.ledger import Ledger
 
 GOAL = "Deliver one small module."
 KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared".split())
@@ -110,7 +111,7 @@ class EntryAcceptanceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve() / "state"
+        self.root = Path(os.path.realpath(tmp.name)) / "state"
         self.deps = EntryDeps(self.root)
 
     def test_happy_path(self):
@@ -156,7 +157,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         for index, (phase, wave) in enumerate(stops):
             for stage in ("after_result", "after_write"):
                 with self.subTest(phase=phase, wave=wave, stage=stage), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp).resolve() / "state"
+                    root = Path(os.path.realpath(tmp)) / "state"
                     deps = EntryDeps(root)
                     process = subprocess.run([sys.executable, "-B", "-c", script, root, stage, phase, str(wave)], timeout=10)
                     self.assertEqual(process.returncode, 77)
@@ -233,7 +234,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         )
         for op_risk, model_specs, expected in cases:
             with self.subTest(op_risk=op_risk), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve() / "state"
+                root = Path(os.path.realpath(tmp)) / "state"
                 deps = EntryDeps(root)
                 deps.split = lambda *a, specs=model_specs: list(specs)
                 deps.drive = lambda run, specs, j: [dict(task=Path(s).stem, child_run=f"{run}-{i}", spec=s, pr=i, head="deadbeef",
@@ -291,7 +292,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertEqual(sum(c[0] == "drive" for c in deps.calls()), 2)
 
         with tempfile.TemporaryDirectory() as tmp:
-            root2 = Path(tmp).resolve() / "state"
+            root2 = Path(os.path.realpath(tmp)) / "state"
             bad_deps = EntryDeps(root2, specs=[{"id": "a", "verify": ["echo a"]},
                                                {"id": "b", "depends_on": ["c"], "verify": ["echo b"]},
                                                {"id": "c", "depends_on": ["b"], "verify": ["echo c"]}])
@@ -305,7 +306,7 @@ class EntryAcceptanceTests(unittest.TestCase):
     def test_old_journal_forms_resume_into_next_wave_and_keep_recorded_base(self):
         for reason, merges in (("awaiting_ship", {}), ("deploy_by_hand", {"1": "deadbeef"})):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve() / "state"
+                root = Path(os.path.realpath(tmp)) / "state"
                 deps = EntryDeps(root)
                 start(root, deps)
                 run_dir = next((root / "entry").iterdir())
@@ -313,6 +314,9 @@ class EntryAcceptanceTests(unittest.TestCase):
                 old = json.loads(jpath.read_text())
                 old.pop("wave", None)
                 old.pop("wave_specs", None)
+                old.pop("engine_commit")
+                old.pop("engine_prepared")
+                old["children"][0].pop("engine_state_dir")
                 old.update(phase="ship", status="waiting", reason=reason, merges=merges)
                 jpath.write_text(json.dumps(old))
                 res = entry.resume(run_dir.name, state_root=root, deps=deps)
@@ -320,10 +324,12 @@ class EntryAcceptanceTests(unittest.TestCase):
                 j2 = json.loads(jpath.read_text())
                 self.assertEqual((j2["wave"], j2["deferred"], [c["child_run"] for c in j2["children"]]),
                                  (2, [], [f"{run_dir.name}-1", f"{run_dir.name}-w2-1"]))
+                self.assertEqual([c.get("engine_state_dir") for c in j2["children"]],
+                                 [old["state_dir"], str(run_dir / "engine-w2")])
 
         # Recorded base is preserved when drive is resumed after main advances.
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve() / "state"
+            root = Path(os.path.realpath(tmp)) / "state"
             deps = EntryDeps(root)
             start(root, deps)
             run_dir = next((root / "entry").iterdir())
@@ -338,6 +344,31 @@ class EntryAcceptanceTests(unittest.TestCase):
             self.assertEqual(res["reason"], "awaiting_ship")
             j2 = json.loads(jpath.read_text())
             self.assertEqual((j2["base_sha"], j2["children"][-1]["base_sha"]), (pinned, pinned))
+
+    def test_old_drive_switches_ledgers_only_before_dispatch(self):
+        start(self.root, self.deps)
+        run = next((self.root / "entry").iterdir())
+        path = run / "journal.json"
+        old = json.loads(path.read_text())
+        old.pop("engine_commit")
+        old.pop("engine_prepared")
+        child_run = f"{run.name}-w2-1"
+        old.update(phase="drive", wave=2, wave_specs=[str(run / "b.spec.json")],
+                   merges={"1": "deadbeef"}, deferred=[])
+        (run / "b.spec.json").write_text(json.dumps({"risk": "normal"}))
+        # Even a refused ownership check can leave a child directory and handover.
+        (run / "engine" / "runs" / child_run).mkdir(parents=True)
+        ledger = Ledger(old["state_dir"])
+        for event, directory in (("handover", "engine-w2"), ("submit", "engine")):
+            with self.subTest(event=event):
+                ledger.append({"type": event, "node": child_run + "-impl"})
+                path.write_text(json.dumps(old))
+                result = entry.resume(run.name, state_root=self.root, deps=self.deps)
+                self.assertEqual(result["reason"], "awaiting_ship")
+                resumed = json.loads(path.read_text())
+                self.assertEqual(resumed["state_dir"], str(run / directory))
+                self.assertEqual(resumed["children"][-1]["engine_state_dir"], str(run / directory))
+                self.assertEqual((resumed["engine_commit"], resumed["engine_prepared"]), ("", False))
 
     def test_engine_commit_hooks_pre_worker_writes_and_wave_state_dirs(self):
         sha1, sha2 = "1" * 40, "2" * 40

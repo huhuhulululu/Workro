@@ -625,7 +625,7 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
             prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
         self.assertEqual(def_moved.exception.reason, "engine_checkout_head_moved")
         self.assertIn("last-deployed", def_moved.exception.detail)
-        shutil.rmtree(default_info.checkout)
+        default_info.checkout.rename(self.tmp / "moved-checkout")
 
         # Pointer moves to newer_commit; explicit commit prepares deployed_commit without touching pointer.
         _write_pointer(self.deploy_root, self.newer_commit)
@@ -638,7 +638,7 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
             config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
         )
         self.assertEqual((reused.checkout, reused.reused), (pinned.checkout, True))
-        shutil.rmtree(pinned.checkout)
+        saved = pinned.checkout.rename(self.tmp / "saved-checkout")
         with self.assertRaises(EngineCheckoutRefused) as missing:
             prepare_engine_checkout(
                 config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
@@ -648,7 +648,11 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
         self.assertFalse(pinned.checkout.exists())
 
         # Restored checkout checks dirty, attached HEAD, and moved HEAD without repairing or deleting.
-        restored = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit)
+        saved.rename(pinned.checkout)
+        restored = prepare_engine_checkout(
+            config_dir=self.cfg_dir, environ=self.environ, commit=self.deployed_commit, allow_create=False
+        )
+        self.assertTrue(restored.reused)
         stray = restored.checkout / "dirty.txt"
         stray.write_text("dirty\n", encoding="utf-8")
         with self.assertRaises(EngineCheckoutRefused) as dirty:

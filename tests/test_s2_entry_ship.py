@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,7 @@ class EntryShipTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.run_dir = Path(temp.name)
+        self.run_dir = Path(os.path.realpath(temp.name))
         self.engine = self.run_dir / "engine"
         self.ledger = Ledger(str(self.engine))
         spec = self.run_dir / "spec.json"

@@ -1052,6 +1052,76 @@ sys.exit(cli.main())
         j_f2_after = json.loads(j_f2_path.read_text())
         self.assertEqual((j_f2_after["engine_commit"], j_f2_after["engine_prepared"]), (self.engine_sha_2, True))
 
+    def test_old_drive_before_wave_two_uses_a_fresh_ledger(self):
+        self._set_orca({"tasks": [
+            dict(_task("alpha", ["src/pkg/alpha.py"]), verify=["python3 scripts/leak_scan.py"], owned_interfaces=["pkg.alpha"]),
+            dict(_task("beta", ["src/pkg/alpha.py", "src/pkg/beta.py"], depends_on=[
+                {"id": "alpha", "evidence": {"kind": "interface", "ref": "pkg.alpha"}}]),
+                 verify=["python3 scripts/leak_scan.py"], imports=["pkg.alpha"]),
+        ]})
+        rc, doc, _, err = self._go("Change alpha twice.", "--repo", REPO)
+        self.assertEqual((rc, doc["reason"], doc["deferred"]), (20, "awaiting_ship", ["beta"]), err)
+        run_dir = self.state / "entry" / doc["run"]
+        path = run_dir / "journal.json"
+        self._sign()
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self._go("--resume", doc["run"])
+        old = json.loads(path.read_text())
+        self.assertEqual((old["phase"], old["wave"], len(old["merges"])), ("drive", 2, 1))
+        # The old entry point advanced the wave but kept the shared engine directory.
+        second = run_dir / "engine-w2"
+        second.rmdir()
+        old["state_dir"] = str(run_dir / "engine")
+        old["children"][0].pop("engine_state_dir")
+        old.pop("engine_commit")
+        old.pop("engine_prepared")
+        path.write_text(json.dumps(old))
+        # The wave pin still lives under the old state_dir when the journal is read.
+        batch = Path(old["state_dir"]) / "runs" / (doc["run"] + "-w2")
+        batch.mkdir()
+        (batch / "engine.json").write_text(json.dumps({"commit": self.engine_sha}))
+        self._write_pointer(self.engine_sha_2)
+        rc, doc, _, err = self._go("--resume", doc["run"])
+        self.assertEqual((rc, doc["reason"]), (20, "awaiting_ship"), err)
+        resumed = json.loads(path.read_text())
+        self.assertEqual((resumed["state_dir"], second.stat().st_mode & 0o777), (str(second), 0o700))
+        self.assertEqual([c["engine_state_dir"] for c in resumed["children"]], [old["state_dir"], str(second)])
+        self.assertEqual((resumed["engine_commit"], resumed["engine_prepared"]), (self.engine_sha, True))
+        self.assertEqual(self._pin_from_cmd(self._drive_cmds[-1][0]), self.engine_sha)
+        self.assertEqual(len(self._gh_state()["prs"]), 2)
+
+    def test_old_drive_with_only_child_record_takes_pointer_after_pr(self):
+        write = entry._write_json
+
+        def stop_before_ship(path, data):
+            if path.name == "journal.json" and data["phase"] == "ship":
+                raise KeyboardInterrupt
+            write(path, data)
+
+        with mock.patch.object(entry, "_write_json", side_effect=stop_before_ship), self.assertRaises(KeyboardInterrupt):
+            self._go("Open one PR.", "--repo", REPO)
+        path, = (self.state / "entry").glob("*/journal.json")
+        old = json.loads(path.read_text())
+        old.pop("engine_commit")
+        old.pop("engine_prepared")
+        path.write_text(json.dumps(old))
+        runs = Path(old["state_dir"]) / "runs"
+        child_record = runs / (old["run"] + "-1") / "engine.json"
+        self.assertEqual(json.loads(child_record.read_text())["commit"], self.engine_sha)
+        self.assertFalse((runs / old["run"] / "engine.json").exists())
+        checkouts = self.droot / "checkouts"
+        (checkouts / self.engine_sha).rename(self.root / "saved-checkout")
+        self._write_pointer(self.engine_sha_2)
+        starts = self._orca_starts()
+        rc, doc, _, err = self._go("--resume", old["run"])
+        self.assertEqual((rc, doc["reason"]), (20, "awaiting_ship"), err)
+        resumed = json.loads(path.read_text())
+        self.assertEqual((resumed["engine_commit"], resumed["engine_prepared"]), (self.engine_sha_2, True))
+        self.assertEqual(self._git(checkouts / self.engine_sha_2, "rev-parse", "HEAD"), self.engine_sha_2)
+        self.assertFalse((checkouts / self.engine_sha).exists())
+        self.assertEqual(self._orca_starts(), starts)
+        self.assertEqual((len(self._drive_cmds), len(self._gh_state()["prs"])), (1, 1))
+
     def test_engine_pin_two_concurrent_go_runs(self):
         # Acceptance G: two go runs on two engine commits work at the same time from their own checkouts and --engine-pin.
         class _Stop(BaseException):

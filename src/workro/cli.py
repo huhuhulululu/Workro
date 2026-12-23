@@ -2078,24 +2078,15 @@ class _GoDeps:
             raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
         return pointer
     def _wave_engine_json_commit(self, journal, resume_cmd=""):
-        batch_id = entry._wave_batch_id(journal)
-        runs_dir = Path(journal["state_dir"]) / "runs"
+        # Only the batch record pins an old go journal. Individual children can
+        # already have PRs in the ledger even when the batch has no record.
+        batch_dir = Path(journal["state_dir"]) / "runs" / entry._wave_batch_id(journal)
         try:
-            rec = engine_pin.read_record(runs_dir / batch_id)
-            if rec is not None and isinstance(rec.get("commit"), str) and rec["commit"]:
-                return rec["commit"]
-            wave_specs = journal["wave_specs"] if journal.get("wave_specs") is not None else journal.get("specs", [])
-            commits = []
-            for index in range(1, len(wave_specs) + 1):
-                crec = engine_pin.read_record(runs_dir / f"{batch_id}-{index}")
-                if crec is not None and isinstance(crec.get("commit"), str) and crec["commit"]:
-                    commits.append(crec["commit"])
+            record = engine_pin.read_record(batch_dir)
         except engine_pin.EngineStartRefused as exc:
             print(f"engine_checkout: {exc.reason}: {exc.detail}", file=sys.stderr)
             raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
-        if len(set(commits)) > 1:
-            raise entry.PhaseRefused("engine_record_invalid", resume_cmd)
-        return commits[0] if commits else None
+        return record.get("commit") if record else None
     def engine_commit(self, journal):
         self._bind(journal)
         return self._resolve_pointer_commit(self.resume_command(journal))
