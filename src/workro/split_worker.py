@@ -6,6 +6,7 @@ from functools import partial
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 import re
 import subprocess
@@ -126,7 +127,7 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
     return reply
 
 
-def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, runner, launch_runner, timeout_s, on_stage):
+def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, runner, launch_runner, timeout_s, poll_s, clock, sleep, on_stage):
     repo = node["repo"]
     repo_selector = cfg.repo_selectors.get(repo)
     if not orca_probe.is_valid_repo_selector(repo_selector):
@@ -150,58 +151,69 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
     token = f"split:{work_dir.name[:16]}:{attempt}"
     env = exec_local._scrubbed_worker_env()
     env.pop(DRIVER_SLOT_ENV, None)
-    reserved = started = False
-    try:
-        with host_reservations.launch_guard(cfg_dir) as (launch_id, launch_fd):
-            reserved, reason = host_reservations.reserve("local", "local", token, attempt, work_dir.parent.parent,
-                config_dir=cfg_dir, launch_id=launch_id, runner=runner)
-            if not reserved:
-                raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason}")
-            state = {"attempt": attempt, "status": "starting", "attempt_token": token, "fence": attempt,
-                     "launch_id": launch_id, "reply_path": str(reply_path), "spec_path": str(spec_path)}
-            _save_state(work_dir, state)
-            if on_stage is not None:
-                on_stage("intent", work_dir)
-            start = launch_runner or partial(exec_local.default_runner, pass_fds=(launch_fd,))
-            try:
-                level, _ = _derive_split_data_level(repo)
-                if level != node.get("data_level", level):
-                    raise SplitRefused("split_policy_changed", "Repository policy changed after routing. Retry split.")
-            except SplitRefused as exc:
-                state.update(status="closed", closed_reason=exc.kind)
-                _save_state(work_dir, state)
-                raise
-            started = True
-            try:
-                output = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=timeout_s).stdout
-            except subprocess.TimeoutExpired as exc:
-                output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
-            except (OSError, exec_local.ExecLocalError) as exc:
-                raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from exc
-            receipt = orca_probe.parse_receipt_line(output)
-            if not receipt:
-                raise SplitRefused("split_start_unknown", f"split start returned no dispatch id. Inspect {work_dir}")
-            did, terminal = receipt["dispatchId"], receipt.get("terminal")
-            if not host_reservations.is_valid_terminal_handle(terminal):
-                _, _, shown = exec_local._read_orca_worker_stopped({"sample_ref": did, "placement": "local"},
-                    resolved_placement="local", runner=runner, config_dir=cfg_dir)
-                if shown and shown.get("dispatchId") == did:
-                    terminal = shown.get("terminal")
-            state.update(status="running", dispatch_id=did, terminal=terminal)
-            # Keep the launch guard through registry contention until the seat belongs to the worker.
-            if host_reservations.is_valid_terminal_handle(terminal):
-                while True:
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    wait_deadline = clock() + timeout_s
+    while True:
+        reserved = started = False
+        try:
+            with host_reservations.launch_guard(cfg_dir) as (launch_id, launch_fd):
+                reserved, reason = host_reservations.reserve("local", "local", token, attempt, work_dir.parent.parent,
+                    config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+                if reserved:
+                    state = {"attempt": attempt, "status": "starting", "attempt_token": token, "fence": attempt,
+                             "launch_id": launch_id, "reply_path": str(reply_path), "spec_path": str(spec_path)}
+                    _save_state(work_dir, state)
+                    if on_stage is not None:
+                        on_stage("intent", work_dir)
+                    start = launch_runner or partial(exec_local.default_runner, pass_fds=(launch_fd,))
                     try:
-                        host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
-                        break
-                    except host_reservations.HostReservationError as exc:
-                        if exc.code != "reservation_lock_timeout":
-                            _save_state(work_dir, state)
-                            raise
-            _save_state(work_dir, state)
-    finally:
-        if reserved and not started:
-            host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+                        level, _ = _derive_split_data_level(repo)
+                        if level != node.get("data_level", level):
+                            raise SplitRefused("split_policy_changed", "Repository policy changed after routing. Retry split.")
+                    except SplitRefused as exc:
+                        state.update(status="closed", closed_reason=exc.kind)
+                        _save_state(work_dir, state)
+                        raise
+                    started = True
+                    try:
+                        output = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=timeout_s).stdout
+                    except subprocess.TimeoutExpired as exc:
+                        output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+                    except (OSError, exec_local.ExecLocalError) as exc:
+                        raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from exc
+                    receipt = orca_probe.parse_receipt_line(output)
+                    if not receipt:
+                        raise SplitRefused("split_start_unknown", f"split start returned no dispatch id. Inspect {work_dir}")
+                    did, terminal = receipt["dispatchId"], receipt.get("terminal")
+                    if not host_reservations.is_valid_terminal_handle(terminal):
+                        _, _, shown = exec_local._read_orca_worker_stopped({"sample_ref": did, "placement": "local"},
+                            resolved_placement="local", runner=runner, config_dir=cfg_dir)
+                        if shown and shown.get("dispatchId") == did:
+                            terminal = shown.get("terminal")
+                    state.update(status="running", dispatch_id=did, terminal=terminal)
+                    # Keep the launch guard through registry contention until the seat belongs to the worker.
+                    if host_reservations.is_valid_terminal_handle(terminal):
+                        while True:
+                            try:
+                                host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
+                                break
+                            except host_reservations.HostReservationError as exc:
+                                if exc.code != "reservation_lock_timeout":
+                                    _save_state(work_dir, state)
+                                    raise
+                    _save_state(work_dir, state)
+                    break
+        finally:
+            # A held launch guard makes release treat the reservation as live.
+            if reserved and not started:
+                host_reservations.release(token, attempt, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
+        if reason != "pool_cap_reached":
+            raise SplitRefused(reason or "pool_cap_reached", f"local seat refused: {reason}")
+        remaining = wait_deadline - clock()
+        if remaining <= 0:
+            raise SplitRefused("pool_cap_reached", "local seat refused: pool_cap_reached")
+        sleep(min(poll_s, remaining) if poll_s > 0 else remaining)
     if on_stage is not None:
         on_stage("dispatched", work_dir)
     return state
@@ -245,7 +257,7 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                 cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
                 if not state or state["status"] == "closed":
                     state = _start(work_dir, state.get("attempt", 0) + 1, brief, base_sha, node, decision,
-                                   cfg, cfg_dir, run, runner, timeout_s, on_stage)
+                                   cfg, cfg_dir, run, runner, timeout_s, poll_s, clock, sleep, on_stage)
                 return _settle(work_dir, state, cfg, cfg_dir, run, timeout_s=timeout_s, poll_s=poll_s,
                                clock=clock, sleep=sleep, on_stage=on_stage)
         except (exec_local.ExecLocalError, host_reservations.HostReservationError) as exc:
