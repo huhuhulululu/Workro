@@ -11,6 +11,45 @@ COOLDOWN_SECONDS = 60 * 60
 # Pre-submit refusals made locally or by the scheduler before any VM or lane work: they say
 # nothing about the lane's health, so they must not start a trial cooldown.
 _LOCAL_REFUSAL_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap", "lane_cooldown", "lane_paused"})
+_AMBIGUOUS_VERIFY_EXIT_CODES = frozenset({124, 126, 127})
+
+
+def _reason_head(reason):
+    if not isinstance(reason, str):
+        return ""
+    return reason.split(":", 1)[0]
+
+
+def _ordinary_test_exit_code(code):
+    if type(code) is not int or not -255 <= code <= 255 or code == 0:
+        return False
+    if code in _AMBIGUOUS_VERIFY_EXIT_CODES or code < 0 or code >= 128:
+        return False
+    return True
+
+
+def _vm_free_clear_red_test(event):
+    """A vm_free vm_accept receipt that ran verify and failed only on ordinary test exits."""
+    if (event.get("type") != "receipt" or event.get("status") != "failed"
+            or event.get("node_type") != "vm_accept" or event.get("placement") != "vm_free"):
+        return False
+    if _reason_head(event.get("reason")) != "verify_failed":
+        return False
+    results = event.get("verification_results")
+    if not isinstance(results, list) or not results:
+        return False
+    saw_red_test = False
+    for result in results:
+        if not isinstance(result, dict):
+            return False
+        code = result.get("exit_code")
+        if code == 0:
+            continue
+        if _ordinary_test_exit_code(code):
+            saw_red_test = True
+        else:
+            return False
+    return saw_red_test
 
 
 def _timestamp(value):
@@ -77,6 +116,8 @@ def lane_limits(events, lanes, now, *, enabled=None):
         if dispatch._is_open_submit(event):
             starts.setdefault(lane, instant)
         elif _local_refusal(event):
+            continue
+        elif _vm_free_clear_red_test(event):
             continue
         elif kind == "unknown_submitted" or (kind == "receipt" and event.get("status") in ("failed", "before_submit_point", "submit_not_started")):
             start = starts.get(lane, instant)

@@ -46,6 +46,42 @@ class LaneTrialTests(unittest.TestCase):
                     "reason": "workro_inflight_cap", "timestamp": 20}]
         self.assertEqual(lane_limits(unknown, lanes, 21, enabled=enabled), {"first": 0})
 
+    def test_vm_free_clear_red_verify_failed_does_not_start_trial_cooldown(self):
+        from workro.plane_status import lane_limits
+
+        lanes, enabled = [{"id": "instabox-vm"}], {"instabox-vm": 10}
+        verify_item = {"exit_code": 1, "duration_ms": 10, "output_tail": "FAILED"}
+        clear_red = dict(type="receipt", state="failed", status="failed", node="verify-1", lane="instabox-vm",
+                         placement="vm_free", node_type="vm_accept", reason="verify_failed", timestamp=20,
+                         verification_results=[verify_item])
+        self.assertEqual(lane_limits([clear_red], lanes, 21, enabled=enabled), {"instabox-vm": 1})
+        with_reason = dict(clear_red, reason="verify_failed: runner detail")
+        self.assertEqual(lane_limits([with_reason], lanes, 21, enabled=enabled), {"instabox-vm": 1})
+
+    def test_other_vm_accept_failures_still_start_trial_cooldown(self):
+        from workro.plane_status import lane_limits
+
+        lanes, enabled = [{"id": "instabox-vm"}], {"instabox-vm": 10}
+        verify_item = {"exit_code": 1, "duration_ms": 10, "output_tail": ""}
+        base = dict(type="receipt", state="failed", status="failed", node="verify-1", lane="instabox-vm",
+                    node_type="vm_accept", timestamp=20)
+        cases = (
+            dict(base, placement="vm_free", reason="vm_timeout", verification_results=[]),
+            dict(base, placement="vm_free", reason="verify_failed", verification_results=[]),
+            dict(base, placement="vm_free", reason="verify_failed",
+                 verification_results=[dict(verify_item, exit_code=127)]),
+            dict(base, placement="vm_free", reason="verify_failed",
+                 verification_results=[dict(verify_item, exit_code=137)]),
+            dict(base, placement="vm_pro", reason="verify_failed", verification_results=[verify_item]),
+            dict(type="receipt", state="failed", status="failed", node="writer", lane="instabox-vm",
+                 timestamp=20, reason="failed"),
+            dict(base, placement="vm_free", reason="vm_run_failed", verification_results=[]),
+        )
+        for event in cases:
+            with self.subTest(reason=event.get("reason"), placement=event.get("placement"),
+                              node=event.get("node"), results=event.get("verification_results")):
+                self.assertEqual(lane_limits([event], lanes, 21, enabled=enabled), {"instabox-vm": 0})
+
 
 class ActivationStateTests(unittest.TestCase):
     def _write_state(self, state_dir, text):
