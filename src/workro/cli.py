@@ -2379,7 +2379,11 @@ class _GoDeps:
     def deploy(self, repo, commit, record):
         try: hosts = deploy_hosts.configured_hosts()
         except (OSError, ValueError, RecursionError): return "invalid_hosts"
-        return deploy_hosts.deploy_hosts(repo, commit, hosts, deploy_hosts._run_bounded, record)
+        answer = deploy_hosts.deploy_hosts(repo, commit, hosts, deploy_hosts._run_bounded, record)
+        if answer == "ok":
+            try: self.base_sha(repo)
+            except Exception as exc: print(getattr(exc, "reason", type(exc).__name__), file=sys.stderr)
+        return answer
     def deploy_command(self, commit):
         root = engine_checkout.deploy_root(resolve_config_dir(), self.env)
         if root is None:
