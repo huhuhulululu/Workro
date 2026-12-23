@@ -281,6 +281,79 @@ class ShipReadRetry(unittest.TestCase):
                     self.assert_stopped(result, "run_binding_mismatch", kind, pauses)
                     self.assertEqual(self.sent(), (1, 0, 0))
 
+    def test_inspect_rerun_retries_empty_field_on_queued_rerun(self):
+        hosted = ship.Hosted(REPO)
+        hosted.interval = 7
+        clock = Clock()
+        valid = dict(self.cli.run, id=42, run_attempt=2, status="queued", conclusion=None)
+        payloads = [{**valid, "head_sha": None}, valid]
+        calls = 0
+
+        def run(argv, **kwargs):
+            nonlocal calls
+            calls += 1
+            return subprocess.CompletedProcess(argv, 0, json.dumps(payloads.pop(0)).encode(), b"")
+
+        with patch.object(subprocess, "run", run), patch.object(ship, "time", clock):
+            result = hosted.gate_run("actions/runs/42", 42, test_ship.MAIN, inspect_rerun=True)
+        self.assertEqual((calls, clock.pauses, result["id"], result["run_attempt"]), (2, [7], 42, 2))
+
+        moved = test_s9_ship_main_moved.ShipMainMoved()
+        self.addCleanup(moved.doCleanups)
+        moved.setUp()
+        moved.legacy_gate_failure("failure")
+        moved.rerun_gate()
+        moved.runs[RUN].update(status="queued", conclusion=None)
+        self.start(full=False, cli=moved.cli)
+        cli_result = self.ship("run", [changed("head_sha", None)])
+        self.assertEqual((cli_result.returncode, self.clock.pauses), (0, [7]), cli_result.stderr)
+        self.assertEqual(self.sent(), (2, 1, 1))
+
+    def test_legacy_rerun_empty_fields_retry_on_run_and_first_attempt(self):
+        for read in ("run", "attempt"):
+            for field_name in ("head_sha", "event"):
+                for count in (1, 5):
+                    with self.subTest(read=read, field=field_name, count=count):
+                        moved = test_s9_ship_main_moved.ShipMainMoved()
+                        self.addCleanup(moved.doCleanups)
+                        moved.setUp()
+                        moved.legacy_gate_failure("failure")
+                        moved.rerun_gate()
+                        self.start(full=False, cli=moved.cli)
+                        result = self.ship(read, [changed(field_name, None)] * count)
+                        if count == 1:
+                            self.assertEqual((result.returncode, self.clock.pauses), (0, [7]), result.stderr)
+                            self.assertEqual(self.sent(), (2, 1, 1))
+                        else:
+                            self.assert_stopped(result, "run_binding_mismatch", f"empty_field {field_name}", pauses=4)
+                            self.assertEqual(self.sent(), (1, 0, 0))
+        # A non-rerun legacy failed gate also retries missing binding fields before rebinding.
+        for count in (1, 5):
+            with self.subTest(legacy_single_attempt=count):
+                moved = test_s9_ship_main_moved.ShipMainMoved()
+                self.addCleanup(moved.doCleanups)
+                moved.setUp()
+                moved.legacy_gate_failure("failure")
+                self.start(full=False, cli=moved.cli)
+                result = self.ship("run", [changed("head_sha", None)] * count)
+                if count == 1:
+                    self.assertEqual((result.returncode, self.clock.pauses), (0, [7]), result.stderr)
+                    self.assertEqual(self.sent(), (2, 1, 1))
+                else:
+                    self.assert_stopped(result, "run_binding_mismatch", "empty_field head_sha", pauses=4)
+                    self.assertEqual(self.sent(), (1, 0, 0))
+        # A wrong value on the first-attempt read still stops immediately without pausing.
+        for field_name, wrong in (("head_sha", OTHER), ("run_attempt", 2)):
+            with self.subTest(attempt_wrong=field_name):
+                moved = test_s9_ship_main_moved.ShipMainMoved()
+                self.addCleanup(moved.doCleanups)
+                moved.setUp()
+                moved.legacy_gate_failure("failure")
+                moved.rerun_gate()
+                self.start(full=False, cli=moved.cli)
+                self.assert_stopped(self.ship("attempt", [changed(field_name, wrong)]), "run_binding_mismatch")
+                self.assertEqual(self.sent(), (1, 0, 0))
+
     def test_a_b_each_empty_field(self):
         for name, path, _, _, reason in FIELDS:
             last = path.split(".")[-1]
@@ -464,6 +537,31 @@ class ShipReadRetry(unittest.TestCase):
             result = self.ship(name, [ERROR], timeout=10, interval=4)
             self.assertEqual(result.stderr.splitlines()[-1], f"workro-ship: {REASONS[name]} timeout")
             self.assertEqual((self.clock.pauses, self.sent()), ([4], (1, 0, 0)))
+
+    def test_slow_prepare_still_reads_completed_failed_gate(self):
+        for prep_s, run_s, status, conclusion, expected_reason, expected_outcome in (
+                (1.1, 0.0, "completed", "failure", "gate_failed", "gate_failed"),
+                (0.99, 0.05, "completed", "failure", "gate_failed", "gate_failed"),
+                (1.1, 0.0, "in_progress", None, "gate_timeout", None)):
+            with self.subTest(prep_s=prep_s, run_s=run_s, status=status):
+                self.start(full=False)
+                self.cli.run.update(status=status, conclusion=conclusion)
+                fake_run = self.fake_run
+
+                def slow(argv, **kwargs):
+                    if str(argv[0]).endswith("merge-pr.sh") and "--pre-check-only" in argv:
+                        self.clock.now += prep_s
+                    elif self.name(argv, kwargs.get("input")) == "run":
+                        self.clock.now += run_s
+                    return fake_run(argv, **kwargs)
+
+                self.fake_run = slow
+                result = self.ship(timeout=1, interval=7)
+                self.assert_stopped(result, expected_reason)
+                self.assertEqual((self.reads.count("run"), self.sent()), (1, (1, 0, 0)))
+                path, = self.cli.state.rglob(f"ship-{HEAD}.json")
+                record = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual((record["phase"], record.get("outcome")), ("gating", expected_outcome))
 
     def phase(self):
         path, = self.cli.state.rglob(f"ship-{HEAD}.json")

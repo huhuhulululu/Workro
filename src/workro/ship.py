@@ -534,6 +534,7 @@ class Hosted:
         # Ship sets its poll interval here. Other callers of Hosted poll on their own and read once.
         self.interval = None
         self.deadline = None
+        self._cmd_deadline = None
         self.dispatched_run = None
 
     def repeat(self, probe):
@@ -546,11 +547,16 @@ class Hosted:
             nonlocal failure
             if failure is not None and self.deadline is not None and time.monotonic() >= self.deadline:
                 raise failure
+            previous = self._cmd_deadline
+            # Leave the first attempt outside the wait deadline, matching the base single read.
+            self._cmd_deadline = self.deadline if failure is not None else None
             try:
                 return probe(), None
             except ReadFailed as exc:
                 failure = exc
                 return None, MISSING_READ_REASON if exc.again else "final"
+            finally:
+                self._cmd_deadline = previous
 
         value, error = read_past_missing(read, pause_s=self.interval, mono=time.monotonic, slp=time.sleep,
                                          deadline=math.inf if self.deadline is None else self.deadline)
@@ -577,7 +583,7 @@ class Hosted:
         if body is not None:
             args.extend(["--method", "POST", "--input", "-"])
             data = accept_core._canonical_json_bytes(body)
-        raw = read_command(args, reason, env=self.env, data=data, deadline=self.deadline)
+        raw = read_command(args, reason, env=self.env, data=data, deadline=self._cmd_deadline)
         try:
             return json.loads(raw, object_pairs_hook=accept_core._no_dup_object_pairs_hook,
                               parse_constant=accept_core._reject_json_constant)
@@ -724,7 +730,7 @@ class Hosted:
         self.dispatched_run = run_id
         return run_id
 
-    def gate_run(self, endpoint, run_id, main, *, inspect_rerun=False):
+    def gate_run(self, endpoint, run_id, main, *, inspect_rerun=False, allow_failure=False):
         reason = "run_binding_mismatch"
         fields = [(name, accept, reason) for name, accept in (
             ("id", lambda value: type(value) is int and value == run_id),
@@ -749,13 +755,12 @@ class Hosted:
             try:
                 check_record(run, reason, *fields)
             except ReadFailed:
-                # An incomplete binding cannot authorize rebinding a legacy journal.
+                # A failed gate stops at once when it is terminal for this read.
+                # During legacy rerun inspection, failure can authorize a new dispatch, so retry missing bindings.
                 conclusion = field(run, "conclusion")
-                if field(run, "status") == "completed" and not empty(conclusion) and conclusion != "success":
+                if (not (allow_failure or inspect_rerun) and field(run, "status") == "completed"
+                        and not empty(conclusion) and conclusion != "success"):
                     raise Refused("gate_failed") from None
-                attempt = field(run, "run_attempt")
-                if inspect_rerun and not empty(attempt) and attempt > 1:
-                    raise Refused(reason) from None
                 raise
             if run["status"] == "completed":
                 check_record(run, reason, ("conclusion", lambda value: True, reason))
@@ -765,11 +770,11 @@ class Hosted:
 
     def gate_green(self, run_id, main, *, inspect_rerun=False):
         endpoint = f"actions/runs/{run_id}"
-        run = self.gate_run(endpoint, run_id, main, inspect_rerun=inspect_rerun)
+        run = self.gate_run(endpoint, run_id, main, inspect_rerun=inspect_rerun, allow_failure=inspect_rerun)
         if inspect_rerun and run["run_attempt"] > 1:
             # A legacy journal may lack an outcome. The original attempt can prove
             # failure and trigger a new dispatch. Only the latest attempt can pass below.
-            first = self.gate_run(f"{endpoint}/attempts/1", run_id, main)
+            first = self.gate_run(f"{endpoint}/attempts/1", run_id, main, allow_failure=True)
             if first["status"] == "completed" and first["conclusion"] != "success":
                 raise GateFailed()
         require(run["run_attempt"] == 1, "run_binding_mismatch")
@@ -787,7 +792,7 @@ class Hosted:
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(os.path.realpath(scratch))
             read_command(["gh", "run", "download", str(run_id), "-R", f"{self.host}/{self.repo}", "-n", name,
-                          "-D", str(directory)], unread, env=self.env, deadline=self.deadline)
+                          "-D", str(directory)], unread, env=self.env, deadline=self._cmd_deadline)
             path, found = directory / name, list(directory.iterdir())
             if not found:
                 raise ReadFailed(unread, f"empty_field {name}")
@@ -1156,7 +1161,6 @@ class Journal:
 
 def wait_for(probe, deadline, interval, reason):
     while True:
-        require(time.monotonic() < deadline, reason)
         result = probe()
         if result:
             return result
