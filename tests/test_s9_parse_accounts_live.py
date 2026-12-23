@@ -1,7 +1,7 @@
 """Sprint-9 s9-parse-accounts-live: parse_accounts accepts live-shaped capacity rows (synthetic data only).
 
 Per-lane subscription windows come from the readings map; exhausted paid rows may carry empty windows.
-Every other malformed row still fails the whole list closed.
+Every other malformed row is left out; the readable rows stay.
 """
 
 from __future__ import annotations
@@ -90,6 +90,10 @@ def _parse(accounts, **kwargs):
                           readings_map=config["readings_map"] if use_map else None)
 
 
+def _names(parsed):
+    return [item.account for item in parsed or ()]
+
+
 def _by_account(parsed):
     return {item.account: item for item in parsed}
 
@@ -113,39 +117,39 @@ class LaneSubscriptionWindowTests(unittest.TestCase):
     def test_grok_missing_required_seven_day_fails_closed(self):
         for windows in ({"5h": 50}, {"5h": 50, "7d": None}, {"7d": None}):
             with self.subTest(windows=windows):
-                self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)]))
+                self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)])), ["acct-c1"])
 
     def test_non_none_optional_value_must_be_valid(self):
         for bad in ("x", -1, float("nan"), float("inf"), True):
             with self.subTest(value=bad):
-                self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": bad, "7d": 60})]))
+                self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": bad, "7d": 60})])), ["acct-c1"])
 
     def test_unknown_window_key_fails_closed(self):
         for windows in ({"7d": 60, "9d": 10}, {"7d": 60, "9d": None}):
             with self.subTest(windows=windows):
-                self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)]))
+                self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)])), ["acct-c1"])
 
     def test_empty_subscription_windows_fail_closed(self):
-        self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {})]))
-        self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {}, state="exhausted")]))
+        self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", {})])), ["acct-c1"])
+        self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", {}, state="exhausted")])), ["acct-c1"])
 
     def test_readings_map_absent_falls_back_to_global_spec(self):
-        self.assertIsNone(_parse([_codex(), _grok()], use_map=False))
-        self.assertIsNone(_parse([_codex(), _cursor()], use_map=False))
+        self.assertEqual(_names(_parse([_codex(), _grok()], use_map=False)), ["acct-c1"])
+        self.assertEqual(_names(_parse([_codex(), _cursor()], use_map=False)), ["acct-c1"])
         parsed = _parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": 50, "7d": 60})], use_map=False)
         self.assertIsNotNone(parsed)
 
     def test_invalid_readings_map_or_missing_lane_falls_back_to_global_spec(self):
         invalid = dict(copy.deepcopy(READINGS_MAP), valid=False)
-        self.assertIsNone(_parse([_codex(), _grok()], readings_map=invalid))
+        self.assertEqual(_names(_parse([_codex(), _grok()], readings_map=invalid)), ["acct-c1"])
         no_grok = copy.deepcopy(READINGS_MAP)
         del no_grok["lanes"]["grok"]
-        self.assertIsNone(_parse([_codex(), _grok()], readings_map=no_grok))
+        self.assertEqual(_names(_parse([_codex(), _grok()], readings_map=no_grok)), ["acct-c1"])
 
     def test_lane_tuple_outside_global_allowed_keys_falls_back(self):
         odd = copy.deepcopy(READINGS_MAP)
         odd["lanes"]["grok"]["required_windows"] = ["9d"]
-        self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": None, "9d": 5})], readings_map=odd))
+        self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": None, "9d": 5})], readings_map=odd)), ["acct-c1"])
 
     def test_lane_tuple_with_standard_key_outside_global_spec_falls_back(self):
         odd = copy.deepcopy(READINGS_MAP)
@@ -174,22 +178,22 @@ class LaneSubscriptionWindowTests(unittest.TestCase):
         parsed = _parse([_codex(), _grok()], readings_map=dup)
         self.assertIsNotNone(parsed)
         self.assertEqual(_by_account(parsed)["acct-g1"].windows, (("7d", 60),))
-        self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": 50, "7d": None})],
-                                 readings_map=dup))
+        self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"5h": 50, "7d": None})],
+                                 readings_map=dup)), ["acct-c1"])
 
     def test_cursor_models_outside_global_spec_falls_back(self):
         narrow = copy.deepcopy(ACCOUNT_WINDOWS)
         narrow["subscription"]["optional"] = ["30d"]
-        self.assertIsNone(_parse([_codex(), _cursor()], account_windows=narrow))
+        self.assertEqual(_names(_parse([_codex(), _cursor()], account_windows=narrow)), ["acct-c1"])
 
     def test_disallowed_none_window_fails_closed(self):
         for windows in ({"7d": 60, "balance": None}, {"7d": 60, "cursor_models": None, "balance": None}):
             with self.subTest(windows=windows):
-                self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)]))
+                self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", windows)])), ["acct-c1"])
         narrow = copy.deepcopy(ACCOUNT_WINDOWS)
         narrow["subscription"]["optional"] = ["30d"]
-        self.assertIsNone(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"7d": 60, "cursor_models": None})],
-                                 account_windows=narrow))
+        self.assertEqual(_names(_parse([_codex(), _sub("acct-g1", "grok", "xai", {"7d": 60, "cursor_models": None})],
+                                 account_windows=narrow)), ["acct-c1"])
 
 
 class ExhaustedEmptyPaidTests(unittest.TestCase):
@@ -202,15 +206,15 @@ class ExhaustedEmptyPaidTests(unittest.TestCase):
     def test_enough_or_unknown_paid_row_with_empty_windows_fails_closed(self):
         for state in ("enough", "unknown"):
             with self.subTest(state=state):
-                self.assertIsNone(_parse([_codex(), _paid("acct-p1", "bob", "openai", {}, state=state)]))
+                self.assertEqual(_names(_parse([_codex(), _paid("acct-p1", "bob", "openai", {}, state=state)])), ["acct-c1"])
 
     def test_stale_reset_downgrading_empty_paid_row_fails_closed(self):
         for reset_at in ("2026-12-09T11:00:00Z", NOW, "bad-ts"):
             with self.subTest(reset_at=reset_at):
                 rows = [_codex(), _paid("acct-p1", "bob", "openai", {}, state="exhausted", reset_at=reset_at)]
                 config, _snapshot = _env(rows)
-                self.assertIsNone(parse_accounts(rows, config["routing"], config["lanes"], now=NOW,
-                                                 readings_map=config["readings_map"]))
+                self.assertEqual(_names(parse_accounts(rows, config["routing"], config["lanes"], now=NOW,
+                                                 readings_map=config["readings_map"])), ["acct-c1"])
         rows = [_codex(), _paid("acct-p1", "bob", "openai", {}, state="exhausted", reset_at="2026-12-10T00:00:00Z")]
         config, _snapshot = _env(rows)
         parsed = parse_accounts(rows, config["routing"], config["lanes"], now=NOW, readings_map=config["readings_map"])
@@ -220,14 +224,14 @@ class ExhaustedEmptyPaidTests(unittest.TestCase):
     def test_paid_row_with_required_windows_and_empty_windows_fails_closed(self):
         required = copy.deepcopy(ACCOUNT_WINDOWS)
         required["paid"] = {"required": ["balance"], "optional": []}
-        self.assertIsNone(_parse([_codex(), _paused("acct-p1", "bob", "openai")], account_windows=required))
+        self.assertEqual(_names(_parse([_codex(), _paused("acct-p1", "bob", "openai")], account_windows=required)), ["acct-c1"])
 
     def test_non_dict_windows_fail_closed(self):
         for windows in ([], None, "x"):
             with self.subTest(windows=windows):
                 row = _paused("acct-p1", "bob", "openai")
                 row["windows"] = windows
-                self.assertIsNone(_parse([_codex(), row]))
+                self.assertEqual(_names(_parse([_codex(), row])), ["acct-c1"])
 
 
 def _live_snapshot(*, openai_exhausted):

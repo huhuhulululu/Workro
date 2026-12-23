@@ -1984,7 +1984,6 @@ def _accounts_from_gateway_snapshot(
     sources = snap.get("sources") if isinstance(snap, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
     grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-    read_times: List[datetime] = []
     if isinstance(rows, list) and (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
         for row in rows:
             if not isinstance(row, dict) or row.get("source") != "measured":
@@ -1994,14 +1993,15 @@ def _accounts_from_gateway_snapshot(
             if meta is None or account is None:
                 continue
             read_at = gateway_snapshot.parse_time(row.get("read_at"))
-            if read_at is not None:
-                read_times.append(read_at)
             key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
             group = gname or meta["group"]
             bucket = grouped.setdefault((meta["lane"], account, group), {
                 "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False,
+                "read_times": [],
                 "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
             })
+            if read_at is not None:
+                bucket["read_times"].append(read_at)
             if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
                 bucket["blocked"] = True
             bucket["held"] = bucket["held"] or row.get("held") is True
@@ -2019,6 +2019,8 @@ def _accounts_from_gateway_snapshot(
             _note_min(bucket["windows"], key, number)
             _note_read(bucket["reads"], key, read_at)
     accounts: List[Dict[str, Any]] = []
+    account_times: List[datetime] = []
+    stale: List[Dict[str, Any]] = []
     for (lane, account, group), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
         req_ok = bool(req)
@@ -2045,6 +2047,10 @@ def _accounts_from_gateway_snapshot(
         if state != "enough":
             built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"
         accounts.append(built)
+        if bucket["read_times"]:
+            account_times.append(min(bucket["read_times"]))
+            if not _is_fresh_at(account_times[-1], now_dt, freshness_s):
+                stale.append(built)
     claude_meta = (
         _claude_gateway_probe_meta(readings_map)
         if claude_7d_probe is not None and freshness_s > 0 and not any(a.get("lane") == "claude" for a in accounts)
@@ -2059,11 +2065,16 @@ def _accounts_from_gateway_snapshot(
         )
         accounts.append(_gateway_claude_row(claude_meta, acct_handle, probed_7d))
         if probed_7d is not None:
-            read_times.append(now_dt)
-    generated = min(read_times) if read_times else None
-    fresh = _is_fresh_at(generated, now_dt, freshness_s)
+            account_times.append(now_dt)
+    # Each account is judged by its own oldest reading; a stale one never ages the others.
+    fresh_times = [moment for moment in account_times if _is_fresh_at(moment, now_dt, freshness_s)]
+    generated = min(fresh_times or account_times, default=None)
+    fresh = bool(fresh_times)
     if not fresh:
         _force_unknown(accounts)
+    else:
+        for row in stale:
+            row.update(state="unknown", capacity_unavailable="unknown")
     return accounts, generated, fresh
 
 
