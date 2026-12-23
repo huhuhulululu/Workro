@@ -853,35 +853,72 @@ class GuardSnapshotUnitTests(unittest.TestCase):
             self.assertEqual(set(res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
 
     def test_verify_own_limit_timeout_retry(self) -> None:
+        from workro import accept_remote
+
         marker = self.repo / ".verify_attempt"
         bump = "import os,sys;p='.verify_attempt';n=int(open(p).read()) if os.path.isfile(p) else 0;open(p,'w').write(str(n+1));"
-        cases = (
-            ("retry_ok", bump + "import time;time.sleep(10) if n<1 else None;sys.exit(0)", 0.25, 5.0, "ok", "2", True),
-            ("retry_timeout", "import time;time.sleep(10)", 0.2, 5.0, "verify_timeout", None, True),
-            ("fail_no_retry", bump + "sys.exit(1)", 0.5, 5.0, "verify_failed", "1", False),
-            ("total_no_retry", bump + "import time;time.sleep(10)", 10.0, 0.15, "verify_timeout", "1", False),
-            ("short_total", bump + "import time;time.sleep(10)", 0.2, 0.35, "verify_timeout", "1", False),
+        own, total = 5.0, 60.0
+        limits = dict(verify_timeout_s=own, timeout_s=total)
+        real_cases = (
+            ("retry_ok", bump + "import time;time.sleep(10) if n<1 else None;sys.exit(0)", "ok", 2),
+            ("retry_timeout", bump + "import time;time.sleep(10)", "verify_timeout", 2),
+            ("fail_no_retry", bump + "sys.exit(1)", "verify_failed", 1),
         )
-        for name, code, own, total, reason, starts, repeated in cases:
+        for name, code, reason, starts in real_cases:
             with self.subTest(case=name):
-                if marker.exists():
-                    marker.unlink()
+                marker.unlink(missing_ok=True)
                 err = io.StringIO()
                 with redirect_stderr(err):
-                    res = self._guard(verify_commands=[_py(code)], verify_timeout_s=own, timeout_s=total)
+                    res = self._guard(verify_commands=[_py(code)], **limits)
                 self.assertEqual(res.reason, reason, res.decision)
                 if reason == "ok":
                     self.assertTrue(res.accepted)
-                if starts is not None:
-                    self.assertEqual(marker.read_text(), starts)
-                if repeated:
+                self.assertEqual(marker.read_text(), str(starts))
+                if starts == 2:
                     self.assertEqual(err.getvalue().splitlines(), ["verify command repeated"])
                 else:
                     self.assertEqual(err.getvalue(), "")
-                    if name == "total_no_retry":
-                        self.assertLess(res.decision["timeout_s"], own)
-                    if name in ("retry_timeout", "short_total"):
-                        self.assertEqual(res.decision["timeout_s"], own)
+                if reason == "verify_timeout":
+                    self.assertEqual(res.decision["timeout_s"], own)
+                else:
+                    self.assertNotIn("timeout_s", res.decision)
+
+        for name in ("total_no_retry", "short_total"):
+            with self.subTest(case=name):
+                marker.unlink(missing_ok=True)
+                clock = mock.Mock(spec=time)
+                clock.monotonic.return_value = 0.0
+                start_limits: List[float] = []
+
+                def fake_run(argv, *, cwd, env, timeout_s, cap_bytes):  # type: ignore[no-untyped-def]
+                    start_limits.append(timeout_s)
+                    m = Path(cwd) / ".verify_attempt"
+                    n = int(m.read_text()) if m.is_file() else 0
+                    m.write_text(str(n + 1))
+                    if name == "short_total":
+                        clock.monotonic.return_value = total - 1.0
+                    return None, True, b""
+
+                def git_wrap(argv, *, cwd=None, env=None, timeout=None):  # type: ignore[no-untyped-def]
+                    result = accept.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+                    # The content diff is the last Git command before verify.
+                    if name == "total_no_retry" and "diff" in argv and "--name-only" not in argv:
+                        clock.monotonic.return_value = total - 1.0
+                    return result
+
+                err = io.StringIO()
+                with mock.patch.object(accept_remote, "time", clock), mock.patch.object(
+                    accept_remote, "run_isolated_capped", fake_run
+                ), redirect_stderr(err):
+                    res = self._guard(git_runner=git_wrap, **limits)
+                self.assertEqual(res.reason, "verify_timeout", res.decision)
+                self.assertEqual(marker.read_text(), "1")
+                self.assertEqual(start_limits, [1.0] if name == "total_no_retry" else [own])
+                self.assertEqual(err.getvalue(), "")
+                if name == "total_no_retry":
+                    self.assertLess(res.decision["timeout_s"], own)
+                else:
+                    self.assertEqual(res.decision["timeout_s"], own)
 
 
 def _local_decisions(tmp: Path) -> List[Dict[str, Any]]:
