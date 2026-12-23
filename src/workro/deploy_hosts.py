@@ -169,11 +169,9 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
             known = len(targets)
             reason = _check_main(repo, commit, targets, runner)
             if reason is None:
-                if known and len(targets) > known:
-                    if index:
-                        reason = RESTART
-                        break
-                    origin = None
+                if index and len(targets) > known:
+                    reason = RESTART
+                    break
                 if answer and answer["reason"] == "main_moved" and answer["commit"] == targets[-1]:
                     reason = "main_moved"
                     break

@@ -150,6 +150,13 @@ class MainAheadTests(unittest.TestCase):
         self.assertEqual(self.calls, ["main", ("A", SHA), "main", ("A", SHA), "main"])
         self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0]])
 
+    def test_b_target_change_on_first_host_keeps_retry_window(self):
+        # A opens the window at t=0 on SHA, pauses 10s, then moves to M1 whose 120s call ends at t=130 (> 120).
+        result = self.deploy([SHA, M1], answers=["host_busy", "host_busy"], seconds=[0, subject.RETRY_WINDOW])
+        self.assertEqual(result, ("host_busy", [("A", failed(M1, "host_busy", 2))]))
+        self.assertEqual(self.calls, ["main", ("A", SHA), "main", ("compare", M1), ("A", M1)])
+        self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0]])
+
     def test_b_report_has_each_host_once(self):
         out = io.StringIO()
         with patch.object(subject, "configured_hosts", return_value=HOSTS), contextlib.redirect_stdout(out):
