@@ -2262,8 +2262,14 @@ class _GoDeps:
     def resume_command(self, journal=None):
         run_id = journal["run"] if isinstance(journal, dict) and journal.get("run") else self._run
         return shlex.join([*self._prefix(), "go", "--resume", run_id])
-    def go_command(self, repo, risk): return shlex.join([*self._prefix(), "go", "<requirement>", "--repo", repo, "--risk", risk])
-    def manual_command(self, phase, journal): return self.go_command(journal["repo"], journal["risk"]) if phase == "go" else self.resume_command(journal)
+    def _goal_text(self, *, goal_path=None, journal=None):
+        path = Path(goal_path) if goal_path is not None else Path(journal["plan_dir"]).parent / journal["goal_file"]
+        return path.read_text(encoding="utf-8")
+    def go_command(self, repo, risk, requirement): return shlex.join([*self._prefix(), "go", requirement, "--repo", repo, "--risk", risk])
+    def manual_command(self, phase, journal):
+        if phase == "go":
+            return self.go_command(journal["repo"], journal["risk"], self._goal_text(journal=journal))
+        return self.resume_command(journal)
 
     def base_sha(self, repo):
         try:
@@ -2339,7 +2345,7 @@ class _GoDeps:
                 return self._read_specs(plan_dir, doc["specs"])
             previous = _load_json(manifest) if manifest.exists() else {}
             if "refusal" in previous:
-                raise entry.PhaseRefused(previous["refusal"], self.go_command(repo, risk))
+                raise entry.PhaseRefused(previous["refusal"], self.go_command(repo, risk, self._goal_text(goal_path=goal_path)))
             if any(plan_dir.iterdir()):
                 ids = previous.get("tasks")
                 if ids is None:  # An earlier version may have stopped before publishing its marker.
@@ -2379,7 +2385,7 @@ class _GoDeps:
             print(intake_split.render_refusal(exc)[0], file=sys.stderr)
             if exc.kind in _PARSED_SPLIT_REFUSALS or exc.message.startswith("plan_check:"):
                 entry._write_json(manifest, {"refusal": exc.kind})
-                raise entry.PhaseRefused(exc.kind, self.go_command(repo, risk)) from exc
+                raise entry.PhaseRefused(exc.kind, self.go_command(repo, risk, self._goal_text(goal_path=goal_path))) from exc
             raise entry.PhaseRefused(exc.kind, retry) from exc
         return self._read_specs(plan_dir, [p.name for p in paths])
 

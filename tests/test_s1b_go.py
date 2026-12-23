@@ -431,6 +431,27 @@ class GoEndToEndTests(unittest.TestCase):
         resume = subprocess.run(shlex.split(first["next_command"]), cwd=self.target, env=env, text=True, capture_output=True, timeout=10)
         self.assertEqual((start.returncode, resume.returncode, json.loads(resume.stdout.splitlines()[-1])), (20, 20, first))
 
+    def test_plan_refusal_next_command_embeds_goal(self):
+        order = GoOrderPassTests.ORDER
+        goal = "\n".join((*order, "-not a flag", 'say "hi" and `$x` `y`', "last line"))
+        self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"], prompt="Inline `beta_only` into alpha."),
+                                   verify=["python3 scripts/leak_scan.py"])]})
+        rc, doc, _, _ = self._go(goal, "--repo", REPO, "--risk", "high")
+        self.assertEqual((rc, doc["status"], doc["reason"]), (1, "refused", "scope"))
+        cmd = doc["next_command"]
+        self.assertNotIn("<requirement>", cmd)
+        self.assertIn(f"--state-dir {self.state}", cmd)
+        self.assertIn("--risk high", cmd)
+        argv = shlex.split(cmd)
+        self.assertEqual(argv[argv.index("go") + 1], goal)
+        rc_resume, doc_resume, _, _ = self._go("--resume", doc["run"])
+        self.assertEqual((rc_resume, doc_resume["next_command"]), (rc, cmd))
+        before = set((self.state / "entry").iterdir())
+        rc_new, _, _, _ = self._run_next(doc)
+        self.assertEqual(rc_new, 1)
+        new_run, = set((self.state / "entry").iterdir()) - before
+        self.assertEqual((new_run / "goal.md").read_text(encoding="utf-8"), goal)
+
     def test_goal_write_failure_returns_go_result(self):
         script = ("import resource, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
                   "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); from workro.cli import main; sys.exit(main())")
