@@ -88,6 +88,7 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
     commit = None
     for child in journal["children"]:
         pr, head, risk = child["pr"], child["head"], child["risk"]
+        child_state_dir = child.get("engine_state_dir") or state_dir
         fields.update(pr=pr, head=head, merge_commit=None)
         info = deps.pull(repo, pr)
         if (info.get("head") or {}).get("sha") != head:
@@ -108,13 +109,13 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
             except (OSError, ValueError, RecursionError):
                 return finish("refused", "invalid_spec")
             try:
-                paths = _verdicts(state_dir, repo, child)
+                paths = _verdicts(child_state_dir, repo, child)
             except (OSError, ValueError):
                 return finish("refused", "invalid_engine_ledger")
             if len(paths) < (len(HIGH_RISK_REVIEW_ROLES) if risk == "high" else 1):
                 return finish("refused", "missing_verdict_file")
             argv = ["--repo", repo, "--pr", str(pr), "--head", head, "--base-sha", child["base_sha"],
-                    "--risk", risk, "--engine-state-dir", state_dir]
+                    "--risk", risk, "--engine-state-dir", child_state_dir]
             for name in allowed:
                 argv.extend(["--allowed-file", name])
             for path in paths:

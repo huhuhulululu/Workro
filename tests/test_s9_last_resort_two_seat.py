@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_cli_run import impl_node, receipt_event, review_node, submit_event
 from tests.cli_harness import write_synthetic_repo_policy
 from workro import accept_policy, cli
 from workro import dispatch as workro_dispatch
@@ -1252,6 +1253,455 @@ class LastResortTwoSeatTests(unittest.TestCase):
             self.assertEqual((ok_code, ok_rows[0].get("routed")), (0, True), (ok_rows, ok_err))
             self.assertEqual(ok_rows[0]["decision"]["account"], "acct-agy-2")
             self.assertIs(ok_rows[0]["decision"].get("last_resort"), True)
+
+    def _rework_to_attempt_2(
+        self,
+        state_dir: str,
+        config_dir: Path,
+        *,
+        impl_id: str = "task-1-impl",
+        reject_reason: str = "verify_failed",
+        writer_family: str = "openai",
+        writer_model: str = "gpt-5.4",
+        writer_lane: str = "codex-local",
+        writer_account: str = "acct-codex-1",
+    ) -> dict:
+        ledger = Ledger(state_dir)
+        w1 = next(
+            ev for ev in reversed(ledger.read_events())
+            if ev.get("type") == "claim" and ev.get("node") == impl_id
+        )
+        ledger.append({
+            "type": "reject", "node": impl_id, "attempt": w1["attempt"],
+            "fence": w1["fence"], "reason": reject_reason, "timestamp": 1765361000.0,
+        })
+        code, rows, err = self._invoke(
+            state_dir, config_dir, "next", extra_env={"WORKRO_NEXT_NODE": impl_id},
+        )
+        self.assertEqual((code, rows[0].get("node")), (0, impl_id), (rows, err))
+        claim2 = rows[0]
+        self.assertEqual(claim2["attempt"], 2)
+        common = {
+            "node": impl_id, "attempt": claim2["attempt"], "fence": claim2["fence"],
+            "family": writer_family, "model": writer_model, "account": writer_account,
+            "lane": writer_lane, "placement": "local",
+        }
+        ledger.append_many([
+            {"type": "route", "agent": "codex", "effort": "high", "single_legal_candidate": True, "reason": "routed", **common},
+            {"type": "submit", "status": "submitted", "state": "submitted", "sample_ref": f"ctx_{impl_id}_2", **common},
+            {"type": "receipt", "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": f"ctx_{impl_id}_2", **common},
+        ])
+        return claim2
+
+    def _seed_rev1_and_rework(
+        self, routing: dict, lanes: dict, *, reject_reason: str = "verify_failed",
+    ) -> tuple[str, Path, Path]:
+        state_dir, config_dir, ho_dir = self._new_case_dirs()
+        self._write_configs(config_dir, routing=routing, lanes=lanes)
+        self._seed_writer_done(
+            state_dir, config_dir, ho_dir,
+            writer_family="openai", writer_model="gpt-5.4",
+            writer_lane="codex-local", writer_account="acct-codex-1",
+        )
+        for rid, role, lane, agent, fam, model, acct in (
+            ("task-1-rev-blind_primary", "blind_primary", "agy-local", "agy", "google", "gemini-2.5-pro", "acct-agy-1"),
+            ("task-1-rev-blind_secondary", "blind_secondary", "cursor-local", "cursor", "xai", "grok-4.7", "acct-cursor-1"),
+        ):
+            claim = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir, review_id=rid, role=role, writer_family="openai",
+            )
+            self._seed_blind_seat(state_dir, claim, lane=lane, agent=agent, family=fam, model=model, account=acct)
+        self._rework_to_attempt_2(state_dir, config_dir, reject_reason=reject_reason)
+        return state_dir, config_dir, ho_dir
+
+    def test_verify_retry_keeps_prior_blind_sibling_exclusions(self):
+        routing, lanes, snapshot = self._background_bundle()
+        state, config, handovers = self._seed_rev1_and_rework(_strip_last_resort_routing(routing), lanes)
+        target = "task-1-rev-attempt-2-blind_primary"
+        self._intake_plan_claim_review(state, config, handovers, review_id=target,
+                                       role="blind_primary", writer_family="openai")
+        code, rows, _ = self._route_cli(state, config, target, snapshot)
+        self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"))
+        self.assertEqual(sum(row["reason"] == "writer_family" for row in rows[0]["excluded"]), 2)
+
+    def test_extra_writer_retry_preserves_shared_high_risk_reviews(self):
+        for reason in ("verify_failed", "review_rework"):
+            with self.subTest(reason=reason):
+                self._check_extra_writer_retry(reason)
+
+    def _check_extra_writer_retry(self, reason):
+        state, config, handovers = self._new_case_dirs()
+        routing, lanes, snapshot = self._background_bundle()
+        self._write_configs(config, routing=routing, lanes=lanes)
+        split = [impl_node(risk, [f"src/{risk}.py"], risk=risk, plan_sha=PLAN_SHA) for risk in ("high", "normal")]
+        for role in ("blind_primary", "blind_secondary", "security"):
+            deps = ["high"] if role == "blind_secondary" else ["high", "normal"]
+            split.append(dict(review_node(role, deps, risk="high", review_of="high"), review_role=role))
+        path = handovers / "split.json"
+        path.write_text(json.dumps({
+            "item_ref": "split", "repo": REPO, "acceptance": ["checks pass"], "risk_tier": "high",
+            "handed_at": HANDED_AT, "kind": "implement", "data_level": "local_only", "draft_split": split,
+        }), encoding="utf-8")
+        self.assertEqual(self._invoke(state, config, "intake-handover", str(path))[0], 0)
+        self.assertEqual(self._invoke(state, config, "plan", "split")[0], 0)
+        ledger = Ledger(state)
+
+        def claim(node):
+            code, rows, err = self._invoke(state, config, "next", extra_env={"WORKRO_NEXT_NODE": node})
+            self.assertEqual((code, rows[0].get("node")), (0, node), (rows, err))
+            return rows[0]["fence"]
+
+        fences = {}
+        for item in split:
+            node = item["id"]
+            fences[node] = claim(node)
+            if item["type"] == "review":
+                code, rows, err = self._route_cli(state, config, node, snapshot)
+                self.assertEqual(code, 0, (rows, err))
+                decision = rows[0]["decision"]
+                actual = {key: decision[key] for key in ("family", "model", "account")}
+                self.assertEqual(decision.get("last_resort", False), node == "security")
+            else:
+                actual = {"family": "openai", "model": "gpt-5.4"}
+            common = {"node": node, "sample_ref": f"ctx_{node}", "fence": fences[node], **actual}
+            ledger.append_many([submit_event(**common), receipt_event(**common)])
+
+        ledger.append({"type": "reject", "node": "blind_secondary", "reason": "invalid_verdict",
+                       "attempt": 1, "fence": fences["blind_secondary"]})
+        claim("blind_secondary")
+        self._rework_to_attempt_2(state, config, impl_id="normal", reject_reason=reason)
+        code, rows, err = self._route_cli(state, config, "blind_secondary", snapshot)
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["decision"]["family"], "xai")
+        _, _, exhausted = self._background_bundle(cursor_state="exhausted")
+        code, rows, _ = self._route_cli(state, config, "blind_secondary", exhausted)
+        self.assertEqual((code, rows[0].get("reason")), (1, "no_legal_candidate"))
+
+    def test_security_seat_rework_ignores_rev1_and_allows_rev2_blind_receipts(self) -> None:
+        """A & B: rev-2 security seat ignores rev-1 blind receipts (last_resort, family, account) and uses rev-2 receipts."""
+        for reject_reason in ("verify_failed", "review_rework"):
+            with self.subTest(reject_reason=reject_reason):
+                routing, lanes, snapshot = self._background_bundle()
+                state_dir, config_dir, ho_dir = self._seed_rev1_and_rework(routing, lanes, reject_reason=reject_reason)
+                self._intake_plan_claim_review(
+                    state_dir, config_dir, ho_dir,
+                    review_id="task-1-rev-attempt-2-security", role="security", writer_family="openai",
+                )
+
+                # A1: all ordinary seats exhausted -> no last_resort, old rev-1 blind families not excluded.
+                snap_exhausted = copy.deepcopy(snapshot)
+                for acct in snap_exhausted["accounts"]:
+                    if acct["lane"] != "claude":
+                        acct["state"], acct["windows"] = "exhausted", {"5h": 0, "7d": 0}
+                code_a, rows_a, _ = self._route_cli(state_dir, config_dir, "task-1-rev-attempt-2-security", snap_exhausted)
+                self.assertEqual((code_a, rows_a[0]["routed"], rows_a[0]["reason"]), (1, False, "no_legal_candidate"))
+                self.assertIn({"cand": "agy-local/gemini-2.5-pro/acct-agy-1", "reason": "capacity_exhausted"}, rows_a[0]["excluded"])
+                self.assertIn({"cand": "cursor-local/grok-4.7/acct-cursor-1", "reason": "capacity_exhausted"}, rows_a[0]["excluded"])
+
+                # A2: old blind family (google) and old blind account (acct-agy-1) are still routable on rev-2 security.
+                code_ord, rows_ord, err_ord = self._route_cli(state_dir, config_dir, "task-1-rev-attempt-2-security", snapshot)
+                self.assertEqual((code_ord, rows_ord[0].get("routed")), (0, True), (rows_ord, err_ord))
+                self.assertEqual((rows_ord[0]["decision"]["family"], rows_ord[0]["decision"]["account"]), ("google", "acct-agy-1"))
+                self.assertNotIn("last_resort", rows_ord[0]["decision"])
+
+                # B: both rev-2 blind receipts return (without last_resort) -> rev-2 security gets last_resort,
+                # and rev-1's old account (acct-agy-1) is not excluded from last_resort either.
+                routing_b = copy.deepcopy(routing)
+                routing_b["ratings"] = [
+                    r for r in routing_b["ratings"] if r["id"] not in ("review-agy-claude", "review-claude-lr")
+                ] + [_rating("review-agy-claude-lr", task_type="review", agent="agy", family="anthropic",
+                             group="Claude and GPT models", model="claude-opus-4-6", priority=3, last_resort=True)]
+                routing_b["group_members"]["Gemini Models"].append("acct-agy-2")
+                state_b, cfg_b, ho_b = self._seed_rev1_and_rework(routing_b, lanes, reject_reason=reject_reason)
+                for rid, role, lane, agent, fam, model, acct in (
+                    ("task-1-rev-attempt-2-blind_primary", "blind_primary", "agy-local", "agy", "google", "gemini-2.5-pro", "acct-agy-2"),
+                    ("task-1-rev-attempt-2-blind_secondary", "blind_secondary", "cursor-local", "cursor", "xai", "grok-4.7", "acct-cursor-1"),
+                ):
+                    claim = self._intake_plan_claim_review(
+                        state_b, cfg_b, ho_b, review_id=rid, role=role, writer_family="openai",
+                    )
+                    self._seed_blind_seat(state_b, claim, lane=lane, agent=agent, family=fam, model=model, account=acct)
+                self._intake_plan_claim_review(
+                    state_b, cfg_b, ho_b,
+                    review_id="task-1-rev-attempt-2-security", role="security", writer_family="openai",
+                )
+                snap_b = copy.deepcopy(snapshot)
+                for acct in snap_b["accounts"]:
+                    if acct["group"] == "Claude and GPT models":
+                        acct["state"], acct["windows"] = "enough", {"5h": 80, "7d": 80}
+                snap_b["accounts"].append(
+                    _account("acct-agy-2", lane="agy", family="google", group="Gemini Models", state="enough"),
+                )
+                code_b, rows_b, err_b = self._route_cli(state_b, cfg_b, "task-1-rev-attempt-2-security", snap_b)
+                self.assertEqual((code_b, rows_b[0].get("routed")), (0, True), (rows_b, err_b))
+                self.assertEqual(rows_b[0]["decision"]["account"], "acct-agy-1")
+                self.assertIs(rows_b[0]["decision"].get("last_resort"), True)
+
+    def test_rerouted_blind_seat_respects_security_last_resort_only_on_same_attempt(self) -> None:
+        """C & D: current security last_resort blocks a rerouted blind seat; ordinary or earlier-attempt security does not."""
+        for sec_last_resort in (True, False):
+            with self.subTest(sec_last_resort=sec_last_resort):
+                routing, lanes, snapshot = self._background_bundle(cursor_state="exhausted")
+                state_dir, config_dir, ho_dir = self._new_case_dirs()
+                self._write_configs(config_dir, routing=routing, lanes=lanes)
+                self._seed_writer_done(
+                    state_dir, config_dir, ho_dir,
+                    writer_family="openai", writer_model="gpt-5.4",
+                    writer_lane="codex-local", writer_account="acct-codex-1",
+                )
+                p1 = self._intake_plan_claim_review(
+                    state_dir, config_dir, ho_dir,
+                    review_id="task-1-rev-blind_primary", role="blind_primary", writer_family="openai",
+                )
+                self._seed_blind_seat(
+                    state_dir, p1, lane="agy-local", agent="agy",
+                    family="google", model="gemini-2.5-pro", account="acct-agy-1",
+                )
+                s1 = self._intake_plan_claim_review(
+                    state_dir, config_dir, ho_dir,
+                    review_id="task-1-rev-blind_secondary", role="blind_secondary", writer_family="openai",
+                )
+                self._seed_blind_seat(
+                    state_dir, s1, lane="cursor-local", agent="cursor",
+                    family="xai", model="grok-4.7", account="acct-cursor-1",
+                )
+                sec = self._intake_plan_claim_review(
+                    state_dir, config_dir, ho_dir,
+                    review_id="task-1-rev-security", role="security", writer_family="openai",
+                )
+                self._seed_blind_seat(
+                    state_dir, sec,
+                    lane="claude-local" if sec_last_resort else "agy-local",
+                    agent="claude" if sec_last_resort else "agy",
+                    family="anthropic",
+                    model="claude-sonnet-4-6" if sec_last_resort else "claude-opus-4-6",
+                    account="acct-claude-1" if sec_last_resort else "acct-agy-2",
+                    last_resort=sec_last_resort,
+                )
+                Ledger(state_dir).append({
+                    "type": "reject", "node": s1["node"], "reason": "invalid_verdict",
+                    "attempt": s1["attempt"], "fence": s1["fence"], "timestamp": 1765360960.0,
+                })
+                retry_id = "task-1-rev-blind_secondary-verdict-retry"
+                self._intake_plan_claim_review(
+                    state_dir, config_dir, ho_dir,
+                    review_id=retry_id, role="blind_secondary", writer_family="openai",
+                )
+                code, rows, err = self._route_cli(state_dir, config_dir, retry_id, snapshot)
+                if sec_last_resort:
+                    self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "no_legal_candidate"))
+                else:
+                    self.assertEqual((code, rows[0].get("routed")), (0, True), (rows, err))
+                    self.assertEqual(rows[0]["decision"]["lane_id"], "claude-local")
+                    self.assertIs(rows[0]["decision"].get("last_resort"), True)
+
+        # Earlier-attempt security last_resort does not block revision 2's blind seat.
+        routing, lanes, snapshot = self._background_bundle()
+        state_dir, config_dir, ho_dir = self._new_case_dirs()
+        self._write_configs(config_dir, routing=routing, lanes=lanes)
+        self._seed_writer_done(
+            state_dir, config_dir, ho_dir,
+            writer_family="google", writer_model="gemini-2.5-pro",
+            writer_lane="agy-local", writer_account="acct-agy-1",
+        )
+        sec1 = self._intake_plan_claim_review(
+            state_dir, config_dir, ho_dir,
+            review_id="task-1-rev-security", role="security", writer_family="google",
+        )
+        self._seed_blind_seat(
+            state_dir, sec1, lane="claude-local", agent="claude",
+            family="anthropic", model="claude-sonnet-4-6", account="acct-claude-1", last_resort=True,
+        )
+        self._rework_to_attempt_2(
+            state_dir, config_dir, reject_reason="verify_failed",
+            writer_family="google", writer_model="gemini-2.5-pro",
+            writer_lane="agy-local", writer_account="acct-agy-1",
+        )
+        p2 = self._intake_plan_claim_review(
+            state_dir, config_dir, ho_dir,
+            review_id="task-1-rev-attempt-2-blind_primary", role="blind_primary", writer_family="google",
+        )
+        self._seed_primary_route_event(state_dir, p2)
+        s2_id = "task-1-rev-attempt-2-blind_secondary"
+        self._intake_plan_claim_review(
+            state_dir, config_dir, ho_dir,
+            review_id=s2_id, role="blind_secondary", writer_family="google",
+        )
+        code2, rows2, err2 = self._route_cli(state_dir, config_dir, s2_id, snapshot)
+        self.assertEqual((code2, rows2[0].get("routed")), (0, True), (rows2, err2))
+        self.assertIs(rows2[0]["decision"].get("last_resort"), True)
+
+    def _cap_bundle(self, *, cap_kind: str, ordinary_state: str = "enough") -> tuple[dict, dict, dict, dict]:
+        if cap_kind == "lane":
+            routing, lanes, snapshot = self._background_bundle()
+            routing["group_members"]["Claude and GPT models"] = ["acct-agy-2"]
+            snapshot["accounts"] = [
+                a for a in snapshot["accounts"] if a["group"] != "Claude and GPT models"
+            ] + [
+                _account("acct-agy-2", lane="agy", family="anthropic",
+                         group="Claude and GPT models", state=ordinary_state),
+            ]
+            limits = {
+                "freshness_s": {"value": 600, "source": "fixture"},
+                "local_workers": {"value": [2, 3], "source": "fixture"},
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
+                "max_inflight_dispatches_by_lane": {"value": {"agy-local": 1}},
+                "external_procs": {"value": 12, "source": "fixture"},
+            }
+            return routing, lanes, snapshot, limits
+        # Plane cap: ordinary anthropic seat on cloud (claude-cloud), last_resort anthropic seat on local (agy-local).
+        routing, lanes, snapshot = self._background_bundle()
+        routing["ratings"] = [
+            r for r in routing["ratings"] if r["id"] not in ("review-agy-claude", "review-claude-lr")
+        ] + [
+            _rating("review-claude-cloud", task_type="review", agent="claude", family="anthropic",
+                    group="anthropic", model="claude-opus-4-6", priority=1, last_resort=False),
+            _rating("review-agy-claude-lr", task_type="review", agent="agy", family="anthropic",
+                    group="Claude and GPT models", model="claude-sonnet-4-6", priority=3, last_resort=True),
+        ]
+        lanes["lanes"] = [l for l in lanes["lanes"] if l["id"] != "claude-local"] + [
+            {**_local_lane("claude-cloud", agent="claude", priority=2), "placement": "claude_cloud"},
+        ]
+        routing["group_members"]["Claude and GPT models"] = ["acct-agy-2"]
+        snapshot["accounts"] = [
+            a for a in snapshot["accounts"] if a["group"] not in ("anthropic", "Claude and GPT models")
+        ] + [
+            _account("acct-claude-1", lane="claude", family="anthropic", group="anthropic", state=ordinary_state),
+            _account("acct-agy-2", lane="agy", family="anthropic", group="Claude and GPT models", state="enough"),
+        ]
+        limits = {
+            "freshness_s": {"value": 600, "source": "fixture"},
+            "local_workers": {"value": [2, 3], "source": "fixture"},
+            "plane_caps": {"value": {"cloud": 1, "remote": 3, "vm": 3, "local": 3}},
+            "external_procs": {"value": 12, "source": "fixture"},
+        }
+        return routing, lanes, snapshot, limits
+
+    def _setup_cap_seat(self, *, seat: str, cap_kind: str, routing: dict, lanes: dict, limits: dict) -> tuple[str, Path, str]:
+        state_dir, config_dir, ho_dir = self._new_case_dirs()
+        self._write_configs(config_dir, routing=routing, lanes=lanes, limits=limits)
+        data_level = "normal" if cap_kind == "plane" else "local_only"
+        if seat == "security":
+            self._seed_writer_done(
+                state_dir, config_dir, ho_dir, data_level=data_level,
+                writer_family="openai", writer_model="gpt-5.4",
+                writer_lane="codex-local", writer_account="acct-codex-1",
+            )
+            p1 = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir, data_level=data_level,
+                review_id="task-1-rev-blind_primary", role="blind_primary", writer_family="openai",
+            )
+            self._seed_blind_seat(
+                state_dir, p1, lane="agy-local", agent="agy",
+                family="google", model="gemini-2.5-pro", account="acct-agy-1",
+            )
+            s1 = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir, data_level=data_level,
+                review_id="task-1-rev-blind_secondary", role="blind_secondary", writer_family="openai",
+            )
+            self._seed_blind_seat(
+                state_dir, s1, lane="cursor-local", agent="cursor",
+                family="xai", model="grok-4.7", account="acct-cursor-1",
+            )
+            target = "task-1-rev-security"
+            self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir, data_level=data_level,
+                review_id=target, role="security", writer_family="openai",
+            )
+        else:
+            self._seed_writer_done(state_dir, config_dir, ho_dir, data_level=data_level)
+            p1 = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir, data_level=data_level,
+                review_id="task-1-rev-blind_primary", role="blind_primary", writer_family="google",
+            )
+            if seat == "single_blind":
+                self._seed_primary_route_event(state_dir, p1)
+                target = "task-1-rev-blind_secondary"
+                self._intake_plan_claim_review(
+                    state_dir, config_dir, ho_dir, data_level=data_level,
+                    review_id=target, role="blind_secondary", writer_family="google",
+                )
+            else:
+                target = "task-1-rev-blind_primary"
+        inflight_ev = {
+            "type": "submit", "node": "other-inflight", "attempt": 1, "fence": 99,
+            "status": "submitted", "state": "submitted", "sample_ref": "ctx_other_cap",
+            "placement": "local" if cap_kind == "lane" else "claude_cloud",
+            "lane": "agy-local" if cap_kind == "lane" else "other-cloud-lane",
+        }
+        Ledger(state_dir).append(inflight_ev)
+        return state_dir, config_dir, target
+
+    def test_capped_ordinary_candidate_holds_pair_even_with_one_ordinary_family(self):
+        for cap_kind, capped_lane in (("lane", "agy-local"), ("plane", "claude-cloud")):
+            with self.subTest(cap_kind=cap_kind):
+                routing, lanes, snapshot, limits = self._cap_bundle(cap_kind=cap_kind)
+                for rating in routing["ratings"]:
+                    if rating["task_type"] == "review":
+                        rating["last_resort"] = rating["family"] == "xai"
+                state, config, target = self._setup_cap_seat(
+                    seat="pair", cap_kind=cap_kind, routing=_strip_last_resort_routing(routing), lanes=lanes, limits=limits,
+                )
+                code, rows, _ = self._route_cli(state, config, target, snapshot)
+                self.assertEqual((code, rows[0].get("reason")), (1, "two_reviewer_families_unavailable"))
+                self._write_configs(config, routing=routing, lanes=lanes, limits=limits)
+                self.assertEqual(self._route_cli(state, config, target, snapshot)[:2], (code, rows))
+                Ledger(state).append(receipt_event("other-inflight", "ctx_other_cap", fence=99))
+                code, rows, err = self._route_cli(state, config, target, snapshot)
+                self.assertEqual(code, 0, (rows, err))
+                self.assertEqual(rows[0]["decision"]["lane_id"], capped_lane)
+
+    def test_inflight_caps_hold_back_last_resort_unless_ordinary_otherwise_refused(self) -> None:
+        """E, F, G: lane and plane caps hold back last_resort for pair, single blind, and security; lifted cap takes ordinary; exhausted ordinary takes last_resort."""
+        for cap_kind in ("lane", "plane"):
+            ordinary_lane = "agy-local" if cap_kind == "lane" else "claude-cloud"
+            lr_lane = "claude-local" if cap_kind == "lane" else "agy-local"
+            cap_reason = "lane_inflight_cap" if cap_kind == "lane" else "plane_inflight_cap"
+            for seat in ("pair", "single_blind", "security"):
+                with self.subTest(cap_kind=cap_kind, seat=seat):
+                    # E: ordinary seat only capped -> matches R0 in reason and excluded rows.
+                    routing, lanes, snapshot, limits = self._cap_bundle(cap_kind=cap_kind, ordinary_state="enough")
+                    sd_r0, cfg_r0, target = self._setup_cap_seat(
+                        seat=seat, cap_kind=cap_kind,
+                        routing=_strip_last_resort_routing(routing), lanes=lanes, limits=limits,
+                    )
+                    sd_lr, cfg_lr, _ = self._setup_cap_seat(
+                        seat=seat, cap_kind=cap_kind, routing=routing, lanes=lanes, limits=limits,
+                    )
+                    r0_code, r0_rows, _ = self._route_cli(sd_r0, cfg_r0, target, snapshot)
+                    lr_code, lr_rows, _ = self._route_cli(sd_lr, cfg_lr, target, snapshot)
+                    expected_reason = "two_reviewer_families_unavailable" if seat == "pair" else "no_legal_candidate"
+                    self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, expected_reason))
+                    self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+                    self.assertTrue(any(row.get("reason") == cap_reason for row in lr_rows[0]["excluded"]))
+
+                    # F: once the cap is no longer reached, the ordinary seat is taken.
+                    Ledger(sd_lr).append({
+                        "type": "receipt", "node": "other-inflight", "attempt": 1, "fence": 99,
+                        "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": "ctx_other_cap",
+                    })
+                    ok_code, ok_rows, ok_err = self._route_cli(sd_lr, cfg_lr, target, snapshot)
+                    self.assertEqual((ok_code, ok_rows[0].get("routed")), (0, True), (ok_rows, ok_err))
+                    dec = ok_rows[0]["decision"]
+                    chosen_lanes = {dec["lane_id"]}
+                    if isinstance(dec.get("second_reviewer"), dict):
+                        chosen_lanes.add(dec["second_reviewer"]["lane_id"])
+                    self.assertIn(ordinary_lane, chosen_lanes)
+                    self.assertNotIn("last_resort", dec)
+
+                    # G: ordinary seat at cap AND account exhausted -> last_resort seat is given.
+                    routing_g, lanes_g, snap_g, limits_g = self._cap_bundle(cap_kind=cap_kind, ordinary_state="exhausted")
+                    sd_g, cfg_g, target_g = self._setup_cap_seat(
+                        seat=seat, cap_kind=cap_kind, routing=routing_g, lanes=lanes_g, limits=limits_g,
+                    )
+                    g_code, g_rows, g_err = self._route_cli(sd_g, cfg_g, target_g, snap_g)
+                    self.assertEqual((g_code, g_rows[0].get("routed")), (0, True), (g_rows, g_err))
+                    g_dec = g_rows[0]["decision"]
+                    if seat == "pair":
+                        self.assertEqual(g_dec["second_reviewer"]["lane_id"], lr_lane)
+                    else:
+                        self.assertEqual(g_dec["lane_id"], lr_lane)
+                        self.assertIs(g_dec.get("last_resort"), True)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import tempfile
 import sys
 from datetime import datetime, timezone
 
-from . import accel_probe, delivery, deploy_hosts, engine_checkout, entry, entry_handoff, entry_ship, notify, plane_status, ship, signature_request
+from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_handoff, entry_ship, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
@@ -2051,7 +2051,7 @@ class _GoDeps:
         self.env, self._state_root = dict(os.environ), str(state_root)
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
-        self._launch, self._config_checked = None, False
+        self._launch, self._config_checked, self._wave_commit = None, False, None
         self.phases = {"handoff": self._handoff, "ship": self._ship}
 
     def _bind(self, journal):
@@ -2061,21 +2061,81 @@ class _GoDeps:
             try: engine_checkout.check_launch_config(config_dir=resolve_config_dir(), environ=self.env)
             except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason) from exc
             self._config_checked = True
-    def _prepare_launch(self, *, resume_cmd=""):
-        if self._launch is None:
-            cfg_dir = resolve_config_dir()
-            try:
-                info = engine_checkout.prepare_engine_checkout(config_dir=cfg_dir, environ=self.env)
-                launch_env = engine_checkout.build_launch_env(info, self.env)
-            except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
-            launch_env.update(WORKRO_CONFIG_DIR=str(cfg_dir), PYTHONDONTWRITEBYTECODE="1")
-            launch_env.setdefault("WORKRO_DEPLOY_ROOT", str(info.deploy_root))
-            self._launch, self._config_checked = (info, launch_env), True
+    def _resolve_pointer_commit(self, resume_cmd=""):
+        cfg_dir = resolve_config_dir()
+        try:
+            droot = engine_checkout.deploy_root(cfg_dir, self.env)
+            if droot is None:
+                raise engine_checkout.EngineCheckoutRefused(
+                    "engine_deploy_root_unset",
+                    "deploy root is unset; set WORKRO_DEPLOY_ROOT or deploy.json deploy_root",
+                )
+            pointer = engine_checkout.read_pointer(droot)
+            if pointer is None:
+                raise engine_checkout.EngineCheckoutRefused("engine_pointer_missing", "last-deployed pointer is missing")
+        except engine_checkout.EngineStartRefused as exc:
+            print(f"engine_checkout: {exc.reason}: {exc.detail}", file=sys.stderr)
+            raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
+        return pointer
+    def _wave_engine_json_commit(self, journal, resume_cmd=""):
+        # Only the batch record pins an old go journal. Individual children can
+        # already have PRs in the ledger even when the batch has no record.
+        batch_dir = Path(journal["state_dir"]) / "runs" / entry._wave_batch_id(journal)
+        try:
+            record = engine_pin.read_record(batch_dir)
+        except engine_pin.EngineStartRefused as exc:
+            print(f"engine_checkout: {exc.reason}: {exc.detail}", file=sys.stderr)
+            raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
+        return record.get("commit") if record else None
+    def engine_commit(self, journal):
+        self._bind(journal)
+        return self._resolve_pointer_commit(self.resume_command(journal))
+    def _prepare_launch(self, *, commit=None, allow_create=True, resume_cmd="", refresh=False):
+        if not refresh and self._launch is not None and commit is not None and self._launch[0].commit == commit:
+            return self._launch
+        cfg_dir = resolve_config_dir()
+        try:
+            info = engine_checkout.prepare_engine_checkout(
+                config_dir=cfg_dir, environ=self.env, commit=commit, allow_create=allow_create,
+            )
+            launch_env = engine_checkout.build_launch_env(info, self.env)
+        except engine_checkout.EngineCheckoutRefused as exc:
+            print(f"engine_checkout: {exc.reason}: {exc.detail}", file=sys.stderr)
+            raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
+        launch_env.update(WORKRO_CONFIG_DIR=str(cfg_dir), PYTHONDONTWRITEBYTECODE="1")
+        launch_env.setdefault("WORKRO_DEPLOY_ROOT", str(info.deploy_root))
+        self._launch, self._config_checked, self._wave_commit = (info, launch_env), True, info.commit
         return self._launch
+    def prepare_engine(self, run_dir, journal, *, phase):
+        self._bind(journal)
+        resume_cmd = self.resume_command(journal)
+        recorded = journal.get("engine_commit") or ""
+        if recorded:
+            info, _ = self._prepare_launch(
+                commit=recorded, allow_create=not journal.get("engine_prepared"), resume_cmd=resume_cmd, refresh=True,
+            )
+            return info.commit, True
+        if phase == "drive":
+            existing = self._wave_engine_json_commit(journal, resume_cmd)
+            if existing is not None:
+                info, _ = self._prepare_launch(commit=existing, allow_create=False, resume_cmd=resume_cmd, refresh=True)
+                return info.commit, True
+        pointer = self._resolve_pointer_commit(resume_cmd)
+        info, _ = self._prepare_launch(commit=pointer, allow_create=True, resume_cmd=resume_cmd, refresh=True)
+        return info.commit, True
     def _handoff(self, run_dir, journal, *, deps):
         self._bind(journal)
-        if entry_handoff._ready(self.env): self._prepare_launch()
-        else: self._check_launch_config()
+        if entry_handoff._ready(self.env):
+            commit = journal.get("engine_commit") or None
+            resume_cmd = self.resume_command(journal) if commit else ""
+            info, _ = self._prepare_launch(
+                commit=commit, allow_create=not journal.get("engine_prepared"), resume_cmd=resume_cmd, refresh=True,
+            )
+            res = entry_handoff.run(run_dir, journal, deps=deps)
+            if res["status"] == "done" and (journal.get("engine_commit") != info.commit or not journal.get("engine_prepared")):
+                res["updates"] = {**res["updates"], "engine_commit": info.commit, "engine_prepared": True}
+            return res
+        self._check_launch_config()
         return entry_handoff.run(run_dir, journal, deps=deps)
     def _ship(self, run_dir, journal, *, deps): self._bind(journal); return entry_ship.run(run_dir, journal, deps=deps)
     def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
@@ -2193,7 +2253,9 @@ class _GoDeps:
             entry._write_json(manifest, {"tasks": [t.get("id") for t in tasks if isinstance(t, dict)]})
             return reply
 
-        _, launch_env = self._prepare_launch(resume_cmd=retry)
+        _, launch_env = self._prepare_launch(
+            commit=self._wave_commit, allow_create=self._wave_commit is None, resume_cmd=retry,
+        )
         try:
             with _with_env(launch_env):
                 paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn,
@@ -2207,8 +2269,13 @@ class _GoDeps:
         return self._read_specs(plan_dir, [p.name for p in paths])
 
     def _children_from_ledger(self, run, specs, journal):
-        events, children = Ledger(journal["state_dir"]).read_events(), []
+        by_spec = {c.get("spec"): c for c in journal.get("children", ()) if isinstance(c, dict) and c.get("spec")}
+        events_by_dir, children = {}, []
         for index, spec_path in enumerate(specs, 1):
+            child_state_dir = (by_spec.get(spec_path) or {}).get("engine_state_dir") or journal["state_dir"]
+            if child_state_dir not in events_by_dir:
+                events_by_dir[child_state_dir] = Ledger(child_state_dir).read_events()
+            events = events_by_dir[child_state_dir]
             child_run, impl_id = f"{run}-{index}", f"{run}-{index}-impl"
             pr_ev = next((ev for ev in reversed(events) if ev.get("type") == "pr_opened" and ev.get("node") == impl_id and ev.get("status") == "opened"
                           and ev.get("repo") == journal["repo"] and type(ev.get("pr_number")) is int and ev["pr_number"] > 0 and isinstance(ev.get("sha"), str) and ev["sha"]), None)
@@ -2218,19 +2285,23 @@ class _GoDeps:
             risk = subs[-1].get("risk") or subs[0].get("risk") or pr_ev.get("risk") or journal["risk"]
             try: task_id = json.loads(Path(spec_path).read_text(encoding="utf-8")).get("id") or Path(spec_path).stem
             except (OSError, ValueError): task_id = Path(spec_path).stem
-            children.append(dict(task=task_id, child_run=child_run, spec=spec_path, pr=pr_ev["pr_number"], head=pr_ev["sha"], base_sha=base_sha, risk=risk))
+            children.append(dict(task=task_id, child_run=child_run, spec=spec_path, pr=pr_ev["pr_number"], head=pr_ev["sha"], base_sha=base_sha, risk=risk, engine_state_dir=child_state_dir))
         return children
 
     def drive(self, run, specs, journal):
         self._bind(journal)
         if (existing := self._children_from_ledger(run, specs, journal)) is not None: return existing
         cfg_dir = resolve_config_dir()
-        info, launch_env = self._prepare_launch(resume_cmd=self.resume_command(journal))
+        commit = journal.get("engine_commit") or None
+        info, launch_env = self._prepare_launch(
+            commit=commit, allow_create=not journal.get("engine_prepared"), resume_cmd=self.resume_command(journal),
+        )
         try: data_level, _ = intake_split._derive_split_data_level(journal["repo"])
         except intake_split.SplitRefused as exc: raise entry.PhaseRefused(exc.kind, self.resume_command(journal)) from exc
         cmd = [sys.executable, "-B", str(info.checkout / "bin" / "workro-run"), "--repo", journal["repo"],
                "--run-id", run, "--state-dir", journal["state_dir"], "--base-sha", journal["base_sha"],
-               "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir), "--no-auto-merge"]
+               "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir),
+               "--engine-pin", info.commit, "--no-auto-merge"]
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])
         proc = subprocess.run(cmd, cwd=str(info.checkout), env=launch_env, capture_output=True, text=True, check=False)
         children = self._children_from_ledger(run, specs, journal)

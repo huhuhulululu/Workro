@@ -49,6 +49,7 @@ _GIT_ENV_DROP = (
 )
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _UNQUOTED_BAD_RE = re.compile(r"[\s\"'`$;&|<>()\\~]")
+_SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
 class EngineCheckoutRefused(EngineStartRefused):
@@ -310,7 +311,7 @@ def _is_detached_head(checkout: Path) -> bool:
     return res.returncode != 0
 
 
-def _verify_checkout(target: Path, pointer: str, droot: Path) -> Path:
+def _verify_checkout(target: Path, pointer: str, droot: Path, *, expected_label: str = "last-deployed") -> Path:
     try:
         st = os.lstat(target)
     except OSError as exc:
@@ -328,7 +329,7 @@ def _verify_checkout(target: Path, pointer: str, droot: Path) -> Path:
     if commit != pointer:
         _refuse(
             "engine_checkout_head_moved",
-            f"checkout HEAD is {commit}, expected last-deployed {pointer}; refusing to repair",
+            f"checkout HEAD is {commit}, expected {expected_label} {pointer}; refusing to repair",
         )
     if not _is_detached_head(real_target):
         _refuse(
@@ -474,13 +475,21 @@ def _ensure_checkout_base(checkout_base: Path, droot: Path) -> Path:
     return real_base
 
 
-def _create_detached_checkout(source_repo: Path, pointer: str, checkout_base: Path, target: Path, droot: Path) -> Path:
+def _create_detached_checkout(
+    source_repo: Path,
+    pointer: str,
+    checkout_base: Path,
+    target: Path,
+    droot: Path,
+    *,
+    expected_label: str = "last-deployed",
+) -> Path:
     try:
         has_commit = _git(source_repo, "cat-file", "-e", f"{pointer}^{{commit}}", timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         _refuse("engine_commit_not_found", f"git cat-file failed ({type(exc).__name__})")
     if has_commit.returncode != 0:
-        _refuse("engine_commit_not_found", f"last-deployed commit {pointer} not found in source repository")
+        _refuse("engine_commit_not_found", f"{expected_label} commit {pointer} not found in source repository")
 
     stage = Path(tempfile.mkdtemp(prefix=f".stage-{pointer[:12]}-", dir=checkout_base))
     try:
@@ -498,19 +507,19 @@ def _create_detached_checkout(source_repo: Path, pointer: str, checkout_base: Pa
             _refuse("engine_checkout_create_failed", f"git checkout failed ({type(exc).__name__})")
         if checked_out.returncode != 0:
             _refuse("engine_checkout_create_failed", f"git checkout --detach {pointer} failed")
-        _verify_checkout(staged_tree, pointer, droot)
+        _verify_checkout(staged_tree, pointer, droot, expected_label=expected_label)
         try:
             os.rename(staged_tree, target)
         except OSError as exc:
             if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                return _verify_checkout(target, pointer, droot)
+                return _verify_checkout(target, pointer, droot, expected_label=expected_label)
             _refuse("engine_checkout_create_failed", f"failed to publish checkout ({exc.strerror})")
     finally:
         shutil.rmtree(stage, ignore_errors=True)
-    return _verify_checkout(target, pointer, droot)
+    return _verify_checkout(target, pointer, droot, expected_label=expected_label)
 
 
-def _resolve_launch_config(config_dir, repo_path, checkout_root, environ):
+def _resolve_launch_config(config_dir, repo_path, checkout_root, environ, *, need_pointer: bool = True):
     env = os.environ if environ is None else environ
     cfg_dir = _resolve_config_dir(config_dir, env)
     deploy_doc = _read_json_object(cfg_dir / "deploy.json", "deploy.json", "engine_deploy_config_invalid")
@@ -520,10 +529,10 @@ def _resolve_launch_config(config_dir, repo_path, checkout_root, environ):
         droot = deploy_root(cfg_dir, env)
         if droot is None:
             _refuse("engine_deploy_root_unset", "deploy root is unset; set WORKRO_DEPLOY_ROOT or deploy.json deploy_root")
-        pointer = read_pointer(droot)
+        pointer = read_pointer(droot) if need_pointer else None
     except EngineStartRefused as exc:
         _refuse(exc.reason, exc.detail)
-    if pointer is None:
+    if need_pointer and pointer is None:
         _refuse("engine_pointer_missing", "last-deployed pointer is missing")
     return droot, pointer, *_load_config_paths(cfg_dir, repo_path, checkout_root, droot, deploy_doc=deploy_doc)
 
@@ -534,13 +543,44 @@ def prepare_engine_checkout(
     repo_path: str | os.PathLike[str] | None = None,
     checkout_root: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None,
+    commit: str | None = None,
+    allow_create: bool = True,
 ) -> EngineCheckout:
-    """Create or reuse one verified clean detached checkout of the last-deployed commit."""
+    """Create or reuse one verified clean detached checkout of an engine commit.
+
+    When ``commit`` is omitted, follows the last-deployed pointer. When ``commit``
+    is passed, verifies or creates the detached checkout for that exact commit, or
+    refuses with ``engine_pinned_checkout_missing`` when ``allow_create`` is false
+    and the checkout directory is absent.
+
+    Any cleanup has to keep every commit named by an unfinished go journal or by a
+    ``runs/<id>/engine.json``.
+    """
+    if commit is not None:
+        if not isinstance(commit, str):
+            _refuse("engine_pin_invalid", "commit must name a full commit sha")
+        target_commit = commit.strip().lower()
+        if not _SHA_RE.fullmatch(target_commit):
+            _refuse("engine_pin_invalid", "commit must name a full commit sha")
+        expected_label = "pinned commit"
+    else:
+        target_commit = None
+        expected_label = "last-deployed"
+
     droot, pointer, vendor_env_file, capacity_script, resolved_repo, raw_checkout_base = _resolve_launch_config(
-        config_dir, repo_path, checkout_root, environ
+        config_dir, repo_path, checkout_root, environ, need_pointer=target_commit is None
     )
+    wanted = target_commit if target_commit is not None else pointer
+    assert wanted is not None
+
+    if not allow_create:
+        if is_release_tree(raw_checkout_base, droot) or is_release_tree(_resolve_candidate_realpath(raw_checkout_base), droot):
+            _refuse("engine_release_directory", "checkout_root must never be inside the deploy release directory")
+        if not os.path.lexists(raw_checkout_base):
+            _refuse("engine_pinned_checkout_missing", f"pinned engine checkout for commit {wanted} is missing")
+
     real_base = _ensure_checkout_base(raw_checkout_base, droot)
-    target = real_base / pointer
+    target = real_base / wanted
     if is_release_tree(target, droot):
         _refuse("engine_release_directory", "engine checkout must never be the deploy release directory")
 
@@ -560,20 +600,22 @@ def prepare_engine_checkout(
                     _refuse("engine_release_directory", "source repository must not be the deploy release directory")
                 if _paths_overlap(target, candidate_repo):
                     _refuse("engine_checkout_invalid", "checkout path must not overlap source repository")
-            verified = _verify_checkout(target, pointer, droot)
+            verified = _verify_checkout(target, wanted, droot, expected_label=expected_label)
             return EngineCheckout(
                 checkout=verified,
-                commit=pointer,
+                commit=wanted,
                 deploy_root=droot,
                 vendor_env_file=vendor_env_file,
                 capacity_script=capacity_script,
                 reused=True,
             )
+        if not allow_create:
+            _refuse("engine_pinned_checkout_missing", f"pinned engine checkout for commit {wanted} is missing at {target}")
         source_repo = _validate_source_repo(resolved_repo, droot, target)
-        verified = _create_detached_checkout(source_repo, pointer, real_base, target, droot)
+        verified = _create_detached_checkout(source_repo, wanted, real_base, target, droot, expected_label=expected_label)
         return EngineCheckout(
             checkout=verified,
-            commit=pointer,
+            commit=wanted,
             deploy_root=droot,
             vendor_env_file=vendor_env_file,
             capacity_script=capacity_script,

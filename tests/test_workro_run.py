@@ -753,8 +753,11 @@ class WorkroRunDriverTests(_WorkroRunDriverBase, unittest.TestCase):
         tests = self.repo_dir / "tests"
         tests.mkdir()
         (tests / "test_contract.py").write_text("from planner_example import contract\n")
-        self._assert_batch_refused("file_overlap", {"depends_on": [], "allowed_files": ["planner_example.py"]},
-                                   {"allowed_files": ["tests/test_contract.py"]})
+        cmd = self._batch_cmd({"depends_on": [], "allowed_files": ["planner_example.py"]},
+                              {"allowed_files": ["tests/test_contract.py"]})
+        proc = subprocess.run(cmd, env=self._fixture_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("file_overlap", proc.stderr)
 
     def test_live_planner_rejects_bare_hard_deps(self):
         self._assert_batch_refused("missing_dependency_evidence", {}, {"hard_deps": ["task-0"]})
