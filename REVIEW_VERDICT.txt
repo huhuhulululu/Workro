@@ -1,0 +1,12 @@
+VERDICT: APPROVE
+NONCE: d2580ae354e3bafd8b8aad30
+SHA: b6cc5f6fe658ce69d7549cfad25d49ab02357eb6
+No blocking findings. The task text and the original goal are the same; no departure found.
+Checked: diff against the base limited to the three allowed files; both named test modules pass (16 and 22 tests); extra probes run through entry.resume. Full suite not run, as ordered.
+Acceptance A-F are each covered by a test, with a replaced clock and pause.
+
+NOTE 1 src/workro/entry_wait.py _peer_wave_still_waits: a younger run in a later wave without its own writer does not block on an unsettled writer row of an earlier wave. Read literally, "any peer ... blocks when it has an active writer" has no such exception. It is there to serve "No two runs wait for each other for ever", and a later wave starts only after all pull requests of the earlier waves are merged, so no concurrent delivery was found from it.
+NOTE 2 _find_blockers, younger branch: the exception of note 1 does not cover an open pull request. Probe: younger run in wave 2 without a writer, with an extra open pull request in its wave 1 ledger, and each run evaluated while the other holds its lock: both return awaiting_files. The goal says that an open pull request blocks, the wait ends at the present deadline, and no normal path to such a leftover pull request was found, so this is not a blocker.
+NOTE 3 _find_blockers, "if not readable: unreadable = []": a younger run seen with an active writer stops blocking when its journal and its ledger are both unreadable in one poll; the probe then dispatched the older run. This follows the goal sentence "an unreadable ledger blocks only when its journal is readable", but keeping the last seen writer, as is done for an open pull request, would be safer.
+NOTE 4 _inspect_peer_ledgers: for an older peer, a ledger that parses but cannot be replayed is now reported as an unreadable ledger instead of an unreadable journal. It blocks in both cases; only the message differs.
+NOTE 5 The change adds 307 lines including tests, against an order size of about 220.
