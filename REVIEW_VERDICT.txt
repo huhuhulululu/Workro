@@ -1,0 +1,19 @@
+VERDICT: REJECT
+NONCE: 01206d72e68155283be2d617
+SHA: 84834a170ee7c3ce75cfb9e20ab14cf783461b22
+BLOCK 1: a dispatch in which no git read fails is now refused when its reads are slow in sum.
+Location: src/workro/cursor_cloud.py, _PreSubmitGit.run (min(timeout, self.deadline - self.mono()) and the check after the command), and the "reads = _PreSubmitGit(git_runner, mono() + float(eff_t), ...)" line in _dispatch_cursor_core.
+Invariant (goal): "Keep the change small: no refactoring, no change of behaviour outside this order." and "never past the time limit that the dispatch has today".
+Cause: at the base, each pre-submit git command has its own limit min(120, timeout_s); there is no limit on their sum. The change puts one new shared limit of timeout_s on all git commands before the submit, including first tries that succeed. A command that ends well after that limit is discarded as a timeout. The order asks for a bound on repeats and pauses, not for a new refusal of successful reads.
+Reproducer 1: PYTHONPATH=src python3 -B -m unittest tests.test_claude_cloud -k test_lane_contract_deadlines_and_sigterm_cleanup
+  Base 1254279d: passes. This commit: fails at line 982, ('rejected', 'cursor_precheck_ls_remote_failed') instead of ('unknown_submitted', 'claude_cloud_timeout').
+Reproducer 2: the Git fixture of tests/test_cloud_read_before_submit.py, each remote read taking 3 s and succeeding, timeout_s=10: the writer is refused with rules_digest_mismatch, 0 sends, 0 pauses, although the base did not move and no read failed. Each read is within the per-command limit of the base.
+Effect: a slow but healthy remote now ends a run that was sent before, which is the kind of stop this order is meant to remove. With the default limit of 60 s, four reads of a little over 15 s are enough.
+Suggested fix: keep today's limit for the first try of each read; apply the deadline to the pauses and the repeated tries only.
+
+BLOCK 2: the change leaves a present test failing in tests/test_claude_cloud.py, which is not an allowed file, so the CI cannot be green.
+Location: the same lines. The commit message names the test as expecting old behaviour, but that behaviour (reads that succeed are followed by the submit) is not one the order changes, so the exemption for "the old behaviour named here" does not cover it.
+
+NOTE: the task text and the original goal agree; no departure found between them.
+NOTE: the repeats themselves (three tries, pauses of 2 and 5 s, wrong answers stop at once, collection and other callers unchanged) behave as ordered in the tests run.
+Checks run: tests.test_cloud_read_before_submit 10 passed; tests.test_s9_claude_cloud_ask 10 passed; tests.test_cursor_cloud -k rework -k dispatch 7 passed; tests.test_claude_cloud 24 run, 1 failed (above). Not run: the full suite and the rest of tests.test_cursor_cloud.
