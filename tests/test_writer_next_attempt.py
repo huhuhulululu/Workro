@@ -68,6 +68,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.set_url(self.bare.as_uri())
         self.history = ledger.Ledger(str(self.state_dir))
         self.lanes = [f"lane-{n}" for n in range(1, 9)]
+        self.capped = 0
         self.now, self.kill, self.calls, self.specs, self.shows = 0.0, None, [], [], 0
         self.revision, self.review_state = (self.base, ""), {}
         self.task = SimpleNamespace(review_deadline=None)
@@ -191,6 +192,9 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
     def _dispatch(self, cmd, reply):
         attempt, script = self.bound["attempt"], self.script[self.bound["attempt"] - 1]
+        if self._waits(dict(waits=script.get("capped", (0, 0)))):
+            self.capped += 1
+            return reply(1, **script["cap"])
         if "refused" in script:
             return reply(1, dispatched=False, dispatch_outcome="refused", reason=script["refused"])
         route = self.events("route")[-1]
@@ -353,6 +357,28 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.set_url((self.root / "missing.git").as_uri())
         self.assertIsNone(self.drive())
         self.assert_stopped(1, STALL)
+
+    def test_capped_dispatch_looks_at_the_branch_once(self):
+        caps = {
+            "polled in run_json": dict(dispatched=False, dispatch_outcome="refused", reason="workro_inflight_cap"),
+            "polled through a new route": dict(status="backpressure", submitted=False, reason="pool_cap_reached",
+                                               receipt=dict(kind="before_submit_point", reason="pool_cap_reached")),
+        }
+        read = remote_dispatch._ls_remote_commit
+        baselines = lambda: [ev["reason"] for ev in self.events("supervisor_message") if ev["status"] == slot_hold.WRITER_BRANCH_BEFORE]
+        for name, cap in caps.items():
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                self.push()
+                with patch.object(remote_dispatch, "_ls_remote_commit", side_effect=read) as lookup:
+                    self.assertIsNone(self.drive(dict(stall(), capped=ALWAYS, cap=cap), DELIVERS))
+                    self.assertGreater(self.capped, 100)
+                    self.assertEqual((baselines(), lookup.call_count), ([f"pre_head:{self.base}"], 1))
+                    # A resume looks again. The same answer adds no row, and the baseline still proves the stall.
+                    self.assertEqual(self.drive(dict(stall(), capped=(0, self.now + 20), cap=cap), DELIVERS), "claude_cloud", self.stderr)
+                    self.assertEqual((baselines(), lookup.call_count), ([f"pre_head:{self.base}"], 3))
+                self.assertEqual(self.attempts(), [1, 2])
 
     def test_other_stalls_get_no_new_attempt(self):
         broken = lambda test: test.set_url((test.root / "missing.git").as_uri())

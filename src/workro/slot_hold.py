@@ -280,13 +280,20 @@ def local_rework_publication(events, node):
 
 
 def note_branch_before(history, config_dir, node, claim, repo, branch):
-    """Snapshot the branch for this dispatch, superseding any lookup before an interrupted launch."""
+    """Snapshot the branch for this dispatch, superseding any lookup before an interrupted launch.
+
+    A lookup with the same answer as the last one of this claim adds no row.
+    """
     from . import remote_dispatch
 
     tip, error = remote_dispatch._ls_remote_commit(repo, branch, config_dir=config_dir, git_runner=None)
     head = "absent" if error == "remote_commit_not_found" else (tip or "unreadable")
-    history.append({"type": "supervisor_message", "node": node, "attempt": int(claim.get("attempt") or 1), "fence": claim.get("fence"),
-                    "status": WRITER_BRANCH_BEFORE, "branch": branch, "reason": f"pre_head:{head}", "timestamp": time.time()})
+    row = {"type": "supervisor_message", "node": node, "attempt": int(claim.get("attempt") or 1), "fence": claim.get("fence"),
+           "status": WRITER_BRANCH_BEFORE, "branch": branch, "reason": f"pre_head:{head}"}
+    last = next((ev for ev in reversed(history.read_events())
+                 if all(ev.get(key) == row[key] for key in ("type", "node", "attempt", "fence", "status"))), {})
+    if (last.get("branch"), last.get("reason")) != (branch, row["reason"]):
+        history.append({**row, "timestamp": time.time()})
 
 
 def record_undelivered(history, node, config_dir):
@@ -445,6 +452,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             reroute_on_cap = batch_writer or is_review
             lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             capacity_left = lambda: max(0.0, deadline - clock())
+            noted_branches = set()  # A capacity wait repeats the dispatch, also through a new route. Look once per claim.
             while True:
                 if lock is not None: lock.acquire()
                 try:
@@ -486,7 +494,9 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     def launch(cmd, dispatch_env):
                         if nid == impl_id and placement == "agy_cloud":
                             target = f"workro/{remote_dispatch._cloud_task(task_id, attempt)}"
-                            note_branch_before(history, cfg_dir, nid, claim, ho.get("repo"), target)
+                            if target not in noted_branches:
+                                note_branch_before(history, cfg_dir, nid, claim, ho.get("repo"), target)
+                                noted_branches.add(target)
                         return sh(cmd, dispatch_env)
 
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
