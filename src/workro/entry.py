@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import time
 from copy import deepcopy
 from pathlib import Path
 
+from . import entry_wait
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -174,28 +176,29 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
 
 def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
     engine_updates = _prepare_wave_engine(run_dir, journal, deps=deps, phase="drive")
+    drive_updates = dict(base_sha=journal["base_sha"], **engine_updates)
     wave_specs = list(journal["wave_specs"] if journal.get("wave_specs") is not None else journal["specs"])
     try:
         children = deps.drive(_wave_batch_id(journal), wave_specs, journal)
     except PhaseRefused as exc:
         return dict(phase="drive", status="refused", reason=exc.reason, next_command=exc.next_command,
-                    updates=dict(engine_updates))
+                    updates=dict(drive_updates))
     except Exception as exc:
-        return dict(_refused("drive", type(exc).__name__), updates=dict(engine_updates))
+        return dict(_refused("drive", type(exc).__name__), updates=dict(drive_updates))
     if isinstance(children, dict):
-        if engine_updates and isinstance(children.get("updates"), dict):
-            children = dict(children, updates={**engine_updates, **children["updates"]})
+        if isinstance(children.get("updates"), dict):
+            children = dict(children, updates={**drive_updates, **children["updates"]})
         return children
     if len(children) != len(wave_specs) or any(not child.get("pr") for child in children):
         return dict(phase="drive", status="refused", reason="missing_pr",
-                    next_command=deps.manual_command("resume", journal), updates=dict(engine_updates))
+                    next_command=deps.manual_command("resume", journal), updates=dict(drive_updates))
     stamped = [
         child if child.get("engine_state_dir") else dict(child, engine_state_dir=journal["state_dir"])
         for child in children
     ]
     prior = [child for child in journal["children"] if child.get("spec") not in set(wave_specs)]
     return dict(phase="drive", status="waiting", reason="awaiting_ship", next_command=deps.manual_command("resume", journal),
-                updates=dict(children=[*prior, *stamped], phase="ship", **engine_updates))
+                updates=dict(children=[*prior, *stamped], phase="ship", **drive_updates))
 
 
 def _next_wave(run_dir: Path, journal: dict, *, deps) -> dict:
@@ -263,12 +266,15 @@ def _run(run_dir, journal, deps):
     while True:
         name = journal["phase"]
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
+        work_journal = deepcopy(journal)
         try:
-            if not callable(phase):
-                result = dict(phase=name, status="waiting", reason="phase_not_installed",
-                              next_command=deps.manual_command(name, journal), updates={})
-            else:
-                result = phase(run_dir, deepcopy(journal), deps=deps)
+            result = entry_wait.before_phase(run_dir, work_journal, deps=deps)
+            if result is None:
+                if not callable(phase):
+                    result = dict(phase=name, status="waiting", reason="phase_not_installed",
+                                  next_command=deps.manual_command(name, work_journal), updates={})
+                else:
+                    result = phase(run_dir, work_journal, deps=deps)
         except PhaseRefused as exc:
             result = dict(phase=name, status="refused", reason=exc.reason, next_command=exc.next_command, updates={})
         except Exception as exc:
@@ -333,10 +339,12 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal = run_dir / "goal.md"
         goal.write_text(requirement, encoding="utf-8")
         goal.chmod(0o600)
+        clock = getattr(deps, "clock", None)
+        started_at = float(clock()) if callable(clock) else time.time()
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
-                       phase="handoff", status="running", reason="", next_command="", state_dir=str(run_dir / "engine"),
-                       plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[], deferred=[], children=[], merges={}, hosts=[],
-                       engine_commit="", engine_prepared=False)
+                       started_at=started_at, phase="handoff", status="running", reason="", next_command="",
+                       state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
+                       deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False)
         _write_json(run_dir / "journal.json", journal)
         return _run(run_dir, journal, deps)
 
