@@ -65,7 +65,12 @@ test "$1" = --repo && test "$2" = "$(cat "$DEST_ROOT/scripts/repository")"
 test "$3" = "$(cat "$HOME/clone")" && test -d "$3"
 test -z "${SRC_ROOT+x}${WORKRO_DEPLOY_SHA+x}${WORKRO_DEPLOY_ROOT+x}"
 echo deploy >> "$HOME/log"
-if test -e "$HOME/refuse"; then exit 3; fi
+if test -e "$HOME/refuse"; then
+    if test -s "$HOME/refuse"; then
+        cat "$HOME/refuse" > "$DEST_ROOT/state/deploy-main/last-deployed"
+    fi
+    exit 3
+fi
 if test -f "$WORKRO_CONFIG_DIR/deploy.json"; then
     python3 -B -c 'import json, os; print(json.load(open(os.environ["WORKRO_CONFIG_DIR"]+"/deploy.json")).get("review_contexts", []))' > "$HOME/contexts"
 fi
@@ -608,24 +613,25 @@ class DeployHostsTests(Fixture):
     def test_d18_retry_real_host_program(self):
         home = self.install("A")
         write(home / ".local/state/workro/deploy-root", str(home / "dest") + "\n")
-        write(home / "refuse", "")
+        write(home / "refuse", SHA + "\n")
+        pointer = home / "dest/state/deploy-main/last-deployed"
+        self.assertFalse(pointer.exists())
         hosts = [dict(name="A", transport="local", deploy_root=str(home / "dest"))]
-        calls = []
-        _, pauses, clock, base_pause = self.clock_and_pause()
-
-        def pause(seconds):
-            base_pause(seconds)
-            self.assertEqual((home / "log").read_text().splitlines().count("deploy"), 1)
-            write(home / "dest/state/deploy-main/last-deployed", SHA + "\n")
+        calls, reasons = [], []
+        _, pauses, clock, pause = self.clock_and_pause()
 
         def runner(cmd, timeout, limit):
             calls.append((cmd, timeout, limit))
             if cmd[0] == "gh": return 0, SHA, None
-            _, result = self.invoke(home, cmd[1:])
+            answer, result = self.invoke(home, cmd[1:])
+            self.assertEqual(pointer.read_text(), SHA + "\n")
+            self.assertEqual((home / "log").read_text().splitlines().count("deploy"), 1)
+            reasons.append(answer["reason"])
             return result.returncode, result.stdout, None
 
         reason, records = self.phase(hosts, runner, clock=clock, pause=pause)
         self.assertEqual((reason, len(pauses), len(calls)), ("ok", 1, 4))
+        self.assertEqual(reasons, ["deploy_refused", "ok"])
         self.assertEqual((calls[0], calls[1]), (calls[2], calls[3]))
         self.assertEqual([c[0][0] for c in calls[:2]], ["gh", str(home / "dest/scripts/deploy-host.sh")])
         self.assertEqual([(n, d["ok"], d["reason"], d["tries"]) for n, d in records], [("A", True, "ok", 2)])
