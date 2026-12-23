@@ -299,6 +299,7 @@ def _git(root: Path | None, *args: str, timeout: int = 120) -> subprocess.Comple
         cmd,
         env=_git_env(),
         text=True,
+        errors="replace",
         capture_output=True,
         check=False,
         timeout=timeout,
@@ -492,6 +493,10 @@ def _create_detached_checkout(
         _refuse("engine_commit_not_found", f"git cat-file failed ({type(exc).__name__})")
     if has_commit.returncode != 0:
         try:
+            # Without a configured URL, Git can interpret "origin" as a relative path.
+            origin = _git(source_repo, "config", "--get", "remote.origin.url", timeout=30)
+            if origin.returncode != 0 or not origin.stdout.strip():
+                _refuse("engine_commit_not_found", "git fetch from origin failed")
             fetched = _git(
                 source_repo,
                 "fetch",

@@ -962,8 +962,48 @@ class EngineCheckoutFetchTests(_EngineCheckoutFixtureBase):
                 prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
         self.assertEqual(err_ctx.exception.reason, "engine_commit_not_found")
         self.assertIn("OSError", err_ctx.exception.detail)
+        self.assertNotIn(str(origin_unreadable), err_ctx.exception.detail)
         self.assertNotIn("synthetic-cat-file-error", err_ctx.exception.detail)
         self.assertNotIn("fetch", seen_subcmds)
+
+    def test_missing_remote_cannot_fetch_from_a_directory_named_origin(self) -> None:
+        origin, source, _ = self._make_origin_and_source("planted-origin-local", "source-local")
+        (origin / "bin" / "marker.txt").write_text("local-only\n", encoding="utf-8")
+        target = _commit_all(origin, "local-only")
+        _write_pointer(self.deploy_root, target)
+        _git(source, "remote", "remove", "origin")
+        local_repo = origin.rename(source / "origin")
+
+        for fetch_rule_only in (False, True):
+            with self.subTest(fetch_rule_only=fetch_rule_only):
+                if fetch_rule_only:
+                    _git(source, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                before = self._repo_snapshot(source)
+                proc = self._run_cli_from_release()
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("engine_commit_not_found", proc.stderr)
+                self.assertNotIn(str(origin), proc.stderr)
+                self.assertNotIn(str(local_repo), proc.stderr)
+                self.assertEqual(self._repo_snapshot(source), before)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    _git(source, "cat-file", "-e", f"{target}^{{commit}}")
+
+    def test_unreadable_non_ascii_origin_refuses_cleanly_in_c_locale(self) -> None:
+        _, source, _ = self._make_origin_and_source("origin-locale", "source-locale")
+        missing = self.tmp / os.fsdecode("planted-déploiement".encode("utf-8"))
+        _git(source, "remote", "set-url", "origin", str(missing))
+        _write_pointer(self.deploy_root, "a" * 40)
+        before = self._repo_snapshot(source)
+
+        proc = self._run_cli_from_release(env_override={"LC_ALL": "C", "PYTHONUTF8": "0"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("engine_commit_not_found", proc.stderr)
+        self.assertNotIn(str(missing), proc.stderr)
+        self.assertNotIn("planted-", proc.stderr)
+        self.assertNotIn("fatal:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(self._repo_snapshot(source), before)
 
     def test_d_no_fetch_when_commit_present_even_with_unreadable_origin(self) -> None:
         origin, source, base_commit = self._make_origin_and_source("planted-origin-unreadable-d", "source-d")
