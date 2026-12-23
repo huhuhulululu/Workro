@@ -10,30 +10,28 @@
 
 派发前它读取任务规格 JSON：
 
-- 默认把传入的全部规格视为同一波，检查 `allowed_files` 的字面前缀是否可能重叠。`depends_on` 不能豁免重叠，因为一条 `bin/workro-run` 会同时启动该批全部分规格。
+- 无依赖的规格按同一波检查 `allowed_files` 字面前缀重叠；声明依赖后按依赖波次检查，只有存在先后关系的规格可跨波重叠，没有先后关系的规格即使分属不同波次也不能重叠。
 - 检查 `depends_on` 与 `hard_deps` 是否成环。
 
-加上 `--plan` 时，`group_waves` 先按依赖分成先后波次，只在同一波内查重叠，并在结果里给出 `waves`。退出码：`0` 通过，`1` 有重叠或环，`2` 规格无法读取。
+加上 `--plan` 时，`group_waves` 先按依赖分成先后波次，检查同波任务及无先后关系任务间的重叠，并在结果里给出 `waves`。退出码：`0` 通过，`1` 有重叠或环，`2` 规格无法读取。
 
 ## 2. 一条命令提交多份 `--task-spec`（已有）
 
-`bin/workro-run` 接受可重复的 `--task-spec <JSON>`。一次命令并行推进多个独立任务，且不能与 `--task-file`、`--allowed-file`、`--title`、`--verify` 混用。
+`bin/workro-run` 接受可重复的 `--task-spec <JSON>`。一次命令推进多份任务规格，同波任务可并行执行，声明的依赖会约束后继启动；且不能与 `--task-file`、`--allowed-file`、`--title`、`--verify` 混用。
 
-`prepare_batch`（`src/workro/dispatch.py`）先校验每份规格，包括 `data_level` 与 `placement_constraint`，再拒绝文件重叠、共享资源冲突和 `hard_deps` 环。通过后，驱动用线程池同时跑完全部规格。池大小取 `limits.json` 里四个 `plane_caps` 之和（`batch_worker_cap`）。每个任务得到自己的 `run_id`，也可以自带 `data_level` 与 `placement_constraint`；省略时沿用命令行。
-
-这一条只负责同一波同时发出。它不按 `depends_on` 排队。
+依赖清单先由 `plan_check.prepare_dependency_batch` 校验文件重叠、共享资源冲突、缺失依赖和依赖环。通过后，驱动用线程池并行执行已就绪的规格，并按依赖启动后继。池大小取 `limits.json` 里四个 `plane_caps` 之和（`batch_worker_cap`）。每个任务得到自己的 `run_id`，也可以自带 `data_level` 与 `placement_constraint`；省略时沿用命令行。
 
 ## 3. 路由自动跨平面铺开（已有）
 
 `src/workro/route.py` 已认识 `cloud`、`remote`、`vm`、`local` 四个平面。`plane_caps` 缺键或不是正整数时，`route` 失败关闭。单个节点按评级、通道是否可用、出机策略和放置约束选出一条通道。普通风险的实现节点由 `generate_review_nodes`（`src/workro/scheduler.py`）配上 `blind_cross_family` 审查；`resolve_review_exclusion` 从写者家族推导审查排除集。
 
-一批独立任务不必逐个指定放置。同一付费层内，机外通道排在本机之前；付费层、周额度、模型档位等更靠前的条件相同时，实现节点选在途占比较低的通道，审查节点选在途占比较低的平面。同批写者逐个路由并派发，后一个能看到前一个占用的名额，因此会分散开。需要固定位置时，用 `--implement-placement` 或规格中的 `placement_constraint` 钉住。
+一批任务不必逐个指定放置。同一付费层内，适用时先将符合小修偏好的 `bounded_fix` 候选排在不符合该偏好的候选前，再按机外优先于本机排序；没有适用的小修偏好时直接按机外优先排序。其他前序条件相同时，实现节点按通道在途占比选择，审查节点按平面在途占比选择；后续写者能读到先前派发后的占用量，因而可分散到负载较低的候选。需要固定位置时，用 `--implement-placement` 或规格中的 `placement_constraint` 钉住。
 
 ## 4. 按依赖推进下一波（已有）
 
 单次运行图内部已经按依赖计算就绪节点。`Scheduler.ready` 会跳过 `hard_deps` 尚未完成的节点；写者完成后，跨家族审查才进入就绪队列并可被认领。
 
-任务之间的依赖由 `workro go` 处理（`src/workro/entry.py`）。它先发出没有依赖的任务，这一波的 PR 全部合并后，在新的 main 上自动启动依赖已满足的下一波，不必另开命令。产品仓的 PR 由产品 bot 合并，`workro go` 会以 `awaiting_bot_merge` 停下，合并后续跑同一运行即可。推进以整波为单位，不会在波内逐个补位。直接使用 `bin/workro-run` 时，`depends_on` 只供计划检查使用，整批同时启动。
+任务之间的依赖由 `workro go` 处理（`src/workro/entry.py`）。它先发出没有依赖的任务，这一波的 PR 全部合并后，在新的 main 上自动启动依赖已满足的下一波，不必另开命令。产品仓的 PR 由产品 bot 合并，`workro go` 会以 `awaiting_bot_merge` 停下，合并后续跑同一运行即可。推进以整波为单位，不会在波内逐个补位。直接使用 `bin/workro-run` 时，批处理调度器会按 `depends_on` 启动就绪任务，前置成功后可在无关任务仍运行时启动后继，前置失败则跳过其后继。
 
 ## 5. 共享运行账本（已有）
 
