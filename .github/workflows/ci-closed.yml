@@ -17,4 +17,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Cancel superseded PR CI run
-        run: echo "PR #${{ github.event.pull_request.number }} closed; in-flight CI cancelled via concurrency group."
+        run: "true"
