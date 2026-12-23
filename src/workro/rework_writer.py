@@ -13,6 +13,11 @@ _REROUTE_REASON = "implement_placement_changed"
 EXCLUDE_WRITER_FAMILY = "--exclude-writer-family"
 _WRITER_FIELDS = ("family", "model", "effort")
 _WRITER_MIN_TIER_PREFIX = "writer_min_tier:"
+_CLAUDE_FAMILY = "anthropic"
+_CLAUDE_EXCLUDE_FLAGS = tuple(
+    flag for family in sorted(route.VALID_FAMILIES - {_CLAUDE_FAMILY})
+    for flag in (EXCLUDE_WRITER_FAMILY, family)
+)
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
@@ -97,12 +102,15 @@ def _unavailable(placement, config_dir, detail=None):
 
 
 def check_route_failure(cmd, config_dir, doc, detail):
+    reason = doc.get("reason")
+    no_legal = isinstance(reason, str) and reason in _NO_LEGAL_WRITER
     if EXCLUDE_WRITER_FAMILY in cmd:
-        raise _PeerRouteRefused(f"no peer writer available: {detail}")
+        if no_legal:
+            raise _PeerRouteRefused(f"no peer writer available: {detail}")
+        raise ReviewNeedsHuman(f"no peer writer available: {detail}")
     if "--codex-rewrite" not in cmd:
         return
-    reason = doc.get("reason")
-    if isinstance(reason, str) and reason in _NO_LEGAL_WRITER:
+    if no_legal:
         placement = cmd[cmd.index("--placement") + 1] if "--placement" in cmd else None
         raise _unavailable(placement, config_dir, detail)
     raise ReviewNeedsHuman(f"no stronger writer available: {detail}")
@@ -167,15 +175,41 @@ def review_route_step(events, writer, node):
     return f"route {node}"
 
 
+def _has_submitted_family(events, node, family):
+    return any(
+        event.get("node") == node
+        and event.get("type") == "submit"
+        and event.get("status") in (None, "submitted")
+        and event.get("state") in (None, "submitted")
+        and (accept_policy.normalize_family(event.get("family"))
+             or accept_policy.infer_family_from_model(event.get("model"))) == family
+        for event in events
+    )
+
+
+def _try_claude_first(request, events, node, rejected):
+    if (rejected is None or rejected["family"] == _CLAUDE_FAMILY
+            or _has_submitted_family(events, node, _CLAUDE_FAMILY)):
+        return None
+    try:
+        candidate = request(*_CLAUDE_EXCLUDE_FLAGS, wait=0)
+    except _PeerRouteRefused:
+        return None
+    placement = candidate.get("placement")
+    if isinstance(placement, str) and placement.strip() and candidate.get("family") == _CLAUDE_FAMILY:
+        return candidate
+    return None
+
+
 def writer_decision(decision, base, node, placement, rewrite, env, config_dir, status_cmd, *,
                     run_json, capacity_wait, wait_lock, events, step):
     cmd = [*base, "route", node]
     if placement is not None:
         cmd.extend(("--placement", placement))
 
-    def request(*flags):
+    def request(*flags, wait=None):
         response = run_json([*cmd, *flags], env, config_dir, step, status_cmd,
-                            capacity_wait=capacity_wait(), wait_lock=wait_lock)
+                            capacity_wait=capacity_wait() if wait is None else wait, wait_lock=wait_lock)
         return response.get("decision") or {}
 
     if not rewrite:
@@ -183,6 +217,10 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
     if decision.get("placement") and decision.get("step") == "peer":
         return decision
     rejected = _last_rejected_writer(events, node)
+    if not decision.get("placement"):
+        claude = _try_claude_first(request, events, node, rejected)
+        if claude is not None:
+            return claude
     if rejected is not None and rejected["family"] == "openai":
         # A codex rewrite would route the rejected family again, so go straight to a peer.
         return _peer_decision(request, events, node, rejected, placement, None)

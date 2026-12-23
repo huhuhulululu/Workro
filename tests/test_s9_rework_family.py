@@ -237,7 +237,11 @@ raise SystemExit(process.returncode)
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn(["--codex-rewrite"], self.route_args())
-        self.assertEqual(self.route_args(), [[], [EXCLUDE, "openai"]])
+        self.assertEqual(self.route_args(), [
+            [],
+            [EXCLUDE, "cursor", EXCLUDE, "google", EXCLUDE, "openai", EXCLUDE, "xai"],
+            [EXCLUDE, "openai"],
+        ])
         self.assertEqual(self.writers(), [(1, "openai", "codex"), (2, "google", "agy")])
 
     def test_w4_no_other_family_stops_before_round_two(self):
