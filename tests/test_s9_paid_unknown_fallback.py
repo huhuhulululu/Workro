@@ -446,10 +446,11 @@ class PaidUnknownFallbackTests(unittest.TestCase):
             bad_accounts = copy.deepcopy(accounts)
             bad_accounts[0]["windows"] = {"5h": -5, "7d": 30}
             node, config, snapshot = _openai_env(bad_accounts)
-            self.assertIsNone(
-                parse_accounts(bad_accounts, config["routing"], config["lanes"],
-                               now=NOW_STR, readings_map=config["readings_map"])
-            )
+            parsed = parse_accounts(bad_accounts, config["routing"], config["lanes"],
+                                    now=NOW_STR, readings_map=config["readings_map"])
+            # The unreadable subscription is left out and keeps the paid account of its group out too.
+            self.assertTrue(parsed)
+            self.assertTrue({"acct-s1", OPENAI_PAID}.isdisjoint(item.account for item in parsed))
             res = route(node, config, snapshot, NOW_STR)
             self.assertIsNone(res.get("placement"), res)
             self.assertIn(
@@ -461,10 +462,11 @@ class PaidUnknownFallbackTests(unittest.TestCase):
             bad_accounts = copy.deepcopy(accounts)
             bad_accounts[0]["windows"] = {"5h": None, "9d": None}
             node, config, snapshot = _openai_env(bad_accounts)
-            self.assertIsNone(
-                parse_accounts(bad_accounts, config["routing"], config["lanes"],
-                               now=NOW_STR, readings_map=config["readings_map"])
-            )
+            parsed = parse_accounts(bad_accounts, config["routing"], config["lanes"],
+                                    now=NOW_STR, readings_map=config["readings_map"])
+            # The unreadable subscription is left out and keeps the paid account of its group out too.
+            self.assertTrue(parsed)
+            self.assertTrue({"acct-s1", OPENAI_PAID}.isdisjoint(item.account for item in parsed))
             res = route(node, config, snapshot, NOW_STR)
             self.assertIsNone(res.get("placement"), res)
 

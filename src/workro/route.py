@@ -398,10 +398,21 @@ def _plane_of(placement):
             return name
     return low
 
-def _weekly_band(account):
-    """Return (weekly_low_or_unknown, weekly_unknown) from account's 7d window."""
+def _weekly_band(account, readings_map=None):
+    """Return (weekly_low_or_unknown, weekly_unknown) from account's 7d window.
+
+    A subscription without a 7d window is judged by the lowest of its lane's required windows.
+    """
     windows = account.get("windows") if isinstance(account, dict) else None
     weekly = windows.get("7d") if isinstance(windows, dict) else None
+    if weekly is None and isinstance(windows, dict) and account.get("paid") is False:
+        from .readings import subscription_required_windows
+
+        lane = _norm_str(account.get("lane"))
+        required = subscription_required_windows(lane, readings_map) if lane is not None else None
+        values = [_window_value(account, windows, key) for key in required or ()]
+        if values and all(_is_nonneg_finite_number(value) for value in values):
+            weekly = min(values)
     if not _is_nonneg_finite_number(weekly):
         return True, True
     return weekly < 20, False
@@ -1597,11 +1608,23 @@ def _schema_view(raw, routing, readings_map):
     kept = {key: value for key, value in raw["windows"].items() if value is not None or key not in droppable}
     return dict(raw, windows=kept)
 
+def _drop_blocked_paid(readings, unreadable):
+    """Drop paid readings whose group has, or may have, an unreadable row that is not a paid account."""
+    blocked_groups = set()
+    for raw in unreadable:
+        group = _norm_str(raw.get("group")) if isinstance(raw, dict) else None
+        if group is None or group == "unknown":
+            return [item for item in readings if not item.paid]
+        if raw.get("paid") is not True:
+            blocked_groups.add(group)
+    return [item for item in readings if not item.paid or item.group not in blocked_groups]
+
 def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
-    if (not isinstance(raw_list, list) or not raw_list
-            or not validate([_schema_view(raw, routing, readings_map) for raw in raw_list],
-                            {"type": "list", "item": ACCOUNT, "unique": True, "min": 1})
-            or not _valid_lanes_config(lanes_cfg)):
+    """Return the readable rows, or None when there are none or the list contradicts itself.
+
+    An unreadable row is left out; see _drop_blocked_paid for the paid accounts it keeps refused.
+    """
+    if not isinstance(raw_list, list) or not raw_list or not _valid_lanes_config(lanes_cfg):
         return None
     now_dt = _time(now) if now is not None else None
     if now is not None and now_dt is None:
@@ -1618,7 +1641,7 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
         return None
     account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
                      if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
-    readings = []
+    readings, unreadable = [], []
     for raw in raw_list:
         windows = raw.get("windows") if isinstance(raw, dict) else None
         required, optional = specs[raw["paid"]] if isinstance(raw, dict) and _is_exact_bool(raw.get("paid")) else ((), ())
@@ -1628,34 +1651,39 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
                 or raw["lane"] not in account_lanes or raw.get("family") not in groups.get(raw["group"], ())
                 or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
                 or raw.get("state") not in ("enough", "exhausted", "unknown")):
-            return None
+            unreadable.append(raw)
+            continue
         if raw["paid"] is False and raw["state"] == "unknown":
             allowed_keys = _unknown_subscription_allowed_windows(raw, specs[False], readings_map)
             kept = _unknown_subscription_windows(windows, allowed_keys)
             if kept is None:
-                return None
+                unreadable.append(raw)
+                continue
         elif lane_spec is not None:
             kept = _lane_subscription_windows(raw, windows, lane_spec)
             if kept is None:
-                return None
+                unreadable.append(raw)
+                continue
         elif _exhausted_empty_paid(raw, windows, required):
             kept = {}
         elif (not isinstance(windows, dict) or not windows
                 or any(key not in _window_allowed(required, optional) for key in windows)
                 or any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required)
                 or any(not _is_nonneg_finite_number(value) for value in windows.values())):
-            return None
+            unreadable.append(raw)
+            continue
         else:
             kept = windows
         eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
         if not kept and eff_state != "exhausted" and not (raw["paid"] is False and eff_state == "unknown"):
-            return None
+            unreadable.append(raw)
+            continue
         readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
                                        raw["paid"], eff_state, tuple(sorted(kept.items()))))
-    valid, invalid = _reading_violations(raw_list)
-    if not valid or invalid:
+    # Contradicting rows of one account still void the list, whether or not each one can be parsed.
+    if _reading_violations([raw for raw in raw_list if _reading_violations([raw])[0]])[1]:
         return None
-    return tuple(readings)
+    return tuple(_drop_blocked_paid(readings, unreadable)) or None
 
 @dataclass(frozen=True)
 class RepoPolicy:
@@ -1759,7 +1787,7 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
                   for part in spec) for spec in windows_spec):
         return False
     for item in accounts:
-        if not item.windows:
+        if not item.windows or (item != account and (item.paid or item.group != account.group)):
             continue
         lane_spec = _lane_subscription_spec(item.lane, windows_spec[False], readings_map) if item.paid is False else None
         required, optional = lane_spec if lane_spec is not None else windows_spec[item.paid]
@@ -2718,7 +2746,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         rating, lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess = cand
         lid = lane.get("id", "")
         plane = _plane_of(lane.get("placement"))
-        weekly_low_or_unk, weekly_unk = _weekly_band(account)
+        weekly_low_or_unk, weekly_unk = _weekly_band(account, readings_map)
         rem_known = _is_finite_number(remaining)
         unknown_in_band = weekly_unk or not rem_known
         neg_rem = -remaining if rem_known else math.inf
