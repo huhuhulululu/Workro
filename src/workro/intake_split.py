@@ -32,6 +32,10 @@ DECOMPOSE_STAGE = "build"
 SKILL_RELPATH = Path("skills") / "workro-decompose" / "SKILL.md"
 _VALID_RISKS = ("small", "normal", "high")
 _FENCED_JSON_RE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
+_SCOPE_REFUSAL_REMEDIATION = (
+    "write the word without backticks when the task does not change that symbol, "
+    "or add the files to allowed_files"
+)
 
 ReplySource = Callable[[str, Mapping[str, Any], Mapping[str, Any]], str]
 RouteFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -73,7 +77,11 @@ def build_brief(skill_text: str, goal_text: str, *, repo: str, base_sha: str) ->
         "Do not edit files, create branches, push, or launch runs. Read the repository at the base "
         "commit only. Reply with exactly one plan JSON object with a `tasks` list as described above, "
         "and nothing else. Omit `data_level` and `placement_constraint` from each task. "
-        "Split derives those fields from repository policy.\n\n"
+        "Split derives those fields from repository policy. "
+        "In each task's task_prompt, a name wrapped in backticks means a symbol that the task "
+        "changes in every file that uses it, and the scope check refuses the task when any such "
+        "file is outside allowed_files. Write every other name and every ordinary word without "
+        "backticks.\n\n"
         f"Repository: {repo}\nBase commit: {base_sha}\n\n"
         "# Goal\n\n"
         f"{goal_text.rstrip()}\n"
@@ -198,11 +206,16 @@ def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
 
 def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> None:
     findings: List[str] = []
+    has_outside = False
     for task in plan["tasks"]:
         refusal = scopecheck.check_intake_scope(task["task_prompt"], task["allowed_files"], repo, base_sha=base_sha)
         if refusal is not None:
             findings.append(f"{task['id']}: {refusal[0]}")
+            if refusal[1] == scopecheck.EXIT_OUTSIDE:
+                has_outside = True
     if findings:
+        if has_outside:
+            findings.append(_SCOPE_REFUSAL_REMEDIATION)
         raise SplitRefused("scope", "\n".join(findings))
 
 

@@ -126,9 +126,9 @@ class IntakeSplitTests(unittest.TestCase):
             return dict(decision)
         return route_fn
 
-    def _split(self, plan, *, route_fn="default", extra=()):
+    def _split(self, plan, *, route_fn="default", extra=(), base_sha=None):
         out, err = io.StringIO(), io.StringIO()
-        argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out), *extra]
+        argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", base_sha or self.base, "--out", str(self.out), *extra]
         kwargs = {} if plan is None else {"split_reply_source": self._source(plan)}
         if route_fn is not None:
             kwargs["split_route_fn"] = self._route() if route_fn == "default" else route_fn
@@ -378,6 +378,114 @@ class IntakeSplitTests(unittest.TestCase):
         self._assert_isolated_run()
         self.assertEqual(registry.read_bytes(), before)
         self.assertEqual(registry.stat().st_mtime_ns, before_stat.st_mtime_ns)
+
+    def _commit_extra_file(self, rel: str, content: str) -> str:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        env = _git_env(str(self.root / "home"))
+        base_cmd = ["git", "-c", "gc.auto=0", "-c", "user.useConfigOnly=false", "-c", "user.email=", "-C", str(self.repo)]
+        subprocess.run([*base_cmd, "add", "--", rel], env=env, check=True, capture_output=True, text=True)
+        subprocess.run([*base_cmd, "commit", "-q", "-m", f"add {rel}"], env=env, check=True, capture_output=True, text=True)
+        return subprocess.run([*base_cmd, "rev-parse", "HEAD"], env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_brief_with_empty_skill_states_backtick_scope_rule_and_omit_sentence(self) -> None:
+        brief = intake_split.build_brief("", "Update alpha only.", repo="example/repo", base_sha=self.base)
+        self.assertIn("Omit `data_level` and `placement_constraint` from each task.", brief)
+        self.assertIn("a name wrapped in backticks means a symbol that the task changes in every file that uses it", brief)
+        self.assertIn("outside allowed_files", brief)
+        self.assertIn("Write every other name and every ordinary word without backticks.", brief)
+        skill_text = intake_split.load_skill_text()
+        self.assertIn("a name wrapped in backticks\nmeans a symbol that the task changes in every file that uses it", skill_text)
+        self.assertIn("Write\nevery other name and every ordinary word without backticks.", skill_text)
+        for token in ("HEAD", "status", "checkout", "updates", "wave", "base_sha"):
+            self.assertNotIn(f"`{token}`", brief)
+            self.assertNotIn(f"`{token}`", skill_text)
+
+    def test_backticked_ordinary_words_refuse_and_plain_words_pass(self) -> None:
+        tokens = ("HEAD", "status", "checkout", "updates", "wave", "base_sha", "shared_helper")
+        new_base = self._commit_extra_file("src/pkg/outside_tokens.py", "TOKENS = " + repr(tokens) + "\n")
+        allowed = ["src/pkg/alpha.py", "tests/test_alpha.py"]
+        backticked = " ".join(f"`{word}`" for word in tokens)
+        prompt = f"Review {backticked} while updating alpha."
+        code, out, err = self._split({"tasks": [_task("alpha", allowed, prompt=prompt)]}, base_sha=new_base)
+        self.assertNotEqual(code, 0)
+        ref_lines = {line.strip().split(":", 1)[0]: line for line in err.splitlines() if line.startswith("  ref ")}
+        for word in tokens:
+            self.assertIn(f"ref {word}", ref_lines)
+            self.assertIn("src/pkg/outside_tokens.py", ref_lines[f"ref {word}"])
+        payload = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(payload["kind"], "scope")
+        self.assertFalse(self.out.exists())
+
+        plain_prompt = prompt.replace("`", "")
+        code_ok, _, err_ok = self._split({"tasks": [_task("alpha", allowed, prompt=plain_prompt)]}, base_sha=new_base)
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertEqual(self._out_entries(), ["alpha.json", "alpha.md"])
+
+    def test_backticked_symbol_inside_allowed_passes_and_outside_refuses(self) -> None:
+        allowed = ["src/pkg/alpha.py", "tests/test_alpha.py"]
+        code, _, err = self._split({"tasks": [_task("alpha", allowed, prompt="Update `alpha` and its unit test.")]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._out_entries(), ["alpha.json", "alpha.md"])
+
+        for sym in ("beta", "shared_helper"):
+            self.out = self.root / f"out-{sym}"
+            code_bad, out_bad, _ = self._split({"tasks": [_task("alpha", allowed, prompt=f"Update `{sym}` only.")]})
+            self.assertNotEqual(code_bad, 0)
+            self.assertEqual(json.loads(out_bad.strip().splitlines()[-1])["kind"], "scope")
+            self.assertFalse(self.out.exists())
+
+    def test_scope_refusal_format_remediation_line_and_json_keys(self) -> None:
+        allowed = ["src/pkg/alpha.py", "tests/test_alpha.py"]
+        prompt = "Update `beta` and `shared_helper` inside alpha."
+        code, out, err = self._split({"tasks": [_task("alpha", allowed, prompt=prompt)]})
+        self.assertNotEqual(code, 0)
+        remediation = "write the word without backticks when the task does not change that symbol, or add the files to allowed_files"
+        note = "The parsed plan failed validation. A new go run is needed."
+        self.assertIn("alpha: scope check refused task; outside references:", err)
+        self.assertIn("  ref beta: src/pkg/beta.py", err)
+        self.assertIn("  ref shared_helper: src/pkg/shared.py", err)
+        self.assertEqual(err.count(remediation), 1)
+        self.assertIn(note, err)
+        payload = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(sorted(payload.keys()), ["finding", "kind", "note", "ok"])
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["kind"], "scope")
+        self.assertEqual(payload["note"], note)
+        self.assertEqual(payload["finding"].count(remediation), 1)
+        self.assertEqual(payload["finding"].splitlines()[-1], remediation)
+
+    def test_other_refusal_kinds_keep_existing_messages_and_json_keys(self) -> None:
+        note = "The parsed plan failed validation. A new go run is needed."
+        overlap_plan = {"tasks": [
+            _task("alpha", ["src/pkg/alpha.py", "src/pkg/shared.py"]),
+            _task("beta", ["src/pkg/beta.py", "src/pkg/shared.py"]),
+        ]}
+        code, out, err = self._split(overlap_plan)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(err.strip().splitlines(), [
+            "split refused (file_overlap): plan_check: batch conflict: file_overlap between nodes 'alpha' and 'beta' ('src/pkg/shared.py', 'src/pkg/shared.py') without dependency ordering",
+            note,
+        ])
+        payload = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(payload["kind"], "file_overlap")
+        self.assertEqual(sorted(payload.keys()), ["finding", "kind", "note", "ok"])
+
+        simple_plan = {"tasks": [_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])]}
+        code_nr, out_nr, err_nr = self._split(simple_plan, route_fn=self._route({"placement": None, "reason": "no_capacity"}))
+        self.assertNotEqual(code_nr, 0)
+        self.assertEqual(err_nr.strip(), "split refused (no_decompose_route): no diagnose route for the decompose worker: no_capacity")
+        payload_nr = json.loads(out_nr.strip().splitlines()[-1])
+        self.assertEqual(payload_nr["kind"], "no_decompose_route")
+        self.assertEqual(sorted(payload_nr.keys()), ["finding", "kind", "ok"])
+
+        code_ip, out_ip, err_ip = self._split("not plan json")
+        self.assertNotEqual(code_ip, 0)
+        self.assertEqual(err_ip.strip(), "split refused (invalid_plan_reply): decompose reply is not one plan JSON object")
+        payload_ip = json.loads(out_ip.strip().splitlines()[-1])
+        self.assertEqual(payload_ip["kind"], "invalid_plan_reply")
+        self.assertEqual(sorted(payload_ip.keys()), ["finding", "kind", "ok"])
 
 
 if __name__ == "__main__":

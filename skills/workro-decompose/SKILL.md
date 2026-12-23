@@ -6,7 +6,11 @@ description: Split an engineering goal into a single plan JSON and emit validate
 # Decompose a task
 
 Give each task one reviewable deliverable. Write its scope, acceptance criteria,
-and exclusions in `task_prompt`. Use exact repository-relative paths for
+and exclusions in `task_prompt`. In `task_prompt`, a name wrapped in backticks
+means a symbol that the task changes in every file that uses it, and the scope
+check refuses the task when any such file is outside `allowed_files`. Write
+every other name and every ordinary word without backticks.
+Use exact repository-relative paths for
 `allowed_files`, including companion tests when a task will edit them. Use
 narrow subtree globs only when needed. Compare ownership case-insensitively by
 whole path segments up to the first glob segment. `src/a` conflicts with
