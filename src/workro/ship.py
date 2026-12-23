@@ -78,6 +78,15 @@ class GateFailed(Refused):
         super().__init__("gate_failed")
 
 
+class DispatchUnrecorded(Refused):
+    """An earlier dispatch left no single matching run record. Only a person can settle that."""
+
+    def __init__(self):
+        super().__init__("dispatch_unconfirmed", detail=(
+            "no merge gate run is recorded for the last dispatch; a person has to look in the runs of the "
+            "merge gate workflow for one started for this pull request before anything is sent again"))
+
+
 class CommandFailed(Refused):
     """The subprocess returned a nonzero exit status."""
 
@@ -909,7 +918,10 @@ class Journal:
             self.claim_run(run_id, binding)
             self.save(phase="gating", run_id=run_id)
         if phase == "dispatching":
-            self.save(phase="gating", run_id=self.find_dispatched_run(binding))
+            run_id = self.find_dispatched_run(binding, required=False)
+            if run_id is None:
+                raise DispatchUnrecorded()
+            self.save(phase="gating", run_id=run_id)
         return self.verify_run(binding)
 
     def claim_run(self, run_id, binding):
@@ -1028,6 +1040,9 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
     if not recovering:
         if previous is not None:
             stale = retry and journal.stale(previous, main, phase)
+            if retry and phase == "dispatching" and previous.main != main and not stale:
+                # No later call can leave this state, so do not report it as a main move to wait for.
+                raise DispatchUnrecorded()
             require(stale or previous.main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks, hosted.repeat)
