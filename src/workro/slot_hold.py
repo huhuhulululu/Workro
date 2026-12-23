@@ -319,8 +319,14 @@ def record_undelivered(history, node, config_dir):
     if submit.get("worktree_path"):
         if not timed_out and reason not in (None, "empty_diff") or not _worktree_untouched(submit, config_dir):
             return None
-    elif timed_out and orca_remote.is_orca_submit_event(submit):
-        _, error = remote_dispatch._ls_remote_commit(submit.get("repo"), submit.get("branch"), config_dir=config_dir, git_runner=None)
+    elif orca_remote.is_orca_submit_event(submit):
+        worker_failures = {f"orca_worker_{state}" for state in orca_remote._FAILED_STATES | {"dead", "errored", "stopped"}}
+        if not timed_out and reason not in worker_failures:
+            return None
+        branch = submit.get("branch")
+        if not remote_dispatch.is_valid_task_branch(branch):
+            return None
+        _, error = remote_dispatch._ls_remote_commit(submit.get("repo"), branch, config_dir=config_dir, git_runner=None)
         if error != "remote_commit_not_found":
             return None
     else:
@@ -486,7 +492,10 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 claim = evs[ci]
                 attempt = int(claim.get("attempt") or 1)
             else:
-                if nid == impl_id: accept.check_writer_budget(evs, impl_id, rewrite)
+                if nid == impl_id:
+                    # On resume the no-delivery proof may have been recorded after the initial replay.
+                    evs = history.read_events()
+                    accept.check_writer_budget(evs, impl_id, rewrite)
                 nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
@@ -496,8 +505,10 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
-            undelivered = undelivered_attempts(history.read_events(), nid) if nid == impl_id else {}
-            last_sub, used_branches = dispatch.latest_node(evs, nid)[0], {e.get("branch") for e in evs if e.get("node") == nid and e.get("type") == "submit"}
+            undelivered = undelivered_attempts(evs, nid) if nid == impl_id else {}
+            last_sub = dispatch.latest_node(evs, nid)[0]
+            used_branches = {e["branch"] for e in evs if e.get("node") == nid and e.get("branch")
+                             and (e.get("type") == "submit" or e.get("type") == "receipt" and e.get("commit"))}
             last_reason = undelivered.get(last_sub.get("attempt"))
             batch_writer = batch and not is_review
             reroute_on_cap = batch_writer or is_review
@@ -519,11 +530,24 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
-                    number, own_branch = attempt, lambda n: dispatch.default_branch_for_node(f"{nid}-attempt-{n}")
-                    # A rate-limited cloud submit takes the branch number of a later attempt.
-                    while undelivered and placement == "local" and own_branch(number) in used_branches: number += 1
-                    if undelivered and placement not in cursor_cloud._CLOUD_ROWS and own_branch(number) in used_branches:
-                        fail(f"{nid} attempt {attempt} has no branch of its own (last attempt: {last_reason})", fmt_cmd(st_cmd, cfg_dir))
+                    branch = dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")
+                    if undelivered:
+                        if placement != "local":
+                            number = attempt
+                            if placement in cursor_cloud._CLOUD_ROWS:
+                                number += cursor_cloud._prior_retries(history.read_events(), nid)
+                            task_id = last_sub.get("graph") or last_sub.get("feature") or nid
+                            branch = f"workro/{remote_dispatch._cloud_task(task_id, number)}"
+                        elif branch in used_branches:
+                            # Publication also accepts the node's default branch when it is still unused.
+                            branch = dispatch.default_branch_for_node(nid)
+                        if branch in used_branches:
+                            # This lane cannot use a fresh, publishable branch for the claim. Route another.
+                            history.append({"type": "dispatch_failed", "status": "pre_submit_failure", "node": nid,
+                                            "attempt": attempt, "fence": claim["fence"], "lane": decision.get("lane_id") or decision["lane"],
+                                            "reason": "writer_branch_already_used", "timestamp": time.time()})
+                            decision = {}
+                            continue
                     if on_routed: on_routed()
                     if is_review and placement != "local":
                         publish_review()
@@ -532,7 +556,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
                     disp = run_json(
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
-                         *(["--branch", own_branch(number)] if reworking or undelivered else []),
+                         *(["--branch", branch] if reworking or undelivered else []),
                          *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=reroute_on_cap,

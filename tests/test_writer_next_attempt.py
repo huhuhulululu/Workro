@@ -81,7 +81,8 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
     def _show(self, cmd):
         did = cmd[cmd.index("--dispatch") + 1]
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": "running"}}), "")
+        state = self.script[self.bound["attempt"] - 1].get("worker_state", "running")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": state}}), "")
 
     def _sh(self, cmd, env, **_kwargs):
         reply = lambda code, **doc: subprocess.CompletedProcess(cmd, code, json.dumps(doc), "")
@@ -104,12 +105,13 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             script = self.script[claim["attempt"] - 1]
             self.bound = {key: claim[key] for key in ("node", "attempt", "fence")}
             self.bound.update(graph=NODE, node_type="implement", agent="codex", model="gpt-5.4", family="openai", effort="high")
-            chosen = dict(lane=lane, placement=script["placement"], agent="codex", model="gpt-5.4", family="openai")
+            placement = script.get("lane_placements", {}).get(lane, script["placement"])
+            chosen = dict(lane=lane, placement=placement, agent="codex", model="gpt-5.4", family="openai")
             self.rows(dict(chosen, type="route", reason="routed"))
             return reply(0, routed=True, decision=dict(chosen, lane_id=lane))
         if verb == "dispatch":
             return self._dispatch(cmd, reply)
-        if verb == "collect":
+        if verb == "collect" and self.submit["placement"] != PAIRED["placement"]:
             script, submit = self.script[self.bound["attempt"] - 1], self.events("submit")[-1]
             receipt = {**script["receipt"], "type": "receipt", "sample_ref": submit["sample_ref"], "lane": submit["lane"], "placement": "claude_cloud"}
             if receipt["status"] == "completed":
@@ -120,10 +122,21 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             status = {"completed": "completed", "needs_human": "needs_human"}.get(receipt["status"], "failed")
             return reply(status != "completed", status=status, reason=receipt["reason"])
         if verb == "report":
+            if self.script[self.bound["attempt"] - 1].get("delivers"):
+                tip = self.git("-C", self.submit["worktree_path"], "rev-parse", "HEAD")
+                self.rows(dict(type="receipt", status="completed", state="completed", exit_code=0,
+                               sample_ref=self.submit["sample_ref"], commit=tip))
+                return reply(0, status="completed")
             self.rows(dict(type="receipt", status="failed", state="failed", exit_code=1, sample_ref=self.submit["sample_ref"]),
                       dict(type="worker_release", status="released", state="released", sample_ref=self.submit["sample_ref"]))
             return reply(1, reason="failed")
         runner = None
+        if verb == "collect":
+            def runner(argv, **kwargs):
+                if "worker-show" in argv:
+                    return 0, self._show(argv).stdout, ""
+                self.assertIn("worker-release", argv)
+                return 0, "", ""
         if verb == "stop":
             self.before_stop(self.events("submit")[-1])
             runner, _ = self._make_stop_and_show_runner(self.events("submit")[-1]["sample_ref"],
@@ -137,7 +150,8 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         attempt, script = self.bound["attempt"], self.script[self.bound["attempt"] - 1]
         if "refused" in script:
             return reply(1, dispatched=False, dispatch_outcome="refused", reason=script["refused"])
-        placement, lane = script["placement"], self.events("route")[-1]["lane"]
+        route = self.events("route")[-1]
+        placement, lane = route["placement"], route["lane"]
         self.specs.append(Path(cmd[cmd.index("--spec-file") + 1]).read_text())
         suffix = "" if attempt == 1 else f"-attempt-{attempt}"
         self.submit = dict(type="submit", status="submitted", state="submitted", placement=placement, lane=lane, repo=self.REPO,
@@ -154,6 +168,12 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             self.submit["reason"] = orca_remote.format_environment_binding("remote-a-env", attempt_id=attempt)
         else:
             self.submit["reason"] = script["submit"]
+            if script.get("rate_limited"):
+                self.rows(dict(type="receipt", state="before_submit_point", status="backpressure", exit_code=8,
+                               placement=placement, branch=self.submit["branch"]))
+            retries = sum(ev.get("exit_code") == 8 for ev in self.events("receipt"))
+            if retries:
+                self.submit["branch"] = f"workro/{NODE}-attempt-{attempt + retries}"
         self.rows(self.submit)
         return reply(0, dispatched=True, status="submitted", dispatch_id=self.submit["sample_ref"])
 
@@ -171,10 +191,11 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
         def run_ok(cmd, env, *_args, **_kwargs):
             time_left()
+            script = self.script[self.bound["attempt"] - 1]
             if "inbox" in cmd:
-                done = {"taskId": NODE, "dispatchId": self.submit["sample_ref"], "outcome": "failed"}
+                done = {"taskId": NODE, "dispatchId": self.submit["sample_ref"], "outcome": "succeeded" if script.get("delivers") else "failed"}
                 return json.dumps({"ok": True, "result": {"messages": [{"type": "worker_done", "payload": done}]}})
-            state = "failed" if self.script[self.bound["attempt"] - 1].get("ends") else "running"
+            state = "succeeded" if script.get("delivers") else "failed" if script.get("ends") else "running"
             return json.dumps({"ok": True, "result": {"state": state}})
 
         def collect_local(*args, **kwargs):
@@ -278,6 +299,35 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assertIsNone(self.drive())
         self.assert_stopped(1, slot_hold.WRITER_TIME_LIMIT)
 
+    def test_released_paired_writer_is_replaced_only_if_its_branch_is_absent(self):
+        failed = dict(PAIRED, worker_state="failed")
+        for pushed in (False, True):
+            with self.subTest(pushed=pushed):
+                self.tearDown()
+                self.setUp()
+                if pushed:
+                    self.git("-C", str(self.repo_dir), "push", "-q", str(self.bare), f"HEAD:refs/heads/workro/{NODE}")
+                placement = self.drive(failed, DELIVERS)
+                self.assertEqual(self.events("receipt")[0]["reason"], "orca_worker_failed")
+                if pushed:
+                    self.assertIsNone(placement)
+                    self.assert_stopped(1, "orca_worker_failed")
+                else:
+                    self.assertEqual(placement, "claude_cloud", self.stderr)
+                    self.assertEqual(self.attempts(), [1, 2])
+
+    def test_resume_after_paired_worker_error_with_existing_release_rows(self):
+        self.kill = ("collect", 1)
+        with self.assertRaises(Killed):
+            self.drive(dict(PAIRED, worker_state="failed"), DELIVERS)
+        submit = self.events("submit")[-1]
+        binding = {key: submit[key] for key in ("sample_ref", "branch", "placement", "lane")}
+        self.rows(dict(binding, type="receipt", status="failed", state="failed", reason="orca_worker_errored", exit_code=1),
+                  dict(binding, type="worker_release", status="released", state="released"),
+                  dict(binding, type="release", status="attempt_failed", reason="orca_worker_errored"))
+        self.assertEqual(self.drive(), "claude_cloud", self.stderr)
+        self.assertEqual([ev["lane"] for ev in self.events("submit")], ["lane-1", "lane-2"])
+
     def _commit(self, worktree):
         (worktree / "note.txt").write_text("changed\n")
         self.git("-C", str(worktree), "commit", "-qam", "work")
@@ -301,23 +351,31 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assertEqual([ev["branch"] for ev in self.events("submit")],
                          [f"workro/{NODE}", f"workro/{NODE}-attempt-2", f"workro/{NODE}-attempt-3"])
 
-    def test_a_branch_of_an_earlier_attempt_is_not_used_again(self):
-        # A rate-limited cloud submit already took the branch number of attempt 2.
-        first = self.history.append_many
+    def test_reroute_a_lane_that_would_reuse_a_branch(self):
+        second = dict(DELIVERS, lane_placements={"lane-2": PAIRED["placement"]})
+        self.assertIsNotNone(self.drive(dict(cloud(), rate_limited=True), second), self.stderr)
+        self.assertEqual([ev["lane"] for ev in self.events("route")], ["lane-1", "lane-2", "lane-3"])
+        self.assertEqual([ev["branch"] for ev in self.events("submit")],
+                         [f"workro/{NODE}-attempt-2", f"workro/{NODE}-attempt-3"])
 
-        def renumber(rows):
-            first([dict(row, branch=f"workro/{NODE}-attempt-2") if row["type"] == "submit" and row["attempt"] == 1 else row for row in rows])
-
-        with patch.object(self.history, "append_many", renumber):
-            self.assertIsNotNone(self.drive(cloud(), dict(LOCAL, ends=True), DELIVERS))
-        self.assertEqual(self.events("submit")[1]["branch"], f"workro/{NODE}-attempt-3")
-        self.tearDown()
-        self.setUp()
-        first = self.history.append_many
-        with patch.object(self.history, "append_many", renumber):
-            self.assertIsNone(self.drive(cloud(), PAIRED))
-        self.assert_stopped(2, "no branch of its own")
+    def test_only_remaining_lane_would_reuse_the_failed_branch(self):
+        self.lanes = ["lane-1", "lane-2"]
+        self.assertIsNone(self.drive(dict(cloud(), rate_limited=True), PAIRED))
+        self.assert_stopped(2, NONE)
+        self.assertIsNone(self.drive())
+        self.assert_stopped(2, NONE)
         self.assertEqual(len(self.events("submit")), 1)
+
+    def test_local_delivery_after_a_rate_limited_writer_can_be_published(self):
+        local = dict(LOCAL, work=self._commit, ends=True, delivers=True)
+        self.assertEqual(self.drive(dict(cloud(), rate_limited=True), local), "local", self.stderr)
+        prior, submit = self.events("submit")
+        tip = self.events("receipt")[-1]["commit"]
+        self.assertEqual((prior["branch"], submit["branch"]), (f"workro/{NODE}-attempt-2", f"workro/{NODE}"))
+        accept.publish_writer_for_review(submit, tip, self.base, submit["worktree_path"], str(self.repo_dir),
+                                         str(self.state_dir), "git", self.bare.as_uri(), None, lambda: None,
+                                         repo=self.REPO, data_level="normal", base_branch="main")
+        self.assertEqual(self.git("-C", str(self.bare), "rev-parse", f"refs/heads/{submit['branch']}"), tip)
 
     # F: every other end is final, with the reason of today.
     def test_other_ends_get_no_new_attempt(self):
@@ -404,6 +462,17 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 self.assertEqual(any(call[0] == "stop" for call in self.calls), "receipt" not in writer)
 
     # I: a kill at each point of the step.
+    def test_resume_of_last_round_after_report_before_no_delivery_marker(self):
+        self.assertIsNotNone(self.drive(DELIVERS, DELIVERS, dict(LOCAL, ends=True), DELIVERS))
+        self._reject(self.base)
+        self.assertIsNotNone(self.drive())
+        self._reject(self.base)
+        with patch.object(slot_hold, "record_undelivered", side_effect=Killed), self.assertRaises(Killed):
+            self.drive()
+        self.assertEqual(self.events("worker_release")[-1]["attempt"], 3)
+        self.assertIsNotNone(self.drive(), self.stderr)
+        self.assertEqual(self.attempts(), [1, 2, 3, 4])
+
     def test_kill_and_resume_make_the_same_attempts(self):
         ends = dict(LOCAL, ends=True)
         for first in (cloud(), ends, LOCAL):
