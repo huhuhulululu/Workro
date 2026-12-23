@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import math
 import signal
+import sys
 from threading import Event
 import unicodedata
 
@@ -345,19 +346,39 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
 
+# Runs one Orca call in its own group and SIGKILLs that group at the absolute monotonic end (just
+# before the runner's own timeout), when the guard is terminated, or when the collector dies, so
+# neither a SIGTERM-deaf call nor a killed collector outlives the deadline.
+_COLLECT_GUARD = """import os, signal, subprocess, sys, time
+parent, end, child = int(sys.argv[1]), float(sys.argv[2]), None
+def stop(*_):
+    if child is not None:
+        try: os.killpg(child.pid, signal.SIGKILL)
+        except OSError: pass
+signal.signal(signal.SIGTERM, lambda *_: (stop(), os._exit(143)))
+if time.monotonic() < end:
+    try: child = subprocess.Popen(sys.argv[4:], start_new_session=True)
+    except OSError as exc: print(exc, file=sys.stderr, flush=True); os._exit(127)
+    while child.poll() is None and os.getppid() == parent and time.monotonic() < end: time.sleep(min(0.02, max(0.0, end - time.monotonic())))
+done = child.poll() if child is not None else None
+stop()
+sys.exit(done if done is not None else sys.argv[3])
+"""
+
+
 def _run_collect_bounded(cmd, env, step, did, deadline, *, run_ok, fail, review_time_left) -> str:
     """Run one Orca call with the remaining collection budget; fail closed instead of hanging or retrying."""
     review_left = review_time_left()
-    start = time.monotonic()
-    left = deadline - start if review_left is None else min(deadline - start, review_left)
+    now = time.monotonic()
+    left = deadline - now if review_left is None else min(deadline - now, review_left)
+    reason = f"timed out waiting for {did}: {step} exceeded its {left:g}s budget"
     if left <= 0:
         fail(f"timed out waiting for {did}: no time left to start {step}", shlex.join(cmd))
+    guarded = [sys.executable, "-I", "-c", _COLLECT_GUARD, str(os.getpid()), repr(now + left - min(left / 2, 0.25)), reason, *cmd]
     try:
-        return run_ok(cmd, env, step, shlex.join(cmd), timeout=left)
-    except (subprocess.TimeoutExpired, SystemExit):
-        if time.monotonic() - start < left:
-            raise
-        fail(f"timed out waiting for {did}: {step} exceeded its {left:g}s budget", shlex.join(cmd))
+        return run_ok(guarded, env, step, shlex.join(cmd), timeout=left)
+    except subprocess.TimeoutExpired:
+        fail(reason, shlex.join(cmd))
 
 
 def collect_local_review_aware(orca_cmd: str, did: str, rfile: Path, poll_s: float, timeout_s: float, env: dict[str, str], verdict_ref: tuple[str, str, int] | None, *, run_ok, fail, review_time_left) -> None:
