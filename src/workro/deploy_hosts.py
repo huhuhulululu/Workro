@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -134,13 +135,35 @@ def _check_main(repo, commit, targets, runner):
     if len(targets) == MAX_TARGETS:
         return "main_moved"
     if main != commit:
-        answer = _read(repo, f"compare/{commit}...{main}", r'"\(.status) \(.merge_base_commit.sha)"', runner)
+        query = r'select(.status? == "ahead") | .merge_base_commit.sha? | strings | select(length == 40) | "ahead \(.)"'
+        answer = _read(repo, f"compare/{commit}...{main}", query, runner)
         if answer is None:
             return "main_unconfirmed"
         if answer != f"ahead {commit}":
             return "main_moved"
     targets.append(main)
     return None
+
+
+@dataclass
+class _HostAttempts:
+    tries: int = 0
+    retries: int = 0
+    deadline: float | None = None
+    last_retry_reason: str | None = None
+
+    def expired(self, clock):
+        return self.deadline is not None and clock() > self.deadline
+
+    def wait_for_retry(self, reason, clock, pause):
+        if self.deadline is None:
+            self.deadline = clock() + RETRY_WINDOW
+        self.last_retry_reason = reason
+        if self.retries == len(RETRY_DELAYS) or self.expired(clock):
+            return False
+        pause(RETRY_DELAYS[self.retries])
+        self.retries += 1
+        return True
 
 
 def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, pause=time.sleep):
@@ -158,37 +181,36 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
     except (ValueError, RuntimeError, OSError):
         return "invalid_hosts"
     hashes, targets, index = set(), [], 0
+    attempts = [_HostAttempts() for _ in commands]
     while index < len(commands):
         name, cmd = commands[index]
-        # The window opens at the first answer to be repeated. tries counts the calls of this host.
-        origin = answer = None
-        tries = 0
-        for delay in (None, *RETRY_DELAYS):
-            if delay is not None:
-                if clock() - origin > RETRY_WINDOW:
-                    break
-                pause(delay)
-                if clock() - origin > RETRY_WINDOW:
-                    break
+        host = attempts[index]
+        answer = None
+        reason = host.last_retry_reason
+        while not host.expired(clock):
             known = len(targets)
             reason = _check_main(repo, commit, targets, runner)
-            if reason is None and index and len(targets) > known:
-                reason = RESTART
             if reason is None:
-                # Safe to repeat: the command differs only in a later target, and the lock on the host answers host_busy.
+                if index and len(targets) > known:
+                    reason = RESTART
+                    break
+                if answer and answer["reason"] == "main_moved" and answer["commit"] == targets[-1]:
+                    reason = "main_moved"
+                    break
                 try:
                     rc, output, error = runner([*cmd[:-1], targets[-1]], 600, LIMIT)
                 except (OSError, subprocess.SubprocessError):
                     rc, output, error = None, "", "unreadable"
-                tries += 1
+                host.tries += 1
                 answer = checked_answer(targets[-1], rc, "" if error else output)
                 reason = answer["reason"]
-            if reason not in RETRY_REASONS:
+                if reason == "main_moved":
+                    # The host cloned main after our preflight. Read it again before choosing a target.
+                    continue
+            if reason not in RETRY_REASONS or not host.wait_for_retry(reason, clock, pause):
                 break
-            if origin is None:
-                origin = clock()
         if answer is not None:
-            record(name, dict(answer, tries=tries))
+            record(name, dict(answer, tries=host.tries))
         if reason == RESTART:
             hashes, index = set(), 0
             continue

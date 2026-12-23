@@ -593,7 +593,10 @@ class DeployHostsTests(Fixture):
 
                 reason, records = self.phase(HOSTS, runner, clock=lambda: 0.0, pause=pauses.append)
                 tries = 4 if expected in REPEATED else 1
-                self.assertEqual((reason, calls, len(pauses)), (expected, ["gh", "route-A"] * tries, tries - 1))
+                expected_calls = ["gh", "route-A"] * tries
+                if expected == "main_moved":
+                    expected_calls.append("gh")
+                self.assertEqual((reason, calls, len(pauses)), (expected, expected_calls, tries - 1))
                 self.assertEqual([(n, d["reason"], d["tries"]) for n, d in records], [("A", expected, tries)])
 
         calls, pauses = [], []

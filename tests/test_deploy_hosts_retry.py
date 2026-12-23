@@ -130,7 +130,8 @@ class RetryTests(unittest.TestCase):
                        "drift", "start_check_failed", "pointer_changed"):
             with self.subTest(reason=reason):
                 self.assertEqual(self.deploy(host=answer(reason)), (reason, [("A", dict(failed(reason), tries=1))]))
-                self.assertEqual((self.calls, self.pauses), (["main", "A"], []))
+                expected = ["main", "A", "main"] if reason == "main_moved" else ["main", "A"]
+                self.assertEqual((self.calls, self.pauses), (expected, []))
         other = (0, json.dumps(dict(GOOD, release_sha256="d" * 64)), None)
         self.assertEqual(self.deploy(answers=[OK, other])[0], "release_mismatch")
         self.assertEqual((self.calls, self.pauses), (["main", "A", "main", "B"], []))
