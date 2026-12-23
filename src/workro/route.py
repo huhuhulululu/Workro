@@ -525,11 +525,20 @@ def classify_complexity(node, config=None, *, state_machine_paths=None):
         if norm is None:
             return "L"
         owned_files.append(norm)
-    if len(owned_files) >= 3:
+
+    def _owned_is_test_file(path):
+        first, separator, _ = _norm_rel_path(path).partition("/")
+        return separator == "/" and first.casefold() == "tests"
+
+    source_count = sum(1 for path in owned_files if not _owned_is_test_file(path))
+    only_test_owned = source_count == 0
+    if not only_test_owned and source_count >= 3:
         return "L"
     if sm_paths and any(_path_matches_pattern(path, pat) for path in owned_files for pat in sm_paths):
         return "L"
-    if raw_risk == "medium" or len(owned_files) == 2 or est_lines > 100:
+    if only_test_owned:
+        return "M"
+    if raw_risk == "medium" or source_count == 2 or est_lines > 100:
         return "M"
     return "S"
 
