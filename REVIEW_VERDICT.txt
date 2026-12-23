@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 86eef1a5e5b5fd1c7f2d7fff
+SHA: 79fd4cb3b463772722ac8b17b82c15c83e4bcd31
+No blocking findings. The task text and the original goal state the same requirements; no departure found.
+Checked: the four Verify commands pass (13, 17, 81 and 20 tests). A randomized replay of writer rounds and blind seats (60642 states: running, unknown, done, failed, released; same and earlier round) matched goal items 1, 2 and 4 for families and live_sibling with no mismatch; the base commit mismatches. Seven mutations of the change are each caught by tests/test_review_round_siblings.py.
+Neighbouring modules pass except two tests that fail the same way on the base commit in this root container: test_unwritable_decision_path_gives_fixed_reason_and_voids_accept and test_cleanup_failure_recorded_without_masking_submit.
+NOTE src/workro/scheduler_graph.py:680 - a routing-only marker (needs_human: no_eligible_review_lane) of a seat in the same round no longer blocks the other seat with unverifiable_sibling_family; the other seat routes with two required families. No worker or family exists behind that marker, so seat separation holds, but this goes slightly beyond the earlier-round case.
+NOTE src/workro/scheduler_graph.py:876 - the tip comparison reads submit.commit only; a cursor_cloud or claude_cloud review submit pins receipt_sha. An old-tip submit written after a new delivery would there count as a live sibling; its family stays excluded.
+NOTE size - 403 added lines against about 160 in the order, 337 of them in the new test file.
