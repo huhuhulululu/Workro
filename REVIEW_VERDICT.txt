@@ -1,0 +1,38 @@
+VERDICT: REJECT
+NONCE: f033579ddb5dc0fa9d7ab53d
+SHA: ad50ed91aa0c9b02469ab7d2a1a7810dc85e0bae
+Task text vs original goal: identical in substance, no departure found.
+Method: ran parse_push_credential and _redact_error_text on the same inputs at base 71e8308e and at ad50ed91. Both Verify commands pass (7 and 26 tests), but they do not cover the cases below.
+
+1. BLOCK src/workro/accept_core.py:79-81 (used by src/workro/accept_policy.py:32 and :46)
+Invariant: "A helper or env_passthrough value that is accepted today must still be accepted after this change, and one refused today must still be refused."
+The three patterns were added to the shared _redact_error_text, and the loader still compares against it, so the loader became stricter. accept_policy.py was not changed to keep the old comparison.
+Reproducer (accepted at base, invalid_push_credential at ad50ed91):
+- helper is an executable at <absolute dir>/cred-util:v2
+- env_passthrough {"MY_CONF": "https://git-us.example.com:8443"}
+- env_passthrough {"MY_CONF": "/opt/team-utils:/opt/x"}
+- env_passthrough {"MY_CONF": "SORT_KEY=name"}
+- env_passthrough {"MY_CONF": "--password x"}
+
+2. BLOCK src/workro/accept_core.py:81
+Invariant: "Ordinary text without a secret stays exactly as it is."
+The -u pattern has no left boundary, allows zero spaces and ignores case, so any "-u" inside a word matches.
+Reproducer (all unchanged at base):
+- "error at src/foo-utils.py:12: bad" -> "error at src/foo-utils.py:[REDACTED] bad"
+- "https://my-user.example.com:8443/r.git refused" -> "https://my-user.example.com:[REDACTED] refused"
+- "git push -u HEAD:refs/heads/x" -> "git push -u HEAD:[REDACTED]"
+
+3. BLOCK src/workro/accept_core.py:79-80
+Invariant: "the word after --password is always hidden"; "In all three forms the secret part is replaced".
+The value class excludes quotes and, unlike the existing password= rule, no optional opening quote is allowed, so quoted values stay readable.
+Reproducer (output equals input, secret visible):
+- git --password 'hunter2' x
+- git --password "my pass" x
+- SOME_API_KEY='hunter2'
+- SOME_API_KEY="hunter2" x
+
+4. BLOCK tests/test_accept_policy.py (test_push_credential_settings_accept_and_refuse_unchanged)
+Invariant: "New tests cover the three forms, ordinary text, and the push credential settings."
+The test asserts that env value "F_API_KEY=<value>" is refused, but base accepts values of this kind (see SORT_KEY=name in finding 1). It therefore locks in the regression while its name says "unchanged". Its helper "--password <value>" case is refused at base anyway because it starts with "-", so it does not test the comparison. The ordinary text test has one sample and misses finding 2.
+
+Suggested direction: keep the pre-change pattern set for the loader comparison, use the extended set for error text only, anchor -u as a separate option, handle quoted values, and add the reproducers above as tests.
