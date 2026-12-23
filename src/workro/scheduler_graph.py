@@ -1,6 +1,7 @@
 """Pure task-graph checks: paths, provenance, review exclusion, and validation."""
 
 from functools import lru_cache
+from itertools import combinations
 import json
 import re
 import time
@@ -631,8 +632,11 @@ def _clear_reviews(nid, upstreams, live):
         if nid in writers and (nid in high_writers or high_writers.isdisjoint(writers)):
             live.pop(review, None)
 
-def replay_lineage(events, upstreams=None):
-    """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts."""
+def replay_lineage(events, upstreams=None, *, completed=None):
+    """Current route/submit/receipt lineage, keyed by node, with bound terminal receipts.
+
+    A completed list also collects (node, row) for every completed attempt, superseded ones included.
+    """
     from .host_reservations import replay_activity
 
     if iter(events) is events:
@@ -693,6 +697,8 @@ def replay_lineage(events, upstreams=None):
                     submit_model = state["submit"].get("model", state.get("route_model"))
                     family = _agreed_family(ev.get("model", submit_model), ev.get("family"), state.get("family"), check_prior=True)
                     live[nid] = _lineage_row(state, family=family, receipt=ev, receipt_idx=idx)
+                    if completed is not None:
+                        completed.append((nid, live[nid]))
     return live
 def _validate_review_topology(nodes, by_id, ancestors, *, require_reviews=False, enforce_high_risk_topology=False):
     reviews_by_impl = {n["id"]: [] for n in nodes if n.get("type") == "implement"}
@@ -833,11 +839,11 @@ def _for_current_writer_attempt(evidence, shared_writers, lineage):
             return False
     return True
 
-def resolve_review_exclusion(
+def _latest_writer_exclusion(
     review_node, nodes_by_id, *, gateway_groups=None, candidate_families=None, actual_families=None,
     ancestors=None, actual_errors=None, upstreams=None, lineage=None,
 ):
-    """Derive reviewer family exclusions from upstream writer actual/route state, never draft excludes."""
+    """Exclude the latest writer attempt of each upstream writer and the live sibling seats."""
     pool = _candidate_pool(candidate_families)
     if ancestors is None:
         ancestors = _compute_ancestors(nodes_by_id)
@@ -953,6 +959,81 @@ def resolve_review_exclusion(
         sibling_last_resort=sibling_last_resort,
         sibling_accounts=sibling_accounts,
     )
+
+def _earlier_writer_families(events, writer_ids, nodes_by_id):
+    """Return (families, error) of the superseded writer attempts that delivered a commit."""
+    completed, families = [], set()
+    live = replay_lineage(events, completed=completed)
+    for nid, row in completed:
+        receipt = row["receipt"]
+        if (nid not in writer_ids or _stripped(receipt.get("commit")) is None
+                or live.get(nid, {}).get("receipt") is receipt):
+            continue
+        recorded = set()
+        for ev in (row["submit"], receipt):
+            family, err = _resolve_claimed_and_model(ev.get("family"), _model_of(ev), allow_family_only=True)
+            if err is not None:
+                return set(), err
+            if family is not None:
+                recorded.add(family)
+        # A high-risk writer must also agree with its route, as the lineage row of the latest attempt does.
+        routed = infer_family_from_model(row.get("route_model"))
+        if routed is not None and (not recorded or nodes_by_id[nid].get("risk") == "high"):
+            recorded.add(routed)
+        if len(recorded) > 1:
+            return set(), "contradictory_writer_family"
+        families |= recorded
+    return families, None
+
+def resolve_review_exclusion(
+    review_node, nodes_by_id, *, ancestors=None, upstreams=None, events=None, **state,
+):
+    """Derive reviewer family exclusions from upstream writer actual/route state, never draft excludes.
+
+    With ledger events, the families of earlier delivered writer attempts are excluded too. If that leaves
+    too few families, only as many earlier families as the seat needs become eligible again.
+    """
+    if ancestors is None:
+        ancestors = _compute_ancestors(nodes_by_id)
+    if upstreams is None:
+        upstreams = review_upstream_map(nodes_by_id, ancestors)
+    latest = _latest_writer_exclusion(
+        review_node, nodes_by_id, ancestors=ancestors, upstreams=upstreams, **state,
+    )
+    writer_ids = upstreams[review_node["id"]]
+    if latest["blocked"] or not events or not writer_ids:
+        return latest
+    earlier, err = _earlier_writer_families(events, writer_ids, nodes_by_id)
+    if err is not None:
+        return _exclusion_result(True, err, latest["excluded"])
+    earlier = frozenset(earlier - latest["excluded"])
+    if not earlier:
+        return latest
+    free = latest["eligible"] - earlier
+    shortage = max(0, latest["required_reviewer_families"] - len(free))
+    opened = frozenset(sorted(latest["eligible"] & earlier)[:shortage])
+    return {
+        **latest, "excluded": latest["excluded"] | (earlier - opened), "eligible": free | opened,
+        "latest_excluded": latest["excluded"], "earlier_writer_families": earlier,
+    }
+
+def review_exclusion_order(detail):
+    """Yield the excluded sets to route a review seat with, giving up the fewest earlier writer families first.
+
+    The last set is the exclusion without earlier writer attempts, so a seat fails only if that one fails.
+    """
+    earlier = detail.get("earlier_writer_families")
+    if not earlier:
+        yield detail["excluded"]
+        return
+    latest = detail["latest_excluded"]
+    fewest, most = len(earlier - detail["excluded"]), min(detail["required_reviewer_families"], len(earlier))
+    for count in range(fewest, most + 1):
+        for opened in combinations(sorted(earlier), count):
+            yield latest | (earlier - frozenset(opened))
+    if most < len(earlier):
+        yield latest
+
 def _compute_ancestors(by_id):
     color, ancestors = {}, {}
     def dfs(nid):

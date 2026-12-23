@@ -275,8 +275,11 @@ raise SystemExit(process.returncode)
         third = [event for event in history if event["node"].startswith("r-rev-attempt-2-")]
         self.assertEqual({event["family"] for event in third if event["type"] == "graph_accepted"}, {"google"})
         self.assertEqual({event["node"]: event["family"] for event in third if event["type"] == "submit"},
-                         {"r-rev-attempt-2-blind_primary": "anthropic", "r-rev-attempt-2-blind_secondary": "openai",
-                          "r-rev-attempt-2-security": "xai"})
+                         {"r-rev-attempt-2-blind_primary": "openai", "r-rev-attempt-2-blind_secondary": "xai",
+                          "r-rev-attempt-2-security": "anthropic"})
+        self.assertEqual({event["node"]: event["review_families"] for event in third
+                          if event["type"] == "route" and "review_families" in event},
+                         {"r-rev-attempt-2-security": ["anthropic"]})
         for row in (event for event in third if event["type"] == "route"):
             self.assertTrue(any(item["reason"] == "writer_family" and GEMINI in item["cand"]
                                 for item in row["excluded"]), row["node"])
