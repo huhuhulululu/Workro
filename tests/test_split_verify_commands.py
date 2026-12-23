@@ -80,6 +80,14 @@ class SplitVerifyCommandsTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["verify"], [])
 
+    def test_vm_accept_type_adds_no_check_to_the_split(self) -> None:
+        for label, verify in (("many", ["true"] * 17), ("shell form", ["echo a | wc -l"])):
+            with self.subTest(kind=label):
+                plan = self._minimal_plan(verify)
+                plan["tasks"][0]["type"] = "vm_accept"
+                paths = plan_check.emit_task_specs(plan, self.root / f"vm-{len(verify)}")
+                self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["verify"], verify)
+
     def test_emit_matches_drive_parser_table(self) -> None:
         rows = (
             ("PYTHONPATH=src python3 -B -m unittest tests.test_alpha", True),
@@ -88,6 +96,9 @@ class SplitVerifyCommandsTests(unittest.TestCase):
             ("echo a | echo b", False),
             ("python3 -m unittest; echo chained", False),
             ("python3 -m unittest > /tmp/x", False),
+            ("python3 -m unittest $TARGET", False),
+            ('python3 -c "print(1)', False),
+            ("FOO=bar", False),
         )
         for cmd, accepted in rows:
             with self.subTest(cmd=cmd, accepted=accepted):

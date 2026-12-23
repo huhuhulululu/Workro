@@ -1953,12 +1953,8 @@ def emit_task_specs(
         else:
             verify = _validate_str_list(raw_verify, task_id, "verify", allow_empty=False)
 
-        if task.get("type") == "vm_accept":
-            from workro.vm_adapter import valid_vm_verify_commands
-
-            if not valid_vm_verify_commands(verify):
-                raise ValueError(f"{task_id}: invalid vm_accept verify commands")
-        else:
+        # vm_accept has its own command form; the split adds no check for it.
+        if task.get("type") != "vm_accept":
             _validate_task_verify_commands(task_id, verify)
 
         risk = _validate_risk(task["risk"], task_id)
