@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import time
 import unittest
@@ -16,7 +17,7 @@ from unittest.mock import patch
 from tests import config_test_dir
 from tests.cli_harness import CliFlowMixin
 from tests.test_dispatch import VMAcceptFixtureMixin
-from workro import cli, dispatch, host_reservations, slot_hold, slots
+from workro import cli, dispatch, host_reservations, route, slot_hold, slots
 from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
@@ -490,6 +491,396 @@ class HostDispatchTest(CliFlowMixin, unittest.TestCase):
         ):
             code, result = self._dispatch()
         self.assertEqual((code, result["dispatched"]), (0, True), result)
+
+
+class SeatProbeTest(unittest.TestCase):
+    def _codes(self, cfg, lanes, kind="heavy", key="fixture-probe"):
+        return {lane: (exc.code, exc.cap_kind) for lane, exc in slots.probe(key, lanes, kind=kind, config_dir=cfg).items()}
+
+    def test_probe_reports_the_refusal_take_raises_for_every_cap(self) -> None:
+        cases = {
+            "total": (dict(max_inflight_dispatches=1), "total_cap_reached"),
+            "plane": (dict(plane_caps={"value": {"cloud": 4, "remote": 1, "vm": 1, "local": 4}}), "plane_cap_reached"),
+            "placement": (dict(max_inflight_dispatches_by_placement={REMOTE: 1}), "placement_cap_reached"),
+            "lane": (dict(max_inflight_dispatches_by_lane={"lane-r1": 1}), "lane_cap_reached"),
+            "host": (dict(hosts=_host(total=1, heavy=1)), "host_full"),
+            "host_heavy": (dict(hosts=_host(total=2, heavy=1)), "host_heavy_full"),
+        }
+        for cap_kind, (updates, code) in cases.items():
+            limits = dict(_limits(_host(total=4, heavy=4)), **updates)
+            with self.subTest(cap_kind=cap_kind), _cfg(limits) as cfg:
+                self.assertEqual(self._codes(cfg, {"lane-r1": REMOTE}), {})
+                with take("other-run", placement=REMOTE, lane="lane-r1", config_dir=cfg):
+                    self.assertEqual(self._codes(cfg, {"lane-r1": REMOTE}), {"lane-r1": (code, cap_kind)})
+                    with self.assertRaises(SlotRefused) as refused:
+                        take("fixture-probe", placement=REMOTE, lane="lane-r1", config_dir=cfg)
+                    self.assertEqual((refused.exception.code, refused.exception.cap_kind), (code, cap_kind))
+                    light = {} if cap_kind == "host_heavy" else {"lane-r1": (code, cap_kind)}
+                    self.assertEqual(self._codes(cfg, {"lane-r1": REMOTE}, kind="light"), light)
+
+    def test_probe_publishes_and_prunes_nothing(self) -> None:
+        with _cfg(_limits(_host(total=2, heavy=1))) as cfg:
+            slots.add_hold(HOST, kind="heavy", ref="manual-old", ttl_s=60, config_dir=cfg, now=time.time() - 7200)
+            slots.add_hold(HOST, kind="heavy", ref="manual-live", ttl_s=600, config_dir=cfg)
+            take("ended-run", placement="local", lane="lane-l1", kind="light", config_dir=cfg).close()
+            # The take above pruned the expired hold, so record another one.
+            slots.add_hold(HOST, kind="light", ref="manual-old", ttl_s=60, config_dir=cfg, now=time.time() - 7200)
+            store = slots.capacity_dir(cfg)
+            before = {path.name: path.read_bytes() for path in store.iterdir()}
+            self.assertEqual(self._codes(cfg, {"lane-l1": "local"}), {"lane-l1": ("host_heavy_full", "host_heavy")})
+            self.assertEqual(self._codes(cfg, {"lane-l1": "local"}, kind="light"), {})
+            self.assertEqual({path.name: path.read_bytes() for path in store.iterdir()}, before)
+
+    def test_probe_ignores_own_key_and_lanes_that_take_no_seat(self) -> None:
+        with _cfg(_limits(_host(total=1, heavy=1))) as cfg:
+            with take("same-claim", placement="local", lane="lane-l1", config_dir=cfg):
+                self.assertEqual(self._codes(cfg, {"lane-l1": "local"}, key="same-claim"), {})
+                self.assertEqual(self._codes(cfg, {"lane-l1": "local", "lane-o1": OTHER_REMOTE}),
+                                 {"lane-l1": ("host_full", "host")})
+
+
+class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
+    """Route through the command while other runs hold shared seats."""
+
+    WRITER_LANES = ("local_orca_worker", "writer_b")
+    REVIEW_LANES = ("local_audit", "review_b")
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = Ledger(self.state)
+        self._edit("lanes.json", lambda doc: doc["lanes"].extend(
+            dict(row, id=lane, priority=2) for row, lane in zip(list(doc["lanes"]), ("writer_b", "review_b"))))
+
+    def _edit(self, name, change):
+        path = self.config_dir / name
+        doc = json.loads(path.read_text())
+        change(doc)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def _limit(self, **updates):
+        self._edit("limits.json", lambda doc: doc.update(updates))
+
+    def _cap_lanes(self, *lanes):
+        self._limit(max_inflight_dispatches_by_lane={lane: 1 for lane in lanes})
+
+    def _other_run(self, lane, *, placement="local", kind="heavy"):
+        slot = take(f"other-run:{lane}", placement=placement, lane=lane, kind=kind, config_dir=self.config_dir)
+        self.addCleanup(slot.close)
+        return slot
+
+    def _claim_review(self):
+        """Complete a writer, then claim its review."""
+        common = {"risk": "small", "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "data": {}}
+        writer = self.intake_plan_claim(item_ref="fixture-graph", draft_split=[
+            dict(common, id="fixture-writer", type="implement", hard_deps=[], owned_files=["src/app.py"]),
+            dict(common, id="fixture-review", type="review", hard_deps=["fixture-writer"],
+                 review_of="fixture-writer", owned_files=[]),
+        ])
+        binding = dict(node=writer["node"], graph="fixture-graph", attempt=writer["attempt"], fence=writer["fence"],
+                       sample_ref="ctx_fixture_writer", placement="local")
+        self.ledger.append_many([
+            dict(binding, type="submit", state="submitted", status="submitted", family="openai"),
+            dict(binding, type="receipt", state="completed", status="completed", exit_code=0, commit=self.base_sha),
+        ])
+        code, rows, err = self.invoke("next")
+        self.assertEqual((code, rows[0].get("node")), (0, "fixture-review"), err)
+        return rows[0]["node"]
+
+    def _route_process(self, node, state_dir=None):
+        """Route in this process with the command line that a driver gives its route command."""
+        with patch("sys.argv", ["workro", "--state-dir", state_dir or self.state, "route", node]):
+            return self.invoke("route", node)
+
+    def _routed(self, node, snapshot=None):
+        with patch("workro.cli.readings.snapshot", return_value=snapshot or self.fresh_snapshot()):
+            code, rows, err = self._route_process(node)
+        self.assertEqual(code, 0, err)
+        return rows[0]["decision"]
+
+    def _refused(self, node, snapshot=None, *, state_dir=None):
+        with patch("workro.cli.readings.snapshot", return_value=snapshot or self.fresh_snapshot()):
+            code, rows, _ = self._route_process(node, state_dir)
+        self.assertEqual((code, rows[0]["routed"]), (1, False))
+        return rows[0]
+
+    @staticmethod
+    def _rows(decision):
+        return {row["cand"].split("/")[0]: row["reason"] for row in decision["excluded"]}
+
+    def _waits(self):
+        return [ev for ev in self.ledger.read_events() if ev["type"] == "supervisor_message"]
+
+    def test_writer_and_review_take_the_second_lane_when_another_run_fills_the_best(self):
+        limits = {"max_inflight_dispatches_by_lane": {"local_orca_worker": 1, "local_audit": 1}}
+        self._limit(**limits)
+        self._other_run("local_orca_worker")
+        self._other_run("local_audit", kind="light")
+        before = {name: (self.config_dir / name).read_bytes() for name in ("limits.json", "lanes.json")}
+        writer = self.intake_plan_claim()["node"]
+        decision = self._routed(writer)
+        self.assertEqual(decision["lane_id"], "writer_b")
+        self.assertEqual(self._rows(decision)["local_orca_worker"], "lane_inflight_cap")
+        self.assertEqual(self.invoke("release", writer, "--reason", "fixture reset")[0], 0)
+        review = self._claim_review()
+        decision = self._routed(review)
+        self.assertEqual(decision["lane_id"], "review_b")
+        self.assertEqual(self._rows(decision)["local_audit"], "lane_inflight_cap")
+        self.assertEqual(self._waits(), [])
+        self.assertEqual({name: (self.config_dir / name).read_bytes() for name in before}, before)
+        self.assertEqual(snapshot(config_dir=self.config_dir).total, 2)
+
+    def test_wait_writes_one_line_then_takes_the_first_free_lane(self):
+        self._cap_lanes(*self.WRITER_LANES)
+        best, second = (self._other_run(lane) for lane in self.WRITER_LANES)
+        claim = self.intake_plan_claim()
+        node = claim["node"]
+        before = self.ledger.read_events()
+        for _ in range(3):
+            doc = self._refused(node)
+            self.assertEqual(doc["reason"], "no_legal_candidate")
+            self.assertEqual({self._rows(doc)[lane] for lane in self.WRITER_LANES}, {"lane_inflight_cap"})
+        (line,) = self.ledger.read_events()[len(before):]
+        self.assertGreater(line.pop("timestamp"), 0)
+        self.assertEqual(line, {"type": "supervisor_message", "node": node, "attempt": claim["attempt"],
+                                "fence": claim["fence"], "status": "waiting", "reason": "lane_inflight_cap"})
+        second.close()
+        self.assertEqual(self._routed(node)["lane_id"], "writer_b")
+        best.close()
+        self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+        # A route was recorded, so a later wait of the same claim is a new one.
+        self._other_run(self.WRITER_LANES[0])
+        self._other_run(self.WRITER_LANES[1])
+        self._refused(node)
+        self._refused(node)
+        self.assertEqual(len(self._waits()), 2)
+
+    def test_wait_line_changes_no_replayed_state(self):
+        self._cap_lanes(*self.WRITER_LANES)
+        for lane in self.WRITER_LANES:
+            self._other_run(lane)
+        node = self.intake_plan_claim()["node"]
+        before = self.ledger.read_events()
+        self._refused(node)
+        after = self.ledger.read_events()
+        self.assertEqual(len(after), len(before) + 1)
+        for read in (dispatch.replay_ledger_nodes, dispatch._inflight_totals,
+                     lambda events: dispatch.latest_route_event(events, node),
+                     lambda events: dispatch.failed_lanes(events, node, 1, fence=1)):
+            self.assertEqual(read(after), read(before))
+
+    def test_wait_line_is_not_written_to_a_ledger_the_route_did_not_read(self):
+        self._cap_lanes(*self.WRITER_LANES)
+        for lane in self.WRITER_LANES:
+            self._other_run(lane)
+        node = self.intake_plan_claim()["node"]
+        other = Ledger(str(self.root / "other-state"))
+        other.append({"type": "claim", "node": node, "attempt": 1, "fence": 1, "status": "claimed"})
+        before = other.read_events()
+        with patch.dict(os.environ, WORKRO_STATE_DIR=other.state_dir):
+            self._refused(node, state_dir=other.state_dir)
+        self.assertEqual((other.read_events(), self._waits()), (before, []))
+
+    def test_full_heavy_seats_stop_the_writer_and_admit_the_review(self):
+        self._limit(hosts=_host(total=3, heavy=1, placements=("local",)))
+        self._other_run("other-lane")
+        writer = self.intake_plan_claim()["node"]
+        self.assertEqual({self._rows(self._refused(writer))[lane] for lane in self.WRITER_LANES}, {"lane_inflight_cap"})
+        self.assertEqual(self.invoke("release", writer, "--reason", "fixture reset")[0], 0)
+        self.assertEqual(self._routed(self._claim_review())["lane_id"], "local_audit")
+
+    def test_unreadable_seats_refuse_the_route(self):
+        self._limit(hosts=_host(total=3, heavy=3, placements=("local",)))
+        slots.add_hold(HOST, kind="light", ref="manual-worker", ttl_s=60, config_dir=self.config_dir)
+        (slots.capacity_dir(self.config_dir) / slots.HOLDS_FILENAME).write_text("{")
+        node = self.intake_plan_claim()["node"]
+        before = self.ledger.read_events()
+        doc = self._refused(node)
+        self.assertEqual((doc["reason"], doc["excluded"]), ("seats_unreadable", []))
+        self.assertEqual(self.ledger.read_events(), before)
+
+    def test_local_plane_cap_is_a_lane_cap_and_invalid_limits_stay_with_the_router(self):
+        self._limit(local_workers={"value": [1, 1]}, plane_caps={"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 1}})
+        self._other_run("other-lane")
+        node = self.intake_plan_claim()["node"]
+        self.assertEqual({self._rows(self._refused(node))[lane] for lane in self.WRITER_LANES}, {"lane_inflight_cap"})
+        self._limit(max_inflight_dispatches_by_lane={"writer_b": -1})
+        self.assertEqual(self._refused(node)["reason"], "invalid threshold in limits.json")
+
+    def _present(self, limits, lanes, full):
+        config = {"limits": limits, "lanes": {"lanes": []}}
+        return dispatch._present_full_lanes(config, lanes, full, {}, {})
+
+    def test_plane_cap_uses_the_plane_count_unless_another_lane_there_is_open(self):
+        limits, full = _limits(), {"lane-r1": "plane_inflight_cap"}
+        config, by_lane, by_plane = self._present(limits, {"lane-r1": REMOTE}, full)
+        self.assertEqual((by_lane, by_plane), ({}, {"remote": 4}))
+        config, by_lane, by_plane = self._present(limits, {"lane-r1": REMOTE, "lane-o1": OTHER_REMOTE}, full)
+        self.assertEqual((by_lane, by_plane), ({"lane-r1": 1}, {}))
+        self.assertEqual(config["limits"][route.LANE_INFLIGHT_CAP_KEY], {"value": {"lane-r1": 1}})
+        self.assertEqual(limits, _limits())
+        named = dispatch._name_full_lanes({"excluded": [{"cand": "lane-r1/model", "reason": "lane_inflight_cap"}]}, full, set())
+        self.assertEqual(named["excluded"], [{"cand": "lane-r1/model", "reason": "plane_inflight_cap"}])
+
+    def _helper_route(self, router):
+        lanes = json.loads((self.config_dir / "lanes.json").read_text())
+        return dispatch.route_after_dispatch_failures(
+            router, {"id": "fixture-node", "type": "implement"}, {"lanes": lanes, "limits": {}}, {}, "now",
+            events=[], fence=1, attempt=1)
+
+    def test_a_full_lane_the_router_still_returns_is_excluded_and_asked_again(self):
+        self._cap_lanes("local_orca_worker")
+        self._other_run("local_orca_worker")
+
+        def router(node, config, snap, now, *, excluded_lanes, **kwargs):
+            # These in-memory limits are invalid, so only the exclusion can remove the full lane.
+            rows = [{"cand": lane, "reason": "previous_attempt_failed"} for lane in sorted(excluded_lanes)]
+            lane = next(lane for lane in self.WRITER_LANES if lane not in excluded_lanes)
+            return {"placement": "local", "lane_id": lane, "excluded": rows}
+
+        result = self._helper_route(router)
+        self.assertEqual(result["lane_id"], "writer_b")
+        self.assertEqual(result["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
+        stuck = self._helper_route(lambda *args, **kwargs: {"placement": "local", "lane_id": "local_orca_worker"})
+        self.assertEqual((stuck["placement"], stuck["reason"]), (None, "no_legal_candidate"))
+        self.assertEqual(stuck["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
+
+    def _finish_high_risk_writer(self):
+        """Set up two reviewer families for a completed high-risk writer."""
+        def add_family(doc):
+            doc["ratings"].append(dict(doc["ratings"][1], id="rev-second", agent="agy", family="google",
+                                       group="Gemini Models", model="gemini-2.5-pro", priority=1))
+        self._edit("routing.json", add_family)
+        self._edit("lanes.json", lambda doc: doc["lanes"].append(
+            dict(doc["lanes"][1], id="review_google", agent="agy", account_lane="agy")))
+        self.pair_snapshot = self.fresh_snapshot()
+        self.pair_snapshot["accounts"].append(dict(
+            self.pair_snapshot["accounts"][1], lane="agy", account="acct-g1", family="google", group="Gemini Models"))
+        self._claim_handover("fixture-writer", kind="implement", owned_files=["src/app.py"],
+                             source={"plan_sha256": self.PLAN_SHA, "approval": "approval-1"})
+        binding = dict(node="fixture-writer", attempt=1, fence=1, sample_ref="ctx_fixture_writer", placement="local",
+                       family="openai", model="gpt-5.4")
+        self.ledger.append_many([
+            dict(binding, type="submit", state="submitted", status="submitted"),
+            dict(binding, type="receipt", state="completed", status="completed", exit_code=0, commit=self.base_sha),
+        ])
+
+    def _claim_handover(self, node, **fields):
+        doc = {"item_ref": node, "repo": self.REPO, "acceptance": ["checks pass"], "data_level": "normal",
+               "risk_tier": "high", "handed_at": "2026-12-09T10:00:00Z", "base_sha": self.base_sha, **fields}
+        self.handover_file.write_text(json.dumps(doc), encoding="utf-8")
+        for args in (("intake-handover", str(self.handover_file)), ("plan", node)):
+            code, rows, err = self.invoke(*args)
+            self.assertEqual(code, 0, (rows, err))
+        with patch.dict(os.environ, WORKRO_NEXT_NODE=node):
+            code, rows, err = self.invoke("next")
+        self.assertEqual((code, rows[0].get("node")), (0, node), err)
+        return node
+
+    def _claim_reviewer(self, role):
+        return self._claim_handover(f"fixture-{role}", kind="review", review_role=role, writer_node={
+            "id": "fixture-writer", "type": "implement", "risk": "high", "actual_family": "openai",
+            "mainline": "fixture-writer"})
+
+    def test_two_reviewers_keep_distinct_families_when_one_family_is_full(self):
+        lanes = (*self.REVIEW_LANES, "review_google")
+        self._cap_lanes(*lanes)
+        self._finish_high_risk_writer()
+        first = self._claim_reviewer("blind_primary")
+        self.assertEqual(self._routed(first, self.pair_snapshot)["family"], "anthropic")
+        # Another run takes the seats of that family before dispatch, so the review is routed again.
+        held = [self._other_run(lane, kind="light") for lane in self.REVIEW_LANES]
+        self.assertEqual(self._routed(first, self.pair_snapshot)["lane_id"], "review_google")
+        second = self._claim_reviewer("blind_secondary")
+        # The other family stays excluded for the second reviewer. It waits although that lane is free.
+        doc = self._refused(second, self.pair_snapshot)
+        self.assertEqual((doc["reason"], self._rows(doc)["review_google"]), ("no_legal_candidate", "writer_family"))
+        self.assertEqual([ev["node"] for ev in self._waits()], [second])
+        held[1].close()
+        decision = self._routed(second, self.pair_snapshot)
+        self.assertEqual((decision["family"], decision["lane_id"]), ("anthropic", "review_b"))
+
+    def _last_resort_review(self, role, *, illegal=None):
+        self._finish_high_risk_writer()
+        self._edit("routing.json", lambda doc: doc["ratings"][1].update(last_resort=True))
+        lane = "local_audit"
+        self._edit("lanes.json", lambda doc: doc["lanes"].remove(
+            next(row for row in doc["lanes"] if row["id"] == "review_b")))
+        account = next(row for row in self.pair_snapshot["accounts"] if row["lane"] == "claude")
+        if illegal == "quota":
+            account.update(state="exhausted", windows={"5h": 0, "7d": 0})
+
+        def finish_blind(seat, family, model, sibling_account):
+            node = self._claim_reviewer(seat)
+            claim = next(ev for ev in reversed(self.ledger.read_events()) if ev["type"] == "claim" and ev["node"] == node)
+            binding = dict(node=node, attempt=claim["attempt"], fence=claim["fence"], placement="local",
+                           family=family, model=model, account=sibling_account, lane="fixture-blind-lane")
+            submission = dict(binding, sample_ref=f"ctx_{seat}")
+            self.ledger.append_many([
+                dict(binding, type="route"),
+                dict(submission, type="submit", status="submitted", state="submitted"),
+                dict(submission, type="receipt", status="completed", state="completed", exit_code=0),
+            ])
+
+        finish_blind("blind_primary", "google", "gemini-2.5-pro",
+                     account["account"] if illegal == "account" else "fixture-primary")
+        if role == "security":
+            family, model = ("anthropic", "claude-sonnet-4-6") if illegal == "family" else ("xai", "grok-4.7")
+            finish_blind("blind_secondary", family, model, "fixture-secondary")
+        return self._claim_reviewer(role), lane
+
+    def _check_last_resort_wait(self, role):
+        node, lane = self._last_resort_review(role)
+        self._cap_lanes(lane)
+        other = self._other_run(lane, kind="light")
+        base = ["workro", "--state-dir", self.state]
+        run_json = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "workro-run"))["run_json"]
+        refusals = []
+
+        def sh(cmd, env):
+            with patch.object(cli.readings, "snapshot", return_value=self.pair_snapshot):
+                code, rows, err = self._route_process(node)
+            if code:
+                refusals.append(rows[0])
+                if len(refusals) == 2:
+                    other.close()
+            return subprocess.CompletedProcess(cmd, code, json.dumps(rows[0]), err)
+
+        with patch.dict(run_json.__globals__, sh=sh):
+            result = run_json([*base, "route", node], {}, str(self.config_dir), f"route {node}", [*base, "status"],
+                              capacity_wait=5)
+        self.assertEqual([self._rows(doc).get(lane) for doc in refusals], ["lane_inflight_cap"] * 2)
+        (line,) = self._waits()
+        self.assertEqual((line["node"], line["status"], line["reason"]), (node, "waiting", "lane_inflight_cap"))
+        self.assertEqual(result["decision"]["lane_id"], lane)
+        self.assertIs(result["decision"]["last_resort"], True)
+        runner, calls = self.make_runner()
+        code, rows, err = self.invoke("dispatch", node, "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0].get("status")), (0, "submitted"), (rows, err))
+        self.assertEqual(sum(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls), 1)
+
+    def test_last_resort_blind_seat_waits_for_capacity(self):
+        self._check_last_resort_wait("blind_secondary")
+
+    def test_last_resort_security_seat_waits_for_capacity(self):
+        self._check_last_resort_wait("security")
+
+    def _check_illegal_last_resort(self, role, illegal):
+        node, lane = self._last_resort_review(role, illegal=illegal)
+        self._cap_lanes(lane)
+        with self._other_run(lane, kind="light"):
+            doc = self._refused(node, self.pair_snapshot)
+        self.assertEqual(doc, self._refused(node, self.pair_snapshot))
+        self.assertEqual(doc["reason"], "no_legal_candidate")
+        self.assertEqual(self._waits(), [])
+
+    def test_full_last_resort_seat_still_refuses_exhausted_quota(self):
+        self._check_illegal_last_resort("blind_secondary", "quota")
+
+    def test_full_last_resort_seat_still_refuses_sibling_family(self):
+        self._check_illegal_last_resort("security", "family")
+
+    def test_full_last_resort_seat_still_refuses_sibling_account(self):
+        self._check_illegal_last_resort("blind_secondary", "account")
 
 
 class VMHostDispatchTest(VMAcceptFixtureMixin, unittest.TestCase):

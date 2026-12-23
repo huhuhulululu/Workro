@@ -849,6 +849,20 @@ def _ledger_seats_locked(
     return tuple(seats)
 
 
+def _read_seats_locked(
+    cfg_fd: int, cap_fd: Optional[int], *, mapped: bool, prune: bool, resuming: Optional[Tuple[str, str, str]] = None,
+) -> Tuple[SlotSnapshot, Tuple[Dict[str, Any], ...], Tuple[Tuple[str, str], ...]]:
+    """Read live slots, plus the holds and unsettled ledger seats that count toward a mapped host."""
+    snap = SlotSnapshot(total=0, placement={}, lane={}, plane={})
+    holds: Tuple[Dict[str, Any], ...] = ()
+    if cap_fd is not None:
+        snap = _scan_slots_locked(cap_fd, prune_stale=prune)
+        if mapped:
+            holds = tuple(_live_holds_locked(cap_fd, time.time(), prune=prune))
+    ledger_seats = _ledger_seats_locked(cfg_fd, snap, resuming=resuming) if mapped else ()
+    return snap, holds, ledger_seats
+
+
 def _host_usage(
     host: HostCap, snap: SlotSnapshot, holds: List[Dict[str, Any]], ledger_seats: Tuple[Tuple[str, str], ...],
 ) -> Dict[str, int]:
@@ -1142,14 +1156,11 @@ def take(
             with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S):
                 with _open_capacity_dir(cfg_fd, create=True) as cap_fd:
                     assert cap_fd is not None
-                    snap = _scan_slots_locked(cap_fd, prune_stale=True)
-                    holds: Tuple[Dict[str, Any], ...] = ()
-                    ledger_seats: Tuple[Tuple[str, str], ...] = ()
                     mapped = host_of(eff_caps, validated_placement) is not None
-                    if mapped:
-                        holds = tuple(_live_holds_locked(cap_fd, time.time(), prune=True))
-                        replacing = (validated_key, validated_placement, validated_kind) if resuming else None
-                        ledger_seats = _ledger_seats_locked(cfg_fd, snap, resuming=replacing)
+                    replacing = (validated_key, validated_placement, validated_kind) if resuming else None
+                    snap, holds, ledger_seats = _read_seats_locked(
+                        cfg_fd, cap_fd, mapped=mapped, prune=True, resuming=replacing,
+                    )
                     _check_duplicate_and_caps(
                         snap,
                         key=validated_key,
@@ -1179,6 +1190,50 @@ def take(
         )
         rollback.pop_all()
         return slot
+
+
+def probe(
+    key: str,
+    lanes: Mapping[str, str],
+    *,
+    kind: str,
+    caps: Optional[SlotCaps] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, SlotRefused]:
+    """Return the cap refusal :func:`take` would raise now for each full lane, without taking a seat.
+
+    ``lanes`` maps lane IDs to placements. All of them are checked against one
+    reading of the seats under the host lock. Lanes whose dispatch takes no
+    shared seat (a non-local placement on no mapped host) and lanes that
+    :func:`take` rejects as invalid input are never full. Neither is a lane
+    refused only because ``key`` already holds its seat. Unreadable seats raise
+    :class:`SlotError`.
+    """
+    validated_key = _validate_token(key, "key")
+    validated_kind = _validate_kind(kind)
+    refused: Dict[str, SlotRefused] = {}
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
+        eff_caps = _load_caps(cfg_fd, None) if caps is None else _normalize_caps(caps)
+        seats = {
+            lane: placement for lane, placement in lanes.items()
+            if _is_canonical_token(lane) and _is_canonical_token(placement) and _plane_of(placement) in PLANES
+            and (placement == "local" or host_of(eff_caps, placement) is not None)
+        }
+        if cfg_fd is None or not seats:
+            return refused
+        mapped = any(host_of(eff_caps, placement) is not None for placement in seats.values())
+        with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S), _open_capacity_dir(cfg_fd, create=False) as cap_fd:
+            snap, holds, ledger_seats = _read_seats_locked(cfg_fd, cap_fd, mapped=mapped, prune=False)
+    for lane, placement in seats.items():
+        try:
+            _check_duplicate_and_caps(
+                snap, key=validated_key, placement=placement, lane=lane, plane=_plane_of(placement), caps=eff_caps,
+                require_plane_cap=caps is None, kind=validated_kind, holds=holds, ledger_seats=ledger_seats,
+            )
+        except SlotRefused as exc:
+            if exc.cap_kind is not None:
+                refused[lane] = exc
+    return refused
 
 
 # ---------- Manual Host Holds ----------
@@ -1360,6 +1415,7 @@ __all__ = [
     "occupancy",
     "parse_hosts",
     "placement_has_host",
+    "probe",
     "release_hold",
     "PLACEMENT_INFLIGHT_CAP_KEY",
     "SLOT_SUFFIX",

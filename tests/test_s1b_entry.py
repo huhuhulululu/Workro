@@ -15,6 +15,14 @@ GOAL = "Deliver one small module."
 KEYS = set("run repo checkout base_sha risk goal_file origin phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared".split())
 PHASES = ("handoff", "split", "drive", "ship")
 SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef", "2": "feedface"}})
+_drive = entry._drive
+
+
+def pause_after_drive(run_dir, journal, *, deps):
+    result = _drive(run_dir, journal, deps=deps)
+    if result["status"] == "done":
+        return dict(result, status="waiting", reason="awaiting_ship", next_command=deps.manual_command("resume", journal))
+    return result
 
 
 def write_plan_specs(plan_dir, specs):
@@ -102,10 +110,7 @@ def start(root, deps):
 def run_until_stop(root, stage, phase, wave=1):
     root = Path(root)
     deps = EntryDeps(root, (stage, phase, int(wave)))
-    res = start(root, deps)
-    run = next((root / "entry").iterdir()).name
-    while res["reason"] == "awaiting_ship":
-        res = entry.resume(run, state_root=root, deps=deps)
+    start(root, deps)
 
 
 class EntryAcceptanceTests(unittest.TestCase):
@@ -115,6 +120,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.root = Path(os.path.realpath(tmp.name)) / "state"
         self.deps = EntryDeps(self.root)
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_happy_path(self):
         result = start(self.root, self.deps)
         run = next((self.root / "entry").iterdir())
@@ -166,8 +172,6 @@ class EntryAcceptanceTests(unittest.TestCase):
                     before = [c for c in deps.calls() if c[0] in PHASES]
                     self.assertEqual([c[0] for c in before], [p for p, _ in stops[:index + 1]])
                     end = entry.resume(run, state_root=root, deps=deps)
-                    while end["reason"] == "awaiting_ship":
-                        end = entry.resume(run, state_root=root, deps=deps)
                     calls = deps.calls()
                     resumed = [c for c in calls if c[0] in PHASES][len(before):]
                     expected_tail = [p for p, _ in stops[index + (stage == "after_write"):]]
@@ -230,6 +234,7 @@ class EntryAcceptanceTests(unittest.TestCase):
                          ("drive", "refused", "verify_failed", f"manual resume {run.name}"))
         self.assertEqual((journal["checkout"], journal["origin"], journal["deferred"]), (str(self.root / "wt"), "sess-1", ["b"]))
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_split_risk_floor_and_upgrade(self):
         cases = (
             ("high", [{"id": "a", "risk": "small"}, {"id": "b", "risk": "normal"}, {"id": "c"}], ["high", "high", "high"]),
@@ -250,6 +255,7 @@ class EntryAcceptanceTests(unittest.TestCase):
                 self.assertEqual([json.loads(Path(s).read_text())["risk"] for s in journal["specs"]], expected)
                 self.assertEqual([c["risk"] for c in journal["children"]], expected)
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_waves_fanout_fanin_hard_deps_and_risk_floor(self):
         specs = [
             {"id": "a", "risk": "small", "verify": ["echo a"]},
@@ -282,6 +288,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         end = entry.resume(run, state_root=self.root, deps=deps)
         self.assertEqual(end["status"], "done")
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_base_missing_merge_and_unstartable_deferred_refuse(self):
         deps = EntryDeps(self.root, contains=False)
         start(self.root, deps)
@@ -307,6 +314,7 @@ class EntryAcceptanceTests(unittest.TestCase):
             self.assertEqual(sum(c[0] == "drive" for c in bad_deps.calls()), 1)
             self.assertFalse((root2 / "entry" / run2 / "entry-ship-result.json").exists())
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_old_journal_forms_resume_into_next_wave_and_keep_recorded_base(self):
         for reason, merges in (("awaiting_ship", {}), ("deploy_by_hand", {"1": "deadbeef"})):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
@@ -349,6 +357,7 @@ class EntryAcceptanceTests(unittest.TestCase):
             j2 = json.loads(jpath.read_text())
             self.assertEqual((j2["base_sha"], j2["children"][-1]["base_sha"]), (pinned, pinned))
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_old_drive_switches_ledgers_only_before_dispatch(self):
         start(self.root, self.deps)
         run = next((self.root / "entry").iterdir())
@@ -374,6 +383,7 @@ class EntryAcceptanceTests(unittest.TestCase):
                 self.assertEqual(resumed["children"][-1]["engine_state_dir"], str(run / directory))
                 self.assertEqual((resumed["engine_commit"], resumed["engine_prepared"]), ("", False))
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_engine_commit_hooks_pre_worker_writes_and_wave_state_dirs(self):
         sha1, sha2 = "1" * 40, "2" * 40
         observed = []

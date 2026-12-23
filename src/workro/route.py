@@ -94,6 +94,16 @@ REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
 OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free", "vm_pro"})
 
+def _vm_verify_exclusion(lane, node, node_type):
+    """The VM writer dispatch's verify command refusal, asked before a free VM lane is chosen."""
+    if node_type != "implement" or lane.get("placement") != "vm_free":
+        return None
+    from . import remote_dispatch, vm_adapter  # remote_dispatch imports this module
+
+    task = {"type": "implement", "verify_commands": remote_dispatch._remote_verify_commands(None, node)}
+    reason = vm_adapter.check_vm_suitability(task).reason
+    return reason if reason == "vm_unsuitable_verify_env" else None
+
 def _placement_load_exclusion(placement, placement_hosts, remote_host_blocked):
     """Unclassified placements are excluded even when the shared host has headroom."""
     if placement in placement_hosts:
@@ -525,11 +535,20 @@ def classify_complexity(node, config=None, *, state_machine_paths=None):
         if norm is None:
             return "L"
         owned_files.append(norm)
-    if len(owned_files) >= 3:
+
+    def _owned_is_test_file(path):
+        first, separator, _ = _norm_rel_path(path).partition("/")
+        return separator == "/" and first.casefold() == "tests"
+
+    source_count = sum(1 for path in owned_files if not _owned_is_test_file(path))
+    only_test_owned = source_count == 0
+    if not only_test_owned and source_count >= 3:
         return "L"
     if sm_paths and any(_path_matches_pattern(path, pat) for path in owned_files for pat in sm_paths):
         return "L"
-    if raw_risk == "medium" or len(owned_files) == 2 or est_lines > 100:
+    if only_test_owned:
+        return "M"
+    if raw_risk == "medium" or source_count == 2 or est_lines > 100:
         return "M"
     return "S"
 
@@ -2505,7 +2524,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lambda: "work_kind_mismatch" if (
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
-            ) or _placement_rule_reason(lane, **rule_args) or _placement_load_exclusion(
+            ) or _placement_rule_reason(lane, **rule_args) or _vm_verify_exclusion(
+                lane, node, node_type) or _placement_load_exclusion(
                 lane["placement"], placement_hosts, remote_host_blocked)
             if reason is None:
                 plane = _plane_of(lane.get("placement"))

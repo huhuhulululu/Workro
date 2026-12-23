@@ -3,14 +3,16 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tests._helpers_cli_run import policy_docs, write_json_docs
-from tests.test_s1b_entry import write_plan_specs
-from workro import cli, entry
+from tests.test_s1b_entry import pause_after_drive, write_plan_specs
+from workro import cli, entry, entry_ship
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -41,11 +43,26 @@ class BotRepoTests(unittest.TestCase):
             base_sha=lambda deps, repo: self.main, base_contains=lambda deps, repo, base, commits: base in commits,
             split=self.split, drive=self.drive, **self.forbidden)
         for patch in (mock.patch.multiple(cli._GoDeps, **stubs),
+                      mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0),
+                      mock.patch.object(entry_ship, "_sleep", side_effect=AssertionError("sleep")),
                       mock.patch.object(cli.ship, "Hosted", return_value=mock.Mock(host="example.invalid", api=self.api)),
                       mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg), "WORKRO_STATE_DIR": str(self.state),
                                                    "ORCA_AGENT_SESSION_ID": ""})):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def test_modules_import_independently(self):
+        for name in ("workro.entry", "workro.entry_ship", "workro.entry_bot_repo"):
+            with self.subTest(module=name):
+                subprocess.run([sys.executable, "-B", "-c", f"import {name}"], check=True, timeout=10)
+
+    def test_go_opens_bot_repo_prs_in_one_call(self):
+        self.assertNotIn(REPO, entry.GO_REPOS)
+        doc = self.go("Deliver.", "--repo", REPO)
+        self.assertEqual((doc["phase"], doc["status"], doc["reason"], doc["prs"]),
+                         ("ship", "done", "prs_open", [link(7), link(8)]))
+        self.assertEqual(self.calls.count(("drive", self.main)), 1)
+        entry_ship._sleep.assert_not_called()
 
     def policy(self, *, repo=REPO, local_only=True, repo_class="normal", **flag):
         legacy, doc = policy_docs(repo, local_only=local_only, repo_class=repo_class)
@@ -106,6 +123,7 @@ class BotRepoTests(unittest.TestCase):
         self.main = "a" * 40
         self.pulls[pr].update(state="closed", merged=True, merge_commit_sha=self.main, **fields)
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_independent_tasks_end_at_open_pull_requests(self):
         self.begin()
         del self.pulls[8]["html_url"]
@@ -114,6 +132,7 @@ class BotRepoTests(unittest.TestCase):
         self.assertIn(f"- next_step: {link(7)} {link(8)}\n", (self.run_dir / "report.md").read_text())
         self.assertEqual([child.get("pr_url") for child in self.journal()["children"]], [link(7), None])
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_second_wave_waits_for_the_bot_merge(self):
         self.specs = CHAIN
         for moved in ({}, {"head": {"sha": "f" * 40}}):
@@ -133,6 +152,7 @@ class BotRepoTests(unittest.TestCase):
                 self.assertEqual(self.journal()["merges"], {"7": self.main})
                 self.assertEqual(self.resume("ship", "done", "prs_open")["prs"], [link(7), link(8)])
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_every_pull_request_of_the_wave_must_merge(self):
         self.specs = [*TWO, {"id": "c", "depends_on": ["a"]}]
         self.begin()
@@ -146,6 +166,7 @@ class BotRepoTests(unittest.TestCase):
         self.resume("ship", "refused", "missing_merge")
         self.assertEqual(self.calls, calls)
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_open_pull_request_needs_recorded_head_and_verdicts(self):
         self.begin()
         self.pulls[7]["head"] = {"sha": "f" * 40}
@@ -157,11 +178,13 @@ class BotRepoTests(unittest.TestCase):
         self.begin(REPO, "--risk", "high")
         self.resume("ship", "refused", "missing_verdict_file")
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_notify_failure_keeps_outcome(self):
         self.begin()
         with mock.patch.object(cli._GoDeps, "notify", side_effect=RuntimeError("down")):
             self.resume("ship", "done", "prs_open")
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_pull_refusal_preserves_earlier_merge_and_preferred_link(self):
         self.begin()
         canonical = "https://example.invalid/canonical/pull/7"
@@ -174,6 +197,7 @@ class BotRepoTests(unittest.TestCase):
         self.assertEqual(doc["prs"], [canonical, link(8)])
         self.assertIn("- next_step: " + " ".join(doc["prs"]), (self.run_dir / "report.md").read_text())
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_workflow_keeps_preferred_links_before_and_after_merge(self):
         self.specs = [{"id": "a", "allowed_files": ["src/a"]}]
         self.begin(entry.GO_REPOS[0])
@@ -211,6 +235,7 @@ class BotRepoTests(unittest.TestCase):
                 self.assertEqual((doc["phase"], doc["status"], doc["reason"], doc["prs"]), ("handoff", "refused", reason, []))
                 self.assertEqual((list(self.state.iterdir()), self.calls), ([], []))
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_resume_refuses_after_the_flag_is_removed(self):
         self.begin()
         calls, before = list(self.calls), self.journal()
@@ -219,6 +244,7 @@ class BotRepoTests(unittest.TestCase):
             self.resume("ship", "refused", "bot_repo_flag_missing")
         self.assertEqual((self.calls, self.journal()), (calls, before))
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_policy_recheck_at_ship_and_before_next_wave(self):
         self.specs = CHAIN
         for between_waves in (False, True):
@@ -253,6 +279,7 @@ class BotRepoTests(unittest.TestCase):
                     self.assertEqual(self.calls, [*calls, ("drive", self.main)])
                     self.resume("ship", "done", "prs_open")
 
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_only_workflow_specs_get_pinned_verify(self):
         for repo, pinned in ((REPO, []), (entry.GO_REPOS[0], [*entry.PINNED_VERIFY])):
             with self.subTest(repo=repo):

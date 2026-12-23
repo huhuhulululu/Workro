@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -20,7 +21,8 @@ from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, p
 from . import host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
-from .slot_hold import DRIVER_SLOT_ENV, NONLOCAL_DISPATCH, slot_key
+from .slot_hold import DRIVER_SLOT_ENV, NONLOCAL_DISPATCH, Attempt, slot_key
+from .types import blocked
 
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 LANE_INFLIGHT_CAP_KEY = route.LANE_INFLIGHT_CAP_KEY
@@ -57,6 +59,9 @@ _FAILURE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "unknown_placement_constraint",
     "ambiguous_placement_constraint", "invalid_placement_constraint",
 )
+_SEAT_CAP_REASONS = ("lane_inflight_cap", "plane_inflight_cap")
+# Refusals a driver polls while a cap exclusion is present.
+_CAP_WAIT_REASONS = ("no_legal_candidate", "backpressure")
 _SUBMIT_PROJECTION = ("attempt", "fence", "sample_ref", "placement", "node_type")
 
 
@@ -697,6 +702,93 @@ def _refuse_dispatch_seat(exc):
     return _refuse_dispatch(exc.code)
 
 
+def _held_ledger_dir(events: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Find the state directory of the ledger that the route command read ``events`` from under its lock.
+
+    The route command does not pass its ledger, so look where its command line and defaults point. Only a
+    ledger that holds exactly these events is accepted.
+    """
+    from . import cli
+
+    option, argv = "--state-dir", sys.argv[1:]
+    named = [value for flag, value in zip(argv, argv[1:]) if flag == option]
+    named += [arg[len(option) + 1:] for arg in argv if arg.startswith(option + "=")]
+    for raw in (*named, cli._state_dir()):
+        if not raw: continue
+        try:
+            state_dir = _ledger.resolve_state_dir(raw)
+            if host_reservations._read_ledger_events_readonly(state_dir) == list(events): return state_dir
+        except (_ledger.LedgerError, host_reservations.HostReservationError): continue
+    return None
+
+
+def _record_cap_wait(events: Sequence[Mapping[str, Any]], state_dir: Optional[str], node_id: str, attempt: int, fence: int, reason: str) -> None:
+    """Append one line when a claim starts to wait for a full seat. The caller holds the ledger lock."""
+    if state_dir is None or latest_scheduler_claim_index(events, node_id, fence) < 0: return
+    waiting = lambda ev: ev.get("type") == "supervisor_message" and ev.get("status") == "waiting" and ev.get("reason") in _SEAT_CAP_REASONS
+    last = _rfind(events, lambda ev: _bound_ids(ev, node_id, attempt, fence) and (ev.get("type") == "route" or waiting(ev)))
+    if last >= 0 and waiting(events[last]): return
+    event = _ledger.validate_event({
+        "type": "supervisor_message", "node": node_id, "attempt": attempt, "fence": fence,
+        "status": "waiting", "reason": reason, "timestamp": datetime.now(timezone.utc).timestamp(),
+    })
+    # Ledger.append would take the flock through a second file description and block on this process.
+    with open(os.path.join(state_dir, "ledger.jsonl"), "a", encoding="utf-8") as out:
+        out.write(json.dumps(event, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _live_lanes(config: Mapping[str, Any]) -> Dict[str, str]:
+    """Map the config's live lane IDs to their placements."""
+    doc = config.get("lanes") if isinstance(config, Mapping) else None
+    rows = doc.get("lanes") if isinstance(doc, Mapping) else None
+    return {
+        row["id"]: row["placement"] for row in (rows if isinstance(rows, list) else ())
+        if isinstance(row, Mapping) and row.get("status") == "live"
+        and isinstance(row.get("id"), str) and isinstance(row.get("placement"), str)
+    }
+
+
+def _full_lane_reasons(key: str, lanes: Mapping[str, str], kind: str, caps: slots.SlotCaps) -> Dict[str, str]:
+    """Map each lane whose shared seat is full to the router's exclusion for that cap."""
+    try: refused = slots.probe(key, lanes, kind=kind, caps=caps)
+    except OSError as exc: raise slots.SlotError(f"cannot read seats: {exc}", code="seats_unreadable") from exc
+    return {
+        lane: "plane_inflight_cap" if exc.cap_kind == "plane" and exc.cap_target != "local" else "lane_inflight_cap"
+        for lane, exc in refused.items()
+    }
+
+
+def _present_full_lanes(config, lanes, full, by_lane, by_plane):
+    """Return a config and counts for one router call whose cap comparisons exclude the full lanes."""
+    limits = config.get("limits")
+    lane_caps, lanes_ok = route._parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
+    plane_caps, plane_error = route._parse_plane_caps(limits)
+    if not full or not lanes_ok or plane_error: return config, by_lane, by_plane
+    lane_caps, by_lane, by_plane = dict(lane_caps), dict(by_lane), dict(by_plane)
+    # A plane count excludes every lane of the plane, so use it only if no lane there can still be dispatched.
+    open_planes = {route._plane_of(placement) for lane, placement in lanes.items() if lane not in full}
+    for lane, reason in full.items():
+        plane = route._plane_of(lanes[lane])
+        if reason == "plane_inflight_cap" and plane not in open_planes:
+            by_plane[plane] = max(by_plane.get(plane, 0), plane_caps[plane])
+        elif not any(ch.isspace() for ch in lane):  # The router reads any other lane ID as an invalid cap map.
+            by_lane[lane] = max(by_lane.get(lane, 0), lane_caps.setdefault(lane, 1))
+    return {**config, "limits": {**limits, LANE_INFLIGHT_CAP_KEY: {"value": lane_caps}}}, by_lane, by_plane
+
+
+def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed) -> Dict[str, Any]:
+    """Give the exclusion rows of full lanes their cap reason, whichever comparison excluded them."""
+    def named(row):
+        cand = row.get("cand")
+        if row.get("reason") not in (*_SEAT_CAP_REASONS, "previous_attempt_failed") or not isinstance(cand, str): return row
+        reason = next((why for lane, why in full.items() if lane not in failed and (cand == lane or cand.startswith(lane + "/"))), None)
+        return row if reason is None else {**row, "reason": reason}
+
+    return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
+
+
 def route_after_dispatch_failures(
     router: Callable[..., Dict[str, Any]],
     node: Mapping[str, Any],
@@ -715,15 +807,73 @@ def route_after_dispatch_failures(
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
     extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
-    result = router(
-        node, config, snapshot, now,
-        inflight_by_lane=count_inflight_dispatches_by_lane(events),
-        inflight_by_plane=count_inflight_dispatches_by_plane(events),
-        review_excluded_families=review_excluded_families,
-        excluded_lanes=excluded,
-        required_reviewer_families=required_reviewer_families,
-        **extra,
-    )
+    by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
+    full: Dict[str, str] = {}
+    refused_again: set[str] = set()
+
+    def ask(cfg, lane_counts, plane_counts, required):
+        return router(
+            node, cfg, snapshot, now,
+            inflight_by_lane=lane_counts,
+            inflight_by_plane=plane_counts,
+            review_excluded_families=review_excluded_families,
+            excluded_lanes=excluded | refused_again,
+            required_reviewer_families=required,
+            **extra,
+        )
+
+    try:
+        caps = slots.load_caps()
+    except slots.SlotError as exc:
+        # The router and dispatch already name invalid limits.
+        caps = None
+        if exc.code == "config_dir_invalid": return blocked("seats_unreadable", task_id=target_id)
+    state_dir = _held_ledger_dir(events)
+    if caps is None:
+        result = ask(config, by_lane, by_plane, required_reviewer_families)
+    else:
+        claim_idx = latest_scheduler_claim_index(events, target_id, fence)
+        held = (Attempt.from_event(target_id, events[claim_idx]) if claim_idx >= 0 else None) or Attempt(str(target_id), str(target_id), attempt, fence)
+        key = slot_key(state_dir or "", held.task, held.node, held.number, held.fence)
+        kind = "light" if node.get("type") == "review" else "heavy"
+        lanes = _live_lanes(config)
+
+        def ask_free(required):
+            """Ask until the router names a lane with a free seat, or none."""
+            while True:
+                answer = ask(*_present_full_lanes(config, lanes, full, by_lane, by_plane), required)
+                lane, placement = answer.get("lane_id"), answer.get("placement")
+                if not placement or not isinstance(lane, str): return answer
+                now_full = _full_lane_reasons(key, {lane: placement}, kind, caps)
+                if not now_full: return answer
+                if lane in refused_again:
+                    rows = [*(answer.get("excluded") or ()), {"cand": lane, "reason": now_full[lane]}]
+                    return blocked("no_legal_candidate", rows, answer.get("readings_at"), answer.get("task_id"))
+                lanes.setdefault(lane, placement)
+                full.update(now_full)
+                refused_again.add(lane)
+
+        try:
+            full.update(_full_lane_reasons(key, lanes, kind, caps))
+            result = ask_free(required_reviewer_families)
+            if full and not result.get("placement"):
+                refused_again.clear()
+                without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
+                if without_shared_caps.get("placement"):
+                    if result.get("reason") == "two_reviewer_families_unavailable":
+                        # Both families are legal. Seat this reviewer in a free family if possible.
+                        result = ask_free(1)
+                    lane = without_shared_caps.get("lane_id")
+                    if not result.get("placement") and isinstance(lane, str) and lane in full:
+                        rows = list(result.get("excluded") or ())
+                        # The router can omit the cap row when its last-resort retry fails.
+                        if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
+                                   and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
+                            rows.append({"cand": lane, "reason": full[lane]})
+                        result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
+        except slots.SlotError:
+            return blocked("seats_unreadable", task_id=target_id)
+        if full: result = _name_full_lanes(result, full, excluded)
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]
         result = dict(result)
@@ -735,6 +885,9 @@ def route_after_dispatch_failures(
         if (not result.get("placement") and result.get("reason") in _LANE_EXCLUSION_REASONS
                 and not any(item.get("reason") in cap for item in prior)):
             result["reason"] = "all_lanes_failed"
+    if not result.get("placement") and result.get("reason") in _CAP_WAIT_REASONS and isinstance(target_id, str):
+        cap_reason = next((row.get("reason") for row in result.get("excluded") or () if row.get("reason") in _SEAT_CAP_REASONS), None)
+        if cap_reason: _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason)
     return result
 
 

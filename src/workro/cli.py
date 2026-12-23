@@ -2023,11 +2023,42 @@ class _GoRunLock:
         if self._fd is not None: fd, self._fd = self._fd, None; os.close(fd)
 
 
-def _drive_failure_reason(stderr, rc):
+DRIVE_TIMEOUT_SECONDS = 5400
+_SLOT_CLEANUP_SUFFIX = " slot ended with the driver"
+
+
+def _is_drive_timeout_reason(reason):
+    return (reason.startswith("timed out waiting for ")
+            or " call timed out with " in reason
+            or "collect_timeout" in reason)
+
+
+def _format_timeout_limit(timeout_s):
+    value = float(timeout_s)
+    return f"{int(value)}s" if value.is_integer() else f"{value:g}s"
+
+
+def _drive_failure_reason(stderr, rc, *, timeout_s=None):
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    reason = None
     for line in reversed(lines):
-        if line.startswith("workro-run: "): return line[12:].strip() or "drive_failed"
-    return next((line for line in reversed(lines) if "Next command:" not in line), f"workro_run_exit_{rc}" if rc else "missing_pr")
+        if line.startswith("workro-run: "):
+            candidate = line[12:].strip() or "drive_failed"
+            if candidate.endswith(_SLOT_CLEANUP_SUFFIX):
+                continue
+            reason = candidate
+            break
+    if reason is None:
+        reason = next(
+            (line for line in reversed(lines)
+             if "Next command:" not in line and not line.endswith(_SLOT_CLEANUP_SUFFIX)),
+            f"workro_run_exit_{rc}" if rc else "missing_pr",
+        )
+    if timeout_s is not None and _is_drive_timeout_reason(reason):
+        limit = _format_timeout_limit(timeout_s)
+        if limit not in reason:
+            reason = f"{reason} (limit {limit})"
+    return reason
 
 
 def _workro_bin():
@@ -2301,11 +2332,17 @@ class _GoDeps:
         cmd = [sys.executable, "-B", str(info.checkout / "bin" / "workro-run"), "--repo", journal["repo"],
                "--run-id", run, "--state-dir", journal["state_dir"], "--base-sha", journal["base_sha"],
                "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir),
-               "--engine-pin", info.commit, "--no-auto-merge"]
+               "--engine-pin", info.commit, "--timeout", str(DRIVE_TIMEOUT_SECONDS), "--no-auto-merge"]
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])
         proc = subprocess.run(cmd, cwd=str(info.checkout), env=launch_env, capture_output=True, text=True, check=False)
         children = self._children_from_ledger(run, specs, journal)
-        if children is None: raise entry.PhaseRefused(_drive_failure_reason(proc.stderr, proc.returncode), self.resume_command(journal))
+        if children is None:
+            if proc.stderr:
+                sys.stderr.write(proc.stderr if proc.stderr.endswith("\n") else proc.stderr + "\n")
+            raise entry.PhaseRefused(
+                _drive_failure_reason(proc.stderr, proc.returncode, timeout_s=DRIVE_TIMEOUT_SECONDS),
+                self.resume_command(journal),
+            )
         return children
 
     def pull(self, repo, pr):

@@ -1,9 +1,10 @@
 """Process-level acceptance tests for the local dispatch slot owner."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -455,13 +458,23 @@ class SlotHoldTests(TestCase):
                 return held
             time.sleep(0.03)
 
+    def _wait_lines(self):
+        return [event for event in self.history.read_events() if event["type"] == "supervisor_message"]
+
+    def _until(self, proc, ready):
+        deadline = time.monotonic() + 10
+        while not ready():
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                self.fail("driver did not reach the expected state before the fixture deadline")
+            time.sleep(0.01)
+
     def test_driver_waits_for_capacity_before_calling_dispatch(self):
         with self._hold_only_slot() as blocker, self._start_driver() as (proc, err):
-            deadline = time.monotonic() + 10
-            while not any((self.root / stage).exists() for stage in ("take-refused", "before-dispatch")):
-                if proc.poll() is not None or time.monotonic() >= deadline:
-                    self.fail("driver did not attempt to dispatch before the fixture deadline")
-                time.sleep(0.01)
+            self._until(proc, self._wait_lines)
+            polled = self.root / f"before-route-{NODE}"
+            polled.unlink()
+            # Another poll of the same wait starts after the line was written.
+            self._until(proc, polled.is_file)
             self.assertFalse((self.root / "before-dispatch").exists())
             self.assertEqual(self._receipts(), [])
             self.assertEqual(self._snapshot(), {blocker.key})
@@ -471,6 +484,83 @@ class SlotHoldTests(TestCase):
             self._result(proc, err, "report fixture-impl failed")
         self.assertEqual(self._keys("at-launch"), {self._claim_key()})
         self.assertEqual(self._snapshot(), set())
+        (line,) = self._wait_lines()
+        claim = self._claim(NODE)
+        self.assertEqual((line["node"], line["attempt"], line["fence"]), (NODE, claim["attempt"], claim["fence"]))
+        self.assertEqual((line["status"], line["reason"]), ("waiting", "lane_inflight_cap"))
+
+    def test_driver_starts_the_writer_on_the_lane_other_runs_left_free(self):
+        self._add_alternate()
+        self._set_limits(max_inflight_dispatches_by_lane={LOCAL_A: 1, LOCAL_B: 1})
+        (self.root / "finish-worker").touch()
+        with slots.take("other-run", placement="local", lane=LOCAL_A, config_dir=self.fixture.config_dir) as other:
+            with self._start_driver() as (proc, err):
+                self._result(proc, err, "report fixture-impl failed")
+            self.assertEqual(self._keys(f"dispatch-{NODE}-{LOCAL_B}"), {other.key, self._claim_key()})
+            self.assertFalse((self.root / f"dispatch-{NODE}-{LOCAL_A}").exists())
+        self.assertEqual(self._wait_lines(), [])
+
+    def _drive_after_seat_loss(self, kind, *, batch=False, timeout=6):
+        """Drive one claimed node with the real route command. Another run takes its lane right after the first route."""
+        lane, alternate = ("local_audit", "audit_b") if kind == "review" else (LOCAL_A, LOCAL_B)
+        path = self.fixture.config_dir / "lanes.json"
+        doc = json.loads(path.read_text())
+        doc["lanes"].append(dict(next(row for row in doc["lanes"] if row["id"] == lane), id=alternate, priority=2))
+        path.write_text(json.dumps(doc))
+        self._set_limits(max_inflight_dispatches_by_lane={lane: 1, alternate: 1})
+        handover = {"item_ref": f"fixture-{kind}", "repo": self.fixture.REPO, "base_sha": self.base, "kind": kind,
+                    "acceptance": ["true"], "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z"}
+        if kind == "review":
+            binding = {"node": "fixture-writer", "attempt": 1, "fence": 1, "sample_ref": "ctx_writer", "placement": "local",
+                       "node_type": "implement", "family": "openai", "model": "gpt-5.4"}
+            self.history.append_many([
+                dict(binding, type="submit", state="submitted", status="submitted"),
+                dict(binding, type="receipt", state="completed", status="completed", exit_code=0, commit=self.base)])
+            handover["writer_node"] = {"id": "fixture-writer", "type": "implement", "risk": "small",
+                                       "actual_family": "openai", "mainline": "fixture-writer"}
+        else:
+            handover.update(owned_files=["src/app.py"], source={"plan_sha256": self.fixture.PLAN_SHA, "approval": "fixture"})
+        node, launched, other = handover["item_ref"], [], []
+        namespace = runpy.run_path(str(self.driver))["main"].__globals__
+
+        def sh(cmd, env, **kwargs):
+            if cmd[3] == "dispatch":
+                launched.append(slots.snapshot(config_dir=self.fixture.config_dir).lane)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"dispatched": True, "status": "completed"}), "")
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+            if cmd[3] == "route" and proc.returncode == 0 and not other:
+                other.append(slots.take("other-run", placement="local", lane=lane, config_dir=self.fixture.config_dir))
+                self.addCleanup(other[0].close)
+            return proc
+
+        namespace["sh"] = sh
+        status = [str(self.bin / "workro"), "--state-dir", self.fixture.state, "status"]
+        run_dir = self.root / "run"
+        run_dir.mkdir()
+        options = SimpleNamespace(est_lines=None, retry_failed=False, timeout=timeout, poll_interval=0.03, implement_placement=None)
+        drive = slot_hold.node_driver(
+            options, self.history, str(self.fixture.config_dir), self.env, status[:3], status, status, run_dir, "orca",
+            "fixture-implement", [None], {}, run_dir / "review.json", 60, SimpleNamespace(), None, batch,
+            batch_route_lock=Lock(), review_time_left=lambda: None, fmt_cmd=namespace["fmt_cmd"], fail=namespace["fail"],
+            run_json=namespace["run_json"], sh=sh, run_ok=namespace["run_ok"], collect_local=self.fail,
+            pinned_env=self.fail, publish_review=self.fail, writer_revision=lambda: (self.base, ""), clock=time.monotonic)
+        try:
+            with redirect_stderr(io.StringIO()):
+                placement = drive(node, handover, lambda attempt, placement: "Fixture task.\n")
+        except SystemExit:
+            placement = None
+        events = self.history.read_events()
+        self.assertEqual(sum(ev["type"] == "claim" and ev["node"] == node for ev in events), 1)
+        return placement, launched, [ev["lane"] for ev in events if ev["type"] == "route" and ev["node"] == node]
+
+    def test_review_is_routed_again_when_its_seat_is_taken_before_submit(self):
+        placement, launched, routes = self._drive_after_seat_loss("review")
+        self.assertEqual((placement, routes), ("local", ["local_audit", "audit_b"]))
+        self.assertEqual(launched, [{"local_audit": 1, "audit_b": 1}])
+
+    def test_single_writer_keeps_its_route_when_its_seat_is_taken_before_submit(self):
+        placement, launched, routes = self._drive_after_seat_loss("implement", timeout=2)
+        self.assertEqual((placement, launched, routes), (None, [], [LOCAL_A]))
 
     def test_h5_hand_dispatch_holds_its_own_slot(self):
         self._prepare_claim()

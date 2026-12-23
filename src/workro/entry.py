@@ -197,7 +197,7 @@ def _drive(run_dir: Path, journal: dict, *, deps) -> dict:
         for child in children
     ]
     prior = [child for child in journal["children"] if child.get("spec") not in set(wave_specs)]
-    return dict(phase="drive", status="waiting", reason="awaiting_ship", next_command=deps.manual_command("resume", journal),
+    return dict(phase="drive", status="done", reason="", next_command="",
                 updates=dict(children=[*prior, *stamped], phase="ship", **engine_updates))
 
 
@@ -303,6 +303,9 @@ def _run(run_dir, journal, deps):
                 advance = True
         elif advance:
             journal["phase"] = PHASE_ORDER[PHASE_ORDER.index(name) + 1]
+            if name == "drive":
+                # Ship uses a done journal to replay the final receipt on resume.
+                journal["status"] = "running"
         try:
             if name == "ship" and result["status"] == "done" and not advance:
                 # The journal commits completion. Ignore any receipt until that write succeeds.
