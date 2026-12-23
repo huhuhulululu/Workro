@@ -166,6 +166,25 @@ def scan(root, paths, allowed, words, *, read_blob=None):
     return int(found)
 
 
+def _load_word_patterns(text):
+    patterns = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("re:"):
+            try:
+                pattern = re.compile(line[3:])
+            except re.error:
+                raise ValueError("invalid denylist expression") from None
+            if pattern.search("") is not None:
+                raise ValueError("denylist expression matches empty text")
+            patterns.append(("denylist", pattern))
+        else:
+            patterns.append(("denylist", re.compile(re.escape(line), re.I)))
+    return patterns
+
+
 def _index_blobs(root):
     entries = subprocess.check_output(
         ["git", "ls-files", "--stage", "-z"], cwd=root, stderr=subprocess.DEVNULL,
@@ -209,8 +228,7 @@ def main(argv=None):
             word_path = Path(words_file)
             if not word_path.is_file():
                 raise ValueError("denylist must be a readable regular file")
-            words = [("denylist", re.compile(re.escape(word), re.I))
-                     for word in word_path.read_text(encoding="utf-8").splitlines() if word.strip()]
+            words = _load_word_patterns(word_path.read_text(encoding="utf-8"))
         with subprocess.Popen(
             ["git", "--no-replace-objects", "cat-file", "--batch"], cwd=root,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
