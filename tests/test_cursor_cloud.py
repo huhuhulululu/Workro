@@ -2096,16 +2096,21 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 before_ledger = self.ledger_bytes()
                 calls_before = len(_parse_call_log(self.fake_log))
                 observed_git_cwds: List[str] = []
+                failed_reads: List[str] = []
                 orig_invoke = accept._invoke_runner
 
                 def spy_or_fail_invoke(fn, argv, *, cwd=None, env=None, timeout=None):
                     if argv and argv[0] == "git":
                         observed_git_cwds.append(os.path.realpath(cwd or ""))
                         if fail_git_subcmd is not None and fail_git_subcmd in argv:
+                            failed_reads.append(fail_git_subcmd)
                             return exec_local.CommandResult(128, "", f"simulated {fail_git_subcmd} failure"), None
                     return orig_invoke(fn, argv, cwd=cwd, env=env, timeout=timeout)
 
-                with patch("workro.accept._invoke_runner", side_effect=spy_or_fail_invoke):
+                # A read that got no answer is tried three times; the pauses are set to zero here.
+                with patch("workro.accept._invoke_runner", side_effect=spy_or_fail_invoke), patch.object(
+                    cursor_cloud, "_PRE_SUBMIT_READ_PAUSES_S", (0.0, 0.0)
+                ):
                     dcode, drows, _ = self.invoke(
                         "dispatch", "impl-1",
                         "--spec-file", str(self.spec_file),
@@ -2117,6 +2122,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     (drows[0]["dispatched"], drows[0]["status"], drows[0]["retryable"], drows[0]["slot_kept"], drows[0]["reason"]),
                     (False, "rejected", False, False, "rework_base_moved"),
                 )
+                self.assertEqual(failed_reads, [fail_git_subcmd] * 3 if fail_git_subcmd is not None else [])
                 self.assertEqual(len(_parse_call_log(self.fake_log)), calls_before)
                 self.assertEqual(self.ledger_bytes(), before_ledger)
                 for real_cwd in observed_git_cwds:
