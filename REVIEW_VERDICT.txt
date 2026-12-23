@@ -1,0 +1,14 @@
+VERDICT: APPROVE
+NONCE: 4124e392253e7a0abc5d70ea
+SHA: 835b49f38e5fb54b065054aaf05d3551ce82668a
+Security review of a3a6e652..835b49f3. No blocking findings.
+- Admission fails closed: a non-workflow repo needs a valid policy digest, no_self_merge exactly true and level local_only. Checked at start, resume, ship entry and before each next wave.
+- Bot-repo ship path never reaches request_signature, ship or deploy; the drive still passes --no-auto-merge.
+- Open PRs need the recorded head and the accepted review count for their risk. The next wave needs merge commits contained in the freshly fetched main.
+- Without pinned verify commands, bot repos fall back to accept-policy verify_commands; workro-run refuses when neither exists.
+- PR links reach the report through notify's control-character check, and the final output as JSON.
+Non-blocking:
+- [low] src/workro/entry_bot_repo.py:75 accepts a merged PR without comparing its head to the reviewed head, so commits pushed after review and merged by the bot enter the next wave's base unreported. Tests show this is intended; recording the mismatch would help audits.
+- [low] src/workro/cli.py:2370 calls pr_links outside the error handler, so a malformed child in the local journal raises a traceback instead of a JSON result.
+Checks: 71 tests in test_s1b_bot_repo, test_s1b_entry, test_s1b_go, test_s2_entry_ship and test_boundary pass; policy, notify, handoff, ship, s9, split-worker and engine-checkout suites pass; leak_scan passes.
+Gap: test_s2_signatures has 1 failure of 11 (rsync is not installed here); the same test fails on the base. The full suite and live GitHub/Orca paths were not run.
