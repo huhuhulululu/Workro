@@ -17,14 +17,13 @@ Acceptance: 从该列表点击链接可打开运行指南，Verify 命令通过�
 
 ## 启动并看进度
 
+一次运行常超过一小时。在 Orca 会话内，或任何对命令有时限的 agent shell 里，应在后台启动并把输出写入文件；命令被杀死后运行会停住，只能续跑恢复：
+
 ```sh
-workro go "$(cat order.md)" --repo owner/name --risk normal
+nohup workro go "$(cat order.md)" --repo owner/name --risk normal > go.out 2> go.err < /dev/null &
 ```
 
-`--risk` 默认为 `normal`。单任务直通支持 `normal` 和 `high`，须与 `Tier:` 一致。CLI 也接受 `small`，此时走模型拆分。
-要让运行在关闭终端后继续，从 Orca 会话外的 shell 启动。看到 `waiting` 和 `handed_off:` 后即可退出，新会话接手续跑。在 Orca 会话内启动则由当前会话执行。
-
-启动命令尚未返回时，可在另一终端查看状态目录（默认 `~/.config/workro/state`）下 `entry` 中的新文件夹。文件夹名就是运行 ID，可用其中的 `goal.md` 核对订单。命令返回时末行 JSON 的 `run` 也给出这个 ID。
+发起人与运行在同一 Orca 会话时不会收到消息，应等待上述进程结束再读 `go.out`（及 `go.err`）。Orca 外可前台运行同条 `workro go`（去掉 `nohup`、重定向与 `&`）。stdout 末行是 JSON，前有报告时程序只解析末行；其中 `run` 即运行 ID。命令未返回时可在另一终端看状态目录（默认 `~/.config/workro/state`）下 `entry` 新文件夹，用 `goal.md` 核对订单：
 
 ```sh
 state=${WORKRO_STATE_DIR:-"$HOME/.config/workro/state"}
@@ -33,11 +32,13 @@ run=替换为上面查到的运行ID
 cat "$state/entry/$run/journal.json"
 ```
 
-`phase` 依次为 `handoff`（交接）、`split`（拆单）、`drive`（执行并开 PR）、`ship`（交付）。`status` 显示当前状态，`reason` 说明原因，`next_command` 在需要时给出下一条命令。最后一阶段的 `done` 表示完成。
+`journal.json` 里 `phase` 依次为 `handoff`、`split`、`drive`、`ship`，`status`/`reason`/`next_command` 说明进展，末阶段 `done` 即完成。
+
+订单 PR 的 head 上须有 commit status：`normal` 要 `88/review` 为 `success`，`high` 还要 `88/blind` 为 `success`（以运行记录中的 PR head 为准）。在**另一** Orca 会话发起、而运行在其后会话执行的，结束（含 `refused`、`waiting`、`done`）时会收到一条唤醒消息；不在 Orca 里发起的没有消息，请看输出或 `journal.json`。
 
 ## 停下后怎么做
 
-下表的“续跑”指在同一状态目录下执行 `workro go --resume "$run"`，只传运行 ID。若启动被拒且 `run` 为空，修复原因后重跑上面的完整启动命令，保留原 `--repo` 和 `--risk`。
+下表的“续跑”指在同一状态目录下执行 `workro go --resume "$run"`，只传运行 ID。若启动被拒且 `run` 为空，修复原因后重跑完整启动命令，保留原 `--repo` 和 `--risk`。
 
 | reason | 下一步 |
 | --- | --- |
@@ -57,4 +58,4 @@ cat "$state/entry/$run/journal.json"
 | `deploy_unconfirmed` | 请部署方对照各目标的实际提交查明上次部署的结果。空回执会在续跑时再次触发此原因，由部署方根据核实的结果恢复。 |
 | `deploy_refused`、`main_moved`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
 
-在自动交付的工作流仓库中，发起人只需跟进 PR。审阅控制器以可信签名者身份，在运行记录的 PR head 提交上签发 commit status。`--risk high` 要求 `88/review` 和 `88/blind` 均为 `success`。运行等待两项通过，再自动合并并按配置部署。获准以 `local_only`、`no_self_merge` 运行的产品仓在 `done` / `prs_open` 时交回开放的 PR，由产品 bot 做真机验收和合并。
+工作流仓库中发起人只需跟进 PR；high 风险等待两项签名通过后自动合并部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open` 时交回开放 PR，由产品 bot 验收合并。
