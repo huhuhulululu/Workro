@@ -520,19 +520,24 @@ def _orca_review_branch(node_id: str, attempt: int) -> str:
 
 
 _AGY_REVIEW_TASK_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_AGY_REVIEW_LONG_NODE_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
 def _agy_review_task(node_id: str, attempt: int) -> Optional[str]:
     """agy-dispatch.sh only pushes refs/heads/workro/<task> and rejects other task tokens."""
     # High-risk review roles like blind_primary need hyphens to form a task token.
     hyphenated = node_id.replace("_", "-")
-    if _AGY_REVIEW_TASK_RE.fullmatch(f"rev-{hyphenated}") is None:
-        return None
-    task = f"rev-{node_id}"
-    if hyphenated != node_id:
-        # The "revu-" namespace plus a node-id digest keeps underscored ids from colliding with their
-        # hyphenated spelling or with each other; the fixed-width stem always fits 48 characters.
-        task = f"revu-{hyphenated[:32]}-{hashlib.sha256(node_id.encode()).hexdigest()[:10]}"
+    task, stem = f"rev-{node_id}", hyphenated[:32]
+    fits = _AGY_REVIEW_TASK_RE.fullmatch(f"rev-{hyphenated}") is not None
+    if not fits:
+        if _AGY_REVIEW_LONG_NODE_RE.fullmatch(hyphenated) is None:
+            return None
+        # Only ids too long for "rev-" drop the hyphen: names of ids that fit must stay as published.
+        stem = stem.rstrip("-")
+    if not fits or hyphenated != node_id:
+        # The "revu-" namespace plus a node-id digest keeps underscored or long ids from colliding with
+        # their hyphenated spelling or with each other; the bounded stem always fits 48 characters.
+        task = f"revu-{stem}-{hashlib.sha256(node_id.encode()).hexdigest()[:10]}"
     if attempt == 1:
         return task
     # A fixed-width name fits even when the first attempt used the full task length.
