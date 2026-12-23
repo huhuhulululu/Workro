@@ -9,6 +9,8 @@ MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：",
 MAX_TASK_LEN = 48
 CLAUDE_ATTEMPT_TRAILER_KEY, CLAUDE_CLOUD_CLEANUP_SIGNAL, _SIGTERM_GRACE_S = "Workro-Attempt-UUID", "SIGTERM", 1.5
 _CLAUDE_PRE_SUBMIT_CODES = frozenset({16})
+# Pauses between the at most three tries of one git read before the submit.
+_PRE_SUBMIT_READ_PAUSES_S, _LS_NO_ANSWER, _FETCH_NO_ANSWER = (2.0, 5.0), "cursor_precheck_ls_remote_failed", "cursor_fetch_failed"
 # Exit code for a Claude CLI that was launched but gave no unique session id: the submit may have happened.
 CLAUDE_AMBIGUOUS_SUBMIT_CODE = 17
 # reconcile_claude_cloud status for an ambiguous attempt whose lease holds the slot until its UUID branch is collected.
@@ -509,6 +511,80 @@ def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional
                 signal.signal(signal.SIGTERM, prev_handler)
     except Exception as exc:
         return None, "", "", ("invalid_utf8" if isinstance(exc, UnicodeDecodeError) else "timeout" if isinstance(exc, subprocess.TimeoutExpired) else ("entry_exec_failed" if exec_local._is_pre_exec_os_error(exc) else "exec_error") if isinstance(exc, OSError) else "runner_error")
+def _read_once(read, no_answer: str, timeout: float): return read(timeout)
+
+
+def _reread_before(deadline: float, mono: Callable[[], float], slp: Callable[[float], None]):
+    """Repeat one pre-submit read on no_answer; deadline bounds pauses and repeats only."""
+    def reread(read, no_answer: str, timeout: float):
+        result = read(timeout)
+        for pause in _PRE_SUBMIT_READ_PAUSES_S:
+            if result[-1] != no_answer or mono() + pause >= deadline:
+                break
+            slp(pause)
+            if (left := deadline - mono()) <= 0:
+                break
+            result = read(min(timeout, left))
+        return result
+
+    return reread
+
+
+@contextlib.contextmanager
+def _fetch_scratch_bare(
+    git_cmd: str, url: str, fetch_args: Sequence[str], parent: str, prefix: str,
+    repo_roots: Sequence[str], fn, timeout: float, *, push_credential=None, reread=_read_once,
+):
+    """Initialize a fresh scratch bare repo for each fetch try; clean up failed tries immediately."""
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if _in_repo(parent, repo_roots):
+        yield None, None, None, None, "tmpdir_inside_repo"
+        return
+    ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+    init_failed = object()
+
+    def attempt(t: float):
+        tmp = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+        try:
+            scratch = os.path.realpath(tmp.name)
+            home, bare = os.path.join(scratch, "home"), os.path.join(scratch, "repo.git")
+            os.mkdir(home, 0o700)
+            os.mkdir(bare, 0o700)
+            if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()):
+                tmp.cleanup()
+                return None, "tmpdir_inside_repo"
+            cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
+            if cred_err:
+                tmp.cleanup()
+                return None, cred_err
+            init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "--bare", "-q", bare]
+            if not ok(accept._invoke_runner(fn, init_argv, cwd=home, env=_git_env(home, scratch), timeout=t)):
+                tmp.cleanup()
+                return None, init_failed
+            fetch_argv = [
+                git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true",
+                *cred_args, "fetch", *fetch_args,
+            ]
+            res, err = accept._invoke_runner(fn, fetch_argv, cwd=home, env=fetch_env, timeout=t)
+            if err or res is None or res.returncode != 0:
+                tmp.cleanup()
+                return None, _FETCH_NO_ANSWER
+            return (tmp, bare, home, scratch), None
+        except BaseException:
+            tmp.cleanup()
+            raise
+
+    got, err = reread(attempt, _FETCH_NO_ANSWER, timeout)
+    if err or got is None:
+        yield None, None, None, None, ("cursor_fetch_failed" if (err is init_failed or err is None) else err)
+        return
+    tmp, bare, home, scratch = got
+    try:
+        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+        yield bare, home, scratch, run, None
+    finally:
+        tmp.cleanup()
+
 def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: float, repo_roots: Sequence[str] = (), *, strict: bool = False, push_credential=None) -> Tuple[Optional[str], Optional[str]]:
     if _unsafe_tmpdir(repo_roots): return None, "tmpdir_inside_repo"
     fn, full_ref = _wrap_git_runner(git_runner), f"refs/heads/{branch}"
@@ -523,20 +599,13 @@ def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: fl
     sha = _valid_sha(parts[0]) if (len(raw_lines) == 1 and len(parts := raw_lines[0].split("\t")) == 2 and parts[1] == full_ref) else None
     return (sha, None) if sha is not None else (None, "cursor_precheck_invalid_ref" if strict else None)
 @contextlib.contextmanager
-def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = ()):
+def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = (), reread=_read_once):
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, "cursor_scratch")
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    if _in_repo(parent, repo_roots): yield None, None, None, None, "tmpdir_inside_repo"; return
-    with tempfile.TemporaryDirectory(prefix="bare-", dir=parent) as tmp:
-        scratch = os.path.realpath(tmp); home, bare = os.path.join(scratch, "home"), os.path.join(scratch, "repo.git")
-        os.mkdir(home, 0o700); os.mkdir(bare, 0o700)
-        if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()): yield None, None, None, None, "tmpdir_inside_repo"; return
-        cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
-        if cred_err: yield None, None, None, None, cred_err; return
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+    fetch_args = ("--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched")
+    with _fetch_scratch_bare(git_cmd, url, fetch_args, parent, "bare-", repo_roots, fn, timeout, push_credential=push_credential, reread=reread) as (bare, home, scratch, run, ferr):
+        if ferr or not bare or not run:
+            yield None, None, None, None, (ferr or "cursor_fetch_failed"); return
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        if not ok(run("init", "--bare", "-q", bare)) or not ok(accept._invoke_runner(fn, [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched"], cwd=home, env=fetch_env, timeout=timeout)):
-            yield None, None, None, None, "cursor_fetch_failed"; return
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}")):
             yield None, None, None, None, "cursor_head_not_descendant"; return
         if _valid_sha(rev[0].stdout.strip()) != commit_sha:
@@ -1013,14 +1082,14 @@ def _resolve_rework_base_spec(dispatch: exec_local.DispatchRecord, events: Seque
     if rework_br == expected_br or rework_br in accept.PROTECTED_DEFAULT_BRANCHES or not remote_dispatch.is_valid_task_branch(rework_br) or not remote_dispatch._valid_tok(rework_br) or exec_local._contains_sensitive_ledger_value(rework_br) or "\x00" in rework_br or exec_local._contains_secret_shape(rework_br):
         return True, None, None, "rework_base_moved"
     return True, rework_br, receipt_sha, None
-def _verify_rework_base(git_cmd: str, url: str, branch: str, receipt_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, expected_rules_digest: Optional[str] = None, push_credential=None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    tip_sha, tip_err = _poll_ls_remote(git_cmd, url, branch, git_runner, timeout, repo_roots, strict=True, push_credential=push_credential)
+def _verify_rework_base(git_cmd: str, url: str, branch: str, receipt_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, expected_rules_digest: Optional[str] = None, push_credential=None, reread=_read_once) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    tip_sha, tip_err = reread(lambda t: _poll_ls_remote(git_cmd, url, branch, git_runner, t, repo_roots, strict=True, push_credential=push_credential), _LS_NO_ANSWER, timeout)
     if tip_err in _CRED_REFUSE_ERRORS: return None, None, tip_err
     if tip_err or not tip_sha: return None, None, "rework_base_moved"
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     blob_filter = f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}"
     fetch_args = ("--depth=1", blob_filter) if tip_sha == receipt_sha else (blob_filter,)
-    with _fetched_bare(git_cmd, url, branch, tip_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=fetch_args) as (bare, home, scratch, run, ferr):
+    with _fetched_bare(git_cmd, url, branch, tip_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=fetch_args, reread=reread) as (bare, home, scratch, run, ferr):
         if ferr in _CRED_REFUSE_ERRORS: return None, None, ferr
         if ferr: return None, None, "rework_base_moved"
         if tip_sha != receipt_sha:
@@ -1438,7 +1507,7 @@ def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.L
         eff_pl, submit_ts = (placement or (sub_ev.get("placement") if sub_ev else None) or PLACEMENT), (sub_ev.get("timestamp") if sub_ev else None)
         status_aid = _cursor_status_agent_id(events, execution, br) if eff_pl == PLACEMENT else None
     return (sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br, status_aid), None
-def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None, scratch_dir_name: str = "cursor_scratch") -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None, scratch_dir_name: str = "cursor_scratch", reread=_read_once) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if not state_dir or not url: return None, None, rule_bundle.RULES_UNREADABLE_REASON
     start_sha = _valid_sha(base_ref) if isinstance(base_ref, str) else None
     fetch_ref: Optional[str] = start_sha
@@ -1447,24 +1516,17 @@ def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str],
             start_sha = _valid_sha(base_sha)
             fetch_ref = start_sha
         else:
-            resolved_sha, ls_err = _poll_ls_remote(git_cmd, url, base_ref, git_runner, timeout, repo_roots, strict=True, push_credential=push_credential)
+            resolved_sha, ls_err = reread(lambda t: _poll_ls_remote(git_cmd, url, base_ref, git_runner, t, repo_roots, strict=True, push_credential=push_credential), _LS_NO_ANSWER, timeout)
             if ls_err in _CRED_REFUSE_ERRORS: return None, None, ls_err
             if ls_err or not resolved_sha: return None, None, rule_bundle.RULES_UNREADABLE_REASON
             start_sha, fetch_ref = resolved_sha, f"refs/heads/{base_ref}"
     if not start_sha or not fetch_ref: return None, None, rule_bundle.RULES_UNREADABLE_REASON
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, scratch_dir_name)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    if _in_repo(parent, repo_roots): return None, None, "tmpdir_inside_repo"
-    with tempfile.TemporaryDirectory(prefix="rules-", dir=parent) as tmp:
-        scratch = os.path.realpath(tmp); home, bare = os.path.join(scratch, "home"), os.path.join(scratch, "repo.git")
-        os.mkdir(home, 0o700); os.mkdir(bare, 0o700)
-        if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()): return None, None, "tmpdir_inside_repo"
-        cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
-        if cred_err: return None, None, (cred_err if cred_err in _CRED_REFUSE_ERRORS else rule_bundle.RULES_UNREADABLE_REASON)
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+    fetch_args = ("--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref)
+    with _fetch_scratch_bare(git_cmd, url, fetch_args, parent, "rules-", repo_roots, fn, timeout, push_credential=push_credential, reread=reread) as (bare, home, scratch, run, ferr):
+        if ferr or not bare or not home or not scratch or not run:
+            return None, None, (ferr if ferr in _CRED_REFUSE_ERRORS else rule_bundle.RULES_UNREADABLE_REASON)
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        if not ok(run("init", "--bare", "-q", bare)) or not ok(accept._invoke_runner(fn, [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref], cwd=home, env=fetch_env, timeout=timeout)):
-            return None, None, rule_bundle.RULES_UNREADABLE_REASON
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "FETCH_HEAD^{commit}")) or _valid_sha(rev[0].stdout.strip()) != start_sha:
             return None, None, rule_bundle.RULES_MISMATCH_REASON
         digest, rerr = rule_bundle.verify_git_commit_rules(
@@ -1491,7 +1553,7 @@ def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.Execut
                 remote_dispatch._event(execution, eff_pl, rec_ts, "release", status="attempt_failed", reason=release_reason),
             ])
     return None
-def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None, cursor_config: Optional[_CursorDispatchConfig] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
+def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None, cursor_config: Optional[_CursorDispatchConfig] = None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
     eff_t, out_info = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), {}
     claude = placement == "claude_cloud"
     claude_writer = claude and review_spec is None
@@ -1564,6 +1626,8 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                 return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=False, slot_kept=False, submit_point=submit_point, reason=plane_err, receipt=_before_submit_receipt(dispatch, submit_point, plane_err)), out_info
         start_sha: Optional[str] = None
         verified_digest: Optional[str] = None
+        mono, read_t = (time.monotonic if monotonic_fn is None else monotonic_fn), min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t))
+        reread = _reread_before(mono() + float(eff_t), mono, time.sleep if sleep_fn is None else sleep_fn)
         if review_spec is not None:
             try:
                 nonce = generate_review_nonce() if review_spec["nonce_fn"] is None else review_spec["nonce_fn"]()
@@ -1580,20 +1644,20 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
             if is_rw:
                 if rw_err or not rw_br or not rw_sha or state_dir is None:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rw_err or "rework_base_moved")), out_info
-                start_sha, verified_digest, verr = _verify_rework_base(lcfg.git_cmd, url, rw_br, rw_sha, state_dir, repo_roots, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t)), expected_rules_digest=dispatch.rules_digest, push_credential=lcfg.push_credential)
+                start_sha, verified_digest, verr = _verify_rework_base(lcfg.git_cmd, url, rw_br, rw_sha, state_dir, repo_roots, git_runner, read_t, expected_rules_digest=dispatch.rules_digest, push_credential=lcfg.push_credential, reread=reread)
                 if verr or not start_sha or not verified_digest:
                     return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(verr or rule_bundle.RULES_UNREADABLE_REASON)), out_info
                 eff_b = rw_br
         if verified_digest is None:
-            start_sha, verified_digest, rules_err = _verify_remote_rules_digest(lcfg.git_cmd, url, eff_b, dispatch.base_sha, state_dir, repo_roots, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t)), expected_digest=dispatch.rules_digest, push_credential=lcfg.push_credential)
+            start_sha, verified_digest, rules_err = _verify_remote_rules_digest(lcfg.git_cmd, url, eff_b, dispatch.base_sha, state_dir, repo_roots, git_runner, read_t, expected_digest=dispatch.rules_digest, push_credential=lcfg.push_credential, reread=reread)
             if rules_err or not start_sha or not verified_digest:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(rules_err or rule_bundle.RULES_UNREADABLE_REASON)), out_info
         dispatch = dataclasses.replace(dispatch, rules_digest=verified_digest)
-        pre_sha, pre_err = _poll_ls_remote(lcfg.git_cmd, url, expected_br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t)), repo_roots, strict=True, push_credential=lcfg.push_credential)
+        pre_sha, pre_err = reread(lambda t: _poll_ls_remote(lcfg.git_cmd, url, expected_br, git_runner, t, repo_roots, strict=True, push_credential=lcfg.push_credential), _LS_NO_ANSWER, read_t)
         if pre_err or (review_spec is not None and pre_sha is not None):
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(pre_err or "cursor_review_branch_exists")), out_info
         if isinstance(eff_b, str) and eff_b and not _valid_sha(eff_b):
-            live_sha, live_err = _poll_ls_remote(lcfg.git_cmd, url, eff_b, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, float(eff_t)), repo_roots, strict=True, push_credential=lcfg.push_credential)
+            live_sha, live_err = reread(lambda t: _poll_ls_remote(lcfg.git_cmd, url, eff_b, git_runner, t, repo_roots, strict=True, push_credential=lcfg.push_credential), _LS_NO_ANSWER, read_t)
             if live_err in _CRED_REFUSE_ERRORS:
                 return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=live_err), out_info
             if live_err or live_sha != start_sha:
@@ -1695,10 +1759,10 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         sub = dataclasses.replace(dispatch, branch=br, **({"tip_sha": review_spec["receipt_sha"]} if (claude and review_spec is not None) else {}))
         ledger.append_many([claim_ev, remote_dispatch._event(sub, placement, ts, "submit", state="submitted", status="submitted", sample_ref=aid, branch=br, exit_code=0, reason=(f"pre_head:{pre_sha}" if pre_sha else "pre_head:absent"), local_load_before=before_load, **{k: v for k, v in closed_extra.items() if k != "branch"})]); _unlink_quiet(claim_file)
         return exec_local._result_from_dispatch(sub, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=aid, submit_point=submit_point, exit_code=0), out_info
-def execute_cursor_cloud(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, _cursor_config: Optional[_CursorDispatchConfig] = None) -> exec_local.ExecutionResult:
+def execute_cursor_cloud(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, _cursor_config: Optional[_CursorDispatchConfig] = None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke operator-configured cursor_cloud dispatch script and record in ledger."""
     eff_p = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
-    return _dispatch_cursor_core(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, eff_p=eff_p, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, cursor_config=_cursor_config)[0]
+    return _dispatch_cursor_core(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, eff_p=eff_p, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, cursor_config=_cursor_config, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)[0]
 def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, poll_s: Optional[float] = None, placement: Optional[str] = None, config_dir=None, git_runner=None, now=None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None, owned_files: Optional[Sequence[str]] = None) -> remote_dispatch.CollectResult:
     """Poll git ls-remote until branch head is stable, verify ancestry and owned_files in a scratch bare clone, and record receipt.
 
@@ -2039,9 +2103,9 @@ class CloudReviewCollectResult:
     commit: Optional[str] = None; exit_code: Optional[int] = None; findings: Optional[Tuple[str, ...]] = None; ledger_recorded: bool = False
     report_path: Optional[str] = None
 
-def execute_cursor_cloud_review(dispatch: exec_local.DispatchRecord, *, receipt_sha: str, branch_to_review: str, placement: str = PLACEMENT, verdict_file: str = DEFAULT_REVIEW_VERDICT_FILE, ledger: _ledger.Ledger, handover=None, node=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, wait_timeout_s=None, pre_submit_check=None, nonce_fn: Optional[Callable[[], str]] = None) -> CloudReviewDispatchResult:
+def execute_cursor_cloud_review(dispatch: exec_local.DispatchRecord, *, receipt_sha: str, branch_to_review: str, placement: str = PLACEMENT, verdict_file: str = DEFAULT_REVIEW_VERDICT_FILE, ledger: _ledger.Ledger, handover=None, node=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, wait_timeout_s=None, pre_submit_check=None, nonce_fn: Optional[Callable[[], str]] = None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None) -> CloudReviewDispatchResult:
     """Dispatch a cloud review via shared cursor_cloud launch plumbing with a >=96-bit nonce and closed ledger record."""
-    ex, info = _dispatch_cursor_core(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, eff_p=f"review:{dispatch.node_id}", config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, review_spec={"receipt_sha": receipt_sha, "branch_to_review": branch_to_review, "verdict_file": verdict_file, "wait_timeout_s": wait_timeout_s, "nonce_fn": nonce_fn})
+    ex, info = _dispatch_cursor_core(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, eff_p=f"review:{dispatch.node_id}", config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, review_spec={"receipt_sha": receipt_sha, "branch_to_review": branch_to_review, "verdict_file": verdict_file, "wait_timeout_s": wait_timeout_s, "nonce_fn": nonce_fn}, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
     return CloudReviewDispatchResult(ex.status, ex.submitted, ex.retryable, ex.slot_kept, ex.node_id, ex.task_id, ex.attempt_id, info.get("review_branch"), info.get("nonce"), _valid_canonical_sha(receipt_sha), ex.dispatch_id, verdict_file, info.get("expires_at"), ex.reason, ex.exit_code, ex)
 
 def _read_git_blob_bytes(git_cmd: str, bare: str, obj_spec: str, home: str, scratch: str, git_runner, timeout: float) -> Tuple[Optional[bytes], Optional[str]]:
