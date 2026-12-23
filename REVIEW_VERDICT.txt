@@ -1,0 +1,16 @@
+VERDICT: REJECT
+NONCE: a1cc4fe605b12edf5665cb59
+SHA: f53a2a4fdee79373e818532054b0b7d8461c7cc6
+BLOCK src/workro/plan_check.py:916 - `if a.no_auto_merge:` breaks an existing test.
+Invariant: a batch whose tasks succeed returns True; adding the option to the resume command must not fail callers that do not set it.
+Cause: the namespace built by RunTaskSpecsLockTests._args in tests/test_plan_check.py has no no_auto_merge attribute. The AttributeError is raised before run_task and caught by worker, so every task is reported failed and never runs.
+Reproducer: PYTHONPATH=src python3 -B -m unittest tests.test_plan_check
+  Reviewed SHA: 59 run, 1 failure, test_locks_batch_and_existing_tasks_only_and_translates_refusal (AssertionError: False is not true; stderr: 'Namespace' object has no attribute 'no_auto_merge').
+  BASE 71e8308e: 59 run, OK.
+Fix within the allowed files: `if getattr(a, "no_auto_merge", False):`.
+Scope of impact: bin/workro-run always defines the option, so the real CLI path is not affected; the regression is in the existing test suite.
+
+NOTE task text and original goal are identical; no departure found.
+NOTE the requested behavior is otherwise correct: the option appears once when given and not at all otherwise; the dependency-batch command is unchanged. The new independent-batch test fails with the BASE plan_check.py and passes with the change.
+NOTE size: 136 added lines against "about 30 lines including tests"; not a reason for rejection.
+Checks run: tests.test_s9_batch_task_risk (6 OK), tests.test_workro_run (105 OK), tests.test_plan_check (1 failure). The full suite was not run.
