@@ -1,0 +1,22 @@
+VERDICT: REJECT
+NONCE: 86e20500f9f57809998cd96c
+SHA: b2836cbb9392f3f60102316e5212b548de248591
+Summary: no defect found in src/workro/entry.py. The reject is for required acceptance tests that are missing or pass without the behaviour ("Acceptance (each is a test)"). The task text and the original goal are the same.
+BLOCK 1: tests/test_entry_tells_origin.py:186 (acceptance B).
+Invariant: "Two waves, the second one refused in its drive phase: exactly one message, the refusal."
+The test first pauses wave 2 (waiting), then calls self.sent.clear(), then refuses on a second resume. The messages of the pass that merges wave 1 are discarded without a check.
+Reproducer: change "if told and not advance:" back to "if told:" in _run (the old bug). test_two_waves_drive_refusal_tells_once still passes.
+Fix: refuse wave 2 in the same resume that merges wave 1, and assert one message without clearing.
+BLOCK 2: tests/test_entry_tells_origin.py:200 (acceptance C).
+Invariant: "a resume from another session sends once, with the facts named above".
+The test only counts messages and reads the outcome. It never checks phase, state, reason, repository, pull request, head, merge commit or hosts of the retry.
+Reproducer: let _retry_failed_notify send only phase, state, reason and repo. All 16 tests of the module still pass.
+Fix: compare the retried message or report.md with the first one, with at least one recorded host.
+BLOCK 3: tests/test_entry_tells_origin.py:164 (acceptance A).
+Invariant: "After the first wave report.md names wave_merged at the moment the second wave starts."
+The test only checks that write_report was called with wave_merged at some time. It does not read report.md when the second drive starts, so a late write or a write to another folder is not found.
+Fix: read report.md inside the drive stub when wave is 2.
+NOTE 1: tests/test_entry_tells_origin.py:241 (acceptance E) starts from outcome sent, where nobody would be sent a message. It should start from outcome failed, the only state that reaches the retry.
+NOTE 2: the commit message has Co-authored-by and Cursor-Task lines, but the order allows only the Workro-Attempt-UUID trailer. Remove them if this text is kept at merge.
+Checked with own probes, all as ordered: retry report identical to the first including two hosts; one attempt per resume; journal and receipt bytes unchanged; starter resume after failed sends nothing and JSON stays last; report.md names wave_merged when wave 2 starts; wave 2 drive refusal gives one message; a failed wave report write changes nothing.
+Tests: test_entry_tells_origin 16 OK; test_s1b_entry with test_s2_entry_ship 56 OK; test_s358_notify with test_s1b_go 44 OK, run in four parallel parts because one process exceeded 200 seconds on this machine.
