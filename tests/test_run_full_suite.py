@@ -172,7 +172,7 @@ if argv == ["-c", "import xdist"]:
     sys.exit(0)
 if len(argv) >= 2 and argv[0] == "-m" and argv[1] == "pytest" and "--collect-only" in argv:
     if os.environ.get("TEST_HAS_PYTEST") == "1":
-        proc = subprocess.run([os.environ["TEST_COLLECTOR_PYTHON"], "-B", *argv])
+        proc = subprocess.run([os.environ["TEST_COLLECTOR_PYTHON"], *argv])
         sys.exit(proc.returncode)
     sys.path.insert(0, os.environ["TEST_REPO_ROOT"])
     sys.path.insert(0, os.path.join(os.environ["TEST_REPO_ROOT"], "src"))
@@ -881,15 +881,18 @@ class RunFullSuiteTests(unittest.TestCase):
                     print("1 test collected in 0.01s")
                     sys.exit(0)
 
-                if "--ignore=tests/test_workro_run.py" in args or "tests/test_sample_venv.py" in args:
-                    print("tests/test_sample_venv.py::VenvProbe::test_main")
-                elif any(a == "tests/test_workro_run.py" or a.startswith("tests/test_workro_run.py::") for a in args):
-                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
-                else:
-                    print("tests/test_sample_venv.py::VenvProbe::test_main")
-                    print("tests/test_workro_run.py::VenvProbe::test_workro_run")
+                nodes = [
+                    *(f"tests/test_sample_{i}.py::VenvProbe::test_main" for i in range(3)),
+                    *(f"tests/test_workro_run.py::VenvProbe::test_serial_{i}" for i in range(2)),
+                ]
+                selected = []
+                for node in nodes:
+                    module = node.split("::")[0]
+                    if ("tests" in args or module in args or node in args) and f"--ignore={module}" not in args:
+                        selected.append(node)
+                print("\\n".join(selected))
                 print("")
-                print("2 tests collected in 0.01s")
+                print(f"{len(selected)} tests collected in 0.01s")
             """).lstrip(),
             encoding="utf-8",
         )

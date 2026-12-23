@@ -3,9 +3,8 @@ set -euo pipefail
 
 # With WORKRO_GATE_MODE unset this is the one-machine gate. The hosted fan-out sets it to
 # indexes, plan, part, or join. WORKRO_GATE_PART_COUNT overrides the default of 8 parts
-# (1 for single-part CI selections, or >= 3 with serial indexes 0 and 1).
+# (1 for single-part CI selections, or >= 3 for fan-out).
 PART_COUNT=8
-SERIAL_INDEXES_STR="0 1"
 # A timed whole file that needs its own part gets a line "# weight <path> <positive-integer>".
 # gate-weights: start
 # gate-weights: end
@@ -42,11 +41,6 @@ parse_part_count() {
       refuse_input "WORKRO_GATE_PART_COUNT must be 1 or an integer >= 3"
     fi
     PART_COUNT="$WORKRO_GATE_PART_COUNT"
-  fi
-  if (( PART_COUNT == 1 )); then
-    SERIAL_INDEXES_STR=""
-  else
-    SERIAL_INDEXES_STR="0 1"
   fi
 }
 
@@ -237,7 +231,7 @@ trap 'on_signal 143' TERM
 
 # Plan, share, result, and join rules of the hosted fan-out.
 gate_python() {
-  python3 -I -B - "$script" "$PART_COUNT" "$SERIAL_INDEXES_STR" "$checkout_mode" "$docs_only" "$py_version" "$@" <<'PY'
+  python3 -I -B - "$script" "$PART_COUNT" "$checkout_mode" "$docs_only" "$py_version" "$@" <<'PY'
 from collections import Counter
 from decimal import Decimal
 import json
@@ -251,13 +245,11 @@ import xml.etree.ElementTree as ET
 
 SCRIPT = sys.argv[1]
 PART_COUNT = int(sys.argv[2])
-SERIAL = [int(index) for index in sys.argv[3].split()]
-CHECKOUT_MODE = sys.argv[4] == '1'
-DOCS_ONLY = sys.argv[5] == '1'
-PY_VERSION = sys.argv[6] or None
-COMMAND = sys.argv[7]
-FILE_INDEXES = [index for index in range(PART_COUNT) if index not in SERIAL]
-LEAK_INDEX = min(FILE_INDEXES)
+CHECKOUT_MODE = sys.argv[3] == '1'
+DOCS_ONLY = sys.argv[4] == '1'
+PY_VERSION = sys.argv[5] or None
+COMMAND = sys.argv[6]
+LEAK_INDEX = 0 if PART_COUNT == 1 else 2
 SERIAL_FILE = 'tests/test_workro_run.py'
 SPLIT_FILE = 'tests/test_s1b_go.py'
 SPLIT_CASE_WEIGHT = 100
@@ -407,16 +399,25 @@ def parse_selection(selection_path, scratch):
     (scratch / 'requested').write_text(canonical(unique), encoding='utf-8')
 
 
+def suite_part_indexes(files):
+    if PART_COUNT == 1:
+        return range(1)
+    # The full gate reserves two serial shares. A PR can select just one
+    # serial case, or none, so release unused shares to the suite.
+    serial_count = min(2, files.get(SERIAL_FILE, 0)) if CHECKOUT_MODE else 2
+    if files.get(SPLIT_FILE, 0) >= 2:
+        serial_count = min(serial_count, PART_COUNT - 2)
+    return range(serial_count, PART_COUNT)
+
+
 def pack(collected, weights, partial_files=()):
     parts = [{'index': index, 'files': [], 'cases': [], 'leak': index == LEAK_INDEX} for index in range(PART_COUNT)]
-    serial = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
-    if SERIAL:
-        for number, node_id in enumerate(serial):
-            parts[SERIAL[number % len(SERIAL)]]['cases'].append(node_id)
-    else:
-        parts[FILE_INDEXES[0]]['cases'].extend(serial)
-    partial_set = set(partial_files)
     counts = Counter(file_of(node_id) for node_id in collected)
+    suite_indexes = suite_part_indexes(counts)
+    serial = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
+    for number, node_id in enumerate(serial):
+        parts[number % max(1, suite_indexes.start)]['cases'].append(node_id)
+    partial_set = set(partial_files)
     split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
     if split_cases:
         # Reserve room for the expensive class fixture only when balancing
@@ -436,9 +437,9 @@ def pack(collected, weights, partial_files=()):
         items.append((len(cases), 1, path, cases))
     for node_id in split_cases:
         items.append((SPLIT_CASE_WEIGHT, 2, node_id, None))
-    load = dict.fromkeys(FILE_INDEXES, 0)
+    load = dict.fromkeys(suite_indexes, 0)
     for cost, kind, name, extra in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
-        index = min(FILE_INDEXES, key=lambda item: (load[item], item))
+        index = min(suite_indexes, key=lambda item: (load[item], item))
         if kind == 0:
             parts[index]['files'].append(name)
         elif kind == 1:
@@ -446,16 +447,16 @@ def pack(collected, weights, partial_files=()):
         else:
             parts[index]['cases'].append(name)
         load[index] += cost
-    if len(split_cases) >= 2 and len(FILE_INDEXES) >= 2:
+    if len(split_cases) >= 2 and len(suite_indexes) >= 2:
         holders = [
-            index for index in FILE_INDEXES
+            index for index in suite_indexes
             if any(file_of(nid) == SPLIT_FILE for nid in parts[index]['cases'])
         ]
         if len(holders) == 1:
             src = holders[0]
             moved = next(nid for nid in reversed(parts[src]['cases']) if file_of(nid) == SPLIT_FILE)
             parts[src]['cases'].remove(moved)
-            dst = min((index for index in FILE_INDEXES if index != src), key=lambda item: (load[item], item))
+            dst = min((index for index in suite_indexes if index != src), key=lambda item: (load[item], item))
             parts[dst]['cases'].append(moved)
     for part in parts:
         part['files'].sort()
@@ -481,6 +482,7 @@ def check_plan(plan):
     require(type(files) is dict and all(map(is_int, files.values())), 'plan files are unreadable')
     require(type(parts) is list and len(parts) == PART_COUNT, 'plan part list is incomplete')
     if DOCS_ONLY:
+        require(PART_COUNT == 1, 'docs-only plan must have one leak scan part')
         require(collected == [] and files == {} and not partial_files, 'docs-only plan must be empty')
     else:
         require(is_strings(collected) and collected, 'plan collected no tests')
@@ -488,6 +490,7 @@ def check_plan(plan):
         require(max(Counter(map(pair, collected)).values()) == 1, 'plan node ids share a JUnit identity')
         require(files == Counter(map(file_of, collected)), 'plan files do not match its node ids')
         require(partial_set <= set(files), 'plan partial files missing from collected tests')
+    suite_indexes = suite_part_indexes(files)
     planned_files, planned_cases = [], []
     for index, part in enumerate(parts):
         require(type(part) is dict and set(part) == {'index', 'files', 'cases', 'leak'}
@@ -496,14 +499,16 @@ def check_plan(plan):
         require(part['files'] == sorted(part['files']) and part['cases'] == sorted(part['cases']),
                 f'plan part {index} is unsorted')
         require(part['leak'] is (index == LEAK_INDEX), f'plan part {index} has the wrong leak flag')
-        if index in SERIAL:
+        if CHECKOUT_MODE and not DOCS_ONLY:
+            require(part['files'] or part['cases'], f'plan part {index} has no assigned tests')
+        if index not in suite_indexes:
             require(not part['files'], f'plan part {index} has the wrong kind')
             require(all(file_of(nid) == SERIAL_FILE for nid in part['cases']),
                     f'plan part {index} has non-serial cases')
         else:
             require(all(name not in (SERIAL_FILE, SPLIT_FILE) and name not in partial_set for name in part['files']),
                     f'plan part {index} has a forbidden file')
-            allowed_case_files = {SPLIT_FILE} | partial_set | ({SERIAL_FILE} if not SERIAL else set())
+            allowed_case_files = {SPLIT_FILE} | partial_set | ({SERIAL_FILE} if PART_COUNT == 1 else set())
             require(all(file_of(nid) in allowed_case_files for nid in part['cases']),
                     f'plan part {index} has the wrong kind')
         planned_files += part['files']
@@ -517,9 +522,9 @@ def check_plan(plan):
     case_expected = [node_id for node_id in collected if file_of(node_id) in case_file_set]
     require(sorted(planned_cases) == case_expected, 'plan cases are not a partition')
     split_ids = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
-    if len(split_ids) >= 2 and len(FILE_INDEXES) >= 2:
+    if len(split_ids) >= 2 and PART_COUNT > 1:
         split_parts = sum(
-            1 for index in FILE_INDEXES
+            1 for index in suite_indexes
             if any(file_of(nid) == SPLIT_FILE for nid in parts[index]['cases'])
         )
         require(split_parts >= 2, 'split file is not spread across more than one part')
@@ -561,9 +566,10 @@ def write_plan(path, run_id, attempt, tree, started_at, scratch):
 
 
 def write_share(path, run_id, attempt, tree, index, scratch):
-    part = read_plan(path, run_id, attempt, tree)['parts'][int(index)]
+    plan = read_plan(path, run_id, attempt, tree)
+    part = plan['parts'][int(index)]
     scratch = Path(scratch)
-    if int(index) in SERIAL:
+    if int(index) not in suite_part_indexes(plan['files']):
         suite_items, serial_items = [], list(part['cases'])
     else:
         suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]
@@ -715,7 +721,7 @@ try:
     {
         'parse-selection': parse_selection, 'plan': write_plan, 'share': write_share,
         'result': write_result, 'join': join, 'single-summary': single_summary,
-    }[COMMAND](*sys.argv[8:])
+    }[COMMAND](*sys.argv[7:])
 except Exception as exc:  # Every unforeseen shape is a refusal, never a pass.
     reason = str(exc) if isinstance(exc, Refused) else f'{COMMAND} check failed: {type(exc).__name__}'
     print('merge-gate: ' + ' '.join(reason.split()), file=sys.stdout if COMMAND == 'join' else sys.stderr)

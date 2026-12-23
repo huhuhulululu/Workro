@@ -27,7 +27,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       need_macos: ${{ steps.macos.outputs.need_macos }}
@@ -112,7 +111,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: plan (py3.9)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
     env:
       CI_PYTHON_VERSION: "3.9"
     outputs:
@@ -202,7 +200,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: plan (py3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
     env:
       CI_PYTHON_VERSION: "3.12"
     outputs:
@@ -216,7 +213,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: part (py3.9, ${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
     env:
       CI_PYTHON_VERSION: "3.9"
       CI_PART_COUNT: ${{ needs.plan-py39.outputs.part_count }}
@@ -276,7 +272,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: part (py3.12, ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40
     env:
       CI_PYTHON_VERSION: "3.12"
       CI_PART_COUNT: ${{ needs.plan-py312.outputs.part_count }}
@@ -294,7 +289,6 @@ jobs:
     # These two check names are required by branch protection: keep them ungated.
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

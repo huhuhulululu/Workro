@@ -192,7 +192,7 @@ class MacOSSuiteSelectionTests(unittest.TestCase):
 
     def test_macos_suite_refuses_a_root_other_than_the_working_directory(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            changed_paths.macos_suite_targets(tmp)
+            changed_paths.macos_suite_targets(os.path.realpath(tmp))
 
 
 class WorkflowScopeTests(unittest.TestCase):

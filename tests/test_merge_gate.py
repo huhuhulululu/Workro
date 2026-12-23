@@ -1092,7 +1092,7 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertEqual(joined.returncode, 0, joined.stderr)
         self.assertEqual(self.record.read_text(encoding="utf-8").splitlines()[1], "2 passed in 0.01s")
 
-    def test_c_one_part_selection_docs_only_idle_parts_and_refusals(self):
+    def test_c_one_part_selection_docs_only_and_refusals(self):
         self.suite("alpha", "beta")
         (self.repo / "tests/test_vendor_legacy_smoke.py").write_text(
             "import unittest\nclass VendorLegacySmokeTests(unittest.TestCase):\n"
@@ -1132,16 +1132,11 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertEqual(self.ci_call("join", part_count="1").returncode, 0)
         self.assertEqual(self.pytest_phases(), ["collect", "collect", "suite", "serial", "leak"])
 
-        # 3) 5-part selection without test_workro_run.py: idle parts 0 and 1 stay green only when empty
-        self.results = self.directory / "res-5-idle"
-        self.assertEqual(self.ci_call("plan", part_count="5", WORKRO_GATE_SELECTION=str(sel)).returncode, 0)
-        for idx in range(5):
-            self.assertEqual(self.ci_call("part", part_count="5", WORKRO_GATE_PART=str(idx)).returncode, 0)
-        self.assertEqual(self.ci_call("join", part_count="5").returncode, 0)
-        self.changed(0, serial_summary="1 passed in 0.01s")()
-        bad_idle = self.ci_call("join", part_count="5")
-        self.assertNotEqual(bad_idle.returncode, 0)
-        self.assertIn("empty share", bad_idle.stderr)
+        # 3) Two test targets cannot fill five nonempty parts.
+        too_many = self.ci_call("plan", part_count=5, WORKRO_GATE_SELECTION=str(sel))
+        self.assertNotEqual(too_many.returncode, 0)
+        self.assertIn("no assigned tests", too_many.stderr)
+        self.assertFalse(self.plan_path.exists())
 
         # 4) Docs-only: runs no pytest, runs leak scan, join green; empty without docs_only is red
         self.results = self.directory / "res-docs"
@@ -1150,6 +1145,10 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertEqual(self.ci_call("part", part_count="1", WORKRO_GATE_PART="0", WORKRO_GATE_DOCS_ONLY="1").returncode, 0)
         self.assertEqual(self.ci_call("join", part_count="1", WORKRO_GATE_DOCS_ONLY="1").returncode, 0)
         self.assertEqual(self.pytest_phases(), ["leak"])
+        self.changed(0, serial_summary="1 passed in 0.01s")()
+        bad_summary = self.ci_call("join", part_count=1, WORKRO_GATE_DOCS_ONLY="1")
+        self.assertNotEqual(bad_summary.returncode, 0)
+        self.assertIn("empty share", bad_summary.stderr)
         # Joining a docs-only plan without WORKRO_GATE_DOCS_ONLY=1 fails closed
         bad_docs = self.ci_call("join", part_count="1")
         self.assertNotEqual(bad_docs.returncode, 0)
@@ -1190,6 +1189,34 @@ class CIFanOutTests(_HostedGateFixture):
             )
             self.assertEqual(out.returncode, 2, bad_count)
 
+    def test_ci_rejects_empty_assignment_even_if_junit_matches(self):
+        names = [f"sample_{i}" for i in range(5)]
+        self.suite(*names)
+        selection = self.directory / "selection"
+        selection.write_bytes(b"".join(f"tests/test_{name}.py\0".encode() for name in names))
+        result = self.ci_call("plan", WORKRO_GATE_SELECTION=str(selection))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        for part in plan["parts"]:
+            index = str(part["index"])
+            self.assertEqual(len(part["files"]), 1)
+            result = self.ci_call("part", WORKRO_GATE_PART=index)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ci_call("join").returncode, 0)
+
+        # Move all tests AND their results off the leak index. Even a successful
+        # scan and exact overall coverage cannot substitute for that part's tests.
+        source, dest = 2, 3
+        self.assertTrue(plan["parts"][source]["leak"])
+        plan["parts"][dest]["files"] = sorted(plan["parts"][dest]["files"] + plan["parts"][source]["files"])
+        plan["parts"][source]["files"] = []
+        self.write(self.plan_path, plan)
+        self.changed(dest, junit=self.read(dest)["junit"] + self.read(source)["junit"], suite_summary="2 passed in 0.02s")()
+        self.changed(source, junit=[], suite_summary=None)()
+        joined = self.ci_call("join")
+        self.assertNotEqual(joined.returncode, 0)
+        self.assertIn(f"part {source} has no assigned tests", joined.stderr)
+
 
 class CIWorkflowAndClosedTests(unittest.TestCase):
     """Verify requirements A, B (plan failure/cancellation), and F on ci.yml and ci-closed.yml."""
@@ -1207,6 +1234,8 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
         for job_id in job_names:
             settings = yaml_mapping(yaml_children(jobs, job_id))
             self.assertNotIn("permissions", settings, f"{job_id} must not declare job permissions")
+            if job_id != "test-macos":
+                self.assertNotIn("timeout-minutes", settings, job_id)
             if job_id in ("plan", "plan-py39", "plan-py312", "part-py39", "part-py312"):
                 self.assertNotIn("ubuntu", settings["name"].lower(), f"{job_id} name must not contain ubuntu")
                 self.assertEqual(settings["if"], "github.event_name != 'pull_request' || github.event.pull_request.draft == false")

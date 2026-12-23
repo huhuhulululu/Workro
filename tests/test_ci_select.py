@@ -1248,6 +1248,19 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
             [2],
         )
 
+        # With only the heavy module changed, there are no serial tests to reserve runners for.
+        heavy = "tests/test_s1b_go.py"
+        plan, doc, parts, join, calls = self._run_ubuntu_fanout(
+            diff_paths=[heavy], changed_status_bytes=f"M\0{heavy}\0".encode(),
+        )
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertEqual(doc["part_count"], 5)
+        self.assertFalse(any(case.startswith("tests/test_workro_run.py::") for case in doc["collected"]))
+        self.assertTrue(all(p["files"] or p["cases"] for p in doc["parts"]))
+        self.assertEqual([p.returncode for p in parts], [0] * 5, [p.stderr for p in parts])
+        self.assertEqual(sum(call[0] == "pytest" for call in calls), 5)
+        self.assertEqual(join.returncode, 0, join.stderr)
+
         # 2) Push to main uses 5 parts and collects the full suite
         plan_push, push_doc, push_parts, push_join, _ = self._run_ubuntu_fanout(event="push")
         self.assertEqual(plan_push.returncode, 0, plan_push.stderr)
