@@ -3,14 +3,14 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock, local
-import argparse, hashlib, json, os, shlex, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, automerge, cli, delivery, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
+from workro import accept, accept_policy, automerge, cli, delivery, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 12 * 60
 def review_time_left():
@@ -24,8 +24,66 @@ def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:
 parse_json = accept.parse_driver_response
 def sh(cmd, env, cwd=None, timeout=None):
     return accept.run_review_bounded(cmd, env, cwd, timeout, review_time_left)
-def collect_local(*args, **kwargs):
-    return accept.collect_local_review_aware(*args, run_ok=run_ok, fail=fail, review_time_left=review_time_left, **kwargs)
+SHOW_CALL_S, SHOW_MISSING_S = 60.0, 120.0  # longest single worker-show; longest run of failed ones
+def dispatch_gone(p, did: str, stdout: dict) -> bool:
+    """Whether Orca itself answered that this dispatch does not exist."""
+    doc = next((d for d in (stdout, parse_json(p.stderr)) if d.get("ok") is False or d.get("error")), None)
+    if doc is None and p.returncode == 0: return False
+    err = doc.get("error") if doc else None
+    parts = [err.get("code"), err.get("message")] if isinstance(err, dict) else [err, doc.get("code"), doc.get("message")] if doc else [p.stdout, p.stderr]
+    identifier = rf"""["'`]?(?-i:{re.escape(did)})["'`]?"""
+    name = rf"dispatch(?:[ _]?id)?(?:[ :]+{identifier})?"
+    absent = r"(?:was |is )?(?:not[ _]found|does[ _]not[ _]exist)"
+    gone = rf"(?<![\w-])(?:(?:unknown|no[ _]such)[ _]{name}|{name}[ _:]+{absent}(?:[ :]+{identifier})?)[ .]*$"
+    return any(isinstance(part, str) and re.search(gone, part, re.I | re.M) for part in parts)
+def collect_local(orca_cmd, did, rfile, poll_s, timeout_s, env, verdict_ref, *, clock=None, sleep=None, leg_deadline_s=None):
+    clock, sleep = clock or accept_policy.time.monotonic, sleep or accept_policy.time.sleep
+    missing_deadline = last_failure = None
+
+    def run(cmd, env, step, next_cmd, *, timeout):
+        nonlocal missing_deadline, last_failure
+        if cmd[1:3] != ["orchestration", "worker-show"]:
+            return run_ok(cmd, env, step, next_cmd, timeout=timeout)
+        start = clock()
+        limit = min(SHOW_CALL_S, timeout)
+        if missing_deadline is not None:
+            limit = min(limit, missing_deadline - start)
+            if limit <= 0:
+                review_time_left()
+                if isinstance(last_failure, subprocess.TimeoutExpired):
+                    raise last_failure
+                fail(f"{step} failed: {_git_err(last_failure)}", next_cmd, last_failure.returncode)
+        try:
+            p = sh(cmd, env, timeout=limit)
+        except subprocess.TimeoutExpired as exc:
+            if clock() >= start + timeout:
+                raise  # the poller's own deadline expired during the call
+            last_failure = exc
+        except UnicodeDecodeError as exc:
+            last_failure = subprocess.CompletedProcess(cmd, 1, "", str(exc))
+        else:
+            doc = parse_json(p.stdout)
+            if dispatch_gone(p, did, doc):
+                fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
+            result = doc.get("result")
+            state = result.get("state") if isinstance(result, dict) else None
+            if (p.returncode == 0 and doc.get("ok", True) is True and not doc.get("error")
+                    and isinstance(state, str) and state.strip()):
+                missing_deadline = last_failure = None
+                return p.stdout
+            last_failure = p
+        if missing_deadline is None:
+            missing_deadline = clock() + SHOW_MISSING_S
+        return "{}"  # let the collector process its own deadlines before surfacing this failure
+
+    def pause(seconds):
+        if missing_deadline is not None:
+            seconds = min(seconds, missing_deadline - clock())
+        if seconds > 0:
+            sleep(seconds)
+
+    return accept.collect_local_review_aware(orca_cmd, did, rfile, poll_s, timeout_s, env, verdict_ref, run_ok=run,
+        fail=fail, review_time_left=review_time_left, clock=clock, sleep=pause, leg_deadline_s=leg_deadline_s)
 def fmt_cmd(cmd: list[str], cfg_dir: str) -> str:
     return f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(cmd)}"
 _git_err = dispatch.format_git_failure
