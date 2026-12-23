@@ -12,7 +12,8 @@ from tests import test_s1b_go as go_harness, test_s1b_split_worker as harness
 from tests.test_s9_intake_split import _task
 from workro import exec_local, host_reservations, intake_split, scopecheck, split_worker
 
-_REFUSED = (1, json.dumps({"ok": False, "error": {"code": "runtime_unavailable"}}), "")
+_REFUSED = (1, json.dumps({"ok": False, "error": {
+    "code": "runtime_unavailable", "message": "Could not read Orca runtime metadata"}}), "")
 _SPECS = ["alpha.json", "alpha.md", "beta.json", "beta.md"]
 
 
@@ -119,7 +120,7 @@ class SplitOneFailureTests(unittest.TestCase):
             self.clock.sleep(seconds + 100)
 
         code, kind, _ = self._run(step="worker-start", answers=[_REFUSED] * 3, sleep=slow)
-        self.assertEqual((code, kind, self.launches, self._state()["status"]), (1, "split_start_failed", 2, "closed"))
+        self.assertEqual((code, kind, self.launches, self._state()["status"]), (1, "split_start_failed", 1, "closed"))
 
     def test_busy_lock_after_a_refused_start_still_frees_its_seat(self) -> None:
         with self._busy_lock("release", 1):
@@ -151,7 +152,7 @@ class SplitOneFailureTests(unittest.TestCase):
         self.assertEqual((self.fx._starts(), self.clock.sleeps), ([], []))
 
     def test_refusal_with_an_empty_dispatch_id_is_proof(self) -> None:
-        answer = (1, json.dumps({"ok": False, "dispatchId": None, "error": {"code": "x"}}), "")
+        answer = (1, json.dumps({"ok": False, "dispatchId": None, "error": {"code": "invalid_request"}}), "")
         self._assert_used(self._run(step="worker-start", answers=[answer]))
 
     def test_orca_error_answers_distinguish_unknown_from_refusal(self) -> None:
@@ -175,6 +176,9 @@ class SplitOneFailureTests(unittest.TestCase):
             ("unreadable metadata", {"ok": False, "error": {
                 "code": "runtime_unavailable",
                 "message": "Could not read Orca runtime metadata"}}, 3, False),
+            ("unknown code with ok false", {"ok": False, "error": {
+                "code": "unexpected_error",
+                "message": "Unhandled error"}}, 1, True),
         )
         for name, payload, starts, seat_held in cases:
             with self.subTest(name):

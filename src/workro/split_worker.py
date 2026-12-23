@@ -10,9 +10,10 @@ import time
 from pathlib import Path
 import re
 import subprocess
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from workro import accept_fs, accept_policy, exec_local, host_reservations, orca_probe
+from workro import accept_fs, accept_policy, exec_local, exec_local_model, exec_local_support, host_reservations, orca_probe
 from workro.intake_split import ReplySource, SplitRefused, _derive_split_data_level, parse_plan_reply
 from workro.policy import resolve_config_dir
 from workro.slot_hold import DRIVER_SLOT_ENV
@@ -24,11 +25,8 @@ _LOCK_BUSY = "reservation_lock_timeout"
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
 _DISPATCH_ID_RE = re.compile(r"dispatch_?id\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
 _REQUEST_ID_RE = re.compile(r"orchestrationRequestId\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
-_UNKNOWN_CODES = frozenset({"runtime_timeout", "invalid_runtime_response"})
-_UNKNOWN_UNAVAILABLE = (
-    "orca closed the connection before responding",
-    "the orca runtime changed while the request was in flight",
-)
+_EMPTY_LANE = SimpleNamespace(reject_codes=())
+_UNREADABLE_META = "Could not read Orca runtime metadata"
 _REPLY_ERRS = {"symlink": "split_reply_symlink", "too_large": "split_reply_too_large"}
 
 
@@ -66,38 +64,29 @@ def _has_request_id(obj: Any) -> bool:
     return False
 
 
-def _matches_unknown_unavailable(message: str) -> bool:
-    low = message.strip().lower()
-    for prefix in _UNKNOWN_UNAVAILABLE:
-        if low.startswith(prefix):
-            rest = low[len(prefix):]
-            if not rest or not rest[0].isalnum():
-                return True
-    return False
-
-
 def _orca_refused(result) -> bool:
-    """A process that ended by itself and answered ``ok: false`` without any sign of a dispatch."""
+    """A process that ended by itself with positive proof that no dispatch was started."""
     doc = accept_policy.parse_driver_response(result.stdout if result.stdout.strip() else result.stderr)
-    if result.returncode < 0 or doc.get("ok") is not False or doc.get("result"):
+    if result.returncode < 0 or doc.get("ok") is True or doc.get("result"):
         return False
     if _DISPATCH_ID_RE.search(result.stdout) or _DISPATCH_ID_RE.search(result.stderr):
         return False
-    if exec_local._extract_error_code(result.stdout, result.stderr)[1]:
+    if exec_local_support._is_declared_pre_submit_refusal(
+        result, _EMPTY_LANE, has_artifact_or_dispatch=False,
+        extra_reject_codes=exec_local_model.ORCA_PRE_SUBMIT_ERROR_CODES,
+    ):
+        return True
+    if doc.get("ok") is not False or exec_local._extract_error_code(result.stdout, result.stderr)[1]:
         return False
     err = doc.get("error") if isinstance(doc.get("error"), Mapping) else {}
     data = err.get("data") if isinstance(err.get("data"), Mapping) else {}
     if data.get("requestSent") is False:
         return True
-    if _has_request_id(doc) or _REQUEST_ID_RE.search(result.stdout) or _REQUEST_ID_RE.search(result.stderr):
-        return False
-    code = err.get("code") if isinstance(err.get("code"), str) else ""
-    if code in _UNKNOWN_CODES:
-        return False
-    message = err.get("message") if isinstance(err.get("message"), str) else ""
-    if code == "runtime_unavailable" and _matches_unknown_unavailable(message):
-        return False
-    return True
+    if (result.returncode != 0 and err.get("code") == "runtime_unavailable"
+            and not (_has_request_id(doc) or _REQUEST_ID_RE.search(result.stdout) or _REQUEST_ID_RE.search(result.stderr))):
+        message = err.get("message")
+        return isinstance(message, str) and message.startswith(_UNREADABLE_META)
+    return False
 
 
 def _release_seat(token, fence, launch_id, cfg_dir, runner, poll_s, sleep):
@@ -351,8 +340,11 @@ def _start_bounded(work_dir, attempt, *args, seat_timeout_s, poll_s, clock, slee
             remaining = deadline - clock()
             if not tries_left or remaining <= 0:
                 raise
-        sleep(_pause(poll_s, remaining))
-        attempt, remaining = attempt + 1, max(0.0, deadline - clock())
+            sleep(_pause(poll_s, remaining))
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+        attempt += 1
 
 
 def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optional[os.PathLike[str] | str] = None,
