@@ -1839,28 +1839,15 @@ def suggest_targeted_verify(
 
 def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
     """Apply the same trusted verify parser the drive uses at accept preflight."""
-    from workro.accept_scope import _extract_trusted_verify_commands, _parse_policy_command
+    from workro.accept_scope import _parse_command_sequence
 
-    _, pol_reason, pol_detail = _extract_trusted_verify_commands(
-        {"verify_commands": list(verify)}, expected_repo=None,
-    )
-    if pol_reason is None:
-        return
-    if pol_reason in ("missing_verify_commands", "missing_repo_policy"):
-        raise ValueError(f"{task_id}: {pol_detail or pol_reason}")
-    if pol_reason == "invalid_verify_command":
-        for pos, cmd in enumerate(verify, start=1):
-            _, _, err = _parse_policy_command(cmd)
-            if err is not None:
-                raise ValueError(
-                    f"{task_id}: verify command at position {pos} rejected ({err}); "
-                    "a plain command is required without pipes, redirects, shell variables, or command chains"
-                )
-        raise ValueError(
-            f"{task_id}: verify command rejected ({pol_detail}); "
-            "a plain command is required without pipes, redirects, shell variables, or command chains"
-        )
-    raise ValueError(f"{task_id}: verify command rejected ({pol_detail or pol_reason})")
+    for pos, cmd in enumerate(verify, start=1):
+        _, err = _parse_command_sequence([cmd])
+        if err is not None:
+            raise ValueError(
+                f"{task_id}: verify command at position {pos} rejected ({err}); "
+                "a plain command is required without pipes, redirects, shell variables, or command chains"
+            )
 
 
 def emit_task_specs(

@@ -32,8 +32,6 @@ class SplitVerifyCommandsTests(unittest.TestCase):
         self.out = self.root / "out"
         self.checkout = self.root / "checkout"
         self.checkout.mkdir()
-        (self.checkout / "scripts").mkdir()
-        (self.checkout / "scripts" / "leak_scan.py").write_text("print('ok')\n", encoding="utf-8")
 
     def _minimal_plan(self, verify: list[str], task_id: str = "task-neutral") -> dict:
         return {
@@ -60,10 +58,10 @@ class SplitVerifyCommandsTests(unittest.TestCase):
         for label, verify in cases:
             with self.subTest(kind=label):
                 with self.assertRaises(ValueError) as ctx:
-                    plan_check.emit_task_specs(self._minimal_plan(verify), self.out)
+                    plan_check.emit_task_specs(self._minimal_plan(["python3 --version", *verify]), self.out)
                 msg = str(ctx.exception)
                 self.assertIn("task-neutral", msg)
-                self.assertIn("position 1", msg)
+                self.assertIn("position 2", msg)
                 self.assertIn("plain command", msg)
                 self.assertFalse(self.out.exists())
 
@@ -75,6 +73,12 @@ class SplitVerifyCommandsTests(unittest.TestCase):
                 self.assertEqual(len(paths), 1)
                 spec = json.loads(paths[0].read_text(encoding="utf-8"))
                 self.assertEqual(spec["verify"], [cmd])
+
+    def test_auto_verify_emits_empty_list_when_no_commands_apply(self) -> None:
+        paths = plan_check.emit_task_specs(
+            self._minimal_plan([]), self.out, auto_verify=True, checkout=self.checkout,
+        )
+        self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["verify"], [])
 
     def test_emit_matches_drive_parser_table(self) -> None:
         rows = (
