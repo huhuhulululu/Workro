@@ -41,7 +41,7 @@ class BotRepoTests(unittest.TestCase):
             checkout=lambda deps, repo: self.calls.append("checkout") or str(root), _handoff=self.handoff,
             prepare_engine=lambda deps, *a, **kw: ("", False), engine_commit=lambda deps, journal: "",
             base_sha=lambda deps, repo: self.main, base_contains=lambda deps, repo, base, commits: base in commits,
-            split=self.split, drive=self.drive, **self.forbidden)
+            split=self.split, drive=self.drive, peer_state_dirs=lambda deps: [], **self.forbidden)
         for patch in (mock.patch.multiple(cli._GoDeps, **stubs),
                       mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0),
                       mock.patch.object(entry_ship, "_sleep", side_effect=AssertionError("sleep")),
