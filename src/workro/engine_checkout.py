@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -286,7 +287,10 @@ def build_launch_env(
 
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+    env.pop("SSH_ASKPASS", None)
+    env.pop("DISPLAY", None)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["SSH_ASKPASS_REQUIRE"] = "never"
     return env
 
 
@@ -295,15 +299,26 @@ def _git(root: Path | None, *args: str, timeout: int = 120) -> subprocess.Comple
     if root is not None:
         cmd.extend(["-C", str(root)])
     cmd.extend(["-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}", *args])
-    return subprocess.run(
+    # Detach from the controlling terminal so neither git nor an ssh child can prompt on /dev/tty.
+    with subprocess.Popen(
         cmd,
         env=_git_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         errors="replace",
-        capture_output=True,
-        check=False,
-        timeout=timeout,
-    )
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _is_detached_head(checkout: Path) -> bool:
@@ -499,6 +514,8 @@ def _create_detached_checkout(
                 _refuse("engine_commit_not_found", "git fetch from origin failed")
             fetched = _git(
                 source_repo,
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
                 "fetch",
                 "-q",
                 "--no-tags",

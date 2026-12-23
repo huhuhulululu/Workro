@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import ast
 from contextlib import redirect_stderr
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -946,6 +950,7 @@ class EngineCheckoutFetchTests(_EngineCheckoutFixtureBase):
 
         # 4. If the initial cat-file object check raises, refuse as today and do not fetch.
         seen_subcmds: list[str] = []
+        seen_all_args: list[str] = []
         from workro import engine_checkout as ec_mod
 
         real_git_helper = ec_mod._git
@@ -953,6 +958,7 @@ class EngineCheckoutFetchTests(_EngineCheckoutFixtureBase):
         def _fail_cat_file(root, *args, timeout=120):
             if args:
                 seen_subcmds.append(args[0])
+                seen_all_args.extend(args)
             if args and args[0] == "cat-file":
                 raise OSError("synthetic-cat-file-error")
             return real_git_helper(root, *args, timeout=timeout)
@@ -965,6 +971,7 @@ class EngineCheckoutFetchTests(_EngineCheckoutFixtureBase):
         self.assertNotIn(str(origin_unreadable), err_ctx.exception.detail)
         self.assertNotIn("synthetic-cat-file-error", err_ctx.exception.detail)
         self.assertNotIn("fetch", seen_subcmds)
+        self.assertNotIn("fetch", seen_all_args)
 
     def test_missing_remote_cannot_fetch_from_a_directory_named_origin(self) -> None:
         origin, source, _ = self._make_origin_and_source("planted-origin-local", "source-local")
@@ -1079,6 +1086,252 @@ class EngineCheckoutFetchTests(_EngineCheckoutFixtureBase):
         self.assertEqual(len(fetch_calls), 1, fetch_calls)
         self.assertEqual(fetch_calls[0]["sub_argv"], self._EXPECTED_FETCH_ARGS)
         self.assertEqual(fetch_calls[0]["terminal_prompt"], "0")
+        self.assertEqual(self._repo_snapshot(source), before)
+
+    def _run_under_controlling_pty(
+        self,
+        script_path: Path,
+        *,
+        env_override: dict[str, str] | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> tuple[int, str, float]:
+        env = dict(self.environ)
+        env["PYTHONPATH"] = str(self.release_dir / "src")
+        if env_override:
+            env.update(env_override)
+        started = time.monotonic()
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(str(self.release_dir))
+                os.execve(sys.executable, [sys.executable, "-B", str(script_path)], env)
+            except BaseException:
+                os._exit(127)
+        output = bytearray()
+        timed_out = False
+        waited_status: int | None = None
+        try:
+            while True:
+                remaining = timeout_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                rlist, _, _ = select.select([master_fd], [], [], min(remaining, 0.25))
+                if rlist:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    continue
+                done_pid, status = os.waitpid(pid, os.WNOHANG)
+                if done_pid == pid:
+                    waited_status = status
+                    while select.select([master_fd], [], [], 0.0)[0]:
+                        try:
+                            chunk = os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                    break
+        finally:
+            if timed_out:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            os.close(master_fd)
+        if waited_status is None:
+            _, waited_status = os.waitpid(pid, 0)
+        elapsed = time.monotonic() - started
+        if timed_out:
+            self.fail(
+                f"child under controlling PTY timed out after {elapsed:.2f}s; "
+                f"terminal output={output.decode('utf-8', 'replace')!r}"
+            )
+        return os.waitstatus_to_exitcode(waited_status), output.decode("utf-8", "replace"), elapsed
+
+    def test_ssh_fetch_cannot_prompt_on_controlling_terminal_or_askpass(self) -> None:
+        _, source, _ = self._make_origin_and_source("origin-ssh-neg", "source-ssh-neg")
+        planted_ssh_path = "planted-ssh-origin-path-f1"
+        _git(source, "remote", "set-url", "origin", f"ssh://127.0.0.1/{planted_ssh_path}")
+
+        probe_log = self.tmp / "ssh-probe.json"
+        ssh_probe = self.tmp / "ssh_probe.py"
+        ssh_probe.write_text(
+            "import json, os, sys\n"
+            f"LOG = {str(probe_log)!r}\n"
+            f"PLANTED = {planted_ssh_path!r}\n"
+            "info = {\n"
+            "    'called': True,\n"
+            "    'stdin_isatty': os.isatty(0),\n"
+            "    'git_terminal_prompt': os.environ.get('GIT_TERMINAL_PROMPT'),\n"
+            "    'ssh_askpass_require': os.environ.get('SSH_ASKPASS_REQUIRE'),\n"
+            "    'ssh_askpass': os.environ.get('SSH_ASKPASS'),\n"
+            "    'display': os.environ.get('DISPLAY'),\n"
+            "}\n"
+            "try:\n"
+            "    fd = os.open('/dev/tty', os.O_RDWR)\n"
+            "except OSError as exc:\n"
+            "    info['tty_opened'] = False\n"
+            "    info['tty_errno'] = exc.errno\n"
+            "    with open(LOG, 'w', encoding='utf-8') as fh:\n"
+            "        json.dump(info, fh)\n"
+            "    sys.stderr.write(f'Host key verification failed for ssh://127.0.0.1/{PLANTED}\\n')\n"
+            "    sys.exit(255)\n"
+            "info['tty_opened'] = True\n"
+            "with open(LOG, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(info, fh)\n"
+            "os.write(fd, b'Are you sure you want to continue connecting (yes/no/[fingerprint])? ')\n"
+            "os.read(fd, 1)\n"
+            "os.close(fd)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        _git(
+            source,
+            "config",
+            "core.sshCommand",
+            f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(ssh_probe))}",
+        )
+
+        askpass_marker = self.tmp / "askpass-called"
+        askpass_script = self.tmp / "askpass.sh"
+        askpass_script.write_text(
+            "#!/bin/sh\n"
+            f"touch {shlex.quote(str(askpass_marker))}\n"
+            "echo ASKPASS_PROMPTED >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        askpass_script.chmod(0o755)
+
+        _write_pointer(self.deploy_root, "c" * 40)
+        before = self._repo_snapshot(source)
+
+        result_file = self.tmp / "pty-result-neg.json"
+        runner = self.tmp / "run_pty_neg.py"
+        runner.write_text(
+            "import json, time\n"
+            "from workro.engine_checkout import EngineCheckoutRefused, prepare_engine_checkout\n"
+            "started = time.monotonic()\n"
+            "try:\n"
+            f"    prepare_engine_checkout(config_dir={str(self.cfg_dir)!r})\n"
+            "    out = {'ok': True, 'elapsed': time.monotonic() - started}\n"
+            "except EngineCheckoutRefused as exc:\n"
+            "    out = {'ok': False, 'reason': exc.reason, 'detail': exc.detail, 'elapsed': time.monotonic() - started}\n"
+            f"with open({str(result_file)!r}, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(out, fh)\n",
+            encoding="utf-8",
+        )
+
+        rc, pty_output, elapsed = self._run_under_controlling_pty(
+            runner,
+            env_override={
+                "DISPLAY": ":0",
+                "SSH_ASKPASS": str(askpass_script),
+                "SSH_ASKPASS_REQUIRE": "force",
+                "GIT_TERMINAL_PROMPT": "1",
+            },
+            timeout_seconds=15.0,
+        )
+        self.assertEqual(rc, 0, pty_output)
+        self.assertEqual(pty_output, "")
+        self.assertLess(elapsed, 15.0)
+        self.assertFalse(askpass_marker.exists())
+
+        result = json.loads(result_file.read_text(encoding="utf-8"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "engine_commit_not_found")
+        self.assertEqual(result["detail"], "git fetch from origin failed")
+        self.assertNotIn("TimeoutExpired", result["detail"])
+        self.assertNotIn("127.0.0.1", result["detail"])
+        self.assertNotIn(planted_ssh_path, result["detail"])
+        self.assertNotIn("Host key verification failed", result["detail"])
+
+        probe = json.loads(probe_log.read_text(encoding="utf-8"))
+        self.assertTrue(probe["called"])
+        self.assertFalse(probe["tty_opened"])
+        self.assertEqual(probe["tty_errno"], errno.ENXIO)
+        self.assertFalse(probe["stdin_isatty"])
+        self.assertEqual(probe["git_terminal_prompt"], "0")
+        self.assertEqual(probe["ssh_askpass_require"], "never")
+        self.assertIsNone(probe["ssh_askpass"])
+        self.assertIsNone(probe["display"])
+        self.assertEqual(self._repo_snapshot(source), before)
+
+    def test_ssh_configured_command_fetches_non_interactively_without_creating_origin_head(self) -> None:
+        origin, source, _ = self._make_origin_and_source("origin-ssh-ok", "source-ssh-ok")
+        _git(source, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+        (origin / "bin" / "marker.txt").write_text("ssh-fetched-v2\n", encoding="utf-8")
+        target_commit = _commit_all(origin, "ssh-fetched-v2")
+
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        assert real_git is not None
+
+        probe_log = self.tmp / "ssh-ok-probe.json"
+        ssh_ok = self.tmp / "ssh_upload_pack.py"
+        ssh_ok.write_text(
+            "import json, os\n"
+            f"LOG = {str(probe_log)!r}\n"
+            f"REAL_GIT = {real_git!r}\n"
+            f"ORIGIN = {str(origin)!r}\n"
+            "tty_opened = True\n"
+            "try:\n"
+            "    fd = os.open('/dev/tty', os.O_RDWR)\n"
+            "    os.close(fd)\n"
+            "except OSError:\n"
+            "    tty_opened = False\n"
+            "with open(LOG, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump({'called': True, 'tty_opened': tty_opened}, fh)\n"
+            "os.execv(REAL_GIT, [REAL_GIT, 'upload-pack', ORIGIN])\n",
+            encoding="utf-8",
+        )
+        _git(source, "remote", "set-url", "origin", "ssh://127.0.0.1/planted-ssh-ok")
+        _git(
+            source,
+            "config",
+            "core.sshCommand",
+            f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(ssh_ok))}",
+        )
+
+        _write_pointer(self.deploy_root, target_commit)
+        before = self._repo_snapshot(source)
+        self.assertNotIn("refs/remotes/origin/HEAD", str(before["refs"]))
+
+        result_file = self.tmp / "pty-result-ok.json"
+        runner = self.tmp / "run_pty_ok.py"
+        runner.write_text(
+            "import json\n"
+            "from workro.engine_checkout import prepare_engine_checkout\n"
+            f"info = prepare_engine_checkout(config_dir={str(self.cfg_dir)!r})\n"
+            f"with open({str(result_file)!r}, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(info.to_dict(), fh)\n",
+            encoding="utf-8",
+        )
+
+        rc, pty_output, _ = self._run_under_controlling_pty(runner, timeout_seconds=30.0)
+        self.assertEqual(rc, 0, pty_output)
+        self.assertEqual(pty_output, "")
+
+        payload = json.loads(result_file.read_text(encoding="utf-8"))
+        checkout = Path(payload["checkout"])
+        self.assertEqual(payload["commit"], target_commit)
+        self.assertFalse(payload["reused"])
+        self.assertEqual(engine_pin.tree_commit(checkout), target_commit)
+        self.assertEqual((checkout / "bin" / "marker.txt").read_text(encoding="utf-8"), "ssh-fetched-v2\n")
+
+        probe = json.loads(probe_log.read_text(encoding="utf-8"))
+        self.assertTrue(probe["called"])
+        self.assertFalse(probe["tty_opened"])
         self.assertEqual(self._repo_snapshot(source), before)
 
 
