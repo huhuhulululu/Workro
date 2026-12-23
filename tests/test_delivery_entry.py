@@ -1302,6 +1302,10 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertFalse(marker.exists(), "core.sshCommand executed on missing tip SHA in shared repo!")
 
         # Case 2: poison branch ref pointing to missing SHA in shared repo during fetch.
+        def decisions():
+            return [row for row in Ledger(self.state).read_events() if row.get("type") in ("accept", "reject")]
+
+        before = decisions()
         (self.repo_dir / ".git" / "refs" / "heads" / "poison").write_text(missing_tip + "\n", encoding="utf-8")
         acc_res2 = workro_accept.accept_worker_result(
             ledger=Ledger(self.state),
@@ -1317,8 +1321,9 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
             now=1700000201.0,
         )
         self.assertFalse(acc_res2.ok)
-        self.assertEqual(acc_res2.reason, "shared_git_dir")
+        self.assertEqual(acc_res2.reason, "git_no_answer_fetch")
         self.assertFalse(marker.exists(), "core.sshCommand executed when shared repo had poison ref!")
+        self.assertEqual(decisions(), before)
 
     def test_sec_d_altered_shared_repo_remote_url_and_pushurl_ignored_uses_operator_url(self) -> None:
         """Attack (d): altered shared repo remote.origin.url / pushurl / url.*.insteadOf are ignored; push goes strictly to operator repo_push_urls."""
