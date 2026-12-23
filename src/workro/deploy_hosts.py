@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -145,27 +144,6 @@ def _check_main(repo, commit, targets, runner):
     return None
 
 
-@dataclass
-class _HostAttempts:
-    tries: int = 0
-    retries: int = 0
-    deadline: float | None = None
-    last_retry_reason: str | None = None
-
-    def expired(self, clock):
-        return self.deadline is not None and clock() > self.deadline
-
-    def wait_for_retry(self, reason, clock, pause):
-        if self.deadline is None:
-            self.deadline = clock() + RETRY_WINDOW
-        self.last_retry_reason = reason
-        if self.retries == len(RETRY_DELAYS) or self.expired(clock):
-            return False
-        pause(RETRY_DELAYS[self.retries])
-        self.retries += 1
-        return True
-
-
 def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, pause=time.sleep):
     """Return a phase reason. runner(argv, timeout, byte_limit) returns (rc, stdout, error).
 
@@ -181,19 +159,21 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
     except (ValueError, RuntimeError, OSError):
         return "invalid_hosts"
     hashes, targets, index = set(), [], 0
-    attempts = [_HostAttempts() for _ in commands]
+    tries = [0] * len(commands)
+    retries = [0] * len(commands)
     while index < len(commands):
         name, cmd = commands[index]
-        host = attempts[index]
-        answer = None
-        reason = host.last_retry_reason
-        while not host.expired(clock):
+        # The window opens at the first failure to repeat in this visit; retries stay bounded across restarts.
+        answer = origin = None
+        while True:
             known = len(targets)
             reason = _check_main(repo, commit, targets, runner)
             if reason is None:
-                if index and len(targets) > known:
-                    reason = RESTART
-                    break
+                if known and len(targets) > known:
+                    if index:
+                        reason = RESTART
+                        break
+                    origin = None
                 if answer and answer["reason"] == "main_moved" and answer["commit"] == targets[-1]:
                     reason = "main_moved"
                     break
@@ -201,16 +181,24 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
                     rc, output, error = runner([*cmd[:-1], targets[-1]], 600, LIMIT)
                 except (OSError, subprocess.SubprocessError):
                     rc, output, error = None, "", "unreadable"
-                host.tries += 1
+                tries[index] += 1
                 answer = checked_answer(targets[-1], rc, "" if error else output)
                 reason = answer["reason"]
                 if reason == "main_moved":
                     # The host cloned main after our preflight. Read it again before choosing a target.
                     continue
-            if reason not in RETRY_REASONS or not host.wait_for_retry(reason, clock, pause):
+            if reason not in RETRY_REASONS or retries[index] == len(RETRY_DELAYS):
+                break
+            if origin is None:
+                origin = clock()
+            elif clock() - origin > RETRY_WINDOW:
+                break
+            pause(RETRY_DELAYS[retries[index]])
+            retries[index] += 1
+            if clock() - origin > RETRY_WINDOW:
                 break
         if answer is not None:
-            record(name, dict(answer, tries=host.tries))
+            record(name, dict(answer, tries=tries[index]))
         if reason == RESTART:
             hashes, index = set(), 0
             continue

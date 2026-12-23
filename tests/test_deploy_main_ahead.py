@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -123,6 +124,32 @@ class MainAheadTests(unittest.TestCase):
                                                    "main", ("A", M2), "main", ("B", M2)])
                 self.assertEqual(self.pauses, [])
 
+    def test_b_restart_after_recovered_host_failure_past_window(self):
+        # A recovers from host_busy with slow calls (> RETRY_WINDOW), then main moves before B.
+        result = self.deploy([SHA, SHA, M1], answers=["host_busy"], seconds=[130, 130, 130, 130])
+        self.assertEqual(result, ("ok", [("A", good(SHA, 2)), ("A", good(M1, 3)), ("B", good(M1))]))
+        self.assertEqual(self.calls[-6:], ["main", ("compare", M1), "main", ("A", M1), "main", ("B", M1)])
+        self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0]])
+        # A recovers at t=10 (window opened at t=0); B is busy at t=111, then reads M1 at t=121 (> 120).
+        result = self.deploy([SHA, SHA, SHA, M1], answers=["host_busy", None, "host_busy"], seconds=[0, 0, 101])
+        self.assertEqual(result, ("ok", [("A", good(SHA, 2)), ("B", failed(SHA, "host_busy")),
+                                         ("A", good(M1, 3)), ("B", good(M1, 2))]))
+        self.assertEqual(self.calls[-6:], ["main", ("compare", M1), "main", ("A", M1), "main", ("B", M1)])
+        self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0], subject.RETRY_DELAYS[0]])
+
+    def test_b_host_main_moved_rechecks_main_after_retry_window(self):
+        # A gets host_busy at t=0, pauses 10s, then a 115s retry answers main_moved at t=125 (> 120).
+        result = self.deploy([SHA, SHA, M1], answers=["host_busy", "main_moved"], seconds=[0, 115])
+        self.assertEqual(result, ("ok", [("A", good(M1, 3)), ("B", good(M1))]))
+        self.assertEqual(self.calls, ["main", ("A", SHA), "main", ("A", SHA),
+                                      "main", ("compare", M1), ("A", M1), "main", ("B", M1)])
+        self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0]])
+        # Same timing when main did not actually move: re-reads main once and stops with main_moved.
+        result = self.deploy([SHA], answers=["host_busy", "main_moved"], seconds=[0, 115])
+        self.assertEqual(result, ("main_moved", [("A", failed(SHA, "main_moved", 2))]))
+        self.assertEqual(self.calls, ["main", ("A", SHA), "main", ("A", SHA), "main"])
+        self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0]])
+
     def test_b_report_has_each_host_once(self):
         out = io.StringIO()
         with patch.object(subject, "configured_hosts", return_value=HOSTS), contextlib.redirect_stdout(out):
@@ -157,6 +184,8 @@ class MainAheadTests(unittest.TestCase):
                 self.assertEqual((self.calls, self.pauses), (["main", ("compare", M1)], []))
 
     def test_d_filter_handles_malformed_compare_fields(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq is required")
         for payload in ([SHA], {}, {"status": "ahead", "merge_base_commit": "malformed"},
                         {"status": "ahead", "merge_base_commit": {"sha": [SHA]}},
                         {"status": "behind", "merge_base_commit": {"sha": SHA}}):
@@ -191,10 +220,10 @@ class MainAheadTests(unittest.TestCase):
                          + ["main", ("A", M1), "main", ("compare", M2)])
         self.assertEqual(self.pauses, list(subject.RETRY_DELAYS))
 
-    def test_e_restart_preserves_compare_deadline(self):
-        result = self.deploy([SHA, M1], [UNREAD], seconds=[0, subject.RETRY_WINDOW])
-        self.assertEqual(result, ("main_unconfirmed", [("A", good(SHA)), ("A", good(M1, 2))]))
-        self.assertEqual(self.calls[-2:], ["main", ("A", M1)])
+    def test_e_restart_after_compare_retry_deploys_all_hosts(self):
+        result = self.deploy([SHA, M1], [UNREAD], seconds=[0, subject.RETRY_WINDOW + 10])
+        self.assertEqual(result, ("ok", [("A", good(SHA)), ("A", good(M1, 2)), ("B", good(M1))]))
+        self.assertEqual(self.calls[-4:], ["main", ("A", M1), "main", ("B", M1)])
         self.assertEqual(self.pauses, [subject.RETRY_DELAYS[0]])
 
     def test_f_pointer_changed_ends_at_once(self):
