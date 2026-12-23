@@ -289,7 +289,11 @@ def _run_task(a, raw_argv, batch):
                 if feedback and nid == impl_id: options.extend(("--base-sha", wbase))
                 run_json([*base, "accept", nid, *options], dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped),
                          cfg_dir, f"accept {nid}", st_cmd, resume=resume_cmd)
-            body_flags = [part for flag, value in (("--body", a.body), ("--body-file", a.body_file)) if value is not None for part in (flag, value)]
+            body_flags = []
+            if given_body is not None:
+                bf = run_dir / f"{impl_id}-pr-body.md"
+                exec_local._atomic_write_bytes(str(bf), given_body.encode("utf-8"))
+                body_flags = ["--body-file", str(bf)]
             pr_doc = run_json([*base, "open-pr", impl_id, "--title", a.title, "--base", a.base_branch, *body_flags],
                               dict(pinned_env(scoped_path), WORKRO_CONFIG_DIR=scoped), cfg_dir, f"open-pr {impl_id}", st_cmd, resume=resume_cmd)
             print(json.dumps(pr_doc, separators=(",", ":")))

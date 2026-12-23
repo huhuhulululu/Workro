@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import stat
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, dispatch as workro_dispatch, exec_local
@@ -76,9 +77,30 @@ def _discover_accepted_review_nodes(
     return accepted or None
 
 
+def read_body_text(path: str) -> str:
+    """Read a regular non-symlink UTF-8 PR body file while keeping exact newlines."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("file unreadable or symlink rejected") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if b"\x00" in raw:
+        raise ValueError("null byte in file")
+    return raw.decode("utf-8")
+
+
 def given_pr_body(body: Optional[str], body_file: Optional[str]) -> Optional[str]:
     """The whole PR body given on the command line (the file wins), or None to generate one."""
-    text = workro_dispatch.read_regular_text(body_file) if body_file is not None else body
+    text = read_body_text(body_file) if body_file is not None else body
     if text is not None and not text.strip():
         raise ValueError("PR body is empty")
     return text
@@ -591,7 +613,7 @@ def open_pr_for_node(
     eff_title = title if title is not None else f"节点 {node_id}"
     if body_file is not None:
         try:
-            eff_body = workro_dispatch.read_regular_text(body_file)
+            eff_body = read_body_text(body_file)
         except (OSError, ValueError):
             return _refuse_pr("invalid_body_file")
         if not eff_body.strip():
