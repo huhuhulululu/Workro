@@ -663,6 +663,7 @@ class Journal:
         self.hosted = hosted
         self.record = read_json(self.path, "invalid_ship_state") if os.path.lexists(self.path) else None
         self.rebound = False
+        self.target_evidence = None
 
     def save(self, **values):
         next_record = {**(self.record or {}), **values}
@@ -677,21 +678,30 @@ class Journal:
             self.rebound = False
             return
         if self.record is None:
-            self.save(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
+            self.save(**self.fresh(binding))
             return
         self.match(binding)
 
-    def stale(self, previous, main, phase):
-        """Allow a fresh gate on a main move or a recorded terminal gate failure."""
+    def fresh(self, binding):
+        # The binding digest covers the queue too. The target's own digest lets a queue change be told apart.
+        return dict(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None,
+                    target_evidence=self.target_evidence)
+
+    def stale(self, previous, main, phase, *, shrunk=False):
+        """Allow a fresh gate on a main move, a recorded terminal gate failure or a batch that lost queued heads."""
         if phase == "dispatching":
-            return previous.main != main and self.find_dispatched_run(previous, required=False) is not None
+            return (previous.main != main or shrunk) and self.find_dispatched_run(previous, required=False) is not None
         if phase not in ("new", "gating", "commenting", "commented"):
             return False
-        return previous.main != main or self.record.get("outcome") == "gate_failed"
+        return previous.main != main or shrunk or self.record.get("outcome") == "gate_failed"
+
+    def recorded_target_evidence(self, previous):
+        recorded = self.record.get("target_evidence")
+        return recorded or (previous.evidence if len(previous.heads) == 1 else None)
 
     def rebind(self, binding):
         # A new dispatch ID gives the new gate its own run claim and comment marker.
-        self.record = dict(binding=asdict(binding), dispatch=uuid.uuid4().hex, phase="new", run_id=None)
+        self.record = self.fresh(binding)
         self.rebound = True
 
     def match(self, binding, *, allow_main_change=False):
@@ -739,9 +749,31 @@ class Journal:
         run_id = self.record.get("run_id")
         reason = "run_binding_mismatch"
         require(type(run_id) is int and run_id > 0, reason)
+        if self.record.get("named"):
+            claim = self.named_claim(run_id)
+            require(self.task.head in claim.heads and claim.tree == binding.tree, reason)
+            return run_id
         path = self.directory / f"run-{run_id}.json"
         require(read_json(path, reason) == self.run_record(run_id, binding), reason)
         return run_id
+
+    def named_claim(self, run_id):
+        """Return the binding this state directory recorded when it dispatched the run."""
+        reason = "run_binding_mismatch"
+        claim = read_json(self.directory / f"run-{run_id}.json", reason)
+        require(isinstance(claim, dict) and claim.get("run_id") == run_id and isinstance(claim.get("dispatch"), str)
+                and re.fullmatch(r"[a-f0-9]{32}", claim["dispatch"]), reason)
+        binding = GateBinding.parse(claim)
+        require(binding.repo == self.hosted.repo.lower(), reason)
+        return binding
+
+    def adopt(self, run_id):
+        """Use a run dispatched for an earlier head of the batch. Its claim keeps the original binding."""
+        self.save(phase="gating", run_id=run_id, named=True)
+
+    def gate_main(self, binding):
+        """Return the main the recorded run was dispatched on."""
+        return self.named_claim(self.record["run_id"]).main if self.record.get("named") else binding.main
 
     def find_dispatched_run(self, binding, *, required=True):
         """Recover a received ID if interrupted between the two durable writes."""
@@ -823,39 +855,63 @@ def evidence_digest(tasks, lines):
     ])
 
 
-def binding_for(hosted, snapshot, main, tasks, lines):
+def binding_for(hosted, snapshot, main, tasks, lines, *, named_tree=None):
     target = tasks[-1]
     heads = [task.head for task in tasks]
     first, script_tree = snapshot.trees(main, [target.head, *heads[:-1]])
-    tree = snapshot.trees(main, heads)[1] if len(heads) > 1 else first
+    if script_tree == named_tree:
+        # The named run already covers this tree. Only the merge script's order applies to what remains.
+        tree = script_tree
+    else:
+        tree = snapshot.trees(main, heads)[1] if len(heads) > 1 else first
     require(tree == script_tree, "batch_order_tree_mismatch")
     return GateBinding(hosted.repo.lower(), target.pr, main, heads, tree, first, evidence_digest(tasks, lines))
 
 
-def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
+def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True, gate_run=None):
     """Bind this invocation to main. Only a real run (retry) re-binds a stale record;
     the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
     previous = GateBinding.parse(journal.record) if journal.record is not None else None
     recovering = phase in ("merging", "complete")
     basis = previous.main if recovering else main
-    stale = False
+    target, heads = tasks[-1], [task.head for task in tasks]
+    named_tree, stale, shrunk = None, False, False
+    if gate_run is not None and not recovering:
+        claim = journal.named_claim(gate_run)
+        named_tree = claim.tree if target.head in claim.heads else None
+        # Only a later call of a batch names a run, and a batch only ever loses heads.
+        shrunk = previous is not None and set(heads) < set(previous.heads)
+    elif previous is not None and journal.record.get("named"):
+        named_tree = previous.tree
     if not recovering:
         if previous is not None:
-            stale = retry and journal.stale(previous, main, phase)
+            stale = retry and journal.stale(previous, main, phase, shrunk=shrunk)
             require(stale or previous.main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks)
     lines = validate_tasks(hosted.repo, snapshot, tasks)
-    binding = binding_for(hosted, snapshot, basis, tasks, lines)
+    binding = binding_for(hosted, snapshot, basis, tasks, lines, named_tree=named_tree)
+    journal.target_evidence = evidence_digest([target], lines[-1:])
     if previous is not None:
-        comparison = binding
-        if stale and previous.main != main and previous.evidence != binding.evidence:
+        # The queue may change after a red gate or a batch dropout. The target's evidence stays bound.
+        queue_free = stale and (shrunk or journal.record.get("outcome") == "gate_failed")
+        recorded = journal.recorded_target_evidence(previous) if queue_free else None
+        bound = tasks if recorded is None else [target]
+        expected = recorded or previous.evidence
+        evidence = binding.evidence if recorded is None else journal.target_evidence
+        if stale and previous.main != main and evidence != expected:
             # A new merge base can change the carried range in the evidence digest.
             # Revalidate against the old main to distinguish that from changed evidence or risk.
-            previous_snapshot = Snapshot(engine, scratch, previous.main, tasks)
-            previous_lines = validate_tasks(hosted.repo, previous_snapshot, tasks)
-            comparison = replace(binding, evidence=evidence_digest(tasks, previous_lines))
+            previous_snapshot = Snapshot(engine, scratch, previous.main, bound)
+            evidence = evidence_digest(bound, validate_tasks(hosted.repo, previous_snapshot, bound))
+        comparison = replace(binding, evidence=evidence)
+        if recorded is not None:
+            require(evidence == expected, "evidence_mismatch")
+            require(previous.heads[-1] == target.head, "heads_mismatch")
+            comparison = replace(binding, evidence=previous.evidence)
+            if previous.heads != heads:
+                comparison = replace(comparison, heads=previous.heads, tree=previous.tree)
         journal.match(comparison, allow_main_change=stale)
         if stale:
             journal.rebind(binding)
@@ -864,10 +920,54 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
     return snapshot, binding, lines
 
 
-def check_gate(hosted, binding, run_id, deadline, interval, *, ready=False):
+def check_gate(hosted, binding, run_id, deadline, interval, *, ready=False, main=None):
     if not ready:
-        wait_for(lambda: hosted.gate_green(run_id, binding.main), deadline, interval, "gate_timeout")
+        wait_for(lambda: hosted.gate_green(run_id, main or binding.main), deadline, interval, "gate_timeout")
     hosted.check_tree(run_id, binding.tree)
+
+
+def named_gate_covers(hosted, journal, binding, run_id, deadline, interval):
+    """Return whether a named run already proves what this call would leave on main.
+
+    A run without a local claim, of another workflow or on a second attempt is refused.
+    A red run, or one for other heads or another tree, needs a new gate instead.
+    """
+    claim = journal.named_claim(run_id)
+    try:
+        green = hosted.gate_green(run_id, claim.main)
+        if journal.task.head not in claim.heads or claim.tree != binding.tree:
+            return False
+        if not green:
+            wait_for(lambda: hosted.gate_green(run_id, claim.main), deadline, interval, "gate_timeout")
+    except GateFailed:
+        return False
+    return True
+
+
+def merge_outcome_unknown(result, task):
+    """Recognize the line merge-pr.sh prints when the squash request got no answer."""
+    line = f"merge-pr: squash merge outcome unknown for PR {task.pr}; inspect main and PR merge status"
+    return line in result.stdout.decode("utf-8", errors="replace").splitlines()
+
+
+def merge_landed(hosted, task, interval):
+    """Read an unanswered squash. It counts as not merged only when two reads one interval apart are open."""
+    for first in (True, False):
+        pr = hosted.api(f"pulls/{task.pr}", reason="merge_unverified")
+        require(pr["number"] == task.pr and pr["head"]["sha"] == task.head, "merge_unverified")
+        if pr["merged"] is True:
+            return True
+        require(pr["merged"] is False and pr["state"] == "open", "merge_unverified")
+        if first:
+            time.sleep(interval)
+    return False
+
+
+def settle_unknown_merge(journal, hosted, task, interval):
+    """Resolve an unknown outcome left by an interrupted invocation before binding to a main."""
+    if (journal.phase() == "merging" and journal.record.get("merge_outcome") == "unknown"
+            and not merge_landed(hosted, task, interval)):
+        journal.save(phase="commented", merge_outcome=None)
 
 
 def merge_precheck(hosted, snapshot, binding, task):
@@ -889,18 +989,20 @@ def merge_precheck(hosted, snapshot, binding, task):
         raise
 
 
-def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, interval):
+def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, gate_run=None):
     task = tasks[-1]
     phase = journal.phase()
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            require(hosted.gate_green(run_id, journal.gate_main(binding)), "run_binding_mismatch")
         hosted.verify_merge(task, binding.main, binding.squash_tree)
         return "already_merged\n"
     if phase != "new":
         run_id = journal.find_dispatched_run(binding) if phase == "dispatching" else journal.verify_run(binding)
-        check_gate(hosted, binding, run_id, deadline, interval)
+        check_gate(hosted, binding, run_id, deadline, interval, main=journal.gate_main(binding))
+    elif gate_run is not None and named_gate_covers(hosted, journal, binding, gate_run, deadline, interval):
+        hosted.check_tree(gate_run, binding.tree)
     wait_for(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if phase == "commenting":
         journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
@@ -910,30 +1012,38 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
     return "\n".join(["would_merge", *carried_ranges(lines), ""])
 
 
-def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, lock_fds):
+def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, lock_fds, gate_run=None):
     task = tasks[-1]
     decision = lines[-1] + carried_ranges(lines[:-1])
     phase = journal.phase()
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            require(hosted.gate_green(run_id, journal.gate_main(binding)), "run_binding_mismatch")
         return journal.complete(binding, run_id, decision, journal.record["durations"])
 
     merge_precheck(hosted, snapshot, binding, task)
+    covered = (phase == "new" and gate_run is not None
+               and named_gate_covers(hosted, journal, binding, gate_run, deadline, interval))
     journal.pin(binding)
+    if covered:
+        journal.adopt(gate_run)
     run_id = journal.ensure_run(binding)
     gate_ready = False
     if phase != "new":
         try:
-            gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
+            gate_ready = hosted.gate_green(run_id, journal.gate_main(binding), inspect_rerun=True)
         except GateFailed:
+            if len(binding.heads) > 1:
+                # Another gate over the same heads cannot tell which one is red. The caller picks the next queue.
+                journal.save(outcome="gate_failed")
+                raise
             # A journal written before gate outcomes were recorded can still have a known failure.
             journal.rebind(binding)
             journal.pin(binding)
             run_id = journal.ensure_run(binding)
     try:
-        check_gate(hosted, binding, run_id, deadline, interval, ready=gate_ready)
+        check_gate(hosted, binding, run_id, deadline, interval, ready=gate_ready, main=journal.gate_main(binding))
     except GateFailed:
         # Record the known outcome so a retry dispatches a new gate instead of
         # rereading this run (a hosted rerun has run_attempt 2 and is never accepted).
@@ -945,7 +1055,7 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     # Review decisions and queued heads can change while the gate is running.
     hosted.check_open(tasks)
     require(validate_tasks(hosted.repo, snapshot, tasks) == lines, "evidence_mismatch")
-    require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+    require(hosted.gate_green(run_id, journal.gate_main(binding)), "run_binding_mismatch")
     durations = hosted.checks(task)
     require(durations, "required_checks_changed")
     hosted.pull(task)
@@ -960,6 +1070,17 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
         # A signal can leave a merge child running. Retry only after a normal exit.
         if exc.result.returncode < 0:
             raise
+        if merge_outcome_unknown(exc.result, task):
+            # Stay in merging until the pull request itself settles the outcome.
+            journal.save(merge_outcome="unknown")
+            try:
+                landed = merge_landed(hosted, task, interval)
+            except (Refused, KeyError, TypeError, AttributeError):
+                raise exc from None
+            if landed:
+                return journal.complete(binding, run_id, decision, durations)
+            journal.save(phase="commented", merge_outcome=None)
+            raise
         try:
             hosted.pull(task)
         except (Refused, KeyError, TypeError, AttributeError):
@@ -971,26 +1092,46 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
 
 
 @contextmanager
-def ship_lock(directory, main, *, readonly):
+def ship_lock(directory, main, *, readonly, read_main=None, timeout=0, interval=0):
+    """Hold the repo lock, then the lock of main. Yield main and the descriptors.
+
+    With read_main, main is read again once the repo lock is held.
+
+    A real run waits for a taken lock until the timeout, which is zero by default. A read-only preflight tries once.
+    """
     if not readonly:
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    # The repo lock also covers transitions to a new main and run ID ownership.
+    deadline = time.monotonic() + (0 if readonly else timeout)
     fds = []
-    try:
-        for name in ("repo.lock", f"main-{main}.lock"):
-            flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
+
+    def acquire(name):
+        flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
+        try:
+            fd = os.open(directory / name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except FileNotFoundError:
+            if readonly:
+                return
+            raise
+        fds.append(fd)
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
+
+        def locked():
             try:
-                fd = os.open(directory / name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            except FileNotFoundError:
-                if readonly:
-                    continue
-                raise
-            fds.append(fd)
-            require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield tuple(fds)
-    except BlockingIOError:
-        raise Refused("ship_busy") from None
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                require(not readonly, "ship_busy")
+                return False
+            return True
+
+        wait_for(locked, deadline, interval, "ship_busy")
+
+    try:
+        # The repo lock also covers transitions to a new main and run ID ownership.
+        acquire("repo.lock")
+        # The previous holder may have merged, so a main read before the lock is out of date.
+        main = read_main() if read_main else main
+        acquire(f"main-{main}.lock")
+        yield main, tuple(fds)
     finally:
         for fd in fds:
             os.close(fd)
@@ -1017,7 +1158,10 @@ def parse_args(argv):
     parser.add_argument("--queued", action="append", default=[], type=Path, metavar="JSON",
                         help="ordered queued PR specifications with pr, head, base_sha, risk, engine_state_dir, "
                              "verdicts, and either allowed_files or task_file")
-    parser.add_argument("--timeout", type=float, default=3600, help="seconds to wait for gate and checks")
+    parser.add_argument("--gate-run", type=int, metavar="RUN_ID",
+                        help="reuse this recorded gate run of the same batch when it covers the resulting tree")
+    parser.add_argument("--timeout", type=float, default=3600,
+                        help="seconds to wait for the repository lock, and then for gate and checks")
     parser.add_argument("--poll-interval", type=float, default=10, help="seconds between polls")
     parser.add_argument("--check-only", action="store_true",
                         help="read-only preflight, including any recorded gate and current required checks")
@@ -1030,6 +1174,7 @@ def main(argv=None):
         require(REPO.fullmatch(args.repo) and ".." not in args.repo, "invalid_repo")
         require(math.isfinite(args.timeout) and args.timeout > 0 and math.isfinite(args.poll_interval)
                 and args.poll_interval >= 0, "invalid_timeout")
+        require(args.gate_run is None or args.gate_run > 0, "invalid_gate_run")
         engine = os.path.realpath(args.engine)
         require(Path(engine).is_dir(), "invalid_checkout")
         state = Path(resolve_state_dir(args.state_dir))
@@ -1046,20 +1191,24 @@ def main(argv=None):
         journal = Journal(directory, target, hosted)
         if journal.record is None:
             with tempfile.TemporaryDirectory() as scratch:
-                prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
-        with ship_lock(directory, main_sha, readonly=args.check_only) as lock_fds:
+                prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks, gate_run=args.gate_run)
+        with ship_lock(directory, main_sha, readonly=args.check_only, read_main=hosted.main_sha,
+                       timeout=args.timeout, interval=args.poll_interval) as (main_sha, lock_fds):
             # Reopen state under lock to observe dispatches made during preflight.
             journal = Journal(directory, target, hosted)
             try:
+                if not args.check_only:
+                    settle_unknown_merge(journal, hosted, target, args.poll_interval)
                 deadline = time.monotonic() + args.timeout
                 with tempfile.TemporaryDirectory() as scratch:
                     snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
-                                                       retry=not args.check_only)
+                                                       retry=not args.check_only, gate_run=args.gate_run)
                     if args.check_only:
-                        mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
+                        mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval,
+                                          args.gate_run)
                     else:
                         mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
-                                       args.poll_interval, lock_fds)
+                                       args.poll_interval, lock_fds, args.gate_run)
             except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
                 reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
                 if (not args.check_only and journal.record is not None

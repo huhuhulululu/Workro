@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_s9_ship_fix
-from tests.test_ship import BASE, CHANGE, HEAD, MAIN, OTHER, OUTSIDE, REPO, RUN, SQUASH, Interrupted
+from tests.test_ship import (BASE, BATCH, CHANGE, HEAD, MAIN, OTHER, OUTSIDE, QUEUED, REPO, RUN, SQUASH, TREE,
+                             Interrupted)
 from workro.ledger import Ledger
 from workro.ship import Journal
 
@@ -305,6 +306,62 @@ class ShipMainMoved(unittest.TestCase):
         self.assertNotEqual(record["binding"]["evidence"], old_binding["evidence"])
         self.assertEqual([item["base_sha"] for item in cli.dispatches], [remote.main, main])
         self.assertEqual(cli.merges, [["7", head, "--run", str(RUN + 1)]])
+
+    def red_batch_gate(self):
+        self.cli.gate_tree = BATCH
+        self.outcomes = ["failure"]
+        self.cli.refuse("gate_failed", queue=True)
+        self.assertEqual((self.record()["outcome"], self.record()["binding"]["heads"]), ("gate_failed", [QUEUED, HEAD]))
+        self.cli.gate_tree = TREE
+
+    def test_red_batch_gate_allows_a_queue_change_only(self):
+        for moved in (False, True):
+            with self.subTest(main_moved=moved):
+                self.cli.state = self.cli.root / f"moved-{moved}"
+                self.runs.clear()
+                self.cli.dispatches.clear()
+                self.cli.calls.clear()
+                self.cli.merged = False
+                self.move_main(MAIN)
+                self.red_batch_gate()
+                if moved:
+                    self.move_main(OTHER)
+                self.cli.success()
+                self.assertEqual([item["head_shas"] for item in self.cli.dispatches], [f"{QUEUED} {HEAD}", HEAD])
+
+    def test_red_batch_gate_keeps_the_target_bound(self):
+        ledger = Ledger(self.cli.task["engine_state_dir"])
+        writer = next(event for event in ledger.read_events() if event["node"] == "writer")
+        ledger.append(dict(writer, risk="normal"))
+        self.red_batch_gate()
+        task, before = dict(self.cli.task), self.state_files()
+
+        def refused(reason, **changes):
+            self.cli.task = dict(task, **changes)
+            self.cli.refuse(reason)
+            self.assertEqual(self.state_files(), before)
+            self.assertEqual((len(self.cli.dispatches), self.cli.merges), (1, []))
+
+        refused("evidence_mismatch", allowed_files=[CHANGE, "src/more.py"])
+        self.cli.blind = None
+        refused("evidence_mismatch", risk="normal", verdicts=task["verdicts"][:1])
+        self.cli.blind = "success"
+        self.cli.prs[7] = OTHER
+        refused("pr_head_mismatch")
+        self.cli.prs[7] = HEAD
+        # The same approval under another report path is other evidence.
+        report = Path(task["engine_state_dir"]) / task["verdicts"][0]
+        report.with_name("other.json").write_bytes(report.read_bytes())
+        ledger.append(dict(type="receipt", node_type="review", node=report.stem, status="completed", report_path="other.json"))
+        refused("evidence_mismatch", verdicts=["other.json", *task["verdicts"][1:]])
+
+    def test_green_batch_gate_keeps_its_queue(self):
+        self.cli.gate_tree = BATCH
+        self.cli.stop_at = "gate"
+        with self.assertRaises(Interrupted):
+            self.cli.invoke(queue=True)
+        self.cli.refuse("heads_mismatch")
+        self.assertEqual(len(self.cli.dispatches), 1)
 
     def test_rebound_gate_refuses_artifact_for_another_tree(self):
         self.cli.interrupt_at("gate")

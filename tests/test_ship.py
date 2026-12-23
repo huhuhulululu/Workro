@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import hashlib
 import io
 import json
@@ -15,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_accept_exec import _seed_review_split
-from workro import accept_core, accept_remote, accept_store
+from workro import accept_core, accept_remote, accept_store, ship
 from workro.ledger import Ledger
 
 
@@ -737,6 +738,126 @@ class ShipTest(unittest.TestCase):
         self.assertEqual(len(self.dispatches), 1)
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.calls.count("failure"), 0)
+
+    def hold_lock(self):
+        directory = self.state / accept_core._canonical_sha256(REPO)
+        directory.mkdir(parents=True, exist_ok=True)
+        holder = open(directory / "repo.lock", "w")
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        return holder
+
+    def test_s7_lock_freed_after_a_wait_uses_the_new_main(self):
+        holder, waits = self.hold_lock(), []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == 2:
+                # The holder merged something before it released the lock.
+                self.main = self.parent = self.run["head_sha"] = OTHER
+                self.ancestry.add((BASE, OTHER))
+                self.merge_bases[OTHER, HEAD] = BASE
+                holder.close()
+
+        with patch.object(ship.time, "sleep", sleep):
+            self.success()
+        self.assertEqual(len(waits), 2)
+        self.assertEqual(self.dispatches, [{"base_sha": OTHER, "head_shas": HEAD}])
+        self.assertEqual([path.name for path in self.state.rglob("main-*.lock")], [f"main-{OTHER}.lock"])
+
+    def test_s7_lock_wait_ends_at_the_timeout(self):
+        self.hold_lock()
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += max(seconds, 0.25)
+
+        with patch.object(ship.time, "sleep", sleep), patch.object(ship.time, "monotonic", lambda: clock[0]):
+            result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ship_busy", result.stderr)
+        self.assertEqual(clock[0], 1.0)
+        self.assertEqual(self.calls, [])
+
+    def test_s7_check_only_does_not_wait_for_the_lock(self):
+        self.hold_lock()
+        with patch.object(ship.time, "sleep", side_effect=AssertionError("waited")):
+            result = self.invoke(check_only=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ship_busy", result.stderr)
+
+    def unknown_merge(self, *, merged_on_read=None, line=True):
+        """End merge-pr.sh without an answer. The squash lands before the given read, if any."""
+        self.merge_result = "open"
+        events, run, gh = [], self.fake_run, self.gh
+
+        def fake_run(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if str(argv[0]).endswith("merge-pr.sh") and "--run" in argv and self.merge_result == "open":
+                events.append("merge")
+                text = "merge-pr: squash merge outcome unknown for PR 7; inspect main and PR merge status\n"
+                return subprocess.CompletedProcess(argv, 9, b"notice\n" + text.encode() if line else b"notice\n", b"")
+            return result
+
+        def read(args, payload):
+            if events and args[1] == f"repos/{REPO}/pulls/7":
+                events.append("read")
+                if events.count("read") == merged_on_read:
+                    self.merged, self.main = True, SQUASH
+            return gh(args, payload)
+
+        self.fake_run, self.gh = fake_run, read
+        return events
+
+    def sleeping(self, events):
+        return patch.object(ship.time, "sleep", lambda seconds: events.append("sleep"))
+
+    def journal(self):
+        path, = self.state.rglob(f"ship-{HEAD}.json")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_s6_unknown_outcome_merged_on_either_read(self):
+        for read, expected in ((1, ["merge", "read"]), (2, ["merge", "read", "sleep", "read"])):
+            with self.subTest(read=read):
+                self.state = self.root / f"ship-{read}"
+                self.merged, self.main = False, MAIN
+                self.merges.clear()
+                run, gh = self.fake_run, self.gh
+                events = self.unknown_merge(merged_on_read=read)
+                with self.sleeping(events):
+                    self.success()
+                self.assertEqual(events[:len(expected)], expected)
+                self.assertEqual((events.count("merge"), len(self.merges)), (1, 1))
+                self.assertEqual(self.journal()["phase"], "complete")
+                self.fake_run, self.gh = run, gh
+
+    def test_s6_unknown_outcome_open_twice_allows_the_retry(self):
+        events = self.unknown_merge()
+        with self.sleeping(events):
+            self.refuse("merge_failed")
+        self.assertEqual(events, ["merge", "read", "sleep", "read"])
+        self.assertEqual(self.journal()["phase"], "commented")
+        self.merge_result = "merged"
+        self.success()
+        self.assertEqual((len(self.merges), len(self.dispatches)), (2, 1))
+
+    def test_s6_unknown_outcome_interrupted_after_one_open_read(self):
+        events = self.unknown_merge()
+        with patch.object(ship.time, "sleep", side_effect=Interrupted()), self.assertRaises(Interrupted):
+            self.invoke()
+        self.assertEqual((self.journal()["phase"], events), ("merging", ["merge", "read"]))
+        # The resumed run reads twice again before it calls the script.
+        self.merge_result, order = "merged", []
+        with patch.object(ship.time, "sleep", lambda seconds: order.append((events.count("read"), len(self.merges)))):
+            self.success()
+        self.assertEqual((order, len(self.merges)), ([(2, 1)], 2))
+
+    def test_s6_exit_without_the_unknown_line_is_a_known_failure(self):
+        events = self.unknown_merge(line=False)
+        with self.sleeping(events):
+            self.refuse("merge_failed")
+        self.assertEqual(events, ["merge", "read"])
+        self.assertEqual(self.journal()["phase"], "commented")
 
     def test_s8_check_only_would_merge(self):
         self.assertEqual(self.success(check_only=True), "would_merge\n")
