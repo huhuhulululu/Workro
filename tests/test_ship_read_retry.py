@@ -100,7 +100,7 @@ class ShipReadRetry(unittest.TestCase):
             return self.faults.pop(0)(real)
         return real()
 
-    def ship(self, target=None, faults=(), *, first=0, timeout=1000):
+    def ship(self, target=None, faults=(), *, first=0, timeout=1000, check_only=False):
         """Invoke ship. The faults answer the reads named target from the given position on."""
         self.reads, self.clock = [], Clock()
         self.target, self.first, self.faults = target, first, list(faults)
@@ -112,7 +112,7 @@ class ShipReadRetry(unittest.TestCase):
             return args
 
         with patch.object(ship, "parse_args", parsed), patch.object(ship, "time", self.clock):
-            result = self.cli.invoke()
+            result = self.cli.invoke(check_only=check_only)
         self.assertNotIn(SECRET, result.stderr)
         self.assertEqual(self.faults, [], "each fault must be used")
         return result
@@ -308,6 +308,40 @@ class ShipReadRetry(unittest.TestCase):
         self.assertEqual(self.reads.count("run"), 1)
         self.assertEqual(self.sent(), (1, 0, 0))
         self.assert_merged(self.ship(), pauses=0)
+
+    def test_gate_and_checks_reads_use_the_existing_deadline(self):
+        for check_only in (True, False):
+            with self.subTest(phase="merging", check_only=check_only):
+                self.start()
+                self.reads, self.target = [], None
+                self.cli.interrupt_at("after_merge")
+                result = self.ship("run", [ERROR] * 2, timeout=10, check_only=check_only)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stderr.splitlines()[-1], "workro-ship: run_binding_mismatch server_error")
+                self.assertEqual(self.clock.pauses, [7, 3])
+                self.assertEqual(self.reads.count("run"), 2)
+                self.assertEqual(self.sent(), (1, 1, 1))
+                if not check_only:
+                    self.assertEqual(self.cli.statuses[-1]["description"], "run_binding_mismatch")
+                    self.assert_merged(self.ship(), pauses=0)
+
+        self.start()
+        self.assert_merged(self.ship(), pauses=0)
+        reads = self.reads
+        for name, reason in (("run", "run_binding_mismatch"), ("pr_checks", "checks_unverified"),
+                             ("check_page", "checks_unverified")):
+            positions = [index for index, seen in enumerate(reads) if seen == name]
+            self.assertEqual(len(positions), 2)
+            with self.subTest(phase="post_wait", read=name):
+                self.start()
+                result = self.ship(name, [ERROR] * 2, first=positions[1], timeout=10)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stderr.splitlines()[-1], f"workro-ship: {reason} server_error")
+                self.assertEqual(self.cli.statuses[-1]["description"], reason)
+                self.assertEqual(self.clock.pauses, [7, 3])
+                self.assertEqual(self.reads.count(name), 3)
+                self.assertEqual(self.sent(), (1, 0, 1))
+                self.assert_merged(self.ship(), pauses=0)
 
     def test_writes_are_sent_once(self):
         def failed_write(part):

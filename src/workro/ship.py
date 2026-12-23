@@ -1080,7 +1080,8 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            with hosted.read_deadline(deadline):
+                require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         hosted.verify_merge(task, binding.main, binding.squash_tree)
         return "already_merged\n"
     if phase != "new":
@@ -1102,7 +1103,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     if phase in ("merging", "complete"):
         run_id = journal.verify_run(binding)
         if phase == "merging":
-            require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+            with hosted.read_deadline(deadline):
+                require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         return journal.complete(binding, run_id, decision, journal.record["durations"])
 
     merge_precheck(hosted, snapshot, binding, task)
@@ -1131,8 +1133,9 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     # Review decisions and queued heads can change while the gate is running.
     hosted.check_open(tasks)
     require(validate_tasks(hosted.repo, snapshot, tasks) == lines, "evidence_mismatch")
-    require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
-    durations = hosted.checks(task)
+    with hosted.read_deadline(deadline):
+        require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
+        durations = hosted.checks(task)
     require(durations, "required_checks_changed")
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
