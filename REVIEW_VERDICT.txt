@@ -1,0 +1,12 @@
+VERDICT: APPROVE
+NONCE: f7b76bbd5fad569bb45ab8a4
+SHA: 8a4298c3ff23b234d61a62309c57b48a11288dee
+No blocking findings. The task text and the original goal state the same requirements, numbers and limits. The diff stays inside the allowed files.
+
+Checked: missing observations write no row and release, stop or dispatch nothing; the 120 s limit starts at the first failure, is reset by a good answer and is capped by the collection deadline; the configuration gate runs before every call; another dispatch and "no such dispatch" end the loop after one call.
+
+Tests run: test_remote_poll_missing (10), test_orca_remote (18), test_s9_unknown_seat (19) pass; all 113 tests of test_remote_dispatch pass; 14 neighbouring collection and review suites were run, 12 pass completely. The two failures there also fail on BASE in this container, so they are not caused by this change: test_s9_agy_cloud_ask test_r3_1_exit_zero_without_valid_result_pushes_unmarked_commit and test_s9_g1_push test_resume_with_read_only_publish_lock_stops_until_writable. The full suite was not run.
+
+NOTE 1: tests/test_remote_dispatch.py test_collect_poll_states_failed_waiting_unknown_and_deadline, case "unknown", now waits about 120 real seconds (measured 120.8 s) because it replaces neither clock nor pause. It still passes. The file is outside the allowed files and the first commit message names it; a follow-up should inject the clock and the pause.
+NOTE 2: src/workro/remote_dispatch.py:2778 recognises "no such dispatch" by a fixed list of codes and phrases. Another wording, for example "No dispatch found for <id>", or a bare not_found code, is treated as missing and ends after 120 s with the same reason and rows instead of at once. The repository holds no sample of the real Orca wording, so this could not be confirmed.
+NOTE 3: with poll_interval_s of 120 or more the pause is cut to the limit and no second call is made, so one failure still ends the collection, only later. The default of 15 s is not affected.
