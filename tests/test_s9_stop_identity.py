@@ -64,12 +64,23 @@ def unmaterialized_show(did: str, stage: str = "worktree_create") -> dict:
                      "processIncarnation": None, "completedAt": 1},
         "worker": {"dispatchId": did, "state": "failed", "stage": stage, "agentTerminalHandle": None,
                    "worktreeId": None, "effects": [], "residualResources": []},
-        "projection": {"dispatchId": did, "stage": {"worker": "failed", "dispatch": "failed", "detail": stage},
+        "projection": {"dispatchId": did, "stage": {"worker": "failed", "dispatch": "failed", "detail": stage,
+                                                   "activity": "unknown"}, "workspace": None,
+                       "evidence": {"durable": True, "liveStatus": "unavailable", "lastObservedAt": None},
                        "outcome": "failed", "resource": {"state": "absent", "reason": "not_materialized"},
                        "liveness": ({"verdict": "exited", "source": "execution_host"} if stage == "released"
                                     else {"verdict": "unverifiable", "reason": "missing_status"})},
         "terminal": None, "terminalResource": None, "observation": {"status": "unattached", "exactWorker": False},
     }
+
+
+def unmaterialized_row(did, stage="worktree_create"):
+    projection = unmaterialized_show(did, stage)["projection"]
+    projection.update(role="worker", parent=None, provider=None, host={"kind": "local", "id": "local"},
+                      nextAction={"kind": "none", "argv": []}, attention={"categories": ["failure"], "requiresAction": True})
+    return {"dispatchId": did, "taskId": successor.synth_task(did), "workerState": "failed", "dispatchStatus": "failed",
+            "agentTerminalHandle": None, "terminalState": None, "coordinatedFrom": None, "resource": None,
+            "projection": projection}
 
 
 def conflicting_activity(record, stage):
@@ -91,6 +102,25 @@ def conflicting_activity(record, stage):
     yield projection, "liveness", dict(missing, reason="other")
     yield projection, "liveness", dict(missing, extra=True)
     yield record, "history", [{"liveness": "live"}]
+    for state in ("active", "live", "reclaimable", False):
+        yield record, "terminalState", state
+    yield record, "terminalHandle", "term_x"
+    yield record, "resource", {"state": "absent", "reason": "not_materialized", "terminalHandle": "term_x"}
+    for resource in (False, {}, {"state": "present", "terminalHandle": "term_x"},
+                     {"state": "present", "reason": "not_materialized"}, {"state": "absent"},
+                     {"state": "absent", "reason": "other"}):
+        yield record, "resource", resource
+        yield projection, "resource", resource
+    for observation in (False, {"status": "attached"}, {"status": "other"}, {"exactWorker": False},
+                        {"status": "unattached", "exactWorker": True}, {"status": "unattached", "exactWorker": 0}):
+        yield record, "observation", observation
+    yield projection, "stage", {"activity": "running"}
+    yield record, "taskId", "task_other"
+    yield projection, "taskId", "task_other"
+    for nested in ({"taskId": "task_other"}, {"terminalState": "released"}, {"terminalHandle": "term_x"},
+                   {"resource": {"state": "present"}}, {"observation": {"status": "attached"}},
+                   {"projection": {"stage": {"activity": "running"}}}):
+        yield record, "history", [nested]
     if stage == "released":
         yield projection, "liveness", missing
 
@@ -139,6 +169,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
         did = row["dispatchId"]
         for stage in ("worktree_create", "released"):
             full = orca.origins[did] = unmaterialized_show(did, stage)
+            row.update(unmaterialized_row(did, stage))
             for record in (full, row):
                 for block, key, value in conflicting_activity(record, stage):
                     with self.subTest(stage=stage, full=record is full, key=key, value=value), patch.dict(block, {key: value}):
@@ -150,16 +181,13 @@ class StopIdentityTests(successor._StopSuccessorCase):
                 code, rows, _ = self._release(orca)
                 self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
                 self.assertEqual(self._seats(), 1)
-        with patch.dict(orca.origins[did], unmaterialized_show(did)), patch.dict(row["projection"], liveness={
-            "verdict": "unverifiable", "reason": "missing_status",
-        }):
-            self._assert_released(self._release(orca))
+        self._assert_released(self._release(orca))
 
     def _open_unmaterialized(self, count=1):
         orca = self._open_origin(local_rows=count, remote_rows=0)
         for row in orca.others:
             did = row["dispatchId"]
-            row.update(workerState="failed", dispatchStatus="failed")
+            row.update(unmaterialized_row(did))
             orca.origins[did] = unmaterialized_show(did)
         _stopped(orca)
         return orca
@@ -173,6 +201,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
         orca = self._open_unmaterialized()
         did = orca.others[0]["dispatchId"]
         result = orca.origins[did] = unmaterialized_show(did, "released")
+        orca.others[0].update(unmaterialized_row(did, "released"))
         missing = object()
         for block, changes in (
             (result, {"terminal": [missing, {}], "terminalResource": [missing, {}], "cached": [True],
@@ -201,6 +230,7 @@ class StopIdentityTests(successor._StopSuccessorCase):
         orca = self._open_unmaterialized()
         _stopped(orca)
         for change in ({"agentTerminalHandle": "term_x"}, {"resource": {"worktreeId": "wt_x"}},
+                       {"terminalState": "active"}, {"terminalState": "released"},
                        {"agentTerminalHandle": "term_x", "resource": {"worktreeId": "wt_x"}},
                        {"projection": {"resource": {"worktreeId": "wt_x"}}}, {"taskId": None}):
             with self.subTest(change=change), patch.dict(orca.others[0]):
