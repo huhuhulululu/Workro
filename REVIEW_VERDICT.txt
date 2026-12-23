@@ -1,0 +1,15 @@
+VERDICT: REJECT
+NONCE: d7ea86378b585ebf5d6274e4
+SHA: 482f184c2e0dfbdb259ece2905e1402ca44ff44d
+BLOCK src/workro/slot_hold.py:409 (_CapacityWait.acquire -> resume_clock), src/workro/accept_policy.py:1156 (hold_review_clock): a capacity wait still uses up the review clock.
+Invariant (goal 2): "The time in which the rework writer waits for a free seat or for capacity does not count". Acceptance C: "A rework writer that waits 20 minutes for a seat and then delivers: the order goes on to the review of the next round."
+Cause: run_json (bin/workro-run:113) sleeps at most 0.25 s per poll. The clock is held only during that sleep and restarts before each repeated route/dispatch process, so every poll of the wait is charged. A wait is mostly polls, not sleep.
+Reproducer: take the fixture of tests/test_resume_after_backpressure.py, let pause advance the clock by the seconds it is given (at most 0.25), free the capacity after 1200 s, and set the cost of route and dispatch to 1 s. Both cases end for good with "review stop-loss elapsed (12-minute coordination budget...)":
+  seat full (max_inflight_dispatches): needs_human after 899.75 s, 720 route calls, no launch.
+  pool full (host_pool_caps): needs_human after 809.75 s, 360 route and 360 dispatch calls, no launch.
+Size in practice: a real route process that exits early (capacity_source_missing) took about 0.22 s here. By calculation, two such calls per 0.25 s sleep spend 12 minutes in about 19 minutes of waiting; full calls are slower. This is below the 20 minutes of C and below the default capacity wait of 1800 s.
+Why the tests pass: test_wait_for_a_seat_or_for_capacity_is_not_counted replaces one sleep of at most 0.25 s by a single jump of 20 minutes, so it has one retry instead of thousands. test_repeated_capacity_refusals_charge_route_and_dispatch_time asserts the charging of retries.
+Suggested fix: keep the clock held from the first capacity refusal until a try is no longer refused for capacity (the present capacity wait still bounds it), and test C with sleeps of at most 0.25 s and a non-zero call cost.
+NOTE task text against the original goal: no departure found.
+NOTE goal 1 (reopened claim, new fence, submit and open-launch guards, other receipts, all_lanes_failed): no blocking finding.
+NOTE checks: tests.test_resume_after_backpressure, tests.test_s9_slot_hold, tests.test_s9_rework_writer_fallback and tests.test_s9_review_leg_deadline pass; the last three were run in parallel parts, not as the exact Verify commands. The full suite was not run.
