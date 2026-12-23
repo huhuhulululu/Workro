@@ -1,0 +1,60 @@
+# 用 workro go 发起并跟进一次运行
+
+把下面的订单保存为 `order.md`。将订单和启动命令里的 `owner/name` 换成已配置的目标仓库，并按该仓库实际情况填写文件和验收命令。
+
+```text
+Title: 在 README 中加入运行指南入口
+This is one task. Do not split it.
+Tier: normal. Repo: owner/name.
+Allowed files: README.md
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_docs_cli
+Size: about 5 lines including tests.
+Goal: 在 README.md 的新读者入口中加入 docs/go.md 的链接。
+Acceptance: 从该列表点击链接可打开运行指南，Verify 命令通过。
+```
+
+解析器允许省略 `Title:` 和 `Size:`，但缺少单任务声明、与命令匹配的 `Tier:` 或 `Repo:`、`Allowed files:`，或没有任何 `Verify:` 行，都会转交模型拆分。
+
+## 启动并看进度
+
+```sh
+workro go "$(cat order.md)" --repo owner/name --risk normal
+```
+
+`--risk` 默认为 `normal`。单任务直通支持 `normal` 和 `high`，须与 `Tier:` 一致。CLI 也接受 `small`，此时走模型拆分。
+要让运行在关闭终端后继续，从 Orca 会话外的 shell 启动。看到 `waiting` 和 `handed_off:` 后即可退出，新会话接手续跑。在 Orca 会话内启动则由当前会话执行。
+
+启动命令尚未返回时，可在另一终端查看状态目录（默认 `~/.config/workro/state`）下 `entry` 中的新文件夹。文件夹名就是运行 ID，可用其中的 `goal.md` 核对订单。命令返回时末行 JSON 的 `run` 也给出这个 ID。
+
+```sh
+state=${WORKRO_STATE_DIR:-"$HOME/.config/workro/state"}
+ls -t "$state/entry"
+run=替换为上面查到的运行ID
+cat "$state/entry/$run/journal.json"
+```
+
+`phase` 依次为 `handoff`（交接）、`split`（拆单）、`drive`（执行并开 PR）、`ship`（交付）。`status` 显示当前状态，`reason` 说明原因，`next_command` 在需要时给出下一条命令。最后一阶段的 `done` 表示完成。
+
+## 停下后怎么做
+
+下表的“续跑”指在同一状态目录下执行 `workro go --resume "$run"`，只传运行 ID。若启动被拒且 `run` 为空，修复原因后重跑上面的完整启动命令，保留原 `--repo` 和 `--risk`。
+
+| reason | 下一步 |
+| --- | --- |
+| `handed_off:` 后跟会话 ID | 到该 Orca 会话看进度，它已收到续跑命令。 |
+| `handoff_start_unknown`、`handoff_launch_failed`、`handoff_launch_unparsed` | 先在 Orca 核对上次启动记录。若已启动，跟进原会话。确认未启动后，在一个 Orca 会话内续跑原 ID。 |
+| `run_busy`、`workro_inflight_cap` | 等持锁运行结束或派工名额释放，若本次仍停着就续跑。 |
+| `awaiting_files` | 看 stderr 所列旧运行和重叠文件。若旧运行已停，按其 `resume=` 命令处理旧运行和未结 PR。冲突解除后，若当前运行已退出，再续跑当前 ID。 |
+| `repo_policy_missing_entry`、`bot_repo_flag_missing`、`bot_repo_flag_false`、`bot_repo_level_not_enabled` | 与仓库维护者核对目标仓库及准入配置，确认获准后再按原参数运行。 |
+| `missing_repo_checkout`、`base_sha_unavailable`、`engine_pointer_missing` | 分别恢复配置的仓库检出、远端 main 的读取或引擎部署指针。有原运行日志就续跑，否则重跑启动命令。 |
+| `invalid_run`、`unknown_run`、`run_lock_unavailable`、`entry_state_unavailable` | 核对状态目录及运行 ID，恢复原日志目录的读写和加锁权限后续跑。 |
+| `plan_dir_incomplete` | 从备份恢复该运行原计划中缺失的 spec 和对应的任务文本（如 `order.json` 和 `order.md`）后续跑。无法恢复时，用原订单重新启动。 |
+| `scope`、`plan_check`、`data_level_policy_mismatch`、`placement_constraint_policy_mismatch` | 修正 `order.md` 后用原仓库和原风险级别重新发单。例如原单是 high，就用 `workro go "$(cat order.md)" --repo owner/name --risk high`。 |
+| `missing_pr`、`missing_verdict_file`、`missing_merge` | 请控制器核对该子任务的 PR、审阅记录或合并结果，补齐对应记录后续跑。 |
+| `pr_not_open`、`head_moved` | 请控制器核对原 PR 与记录的 head。可恢复为原 head 的开放 PR 时续跑，若须更换提交则重新发单审阅。 |
+| `awaiting_signature`、`invalid_signature`、`rejected` | 请审阅控制器核对签名及拒审意见。原 head 获批后，若运行已退出就续跑。需要改动提交时重新发单审阅。 |
+| `deploy_by_hand` | 执行 `next_command` 中针对该合并提交的部署命令。 |
+| `deploy_unconfirmed` | 请部署方对照各目标的实际提交查明上次部署的结果。空回执会在续跑时再次触发此原因，由部署方根据核实的结果恢复。 |
+| `deploy_refused`、`main_moved`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
+
+在自动交付的工作流仓库中，发起人只需跟进 PR。审阅控制器以可信签名者身份，在运行记录的 PR head 提交上签发 commit status。`--risk high` 要求 `88/review` 和 `88/blind` 均为 `success`。运行等待两项通过，再自动合并并按配置部署。获准以 `local_only`、`no_self_merge` 运行的产品仓在 `done` / `prs_open` 时交回开放的 PR，由产品 bot 做真机验收和合并。
