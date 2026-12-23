@@ -131,6 +131,74 @@ class ActivePeerTests(wait_fixtures.EntryWaitCase):
         with self._hold_run_lock(younger):
             self._assert_goes_on("older")
 
+    def test_later_wave_wait_preserves_open_pr_and_unreadable_prior_ledger(self):
+        younger = self._younger(OPENED, wave=2, extra_engine_dirs=("engine",),
+                                children=[{"pr": 11, "spec": "first.spec.json"}], merges={"11": self.sha1})
+        with self._hold_run_lock(younger):
+            with self.subTest(evidence="open PR"):
+                self._older()
+                self._assert_waits("older", "younger", "#17")
+            (younger / "engine-w2/ledger.jsonl").unlink()
+            prior = younger / "engine/ledger.jsonl"
+            prior.write_text("{")
+            with self.subTest(evidence="unreadable ledger"):
+                self._older()
+                self._assert_waits("older", "younger", f"unreadable ledger={prior}")
+            prior.write_text("")
+            self._older()
+            self._assert_goes_on("older")
+
+    def test_bad_pr_metadata_does_not_hide_a_younger_writer(self):
+        younger = self._younger(SENT)
+        with self._hold_run_lock(younger):
+            for changes in ({"merges": {"broken": ""}}, {"children": ["broken"]},
+                            {"children": [{"pr": "broken", "engine_state_dir": ["broken"]}]}):
+                with self.subTest(changes=changes):
+                    self._older()
+                    self._edit(younger, **({"merges": {}, "children": []} | changes))
+                    self._assert_waits("older", "younger", "src/pkg/alpha.py")
+
+    def test_unreplayable_event_in_younger_ledger_blocks(self):
+        self._older()
+        younger = self._younger(SENT, dict(SENT, node=[]))
+        with self._hold_run_lock(younger):
+            self._assert_waits("older", "younger", f"unreadable ledger={younger / 'engine/ledger.jsonl'}")
+
+    def test_unreadable_journal_of_known_younger_peer_during_wait(self):
+        self._older()
+        first = self._make_peer_run("first", started_at=50, plan_specs=SPECS, children=[{"pr": 11}])
+        younger = self._younger()
+
+        def settle_first(poll, _seconds):
+            if poll == 1:
+                self._edit(first, merges={"11": self.sha1})
+                (younger / "journal.json").write_text("{")
+                (younger / "engine/ledger.jsonl").write_text("{")
+
+        deps = self._wait_deps(deadline=15, on_sleep=settle_first)
+        result, err = self._resume("older", deps)
+        self.assertEqual(result["reason"], "awaiting_ship", err)
+        self.assertIn("dead run first", err)
+        self.assertNotIn("younger", err)
+        self.assertEqual(deps._clock.sleeps, [5])
+        self.assertEqual(len(deps.drive_journals), 1)
+
+    def test_known_younger_writer_is_rechecked_even_if_journal_read_fails(self):
+        self._older()
+        younger = self._younger(SENT)
+
+        def finish_writer(poll, _seconds):
+            if poll == 1:
+                (younger / "journal.json").write_text("{")
+            elif poll == 2:
+                self._append(younger, ENDED)
+
+        deps = self._wait_deps(deadline=15, on_sleep=finish_writer)
+        result, err = self._resume("older", deps)
+        self.assertEqual(result["reason"], "awaiting_ship", err)
+        self.assertEqual(deps._clock.sleeps, [5, 5])
+        self.assertEqual(len(deps.drive_journals), 1)
+
     def test_unreadable_younger_ledger_blocks_only_with_shared_or_unknown_files(self):
         for specs, blocks in ((OTHER, False), (SPECS, True), (None, True)):
             with self.subTest(specs=specs):

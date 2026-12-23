@@ -126,7 +126,7 @@ def _peer_wave_still_waits(peer, journal):
         return False
     try:
         return not _self_writer_started(peer, journal)
-    except host_reservations.HostReservationError:
+    except _READ_ERRORS:
         return False
 
 
@@ -139,13 +139,13 @@ def _inspect_peer_ledgers(journal, engine_dirs):
     for directory in sorted(dirs):
         try:
             events = host_reservations._read_ledger_events_readonly(str(directory))
-        except host_reservations.HostReservationError:
+            prs.update(e[k] for e in events for k in ("pr_number", "pr") if type(e.get(k)) is int and e[k] > 0)
+            submitted, active = _writer_activity(events)
+        except _READ_ERRORS:
             unreadable.append(str(directory / "ledger.jsonl"))
             continue
-        submitted, active = _writer_activity(events)
         sent |= submitted
         in_flight |= active
-        prs.update(e[k] for e in events for k in ("pr_number", "pr") if type(e.get(k)) is int and e[k] > 0)
     return sent, in_flight, prs, unreadable
 
 
@@ -160,6 +160,23 @@ def _journal_pr_sets(journal, ledger_prs):
                 break
     named = set(children) | ledger_prs | settled
     return named, named - settled
+
+
+def _younger_journal(doc):
+    # Each child can independently identify a PR, a spec and a ledger. A bad
+    # field cannot discard the evidence from the others or the registered ledgers.
+    children = []
+    if isinstance(doc.get("children"), list):
+        for child in doc["children"]:
+            if not isinstance(child, dict):
+                continue
+            child = child.copy()
+            if type(child.get("pr")) is not int:
+                child.pop("pr", None)
+            if not isinstance(child.get("engine_state_dir"), str):
+                child.pop("engine_state_dir", None)
+            children.append(child)
+    return dict(doc, children=children)
 
 
 def _pull_state(deps, repo, pr, cache, clock):
@@ -182,7 +199,7 @@ def _pull_state(deps, repo, pr, cache, clock):
     return cache[pr][1]
 
 
-def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
+def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock, younger_journals):
     groups = {}
     for raw in deps.peer_state_dirs():
         engine = Path(raw)
@@ -198,18 +215,26 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
         # Probe before reading the snapshot. A live owner may publish a PR and
         # exit during the reads. Only a subsequent observation can call it dead.
         lock = _probe_run_lock(peer)
-        younger = False
+        readable = True
+        younger = peer in younger_journals
         try:
             try:
                 doc = _read_regular_json(path)
-            except FileNotFoundError:
-                if lock == "not_held":
-                    continue
-                raise
+            except _READ_ERRORS as exc:
+                if not younger:
+                    if isinstance(exc, FileNotFoundError) and lock == "not_held":
+                        continue
+                    raise
+                # Keep the peer's known order and PR numbers across a failed poll.
+                doc = younger_journals[peer]
+                readable = False
             run, repo = doc["run"], doc["repo"]
             if run == journal["run"] or repo != journal["repo"]:
                 continue
-            younger = (_journal_order_time(doc, path), run) >= my_order
+            if readable:
+                younger = (_journal_order_time(doc, path), run) >= my_order
+                if younger:
+                    doc = younger_journals[peer] = _younger_journal(doc)
             files = _collect_run_files(doc)
             shared = ()
             if my_files is not None and files is not None:
@@ -218,11 +243,19 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 if not shared:
                     continue
             sent, active, ledger_prs, unreadable = _inspect_peer_ledgers(doc, dirs)
-            named, open_prs = _journal_pr_sets(doc, ledger_prs)
+            try:
+                named, open_prs = _journal_pr_sets(doc, ledger_prs)
+            except _READ_ERRORS:
+                if not younger:
+                    raise
+                # A bad merge record cannot settle a PR. Check its state directly.
+                named = open_prs = ledger_prs | {c["pr"] for c in doc["children"] if c.get("pr")}
             ignored = ("settled", "unreadable") if younger else ("settled",)
             open_prs = {pr for pr in sorted(open_prs) if _pull_state(deps, repo, pr, cache, clock) not in ignored}
             if younger:
-                if not (open_prs or active or unreadable) or _peer_wave_still_waits(peer, doc):
+                if not readable:
+                    unreadable = []
+                if not (open_prs or unreadable) and (not active or _peer_wave_still_waits(peer, doc)):
                     continue
             elif not (open_prs or active or unreadable or lock == "unknown"):
                 if doc["status"] == "refused" and not sent:
@@ -244,11 +277,9 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 details.append(f"resume={command}")
             label = "dead run" if lock == "not_held" else "run"
             blockers[run] = (shared, f"waiting for {label} {run} ({', '.join(details)})")
-        except Exception as exc:
+        except _READ_ERRORS:
             if younger:
                 continue
-            if not isinstance(exc, _READ_ERRORS):
-                raise
             blockers[str(path)] = ((), f"waiting on unreadable journal {path}")
     return blockers
 
@@ -298,11 +329,11 @@ def before_phase(run_dir, journal, *, deps, save):
     files = _collect_run_files(journal)
     clock = getattr(deps, "clock", time.time)
     limit = clock() + deps.wait_deadline
-    cache, previous = {}, None
+    cache, younger_journals, previous = {}, {}, None
     waiting = dict(phase="drive", status="waiting", reason="awaiting_files",
                    next_command=deps.manual_command("resume", journal), updates={})
     while True:
-        blockers = _find_blockers(run_dir, journal, my_order, files, deps, cache, clock)
+        blockers = _find_blockers(run_dir, journal, my_order, files, deps, cache, clock, younger_journals)
         remaining = limit - clock()
         if not blockers:
             if previous is not None and remaining <= 0:
