@@ -29,7 +29,8 @@ class EntryShipTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.run_dir = Path(os.path.realpath(temp.name))
-        config = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.run_dir / "config")})
+        config = patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.run_dir / "config"),
+                                           "HOME": str(self.run_dir / "home")})
         config.start()
         self.addCleanup(config.stop)
         self.engine = self.run_dir / "engine"
@@ -96,8 +97,10 @@ class EntryShipTests(unittest.TestCase):
         self.phase("refused", "ship_refused: workro-ship: gate_failed")
         self.assertIn("workro-ship: gate_failed", (self.run_dir / "report.md").read_text())
         self.deps.deploy.assert_not_called()
-        self.assertEqual(self.phase("done", "ok")["updates"]["merges"], {"7": MERGE})
-        self.assertEqual(self.deps.ship.call_count, 2)
+        result = self.phase("refused", "ship_refused: workro-ship: gate_failed")  # Merged, but not confirmed.
+        self.assertEqual(result["updates"]["merges"], {})
+        self.assertEqual(self.deps.ship.call_count, 3)
+        self.deps.deploy.assert_not_called()
 
     def test_closed_and_moved_pr(self):
         self.journal["merges"] = {"7": MERGE}
@@ -618,7 +621,7 @@ class EntryShipTests(unittest.TestCase):
                 self.deps.ship.side_effect = merged
                 result = self.phase("done", "ok", **w.clock)
                 self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped),
-                                 ({"7": MERGE}, [10.0] if merged_during_pause else [], [7]))
+                                 ({"7": MERGE}, *(([10.0], [7]) if merged_during_pause else ([], [7, 7]))))
 
     def test_ship_wait_ends_at_exactly_the_limit(self):
         self.review()
