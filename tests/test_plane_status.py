@@ -86,6 +86,18 @@ class VmFreeRedTestLaneTests(unittest.TestCase):
             ({"verification_results": [{"exit_code": 124, "duration_ms": 1, "output_tail": ""}]}, "124"),
             ({"verification_results": [{"exit_code": 128, "duration_ms": 1, "output_tail": ""}]}, "128"),
             ({"verification_results": [{"exit_code": -1, "duration_ms": 1, "output_tail": ""}]}, "negative"),
+            ({"verification_results": [
+                {"exit_code": 7, "duration_ms": 1, "output_tail": ""},
+                {"exit_code": 124, "duration_ms": 1, "output_tail": ""},
+            ]}, "mixed red and 124"),
+            ({"verification_results": [
+                {"exit_code": 7, "duration_ms": 1, "output_tail": ""},
+                {"exit_code": 137, "duration_ms": 1, "output_tail": ""},
+            ]}, "mixed red and 137"),
+            ({"verification_results": [
+                {"exit_code": -9, "duration_ms": 1, "output_tail": ""},
+                {"exit_code": 7, "duration_ms": 2, "output_tail": ""},
+            ]}, "mixed negative and red"),
         ):
             with self.subTest(note=note):
                 events = submit + [self._vm_red_receipt(**fields)]
