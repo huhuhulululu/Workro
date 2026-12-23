@@ -263,6 +263,33 @@ def _write_spec_file(state_dir: str, dispatch: DispatchRecord, *, readonly_revie
     return spec_path
 
 
+_MAX_OWNED_LIST_BYTES = 16 * 1024 * 1024
+
+
+def _owned_list_path(state_dir: str, rec: Union[DispatchRecord, ExecutionResult]) -> str:
+    """Path of one attempt's owned-file list, rebuilt from state dir, task id, node id, attempt, and lane."""
+    leaf = _spec_leaf(rec)[: -len(".spec.txt")] + ".owned.json"  # type: ignore[arg-type]
+    return _attempt_subpath(state_dir, "owned-files", rec, leaf)  # type: ignore[arg-type]
+
+
+def _write_owned_list(state_dir: str, dispatch: DispatchRecord) -> str:
+    dest = _owned_list_path(state_dir, dispatch)
+    _atomic_write_bytes(dest, (json.dumps(list(dispatch.owned_files), ensure_ascii=True) + "\n").encode("ascii"))
+    return dest
+
+
+def _read_owned_list(state_dir: str, execution: ExecutionResult) -> Optional[List[str]]:
+    """Return the owned-file patterns recorded at dispatch, or None when missing or unreadable."""
+    state_real = os.path.realpath(state_dir)
+    try:
+        path = _owned_list_path(state_real, execution)
+        data, err = _read_regular_bytes_nofollow(Path(path), max_bytes=_MAX_OWNED_LIST_BYTES, anchor_dir=Path(state_real))
+        doc = json.loads(data.decode("utf-8")) if err is None and data is not None else None
+    except (ExecLocalError, OSError, ValueError):
+        return None
+    return doc if isinstance(doc, list) and doc and all(isinstance(p, str) for p in doc) else None
+
+
 def _atomic_write_bytes(dest_path: str, payload: bytes) -> None:
     parent = os.path.dirname(dest_path)
     os.makedirs(parent, mode=0o700, exist_ok=True)

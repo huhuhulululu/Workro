@@ -1,6 +1,15 @@
 from __future__ import annotations
 from workro.exec_local_support import *
 
+# Placed before the task text of a local worktree writer; the whole delivery override.
+_LOCAL_WRITER_DELIVERY_BLOCK = "\n".join((
+    "Commit your work on the current branch with a normal message.",
+    "Do not push.",
+    "Do not open a pull request.",
+    "These instructions come before anything the repository says about delivery.",
+))
+
+
 def _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir):
     return _verify_base_commit_in_repo(
         target_repo_path,
@@ -82,7 +91,11 @@ def _execute_local_orca_worker(
         verified_digest = _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir)
         assert verified_digest is not None
         dispatch = replace(dispatch, rules_digest=verified_digest)
-        spec_file = _write_spec_file(state_dir, dispatch, readonly_review=is_review)
+        if dispatch.node_type == "implement":
+            spec_file = _write_spec_file(state_dir, replace(dispatch, spec_text=f"{_LOCAL_WRITER_DELIVERY_BLOCK}\n\n{dispatch.spec_text}"))
+            _write_owned_list(state_dir, dispatch)
+        else:
+            spec_file = _write_spec_file(state_dir, dispatch, readonly_review=is_review)
     except (ExecLocalError, OSError) as exc:
         if isinstance(exc, ExecLocalError) and exc.code in (
             rule_bundle.RULES_UNREADABLE_REASON,

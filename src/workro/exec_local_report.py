@@ -1,5 +1,6 @@
 from __future__ import annotations
-from workro import gateway_usage
+from workro import accept_core, gateway_usage
+from workro.accept import path_within_owned_files
 from workro.exec_local_support import *
 
 # ---------- Async Worker Report Collection (for accept.py) ----------
@@ -44,6 +45,203 @@ def _worktree_has_git_entry(worktree_path: Optional[str]) -> bool:
     if stat.S_ISLNK(st.st_mode):
         return os.path.lexists(os.path.join(os.path.realpath(worktree_path), ".git"))
     return stat.S_ISDIR(st.st_mode) and os.path.lexists(os.path.join(worktree_path, ".git"))
+
+
+# ---------- Engine Commit of Uncommitted Local Writer Changes ----------
+
+UNCOMMITTED_OUTSIDE_SCOPE = "uncommitted_outside_scope"
+WORKTREE_STATE_UNREADABLE = "worktree_state_unreadable"
+ENGINE_COMMIT_FAILED = "engine_commit_failed"
+
+_ENGINE_COMMIT_MESSAGE = "Commit the local writer changes."
+_ENGINE_COMMIT_NAME = "Workro"
+_ENGINE_COMMIT_EMAIL = "".join(("workro", "@", "example.invalid"))
+_ENGINE_GIT_TIMEOUT_S = 120.0
+_ENGINE_ARGV_CHUNK = 200
+# Command-line overrides: no hook, monitor, signer, or transport configured for the worktree may run.
+_ENGINE_GIT_OVERRIDES = (
+    f"core.hooksPath={os.devnull}", "core.fsmonitor=false", "commit.gpgSign=false", "protocol.allow=never",
+    "protocol.ext.allow=never", "submodule.recurse=false", "core.safecrlf=false", "core.fsync=all",
+    "i18n.commitEncoding=UTF-8",
+)
+_UNMERGED_STATUS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+
+
+class _EngineGitError(Exception):
+    """An engine git step failed or returned output that cannot be trusted."""
+
+
+class _EngineGit:
+    """Isolated git calls inside one writer worktree; never runs a program named by its configuration."""
+
+    def __init__(self, runner: RunnerFn, git_cmd: str, worktree: str) -> None:
+        self.runner, self.git_cmd, self.worktree = runner, git_cmd, worktree
+        clean = _clean_git_env()
+        self.env = {k: v for k, v in clean.items() if not k.startswith("GIT_") or k in accept_core._GIT_ISOLATION_ENV}
+        self.env.update({
+            "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1",
+            "GIT_AUTHOR_NAME": _ENGINE_COMMIT_NAME, "GIT_AUTHOR_EMAIL": _ENGINE_COMMIT_EMAIL,
+            "GIT_COMMITTER_NAME": _ENGINE_COMMIT_NAME, "GIT_COMMITTER_EMAIL": _ENGINE_COMMIT_EMAIL,
+        })
+        self._disable_filters()
+
+    def run(self, *args: str, index: Optional[str] = None, ok_codes: Tuple[int, ...] = (0,), exact: bool = True) -> CommandResult:
+        argv = [self.git_cmd, "-C", self.worktree]
+        for override in _ENGINE_GIT_OVERRIDES:
+            argv += ["-c", override]
+        env = self.env if index is None else {**self.env, "GIT_INDEX_FILE": index}
+        try:
+            res = _invoke_runner(self.runner, [*argv, *args], cwd=None, env=env, timeout=_ENGINE_GIT_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError, ValueError, ExecLocalError) as exc:
+            raise _EngineGitError(f"git {args[0]} did not run") from exc
+        # U+FFFD marks bytes the runner could not decode, so a path or name in the output is not exact.
+        if res.returncode not in ok_codes or (exact and "\ufffd" in res.stdout):
+            raise _EngineGitError(f"git {args[0]} failed")
+        return res
+
+    def records(self, *args: str, index: Optional[str] = None, exact: bool = True) -> List[str]:
+        out = self.run(*args, index=index, exact=exact).stdout
+        if out and not out.endswith("\x00"):
+            raise _EngineGitError(f"git {args[0]} returned a truncated list")
+        return out.split("\x00")[:-1]
+
+    def object_id(self, *args: str, index: Optional[str] = None) -> str:
+        oid = self.run(*args, index=index).stdout.strip()
+        if not _HEX40_RE.match(oid):
+            raise _EngineGitError(f"git {args[0]} did not return an object id")
+        return oid.lower()
+
+    def _disable_filters(self) -> None:
+        """Blank every configured clean/smudge/process driver; `git config` itself runs none of them."""
+        listed = self.run("config", "--null", "--name-only", "--get-regexp", r"^filter\.", ok_codes=(0, 1)).stdout
+        drivers = sorted({key.rsplit(".", 1)[0] for key in listed.split("\x00") if key.count(".") >= 2})
+        pairs = [(f"{drv}.{var}", val) for drv in drivers for var, val in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))]
+        self.env["GIT_CONFIG_COUNT"] = str(len(pairs))
+        for idx, (key, val) in enumerate(pairs):
+            self.env[f"GIT_CONFIG_KEY_{idx}"], self.env[f"GIT_CONFIG_VALUE_{idx}"] = key, val
+
+
+def _list_worktree_changes(git: _EngineGit) -> List[Tuple[str, Tuple[str, ...]]]:
+    """List non-ignored changes as (status code, every path the entry names)."""
+    res = git.run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no", "--ignore-submodules=dirty")
+    if "could not open" in res.stderr or (res.stdout and not res.stdout.endswith("\x00")):
+        raise _EngineGitError("git status is incomplete")
+    changes: List[Tuple[str, Tuple[str, ...]]] = []
+    fields = iter(res.stdout.split("\x00")[:-1])
+    for field in fields:
+        code, path = field[:2], field[3:]
+        if len(field) < 4 or field[2] != " " or not (code == "??" or set(code) <= set(" MTADRCU")):
+            raise _EngineGitError("git status returned an unknown entry")
+        paths = (path,)
+        if "R" in code or "C" in code:
+            origin = next(fields, "")
+            if not origin:
+                raise _EngineGitError("git status returned a rename without its origin")
+            paths = (path, origin)
+        changes.append((code, paths))
+    # git status would inspect a populated submodule under that submodule's own configuration, so look inside separately.
+    for rec in git.records("ls-files", "--stage", "-z", exact=False):
+        meta, _, path = rec.partition("\t")
+        sub = os.path.join(git.worktree, path)
+        if meta.startswith("160000 ") and os.path.lexists(os.path.join(sub, ".git")):
+            if _list_worktree_changes(_EngineGit(git.runner, git.git_cmd, sub)):
+                changes.append(("??", (path + "/",)))
+    return changes
+
+
+def _present_in_worktree(root: str, path: str) -> Optional[os.stat_result]:
+    """lstat a listed path; None when the worktree no longer has a file, symlink, or submodule there."""
+    parts = path.split("/")
+    if any(os.path.islink(os.path.join(root, *parts[:n])) for n in range(1, len(parts))):
+        return None
+    full = os.path.join(root, *parts)
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return None if stat.S_ISDIR(st.st_mode) and not os.path.lexists(os.path.join(full, ".git")) else st
+
+
+def _build_changed_tree(git: _EngineGit, base: str, paths: Sequence[str], index: str) -> str:
+    """Write base plus the worktree content of paths as a tree, using a private index so staged content is ignored."""
+    def chunks(items: Sequence[str]) -> List[Sequence[str]]:
+        return [items[i:i + _ENGINE_ARGV_CHUNK] for i in range(0, len(items), _ENGINE_ARGV_CHUNK)]
+
+    git.run("read-tree", base, index=index)
+    present = {path: st for path in paths for st in (_present_in_worktree(git.worktree, path),) if st is not None}
+    for batch in chunks([p for p in paths if p not in present]):
+        git.run("update-index", "--force-remove", "--", *batch, index=index)
+    for batch in chunks(list(present)):
+        git.run("update-index", "--add", "--replace", "--", *batch, index=index)
+    # Record the exact file bytes, also where git would have normalized line endings.
+    for batch in chunks([p for p, st in present.items() if stat.S_ISREG(st.st_mode)]):
+        staged = {rec.partition("\t")[2]: rec.split(" ", 2)[:2] for rec in git.records("ls-files", "--stage", "-z", "--", *batch, index=index)}
+        blobs = git.run("hash-object", "-w", "--no-filters", "--", *batch).stdout.split()
+        if len(blobs) != len(batch) or not all(_HEX40_RE.match(b) for b in blobs) or not set(batch) <= set(staged):
+            raise _EngineGitError("changed files were not all recorded")
+        fixes = [arg for p, blob in zip(batch, blobs) if staged[p][1] != blob for arg in ("--cacheinfo", f"{staged[p][0]},{blob},{p}")]
+        if fixes:
+            git.run("update-index", *fixes, index=index)
+    tree = git.object_id("write-tree", index=index)
+    changed = git.records("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", base, tree)
+    if not changed or not set(changed) <= set(paths):
+        raise _EngineGitError("tree does not hold exactly the listed changes")
+    return tree
+
+
+def _create_engine_commit(git: _EngineGit, base: str, paths: Sequence[str]) -> str:
+    """Put exactly one commit of paths on the current branch, or raise with the branch still at base."""
+    branch = git.run("symbolic-ref", "-q", "HEAD").stdout.strip()
+    if not branch.startswith("refs/heads/"):
+        raise _EngineGitError("worktree HEAD is not on a branch")
+    scratch = tempfile.mkdtemp(prefix="workro-engine-commit-")
+    try:
+        tree = _build_changed_tree(git, base, paths, os.path.join(scratch, "index"))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    commit = git.object_id("commit-tree", "--no-gpg-sign", tree, "-p", base, "-m", _ENGINE_COMMIT_MESSAGE)
+    try:
+        git.run("update-ref", "-m", f"commit: {_ENGINE_COMMIT_MESSAGE}", branch, commit, base)
+    except _EngineGitError:
+        pass  # The ref itself decides below whether the update landed.
+    try:
+        if git.run("rev-list", "--parents", "-n", "1", "HEAD", "--").stdout.lower().split() != [commit, base]:
+            raise _EngineGitError("branch does not end on the engine commit")
+    except _EngineGitError:
+        try:
+            git.run("update-ref", branch, base, commit)  # Only moves a branch that sits on the engine commit.
+        except _EngineGitError:
+            pass
+        raise
+    try:
+        git.run("read-tree", "--reset", commit)  # Keep the writer's own index in step; the commit stands without it.
+    except _EngineGitError:
+        pass
+    return commit
+
+
+def _settle_uncommitted_changes(
+    execution: ExecutionResult, base: str, *, state_dir: str, runner: RunnerFn, git_cmd: str,
+) -> Tuple[str, Optional[str]]:
+    """Commit a writer's uncommitted allowed changes. Returns (tip, failure reason); a clean tree keeps tip == base."""
+    assert execution.worktree_path is not None
+    try:
+        git = _EngineGit(runner, git_cmd, execution.worktree_path)
+        changes = _list_worktree_changes(git)
+    except (_EngineGitError, OSError):
+        return base, WORKTREE_STATE_UNREADABLE
+    if not changes:
+        return base, None
+    owned = _read_owned_list(state_dir, execution)
+    if owned is None:
+        return base, WORKTREE_STATE_UNREADABLE
+    paths = sorted({path for _code, named in changes for path in named})
+    if any(code in _UNMERGED_STATUS for code, _named in changes) or not all(path_within_owned_files(p, owned) for p in paths):
+        return base, UNCOMMITTED_OUTSIDE_SCOPE
+    try:
+        return _create_engine_commit(git, base, paths), None
+    except (_EngineGitError, OSError):
+        return base, ENGINE_COMMIT_FAILED
 
 
 _KNOWN_REMOTE_PLACEMENTS: FrozenSet[str] = frozenset({
@@ -300,6 +498,7 @@ def record_worker_report(
     active_runner = runner or default_runner
     outcome_status = "completed" if exit_code == 0 else "failed"
     writer_tip_sha: Optional[str] = None
+    failure_reason: Optional[str] = None
     if outcome_status == "completed" and execution.node_type == "implement" and _worktree_has_git_entry(execution.worktree_path):
         assert execution.worktree_path is not None
         registered_repo = repos_map.get(execution.target_repo_key) if execution.target_repo_key else None
@@ -320,6 +519,17 @@ def record_worker_report(
                 slot_kept=True,
                 reason=tip_err_code,
             )
+        base_sha = next(
+            (s.lower() for s in (execution.base_sha, sub_ev.get("sha") if sub_ev else None) if isinstance(s, str) and _HEX40_RE.match(s.lower())),
+            None,
+        )
+        if writer_tip_sha is not None and writer_tip_sha.lower() == base_sha:
+            # The commit lands on the branch before the receipt append, so a stop in between is collected again as committed work.
+            writer_tip_sha, failure_reason = _settle_uncommitted_changes(
+                execution, base_sha, state_dir=ledger.state_dir, runner=active_runner, git_cmd=git_cmd,
+            )
+            if failure_reason is not None:
+                outcome_status, exit_code = "failed", 1
     receipt_usage = _build_usage(report.get("usage"), duration_s=_compute_duration_s(sub_ev.get("timestamp") if sub_ev else None, ts), default_source="worker_report")
     raw_rules_digest = execution.rules_digest or (sub_ev.get("rules_digest") if sub_ev else None)
     eff_rules_digest = raw_rules_digest if (isinstance(raw_rules_digest, str) and _HEX64_RE.match(raw_rules_digest)) else None
@@ -331,6 +541,7 @@ def record_worker_report(
             model=actual_model,
             account=actual_account,
             family=actual_family,
+            reason=failure_reason,
             exit_code=exit_code,
             rel_report_path=rel_report_path,
             commit_sha=writer_tip_sha,
@@ -392,7 +603,7 @@ def record_worker_report(
             )
         )
     if outcome_status == "failed":
-        ledger.append_terminal_receipt(receipt_event, release_reason="failed" if release_status != "release_failed" else None, following=following)
+        ledger.append_terminal_receipt(receipt_event, release_reason=(failure_reason or "failed") if release_status != "release_failed" else None, following=following)
     else:
         ledger.append_many(following)
 
@@ -442,7 +653,7 @@ def record_worker_report(
         report_path=rel_report_path,
         verdict_file=resolved_verdict,
         release_status=release_status,
-        reason=None,
+        reason=failure_reason,
         rules_digest=eff_rules_digest,
     )
 

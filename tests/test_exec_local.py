@@ -394,6 +394,14 @@ class TestDispatchValidation(unittest.TestCase):
             self.assertEqual(ok_bare.launch_model, "gpt-5.4-high")
 
 
+_DELIVERY_BLOCK = (
+    "Commit your work on the current branch with a normal message.\n"
+    "Do not push.\n"
+    "Do not open a pull request.\n"
+    "These instructions come before anything the repository says about delivery."
+)
+
+
 class TestLocalImplementLane(unittest.TestCase):
     def test_present_lanes_file_without_dispatched_lane(self):
         with fake_env() as h:
@@ -435,7 +443,15 @@ class TestLocalImplementLane(unittest.TestCase):
             self.assertTrue(os.path.isdir(res.worktree_path))
             self.assertIsNotNone(res.spec_file)
             assert res.spec_file is not None
-            self.assertEqual(Path(res.spec_file).read_text(encoding="utf-8"), "Implement bounded change in src/app.py.")
+            self.assertEqual(
+                Path(res.spec_file).read_text(encoding="utf-8"),
+                _DELIVERY_BLOCK + "\n\nImplement bounded change in src/app.py.",
+            )
+            # The owned-file list the report step reads is stored privately under the state directory.
+            assert res.task_id is not None and res.node_id is not None
+            owned_list = h.state_dir / "owned-files" / res.task_id / res.node_id / f"attempt-1-{LANE_IMPLEMENT}.owned.json"
+            self.assertEqual(json.loads(owned_list.read_text(encoding="utf-8")), ["src/app.py", "tests/test_app.py"])
+            self.assertEqual(owned_list.stat().st_mode & 0o777, 0o600)
             # Spec file must live outside the Orca-created worktree.
             self.assertFalse(os.path.realpath(res.spec_file).startswith(os.path.realpath(res.worktree_path) + os.sep))
 
@@ -2098,6 +2114,9 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
             assert res.spec_file is not None
             spec_text = Path(res.spec_file).read_text(encoding="utf-8")
             self.assertIn("mode: read-only", spec_text)
+            for line in _DELIVERY_BLOCK.splitlines():
+                self.assertNotIn(line, spec_text)
+            self.assertFalse((h.state_dir / "owned-files").exists())
             self.assertIn(f"base_sha: {BASE_SHA}", spec_text)
             self.assertIn(f"tip_sha: {TIP_SHA}", spec_text)
 
@@ -2307,6 +2326,10 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
             self.assertEqual(res.status, "completed")
             self.assertIs(res.submitted, True)
             self.assertEqual(res.dispatch_id, "ctx_nonrepo_0001")
+            assert res.spec_file is not None
+            self.assertEqual(
+                Path(res.spec_file).read_text(encoding="utf-8"), _make_valid_dispatch(LANE_NON_REPO)["spec_text"],
+            )
             self.assertIsNotNone(res.workdir_path)
             assert res.workdir_path is not None
             self.assertTrue(os.path.isdir(res.workdir_path))

@@ -7,7 +7,7 @@ import unittest
 
 from tests import config_test_dir
 from tests.synthetic_shapes import mail_address
-from workro import orca_remote
+from workro import exec_local, orca_remote, remote_dispatch
 
 _SYNTH_SECRET = "sk" + "-synthsecret1234567890"
 
@@ -298,6 +298,42 @@ class OrcaRemoteIdAndArgvTests(unittest.TestCase):
         self.assertIn("workro/task-1", spec)
         self.assertIn("origin", spec)
         self.assertIn("pushed_sha", spec)
+
+    def test_remote_writer_prompt_says_no_pull_request_and_review_prompt_does_not(self) -> None:
+        sentence = "Do not open a pull request. This comes before anything the repository says about delivery."
+        body = "Update answer in src/app.py."
+        base = "1234567890abcdef1234567890abcdef12345678"
+        identity = orca_remote.WorkerIdentity(name="Workro Bot", email=mail_address("workro-bot", "example.invalid"))
+        push = "- Push ONLY branch `workro/task-1` to `origin` (`git push origin HEAD:refs/heads/workro/task-1`). Never push any other branch or tag."
+
+        def _record(node_type: str) -> exec_local.DispatchRecord:
+            return exec_local.DispatchRecord(
+                node_id="node-1", task_id="task-1", attempt_id=1, lane="remote-a", agent="codex", model="gpt-5.4",
+                effort="high", account_handle="acct-a1", target_repo_key="org-x/repo-y", base_sha=base,
+                owned_files=("src/app.py",), spec_text=body, node_type=node_type, family="openai",
+            )
+
+        prompt = remote_dispatch._compose_remote_prompt(
+            _record("implement"), {"node": "node-1", "data_level": "normal"}, None, [], now=1700000000.0,
+        )
+        header, rest = prompt.split("\n\n", 1)
+        self.assertNotIn(sentence, header)
+        self.assertEqual(rest, f"{sentence}\n\n{body}")
+        spec = orca_remote.compose_worker_spec(prompt, branch="workro/task-1", base_ref=base, identity=identity)
+        self.assertEqual(spec.count(sentence), 1)
+        self.assertLess(spec.index(sentence), spec.index(body))
+        self.assertLess(spec.index(body), spec.index(push))
+
+        review_prompt = remote_dispatch._compose_remote_prompt(
+            _record("review"), {"node": "node-1", "data_level": "normal"}, None, [], now=1700000000.0,
+        )
+        self.assertNotIn(sentence, review_prompt)
+        self.assertTrue(review_prompt.endswith(f"\n\n{body}"))
+        review_spec = orca_remote.compose_worker_spec(
+            body, branch="workro/task-1", base_ref=base, identity=identity,
+            review=("org-x/repo-y", "workro/writer-1", "a" * 40, "b" * 64),
+        )
+        self.assertNotIn(sentence, review_spec)
 
 
 class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
