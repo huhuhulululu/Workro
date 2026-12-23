@@ -905,6 +905,10 @@ def parse_worker_show_response(
     if isinstance(raw_stage, str) and raw_stage.strip().lower() == "server_record":
         return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason="server_record")
     raw_waiting = result.get("waitingOnHuman")
+    if raw_waiting == "true":
+        raw_waiting = True
+    elif raw_waiting == "false":
+        raw_waiting = False
     if raw_waiting is not None and not isinstance(raw_waiting, bool):
         is_unknown = isinstance(raw_waiting, str) and raw_waiting.strip().lower() == "unknown"
         # A settled worker in a terminal state cannot still be waiting on a human:
