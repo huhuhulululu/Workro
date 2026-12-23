@@ -8,12 +8,15 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 from .gateway_snapshot import _run_bounded
 from .policy import resolve_config_dir
 from .schema import unique_object
 
 LIMIT = 4096
+RETRY_DELAYS = (10, 20, 40)
+RETRY_WINDOW = 120
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
 LABEL = re.compile(r"[a-zA-Z0-9._][a-zA-Z0-9._-]*")
@@ -108,7 +111,18 @@ def checked_answer(commit, rc, output):
     return data if proven else unknown
 
 
-def deploy_hosts(repo, commit, hosts, runner, record):
+def _check_main(repo, commit, runner):
+    try:
+        rc, main, error = runner(["gh", "api", "--hostname", "github.com", f"repos/{repo}/git/ref/heads/main",
+                                  "--jq", ".object.sha"], 30, LIMIT)
+    except (OSError, subprocess.SubprocessError):
+        return "main_unconfirmed"
+    if error or rc != 0 or not isinstance(main, str) or not SHA.fullmatch(main.removesuffix("\n")):
+        return "main_unconfirmed"
+    return None if main.removesuffix("\n") == commit else "main_moved"
+
+
+def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, pause=time.sleep):
     """Return a phase reason. runner(argv, timeout, byte_limit) returns (rc, stdout, error)."""
     if (not isinstance(repo, str) or not REPO.fullmatch(repo) or ".." in repo
             or not isinstance(commit, str) or not SHA.fullmatch(commit)):
@@ -121,28 +135,37 @@ def deploy_hosts(repo, commit, hosts, runner, record):
         return "invalid_hosts"
     hashes = set()
     for name, cmd in commands:
-        try:
-            rc, main, error = runner(["gh", "api", "--hostname", "github.com", f"repos/{repo}/git/ref/heads/main",
-                                      "--jq", ".object.sha"], 30, LIMIT)
-        except (OSError, subprocess.SubprocessError):
-            return "main_unconfirmed"
-        if error or rc != 0 or not isinstance(main, str) or not SHA.fullmatch(main.removesuffix("\n")):
-            return "main_unconfirmed"
-        if main.removesuffix("\n") != commit:
-            return "main_moved"
-        try:
-            rc, output, error = runner(cmd, 600, LIMIT)
-        except (OSError, subprocess.SubprocessError):
-            rc, output, error = None, "", "unreadable"
-        answer = checked_answer(commit, rc, "" if error else output)
-        record(name, answer.copy())
+        origin = clock()
+        answer = None
+        tries = 0
+        for delay in (None, *RETRY_DELAYS):
+            if delay is not None:
+                if clock() - origin > RETRY_WINDOW:
+                    break
+                pause(delay)
+                if clock() - origin > RETRY_WINDOW:
+                    break
+            main_error = _check_main(repo, commit, runner)
+            if main_error:
+                if answer is not None:
+                    record(name, dict(answer, tries=tries))
+                return main_error
+            try:
+                rc, output, error = runner(cmd, 600, LIMIT)
+            except (OSError, subprocess.SubprocessError):
+                rc, output, error = None, "", "unreadable"
+            tries += 1
+            answer = checked_answer(commit, rc, "" if error else output)
+            if answer["reason"] != "deploy_refused":
+                break
+        record(name, dict(answer, tries=tries))
         if not answer["ok"]:
             return answer["reason"]
         hashes.add(answer["release_sha256"])
     return "ok" if len(hashes) == 1 else "release_mismatch"
 
 
-def main(argv=None, runner=_run_bounded):
+def main(argv=None, runner=_run_bounded, *, clock=time.monotonic, pause=time.sleep):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--commit", required=True)
@@ -157,7 +180,7 @@ def main(argv=None, runner=_run_bounded):
     except (OSError, ValueError, RecursionError):
         reason = "invalid_hosts"
     else:
-        reason = deploy_hosts(args.repo, args.commit, hosts, runner, record)
+        reason = deploy_hosts(args.repo, args.commit, hosts, runner, record, clock=clock, pause=pause)
     ok = reason in ("ok", "stops_at_merge")
     print(json.dumps(dict(ok=ok, reason=reason, hosts=records), separators=(",", ":")))
     return 0 if ok else 1

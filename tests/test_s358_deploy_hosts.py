@@ -1,6 +1,7 @@
 """Synthetic forced-command and sequential deployment checks. No external transports."""
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +22,11 @@ HOSTS = [dict(name=name, transport="ssh", alias="route-" + name) for name in ("A
 FILES = ("deploy-main.sh", "lib/deploy-gate.sh", "lib/deploy_gate.py", "drift-check.sh", "deploy-host.sh")
 GOOD = dict(ok=True, reason="ok", commit=SHA, pointer=SHA, drift=False,
             start_check_enforced=True, release_sha256=DIGEST)
+
+
+def failed_answer(reason="deploy_refused"):
+    return dict(GOOD, ok=False, reason=reason, pointer=None, drift=True,
+                start_check_enforced=False, release_sha256=None)
 
 
 def write(path, data, executable=False):
@@ -58,7 +65,12 @@ test "$1" = --repo && test "$2" = "$(cat "$DEST_ROOT/scripts/repository")"
 test "$3" = "$(cat "$HOME/clone")" && test -d "$3"
 test -z "${SRC_ROOT+x}${WORKRO_DEPLOY_SHA+x}${WORKRO_DEPLOY_ROOT+x}"
 echo deploy >> "$HOME/log"
-if test -e "$HOME/refuse"; then exit 3; fi
+if test -e "$HOME/refuse"; then
+    if test -s "$HOME/refuse"; then
+        cat "$HOME/refuse" > "$DEST_ROOT/state/deploy-main/last-deployed"
+    fi
+    exit 3
+fi
 if test -f "$WORKRO_CONFIG_DIR/deploy.json"; then
     python3 -B -c 'import json, os; print(json.load(open(os.environ["WORKRO_CONFIG_DIR"]+"/deploy.json")).get("review_contexts", []))' > "$HOME/contexts"
 fi
@@ -144,17 +156,17 @@ class Fixture(unittest.TestCase):
     def clean_clone(self, home):
         self.assertFalse(Path((home / "clone").read_text().strip()).parent.exists())
 
-    def phase(self, hosts, runner):
+    def phase(self, hosts, runner, **kwargs):
         from workro.deploy_hosts import deploy_hosts
         records = []
-        reason = deploy_hosts(REPO, SHA, hosts, runner, lambda label, data: records.append((label, data)))
+        reason = deploy_hosts(REPO, SHA, hosts, runner, lambda label, data: records.append((label, data)), **kwargs)
         return reason, records
 
-    def cli(self, runner):
+    def cli(self, runner, **kwargs):
         from workro.deploy_hosts import main
         out = io.StringIO()
         with patch.dict(os.environ, WORKRO_CONFIG_DIR=str(self.tmp)), contextlib.redirect_stdout(out):
-            rc = main(["--repo", REPO, "--commit", SHA], runner=runner)
+            rc = main(["--repo", REPO, "--commit", SHA], runner=runner, **kwargs)
         report = json.loads(out.getvalue())
         self.assertEqual(report["ok"], rc == 0)
         return report
@@ -186,7 +198,7 @@ class DeployHostsTests(Fixture):
             return 0, json.dumps(GOOD), None
 
         def record(label, data):
-            self.assertEqual(data, GOOD)
+            self.assertEqual(data, dict(GOOD, tries=1))
             events.append("recorded " + label)
 
         self.assertEqual(deploy_hosts(REPO, SHA, HOSTS, runner, record), "ok")
@@ -218,18 +230,30 @@ class DeployHostsTests(Fixture):
                 self.check_stop(0, data, "host_unconfirmed")
         self.check_stop(1, GOOD, "host_unconfirmed")
 
+    def clock_and_pause(self, start=0.0):
+        now, pauses = [start], []
+
+        def pause(seconds):
+            pauses.append(seconds)
+            now[0] += seconds
+
+        return now, pauses, lambda: now[0], pause
+
     def check_stop(self, rc, data, expected):
         calls = []
+        _, pauses, clock, pause = self.clock_and_pause()
 
         def runner(cmd, timeout, limit):
             calls.append(cmd[0])
             return (0, SHA, None) if cmd[0] == "gh" else (rc, json.dumps(data), None)
 
         write(self.tmp / "deploy.json", json.dumps({"hosts": HOSTS}))
-        report = self.cli(runner)
+        report = self.cli(runner, clock=clock, pause=pause)
         self.assertFalse(report["ok"])
-        self.assertEqual((report["reason"], calls), (expected, ["gh", "ssh"]))
-        self.assertEqual([(h["name"], h["reason"]) for h in report["hosts"]], [("A", expected)])
+        tries = 4 if expected == "deploy_refused" else 1
+        self.assertEqual((report["reason"], calls), (expected, ["gh", "ssh"] * tries))
+        self.assertEqual([(h["name"], h["reason"], h["tries"]) for h in report["hosts"]], [("A", expected, tries)])
+        self.assertEqual(len(pauses), tries - 1)
 
     def test_d3_lost_answer_then_rerun(self):
         homes = [self.install(label) for label in ("A", "B")]
@@ -468,3 +492,164 @@ class DeployHostsTests(Fixture):
         answer, result = self.invoke(home, [], original=original, env=dict(wrong, WORKRO_CONFIG_DIR=str(explicit)))
         self.assertTrue(answer["ok"], result.stderr)
         self.assertEqual((home / "contexts").read_text().strip(), "['other/review']")
+
+    def test_d13_retry_refused_twice_then_ok(self):
+        from workro.deploy_hosts import deploy_hosts, main
+        for fn in (deploy_hosts, main):
+            params = inspect.signature(fn).parameters
+            self.assertEqual((params["clock"].kind, params["clock"].default), (inspect.Parameter.KEYWORD_ONLY, time.monotonic))
+            self.assertEqual((params["pause"].kind, params["pause"].default), (inspect.Parameter.KEYWORD_ONLY, time.sleep))
+        calls, answers = [], iter([failed_answer(), failed_answer(), GOOD, GOOD])
+        _, pauses, clock, pause = self.clock_and_pause(50.0)
+
+        def runner(cmd, timeout, limit):
+            calls.append((cmd, timeout, limit))
+            if cmd[0] == "gh": return 0, SHA, None
+            ans = next(answers)
+            return (0 if ans["ok"] else 1), json.dumps(ans), None
+
+        reason, records = self.phase(HOSTS, runner, clock=clock, pause=pause)
+        self.assertEqual((reason, records), ("ok", [("A", dict(GOOD, tries=3)), ("B", dict(GOOD, tries=1))]))
+        self.assertEqual([c[0][0] if c[0][0] == "gh" else c[0][-3] for c in calls],
+                         ["gh", "route-A", "gh", "route-A", "gh", "route-A", "gh", "route-B"])
+        self.assertEqual(len({(tuple(c), t, l) for c, t, l in calls[0:6:2]}), 1)
+        self.assertEqual(len({(tuple(c), t, l) for c, t, l in calls[1:6:2]}), 1)
+        self.assertEqual((calls[0][1:], calls[1][1:]), ((30, 4096), (600, 4096)))
+        self.assertTrue(len(pauses) == 2 and 0 < pauses[0] < pauses[1])
+
+    def test_d14_retry_refused_always(self):
+        calls = []
+        _, pauses, clock, pause = self.clock_and_pause()
+
+        def runner(cmd, timeout, limit):
+            calls.append("gh" if cmd[0] == "gh" else cmd[-3])
+            if cmd[0] == "gh": return 0, SHA, None
+            self.assertEqual(cmd[-3], "route-A")
+            return 1, json.dumps(failed_answer()), None
+
+        reason, records = self.phase(HOSTS, runner, clock=clock, pause=pause)
+        self.assertEqual((reason, records), ("deploy_refused", [("A", dict(failed_answer(), tries=4))]))
+        self.assertEqual(calls, ["gh", "route-A"] * 4)
+        self.assertTrue(len(pauses) == 3 and 0 < pauses[0] < pauses[1] < pauses[2] and sum(pauses) <= 120)
+
+    def test_d15_retry_window_limit(self):
+        for step, expected_pauses in ((121.0, 0), (115.0, 1)):
+            with self.subTest(step=step):
+                calls = []
+                now, pauses, clock, pause = self.clock_and_pause(10.0)
+
+                def runner(cmd, timeout, limit, delta=step, cur=now):
+                    calls.append("gh" if cmd[0] == "gh" else cmd[-3])
+                    if cmd[0] == "gh": return 0, SHA, None
+                    cur[0] += delta
+                    return 1, json.dumps(failed_answer()), None
+
+                reason, records = self.phase(HOSTS, runner, clock=clock, pause=pause)
+                self.assertEqual((reason, calls, len(pauses)), ("deploy_refused", ["gh", "route-A"], expected_pauses))
+                self.assertEqual(records, [("A", dict(failed_answer(), tries=1))])
+
+        # Start at exactly 120s is still allowed, and host B gets a fresh window and pauses.
+        pauses, now, seen = [], [0.0], {"route-A": 0, "route-B": 0}
+
+        def pause_exact(seconds):
+            pauses.append(seconds)
+            now[0] = 120.0 if len(pauses) == 1 else now[0] + seconds
+
+        def runner_exact(cmd, timeout, limit):
+            if cmd[0] == "gh": return 0, SHA, None
+            alias = cmd[-3]
+            seen[alias] += 1
+            if seen[alias] == 1:
+                if alias == "route-A": now[0] = 100.0
+                return 1, json.dumps(failed_answer()), None
+            return 0, json.dumps(GOOD), None
+
+        reason, records = self.phase(HOSTS, runner_exact, clock=lambda: now[0], pause=pause_exact)
+        self.assertEqual((reason, records), ("ok", [("A", dict(GOOD, tries=2)), ("B", dict(GOOD, tries=2))]))
+        self.assertTrue(len(pauses) == 2 and pauses[0] == pauses[1])
+
+    def test_d16_retry_only_on_deploy_refused(self):
+        from workro.deploy_hosts import REASONS
+        cases = [(r, (1, json.dumps(failed_answer(r)), None), r) for r in sorted(REASONS - {"deploy_refused", "ok"})]
+        cases += [("host_unconfirmed", (0, "", "timeout"), "runner_error"),
+                  ("host_unconfirmed", OSError("io"), "oserror"),
+                  ("host_unconfirmed", subprocess.TimeoutExpired(["ssh"], 600), "subproc")]
+        for expected, outcome, label in cases:
+            with self.subTest(case=label):
+                calls, pauses = [], []
+
+                def runner(cmd, timeout, limit, out=outcome):
+                    calls.append("gh" if cmd[0] == "gh" else cmd[-3])
+                    if cmd[0] == "gh": return 0, SHA, None
+                    if isinstance(out, BaseException): raise out
+                    return out
+
+                reason, records = self.phase(HOSTS, runner, clock=lambda: 0.0, pause=pauses.append)
+                self.assertEqual((reason, calls, pauses), (expected, ["gh", "route-A"], []))
+                self.assertEqual([(n, d["reason"], d["tries"]) for n, d in records], [("A", expected, 1)])
+
+        calls, pauses = [], []
+        reason, records = self.phase(
+            HOSTS, lambda cmd, t, l: (calls.append("gh" if cmd[0] == "gh" else cmd[-3]) or (
+                (0, SHA, None) if cmd[0] == "gh" else (0, json.dumps(GOOD), None))),
+            clock=lambda: 0.0, pause=pauses.append,
+        )
+        self.assertEqual((reason, calls, pauses), ("ok", ["gh", "route-A", "gh", "route-B"], []))
+        self.assertEqual(records, [("A", dict(GOOD, tries=1)), ("B", dict(GOOD, tries=1))])
+
+    def test_d17_retry_stops_when_main_fails(self):
+        for main_second, expected in (((0, OTHER, None), "main_moved"), ((1, "", "gh-error"), "main_unconfirmed")):
+            with self.subTest(expected=expected):
+                calls, mains = [], iter([(0, SHA, None), main_second])
+                _, pauses, clock, pause = self.clock_and_pause()
+                reason, records = self.phase(
+                    HOSTS, lambda cmd, t, l, m=mains: (calls.append("gh" if cmd[0] == "gh" else cmd[-3]) or (
+                        next(m) if cmd[0] == "gh" else (1, json.dumps(failed_answer()), None))),
+                    clock=clock, pause=pause,
+                )
+                self.assertEqual((reason, calls, len(pauses)), (expected, ["gh", "route-A", "gh"], 1))
+                self.assertEqual(records, [("A", dict(failed_answer(), tries=1))])
+
+    def test_d18_retry_real_host_program(self):
+        home = self.install("A")
+        write(home / ".local/state/workro/deploy-root", str(home / "dest") + "\n")
+        write(home / "refuse", SHA + "\n")
+        pointer = home / "dest/state/deploy-main/last-deployed"
+        self.assertFalse(pointer.exists())
+        hosts = [dict(name="A", transport="local", deploy_root=str(home / "dest"))]
+        calls, reasons = [], []
+        _, pauses, clock, pause = self.clock_and_pause()
+
+        def runner(cmd, timeout, limit):
+            calls.append((cmd, timeout, limit))
+            if cmd[0] == "gh": return 0, SHA, None
+            answer, result = self.invoke(home, cmd[1:])
+            self.assertEqual(pointer.read_text(), SHA + "\n")
+            self.assertEqual((home / "log").read_text().splitlines().count("deploy"), 1)
+            reasons.append(answer["reason"])
+            return result.returncode, result.stdout, None
+
+        reason, records = self.phase(hosts, runner, clock=clock, pause=pause)
+        self.assertEqual((reason, len(pauses), len(calls)), ("ok", 1, 4))
+        self.assertEqual(reasons, ["deploy_refused", "ok"])
+        self.assertEqual((calls[0], calls[1]), (calls[2], calls[3]))
+        self.assertEqual([c[0][0] for c in calls[:2]], ["gh", str(home / "dest/scripts/deploy-host.sh")])
+        self.assertEqual([(n, d["ok"], d["reason"], d["tries"]) for n, d in records], [("A", True, "ok", 2)])
+        log = (home / "log").read_text().splitlines()
+        self.assertEqual((log.count("deploy"), log.count("drift"), log.count("start")), (1, 1, 1))
+        self.clean_clone(home)
+
+    def test_d19_host_answer_with_tries_refused(self):
+        for rc, payload in ((0, dict(GOOD, tries=3)), (1, dict(failed_answer(), tries=9)),
+                            (1, dict(failed_answer(), tries=1))):
+            with self.subTest(rc=rc, payload=payload):
+                calls, pauses = [], []
+                reason, records = self.phase(
+                    HOSTS, lambda cmd, t, l, code=rc, body=payload: (
+                        calls.append("gh" if cmd[0] == "gh" else cmd[-3]) or (
+                            (0, SHA, None) if cmd[0] == "gh" else (code, json.dumps(body), None))),
+                    clock=lambda: 0.0, pause=pauses.append,
+                )
+                self.assertEqual((reason, calls, pauses), ("host_unconfirmed", ["gh", "route-A"], []))
+                self.assertEqual([(n, d["ok"], d["reason"], d["tries"]) for n, d in records],
+                                 [("A", False, "host_unconfirmed", 1)])
