@@ -443,7 +443,7 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
 
     def test_t4_remote_guard_verify_timeout_and_pin(self) -> None:
         """T4: remote guard reports verify_timeout with command, timeout_s, elapsed_s and honours pin."""
-        # 4a: Pinned verify_timeout_s=2 triggers verify_timeout even with overall timeout_s=30.
+        # 4a: Pinned verify_timeout_s=2 around a 3s sleep repeats once for 1s; the refusal is that one-second run.
         root, info, harness, ledger = self._make_remote_guard_fixture(
             "t4-timeout",
             policy_doc={
@@ -475,9 +475,12 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
         self.assertEqual(res.reason, "verify_timeout")
         self.assertEqual(res.decision["reason"], "verify_timeout")
         self.assertEqual(res.decision["command"], SLOW_CMD)
-        self.assertEqual(res.decision["timeout_s"], 2.0)
+        self.assertEqual(res.decision["timeout_s"], 1.0)
         self.assertIsInstance(res.decision["elapsed_s"], (int, float))
-        self.assertGreaterEqual(res.decision["elapsed_s"], 1.5)
+        self.assertGreaterEqual(res.decision["elapsed_s"], 0.75)
+        self.assertLess(res.decision["elapsed_s"], 1.75)
+        self.assertIn(b"command was repeated", res.verify_output)
+        self.assertEqual(set(res.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS) | {"command", "timeout_s", "elapsed_s"})
         written = json.loads(decision_path.read_text(encoding="utf-8"))
         self.assertEqual(written, res.decision)
 
@@ -487,8 +490,9 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
         self.assertEqual(rejects[0]["reason"], "remote_accept_verify_timeout")
         self.assertIs(rejects[0]["timed_out"], True)
         self.assertEqual(rejects[0]["command"], SLOW_CMD)
-        self.assertEqual(rejects[0]["timeout_s"], 2.0)
-        self.assertGreaterEqual(rejects[0]["elapsed_s"], 1.5)
+        self.assertEqual(rejects[0]["timeout_s"], 1.0)
+        self.assertGreaterEqual(rejects[0]["elapsed_s"], 0.75)
+        self.assertLess(rejects[0]["elapsed_s"], 1.75)
 
         # 4b: Same command passes when pinned verify_timeout_s=10 is above its runtime.
         root_ok, info_ok, harness_ok, ledger_ok = self._make_remote_guard_fixture(
@@ -520,6 +524,7 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
         self.assertTrue(res_ok.accepted, res_ok.decision)
         self.assertEqual(res_ok.reason, "ok")
         self.assertEqual(set(res_ok.decision), set(accept.REMOTE_ACCEPT_DECISION_KEYS))
+        self.assertNotIn(b"command was repeated", res_ok.verify_output)
 
     def test_timeout_ledger_keeps_safe_command_display_with_absolute_argument(self) -> None:
         private_arg = "/var/demo-fixture/input"
@@ -575,9 +580,16 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
             )
             self.assertEqual(res.reason, "verify_timeout")
             self.assertEqual(res.decision["command"], command)
-            self._assert_redacted_timeout_row(ledger, safe_display, "remote_accept_verify_timeout", "rejected")
+            self.assertEqual(res.decision["timeout_s"], 1.0)
+            self.assertIn(b"command was repeated", res.verify_output)
+            self._assert_redacted_timeout_row(
+                ledger, safe_display, "remote_accept_verify_timeout", "rejected", timeout_s=1.0, min_elapsed=0.75, max_elapsed=1.75,
+            )
 
-    def _assert_redacted_timeout_row(self, ledger: Ledger, display: str, reason: str, status: str) -> None:
+    def _assert_redacted_timeout_row(
+        self, ledger: Ledger, display: str, reason: str, status: str, *, timeout_s: float = 2.0, min_elapsed: float = 1.5,
+        max_elapsed: Optional[float] = None,
+    ) -> None:
         rejects = [ev for ev in ledger.read_events() if ev["type"] == "reject"]
         self.assertEqual(len(rejects), 1)
         event = rejects[0]
@@ -586,8 +598,10 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
         self.assertEqual(event["status"], status)
         self.assertIs(event["timed_out"], True)
         self.assertEqual(event.get("command"), display)
-        self.assertEqual(event["timeout_s"], 2.0)
-        self.assertGreaterEqual(event["elapsed_s"], 1.5)
+        self.assertEqual(event["timeout_s"], timeout_s)
+        self.assertGreaterEqual(event["elapsed_s"], min_elapsed)
+        if max_elapsed is not None:
+            self.assertLess(event["elapsed_s"], max_elapsed)
 
     def test_t5_default_verify_timeout_is_300_when_absent(self) -> None:
         """T5: without verify_timeout_s in the pinned policy, the limit is 300s on local and remote paths."""
@@ -853,6 +867,77 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
         self.assertNotIn("command", rec)
         self.assertNotIn("timeout_s", rec)
         self.assertNotIn("elapsed_s", rec)
+
+    def test_remote_per_command_timeout_retries_once_at_one_second(self) -> None:
+        """One remote retry at 1s after a short per-command limit: exit 0 accepts, a second limit refuses that run."""
+        root, info, _harness, _ledger = self._make_remote_guard_fixture("retry-once")
+        seed = str(root / "seed")
+        git_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(root / "git-home"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        short = 0.4
+        note = b"command was repeated"
+        closed = set(accept.REMOTE_ACCEPT_DECISION_KEYS)
+
+        def run(scripted, *, verify_timeout_s=short, overall_s=30.0, git_runner=None):
+            calls: List[float] = []
+
+            def spy(argv, *, cwd, env, timeout_s, cap_bytes=accept.REMOTE_VERIFY_OUTPUT_CAP_BYTES):
+                calls.append(timeout_s)
+                return scripted[len(calls) - 1]
+
+            with mock.patch("workro.accept_remote.run_isolated_capped", side_effect=spy):
+                res = accept.guard_remote_snapshot(
+                    seed, base_sha=info["base"], tip_sha=info["tip"], allowed_files=["app.txt"],
+                    verify_commands=[FAST_CMD], env=git_env, timeout_s=overall_s, verify_timeout_s=verify_timeout_s,
+                    git_runner=git_runner,
+                )
+            return res, calls
+
+        with self.subTest(second="exit 0"):
+            res, calls = run([(None, True, b"slow\n"), (0, False, b"ok\n")])
+            self.assertTrue(res.accepted, res.decision)
+            self.assertEqual(calls, [short, 1.0])
+            self.assertEqual(res.decision["verify_commands_run"], 1)
+            self.assertIn(note, res.verify_output)
+            self.assertEqual(set(res.decision), closed)
+
+        with self.subTest(second="timeout"):
+            res, calls = run([(None, True, b"slow\n"), (None, True, b"still\n")])
+            self.assertEqual(res.reason, "verify_timeout")
+            self.assertEqual(calls, [short, 1.0])
+            self.assertEqual(res.decision["verify_commands_run"], 1)
+            self.assertEqual(res.decision["timeout_s"], 1.0)
+            self.assertGreaterEqual(res.decision["elapsed_s"], 0.0)
+            self.assertIn(note, res.verify_output)
+            self.assertEqual(set(res.decision), closed | {"command", "timeout_s", "elapsed_s"})
+
+        with self.subTest(cut="overall budget"):
+            res, calls = run([(None, True, b"")], verify_timeout_s=accept.MAX_VERIFY_TIMEOUT_S, overall_s=30.0)
+            self.assertEqual(res.reason, "verify_timeout")
+            self.assertEqual(len(calls), 1)
+            self.assertLess(calls[0], accept.MAX_VERIFY_TIMEOUT_S)
+            self.assertNotIn(note, res.verify_output)
+
+        with self.subTest(budget="under one second"):
+            budget, eff, started = 3.0, 0.4, time.monotonic()
+
+            def slow_diff(argv, *, cwd=None, env=None, timeout=None):
+                held = default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+                if "diff" in argv and f"{info['base']}..{info['tip']}" in argv:
+                    hold = (started + budget - 0.7) - time.monotonic()
+                    if hold > 0:
+                        time.sleep(hold)
+                return held
+
+            res, calls = run([(None, True, b"")], verify_timeout_s=eff, overall_s=budget, git_runner=slow_diff)
+            self.assertEqual(calls, [eff])
+            self.assertEqual(res.reason, "verify_timeout")
+            self.assertEqual(res.decision["timeout_s"], eff)
+            self.assertNotIn(note, res.verify_output)
 
 
 if __name__ == "__main__":

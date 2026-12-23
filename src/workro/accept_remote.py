@@ -25,6 +25,9 @@ REMOTE_VERIFY_OUTPUT_CAP_BYTES = 256 * 1024
 REMOTE_VERIFY_FAILURE_MAX_LINES = 20
 REMOTE_VERIFY_FAILURE_MAX_BYTES = 4096
 REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES = 16 * 1024
+# One shorter start after a command hits its own limit, and only when the accept budget still has this long left.
+_VERIFY_RETRY_S = 1.0
+_VERIFY_REPEATED_NOTE = b"the command was repeated\n"
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _VERIFY_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -210,6 +213,16 @@ def _remote_decision(reason: str, **fields: Any) -> RemoteAcceptResult:
     doc.update(accepted=reason == "ok", reason=reason)
     return RemoteAcceptResult(accepted=reason == "ok", reason=reason, decision=doc, verify_output=out)
 
+def _note_verify_repeated(out: bytes, cap: int) -> bytes:
+    """Keep the repeated-command note inside the capped verify output."""
+    note = _VERIFY_REPEATED_NOTE
+    if cap <= 0:
+        return b""
+    if len(out) + len(note) <= cap:
+        return out + note
+    room = cap - len(note)
+    return (out[:room] if room > 0 else b"") + note[:cap]
+
 def run_isolated_capped(
     argv: Sequence[str], *, cwd: str, env: Mapping[str, str], timeout_s: float, cap_bytes: int = REMOTE_VERIFY_OUTPUT_CAP_BYTES,
 ) -> Tuple[Optional[int], bool, bytes]:
@@ -360,59 +373,77 @@ def guard_remote_snapshot(
         parsed.append((argv, env_ov, display))
     out = b""
     for idx, (argv, env_ov, display) in enumerate(parsed, 1):
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return _remote_decision(
-                "verify_timeout",
-                verify_commands_run=idx - 1,
-                verify_output=out,
-                **fields,
-            )
-        cmd_limit = min(rem, eff_verify_timeout_s)
-        remaining_output = max(0, output_cap_bytes - len(out))
-        # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
-        capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
-        t0 = time.monotonic()
-        rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
-                                                   cap_bytes=capture_limit + 1)
-        elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
-        failure_output = chunk
-        if rc and len(chunk) > capture_limit:
-            preceding, chunk = chunk[:1], chunk[1:]
-            # A partial first line may be missing the key or prefix needed to redact a value.
-            failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
-        retained = chunk[:remaining_output]
-        out += retained
-        if timed_out:
-            reported_limit = (
-                eff_verify_timeout_s
-                if cmd_limit == eff_verify_timeout_s
-                else (round(cmd_limit, 3) if cmd_limit >= 0.001 else cmd_limit)
-            )
-            return _remote_decision(
-                "verify_timeout",
-                verify_commands_run=idx,
-                verify_output=out,
-                command=display,
-                timeout_s=reported_limit,
-                elapsed_s=elapsed_s,
-                **fields,
-            )
-        if rc is None:
-            return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, **fields)
-        if rc != 0:
-            summary_output = failure_output[:remaining_output]
-            if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
-                summary_output = summary_output.rpartition(b"\n")[0]
-            return _remote_decision(
-                "verify_failed",
-                verify_commands_run=idx,
-                verify_exit_code=rc,
-                verify_output=out,
-                verify_failure_summary=_summarize_verify_failure(idx, summary_output),
-                verify_output_tail=_verify_failure_tail(failure_output),
-                **fields,
-            )
+        repeated = False
+        pending_timeout: Optional[RemoteAcceptResult] = None
+        while True:
+            rem = deadline - time.monotonic()
+            if repeated:
+                # The budget check above already required a full second; do not start a shorter run.
+                if rem < _VERIFY_RETRY_S or pending_timeout is None:
+                    return pending_timeout if pending_timeout is not None else _remote_decision(
+                        "verify_timeout", verify_commands_run=idx - 1, verify_output=out, **fields,
+                    )
+                cmd_limit = _VERIFY_RETRY_S
+            else:
+                if rem <= 0:
+                    return _remote_decision(
+                        "verify_timeout",
+                        verify_commands_run=idx - 1,
+                        verify_output=out,
+                        **fields,
+                    )
+                cmd_limit = min(rem, eff_verify_timeout_s)
+            remaining_output = max(0, output_cap_bytes - len(out))
+            # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
+            capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
+            t0 = time.monotonic()
+            rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
+                                                       cap_bytes=capture_limit + 1)
+            elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+            failure_output = chunk
+            if rc and len(chunk) > capture_limit:
+                preceding, chunk = chunk[:1], chunk[1:]
+                # A partial first line may be missing the key or prefix needed to redact a value.
+                failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
+            retained = chunk[:remaining_output]
+            out += retained
+            if timed_out:
+                reported_limit = (
+                    eff_verify_timeout_s
+                    if cmd_limit == eff_verify_timeout_s
+                    else (round(cmd_limit, 3) if cmd_limit >= 0.001 else cmd_limit)
+                )
+                pending_timeout = _remote_decision(
+                    "verify_timeout",
+                    verify_commands_run=idx,
+                    verify_output=out,
+                    command=display,
+                    timeout_s=reported_limit,
+                    elapsed_s=elapsed_s,
+                    **fields,
+                )
+                # Once, and only when this command's own limit fired with a full second of budget left.
+                if not repeated and cmd_limit == eff_verify_timeout_s and deadline - time.monotonic() >= _VERIFY_RETRY_S:
+                    out = _note_verify_repeated(out, output_cap_bytes)
+                    repeated = True
+                    continue
+                return pending_timeout
+            if rc is None:
+                return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, **fields)
+            if rc != 0:
+                summary_output = failure_output[:remaining_output]
+                if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
+                    summary_output = summary_output.rpartition(b"\n")[0]
+                return _remote_decision(
+                    "verify_failed",
+                    verify_commands_run=idx,
+                    verify_exit_code=rc,
+                    verify_output=out,
+                    verify_failure_summary=_summarize_verify_failure(idx, summary_output),
+                    verify_output_tail=_verify_failure_tail(failure_output),
+                    **fields,
+                )
+            break
     return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out, **fields)
 
 def record_remote_accept_decision(
