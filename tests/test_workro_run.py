@@ -36,7 +36,7 @@ from tests._helpers_cli_run import (  # noqa: E402
 )
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 import workro  # noqa: E402
-from workro import accept, cli, exec_local, ledger, orca_probe, schema  # noqa: E402
+from workro import accept, cli, delivery, exec_local, ledger, orca_probe, schema  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"
 
@@ -199,7 +199,7 @@ body = ""
 if "--body-file" in args:
     bf = Path(args[args.index("--body-file") + 1])
     if bf.is_file():
-        body = bf.read_text(encoding="utf-8")
+        body = bf.read_bytes().decode("utf-8")
 with log.with_suffix(".lock").open("a+", encoding="utf-8") as lfh:
     fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
     try:
@@ -2144,8 +2144,12 @@ class ChinesePrBodyTests(_WorkroRunDriverBase, unittest.TestCase):
 
     def test_local_open_gets_only_the_body_flags_that_were_given(self):
         body_file = self.tmp / "given.md"
-        body_file.write_text("file body\n", encoding="utf-8")
-        for run_id, flags in (("l1", []), ("l2", ["--body", "string body"]), ("l3", ["--body-file", str(body_file)])):
+        body_file.write_bytes(b"file body\n")
+        for run_id, flags, expected in (
+            ("l1", [], None),
+            ("l2", ["--body", "string body"], b"string body"),
+            ("l3", ["--body-file", str(body_file)], b"file body\n"),
+        ):
             with self.subTest(flags=flags):
                 shutil.rmtree(self.state_dir, ignore_errors=True)
                 shutil.rmtree(self.poll_dir)
@@ -2153,8 +2157,62 @@ class ChinesePrBodyTests(_WorkroRunDriverBase, unittest.TestCase):
                 self._write_stubs()
                 proc = self._run_driver(["--run-id", run_id, *flags])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(self._read_log(self.workro_log)[-1],
-                                 ["open-pr", f"{run_id}-impl", "--title", self.TITLE, "--base", "main", *flags])
+                cmd = self._read_log(self.workro_log)[-1]
+                bf = self.state_dir / "runs" / run_id / f"{run_id}-impl-pr-body.md"
+                tail = [] if expected is None else ["--body-file", str(bf)]
+                self.assertEqual(cmd, ["open-pr", f"{run_id}-impl", "--title", self.TITLE, "--base", "main", *tail])
+                if expected is None:
+                    self.assertFalse(bf.exists())
+                else:
+                    self.assertEqual(bf.read_bytes(), expected)
+
+    def test_exact_body_bytes_and_leading_dash_on_remote_and_local_paths(self):
+        mixed = b"---\r\n- item\r--flag\n"
+        body_file = self.tmp / "mixed.md"
+        body_file.write_bytes(mixed)
+        crlf_file = self.tmp / "crlf.md"
+        crlf_file.write_bytes(b"\r\n")
+        sym_file = self.tmp / "sym.md"
+        sym_file.symlink_to(body_file)
+        for flags in (["--body=\r\n"], ["--body-file", str(crlf_file)],
+                      ["--body=ok", "--body-file", str(crlf_file)], ["--body-file", str(sym_file)]):
+            with self.subTest(refused=flags):
+                proc = self._run_driver(flags)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("invalid --body or --body-file", proc.stderr)
+        self.assertFalse(self.workro_log.exists())
+        self.assertFalse(self.gh_log.exists())
+
+        cases = (
+            ("d1", ["--body=---"], b"---"),
+            ("d2", [f"--body={mixed.decode('utf-8')}"], mixed),
+            ("d3", ["--body-file", str(body_file)], mixed),
+            ("d4", ["--body=---", "--body-file", str(body_file)], mixed),
+        )
+        self._remote_stubs({})
+        for run_id, flags, expected in cases:
+            with self.subTest(path="remote", run_id=run_id):
+                self.gh_log.unlink(missing_ok=True)
+                shutil.rmtree(self.state_dir, ignore_errors=True)
+                _, body = self._created(self._run_driver(["--run-id", run_id, *flags]))
+                bf = self.state_dir / "runs" / run_id / f"{run_id}-impl-pr-body.md"
+                self.assertEqual(bf.read_bytes(), expected)
+                self.assertEqual(body.encode("utf-8"), expected)
+
+        parser = cli._build_parser()
+        for run_id, flags, expected in cases:
+            with self.subTest(path="local", run_id=run_id):
+                shutil.rmtree(self.state_dir, ignore_errors=True)
+                shutil.rmtree(self.poll_dir)
+                self.poll_dir.mkdir()
+                self._write_stubs()
+                proc = self._run_driver(["--run-id", f"loc-{run_id}", *flags])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                cmd = self._read_log(self.workro_log)[-1]
+                self.assertNotIn("--body", cmd)
+                parsed = parser.parse_args(cmd)
+                self.assertEqual(Path(parsed.body_file).read_bytes(), expected)
+                self.assertEqual(delivery.read_body_text(parsed.body_file).encode("utf-8"), expected)
 
     def test_unusable_body_or_a_shared_batch_body_stops_before_any_dispatch(self):
         for flags in (["--body", " "], ["--body-file", str(self.tmp / "absent.md")]):

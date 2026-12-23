@@ -69,6 +69,47 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(code, 0, rows)
                 self.assertEqual(self.created_pr(calls), ("feat: given title", expected))
 
+    def test_open_pr_keeps_exact_newlines_and_leading_dash_body(self) -> None:
+        mixed = b"---\r\n- item\r--flag\n"
+        for flags, expected in (
+            (("--body=---",), b"---"),
+            ((f"--body={mixed.decode('utf-8')}",), mixed),
+            (("--body-file", "mixed.md"), mixed),
+            (("--body=---", "--body-file", "mixed.md"), mixed),
+        ):
+            with self.subTest(flags=flags):
+                self.tearDown()
+                self.setUp()
+                body_file = self.root / "mixed.md"
+                body_file.write_bytes(mixed)
+                argv = [str(body_file) if part == "mixed.md" else part for part in flags]
+                _wt, _tip, runner, calls = self.run_to_accept(pr_number=123)
+                code, rows, _ = self.invoke("open-pr", "impl-1", "--title", "feat: exact", *argv, runner=runner)
+                self.assertEqual(code, 0, rows)
+                self.assertEqual(self.created_pr(calls)[1].encode("utf-8"), expected)
+
+        self.tearDown()
+        self.setUp()
+        crlf_file = self.root / "crlf.md"
+        crlf_file.write_bytes(b"\r\n")
+        ok_file = self.root / "ok.md"
+        ok_file.write_bytes(b"ok\n")
+        sym_file = self.root / "sym.md"
+        sym_file.symlink_to(ok_file)
+        _wt, _tip, runner, calls = self.run_to_accept(pr_number=124)
+        for bad_flags, rc, reason in (
+            (("--body=\r\n",), 1, "invalid_pr_metadata"),
+            (("--body-file", str(crlf_file)), 1, "empty_body_file"),
+            (("--body=ok", "--body-file", str(crlf_file)), 1, "empty_body_file"),
+            (("--body-file", str(sym_file)), 1, "invalid_body_file"),
+            (("--body", "---"), 2, "invalid_arguments"),
+        ):
+            with self.subTest(bad_flags=bad_flags):
+                before = len(calls)
+                code, rows, _ = self.invoke("open-pr", "impl-1", *bad_flags, runner=runner)
+                self.assertEqual((code, rows[0]["reason"]), (rc, reason))
+                self.assertEqual(len(calls), before)
+
     def test_missing_writer_model_is_unrecorded_and_never_read_from_the_route(self) -> None:
         _wt, _tip, runner, calls = self.run_to_accept(pr_number=122)
         path = Path(self.state) / "ledger.jsonl"
