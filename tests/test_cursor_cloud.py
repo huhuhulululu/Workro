@@ -2624,7 +2624,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertNotIn("rules_digest", rec_old)
         self.assertNotIn("local_load_delta", rec_old)
 
-    def test_ls_remote_errors_fail_closed_without_waiting_until_timeout(self) -> None:
+    def test_ls_remote_errors_fail_closed_after_five_reads_without_waiting_until_timeout(self) -> None:
         self._configure_cursor_env(include_repos=False, wait_timeout_s=120, poll_s=10)
         ledger = Ledger(self.state)
         rec = self._make_record()
@@ -2649,8 +2649,8 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     now=1700000005.0, sleep_fn=slp, monotonic_fn=mono,
                 )
                 self.assertEqual((cres.outcome, cres.reason), ("refused", "ls_remote_failed"))
-                self.assertEqual(len(ls_calls), 1)
-                self.assertEqual(clock_state["sleeps"], [])
+                self.assertEqual(len(ls_calls), 5)
+                self.assertEqual(clock_state["sleeps"], [10.0] * 4)
                 self.assertEqual([ev for ev in ledger.read_events() if ev["type"] == "receipt"], [])
 
         # _ls_remote_claude_branches also reports ls_remote_failed instead of empty branch list.

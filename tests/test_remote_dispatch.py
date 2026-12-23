@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tests._helpers_cli_run import SSH_STUB
 from tests.cli_harness import CliFlowMixin
@@ -4253,17 +4253,30 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
                 return exec_local.CommandResult(0, "", "")
             raise AssertionError(f"unexpected argv: {argv}")
 
-        # 1. Transient ls-remote error MUST NOT release worker and MUST allow retry.
+        # 1. Five ls-remote errors in a row MUST NOT release worker and MUST allow retry.
+        clock, sleeps, reads = [100.0], [], []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        def failing_git(argv, **kw):
+            reads.append(list(argv))
+            return exec_local.CommandResult(128, "", "temporary network failure")
+
         cres_fail = remote_dispatch.collect_remote(
             sub,
             ledger=ledger,
             placement="remote-a",
             config_dir=self.config_dir,
             runner=show_ok_runner,
-            git_runner=lambda argv, **kw: exec_local.CommandResult(128, "", "temporary network failure"),
+            git_runner=failing_git,
             now=1700000010.0,
+            sleep=fake_sleep,
+            monotonic=lambda: clock[0],
         )
         self.assertEqual((cres_fail.outcome, cres_fail.reason), ("failed", "collect_ls_remote_failed"))
+        self.assertEqual((len(reads), sleeps), (5, [5.0] * 4))
         self.assertEqual([c[2] for c in calls], ["worker-show"])
 
         # Retry succeeds and releases ONCE.
@@ -5417,12 +5430,25 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             },
         ])
 
+        reads: List[List[str]] = []
+
         def agy_collect_lsr_fail_runner(argv, **kwargs):
             if argv and argv[0] == "git":
+                reads.append(list(argv))
                 return 128, "", "temporary network failure"
             return 0, "status=done commit=abcdef1\n", ""
 
-        ccode, crows, _ = self.invoke("collect", "impl-n1", runner=agy_collect_lsr_fail_runner)
+        # The CLI has no clock arguments: replace the module's clock and pause so five reads take no real time.
+        clock, sleeps = [100.0], []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        fake_time = MagicMock(wraps=time, monotonic=lambda: clock[0], sleep=fake_sleep)
+        with patch.object(remote_dispatch, "time", fake_time):
+            ccode, crows, _ = self.invoke("collect", "impl-n1", runner=agy_collect_lsr_fail_runner)
+        self.assertEqual((len(reads), sleeps), (5, [1.0] * 4))
         self.assertEqual((ccode, crows[0]["status"], crows[0]["reason"], crows[0]["retryable"]), (1, "failed", "collect_ls_remote_failed", False))
         # Agy ledger behavior is unchanged: unknown_submitted locks the attempt.
         self.assertTrue(any(e["type"] == "unknown_submitted" and e["node"] == "impl-n1" for e in Ledger(self.state).read_events()))
@@ -6425,7 +6451,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             self.assertEqual((execution.status, execution.branch), ("submitted", f"workro/rev-{node}"), execution)
             return ledger, execution
 
-        def collect(execution, ledger, did: str, state: str, *, git_runner=None):
+        def collect(execution, ledger, did: str, state: str, *, git_runner=None, timeout_s: float = 12.0):
             shows: List[List[str]] = []
             clock = [0.0]
 
@@ -6440,7 +6466,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             result = remote_dispatch.collect_remote(
                 execution, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=runner,
                 git_runner=git_runner or (lambda argv, **kw: exec_local.default_runner(argv, **kw)),
-                now=now, timeout_s=12.0, sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds), monotonic=lambda: clock[0],
+                now=now, timeout_s=timeout_s, sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds), monotonic=lambda: clock[0],
             )
             return result, shows
 
@@ -6490,10 +6516,10 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
                 git_calls.append(list(argv))
                 return exec_local.CommandResult(128, "", "temporary")
 
-            result, shows = collect(execution, ledger, "ctx_revls001", "stopped", git_runner=git_fail)
+            result, shows = collect(execution, ledger, "ctx_revls001", "stopped", git_runner=git_fail, timeout_s=60.0)
             self.assertEqual((result.outcome, result.reason), ("failed", "collect_ls_remote_failed"), result)
             self.assertEqual(sum("worker-show" in argv for argv in shows), 1)
-            self.assertTrue(any("ls-remote" in arg for argv in git_calls for arg in argv))
+            self.assertEqual(sum("ls-remote" in argv for argv in git_calls), 5)
             self.assertFalse(any("worker-release" in argv for argv in shows))
             self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
             self.assertFalse(any(ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))

@@ -237,6 +237,47 @@ def _ls_remote_commit(repo: Optional[str], branch: str, *, config_dir, git_runne
     if len(lines) == 1 and len(lines[0]) == 2 and lines[0][1] == f"refs/heads/{branch}" and (sha := accept._normalize_git_sha(lines[0][0])):
         return sha, None
     return None, "ls_remote_malformed"
+LS_REMOTE_FAILED = "ls_remote_failed"
+MAX_MISSING_READS = 5  # consecutive ls_remote_failed reads that end a collection
+_MISSING_READ_PAUSE_S = 1.0  # pause for collect reads that have no poll interval
+
+
+class _CollectReads:
+    """Repeat a collection's remote reads while they are only missing observations (ls_remote_failed).
+
+    The clock is consulted only after a failed read, so a collection without one behaves as if this were absent.
+    """
+
+    def __init__(self, deadline: float, mono: Callable[[], float], slp: Callable[[float], None], pause_s: float) -> None:
+        self.deadline, self.mono, self.slp, self.pause_s = deadline, mono, slp, pause_s
+        self.lost_s = 0.0  # time spent past first failures; later per-read deadlines must not move by it
+
+    def commit(self, repo: Optional[str], branch: str, *, config_dir, git_runner, deadline: Optional[float] = None) -> Tuple[Optional[str], Optional[str]]:
+        """Read a branch head; deadline is the limit the first read already has, None when it has none."""
+        limit, failures, first_failure = deadline, 0, None
+        while True:
+            sha, err = _ls_remote_commit(
+                repo, branch, config_dir=config_dir, git_runner=git_runner,
+                timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S), deadline=limit, monotonic=self.mono,
+            )
+            if err != LS_REMOTE_FAILED:
+                break
+            failures += 1
+            if failures >= MAX_MISSING_READS:
+                break
+            now = self.mono()
+            first_failure = now if first_failure is None else first_failure
+            limit = self.deadline if deadline is None else min(deadline, self.deadline)
+            if limit - now > 0:
+                self.slp(min(self.pause_s, limit - now))
+            if limit - self.mono() <= 0:
+                sha, err = None, "deadline_exceeded"
+                break
+        if first_failure is not None:
+            self.lost_s += max(0.0, self.mono() - first_failure)
+        return sha, err
+
+
 _DISPATCH_EXIT_REASONS: Mapping[int, str] = {
     2: "remote_dispatch_env", 3: "remote_dispatch_quota_low",
     5: "remote_dispatch_orca_terminal", 6: "remote_dispatch_orca_terminal",
@@ -602,8 +643,8 @@ def _verify_writer_ref_at_collect(
     *,
     config_dir: Any,
     git_runner: Any,
-    deadline: Optional[float] = None,
-    monotonic: Optional[Callable[[], float]] = None,
+    reads: _CollectReads,
+    deadline: float,
 ) -> Optional[str]:
     """Confirm via ls-remote that the bound writer ref still points to the pinned tip before accepting a verdict."""
     writer, receipt = exec_local._bound_writer_completed_pair(events, state_dir, sub_ev.get("node"))
@@ -616,9 +657,8 @@ def _verify_writer_ref_at_collect(
     writer_branch, br_err = _resolve_writer_target_branch(writer, receipt)
     if br_err or not writer_branch:
         return br_err or "missing_remote_writer_revision"
-    remote_tip, w_err = _ls_remote_commit(
-        sub_ev.get("repo"), writer_branch, config_dir=config_dir, git_runner=git_runner,
-        timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S), deadline=deadline, monotonic=monotonic,
+    remote_tip, w_err = reads.commit(
+        sub_ev.get("repo"), writer_branch, config_dir=config_dir, git_runner=git_runner, deadline=deadline,
     )
     if w_err in ("deadline_exceeded", "ls_remote_failed", "ls_remote_malformed"):
         return w_err
@@ -2814,6 +2854,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         pending_failed_rec = None if unsettled_released is not None else _pending_orca_failed_release_receipt(after_sub, sub_ev)
     mono, slp = monotonic or time.monotonic, sleep or time.sleep
     deadline = mono() + float(eff_t)
+    reads = _CollectReads(deadline, mono, slp, float(eff_cfg.poll_interval_s))
 
     def _release(when, reason, receipt=None):
         return _release_orca_worker(
@@ -2883,7 +2924,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         # waitingOnHuman "unknown" hides errored/dead/stopped as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
         dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
         if is_review and poll.raw_state in ("errored", "dead", "stopped") and (poll.status == "running" or dead_unknown):
-            sha, sha_err = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S), deadline=deadline, monotonic=mono)
+            sha, sha_err = reads.commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, deadline=deadline)
             if sha_err == "deadline_exceeded" or mono() > deadline:
                 timed_out = True
                 break
@@ -2908,10 +2949,10 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     usage = exec_local._build_usage(None, duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
     commit_sha, commit_err, verdict_raw = None, early_commit_err, None
     if not timed_out and poll_err is None and poll is not None and poll.status == "done" and commit_err is None:
-        commit_sha, commit_err = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, timeout_s=float(accept.DEFAULT_CMD_TIMEOUT_S), deadline=deadline, monotonic=mono)
+        commit_sha, commit_err = reads.commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, deadline=deadline)
         if is_review and commit_sha and commit_err is None:
             writer_err = _verify_writer_ref_at_collect(
-                all_events, ledger.state_dir, sub_ev, config_dir=config_dir, git_runner=git_runner, deadline=deadline, monotonic=mono,
+                all_events, ledger.state_dir, sub_ev, config_dir=config_dir, git_runner=git_runner, reads=reads, deadline=deadline,
             )
             if writer_err:
                 commit_err = writer_err
@@ -3209,6 +3250,9 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             "--timeout", str(max(1, math.ceil(eff_t))), *stall_args]
     if any("\x00" in arg or exec_local._contains_secret_shape(arg) for arg in argv):
         return refuse("secret_in_argv")
+    mono = monotonic or time.monotonic
+    # Reads after the wait share the wait's own budget: a failed read may only be repeated inside it.
+    reads = _CollectReads(mono() + float(eff_t), mono, sleep or time.sleep, _MISSING_READ_PAUSE_S)
     if pending_stop:
         rc, stdout, stderr, run_err = pending_stop["exit_code"], "", "", None
     else:
@@ -3217,33 +3261,38 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
     load_delta = load_telemetry.delta_from_before(before_load)
     sha, bad = _parse_wait_commit(stdout, br) if (run_err is None and rc in (0, 20)) else (None, False)
     if run_err is None and rc == 0:
-        commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if sha else _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
+        commit_sha, commit_err = (None, "conflicting_remote_commit") if bad else ((sha, None) if sha else reads.commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner))
     elif run_err is None and rc == 20 and not agy_review and not bad and sha:
         # A handoff can report a local commit even when nothing was pushed.
-        remote_tip, _ = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner)
+        # Any unconfirmed comparison, a spent budget included, still hands the question over without the commit.
+        remote_tip, _ = reads.commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner)
         commit_sha, commit_err = (sha if remote_tip == sha else None), None
     else:
         commit_sha, commit_err = None, None
+    if commit_err == "deadline_exceeded":
+        rc, run_err, commit_err = None, "timeout", None  # same end as a wait that spent the budget
     resolved_commit_sha = commit_sha if (not agy_review and run_err is None and rc == 0 and commit_err is None and commit_sha) else None
     verdict_raw = None
     report_path = None
     if agy_review and run_err is None and rc == 0 and commit_err is None:
         if sha:
-            commit_sha, commit_err = _ls_remote_commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner)
-            if commit_err is None and commit_sha != sha:
+            commit_sha, commit_err = reads.commit(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner)
+            if commit_err == "deadline_exceeded":
+                rc, run_err, commit_err = None, "timeout", None
+            elif commit_err is None and commit_sha != sha:
                 commit_err = "conflicting_remote_commit"
         if commit_sha and commit_err is None:
             resolved_commit_sha = commit_sha
             writer_err = _verify_writer_ref_at_collect(
                 events, ledger.state_dir, sub_ev, config_dir=config_dir, git_runner=git_runner,
-                deadline=time.monotonic() + float(eff_t), monotonic=time.monotonic,
+                reads=reads, deadline=mono() + float(eff_t) - reads.lost_s,
             )
             if writer_err:
                 commit_err = writer_err
             else:
                 verdict_raw, v_err = _read_orca_review_verdict(
                     sub_ev, br, commit_sha, ledger.state_dir, config_dir, git_runner,
-                    time.monotonic() + float(eff_t), time.monotonic,
+                    mono() + float(eff_t) - reads.lost_s, mono,
                 )
                 if v_err or not verdict_raw:
                     commit_err, verdict_raw = (v_err or "invalid_review_verdict"), None

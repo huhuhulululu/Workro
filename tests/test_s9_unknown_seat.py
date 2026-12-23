@@ -5,10 +5,11 @@ import errno
 import json
 import os
 import shlex
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tests.test_s9_seat_hold import SeatHoldTests
 from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show, clean_stop_calls
@@ -157,7 +158,16 @@ class UnknownSeatTests(SeatHoldTests):
             self.assertEqual(argv[argv.index("--terminal") + 1], self.AGY_TERMINAL)
             return exec_local.CommandResult(0, "status=done commit=abcdef1\n", "")
 
-        code, rows, err = self.invoke("collect", self.node, runner=collect_runner)
+        clock, pauses = [100.0], []
+
+        def pause(seconds):
+            pauses.append(seconds)
+            clock[0] += seconds
+
+        fake_time = MagicMock(wraps=time, monotonic=lambda: clock[0], sleep=pause)
+        with patch.object(remote_dispatch, "time", fake_time):
+            code, rows, err = self.invoke("collect", self.node, runner=collect_runner)
+        self.assertEqual(pauses, [1.0] * 4)
         self.assertEqual((code, rows[0]["reason"]), (1, "collect_ls_remote_failed"), err)
         events = self.history.read_events()
         unknown = events[-1]
