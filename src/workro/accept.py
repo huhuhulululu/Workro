@@ -69,6 +69,8 @@ def accept_worker_result(
       worktree HEAD under ledger lock right before appending 'accept'.
     """
     snapshot_roots: List[str] = []
+    # Only the git calls are repeated; verify commands and an audit entry keep the plain runner.
+    plain_runner, runner = runner, _AcceptGit(runner)
     try:
         del worker_report  # Never trust worker self-reports (Plan §8.2, W-13).
 
@@ -191,16 +193,17 @@ def accept_worker_result(
 
         def _reverify_tip_before_ledger_write() -> Tuple[Optional[str], Optional[str]]:
             if is_linked:
+                last_check = _AcceptGit(plain_runner, tries=1)  # No pause under the ledger lock.
                 c_dir, c_home, f_err, f_detail = _ensure_and_fetch_clean_repo(
                     wt_git.source_repo,
                     state_dir=ledger.state_dir,
-                    runner=runner,
+                    runner=last_check,
                     snapshot_roots=snapshot_roots,
                     include_source_head=_source_head_is_resolvable(wt_git.source_repo),
                 )
                 if f_err is not None or c_dir is None:
                     return "shared_git_dir", f_detail or "failed to re-fetch registered repo into engine clean repo"
-                r_err, r_detail = _verify_tip_in_clean_repo(c_dir, pinned_tip, clean_home=c_home, runner=runner)
+                r_err, r_detail = _verify_tip_in_clean_repo(c_dir, pinned_tip, clean_home=c_home, runner=last_check)
                 if r_err is not None:
                     return "shared_git_dir", r_detail
                 return None, None
@@ -250,7 +253,7 @@ def accept_worker_result(
                     requested_model=audit_capture.get("requested_model"),
                     served_model=audit_capture.get("served_model"),
                     swapped=audit_capture.get("swapped"),
-                    runner=runner,
+                    runner=runner if audit_capture.get("audit_argv") is None else plain_runner,
                 )
                 if not cap.ok:
                     return _reject(cap.reason or "missing_audit_record", cap.detail)
@@ -371,7 +374,7 @@ def accept_worker_result(
             clean_home = linked_clean_home
         else:
             tmp_root, snapshot_dir, clean_home, snap_err = _create_pinned_snapshot(
-                clean_repo_dir, pinned_tip, base_sha=norm_base, runner=runner
+                clean_repo_dir, pinned_tip, base_sha=norm_base, runner=runner, snapshot_roots=snapshot_roots
             )
             if tmp_root is not None:
                 snapshot_roots.append(tmp_root)
@@ -496,7 +499,7 @@ def accept_worker_result(
 
         # Gate 3: Run trusted policy verify_commands inside the pinned detached snapshot.
         verify = _execute_verify_commands_in_checkout(
-            snapshot_dir, clean_home, parsed_cmds, runner=runner, timeout_s=verify_timeout_s
+            snapshot_dir, clean_home, parsed_cmds, runner=plain_runner, timeout_s=verify_timeout_s
         )
         if not verify.ok:
             reject_status = (
@@ -505,14 +508,9 @@ def accept_worker_result(
                 else ("rework" if verify.red_class == "test_red" else "rejected")
             )
             reject_reason = verify.red_class if verify.reason in VALID_RED_CLASSES else (verify.reason or "verify_failed")
-            timeout_kw: Dict[str, Any] = {}
+            command_kw: Dict[str, Any] = {"command": verify.failed_command}
             if verify.timed_out:
-                timeout_kw = {
-                    "timed_out": True,
-                    "command": verify.failed_command,
-                    "timeout_s": verify.timeout_s,
-                    "elapsed_s": verify.elapsed_s,
-                }
+                command_kw.update(timed_out=True, timeout_s=verify.timeout_s, elapsed_s=verify.elapsed_s)
             return _reject(
                 reject_reason,
                 verify.detail,
@@ -520,7 +518,7 @@ def accept_worker_result(
                 exit_code=verify.exit_code,
                 rev_results=tuple(review_results),
                 verify_res=verify,
-                **timeout_kw,
+                **command_kw,
             )
 
         eff_rules_digest = _normalize_sha256(rules_digest)
@@ -610,6 +608,9 @@ def accept_worker_result(
             ledger_event=accept_ev,
             rules_digest=eff_rules_digest,
         )
+    except _GitNoAnswer as exc:
+        # A missing observation is no decision: no ledger row, so a resume repeats only this acceptance.
+        return AcceptResult(ok=False, reason=exc.reason, detail=exc.detail)
     except _LedgerReadError as exc:
         return AcceptResult(ok=False, reason="corrupt_ledger", detail=_redact_error_text(str(exc)))
     finally:

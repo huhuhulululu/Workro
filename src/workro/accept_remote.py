@@ -16,7 +16,7 @@ REMOTE_ACCEPT_REASONS = frozenset({
     "verify_failed", "verify_timeout", "invalid_timeout", "ledger_write_failed", "decision_write_failed",
     "invalid_repo", "invalid_branch", "already_accepted",
     "insufficient_high_risk_reviews", "duplicate_reviewer_family",
-})
+}) | GIT_NO_ANSWER_REASONS
 
 REMOTE_ACCEPT_DECISION_KEYS = (
     "accepted", "reason", "base_sha", "tip_sha", "diff_sha256", "diff_sha256_compared", "changed_files",
@@ -150,6 +150,7 @@ class RemoteAcceptResult:
     reason: str
     decision: Dict[str, Any]
     verify_output: bytes = b""
+    failed_command: Optional[str] = None  # For the ledger row only: the decision file keeps scrubbed text.
 
 def _scrub_verify_failure_line(line: str) -> str:
     cleaned = _VERIFY_CTRL_RE.sub(" ", _ANSI_ESCAPE_RE.sub("", line)).strip()
@@ -205,12 +206,12 @@ def _verify_failure_tail(output: bytes) -> str:
 
 def _remote_decision(reason: str, **fields: Any) -> RemoteAcceptResult:
     assert reason in REMOTE_ACCEPT_REASONS
-    out = fields.pop("verify_output", b"")
+    out, failed_command = fields.pop("verify_output", b""), fields.pop("failed_command", None)
     doc: Dict[str, Any] = {k: None for k in REMOTE_ACCEPT_DECISION_KEYS}
     doc.update({"diff_sha256_compared": False, "changed_files": 0, "out_of_scope_files": 0, "verify_commands_run": 0, "verify_output_bytes": len(out)})
     doc.update(fields)
     doc.update(accepted=reason == "ok", reason=reason)
-    return RemoteAcceptResult(accepted=reason == "ok", reason=reason, decision=doc, verify_output=out)
+    return RemoteAcceptResult(accepted=reason == "ok", reason=reason, decision=doc, verify_output=out, failed_command=failed_command)
 
 def run_isolated_capped(
     argv: Sequence[str], *, cwd: str, env: Mapping[str, str], timeout_s: float, cap_bytes: int = REMOTE_VERIFY_OUTPUT_CAP_BYTES,
@@ -292,6 +293,7 @@ def guard_remote_snapshot(
     """Guard a remote writer's receipt SHA using only objects fetched into ``scratch_repo`` by the driver.
 
     Never consumes a file list or diff hash reported by the remote side; any failure is a closed-set refusal.
+    A git call without an answer, after its repeats, ends with one of ``GIT_NO_ANSWER_REASONS``.
     """
     base, tip = _normalize_git_sha(base_sha), _normalize_git_sha(tip_sha)
     if base is None or tip is None:
@@ -308,33 +310,23 @@ def guard_remote_snapshot(
         return _remote_decision("invalid_timeout", **fields)
     deadline = time.monotonic() + max(0.0, overall_timeout_s)
 
-    def _git(*args: str) -> Optional[CommandResult]:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return None
-        res, err = _invoke_runner(git_runner, [git_cmd, "-C", scratch_repo, "-c", f"core.hooksPath={os.devnull}", *args],
-                                  cwd=scratch_repo, env=env, timeout=min(rem, DEFAULT_CMD_TIMEOUT_S))
-        return None if err is not None else res
+    def _git(*args: str) -> CommandResult:
+        res, _ = _invoke_runner(_AcceptGit(git_runner, budget_s=deadline - time.monotonic()),
+                                [git_cmd, "-C", scratch_repo, "-c", f"core.hooksPath={os.devnull}", *args], cwd=scratch_repo, env=env)
+        assert res is not None
+        return res
 
-    head = _git("rev-parse", "--verify", "HEAD^{commit}")
-    if head is None or head.returncode != 0 or _normalize_git_sha(head.stdout.strip()) != tip:
-        return _remote_decision("tip_mismatch", **fields)
-    anc = _git("merge-base", "--is-ancestor", base, tip)
-    if anc is None:
-        return _remote_decision("base_unavailable", **fields)
-    if anc.returncode != 0:
+    try:
+        if _normalize_git_sha(_git("rev-parse", "--verify", "HEAD^{commit}").stdout.strip()) != tip:
+            return _remote_decision("tip_mismatch", **fields)
         # The scratch holds the receipt SHA's full history, so a base it lacks cannot be an ancestor.
-        has_base = _git("cat-file", "-e", f"{base}^{{commit}}")
-        if has_base is None or (anc.returncode != 1 and has_base.returncode == 0):
-            return _remote_decision("base_unavailable", **fields)
-        return _remote_decision("base_not_ancestor", **fields)
-    names = _git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, tip)
-    if names is None or names.returncode != 0:
-        return _remote_decision("diff_compute_failed", **fields)
+        if _git("merge-base", "--is-ancestor", base, tip).returncode != 0:
+            return _remote_decision("base_not_ancestor", **fields)
+        names = _git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, tip)
+        diff = _git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{tip}")
+    except _GitNoAnswer as exc:
+        return _remote_decision(exc.reason, **fields)
     paths = [p for p in names.stdout.split("\x00") if p]
-    diff = _git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{tip}")
-    if diff is None or diff.returncode != 0:
-        return _remote_decision("diff_compute_failed", **fields)
     fields.update(diff_sha256=hashlib.sha256(diff.stdout.encode("utf-8")).hexdigest(), changed_files=len(paths))
     if not paths:
         return _remote_decision("empty_diff", **fields)
@@ -413,7 +405,7 @@ def guard_remote_snapshot(
                 **fields,
             )
         if rc is None:
-            return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, **fields)
+            return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, failed_command=display, **fields)
         if rc != 0:
             summary_output = failure_output[:remaining_output]
             if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
@@ -423,6 +415,7 @@ def guard_remote_snapshot(
                 verify_commands_run=idx,
                 verify_exit_code=rc,
                 verify_output=out,
+                failed_command=display,
                 verify_failure_summary=_summarize_verify_failure(idx, summary_output),
                 verify_output_tail=_verify_failure_tail(failure_output),
                 **fields,
@@ -440,6 +433,8 @@ def record_remote_accept_decision(
     """
     if result.reason not in REMOTE_ACCEPT_REASONS or result.accepted != (result.reason == "ok"):
         return None
+    if result.reason in GIT_NO_ANSWER_REASONS:
+        return None  # A missing observation is no decision.
     d = result.decision
     kw: Dict[str, Any] = {"node": node, "node_type": "implement", "repo": repo, "reason": f"remote_accept_{result.reason}",
                           "attempt": attempt, "fence": fence}
@@ -447,6 +442,7 @@ def record_remote_accept_decision(
         if isinstance(d.get(src), str):
             kw[key] = d[src]
     if not result.accepted:
+        kw["command"] = result.failed_command
         if result.reason == "verify_timeout":
             cmd = d.get("command")
             to_val = _finite_float_or_none(d.get("timeout_s"))

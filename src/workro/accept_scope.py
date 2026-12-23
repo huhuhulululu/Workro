@@ -176,7 +176,7 @@ def _inspect_worktree_impl(
     snap_home: Optional[str] = None
     if is_linked:
         snap_tmp_root, snap_dir, snap_home, snap_err = _create_pinned_snapshot(
-            clean_repo_dir, tip_sha, base_sha=None, runner=runner
+            clean_repo_dir, tip_sha, base_sha=None, runner=runner, snapshot_roots=snapshot_roots
         )
         if snap_tmp_root is not None:
             snapshot_roots.append(snap_tmp_root)
@@ -568,9 +568,12 @@ def _create_pinned_snapshot(
     base_sha: Optional[str] = None,
     runner: Optional[RunnerFn] = None,
     timeout_s: float = DEFAULT_VERIFY_TIMEOUT_S,
+    snapshot_roots: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[VerifyResult]]:
     """Create a fresh detached snapshot checkout strictly from an engine-owned clean repo."""
     tmp_root = os.path.realpath(tempfile.mkdtemp(prefix="workro-verify-"))
+    if snapshot_roots is not None:
+        snapshot_roots.append(tmp_root)  # The caller removes it also when a git call gives no answer.
     checkout_dir, clean_home = os.path.join(tmp_root, "checkout"), os.path.join(tmp_root, "home")
     os.makedirs(clean_home, exist_ok=True, mode=0o700)
     git_env = _clean_git_env(clean_home)
