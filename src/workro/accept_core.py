@@ -72,11 +72,47 @@ _CRED_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_CRED_ERROR_PATTERNS = (
+_CRED_ERROR_PATTERNS_POLICY = (
     (re.compile(r"(://)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+|\bbearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(\b(?:password|passwd|token|secret)\s*[=:]\s*['\"]?)[^\s\"']+"), r"\1[REDACTED]"),
 )
+
+_QUOTED_OR_WORD_VALUE = r"(?:'[^']*'|\"[^\"]*\"|[^\s\"']+)"
+
+_CRED_ERROR_PATTERNS_DISPLAY_EXTRA = (
+    (re.compile(rf"(?i)(--password\s+){_QUOTED_OR_WORD_VALUE}"), r"\1[REDACTED]"),
+    (re.compile(rf"(?i)(\b[A-Z][A-Z0-9_]*(?:_KEY|_TOKEN)\s*=){_QUOTED_OR_WORD_VALUE}"), r"\1[REDACTED]"),
+)
+
+_CURL_U_CRED_PATTERN = re.compile(
+    rf"(?i)(?<![\w-])(-u\s+)([^\s:]+:)({_QUOTED_OR_WORD_VALUE})"
+)
+
+_CRED_ERROR_PATTERNS = _CRED_ERROR_PATTERNS_POLICY + _CRED_ERROR_PATTERNS_DISPLAY_EXTRA
+
+
+def _redact_curl_user_password(text: str) -> str:
+    """Redact curl-style -u user:secret; skip refspec-like tokens whose secret segment contains '/'."""
+
+    def repl(match: re.Match[str]) -> str:
+        secret = match.group(3)
+        if secret[0] not in "\"'" and "/" in secret:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}[REDACTED]"
+
+    return _CURL_U_CRED_PATTERN.sub(repl, text)
+
+
+def _redact_push_credential_check_text(text: str) -> str:
+    """Sanitize text when validating push_credential helper/env values (no display-only extensions)."""
+    out = text
+    for kind, pat in _LEDGER_SENSITIVE_PATTERNS:
+        if kind.startswith("secret_"):
+            out = pat.sub("[REDACTED]", out)
+    for pattern, repl in _CRED_ERROR_PATTERNS_POLICY:
+        out = pattern.sub(repl, out)
+    return out
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 
@@ -463,7 +499,7 @@ def _redact_error_text(text: str) -> str:
             out = pat.sub("[REDACTED]", out)
     for pat, repl in _CRED_ERROR_PATTERNS:
         out = pat.sub(repl, out)
-    return out
+    return _redact_curl_user_password(out)
 
 def _clean_git_env(clean_home: Optional[str] = None) -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV_KEYS and not k.startswith(_STRIPPED_GIT_ENV_PREFIXES)}

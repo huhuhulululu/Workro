@@ -12,9 +12,96 @@ import unittest
 from unittest.mock import patch
 
 from workro import accept
+from workro.accept_core import _redact_error_text
 
 
 BINDING = ("example/synthetic", "a" * 40, "b" * 40)
+
+
+class TestRedactErrorText(unittest.TestCase):
+    def test_three_password_surface_forms_redact_secret_only(self):
+        secret = "synth" + "Pw99"
+        self.assertEqual(
+            _redact_error_text(f"fatal: git --password {secret} denied"),
+            f"fatal: git --password [REDACTED] denied",
+        )
+        api_key = "SOME" + "_API_KEY"
+        self.assertEqual(
+            _redact_error_text(f"remote: refused {api_key}={secret} try again"),
+            f"remote: refused {api_key}=[REDACTED] try again",
+        )
+        self.assertEqual(
+            _redact_error_text(f"curl -u svc-bot:{secret} returned 401"),
+            f"curl -u svc-bot:[REDACTED] returned 401",
+        )
+        combo = _redact_error_text(
+            f"flags --password {secret} curl -u u:{secret} export {api_key}={secret}"
+        )
+        self.assertNotIn(secret, combo)
+
+    def test_ordinary_text_unchanged(self):
+        samples = (
+            "could not read Username for 'https://example.com': terminal prompts disabled",
+            "error at src/foo-utils.py:12: bad",
+            "https://my-user.example.com:8443/r.git refused",
+            "git push -u HEAD:refs/heads/x",
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(_redact_error_text(sample), sample)
+
+    def test_quoted_password_surface_forms_redact_secret_only(self):
+        secret = "hun" + "ter2"
+        kv_name = "SOME" + "_API_KEY"
+        self.assertEqual(_redact_error_text(f"git --password '{secret}' x"), "git --password [REDACTED] x")
+        self.assertEqual(_redact_error_text(f'git --password "{secret}" x'), 'git --password [REDACTED] x')
+        self.assertEqual(_redact_error_text(f"{kv_name}='{secret}'"), f"{kv_name}=[REDACTED]")
+        self.assertEqual(_redact_error_text(f'{kv_name}="{secret}" x'), f'{kv_name}=[REDACTED] x')
+
+    def test_push_credential_settings_accept_and_refuse_unchanged(self):
+        import shutil
+
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        helper = root / "cred-helper.py"
+        helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        helper.chmod(0o755)
+        host = "127.0.0.1:9"
+        good_list, _ = accept.parse_push_credential(
+            {"host": host, "helper": str(helper), "env_passthrough": ["GH_CONFIG_DIR"]}
+        )
+        good_map, _ = accept.parse_push_credential(
+            {"host": host, "helper": str(helper), "env_passthrough": {"GH_CONFIG_DIR": str(root)}}
+        )
+        self.assertIsNotNone(good_list)
+        self.assertIsNotNone(good_map)
+        cred_util = root / "cred-util:v2"
+        cred_util.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        cred_util.chmod(0o755)
+        still_good, err_g = accept.parse_push_credential(
+            {"host": host, "helper": str(cred_util), "env_passthrough": {"MY_CONF": "https://git-us.example.com:8443"}}
+        )
+        self.assertIsNotNone(still_good, err_g)
+        env_api = "F_" + "API_KEY=leak99"
+        for env_val in ("/opt/team-utils:/opt/x", "SORT_KEY=name", "--password x", env_api):
+            with self.subTest(env_val=env_val):
+                cred, err = accept.parse_push_credential(
+                    {"host": host, "helper": str(helper), "env_passthrough": {"MY_CONF": env_val}}
+                )
+                self.assertIsNotNone(cred, err)
+        secret = "leak" + "99"
+        bad_helper, err_h = accept.parse_push_credential({"host": host, "helper": f"--password {secret}"})
+        self.assertIsNone(bad_helper)
+        self.assertEqual(err_h, "invalid_push_credential")
+        bad_env, err_e = accept.parse_push_credential(
+            {
+                "host": host,
+                "helper": str(helper),
+                "env_passthrough": {"GH_CONFIG_DIR": f"password={secret}"},
+            }
+        )
+        self.assertIsNone(bad_env)
+        self.assertEqual(err_e, "invalid_push_credential")
 
 
 def verdict(decision):
