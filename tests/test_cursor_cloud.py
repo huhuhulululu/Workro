@@ -2649,8 +2649,9 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                     now=1700000005.0, sleep_fn=slp, monotonic_fn=mono,
                 )
                 self.assertEqual((cres.outcome, cres.reason), ("refused", "ls_remote_failed"))
-                self.assertEqual(len(ls_calls), 1)
-                self.assertEqual(clock_state["sleeps"], [])
+                # Five failed reads in a row, one poll interval apart, well before the 120 s timeout.
+                self.assertEqual(len(ls_calls), 5)
+                self.assertEqual(clock_state["sleeps"], [10.0] * 4)
                 self.assertEqual([ev for ev in ledger.read_events() if ev["type"] == "receipt"], [])
 
         # _ls_remote_claude_branches also reports ls_remote_failed instead of empty branch list.
