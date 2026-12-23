@@ -112,7 +112,7 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         ex = [i.get("reason") if isinstance(i, dict) else None for i in excluded]
         pool_cap = accept.is_pool_cap_backpressure(doc)
         neutral = reason == "no_legal_candidate" and p.returncode and rework_writer.capacity_exclusion_can_clear(excluded, cfg_dir)
-        waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
+        waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex) and host_busy.nothing_submitted(doc))
         pause = 0.25 if waitable else (host_busy.pause_seconds(is_route, doc) if p.returncode else 0.0)
         if not (p.returncode and capacity_wait and pause > 0 and time.monotonic() < deadline): break
         remaining = review_time_left()
