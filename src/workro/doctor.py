@@ -117,6 +117,93 @@ def _check_placements_without_legal_agent(
     return findings
 
 
+def _lane_ids(lanes_cfg: Mapping[str, Any]) -> frozenset[str]:
+    ids: set[str] = set()
+    for entry in lanes_cfg.get("lanes", ()):
+        if isinstance(entry, Mapping):
+            lane_id = route._norm_str(entry.get("id"))
+            if lane_id is not None:
+                ids.add(lane_id)
+    return frozenset(ids)
+
+
+def _check_lane_inflight_cap_keys(
+    limits: Mapping[str, Any], lanes_cfg: Mapping[str, Any],
+) -> List[Dict[str, str]]:
+    lane_caps, lane_caps_ok = route._parse_inflight_cap_map(
+        limits, route.LANE_INFLIGHT_CAP_KEY, min_val=0,
+    )
+    if not lane_caps_ok or not lane_caps:
+        return []
+    known = _lane_ids(lanes_cfg)
+    findings: List[Dict[str, str]] = []
+    for key in sorted(lane_caps):
+        if key not in known:
+            findings.append(
+                _finding(
+                    "lane_inflight_cap_unknown_lane",
+                    "warn",
+                    f"limits {route.LANE_INFLIGHT_CAP_KEY} key {key} is not a lane id in lanes.json",
+                )
+            )
+    return findings
+
+
+def _rating_efforts(rating: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Efforts explicitly named on the rating (string effort only).
+
+    Risk-mapped effort objects are chosen per task at route time; doctor does not
+    expand them into findings."""
+    effort = rating.get("effort")
+    if not isinstance(effort, str):
+        return ()
+    resolved, _source = route._resolve_rating_effort(effort, "normal")
+    return (resolved,) if resolved is not None else ()
+
+
+def _check_rating_efforts_in_model_table(
+    routing: Mapping[str, Any],
+    *,
+    catalog_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, str]]:
+    tier_map, _configured_tiers, _explicit = route._resolve_model_tiers_map(
+        {"routing": routing}, catalog_path=catalog_path,
+    )
+    if tier_map is None:
+        return []
+    disabled = route._disabled_model_set(routing)
+    if disabled is None:
+        return []
+
+    ratings = routing.get("ratings")
+    if not isinstance(ratings, list):
+        return []
+
+    findings: List[Dict[str, str]] = []
+    for rating in ratings:
+        if not isinstance(rating, Mapping):
+            continue
+        norm_model = route._normalize_model(rating.get("model"), disabled)
+        if norm_model is None:
+            continue
+        by_effort = tier_map.get(norm_model)
+        if by_effort is None:
+            continue
+        task_type = route._norm_str(rating.get("task_type")) or "?"
+        for effort in _rating_efforts(rating):
+            if effort in by_effort:
+                continue
+            findings.append(
+                _finding(
+                    "rated_effort_not_in_catalog",
+                    "warn",
+                    f"rating task_type {task_type} model {norm_model} effort {effort} "
+                    "has no row in the model catalog table",
+                )
+            )
+    return findings
+
+
 def _check_plane_caps(limits: Mapping[str, Any]) -> List[Dict[str, str]]:
     _, plane_error = route._parse_plane_caps(limits)
     if plane_error is None:
@@ -617,6 +704,8 @@ def run_doctor(
     findings: List[Dict[str, str]] = []
     findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
+    findings.extend(_check_lane_inflight_cap_keys(limits, lanes_cfg))
+    findings.extend(_check_rating_efforts_in_model_table(routing))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))

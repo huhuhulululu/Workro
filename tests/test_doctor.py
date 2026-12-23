@@ -1128,5 +1128,158 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(live["findings"][0]["check"], "grok_vm_prerequisites")
 
 
+class DoctorConfigSlipFindingsTest(unittest.TestCase):
+    """Warn-only findings for lane inflight cap keys and catalog effort rows."""
+
+    def setUp(self) -> None:
+        self._tmp = config_test_dir()
+        self.cfg_dir = Path(os.path.realpath(self._tmp.name))
+        self._cap_tmp = config_test_dir()
+        self.cap_dir = Path(os.path.realpath(self._cap_tmp.name))
+        self.capacity_script = self.cap_dir / "capacity.sh"
+        self.capacity_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.capacity_script.chmod(0o755)
+        self._old_cfg = os.environ.get("WORKRO_CONFIG_DIR")
+        self._old_state = os.environ.get("WORKRO_STATE_DIR")
+        self._old_cap = os.environ.get("WORKRO_CAPACITY_SCRIPT")
+        os.environ["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
+        os.environ["WORKRO_STATE_DIR"] = str(self.cfg_dir / "state-unused")
+        os.environ["WORKRO_CAPACITY_SCRIPT"] = str(self.capacity_script)
+
+    def tearDown(self) -> None:
+        if self._old_cfg is None:
+            os.environ.pop("WORKRO_CONFIG_DIR", None)
+        else:
+            os.environ["WORKRO_CONFIG_DIR"] = self._old_cfg
+        if self._old_state is None:
+            os.environ.pop("WORKRO_STATE_DIR", None)
+        else:
+            os.environ["WORKRO_STATE_DIR"] = self._old_state
+        if self._old_cap is None:
+            os.environ.pop("WORKRO_CAPACITY_SCRIPT", None)
+        else:
+            os.environ["WORKRO_CAPACITY_SCRIPT"] = self._old_cap
+        self._cap_tmp.cleanup()
+        self._tmp.cleanup()
+
+    def _write_files(self, routing: dict, lanes: dict, limits: dict) -> None:
+        for name, payload in (
+            ("routing.json", routing),
+            ("lanes.json", lanes),
+            ("limits.json", limits),
+        ):
+            (self.cfg_dir / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    def _rating_bad_effort(self) -> dict:
+        return {
+            "id": "impl-composer-xhigh",
+            "source": "owner line",
+            "task_type": "implement",
+            "agent": "codex",
+            "family": "openai",
+            "group": "openai",
+            "model": "composer-2.5",
+            "effort": "xhigh",
+            "priority": 0,
+        }
+
+    def _limits_with_lane_caps(self, extra_lane_key: str | None = None) -> dict:
+        limits = _clean_limits()
+        caps = {"codex-local": 1}
+        if extra_lane_key is not None:
+            caps[extra_lane_key] = 1
+        limits["max_inflight_dispatches_by_lane"] = {"value": caps, "source": "test-fixture"}
+        return limits
+
+    def test_clean_fixture_still_has_no_new_findings(self) -> None:
+        self._write_files(_clean_routing(), _clean_lanes(), _clean_limits())
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(result["ok"], result)
+        slip_checks = {"lane_inflight_cap_unknown_lane", "rated_effort_not_in_catalog"}
+        self.assertFalse(any(f["check"] in slip_checks for f in result["findings"]))
+
+    def test_unknown_lane_inflight_cap_key_warns_exit_0(self) -> None:
+        routing = _clean_routing()
+        self._write_files(routing, _clean_lanes(), self._limits_with_lane_caps("codex-typo-lane"))
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(result["ok"], result)
+        matches = [f for f in result["findings"] if f["check"] == "lane_inflight_cap_unknown_lane"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["severity"], "warn")
+        self.assertIn("codex-typo-lane", matches[0]["detail"])
+
+        fixed = _clean_limits()
+        fixed["max_inflight_dispatches_by_lane"] = {
+            "value": {"codex-local": 1},
+            "source": "test-fixture",
+        }
+        self._write_files(routing, _clean_lanes(), fixed)
+        clean = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(any(f["check"] == "lane_inflight_cap_unknown_lane" for f in clean["findings"]))
+
+    def test_rated_effort_missing_from_catalog_warns_exit_0(self) -> None:
+        routing = _clean_routing()
+        routing["ratings"] = [_clean_routing()["ratings"][1], self._rating_bad_effort()]
+        self._write_files(routing, _clean_lanes(), _clean_limits())
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(result["ok"], result)
+        matches = [f for f in result["findings"] if f["check"] == "rated_effort_not_in_catalog"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["severity"], "warn")
+        detail = matches[0]["detail"]
+        self.assertIn("implement", detail)
+        self.assertIn("composer-2.5", detail)
+        self.assertIn("xhigh", detail)
+
+        routing_fixed = _clean_routing()
+        routing_fixed["ratings"] = [
+            routing_fixed["ratings"][1],
+            {**self._rating_bad_effort(), "effort": "high"},
+        ]
+        self._write_files(routing_fixed, _clean_lanes(), _clean_limits())
+        fixed = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(any(f["check"] == "rated_effort_not_in_catalog" for f in fixed["findings"]))
+
+    def test_unknown_model_rating_skips_effort_finding(self) -> None:
+        routing = _clean_routing()
+        routing["ratings"] = [
+            {
+                "id": "impl-unknown",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-not-in-catalog-zz",
+                "effort": "xhigh",
+                "priority": 0,
+            }
+        ]
+        self._write_files(routing, _clean_lanes(), _clean_limits())
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(
+            [f["check"] for f in result["findings"] if f["check"] == "rated_effort_not_in_catalog"],
+            [],
+        )
+
+    def test_both_slips_together_and_existing_error_finding(self) -> None:
+        routing = _clean_routing()
+        routing["ratings"] = [_clean_routing()["ratings"][1], self._rating_bad_effort()]
+        limits = self._limits_with_lane_caps("missing-lane-id")
+        limits["plane_caps"]["value"]["local"] = 9
+        self._write_files(routing, _clean_lanes(), limits)
+        result = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(result["ok"])
+        checks = [f["check"] for f in result["findings"]]
+        self.assertEqual(checks[0], "plane_caps_invalid")
+        self.assertIn("lane_inflight_cap_unknown_lane", checks)
+        self.assertIn("rated_effort_not_in_catalog", checks)
+        self.assertEqual(result["findings"][0]["severity"], "error")
+        for check in ("lane_inflight_cap_unknown_lane", "rated_effort_not_in_catalog"):
+            finding = next(f for f in result["findings"] if f["check"] == check)
+            self.assertEqual(finding["severity"], "warn")
+
+
 if __name__ == "__main__":
     unittest.main()
