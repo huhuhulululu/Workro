@@ -116,7 +116,7 @@ if args[0] == "api":
         sha = git("rev-parse", "refs/heads/main")
         (print(sha), sys.exit(0)) if "--jq" in args else out({{"ref": "refs/heads/main", "object": {{"type": "commit", "sha": sha}}}})
     if m := re.search(r"/git/commits/([0-9a-f]{{40}})$", ep):
-        c = m.group(1); out({{"sha": c, "tree": {{"sha": git("rev-parse", f"{{c}}^{{tree}}")}}, "parents": [{{"sha": p}} for p in git("show", "-s", "--format=%P", c).split() if p]}})
+        c = m.group(1); out({{"sha": c, "tree": {{"sha": git("rev-parse", f"{{c}}^{{{{tree}}}}")}}, "parents": [{{"sha": p}} for p in git("show", "-s", "--format=%P", c).split() if p]}})
     if ep == "graphql":
         q = body.get("query", "") or next((a[6:] for a in args if a.startswith("query=")), ""); v = body.get("variables", {{}})
         pk = str(v.get("pr") or (v.get("prId", "")[3:] if str(v.get("prId", "")).startswith("PR_") else ""))
