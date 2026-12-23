@@ -1548,6 +1548,7 @@ def bind_local_worker(
         entry.pop("owner_pid", None)
         entry.pop("pgid", None)
         entry.pop("expires_at", None)
+        entry.pop("deadline_utc", None)
         _atomic_write_registry_locked(cfg_dir, doc)
 
 

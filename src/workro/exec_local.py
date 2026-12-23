@@ -185,7 +185,17 @@ def _execute_local_locked(
             ledger, dispatch, ts, status="before_submit_point", reason=env_err or "invalid_config",
             submit_point=(lane_cfg.submit_point if lane_cfg is not None else None),
         )
-    eff_timeout_s = float(timeout_s) if timeout_s is not None else (lane_cfg.timeout_s if lane_cfg.timeout_s is not None else DEFAULT_EXEC_TIMEOUT_S)
+    is_script_review = (
+        dispatch.node_type == "review"
+        and lane_cfg.lane_id == LANE_AUDIT
+        and lane_cfg.entry != "orca orchestration worker-start"
+    )
+    default_timeout_s = (
+        DEFAULT_LOCAL_WORKER_START_TIMEOUT_S
+        if dispatch.node_type not in NON_REPO_NODE_TYPES and not is_script_review
+        else DEFAULT_EXEC_TIMEOUT_S
+    )
+    eff_timeout_s = float(timeout_s) if timeout_s is not None else (lane_cfg.timeout_s if lane_cfg.timeout_s is not None else default_timeout_s)
     active_runner = runner or default_runner
     eff_limits_path = limits_path if limits_path is not None else eff_config_dir / "limits.json"
     sat = check_local_saturation(
@@ -220,8 +230,7 @@ def _execute_local_locked(
         # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
         if dispatch.node_type not in NON_REPO_NODE_TYPES:
             assert target_repo_path is not None
-            if (dispatch.node_type == "review" and lane_cfg.lane_id == LANE_AUDIT
-                    and lane_cfg.entry != "orca orchestration worker-start"):
+            if is_script_review:
                 forbidden_scratch = tuple(r for r in (target_repo_path, *cfg.repos.values()) if r)
                 _prune_stale_review_scratch(effective_state_dir, ts, forbidden_roots=forbidden_scratch)
                 evs = ledger.read_events()

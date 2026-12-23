@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import unittest
-from datetime import datetime
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
@@ -190,25 +189,35 @@ class SeatHoldTests(CliFlowMixin, unittest.TestCase):
         registry = host_reservations.registry_path(self.config_dir)
         [(token, entry)] = json.loads(registry.read_text())["entries"].items()
         terminal = entry["terminal_handle"]
-        deadline = datetime.fromisoformat(entry["deadline_utc"].replace("Z", "+00:00")).timestamp()
-        now = deadline - 1 if writer_exited else deadline + 1
+        self.assertNotIn("deadline_utc", entry)
+        now = entry["reserved_at"] + (1.0 if writer_exited else 86400.0)
         original_ledger = self.ledger_bytes()
+        close_calls = []
 
         def runner(argv, **kwargs):
             if argv[1:3] == ["orchestration", "worker-show"]:
                 return self._worker_show(argv, terminal=terminal)
             self.assertEqual(argv[1:3], ["terminal", "close"])
             self.assertIn(terminal, argv)
+            self.assertIn(token, json.loads(registry.read_text())["entries"])
+            close_calls.append(list(argv))
             reply = {"ok": True, "result": {"close": {"handle": terminal, "ptyKilled": True}}}
             return exec_local.CommandResult(0, json.dumps(reply), "")
 
-        self.assertEqual(host_reservations.reserve(
+        reserve_result = host_reservations.reserve(
             "local", "local", "fixture-next", 1, self.state, cap=1, config_dir=self.config_dir,
             now=now, runner=runner,
-        ), (True, None))
+        )
         reconciled = json.loads(registry.read_text())
-        self.assertNotIn(token, reconciled["entries"])
-        self.assertTrue(any(marker["attempt_token"] == token for marker in reconciled["released"]))
+        if writer_exited:
+            self.assertEqual(reserve_result, (True, None))
+            self.assertEqual(len(close_calls), 1)
+            self.assertNotIn(token, reconciled["entries"])
+            self.assertTrue(any(marker["attempt_token"] == token for marker in reconciled["released"]))
+        else:
+            self.assertEqual(reserve_result, (False, "pool_cap_reached"))
+            self.assertEqual(close_calls, [])
+            self.assertIn(token, reconciled["entries"])
         self.assertEqual(self.ledger_bytes(), original_ledger)
         self.assertEqual(self._usage()["total"], before)
         with self.assertRaises(slots.SlotRefused) as refused:

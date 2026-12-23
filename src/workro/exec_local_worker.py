@@ -157,7 +157,7 @@ def _execute_local_orca_worker(
         return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_preflight_rejected", clears_write_ahead=True, exit_code=res.returncode)
 
     if res.returncode != 0:
-        return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_nonzero_after_submit", spec_file=spec_file, exit_code=res.returncode)
+        return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_nonzero_after_submit", dispatch_id=dispatch_id, spec_file=spec_file, exit_code=res.returncode)
 
     if dispatch_id is None:
         return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "missing_dispatch_id_after_submit", spec_file=spec_file, exit_code=res.returncode)

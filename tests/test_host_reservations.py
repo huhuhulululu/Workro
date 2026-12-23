@@ -1392,14 +1392,40 @@ class TestReviewRound2Regressions(unittest.TestCase):
             terminal = "term_synth_0001"
             self.assertNotEqual(terminal, did1)
             self.assertEqual(ent1["terminal_handle"], terminal)
-            self.assertEqual(ent1["deadline_utc"], "2023-11-14T22:14:20Z")
+            self.assertNotIn("deadline_utc", ent1)
             self.assertNotIn("pgid", ent1)
 
-            # Past deadline_utc: if orca terminal close fails, execute_local keeps the fence occupied.
-            t_expired = t0 + 75.0
+            # While bound worker is alive, even far past the start limit, execute_local keeps the seat and closes nothing.
+            t_later = t0 + 75.0
+            alive_close_calls: List[List[str]] = []
+
+            def alive_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "orchestration", "worker-show"]:
+                    return 0, json.dumps({"ok": True, "result": {
+                        "dispatchId": did1, "terminal": terminal, "liveness": "live",
+                    }}), ""
+                if list(argv[:3]) == ["orca", "terminal", "close"]:
+                    alive_close_calls.append(list(argv))
+                return base_runner(argv, **kw)
+
+            other_ledger = Ledger(str(Path(td) / "state-2"))
+            h2_dispatch = _make_valid_dispatch(LANE_IMPLEMENT, node_id="n-term-2", task_id="task-term-2", attempt_id=1, fence=1)
+            res_alive = execute_local(
+                h2_dispatch, ledger=other_ledger, runner=alive_runner,
+                config_dir=h.config_dir, now=t_later, timeout_s=60.0,
+            )
+            self.assertEqual((res_alive.status, res_alive.reason), ("backpressure", "pool_cap_reached"))
+            self.assertEqual(alive_close_calls, [])
+            self.assertIn(tok1, json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))["entries"])
+
+            # Once worker-show reports exited: if orca terminal close fails, execute_local keeps the fence occupied.
             close_calls: List[List[str]] = []
 
             def failing_close_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "orchestration", "worker-show"]:
+                    return 0, json.dumps({"ok": True, "result": {
+                        "dispatchId": did1, "terminal": terminal, "liveness": "exited",
+                    }}), ""
                 if list(argv[:3]) == ["orca", "terminal", "close"]:
                     close_calls.append(list(argv))
                     cur = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
@@ -1407,21 +1433,23 @@ class TestReviewRound2Regressions(unittest.TestCase):
                     return 1, "", "close failed"
                 return base_runner(argv, **kw)
 
-            other_ledger = Ledger(str(Path(td) / "state-2"))
-            h2_dispatch = _make_valid_dispatch(LANE_IMPLEMENT, node_id="n-term-2", task_id="task-term-2", attempt_id=1, fence=1)
             res_blocked = execute_local(
                 h2_dispatch, ledger=other_ledger, runner=failing_close_runner,
-                config_dir=h.config_dir, now=t_expired, timeout_s=60.0,
+                config_dir=h.config_dir, now=t_later, timeout_s=60.0,
             )
             self.assertEqual((res_blocked.status, res_blocked.reason), ("backpressure", "pool_cap_reached"))
             self.assertEqual(close_calls, [["orca", "terminal", "close", "--terminal", terminal, "--tab", "--json", "--environment", "local"]])
             self.assertIn(tok1, json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))["entries"])
 
-            # Once orca terminal close succeeds, the terminal is closed BEFORE the fence releases and the new dispatch succeeds.
+            # Once orca terminal close succeeds for the exited worker, the terminal is closed BEFORE the fence releases and the new dispatch succeeds.
             runner2 = _make_fake_runner(h, local_active_workers=0, external_procs=0)
             close_verified: List[str] = []
 
             def ok_close_runner(argv, **kw):
+                if list(argv[:3]) == ["orca", "orchestration", "worker-show"]:
+                    return 0, json.dumps({"ok": True, "result": {
+                        "dispatchId": did1, "terminal": terminal, "liveness": "exited",
+                    }}), ""
                 if list(argv[:3]) == ["orca", "terminal", "close"]:
                     cur = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))
                     self.assertIn(tok1, cur["entries"])
@@ -1431,7 +1459,7 @@ class TestReviewRound2Regressions(unittest.TestCase):
 
             res2 = execute_local(
                 h2_dispatch, ledger=other_ledger, runner=ok_close_runner,
-                config_dir=h.config_dir, now=t_expired, timeout_s=60.0,
+                config_dir=h.config_dir, now=t_later, timeout_s=60.0,
             )
             self.assertEqual(close_verified, [terminal])
             self.assertEqual(res2.status, "submitted", res2)
@@ -1442,6 +1470,7 @@ class TestReviewRound2Regressions(unittest.TestCase):
             ent2 = next(iter(reg_after["entries"].values()))
             self.assertEqual(ent2["terminal_handle"], terminal)
             self.assertEqual(ent2["host"], "local")
+            self.assertNotIn("deadline_utc", ent2)
             self.assertNotIn("pgid", ent2)
 
     def test_local_worker_liveness_not_dispatcher_liveness_controls_reaping(self) -> None:
