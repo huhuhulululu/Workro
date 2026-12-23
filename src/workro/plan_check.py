@@ -1837,6 +1837,32 @@ def suggest_targeted_verify(
     return _suggest_targeted_verify_from_index(allowed_files, root, test_imports)
 
 
+def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
+    """Apply the same trusted verify parser the drive uses at accept preflight."""
+    from workro.accept_scope import _extract_trusted_verify_commands, _parse_policy_command
+
+    _, pol_reason, pol_detail = _extract_trusted_verify_commands(
+        {"verify_commands": list(verify)}, expected_repo=None,
+    )
+    if pol_reason is None:
+        return
+    if pol_reason in ("missing_verify_commands", "missing_repo_policy"):
+        raise ValueError(f"{task_id}: {pol_detail or pol_reason}")
+    if pol_reason == "invalid_verify_command":
+        for pos, cmd in enumerate(verify, start=1):
+            _, _, err = _parse_policy_command(cmd)
+            if err is not None:
+                raise ValueError(
+                    f"{task_id}: verify command at position {pos} rejected ({err}); "
+                    "a plain command is required without pipes, redirects, shell variables, or command chains"
+                )
+        raise ValueError(
+            f"{task_id}: verify command rejected ({pol_detail}); "
+            "a plain command is required without pipes, redirects, shell variables, or command chains"
+        )
+    raise ValueError(f"{task_id}: verify command rejected ({pol_detail or pol_reason})")
+
+
 def emit_task_specs(
     plan_doc: Mapping[str, Any],
     out_dir: str | os.PathLike[str],
@@ -1939,6 +1965,14 @@ def emit_task_specs(
             )
         else:
             verify = _validate_str_list(raw_verify, task_id, "verify", allow_empty=False)
+
+        if task.get("type") == "vm_accept":
+            from workro.vm_adapter import valid_vm_verify_commands
+
+            if not valid_vm_verify_commands(verify):
+                raise ValueError(f"{task_id}: invalid vm_accept verify commands")
+        else:
+            _validate_task_verify_commands(task_id, verify)
 
         risk = _validate_risk(task["risk"], task_id)
 
