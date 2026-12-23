@@ -6,7 +6,71 @@ set -euo pipefail
 # (1 for single-part CI selections, or >= 3 for fan-out).
 PART_COUNT=8
 # A timed whole file that needs its own part gets a line "# weight <path> <positive-integer>".
+# A line "# weight <node-id> <seconds>" holds the measured time of one case of the two files that
+# are planned by case. The lines may be old: a missing case gets a middle weight and an unknown
+# name is ignored.
 # gate-weights: start
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_kill_resume_refusals_and_old_journals 76
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_fanout_fanin 74
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_three_waves_risk_checkout_and_no_deps 66
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_kills_refusals_hard_deps_and_disabled_repo 63
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_crash_recovery_base_and_old_journals 49
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_pointer_move_waves_ship_and_same_wave_overlap 45
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_e2e_sentence_to_deploy_by_hand_no_automerge 45
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_go_ships_deferred_wave_in_one_call 43
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_split_risk_floor_and_model_upgrade 41
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_old_drive_before_wave_two_uses_a_fresh_ledger 40
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_go_ships_two_prs_in_one_call 30
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_drive_timeout_and_writer_budget_cutoff_reasons 26
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_two_concurrent_go_runs 24
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_ship_signature_poll_and_kill_resume_end_to_end 23
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_bare_env_split_copy_no_pycache_and_ship_resume 22
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_go_resumes_ship_after_kill_at_drive_write 19
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_old_drive_with_only_child_record_takes_pointer_after_pr 17
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_bare_env_handoff_refusals_and_sentinel 3
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_bare_env_resume_symlink_and_pythonpath_precedence 2
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_handoff_relative_state_directory 2
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_goal_write_failure_returns_go_result 1
+# weight tests/test_workro_run.py::ChinesePrBodyTests::test_exact_body_bytes_and_leading_dash_on_remote_and_local_paths 24
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_real_e2e_resume_already_submitted_and_resumable_next_command 21
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndBatchTests::test_batch_opens_prs_each_and_in_dependency_order 12
+# weight tests/test_workro_run.py::WorkroRunDriverTests::test_concurrent_accept_policies_survive_an_aborted_run 11
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_slow_rework_writer_pauses_the_coordination_clock 10
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_high_risk_rework_runs_every_review_role_for_the_new_tip 10
+# weight tests/test_workro_run.py::ChinesePrBodyTests::test_local_open_gets_only_the_body_flags_that_were_given 10
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_second_block_escalates_writer_and_rebinds_review 9
+# weight tests/test_workro_run.py::WorkroRunDriverRemoteAndPreflightTests::test_remote_writer_stops_before_opening_pr 8
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_rework_stops_after_third_verdict 8
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_high_risk_retries_one_malformed_verdict_with_three_distinct_passing_reviewers 8
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndPlacementTests::test_implement_placement_cli_overrides_writer_ranking_without_modifying_global_config 8
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_real_e2e_remote_open_pr_blocks_on_non_go_verdict_and_nonzero_writer_exit 8
+# weight tests/test_workro_run.py::ChinesePrBodyTests::test_explicit_body_is_the_whole_remote_body 8
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_hung_rework_writer_hits_writer_expiry_and_reaps_the_wait_group 7
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndBatchTests::test_file_edge_uses_accepted_parent_tip 7
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndBatchTests::test_interface_edge_uses_accepted_parent_tip 7
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndBatchTests::test_batch_cloud_cap_spills_peer_to_local 7
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndPlacementTests::test_implement_placement_rejects_illegal_lanes_and_local_only_data_level 7
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_rework_opens_latest_reviewed_branch 6
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_rework_dispatch_receives_the_pinned_run_policy 6
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_high_risk_accepts_a_clean_patch_with_only_speculative_notes 6
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_f4_high_risk_remote_driver_opens_after_three_role_reviews 6
+# weight tests/test_workro_run.py::ChinesePrBodyTests::test_high_risk_body_lists_the_three_roles_in_order 6
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_rework_after_pre_submit_failure_and_successful_fallback 6
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_second_valid_block_on_codex_stops_before_third_writer 6
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_accept_rejection_retry_gets_fresh_review 6
+# weight tests/test_workro_run.py::WorkroRunDriverFlowTests::test_batch_waiter_stops_on_no_legal_candidate_even_with_local_capacity_and_retries_backpressure 6
+# weight tests/test_workro_run.py::WorkroRunDriverTests::test_live_planner_persists_manifest_node_map 6
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_stop_loss_starts_at_joined_verdicts_after_reviewer_skew 6
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_non_split_high_risk_drives_three_reviews_and_gates_open_pr 5
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndBatchTests::test_batch_writers_overlap_on_the_same_plane_under_cap 5
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_failed_remote_rework_writer_and_stale_paused_state_resume_coordination_clock 5
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndPlacementTests::test_task_spec_placement_constraint_batch_and_invalid_spec_refusal 5
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_malformed_verdict_gets_one_retry_without_another_writer 4
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_failed_rework_writer_resumes_coordination_clock_on_exit_and_retry 4
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndPlacementTests::test_default_task_file_run_id_is_lowercase 4
+# weight tests/test_workro_run.py::WorkroRunDriverTests::test_intake_unlisted_companion_test_is_advisory_and_outside_ref_still_refuses 4
+# weight tests/test_workro_run.py::WorkroRunDriverReviewTests::test_empty_verdict_twice_stops_for_human_review 4
+# weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr 4
 # gate-weights: end
 
 # Judge with this file only, never with a copy from the merged tree.
@@ -252,7 +316,11 @@ COMMAND = sys.argv[6]
 LEAK_INDEX = 0 if PART_COUNT == 1 else 2
 SERIAL_FILE = 'tests/test_workro_run.py'
 SPLIT_FILE = 'tests/test_s1b_go.py'
-SPLIT_CASE_WEIGHT = 100
+# Seconds of a case that the weight table does not know.
+MIDDLE_SECONDS = {SPLIT_FILE: 30, SERIAL_FILE: 5}
+# The class fixture of this whole file keeps one worker busy for this long.
+FIXTURE_FILE = 'tests/test_w4_regate.py'
+FIXTURE_SECONDS = 150
 TREE = re.compile(r'[0-9a-f]{40}')
 DURATION = r' in [0-9]+\.[0-9]{2}s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?'
 # The final record must match GATE_SUMMARY in src/workro/ship.py. Individual
@@ -342,8 +410,9 @@ def read_weights():
             'the weight table markers are unreadable')
     weights = {}
     for line in lines[lines.index(start) + 1:lines.index(end)]:
-        match = re.fullmatch(r'# weight (tests/\S+\.py) ([1-9][0-9]*)', line)
-        require(match and match[1] not in (SERIAL_FILE, SPLIT_FILE) and match[1] not in weights,
+        match = re.fullmatch(r'# weight (tests/\S+\.py(?:::\S+)?) ([1-9][0-9]*)', line)
+        # Exactly the files that are planned by case have their weights by case.
+        require(match and ('::' in match[1]) == (file_of(match[1]) in MIDDLE_SECONDS) and match[1] not in weights,
                 f'bad weight line {line!r}')
         weights[match[1]] = int(match[2])
     return weights
@@ -410,43 +479,35 @@ def suite_part_indexes(files):
     return range(serial_count, PART_COUNT)
 
 
+def deal_cases(cases, weights, load, parts):
+    """Give each case, longest first, to the part with the least seconds."""
+    timed = [(weights.get(node_id, MIDDLE_SECONDS[file_of(node_id)]), node_id) for node_id in cases]
+    for seconds, node_id in sorted(timed, key=lambda item: (-item[0], item[1])):
+        index = min(load, key=lambda item: (load[item], item))
+        parts[index]['cases'].append(node_id)
+        load[index] += seconds
+
+
 def pack(collected, weights, partial_files=()):
     parts = [{'index': index, 'files': [], 'cases': [], 'leak': index == LEAK_INDEX} for index in range(PART_COUNT)]
     counts = Counter(file_of(node_id) for node_id in collected)
     suite_indexes = suite_part_indexes(counts)
     serial = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
-    for number, node_id in enumerate(serial):
-        parts[number % max(1, suite_indexes.start)]['cases'].append(node_id)
+    deal_cases(serial, weights, dict.fromkeys(range(max(1, suite_indexes.start)), 0), parts)
     partial_set = set(partial_files)
     split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
-    if split_cases:
-        # Reserve room for the expensive class fixture only when balancing
-        # against individual Go cases. Otherwise keep the whole-file weights.
-        weights.setdefault('tests/test_w4_regate.py', 6 * SPLIT_CASE_WEIGHT)
-    partial_by_file = {}
-    for node_id in collected:
-        path = file_of(node_id)
-        if path in partial_set:
-            partial_by_file.setdefault(path, []).append(node_id)
-    items = []
-    for path, count in counts.items():
-        if path in (SERIAL_FILE, SPLIT_FILE) or path in partial_set:
-            continue
-        items.append((weights.get(path, count), 0, path, None))
-    for path, cases in partial_by_file.items():
-        items.append((len(cases), 1, path, cases))
-    for node_id in split_cases:
-        items.append((SPLIT_CASE_WEIGHT, 2, node_id, None))
+    # One worker of a part runs all its split cases in turn, so balance their
+    # seconds alone. The other files run beside them and are dealt afterwards.
+    long_load = dict.fromkeys(suite_indexes, 0)
     load = dict.fromkeys(suite_indexes, 0)
-    for cost, kind, name, extra in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
-        index = min(suite_indexes, key=lambda item: (load[item], item))
-        if kind == 0:
-            parts[index]['files'].append(name)
-        elif kind == 1:
-            parts[index]['cases'].extend(extra)
-        else:
-            parts[index]['cases'].append(name)
-        load[index] += cost
+    placed = {SERIAL_FILE, SPLIT_FILE} | partial_set
+    if split_cases and FIXTURE_FILE in counts and FIXTURE_FILE not in partial_set:
+        first = suite_indexes[0]
+        parts[first]['files'].append(FIXTURE_FILE)
+        long_load[first] = FIXTURE_SECONDS
+        load[first] = weights.get(FIXTURE_FILE, counts[FIXTURE_FILE])
+        placed.add(FIXTURE_FILE)
+    deal_cases(split_cases, weights, long_load, parts)
     if len(split_cases) >= 2 and len(suite_indexes) >= 2:
         holders = [
             index for index in suite_indexes
@@ -456,8 +517,27 @@ def pack(collected, weights, partial_files=()):
             src = holders[0]
             moved = next(nid for nid in reversed(parts[src]['cases']) if file_of(nid) == SPLIT_FILE)
             parts[src]['cases'].remove(moved)
-            dst = min((index for index in suite_indexes if index != src), key=lambda item: (load[item], item))
+            dst = min((index for index in suite_indexes if index != src), key=lambda item: (long_load[item], item))
             parts[dst]['cases'].append(moved)
+            seconds = weights.get(moved, MIDDLE_SECONDS[SPLIT_FILE])
+            long_load[src] -= seconds
+            long_load[dst] += seconds
+    partial_by_file = {}
+    for node_id in collected:
+        path = file_of(node_id)
+        if path in partial_set:
+            partial_by_file.setdefault(path, []).append(node_id)
+    items = [(weights.get(path, count), 0, path, None) for path, count in counts.items() if path not in placed]
+    items += [(len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
+    for cost, kind, name, cases in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
+        # On a tie prefer the part with the fewest long seconds, so that a small
+        # selection fills the parts without a long case first.
+        index = min(suite_indexes, key=lambda item: (load[item], long_load[item], item))
+        if kind == 0:
+            parts[index]['files'].append(name)
+        else:
+            parts[index]['cases'].extend(cases)
+        load[index] += cost
     for part in parts:
         part['files'].sort()
         part['cases'].sort()

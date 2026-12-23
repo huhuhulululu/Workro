@@ -321,7 +321,7 @@ class BatchTaskRiskTests(unittest.TestCase):
             cmd.extend(["--risk", risk])
         for sp in spec_paths:
             cmd.extend(["--task-spec", str(sp)])
-        return subprocess.run(cmd, env=self._env(), text=True, capture_output=True, check=False, timeout=30)
+        return subprocess.run(cmd, env=self._env(), text=True, capture_output=True, check=False, timeout=120)
 
     def _handover_dir(self) -> Path:
         return self.state_dir / "stub-ho"

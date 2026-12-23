@@ -64,7 +64,8 @@ def node_ids(path):
                     yield from collect(node.body, f"{parent}::{node.name}")
 
     nodes = collect(ast.parse(Path(path).read_text(encoding="utf-8")).body, path)
-    return [node + os.environ.get("PARAM_SUFFIX", "") for node in nodes]
+    nodes = [node + os.environ.get("PARAM_SUFFIX", "") for node in nodes]
+    return nodes[::-1] if "REVERSE_COLLECTION" in os.environ else nodes
 
 
 if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
@@ -78,6 +79,8 @@ if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
         assert "--ignore=tests/test_workro_run.py" in args
         paths = sorted(str(path) for path in Path("tests").rglob("test_*.py"))
         paths = [path for path in paths if path != "tests/test_workro_run.py"]
+        if "REVERSE_COLLECTION" in os.environ:
+            paths.reverse()
         for path in paths:
             print("\\n".join(node_ids(path)))
     else:
@@ -938,12 +941,14 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertEqual(ran(PART_COUNT), Counter(expected))
         self.assertEqual(self.hosted("join", head).returncode, 0)
 
-        # A listed file that no longer exists leaves the same plan.
+        # A listed file or case that no longer exists leaves the same plan.
         stale = self.directory / "stale.sh"
         marker = "# gate-weights: start\n"
         text = GATE.read_text(encoding="utf-8")
         self.assertIn(marker, text)
-        stale.write_text(text.replace(marker, marker + "# weight tests/test_gone.py 900\n", 1), encoding="utf-8")
+        gone = "".join(f"# weight {name} 900\n" for name in (
+            "tests/test_gone.py", f"{SPLIT_FILE}::Gone::test_gone", f"{SERIAL_FILE}::Gone::test_gone"))
+        stale.write_text(text.replace(marker, marker + gone, 1), encoding="utf-8")
         self.assertEqual(self.plan(head, script=stale), plan)
 
         for count in (5, 1):
@@ -1092,6 +1097,102 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertEqual(joined.returncode, 0, joined.stderr)
         self.assertEqual(self.record.read_text(encoding="utf-8").splitlines()[1], "2 passed in 0.01s")
 
+    def commit_cases(self, *node_ids, **functions):
+        """Commit files with the given Class::case node ids, plus files with a number of functions."""
+        self.git("checkout", "-q", "--detach", self.base)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        classes = {}
+        for node_id in node_ids:
+            path, owner, name = node_id.split("::")
+            classes.setdefault(path, {}).setdefault(owner, []).append(name)
+        for path, owners in classes.items():
+            (self.repo / path).write_text("import unittest\n" + "".join(
+                f"class {owner}(unittest.TestCase):\n" + "".join(f"    def {name}(self): pass\n" for name in names)
+                for owner, names in owners.items()), encoding="utf-8")
+        for name, count in functions.items():
+            (self.repo / f"tests/test_{name}.py").write_text(
+                "".join(f"def test_{name}_{number}(): pass\n" for number in range(count)), encoding="utf-8")
+        self.git("add", "--", "tests")
+        self.git(*IDENTITY, "commit", "-qm", "cases")
+        return self.git("rev-parse", "HEAD")
+
+    def planned(self, count, head, **options):
+        """Plan 5 parts in the CI form or 8 parts in the gate form."""
+        if count == PART_COUNT:
+            return self.plan(head, **options)
+        result = self.ci_call("plan", part_count=count, **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(self.plan_path.read_text(encoding="utf-8"))
+
+    def test_measured_seconds_balance_the_long_and_the_serial_cases(self):
+        # The cases come from the table, so the real test files may differ from it.
+        table = {name: int(seconds) for name, seconds in re.findall(
+            r"(?m)^# weight (\S+::\S+) ([0-9]+)$", GATE.read_text(encoding="utf-8"))}
+        longest = {path: max(cost for name, cost in table.items() if name.startswith(path + "::"))
+                   for path in (SPLIT_FILE, SERIAL_FILE)}
+        plans = {}
+        for ordinary in ({"alpha": 1, "beta": 2}, {"alpha": 400, "beta": 90, "gamma": 90, "delta": 3}):
+            head = self.commit_cases(*table, w4_regate=7, **ordinary)
+            for count in (5, PART_COUNT):
+                with self.subTest(part_count=count, ordinary=ordinary):
+                    plan = self.planned(count, head)
+                    first = self.plan_path.read_bytes()
+                    self.planned(count, head, REVERSE_COLLECTION="1")
+                    self.assertEqual(self.plan_path.read_bytes(), first)
+                    self.assert_each_case_in_one_part(plan, plan["collected"])
+                    seconds = [sum(table[name] for name in part["cases"]) for part in plan["parts"]]
+                    serial = seconds[:2]
+                    self.assertLessEqual(max(serial) - min(serial), longest[SERIAL_FILE], seconds)
+                    (fixture,) = [part["index"] for part in plan["parts"] if REGATE_FILE in part["files"]]
+                    others = [seconds[index] for index in range(2, count) if index != fixture]
+                    self.assertLessEqual(max(others) - min(others), longest[SPLIT_FILE], seconds)
+                    self.assertLess(seconds[fixture], min(others), seconds)
+                    # The ordinary files never move a long case.
+                    cases = [part["cases"] for part in plan["parts"]]
+                    self.assertEqual(plans.setdefault(count, cases), cases)
+
+    def test_an_unknown_case_counts_with_the_middle_weight(self):
+        text = GATE.read_text(encoding="utf-8")
+        start, end = "# gate-weights: start\n", "# gate-weights: end\n"
+        script = self.directory / "table.sh"
+        known = [f"{path}::Known::test_known" for path in (SERIAL_FILE, SPLIT_FILE)]
+        unknown = [[f"{path}::New::test_{name}" for name in "abc"] for path in (SERIAL_FILE, SPLIT_FILE)]
+        head = self.commit_cases(*known, *unknown[0], *unknown[1])
+        # Four parts leave two of each kind. Two unknown cases weigh 10 and 60 seconds: just
+        # below or just above the known case, which decides where the third one goes.
+        for offset, joins_known in ((1, False), (-1, True)):
+            with self.subTest(offset=offset):
+                lines = f"# weight {known[0]} {10 + offset}\n# weight {known[1]} {60 + offset}\n"
+                script.write_text(text.split(start)[0] + start + lines + end + text.split(end, 1)[1], encoding="utf-8")
+                plan = self.plan(head, script=script, WORKRO_GATE_PART_COUNT="4")
+                self.assert_each_case_in_one_part(plan, [*known, *unknown[0], *unknown[1]])
+                expected = []
+                for name, others in zip(known, unknown):
+                    moved = 2 if joins_known else 3
+                    expected += [sorted([name, *others[moved:]]), others[:moved]]
+                self.assertEqual([part["cases"] for part in plan["parts"]], expected)
+
+    def test_selections_keep_their_plan(self):
+        new = [f"{SPLIT_FILE}::New::test_{name}" for name in "ab"]
+        serial = [f"{SERIAL_FILE}::New::test_{name}" for name in "abc"]
+        self.commit_cases(*new, *serial, alpha=1, beta=2, w4_regate=4)
+        files = [f"tests/test_{name}.py" for name in ("alpha", "beta")]
+        single = f"{files[1]}::test_beta_1"
+        selection = self.directory / "selection"
+        for label, count, targets, expected in (
+            ("no split file", 5, [*files, REGATE_FILE, SERIAL_FILE],
+             [serial[::2], serial[1:2], [REGATE_FILE], files[1:], files[:1]]),
+            ("single cases", 3, [*new, single], [new[:1], new[1:], [single]]),
+            ("single cases and a serial case", 5, [*new, *files, single, serial[1]],
+             [serial[1:2], new[:1], new[1:], files[1:], files[:1]]),
+            ("one part", 1, [files[0], single, new[1], REGATE_FILE, serial[0]],
+             [[files[0], REGATE_FILE, single, new[1], serial[0]]]),
+        ):
+            with self.subTest(selection=label):
+                selection.write_bytes(b"".join(target.encode() + b"\0" for target in targets))
+                plan = self.planned(count, None, WORKRO_GATE_SELECTION=str(selection))
+                self.assertEqual([part["files"] + part["cases"] for part in plan["parts"]], expected)
+
     def test_c_one_part_selection_docs_only_and_refusals(self):
         self.suite("alpha", "beta")
         (self.repo / "tests/test_vendor_legacy_smoke.py").write_text(
@@ -1234,8 +1335,9 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
         for job_id in job_names:
             settings = yaml_mapping(yaml_children(jobs, job_id))
             self.assertNotIn("permissions", settings, f"{job_id} must not declare job permissions")
-            if job_id != "test-macos":
-                self.assertNotIn("timeout-minutes", settings, job_id)
+            # Without a limit a hung job runs for up to 360 minutes.
+            limit = "5" if job_id in ("plan", "plan-py39", "plan-py312") else "40"
+            self.assertEqual(settings.get("timeout-minutes"), limit, job_id)
             if job_id in ("plan", "plan-py39", "plan-py312", "part-py39", "part-py312"):
                 self.assertNotIn("ubuntu", settings["name"].lower(), f"{job_id} name must not contain ubuntu")
                 self.assertEqual(settings["if"], "github.event_name != 'pull_request' || github.event.pull_request.draft == false")
