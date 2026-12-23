@@ -119,17 +119,63 @@ class ActivePeerTests(wait_fixtures.EntryWaitCase):
             self._assert_goes_on("younger")
 
     def test_leftover_of_an_earlier_wave_does_not_make_both_wait(self):
-        older = self._older()
+        # Review case: the merge event names a PR that the journal never settled.
+        merged = dict(type="merge", node=WRITER["node"], status="merged", pr_number=23)
+        leftovers = {"open PR": [SENT, ENDED, merged], "active writer": [SENT], "unreadable ledger": None}
+        for own in (None, [SENT, ENDED, OPENED], [SENT]):
+            for name, events in leftovers.items():
+                for order in (("older", "younger"), ("younger", "older")):
+                    with self.subTest(leftover=name, older_leftover=own, order=order):
+                        options = dict(wave=2, extra_engine_dirs=("engine",),
+                                       children=[{"pr": 11, "spec": "first.spec.json"}], merges={"11": self.sha1})
+                        dirs = {"older": self._older(**(options if own else {})), "younger": self._younger(**options)}
+                        for run, rows in (("older", own), ("younger", events)):
+                            ledger = dirs[run] / "engine/ledger.jsonl"
+                            ledger.write_text("{" if rows is None and run == "younger" else "")
+                            self._append(dirs[run], *(rows or ()))
+                        went_on = []
+                        for run in (*order, *order):
+                            deps = self._wait_deps()
+                            with self._hold_run_lock(dirs["younger" if run == "older" else "older"]):
+                                result, err = self._resume(run, deps)
+                            if deps.drive_journals:
+                                went_on.append(run)
+                                break
+                            self.assertEqual(result["reason"], "awaiting_files", err)
+                        self.assertEqual(went_on, ["younger"])
+                        # The run that went on now writes; the older one still waits.
+                        self._append(dirs["younger"], dict(SENT, node="younger-w2-1-impl"), engine="engine-w2")
+                        self._assert_waits("older", "younger")
+                        (dirs["younger"] / "engine-w2/ledger.jsonl").unlink()
+
+    def test_younger_run_waits_when_its_leftover_pull_request_is_no_longer_open(self):
         younger = self._younger(wave=2, extra_engine_dirs=("engine",))
-        self._append(younger, SENT)
+        self._append(younger, OPENED)
+        older = self._older()
+        self._edit(older, base_sha="", status="waiting", reason="awaiting_files")
+        for state in ({"state": "closed"}, OSError("fixture unavailable")):
+            with self.subTest(state=state), self._hold_run_lock(older):
+                deps = self._wait_deps()
+                deps.pull = mock.Mock(side_effect=[state])
+                result, err = self._resume("younger", deps)
+                self.assertEqual(result["reason"], "awaiting_files", err)
+                self.assertFalse(deps.drive_journals)
+
+    def test_older_wait_for_another_run_does_not_free_a_younger_run_without_leftovers(self):
+        older = self._older()
+        self._edit(older, base_sha="", status="waiting", reason="awaiting_files")
+        self._younger()
         with self._hold_run_lock(older):
             self._assert_waits("younger", "older")
-        # Once the later wave has its own writer, that run no longer waits and blocks again.
-        self._append(younger, dict(SENT, node="younger-w2-1-impl"), engine="engine-w2")
-        self._assert_waits("older", "younger")
-        (younger / "engine-w2/ledger.jsonl").unlink()
-        with self._hold_run_lock(younger):
-            self._assert_goes_on("older")
+
+    def test_older_writer_blocks_although_another_older_run_waits(self):
+        younger = self._younger(wave=2, extra_engine_dirs=("engine",))
+        self._append(younger, OPENED)
+        older = self._older()
+        self._edit(older, base_sha="", status="waiting", reason="awaiting_files")
+        self._make_peer_run("writing", started_at=50, plan_specs=SPECS, ledger_events=[dict(SENT, node="writing-1-impl")])
+        with self._hold_run_lock(older):
+            self._assert_waits("younger", "writing")
 
     def test_later_wave_wait_preserves_open_pr_and_unreadable_prior_ledger(self):
         younger = self._younger(OPENED, wave=2, extra_engine_dirs=("engine",),
@@ -198,6 +244,33 @@ class ActivePeerTests(wait_fixtures.EntryWaitCase):
         self.assertEqual(result["reason"], "awaiting_ship", err)
         self.assertEqual(deps._clock.sleeps, [5, 5])
         self.assertEqual(len(deps.drive_journals), 1)
+
+    def test_damaged_journal_of_known_younger_peer_keeps_the_older_run_waiting(self):
+        def drop(*keys, **changes):
+            return lambda doc: {**{k: v for k, v in doc.items() if k not in keys}, **changes}
+
+        damages = {
+            "started_at": drop(started_at="soon"), "goal file": drop("started_at", goal_file="missing.md"),
+            "run": drop("run"), "other run": drop(run="older"), "repo": drop(repo=None), "phase": drop("phase"),
+            "status": drop("status"), "state_dir": drop(state_dir=None), "children": drop(children=None),
+            "child": drop(children=[{"pr": "17"}]), "empty": lambda doc: {},
+        }
+        for evidence in ("writer", "pull request"):
+            for name, damage in damages.items():
+                with self.subTest(evidence=evidence, damage=name):
+                    self._older()
+                    younger = self._younger(*([SENT] if evidence == "writer" else []),
+                                            children=[] if evidence == "writer" else [{"pr": 17}])
+                    path = younger / "journal.json"
+                    if evidence != "writer":
+                        (younger / "engine/ledger.jsonl").unlink(missing_ok=True)
+
+                    def on_sleep(poll, _seconds):
+                        if poll == 1:
+                            path.write_text(json.dumps(damage(json.loads(path.read_text()))))
+
+                    deps = self._assert_waits("older", "younger", deadline=15, on_sleep=on_sleep)
+                    self.assertEqual(deps._clock.sleeps, [5, 5, 5])
 
     def test_unreadable_younger_ledger_blocks_only_with_shared_or_unknown_files(self):
         for specs, blocks in ((OTHER, False), (SPECS, True), (None, True)):

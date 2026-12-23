@@ -119,10 +119,9 @@ def _self_writer_started(run_dir, journal):
     return _writer_activity(events, prefix)[0]
 
 
-def _peer_wave_still_waits(peer, journal):
-    # A later wave without a writer goes through this wait itself. Leftovers of
-    # its earlier waves must not make both runs wait for each other.
-    if journal["phase"] != "drive" or journal.get("wave", 1) == 1:
+def _peer_awaits_files(peer, journal):
+    # A wait empties the drive base, and only passing it sets the base again.
+    if journal["phase"] != "drive" or journal.get("base_sha") != "":
         return False
     try:
         return not _self_writer_started(peer, journal)
@@ -162,20 +161,26 @@ def _journal_pr_sets(journal, ledger_prs):
     return named, named - settled
 
 
-def _younger_journal(doc):
+def _younger_journal(doc, known):
+    if not isinstance(doc["state_dir"], str) or not {"phase", "status"} <= doc.keys():
+        raise ValueError("incomplete journal")
     # Each child can independently identify a PR, a spec and a ledger. A bad
     # field cannot discard the evidence from the others or the registered ledgers.
     children = []
-    if isinstance(doc.get("children"), list):
-        for child in doc["children"]:
-            if not isinstance(child, dict):
-                continue
-            child = child.copy()
-            if type(child.get("pr")) is not int:
-                child.pop("pr", None)
-            if not isinstance(child.get("engine_state_dir"), str):
-                child.pop("engine_state_dir", None)
-            children.append(child)
+    damaged = not isinstance(doc.get("children"), list)
+    for child in () if damaged else doc["children"]:
+        if not isinstance(child, dict):
+            damaged = True
+            continue
+        child = child.copy()
+        for key, kind in (("pr", int), ("engine_state_dir", str)):
+            if key in child and type(child[key]) is not kind:
+                damaged = True
+                del child[key]
+        children.append(child)
+    if damaged and known:
+        # What an earlier poll saw is not taken back by a field that cannot be read.
+        children.extend(child for child in known["children"] if child not in children)
     return dict(doc, children=children)
 
 
@@ -199,42 +204,67 @@ def _pull_state(deps, repo, pr, cache, clock):
     return cache[pr][1]
 
 
+def _holds_older_peers(journal, engine_dirs, deps, cache, clock):
+    # What an older peer waits for in this run: an earlier wave can leave it
+    # behind although this wave has no writer yet.
+    try:
+        _, active, ledger_prs, unreadable = _inspect_peer_ledgers(journal, engine_dirs)
+        if active or unreadable:
+            return True
+        open_prs = _journal_pr_sets(journal, ledger_prs)[1]
+    except _READ_ERRORS:
+        return False
+    for pr in sorted(open_prs):
+        if pr in cache and cache[pr][1] == "open":
+            # The older peer may have seen it settle since. Read it again.
+            cache[pr] = (clock(), "open")
+        if _pull_state(deps, journal["repo"], pr, cache, clock) == "open":
+            return True
+    return False
+
+
 def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock, younger_journals):
-    groups = {}
+    groups, own_dirs = {}, set()
     for raw in deps.peer_state_dirs():
         engine = Path(raw)
         peer = engine.parent
-        if (peer == run_dir or peer.parent.name != "entry" or not re.fullmatch(r"engine(?:-w[1-9][0-9]*)?", engine.name)
+        if (peer.parent.name != "entry" or not re.fullmatch(r"engine(?:-w[1-9][0-9]*)?", engine.name)
                 or not peer.is_dir()):
+            continue
+        if peer == run_dir:
+            own_dirs.add(engine)
             continue
         groups.setdefault(peer, set()).add(engine)
 
-    blockers = {}
+    blockers, waiting_peers = {}, set()
     for peer, dirs in groups.items():
         path = peer / "journal.json"
         # Probe before reading the snapshot. A live owner may publish a PR and
         # exit during the reads. Only a subsequent observation can call it dead.
         lock = _probe_run_lock(peer)
         readable = True
-        younger = peer in younger_journals
+        known = younger_journals.get(peer)
+        younger = known is not None
         try:
             try:
                 doc = _read_regular_json(path)
-            except _READ_ERRORS as exc:
-                if not younger:
-                    if isinstance(exc, FileNotFoundError) and lock == "not_held":
-                        continue
-                    raise
-                # Keep the peer's known order and PR numbers across a failed poll.
-                doc = younger_journals[peer]
-                readable = False
-            run, repo = doc["run"], doc["repo"]
-            if run == journal["run"] or repo != journal["repo"]:
-                continue
-            if readable:
+                run, repo = doc["run"], doc["repo"]
+                if known and (run, repo) != (known["run"], known["repo"]):
+                    raise ValueError("journal identity changed")
+                if run == journal["run"] or repo != journal["repo"]:
+                    continue
                 younger = (_journal_order_time(doc, path), run) >= my_order
                 if younger:
-                    doc = younger_journals[peer] = _younger_journal(doc)
+                    doc = younger_journals[peer] = _younger_journal(doc, known)
+            except _READ_ERRORS as exc:
+                if known is None:
+                    if isinstance(exc, FileNotFoundError) and lock == "not_held" and not path.exists():
+                        continue
+                    raise
+                # Keep the peer's known order and PR numbers across a failed poll,
+                # also when the journal parses but its fields cannot be used.
+                doc, readable, younger = known, False, True
+                run, repo = doc["run"], doc["repo"]
             files = _collect_run_files(doc)
             shared = ()
             if my_files is not None and files is not None:
@@ -255,7 +285,7 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock, you
             if younger:
                 if not readable:
                     unreadable = []
-                if not (open_prs or unreadable) and (not active or _peer_wave_still_waits(peer, doc)):
+                if not (open_prs or active or unreadable):
                     continue
             elif not (open_prs or active or unreadable or lock == "unknown"):
                 if doc["status"] == "refused" and not sent:
@@ -276,11 +306,16 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock, you
                     command = shlex.join(["workro", "--state-dir", str(peer.parent.parent), "go", "--resume", run])
                 details.append(f"resume={command}")
             label = "dead run" if lock == "not_held" else "run"
+            if not younger and _peer_awaits_files(peer, doc):
+                waiting_peers.add(run)
             blockers[run] = (shared, f"waiting for {label} {run} ({', '.join(details)})")
         except _READ_ERRORS:
             if younger:
                 continue
             blockers[str(path)] = ((), f"waiting on unreadable journal {path}")
+    # An older peer that waits for this run cannot be waited for in turn.
+    if blockers and blockers.keys() <= waiting_peers and _holds_older_peers(journal, own_dirs, deps, cache, clock):
+        return {}
     return blockers
 
 
