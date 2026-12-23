@@ -1194,9 +1194,45 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
     write_json(path, state)
 
 
+WRITER_NO_DELIVERY = "writer_no_delivery"
+
+
+def undelivered_attempts(events, writer) -> dict:
+    """Map each writer attempt that the ledger proves ended with nothing pushed to its reason.
+
+    The Claude cloud no-delivery receipt proves it with its release rows. For a stalled Gemini cloud
+    writer the driver recorded its check of the branch in a WRITER_NO_DELIVERY row.
+    """
+    from . import scheduler
+
+    found, submits, receipts, released = {}, {}, {}, set()
+    for event in events:
+        attempt, kind = event.get("attempt"), event.get("type")
+        if event.get("node") != writer or type(attempt) is not int:
+            continue
+        key, reason = (attempt, event.get("fence")), event.get("reason")
+        if kind == "submit" and event.get("status") == "submitted":
+            submits[key] = event
+        elif kind == "receipt" and key in submits:
+            receipts[key] = event
+        elif kind == "worker_release" and event.get("status") in scheduler.CONFIRMED_WORKER_RELEASE_STATUSES:
+            released.add(key)
+        elif kind == "supervisor_message" and event.get("status") == WRITER_NO_DELIVERY and key in submits:
+            found[attempt] = reason
+        elif kind == "release" and event.get("status") == "attempt_failed" and key in released and key in receipts:
+            receipt, before = receipts[key], str(submits[key].get("reason") or "")
+            reason = str(receipt.get("reason") or "")
+            name, _, tip = reason.partition(":branch_sha=")
+            if (receipt.get("status") == receipt.get("state") == "failed" and name.split(":")[0] == "claude_cloud_no_delivery"
+                    and (tip == "absent" or _normalize_git_sha(tip) and before == f"pre_head:{tip}")):
+                found[attempt] = reason
+    return found
+
+
 def check_writer_budget(events, writer, rewrite):
+    undelivered = undelivered_attempts(events, writer)
     submissions = [event for event in events if event.get("node") == writer and event.get("type") == "submit"
-                   and event.get("status") == "submitted"]
+                   and event.get("status") == "submitted" and event.get("attempt") not in undelivered]
     if len(submissions) >= MAX_REVIEW_ROUNDS:
         raise ReviewNeedsHuman(f"{writer} exhausted writer attempts")
     if rewrite and sum(normalize_family(event.get("family")) == "openai" for event in submissions) >= 2:
