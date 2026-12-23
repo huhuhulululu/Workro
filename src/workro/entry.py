@@ -275,6 +275,51 @@ class _HeldNotify:
         self.message = (run_dir, fields, origin, message_type)
 
 
+def _read_notify_record(path: Path):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _report_fields(journal, result):
+    state = "succeeded" if result["status"] == "done" else result["status"]
+    fields = dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
+                  resume_command=result["next_command"] or None)
+    children = journal.get("children") or []
+    if children:
+        child = children[-1]
+        if child.get("pr") is not None:
+            fields["pr"] = child["pr"]
+        if child.get("head"):
+            fields["head"] = child["head"]
+        merge = (journal.get("merges") or {}).get(str(child["pr"]))
+        if merge:
+            fields["merge_commit"] = merge
+    hosts = journal.get("hosts") or []
+    if hosts:
+        fields["hosts"] = [
+            dict(label=host["name"], commit=host["commit"], drift=int(host["drift"]),
+                 release_hash=host.get("release_sha256") or host.get("release_hash") or "unknown")
+            for host in hosts if isinstance(host, dict)
+        ]
+    try:
+        entry_bot_repo.add_links(fields, journal["repo"], children)
+    except Exception:
+        pass
+    return fields
+
+
+def _retry_failed_notify(run_dir, journal, result, deps):
+    record = _read_notify_record(run_dir / "notify.json")
+    if not record or record.get("outcome") != "failed":
+        return
+    _send(deps, run_dir, _report_fields(journal, result), journal.get("origin"), "handoff")
+
+
 def _send(deps, run_dir, fields, origin, message_type="handoff"):
     """Send one report to the origin. No failure here may change the outcome of the run."""
     try:
@@ -309,8 +354,11 @@ def _run(run_dir, journal, deps, publish_start=None):
     receipt = run_dir / "entry-ship-result.json"
     if journal["phase"] == "ship" and journal["status"] == "done":
         if receipt.exists():
-            return json.loads(receipt.read_text())
-        return {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
+            result = json.loads(receipt.read_text())
+        else:
+            result = {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
+        _retry_failed_notify(run_dir, journal, result, deps)
+        return result
     journal.setdefault("wave", 1)
     journal.setdefault("wave_specs", list(journal.get("specs", [])))
     journal.setdefault("engine_commit", "")
@@ -375,9 +423,14 @@ def _run(run_dir, journal, deps, publish_start=None):
                 journal["status"] = "running"
         # A refused next wave replaces the ship result. Sending both would repeat both on every resume.
         told = name == "ship" and phase_deps.message is not None and result is phase_result
-        if told:
+        if told and not advance:
             # Before the journal write: a resume of a finished run only replays the receipt.
             _send(deps, *phase_deps.message)
+        elif told and advance:
+            try:
+                notify.write_report(run_dir, _report_fields(journal, phase_result))
+            except Exception:
+                pass
         try:
             if name == "ship" and result["status"] == "done" and not advance:
                 # The journal commits completion. Ignore any receipt until that write succeeds.
