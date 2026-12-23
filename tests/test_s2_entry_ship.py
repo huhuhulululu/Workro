@@ -480,6 +480,39 @@ class EntryShipTests(unittest.TestCase):
                 self.assertEqual((w.merged, result["updates"]["merges"]), ([], {}))
                 self.deps.deploy.assert_not_called()
 
+    def test_first_ship_waits_for_resume_if_the_signature_read_uses_the_deadline(self):
+        self.review()
+        for elapsed in (15, 16):
+            with self.subTest(elapsed=elapsed):
+                w = self.world()
+
+                def signature(*_):
+                    if not w.pauses:
+                        return {"state": "api_failed"}
+                    w.now += elapsed
+                    return {"state": "signed"}
+
+                self.deps.request_signature.side_effect = signature
+                result = self.phase("waiting", "api_failed", **w.clock)
+                self.assertEqual(result["next_command"], "workro resume --run r1")
+                self.assertEqual((w.now, w.pauses, w.shipped), (10 + elapsed, [10], []))
+        self.deps.deploy.assert_not_called()
+
+    def test_slow_wave_read_preserves_the_current_prs_last_failure(self):
+        self.wave()
+        w = self.world(busy=1, output=MOVED, on_pause=lambda w: w.signed.update({7: "api_failed"}))
+
+        def read(repo, pr):
+            if pr == 8 and w.pauses:
+                w.now = 25
+            return w.prs[pr]
+
+        self.deps.pull.side_effect = read
+        self.phase("waiting", "api_failed", **w.clock)
+        self.assertEqual([args[1] for args, _ in self.deps.request_signature.call_args_list], [7, 8, 7, 7])
+        self.assertEqual((w.pauses, w.shipped, w.merged), ([10], [7], []))
+        self.deps.deploy.assert_not_called()
+
     def test_changes_during_the_lock_wait(self):
         self.wave()
         for change, reason in ((lambda w: w.prs.update({7: pull(head=LAST)}), "head_moved"),
@@ -511,9 +544,24 @@ class EntryShipTests(unittest.TestCase):
         self.phase("done", "ok", **w.clock)
         self.assertEqual((w.pauses, w.merged), ([10.0], [7]))
 
+    def test_wrong_pr_in_the_post_ship_read_ends_the_retry_immediately(self):
+        self.review()
+        for output in (MOVED, BUSY):
+            for changed, reason in ((pull(head=LAST), "head_moved"), (pull(MERGE, head=LAST), "head_moved"),
+                                    (pull(closed=True), "pr_not_open")):
+                with self.subTest(output=output, changed=changed):
+                    w = self.world(busy=1, output=output)
+                    # The bound head would look open again if the phase slept.
+                    self.deps.pull.side_effect = lambda repo, pr: changed if w.shipped and not w.pauses else w.prs[pr]
+                    result = self.phase("refused", reason, **w.clock)
+                    self.assertEqual((w.pauses, w.shipped, result["updates"]["merges"]), ([], [7], {}))
+        self.deps.deploy.assert_not_called()
+
     def test_other_refusals_do_not_wait(self):
         self.review()
         for output, last in ((MOVED + "workro-ship: gate_failed\n", "workro-ship: gate_failed"),
+                             ("workro-ship: main_moved \n", "workro-ship: main_moved"),
+                             (MOVED + "\n", "workro-ship: main_moved"),
                              ("workro-ship: main_moved docs/a\n", "workro-ship: main_moved docs/a"),
                              ("note workro-ship: main_moved\n", "note workro-ship: main_moved"),
                              (BUSY + "workro-ship: gate_failed\n", "workro-ship: gate_failed"),

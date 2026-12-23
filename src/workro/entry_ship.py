@@ -18,25 +18,37 @@ _READ_FAILED = {"changed_files_incomplete", "api_failed", "signature_request_unv
 _SIGNATURE_PENDING = _READ_FAILED | {"awaiting_signature", "statuses_unverified", "comments_unverified",
                                      "pr_unverified", "merger_missing", "statuses_snapshot_unstable"}
 SHIP_BUSY = "workro-ship: ship_busy"
-_SHIP_RETRY = {SHIP_BUSY, "workro-ship: main_moved"}
+_MAIN_MOVED = "workro-ship: main_moved"
 _monotonic = time.monotonic
 _sleep = time.sleep
 
 
-def _signature_check(deps, repo, child):
+class _WaitExpired(Exception):
+    pass
+
+
+def _pr_outcome(info, head):
+    if (info.get("head") or {}).get("sha") != head:
+        return "head_moved"
+    if info.get("merged"):
+        return "merged"
+    if info.get("state") == "closed":
+        return "pr_not_open"
+    return None
+
+
+def _signature_check(deps, repo, child, check_deadline):
     pr, head = child["pr"], child["head"]
+    check_deadline()
     try:
         info = entry_bot_repo.pull_child(repo, child, deps)
     except entry.PhaseRefused as exc:
         if exc.reason == "pr_unverified":
             return None, exc.reason
         raise
-    if (info.get("head") or {}).get("sha") != head:
-        return info, "head_moved"
-    if info.get("merged"):
-        return info, "merged"
-    if info.get("state") == "closed":
-        return info, "pr_not_open"
+    if outcome := _pr_outcome(info, head):
+        return info, outcome
+    check_deadline()
     response = deps.request_signature(repo, pr, head, child["risk"])
     return info, (response.get("state") if isinstance(response, dict) else None) or "signature_request_unverified"
 
@@ -132,11 +144,26 @@ def run(
 
     def check_later(children):
         for child in children:
-            _, state = _signature_check(deps, repo, child)
+            _, state = _signature_check(deps, repo, child, check_deadline)
             if state not in _SIGNATURE_PENDING and state not in ("signed", "merged"):
                 fields.update(pr=child["pr"], head=child["head"])
                 return state
         return None
+
+    def check_deadline():
+        if deadline is not None and now() >= deadline:
+            raise _WaitExpired
+
+    def read_current(child):
+        nonlocal wait_status, wait_reason
+        info, state = _signature_check(deps, repo, child, check_deadline)
+        if state in _SIGNATURE_PENDING:
+            wait_status = "waiting"
+            wait_reason = state if state in _READ_FAILED else "awaiting_signature"
+        return info, state
+
+    def finish_wait():
+        return finish(wait_status, wait_reason, deps.resume_command())
 
     def wait():
         """Pause once. Return False when the limit shared by all waits of this phase is reached."""
@@ -148,7 +175,7 @@ def run(
 
     commit = None
     deadline = None
-    ship_wait = None  # The pull request and last line of the ship call that is to be repeated.
+    wait_status, wait_reason = "waiting", "awaiting_signature"
     now = _monotonic if monotonic is None else monotonic
     pause = _sleep if sleep is None else sleep
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
@@ -161,28 +188,28 @@ def run(
         fields.update(pr=pr, head=head, merge_commit=None)
         try:
             started = now()
-            info, signature = _signature_check(deps, repo, child)
+            info, signature = read_current(child)
             later = children[index + 1:]
             if signature in _SIGNATURE_PENDING or signature == "signed":
                 # Ask the whole remaining wave before sleeping or shipping its first PR.
                 if refusal := check_later(later):
                     return finish("refused", refusal)
                 if later and signature == "signed":
-                    info, signature = _signature_check(deps, repo, child)
-            if signature in _SIGNATURE_PENDING:
+                    info, signature = read_current(child)
+            while signature in _SIGNATURE_PENDING:
                 if deadline is None:
                     deadline = started + max(0.0, float(limit))
-                while signature in _SIGNATURE_PENDING and wait():
-                    if refusal := check_later(later):
-                        return finish("refused", refusal)
-                    if now() >= deadline:
-                        break
-                    info, signature = _signature_check(deps, repo, child)
+                if not wait():
+                    return finish_wait()
+                if refusal := check_later(later):
+                    return finish("refused", refusal)
+                info, signature = read_current(child)
+            if signature == "signed":
+                check_deadline()
+        except _WaitExpired:
+            return finish_wait()
         except entry.PhaseRefused as exc:
             return finish("refused", exc.reason, exc.next_command)
-        if signature in _SIGNATURE_PENDING:
-            return finish("waiting", signature if signature in _READ_FAILED else "awaiting_signature",
-                          deps.resume_command())
         if signature not in ("signed", "merged"):
             return finish("refused", signature)
         if signature == "signed":
@@ -206,23 +233,27 @@ def run(
             for path in paths:
                 argv.extend(["--verdict", path])
             # Refreshing the wave and its evidence can exhaust the remaining wait.
-            if ship_wait and ship_wait[0] == pr and now() >= deadline:
-                return finish("refused", f"ship_refused: {ship_wait[1]}")
+            if deadline is not None and now() >= deadline:
+                return finish_wait()
             rc, output = deps.ship(argv)
             lines = output.rstrip().splitlines()
-            retry = bool(rc and lines and lines[-1] in _SHIP_RETRY)
+            # Keep the existing busy and refusal formatting. Match main_moved on the raw final line.
+            retry = bool(rc and lines and (lines[-1] == SHIP_BUSY or output.splitlines()[-1] == _MAIN_MOVED))
             try:
                 info = entry_bot_repo.pull_child(repo, child, deps)
             except entry.PhaseRefused as exc:
                 if not (retry and exc.reason == "pr_unverified"):
                     return finish("refused", exc.reason, exc.next_command)
-                info = {}  # The next try reads the pull request again.
-            if not info.get("merged") or (info.get("head") or {}).get("sha") != head:
+                info = None  # The next try reads the pull request again.
+            outcome = _pr_outcome(info, head) if info is not None else None
+            if outcome != "merged":
                 if retry:
+                    if outcome:
+                        return finish("refused", outcome)
+                    wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
                     if deadline is None:
                         deadline = started + max(0.0, float(limit))
                     if wait():
-                        ship_wait = pr, lines[-1]
                         continue
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
@@ -232,6 +263,7 @@ def run(
             return finish("refused", "missing_merge")
         merges[str(pr)] = fields["merge_commit"] = commit
         index += 1
+        wait_status, wait_reason = "waiting", "awaiting_signature"
 
     if journal.get("deferred"):
         return finish("done", "wave_merged")
