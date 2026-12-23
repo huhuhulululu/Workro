@@ -1,0 +1,16 @@
+VERDICT: APPROVE
+NONCE: 75fd3e93ee0738d2eee65afb
+SHA: 2dacb287dd5a62f7b38e96e17d56477fea469f02
+No blocking findings. The task text and the original goal are the same; no departure found.
+
+Checks
+- All four Verify commands pass (8, 32, 17 and 144 tests).
+- Own sweep over the example lanes set live: every pair of denied placements, writer, all review seats, plan, diagnose and check, five writer families, with and without pins (3480 routes). No route ended on a denied place.
+- Base and head compared on 9128 policy entry pairs without the key: same data level, reason and egress decision for each.
+- Dispatch checks the policy before the ledger lock and again under it; the VM check path reads it again before the lease is acquired. Tests cover a change between the checks.
+- 23 neighbouring test modules were run; 22 pass. In tests.test_keyless_entry two process-kill tests fail here (test_f5_release_keyboard_interrupt..., test_11_f1_job_wait_error...). Both also fail on the base commit in this container, the second one intermittently, so they are not attributed to this change.
+
+NOTE src/workro/rework_writer.py:10 (outside the allowed files): _NO_LEGAL_WRITER lacks placement_denied_by_policy, so a stronger rewrite pinned to a denied place stops with the generic human stop and not with StrongerWriterUnavailable. It still stops at once.
+NOTE src/workro/route.py, _resolve_run_constraint_lanes: a pin to a denied place that has no configured lane is refused as unknown_placement_constraint, as before the change. It is refused at once, without a wait.
+NOTE src/workro/policy.py:398: for an entry without the key that has source phi and local_only false, the merged table now holds local_only true. The decision stays phi; only the merged content and its digest differ.
+NOTE size: the diff adds 939 lines against the stated size of about 240; 736 of them are the new test file.
