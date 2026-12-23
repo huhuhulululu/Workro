@@ -15,6 +15,7 @@ SIGNATURE_WAIT_SECONDS = 12 * 60 * 60
 SIGNATURE_POLL_SECONDS = 60.0
 _SIGNATURE_PENDING = {"awaiting_signature", "statuses_unverified", "comments_unverified", "pr_unverified",
                       "merger_missing", "statuses_snapshot_unstable"}
+SHIP_BUSY = "workro-ship: ship_busy"
 _monotonic = time.monotonic
 _sleep = time.sleep
 
@@ -129,13 +130,23 @@ def run(
                 return state
         return None
 
+    def wait():
+        """Pause once. Return False when the limit shared by all waits of this phase is reached."""
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False
+        pause(min(max(0.0, float(interval)), remaining))
+        return now() < deadline
+
     commit = None
     deadline = None
     now = _monotonic if monotonic is None else monotonic
     pause = _sleep if sleep is None else sleep
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
     interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
-    for index, child in enumerate(children):
+    index = 0
+    while index < len(children):  # A busy merge lock repeats the same child from here.
+        child = children[index]
         pr, head, risk = child["pr"], child["head"], child["risk"]
         child_state_dir = child.get("engine_state_dir") or state_dir
         fields.update(pr=pr, head=head, merge_commit=None)
@@ -152,13 +163,7 @@ def run(
             if signature in _SIGNATURE_PENDING:
                 if deadline is None:
                     deadline = started + max(0.0, float(limit))
-                while signature in _SIGNATURE_PENDING:
-                    remaining = deadline - now()
-                    if remaining <= 0:
-                        break
-                    pause(min(max(0.0, float(interval)), remaining))
-                    if now() >= deadline:
-                        break
+                while signature in _SIGNATURE_PENDING and wait():
                     if refusal := check_later(later):
                         return finish("refused", refusal)
                     if now() >= deadline:
@@ -191,19 +196,28 @@ def run(
             for path in paths:
                 argv.extend(["--verdict", path])
             rc, output = deps.ship(argv)
+            lines = output.rstrip().splitlines()
+            busy = bool(rc and lines and lines[-1] == SHIP_BUSY)
             try:
                 info = entry_bot_repo.pull_child(repo, child, deps)
             except entry.PhaseRefused as exc:
-                return finish("refused", exc.reason, exc.next_command)
+                if not (busy and exc.reason == "pr_unverified"):
+                    return finish("refused", exc.reason, exc.next_command)
+                info = {}  # The next try reads the pull request again.
             if not info.get("merged") or (info.get("head") or {}).get("sha") != head:
+                if busy:
+                    if deadline is None:
+                        deadline = started + max(0.0, float(limit))
+                    if wait():
+                        continue
                 if rc:
-                    lines = output.rstrip().splitlines()
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
                 return finish("refused", "missing_merge")
         commit = _normalize_git_sha(info.get("merge_commit_sha"))
         if not commit:
             return finish("refused", "missing_merge")
         merges[str(pr)] = fields["merge_commit"] = commit
+        index += 1
 
     if journal.get("deferred"):
         return finish("done", "wave_merged")
