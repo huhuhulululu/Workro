@@ -37,7 +37,7 @@ def dispatch_gone(p, did: str, stdout: dict) -> bool:
     gone = rf"(?<![\w-])(?:(?:unknown|no[ _]such)[ _]{name}|{name}[ _:]+{absent}(?:[ :]+{identifier})?)[ .]*$"
     return any(isinstance(part, str) and re.search(gone, part, re.I | re.M) for part in parts)
 def collect_local(orca_cmd, did, rfile, poll_s, timeout_s, env, verdict_ref, *, clock=None, sleep=None, leg_deadline_s=None):
-    clock, sleep = clock or time.monotonic, sleep or time.sleep
+    clock, sleep = clock or accept.time.monotonic, sleep or accept.time.sleep
     missing_deadline = last_failure = None
 
     def run(cmd, env, step, next_cmd, *, timeout):
