@@ -15,7 +15,7 @@
 
 调用方在 Orca 会话外发起时，会交接到一个 Orca 会话并在其中继续执行；已在 Orca 会话内调用时，留在当前会话继续执行。
 
-产品 bot 对自己的产品仓同样用需求句加 `--repo owner/name` 启动 `workro go`。该仓在本机 `repo-policy.json` 的条目必须把 `no_self_merge` 设为布尔值 `true`（文本不算），且策略判定的数据级别必须为 `local_only`，否则在建立运行目录之前就拒绝。对这类仓，`go` 停在已开出的 PR：不签名、不合并、不部署；最后一行 JSON 的 `prs` 列出 PR 链接。若还有依赖前一批的任务，`go` 以 `awaiting_bot_merge` 等待；产品 bot 合并这一批全部 PR 后，运行输出中的续跑命令（`next_command`），即在新的 main 上继续下一批。
+产品 bot 对自己的产品仓同样用需求句加 `--repo owner/name` 启动 `workro go`。该仓在本机 `repo-policy.json` 的条目必须把 `no_self_merge` 设为布尔值 `true`（文本不算），且策略判定的数据级别必须为 `local_only` 或 `normal`，否则在建立运行目录之前就拒绝。级别决定任务在哪里执行：`local_only` 仓的全部任务钉在发起运行的那台机器上；`normal` 仓的任务不钉本机，由策略与路由决定执行位置，可能在本机，也可能在远端。两种级别下，`go` 都停在已开出的 PR：不签名、不合并、不部署；最后一行 JSON 的 `prs` 列出 PR 链接。若还有依赖前一批的任务，`go` 以 `awaiting_bot_merge` 等待；产品 bot 合并这一批全部 PR 后，运行输出中的续跑命令（`next_command`），即在新的 main 上继续下一批。
 
 产品 bot 仍自行负责两件事：提供需求句，以及执行真机验收（这两项职责都不移交给 Workro）；同时保留上表既有的产品 bot 职责，包括跑自己的验收检查与合并产品仓 PR。
 

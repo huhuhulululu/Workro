@@ -12,10 +12,11 @@ from unittest import mock
 
 from tests._helpers_cli_run import policy_docs, write_json_docs
 from tests.test_s1b_entry import pause_after_drive, write_plan_specs
-from workro import cli, entry, entry_ship
+from workro import cli, entry, entry_bot_repo, entry_ship, intake_split
 from workro.ledger import Ledger
-from workro.policy import policy_digest
+from workro.policy import DataLevelDecision, policy_digest
 
+REAL_DRIVE = cli._GoDeps.drive
 REPO = "org/product"
 TWO = [{"id": "a", "verify": ["echo a"]}, {"id": "b"}]
 CHAIN = [{"id": "a", "verify": ["echo a"]}, {"id": "b", "depends_on": ["a"]}]
@@ -64,6 +65,37 @@ class BotRepoTests(unittest.TestCase):
         self.assertEqual(self.calls.count(("drive", self.main)), 1)
         entry_ship._sleep.assert_not_called()
 
+    def test_both_levels_end_at_open_prs_and_only_local_only_is_pinned(self):
+        for local_only, level, pin in ((True, "local_only", "host:local"), (False, "normal", None)):
+            with self.subTest(level=level):
+                self.calls.clear()
+                self.pulls.clear()
+                self.policy(local_only=local_only)
+                self.assertEqual(entry_bot_repo.decide(REPO), (True, None))
+                doc = self.go("Deliver.", "--repo", REPO)
+                self.assertEqual((doc["phase"], doc["status"], doc["reason"], doc["prs"]),
+                                 ("ship", "done", "prs_open", [link(7), link(8)]))
+                self.run_dir = self.state / "entry" / doc["run"]
+                journal = self.journal()
+                self.assertEqual(journal["merges"], {})
+                specs = [json.loads(Path(path).read_text()) for path in journal["specs"]]
+                self.assertEqual([(spec["data_level"], spec.get("placement_constraint")) for spec in specs], [(level, pin)] * 2)
+                self.assertEqual(self.drive_command(journal), level)
+
+    def drive_command(self, journal):
+        """Run the real drive with a stubbed engine and return the data level that it passes on."""
+        info = mock.Mock(checkout=Path("/engine"), commit="c" * 40)
+        deps = cli._GoDeps(mock.Mock(resume=journal["run"], repo=REPO), self.state, None, None, None, None)
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(deps, "_prepare_launch", return_value=(info, {})), \
+                mock.patch.object(deps, "_children_from_ledger", side_effect=[None, []]), \
+                mock.patch.object(cli.subprocess, "run", return_value=done) as run:
+            REAL_DRIVE(deps, journal["run"], journal["specs"], journal)
+        command = run.call_args.args[0]
+        self.assertIn("--no-auto-merge", command)
+        self.assertNotIn("--implement-placement", command)
+        return command[command.index("--data-level") + 1]
+
     def policy(self, *, repo=REPO, local_only=True, repo_class="normal", **flag):
         legacy, doc = policy_docs(repo, local_only=local_only, repo_class=repo_class)
         doc["repos"][repo].update(flag or {"no_self_merge": True})
@@ -76,7 +108,11 @@ class BotRepoTests(unittest.TestCase):
 
     def split(self, goal, repo, checkout, base, plan_dir, risk):
         self.calls.append("split")
-        return write_plan_specs(plan_dir, self.specs)
+        # The real policy step of the split sets the level and the pin of each task.
+        plan = {"tasks": [dict(spec) for spec in self.specs]}
+        if repo == REPO:
+            intake_split._apply_repo_policy(plan, repo)
+        return write_plan_specs(plan_dir, plan["tasks"])
 
     def drive(self, run, specs, journal):
         self.calls.append(("drive", journal["base_sha"]))
@@ -135,8 +171,9 @@ class BotRepoTests(unittest.TestCase):
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_second_wave_waits_for_the_bot_merge(self):
         self.specs = CHAIN
-        for moved in ({}, {"head": {"sha": "f" * 40}}):
-            with self.subTest(moved=moved):
+        for local_only in (True, False):
+            with self.subTest(local_only=local_only):
+                self.policy(local_only=local_only)
                 self.calls.clear()
                 self.pulls.clear()
                 self.main = "1" * 40
@@ -146,11 +183,30 @@ class BotRepoTests(unittest.TestCase):
                 self.assertIn(f"--resume {self.run_dir.name}", first["next_command"])
                 self.assertEqual(self.resume("ship", "waiting", "awaiting_bot_merge"), first)
                 self.assertEqual(self.calls, calls)
-                self.merge(7, **moved)
+                self.merge(7)
                 self.resume("drive", "waiting", "awaiting_ship")
                 self.assertEqual(self.calls, [*calls, ("drive", self.main)])
                 self.assertEqual(self.journal()["merges"], {"7": self.main})
                 self.assertEqual(self.resume("ship", "done", "prs_open")["prs"], [link(7), link(8)])
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_merge_of_another_head_starts_no_next_wave(self):
+        self.specs = CHAIN
+        self.begin()
+        calls, head = list(self.calls), self.pulls[7]["head"]
+        for moved in ({"sha": "f" * 40}, None):
+            with self.subTest(head=moved):
+                self.merge(7, head=moved)
+                doc = self.resume("ship", "refused", "head_moved")
+                self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
+                journal = self.journal()
+                self.assertEqual((journal["merges"], journal["wave"], self.calls), ({}, 1, calls))
+        # A closed, unmerged pull request keeps its reason, also with another head.
+        self.pulls[7].update(merged=False, head={"sha": "f" * 40})
+        self.resume("ship", "refused", "pr_not_open")
+        self.merge(7, head=head)
+        self.resume("drive", "waiting", "awaiting_ship")
+        self.assertEqual((self.journal()["merges"], self.calls), ({"7": self.main}, [*calls, ("drive", self.main)]))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_every_pull_request_of_the_wave_must_merge(self):
@@ -221,7 +277,8 @@ class BotRepoTests(unittest.TestCase):
         for reason, entry_fields in (
                 ("bot_repo_flag_missing", {"source": "operator"}), ("bot_repo_flag_false", {"no_self_merge": False}),
                 ("bot_repo_flag_not_bool", {"no_self_merge": "true"}), ("repo_policy_missing_entry", {"repo": "org/other"}),
-                ("bot_repo_level_not_enabled", {"local_only": False, "no_self_merge": True}),
+                ("bot_repo_flag_false", {"local_only": False, "no_self_merge": False}),
+                ("bot_repo_flag_missing", {"local_only": False, "source": "operator"}),
                 ("data_level_phi_no_model", {"repo_class": "phi", "no_self_merge": True}),
                 ("repo_policy_unreadable", None), ("repo_policy_digest_invalid", None)):
             with self.subTest(reason=reason):
@@ -234,6 +291,12 @@ class BotRepoTests(unittest.TestCase):
                 doc = self.go("Deliver.", "--repo", REPO)
                 self.assertEqual((doc["phase"], doc["status"], doc["reason"], doc["prs"]), ("handoff", "refused", reason, []))
                 self.assertEqual((list(self.state.iterdir()), self.calls), ([], []))
+
+    def test_any_other_level_is_not_enabled(self):
+        for level in ("other", None):
+            with self.subTest(level=level), mock.patch("workro.policy.classify_repo_policy",
+                                                       return_value=DataLevelDecision(True, level, None, None)):
+                self.assertEqual(entry_bot_repo.decide(REPO), (False, "bot_repo_level_not_enabled"))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_resume_refuses_after_the_flag_is_removed(self):
@@ -253,7 +316,7 @@ class BotRepoTests(unittest.TestCase):
             for reason, revoke in (
                     ("repo_policy_unreadable", lambda: (self.cfg / "repo-policy.json").write_text("{")),
                     ("bot_repo_flag_missing", lambda: self.policy(source="operator")),
-                    ("bot_repo_level_not_enabled", lambda: self.policy(local_only=False)),
+                    ("bot_repo_flag_false", lambda: self.policy(local_only=False, no_self_merge=False)),
                     ("data_level_phi_no_model", lambda: self.policy(repo_class="phi"))):
                 with self.subTest(between_waves=between_waves, reason=reason):
                     self.main = "1" * 40
