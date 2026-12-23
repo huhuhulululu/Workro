@@ -1,0 +1,15 @@
+VERDICT: REJECT
+NONCE: ec01059691375cc643b2da0e
+SHA: 51f6dfa64f37a3bc5b3b4c95640ec6fc03deefe3
+BLOCK src/workro/slot_hold.py:486-500 (launch, with note_branch_before at 282): every capacity poll of a Gemini cloud writer now runs git ls-remote and appends a ledger row.
+Why: launch() is the invoke callback of run_json. run_json calls it again after each 0.25 s pause while dispatch answers workro_inflight_cap. note_branch_before has no check for an equal earlier row, so each poll appends one more supervisor_message/writer_branch_before row and makes one more remote read. This also hits the ordinary first attempt of a writer, with no failed attempt before it.
+Invariant: base 4cd3f449 polls this wait without any ledger write. The repository guards the same case elsewhere: cli.py:2884 "A cap-wait poll that reaches the same decision must not append another identical route event", and dispatch._record_cap_wait writes one line per wait.
+Reproducer 1 (real bin/workro-run and CLI, fake sessions of tests/test_workro_run.py): max_inflight_dispatches=1, writer routed to agy_cloud, another node's open submit is added to the same ledger after the route row and before the dispatch, --timeout 20. This commit: 44 writer_branch_before rows for one claim in 20 s. Base: 0 rows. Both end with workro_inflight_cap.
+Reproducer 2 (WriterNextAttemptTests harness, agy_cloud, dispatch refused with workro_inflight_cap, 100 virtual seconds): 400 dispatch calls. This commit: 400 rows and 400 ls-remote calls. Base: 0 and 0.
+Effect: at the measured rate the default --timeout of 1800 s gives about 4000 permanent rows in the shared ledger, which the commands read as a whole, and as many remote reads. The wait is reached when another run takes the last place between route and dispatch, or when a resume reuses the recorded route while the cap is full.
+Fix: take the baseline once per wait, or append only when branch and reason differ from the last baseline row of this attempt and fence, and do not read the remote on every poll. Keep the refresh after an interrupted launch. Add a test that a capped agy_cloud dispatch leaves at most one baseline row.
+
+NOTE Task text against the original goal: no added, missing or changed requirement found.
+NOTE The other behaviour matched the goal in this review: Claude and Gemini no-delivery proof, limit of two, rounds, new branches, operator stop, rework base and clock, resume, late push. No other blocking finding.
+NOTE The delivery is two commits on the base (27c0a1c, 51f6dfa); the task asks for one. The second one has no Workro-Attempt-UUID trailer.
+NOTE Checks run: tests.test_writer_next_attempt (35), tests.test_s9_slot_hold (27), and tests.test_s9_seat_hold with test_s9_claude_false_end and test_s9_rework_writer_fallback (18) pass. All test classes of tests/test_workro_run.py that were started pass, as do test_workro_run_datalevel, test_s9_pool_cap_wait and test_s9_batch_task_risk. tests/test_s1b_go.py did not finish within the review time limit; no failure was shown before the cut.
