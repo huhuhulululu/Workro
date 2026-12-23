@@ -224,16 +224,36 @@ class SeatTest(unittest.TestCase):
             self.assertEqual(counts(config_dir=self.cfg, now=NOW + 500), {"local": {"local": 1}})
         self.assertEqual((report, closed), ({"closed": [], "close_failed": []}, []))
 
-    def test_host_cap_counts_the_entries_of_a_bad_folder_once(self):
+    def _local_seat(self, limit):
         (self.cfg / "limits.json").write_text(json.dumps({
             "freshness_s": 600, "local_workers": [1, 4], "plane_caps": {"value": {"cloud": 4, "remote": 4, "vm": 1, "local": 4}},
             "max_inflight_dispatches": 8,
-            "hosts": {"host-a": {"placements": ["local"], "max_total": 2, "max_heavy": 2}},
+            "hosts": {"host-a": {"placements": ["local"], "max_total": limit, "max_heavy": limit}},
         }))
+        return {"placement": "local", "lane": "lane-a", "config_dir": self.cfg}
+
+    def test_local_pool_with_host_alias_still_fills_physical_host(self):
+        seat = self._local_seat(1)
+        self.assertEqual(reserve("alias", "local", "other-1", 1, self.other, cap=2, config_dir=self.cfg,
+                                 node_id="n1", task_id="task-a", attempt_id=1, now=NOW), (True, None))
+        rows = _line(_submit("n1")) + b"\n"
+        registry = self._registry()
+        for suffix in (b"", b"{torn\n"):
+            with self.subTest(suffix=suffix), redirect_stderr(io.StringIO()) as err:
+                self.bad.write_bytes(rows + suffix)
+                with self.assertRaises(slots.SlotRefused) as refused:
+                    with slots.take("own-1", **seat):
+                        pass
+                self.assertEqual(refused.exception.code, "host_full")
+                self.assertEqual(err.getvalue().count(str(self.bad)), int(bool(suffix)))
+                self.assertEqual(self.bad.read_bytes(), rows + suffix)
+                self.assertEqual(self._registry(), registry)
+
+    def test_host_cap_counts_the_entries_of_a_bad_folder_once(self):
+        seat = self._local_seat(2)
         identity = {"node_id": "n1", "task_id": "task-a", "attempt_id": 1}
         self.assertEqual(self._reserve("other-1", self.other, **identity)[0], (True, None))
         self.bad.write_bytes(b"{torn\n")
-        seat = {"placement": "local", "lane": "lane-a", "config_dir": self.cfg}
         err = io.StringIO()
         with redirect_stderr(err):
             # The live slot and the entry of the same attempt are one seat.

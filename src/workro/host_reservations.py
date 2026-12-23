@@ -1241,7 +1241,9 @@ def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mappin
         if events is None:
             for entry in doc["entries"].values():
                 if entry["state_dir"] == state_dir:
-                    yield state_dir, entry["host"], {
+                    # A local pool can be registered under a physical host alias.
+                    placement = "local" if entry["pool"] == "local" else entry["host"]
+                    yield state_dir, placement, {
                         "graph": entry.get("task_id"), "node": entry.get("node_id"),
                         "attempt": entry.get("attempt_id"), "fence": entry["fence"],
                     }
