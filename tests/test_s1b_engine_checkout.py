@@ -7,12 +7,15 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from tests._helpers_cli_run import git_identity_env
 from workro import engine_pin
@@ -682,6 +685,361 @@ class EngineCheckoutAcceptanceTests(_EngineCheckoutFixtureBase):
         with self.assertRaises(EngineCheckoutRefused) as bad_sha:
             prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ, commit="not-a-sha")
         self.assertEqual(bad_sha.exception.reason, "engine_pin_invalid")
+
+
+class EngineCheckoutFetchTests(_EngineCheckoutFixtureBase):
+    _EXPECTED_FETCH_ARGS = [
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-auto-gc",
+        "--no-prune",
+        "--no-recurse-submodules",
+        "--no-write-commit-graph",
+        "--refmap=",
+        "--",
+        "origin",
+        "refs/heads/main:",
+    ]
+
+    def _clone_repo(self, origin: Path, dest: Path) -> None:
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            **git_identity_env(dest.parent, isolate_config=True),
+        }
+        subprocess.run(
+            ["git", *_GIT_ID, "clone", "-q", "--", str(origin), str(dest)],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+
+    def _make_origin_and_source(self, origin_name: str, source_name: str) -> tuple[Path, Path, str]:
+        origin = self.tmp / origin_name
+        (origin / "bin").mkdir(parents=True)
+        (origin / "bin" / "marker.txt").write_text("origin-v1\n", encoding="utf-8")
+        _git(origin, "init", "-q", "-b", "main")
+        base_commit = _commit_all(origin, "origin-v1")
+
+        source = self.tmp / source_name
+        self._clone_repo(origin, source)
+        self._write_deploy_json(
+            {
+                "deploy_root": str(self.deploy_root),
+                "engine_repo": str(source),
+                "vendor_env_file": str(self.vendor_env_file),
+                "capacity_script": str(self.capacity_script),
+            }
+        )
+        return origin, source, base_commit
+
+    def _repo_snapshot(self, repo: Path) -> dict[str, object]:
+        return {
+            "refs": _git(repo, "for-each-ref"),
+            "head_rev": _git(repo, "rev-parse", "HEAD"),
+            "head_file": (repo / ".git" / "HEAD").read_text(encoding="utf-8"),
+            "status": _git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"),
+            "index": _git(repo, "ls-files", "--stage"),
+            "fetch_head_exists": (repo / ".git" / "FETCH_HEAD").exists(),
+            "commit_graph_exists": (repo / ".git" / "objects" / "info" / "commit-graph").exists(),
+            "commit_graphs_dir_exists": (repo / ".git" / "objects" / "info" / "commit-graphs").exists(),
+        }
+
+    def _install_git_wrapper(
+        self,
+        *,
+        block_fetch_seconds: float | None = None,
+        block_canary: str = "",
+    ) -> Path:
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        assert real_git is not None
+
+        wrapper_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="git-wrapper-", dir=self.tmp)))
+        log_file = wrapper_dir / "git-calls.jsonl"
+        wrapper_py = wrapper_dir / "git_wrapper.py"
+        wrapper_py.write_text(
+            "import json, os, sys, time\n"
+            f"REAL_GIT = {real_git!r}\n"
+            f"LOG_FILE = {str(log_file)!r}\n"
+            f"BLOCK_SECONDS = {block_fetch_seconds!r}\n"
+            f"BLOCK_CANARY = {block_canary!r}\n"
+            "args = sys.argv[1:]\n"
+            "takes_value = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'}\n"
+            "i = 0\n"
+            "subcmd = None\n"
+            "subcmd_idx = None\n"
+            "while i < len(args):\n"
+            "    tok = args[i]\n"
+            "    if tok in takes_value:\n"
+            "        i += 2\n"
+            "        continue\n"
+            "    if tok.startswith('-'):\n"
+            "        i += 1\n"
+            "        continue\n"
+            "    subcmd = tok\n"
+            "    subcmd_idx = i\n"
+            "    break\n"
+            "record = {\n"
+            "    'subcmd': subcmd,\n"
+            "    'argv': args,\n"
+            "    'sub_argv': args[subcmd_idx:] if subcmd_idx is not None else [],\n"
+            "    'terminal_prompt': os.environ.get('GIT_TERMINAL_PROMPT'),\n"
+            "}\n"
+            "with open(LOG_FILE, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(record) + '\\n')\n"
+            "    fh.flush()\n"
+            "if subcmd == 'fetch' and BLOCK_SECONDS is not None:\n"
+            "    if BLOCK_CANARY:\n"
+            "        sys.stdout.write(BLOCK_CANARY + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        sys.stderr.write(BLOCK_CANARY + '\\n')\n"
+            "        sys.stderr.flush()\n"
+            "    time.sleep(BLOCK_SECONDS)\n"
+            "    sys.exit(1)\n"
+            "os.execv(REAL_GIT, [REAL_GIT, *args])\n",
+            encoding="utf-8",
+        )
+        wrapper_sh = wrapper_dir / "git"
+        wrapper_sh.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(wrapper_py))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper_sh.chmod(0o755)
+
+        old_path = os.environ.get("PATH")
+
+        def _restore_path() -> None:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+
+        self.addCleanup(_restore_path)
+        os.environ["PATH"] = f"{wrapper_dir}{os.pathsep}{old_path}" if old_path else str(wrapper_dir)
+        return log_file
+
+    def _read_git_calls(self, log_file: Path) -> list[dict[str, object]]:
+        if not log_file.exists():
+            return []
+        return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_a_fetches_missing_pointer_commit_from_origin_main_without_touching_source_state(self) -> None:
+        origin, source, _ = self._make_origin_and_source("origin-a", "source-a")
+        (origin / "bin" / "marker.txt").write_text("release-from-origin\n", encoding="utf-8")
+        target_commit = _commit_all(origin, "origin-v2")
+        _git(origin, "tag", "v-origin-tag-no-fetch", target_commit)
+
+        _write_pointer(self.deploy_root, target_commit)
+        before = self._repo_snapshot(source)
+        self.assertFalse(before["fetch_head_exists"])
+
+        info = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(info.commit, target_commit)
+        self.assertFalse(info.reused)
+        self.assertEqual(engine_pin.tree_commit(info.checkout), target_commit)
+        self.assertIsNone(engine_pin.tree_dirty(info.checkout))
+        self.assertEqual((info.checkout / "bin" / "marker.txt").read_text(encoding="utf-8"), "release-from-origin\n")
+
+        after = self._repo_snapshot(source)
+        self.assertEqual(after, before)
+        self.assertFalse((source / ".git" / "FETCH_HEAD").exists())
+
+    def test_b_checks_out_pointer_not_later_main_tip_when_both_missing(self) -> None:
+        origin, source, base_commit = self._make_origin_and_source("origin-b", "source-b")
+        (origin / "bin" / "marker.txt").write_text("pointer-v2\n", encoding="utf-8")
+        pointer_commit = _commit_all(origin, "pointer-v2")
+        (origin / "bin" / "marker.txt").write_text("later-main-tip-v3\n", encoding="utf-8")
+        later_tip = _commit_all(origin, "later-main-tip-v3")
+        self.assertNotEqual(pointer_commit, later_tip)
+
+        _write_pointer(self.deploy_root, pointer_commit)
+        before = self._repo_snapshot(source)
+        self.assertFalse(before["fetch_head_exists"])
+
+        info = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(info.commit, pointer_commit)
+        self.assertNotEqual(info.commit, later_tip)
+        self.assertEqual(engine_pin.tree_commit(info.checkout), pointer_commit)
+        self.assertEqual((info.checkout / "bin" / "marker.txt").read_text(encoding="utf-8"), "pointer-v2\n")
+        self.assertEqual(self._repo_snapshot(source), before)
+
+        # Explicit commit from a run record also checks out that exact commit, not the newer tip of main.
+        (origin / "bin" / "marker.txt").write_text("pinned-v4\n", encoding="utf-8")
+        pinned_commit = _commit_all(origin, "pinned-v4")
+        (origin / "bin" / "marker.txt").write_text("newest-tip-v5\n", encoding="utf-8")
+        newest_tip = _commit_all(origin, "newest-tip-v5")
+        _write_pointer(self.deploy_root, base_commit)
+
+        pinned_info = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ, commit=pinned_commit)
+        self.assertEqual(pinned_info.commit, pinned_commit)
+        self.assertNotEqual(pinned_info.commit, newest_tip)
+        self.assertEqual(engine_pin.tree_commit(pinned_info.checkout), pinned_commit)
+        self.assertEqual((pinned_info.checkout / "bin" / "marker.txt").read_text(encoding="utf-8"), "pinned-v4\n")
+        self.assertEqual(self._repo_snapshot(source), before)
+
+    def test_c_refuses_missing_on_main_missing_origin_and_unreadable_origin_without_address(self) -> None:
+        # 1. Commit exists only on a non-main branch at origin.
+        origin_side, source_side, _ = self._make_origin_and_source("planted-origin-side-c1", "source-c1")
+        _git(origin_side, "checkout", "-q", "-b", "side-branch")
+        (origin_side / "bin" / "marker.txt").write_text("side-only\n", encoding="utf-8")
+        side_commit = _commit_all(origin_side, "side-only")
+        _git(origin_side, "checkout", "-q", "main")
+
+        _write_pointer(self.deploy_root, side_commit)
+        before_side = self._repo_snapshot(source_side)
+        with self.assertRaises(EngineCheckoutRefused) as side_ctx:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(side_ctx.exception.reason, "engine_commit_not_found")
+        self.assertEqual(
+            side_ctx.exception.detail,
+            f"last-deployed commit {side_commit} not found in source repository",
+        )
+        self.assertNotIn(str(origin_side), side_ctx.exception.detail)
+        self.assertNotIn("planted-origin-side-c1", side_ctx.exception.detail)
+        self.assertEqual(self._repo_snapshot(source_side), before_side)
+
+        # 2. The origin remote is missing from the source repository.
+        _, source_no_remote, _ = self._make_origin_and_source("planted-origin-removed-c2", "source-c2")
+        _git(source_no_remote, "remote", "remove", "origin")
+        missing_sha = "a" * 40
+        _write_pointer(self.deploy_root, missing_sha)
+        before_no_remote = self._repo_snapshot(source_no_remote)
+        with self.assertRaises(EngineCheckoutRefused) as no_remote_ctx:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(no_remote_ctx.exception.reason, "engine_commit_not_found")
+        self.assertNotIn("fatal:", no_remote_ctx.exception.detail)
+        self.assertNotIn("planted-origin-removed-c2", no_remote_ctx.exception.detail)
+        self.assertEqual(self._repo_snapshot(source_no_remote), before_no_remote)
+
+        # 3. The origin directory cannot be read (permissions denied and deleted path).
+        origin_unreadable, source_unreadable, _ = self._make_origin_and_source(
+            "planted-origin-unreadable-c3", "source-c3"
+        )
+        self.addCleanup(lambda: origin_unreadable.exists() and origin_unreadable.chmod(0o700))
+        origin_unreadable.chmod(0o000)
+        _write_pointer(self.deploy_root, missing_sha)
+        before_unreadable = self._repo_snapshot(source_unreadable)
+        with self.assertRaises(EngineCheckoutRefused) as unreadable_ctx:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(unreadable_ctx.exception.reason, "engine_commit_not_found")
+        self.assertNotIn(str(origin_unreadable), unreadable_ctx.exception.detail)
+        self.assertNotIn("planted-origin-unreadable-c3", unreadable_ctx.exception.detail)
+        self.assertNotIn("fatal:", unreadable_ctx.exception.detail)
+        self.assertNotIn("Permission denied", unreadable_ctx.exception.detail)
+        self.assertEqual(self._repo_snapshot(source_unreadable), before_unreadable)
+
+        origin_unreadable.chmod(0o700)
+        shutil.rmtree(origin_unreadable)
+        with self.assertRaises(EngineCheckoutRefused) as gone_ctx:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(gone_ctx.exception.reason, "engine_commit_not_found")
+        self.assertNotIn(str(origin_unreadable), gone_ctx.exception.detail)
+        self.assertNotIn("planted-origin-unreadable-c3", gone_ctx.exception.detail)
+        self.assertNotIn("fatal:", gone_ctx.exception.detail)
+        self.assertEqual(self._repo_snapshot(source_unreadable), before_unreadable)
+
+        # 4. If the initial cat-file object check raises, refuse as today and do not fetch.
+        seen_subcmds: list[str] = []
+        from workro import engine_checkout as ec_mod
+
+        real_git_helper = ec_mod._git
+
+        def _fail_cat_file(root, *args, timeout=120):
+            if args:
+                seen_subcmds.append(args[0])
+            if args and args[0] == "cat-file":
+                raise OSError("synthetic-cat-file-error")
+            return real_git_helper(root, *args, timeout=timeout)
+
+        with patch.object(ec_mod, "_git", side_effect=_fail_cat_file):
+            with self.assertRaises(EngineCheckoutRefused) as err_ctx:
+                prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(err_ctx.exception.reason, "engine_commit_not_found")
+        self.assertIn("OSError", err_ctx.exception.detail)
+        self.assertNotIn("synthetic-cat-file-error", err_ctx.exception.detail)
+        self.assertNotIn("fetch", seen_subcmds)
+
+    def test_d_no_fetch_when_commit_present_even_with_unreadable_origin(self) -> None:
+        origin, source, base_commit = self._make_origin_and_source("planted-origin-unreadable-d", "source-d")
+        self.addCleanup(lambda: origin.exists() and origin.chmod(0o700))
+        origin.chmod(0o000)
+
+        _write_pointer(self.deploy_root, base_commit)
+        log_file = self._install_git_wrapper()
+
+        info = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertEqual(info.commit, base_commit)
+        self.assertFalse(info.reused)
+        self.assertEqual(engine_pin.tree_commit(info.checkout), base_commit)
+        self.assertEqual((info.checkout / "bin" / "marker.txt").read_text(encoding="utf-8"), "origin-v1\n")
+
+        calls_create = self._read_git_calls(log_file)
+        subcmds_create = [call["subcmd"] for call in calls_create]
+        self.assertIn("cat-file", subcmds_create)
+        self.assertIn("clone", subcmds_create)
+        self.assertIn("checkout", subcmds_create)
+        self.assertNotIn("fetch", subcmds_create)
+
+        # Reusing an existing checkout must also make no fetch.
+        log_file.write_text("", encoding="utf-8")
+        reused = prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertTrue(reused.reused)
+        self.assertEqual(reused.checkout, info.checkout)
+        self.assertNotIn("fetch", [call["subcmd"] for call in self._read_git_calls(log_file)])
+
+        # Checking launch config must make no fetch even when the pointer names an absent commit.
+        log_file.write_text("", encoding="utf-8")
+        _write_pointer(self.deploy_root, "b" * 40)
+        check_launch_config(config_dir=self.cfg_dir, environ=self.environ)
+        self.assertNotIn("fetch", [call["subcmd"] for call in self._read_git_calls(log_file)])
+
+    def test_e_fetch_timeout_refuses_without_address_or_git_output(self) -> None:
+        origin, source, _ = self._make_origin_and_source("planted-origin-timeout-e", "source-e")
+        (origin / "bin" / "marker.txt").write_text("timeout-v2\n", encoding="utf-8")
+        target_commit = _commit_all(origin, "timeout-v2")
+        _write_pointer(self.deploy_root, target_commit)
+
+        before = self._repo_snapshot(source)
+        self.assertFalse(before["fetch_head_exists"])
+
+        old_prompt = os.environ.get("GIT_TERMINAL_PROMPT")
+
+        def _restore_prompt() -> None:
+            if old_prompt is None:
+                os.environ.pop("GIT_TERMINAL_PROMPT", None)
+            else:
+                os.environ["GIT_TERMINAL_PROMPT"] = old_prompt
+
+        self.addCleanup(_restore_prompt)
+        os.environ["GIT_TERMINAL_PROMPT"] = "1"
+
+        output_canary = f"synthetic-git-fetch-stderr-canary {origin}"
+        log_file = self._install_git_wrapper(block_fetch_seconds=180.0, block_canary=output_canary)
+
+        started = time.monotonic()
+        with self.assertRaises(EngineCheckoutRefused) as ctx:
+            prepare_engine_checkout(config_dir=self.cfg_dir, environ=self.environ)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(ctx.exception.reason, "engine_commit_not_found")
+        self.assertNotIn(str(origin), ctx.exception.detail)
+        self.assertNotIn("planted-origin-timeout-e", ctx.exception.detail)
+        self.assertNotIn("synthetic-git-fetch-stderr-canary", ctx.exception.detail)
+        self.assertIn("TimeoutExpired", ctx.exception.detail)
+        self.assertGreaterEqual(elapsed, 55.0)
+        self.assertLess(elapsed, 120.0)
+
+        fetch_calls = [call for call in self._read_git_calls(log_file) if call["subcmd"] == "fetch"]
+        self.assertEqual(len(fetch_calls), 1, fetch_calls)
+        self.assertEqual(fetch_calls[0]["sub_argv"], self._EXPECTED_FETCH_ARGS)
+        self.assertEqual(fetch_calls[0]["terminal_prompt"], "0")
+        self.assertEqual(self._repo_snapshot(source), before)
 
 
 if __name__ == "__main__":

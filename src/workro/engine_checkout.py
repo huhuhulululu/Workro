@@ -285,7 +285,9 @@ def build_launch_env(
 
 
 def _git_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def _git(root: Path | None, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -489,7 +491,34 @@ def _create_detached_checkout(
     except (OSError, subprocess.SubprocessError) as exc:
         _refuse("engine_commit_not_found", f"git cat-file failed ({type(exc).__name__})")
     if has_commit.returncode != 0:
-        _refuse("engine_commit_not_found", f"{expected_label} commit {pointer} not found in source repository")
+        try:
+            fetched = _git(
+                source_repo,
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--no-auto-gc",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--no-write-commit-graph",
+                "--refmap=",
+                "--",
+                "origin",
+                "refs/heads/main:",
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            _refuse("engine_commit_not_found", f"git fetch failed ({type(exc).__name__})")
+        if fetched.returncode != 0:
+            _refuse("engine_commit_not_found", "git fetch from origin failed")
+        try:
+            has_commit = _git(source_repo, "cat-file", "-e", f"{pointer}^{{commit}}", timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _refuse("engine_commit_not_found", f"git cat-file failed ({type(exc).__name__})")
+        if has_commit.returncode != 0:
+            _refuse("engine_commit_not_found", f"{expected_label} commit {pointer} not found in source repository")
 
     stage = Path(tempfile.mkdtemp(prefix=f".stage-{pointer[:12]}-", dir=checkout_base))
     try:
