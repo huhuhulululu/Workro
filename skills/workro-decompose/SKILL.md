@@ -5,6 +5,11 @@ description: Split an engineering goal into a single plan JSON and emit validate
 
 # Decompose a task
 
+Cut the goal into the smallest tasks that can each be reviewed and merged alone.
+Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order.
+Keep one task when a cut would make two tasks edit the same file.
+A goal that says it is one task stays one task.
+
 Give each task one reviewable deliverable. Write its scope, acceptance criteria,
 and exclusions in `task_prompt`. In `task_prompt`, a name wrapped in backticks
 means a symbol that the task changes in every file that uses it, and the scope
@@ -15,9 +20,12 @@ Use exact repository-relative paths for
 narrow subtree globs only when needed. Compare ownership case-insensitively by
 whole path segments up to the first glob segment. `src/a` conflicts with
 `src/a/test.py`, and `src/*.py` conflicts with `src/a.py`. An empty literal
-prefix conflicts with every path. Unlisted companion tests emit a non-blocking
-advisory warning on stderr during plan and scope checks, while a companion test
-shared by two unordered tasks still fails hard as a `file_overlap`.
+prefix conflicts with every path.
+
+Unlisted companion tests emit a non-blocking advisory warning on stderr during plan and scope checks.
+Only the files a task lists in allowed_files, and its generated artifacts, count for the overlap of two tasks.
+A test that a task merely reaches through an import never counts, also when another task lists that test.
+Two unordered tasks that list the same file are refused as file_overlap.
 
 ## Graphlib dependency scheduling
 
@@ -46,14 +54,15 @@ producer's accepted commit as base.
 Author one plan JSON with a `tasks` list. Each task declares `id`, `title`,
 `task_prompt`, `allowed_files`, `verify`, `risk`, `depends_on`, optional
 `data_level`, and any needed evidence/routing fields (`reads`, `imports`,
-`owned_interfaces`, `shared_resources`, `placement_constraint`, `est_lines`):
+`owned_interfaces`, `shared_resources`, `placement_constraint`, `est_lines`).
+Each title is one short Chinese line that says what changes, with identifiers in their original form.
 
 ```json
 {
   "tasks": [
     {
       "id": "config-lint",
-      "title": "Add a standalone config linter",
+      "title": "新增独立的 config_lint 检查",
       "task_prompt": "Implement src/config_lint.py and unit tests in tests/test_config_lint.py.",
       "allowed_files": ["src/config_lint.py", "tests/test_config_lint.py"],
       "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
@@ -64,7 +73,7 @@ Author one plan JSON with a `tasks` list. Each task declares `id`, `title`,
     },
     {
       "id": "config-lint-doc",
-      "title": "Document the config linter",
+      "title": "说明 config_lint.check 的用法",
       "task_prompt": "Document config_lint.check usage in docs/config_lint.md.",
       "allowed_files": ["docs/config_lint.md"],
       "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
@@ -106,7 +115,7 @@ Each emitted `<id>.json` matches the format accepted by
 ```json
 {
   "id": "config-lint",
-  "title": "Add a standalone config linter",
+  "title": "新增独立的 config_lint 检查",
   "task_file": "config-lint.md",
   "allowed_files": ["src/config_lint.py", "tests/test_config_lint.py"],
   "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
