@@ -159,8 +159,7 @@ class _WaitDeps:
         return self.resume_command(journal)
 
 
-@mock.patch.object(entry, "_drive", pause_after_drive)
-class EntryWaitTests(unittest.TestCase):
+class EntryWaitCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="workro-wait-")
         self.addCleanup(tmp.cleanup)
@@ -319,6 +318,9 @@ class EntryWaitTests(unittest.TestCase):
     def _resume(self, run, deps):
         return self._run_with_stderr(lambda: entry.resume(run, state_root=self.state, deps=deps))
 
+
+@mock.patch.object(entry, "_drive", pause_after_drive)
+class EntryWaitTests(EntryWaitCase):
     def test_a_wait_on_earlier_drive_then_continue_with_new_main(self) -> None:
         run1_dir = self._make_peer_run(
             "run-0001",
