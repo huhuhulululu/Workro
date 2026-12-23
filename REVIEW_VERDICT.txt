@@ -1,0 +1,28 @@
+VERDICT: REJECT
+NONCE: 2f2cfdf2721199491f477fff
+SHA: 8b5f685a319b675361f6e853de914954c64bee0b
+Task text versus original goal: no difference found.
+
+BLOCK 1 - bin/workro-run:94-150 (new helpers): the change breaks the repository's hard size limit for the driver.
+Invariant: "Keep the change small: no refactoring, no change of behaviour outside this order."
+tests/test_workro_run.py:971 test_driver_within_380_line_hard_budget allows at most 380 lines. The file had 371 lines at BASE and has 431 now. The test passes at BASE and fails here: "431 not less than or equal to 380". It does not state the old waiting behaviour, so the order's exception for such tests does not cover it, and tests/test_workro_run.py is outside this order, so the limit cannot be raised there.
+Reproduce: PYTHONPATH=src python3 -B -m unittest tests.test_workro_run.WorkroRunDriverTests.test_driver_within_380_line_hard_budget
+Fix: fit the change in the 9 free lines, for example with fewer and denser checks, or have the order widened. _workro_subcommand (12 lines) is the first candidate.
+
+BLOCK 2 - bin/workro-run:171-173 (pause now 5 s): five present tests outside the allowed files fail, and the commit message names none of them.
+Invariant: "When another present test fails because it states the old behaviour named here, say which in the commit message."
+All five pass at BASE and fail here, in two separate runs:
+- tests.test_workro_run_guardrails.BatchGuardrailTests.test_implement_waits_while_the_local_machine_is_busy (expects 4 tries in 1 s, gets 1)
+- tests.test_workro_run_guardrails.BatchGuardrailTests.test_batch_writer_submits_while_peer_waits_on_dispatch_capacity
+- tests.test_s9_slot_hold.SlotHoldTests.test_r2_batch_reroutes_after_ledger_lane_cap_refusal
+- tests.test_s9_host_occupancy.SharedSeatRouteTest.test_last_resort_blind_seat_waits_for_capacity
+- tests.test_s9_host_occupancy.SharedSeatRouteTest.test_last_resort_security_seat_waits_for_capacity
+They use short time limits that a 5 s pause exhausts. The pause itself is what the order asks for; the missing part is the statement in the commit message, which only says that the present tests were updated.
+
+NOTE 1 - bin/workro-run:134 and :147: doc.get("reason") is looked up in a frozenset without a string check. A route answer with a list or object as reason now raises TypeError in run_json; at BASE the same answer ended with the normal failure text and next command. Reproduced with reason ["x"]. No present command is known to print this; is_local_backpressure already has the isinstance check.
+NOTE 2 - bin/workro-run:171: reservation_lock_timeout from a route command or a driver refusal pauses 5 s, not 10 s. The order can be read either way; its reason for 10 s (one receipt per try) does not apply to these answers.
+NOTE 3 - src/workro/dispatch.py:690 _refuse_dispatch prints the same form as slot_hold._refusal, so a refusal by the dispatch command itself is also waited for. The order's fallback rule (no dispatch id, nothing said of a submit, exit code not zero) holds, so this is allowed.
+NOTE 4 - The change is 563 added lines against an ordered size of about 290.
+
+Checked without a finding: the before-submit proof, the wait_lock release, the capacity and review time bounds, the lane staying usable, the same route kept for the five reasons, no second submit.
+Tests run: the four Verify commands pass (9, 7, 45 and 39 tests). Of 38 further related test modules, the failures caused by this change are the six above. Two more tests fail the same way at BASE in this environment and are not counted: test_f5_release_keyboard_interrupt_kills_provider_group_and_reconcile_guards_live_helper and test_post_submit_register_failure_keeps_accepted_and_never_redispatches. The full suite was not run.
