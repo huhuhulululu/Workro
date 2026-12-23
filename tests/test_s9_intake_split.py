@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -600,6 +601,21 @@ class ParseOrderTests(unittest.TestCase):
         # Only a line that begins with a prefix is an order line, and only a line feed ends a line.
         kept = self._parse(*self.LINES, " Verify: x", "body\r", "a\u2028Verify:", "a\x0cTier: x", "tier: x")
         self.assertEqual(kept["tasks"][0]["verify"], ["make a", "make b"])
+
+    def test_size_digit_boundary_is_independent_of_python_settings(self):
+        set_limit = getattr(sys, "set_int_max_str_digits", None)
+        limits = (None,)
+        if set_limit is not None:
+            self.addCleanup(set_limit, sys.get_int_max_str_digits())
+            limits = (0, sys.int_info.str_digits_check_threshold)
+        for limit in limits:
+            with self.subTest(python_digit_limit=limit):
+                if set_limit is not None:
+                    set_limit(limit)
+                digits = "9" * 4300
+                task, = self._parse(*self.LINES, f"Size: about {digits} lines")["tasks"]
+                self.assertEqual(task["est_lines"], 10**4300 - 1)
+                self.assertIsNone(self._parse(*self.LINES, f"Size: about {digits}0 lines"))
 
     def test_other_forms_go_to_the_model(self):
         one, tier, files, verify = self.LINES[:4]

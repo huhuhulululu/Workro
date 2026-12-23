@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
@@ -46,6 +47,8 @@ _ORDER_PREFIXES = ("This is one task.", "Tier:", "Repo:", "Allowed files:", "Ver
 _ORDER_TIERS = ("normal", "high")
 _ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
 _ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
+# Keep the default Python JSON integer limit even on builds without one.
+_ORDER_SIZE_MAX_DIGITS = 4300
 
 ReplySource = Callable[[str, Mapping[str, Any], Mapping[str, Any]], str]
 RouteFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -337,10 +340,11 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, A
             if not fields["title"]:
                 return None
         elif match := _ORDER_SIZE_RE.fullmatch(line):
-            try:
-                fields["est_lines"] = int(match.group(1))
-            except ValueError:  # Python caps the digits of a decimal conversion.
+            digits = match.group(1)
+            if len(digits) > _ORDER_SIZE_MAX_DIGITS:
                 return None
+            # Exact conversion up to our limit, independent of the interpreter's int(str) limit.
+            fields["est_lines"] = int(Decimal(digits))
         if not fields or fields.keys() & found.keys():
             return None
         found.update(fields)
