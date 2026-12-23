@@ -1,0 +1,17 @@
+VERDICT: REJECT
+NONCE: 5bb480efc979aac42545c32a
+SHA: c65769866d8f1340886e6d2b283fe53b8cd2685d
+
+BLOCK 1 - src/workro/doctor.py:152-161 (_rating_efforts): risk-mapped efforts are skipped entirely.
+Invariant (goal, part one, item 2): "Only an effort counts that the rating itself names, or that the router would choose from this rating for a task."
+The function returns () for every effort that is not a string, and its docstring says so. An object effort {small, normal, high} is a valid rating form, and route._resolve_rating_effort picks its value by task risk. The second half of the sentence is therefore not implemented, and the commit message does not say so.
+Reproducer (run): implement rating, model composer-2.5 (table has only a "high" row), source "owner line", effort {"small":"xhigh","normal":"xhigh","high":"xhigh"}; node of normal risk, est_lines 300, 2 files, one live cursor-local lane. route() answers no_legal_candidate with cursor-local/composer-2.5 below_min_tier; _check_rating_efforts_in_model_table returns []. The same happens with {"small":"medium","normal":"xhigh","high":"high"}. With the plain string "xhigh" doctor does warn. The slip stays silent in the form that the shipped template uses.
+No test covers an object effort.
+
+Tension in the goal, for whoever does the rework: expanding all three risks naively makes the shipped config/routing.json give findings (for example implement composer-2.5 small=medium and high=xhigh, gpt-6.2-sol high=xhigh, grok-4.7 small=medium), while item 3 asks for none from the template, and the template is not an allowed file. This does not justify skipping every map: no template rating lacks a row for its "normal" effort, so both reproducers above can warn while the template stays clean. How to treat maps that lack only the small or high row needs a decision by the owner of the goal.
+
+NOTE - tests/test_doctor.py: no new test runs doctor on the shipped template for the two new checks. A manual run gave no new finding.
+NOTE - size is 242 added lines against about 160 in the goal.
+
+Checked: the task text matches part one of the goal; no departure found there. The lane key check works as asked: warn, names the key, ok unchanged. The effort check reuses the router's table lookup. Only the two allowed files changed.
+Ran: PYTHONPATH=src python3 -B -m unittest tests.test_doctor: 30 tests, OK. Full suite not run.
