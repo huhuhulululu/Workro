@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: c82ef9fb49c62161c1b83881
+SHA: fe47f08a6542becf4ede07e96b0393a14421e2ca
+No blocking findings (security-focused review of a3a6e652..fe47f08a).
+- Scope: is_unconfirmed_writer_receipt now treats a failed or writer_unconfirmed receipt as stopped when a confirmed worker_release matches sample_ref, attempt and fence, and the submit is local.
+- Remote proof is not weakened: a base/head comparison over 15360 synthetic ledger combinations changed results only for submits with no lane field, a matching confirmed release and status=failed. Submits with a lane, known remote and VM placements, mismatched or failed releases and needs_human receipts are unchanged. Current remote submit writers go through remote_dispatch._event, which records the lane.
+- Low, non-blocking: a lane-less submit with an unlisted remote placement is treated as local. No current submit writer was found that produces one; a hand-written or legacy ledger row could.
+- Low, non-blocking: the release may precede the receipt in the ledger; event order is not checked. This matches the existing remote rule.
+- Tests: all 198 test files ran on head, in parallel parts rather than one full-suite run. tests/test_s9_confirmed_stop.py passes. 30 tests fail on head; the same 30 fail on base in this environment, so none are attributed to this change.
+- Not covered: no live worker stop was exercised; evidence is synthetic ledgers and the repository tests.
