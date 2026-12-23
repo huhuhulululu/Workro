@@ -1,0 +1,13 @@
+VERDICT: APPROVE
+NONCE: 7c6dcb4bafe5b21ad43e023a
+SHA: 5d1faf089144ad0e336a7105311a52d7a3b96b8a
+No blocking findings. The task text and the original goal agree in requirements, numbers, limits and order. Only allowed files are changed.
+
+Checked: missing observations write no row and start, release or stop nothing; the 120 s window runs from the first failure on the injected clock, is capped by the collection deadline and is reset by a good answer; expiry gives the last failure's reason and today's single row; the configuration gate, another dispatch and an explicit "no such dispatch" end the loop after one call.
+
+NOTE 1 - src/workro/remote_dispatch.py, pause after a missing poll: the pause is cut to the rest of the 120 s window. With a valid poll_interval_s above 120 (the cap is 3600, the default 15), one failure ends the collection at 120 s without a second call. Reproduced with intervals 121 and 180: exit 1, then succeeded gives collect_orca_poll_exit_1 after one call. This follows the literal 120 s bound, and the default is not affected.
+NOTE 2 - same loop, "if not missing: break": a good answer that returns at or after the end of the window is discarded and the last failure is reported. The call timeout is cut to the window, so this is a narrow race.
+NOTE 3 - _NO_DISPATCH_TEXT_RE / _NO_DISPATCH_CODES: other wordings, such as "No dispatch found for <id>", "Error: Dispatch not found: <id>" or a bare not_found code, count as missing. They end with the same result up to 120 s later. The repository has no recorded Orca answer that settles the real wording.
+NOTE 4 - tests/test_remote_dispatch.py, test_collect_poll_states_failed_waiting_unknown_and_deadline: passes, but its "unknown" case now really waits (120.6 s measured), as it does not replace the clock. The file is outside the allowed list and the commit message says so. A follow-up should inject the clock.
+
+Tests: the three named suites pass (10, 18 and 19 tests). The orca and collect tests of test_remote_dispatch, 23 further suites that use worker-show, and the orca-related tests of test_cli and test_workro_run were run too. One failure: test_s9_g1_push test_resume_with_read_only_publish_lock_stops_until_writable, which fails the same way on the base commit here. The full suite was not run.
