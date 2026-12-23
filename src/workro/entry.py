@@ -248,7 +248,7 @@ def _refused(phase, reason):
     return dict(phase=phase, status="refused", reason=reason, next_command="", updates={})
 
 
-def _run(run_dir, journal, deps):
+def _run(run_dir, journal, deps, publish_start=None):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
     if journal["phase"] == "ship" and journal["status"] == "done":
@@ -266,9 +266,14 @@ def _run(run_dir, journal, deps):
     while True:
         name = journal["phase"]
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
-        work_journal = deepcopy(journal)
         try:
-            result = entry_wait.before_phase(run_dir, work_journal, deps=deps)
+            try:
+                result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
+            finally:
+                if publish_start is not None:
+                    publish_start()
+                    publish_start = None
+            work_journal = deepcopy(journal)
             if result is None:
                 if not callable(phase):
                     result = dict(phase=name, status="waiting", reason="phase_not_installed",
@@ -339,14 +344,17 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal = run_dir / "goal.md"
         goal.write_text(requirement, encoding="utf-8")
         goal.chmod(0o600)
-        clock = getattr(deps, "clock", None)
-        started_at = float(clock()) if callable(clock) else time.time()
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
-                       started_at=started_at, phase="handoff", status="running", reason="", next_command="",
+                       phase="handoff", status="running", reason="", next_command="",
                        state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
                        deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False)
-        _write_json(run_dir / "journal.json", journal)
-        return _run(run_dir, journal, deps)
+        def publish_start():
+            # Assign the order after the engine is discoverable. Peers that see
+            # the directory before this write wait for the journal to appear.
+            journal["started_at"] = getattr(deps, "clock", time.time)()
+            _write_json(run_dir / "journal.json", journal)
+
+        return _run(run_dir, journal, deps, publish_start)
 
 
 def resume(run, *, state_root, deps) -> dict:
@@ -357,4 +365,7 @@ def resume(run, *, state_root, deps) -> dict:
     if getattr(lock, "refusal", None) is not None:
         return lock.refusal
     with lock:
-        return _run(run_dir, json.loads((run_dir / "journal.json").read_text()), deps)
+        journal = json.loads((run_dir / "journal.json").read_text())
+        if hasattr(deps, "_bind"):
+            deps._bind(journal)
+        return _run(run_dir, journal, deps)

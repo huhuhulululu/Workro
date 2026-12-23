@@ -2049,6 +2049,7 @@ def _with_env(updates):
 
 class _GoDeps:
     wait_deadline = entry_wait.DEFAULT_WAIT_DEADLINE_S
+    wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
 
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)

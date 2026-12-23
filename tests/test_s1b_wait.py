@@ -146,7 +146,7 @@ class _WaitDeps:
 
     def pull(self, repo: str, pr: int):
         self.gh_calls.append(("pull", repo, pr))
-        raise AssertionError("wait must not call GitHub")
+        return {"state": "open", "merged": False}
 
     def resume_command(self, journal=None) -> str:
         run_id = journal["run"] if isinstance(journal, dict) and journal.get("run") else ""
@@ -214,7 +214,6 @@ class EntryWaitTests(unittest.TestCase):
         deferred: list[str] | None = None,
         children: list[dict] | None = None,
         merges: dict | None = None,
-        closed=None,
         ledger_events: list[dict] | None = None,
         register: bool = True,
         extra_engine_dirs: Sequence[str] = (),
@@ -275,8 +274,6 @@ class EntryWaitTests(unittest.TestCase):
         )
         if started_at is not None:
             journal["started_at"] = started_at
-        if closed is not None:
-            journal["closed"] = closed
         (run_dir / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
 
         if ledger_events:
@@ -308,6 +305,17 @@ class EntryWaitTests(unittest.TestCase):
 
     def _registry_doc(self) -> dict:
         return json.loads((self.cfg / host_reservations.REGISTRY_FILENAME).read_text(encoding="utf-8"))
+
+    def _wait_deps(self, **overrides):
+        options = dict(clock=_FakeClock(1_700_000_010), base_sha_fn=lambda: self.current_base,
+                       specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}], deadline=0.0)
+        return _WaitDeps(self.state, self.cfg, self.repo, **{**options, **overrides})
+
+    def _start(self, deps):
+        return self._run_with_stderr(lambda: entry.start(GOAL, REPO, risk="normal", state_root=self.state, deps=deps))
+
+    def _resume(self, run, deps):
+        return self._run_with_stderr(lambda: entry.resume(run, state_root=self.state, deps=deps))
 
     def test_a_wait_on_earlier_drive_then_continue_with_new_main(self) -> None:
         run1_dir = self._make_peer_run(
@@ -600,7 +608,7 @@ class EntryWaitTests(unittest.TestCase):
             self.assertFalse((run1_dir / "run.lock").exists())
             if poll_no == 1:
                 j = json.loads((run1_dir / "journal.json").read_text(encoding="utf-8"))
-                j["children"][0]["state"] = "closed"
+                j.update(phase="ship", status="refused", reason="pr_not_open")
                 (run1_dir / "journal.json").write_text(json.dumps(j), encoding="utf-8")
 
         deps = _WaitDeps(
@@ -620,7 +628,7 @@ class EntryWaitTests(unittest.TestCase):
         self.assertIn("status=waiting", stderr)
         self.assertIn("go --resume dead-pr-1", stderr)
 
-        # Also check ledger-only pr_opened blocks until recorded closed in journal["closed"].
+        # A PR mentioned only in a merge attempt remains open until settled.
         run1b_dir = self._make_peer_run(
             "dead-ledger-pr",
             started_at=1_700_000_001.0,
@@ -630,7 +638,7 @@ class EntryWaitTests(unittest.TestCase):
             ledger_events=[
                 {"type": "submit", "node": "dead-ledger-pr-1-impl", "node_type": "implement", "status": "submitted", "attempt": 1, "fence": 1, "sample_ref": "ctx_1"},
                 {"type": "receipt", "node": "dead-ledger-pr-1-impl", "node_type": "implement", "status": "completed", "state": "completed", "exit_code": 0, "attempt": 1, "fence": 1, "sample_ref": "ctx_1"},
-                {"type": "pr_opened", "node": "dead-ledger-pr-1-impl", "status": "opened", "pr_number": 23},
+                {"type": "merge", "node": "dead-ledger-pr-1-impl", "status": "stopped", "reason": "conflict", "pr_number": 23},
             ],
         )
         clock_b = _FakeClock(1_700_000_020.0)
@@ -638,7 +646,7 @@ class EntryWaitTests(unittest.TestCase):
         def close_ledger_pr(poll_no: int, _secs: float) -> None:
             if poll_no == 1:
                 j = json.loads((run1b_dir / "journal.json").read_text(encoding="utf-8"))
-                j["closed"] = [23]
+                j["merges"] = {"23": self.current_base}
                 (run1b_dir / "journal.json").write_text(json.dumps(j), encoding="utf-8")
 
         deps_b = _WaitDeps(
@@ -691,6 +699,8 @@ class EntryWaitTests(unittest.TestCase):
             plan_specs=[{"id": "beta", "allowed_files": ["src/pkg/beta.py"]}],
             ledger_events=[
                 {"type": "submit", "node": "dead-inflight-1-impl", "node_type": "implement", "status": "submitted", "attempt": 1, "fence": 1, "sample_ref": "ctx_f1"},
+                {"type": "unknown_submitted", "node": "dead-inflight-1-impl", "reason": "worker_start_timeout", "attempt": 1, "fence": 1, "sample_ref": "ctx_f1"},
+                {"type": "worker_release", "node": "dead-inflight-1-impl", "status": "operator_override", "attempt": 1, "fence": 1, "sample_ref": "ctx_f1"},
             ],
         )
         clock2 = _FakeClock(1_700_000_020.0)
@@ -863,6 +873,23 @@ class EntryWaitTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "drive" for c in deps.calls))
         self.assertEqual(sum(c[0] == "split" for c in deps.calls), 1)
 
+        # Neither a failed scope check nor an unavailable base clears the pending check.
+        run2_dir, = [p for p in (self.state / "entry").iterdir() if p != run1_dir]
+        plan_spec = run2_dir / "plan" / "alpha.json"
+        widened = json.loads(plan_spec.read_text())
+        widened["allowed_files"].append("src/pkg/beta.py")
+        entry._write_json(plan_spec, widened)
+        with mock.patch.object(deps, "base_sha", side_effect=entry.PhaseRefused("base_sha_unavailable")):
+            self.assertEqual(self._resume(run2_dir.name, deps)[0]["reason"], "base_sha_unavailable")
+        # The plan copy allows the new reference. The effective wave copy still refuses.
+        self.assertEqual(self._resume(run2_dir.name, deps)[0]["reason"], "scope")
+        self.assertFalse(deps.drive_journals)
+        wave_spec = run2_dir / "alpha.spec.json"
+        widened["task_file"] = "plan/alpha.md"
+        entry._write_json(wave_spec, widened)
+        self.assertEqual(self._resume(run2_dir.name, deps)[0]["reason"], "awaiting_ship")
+        self.assertEqual(deps.drive_journals[0]["base_sha"], self.current_base)
+
         # Plan check refusal after wait clears (corrupt spec overlap in plan_dir).
         run1b_dir = self._make_peer_run(
             "run-g2",
@@ -949,6 +976,7 @@ class EntryWaitTests(unittest.TestCase):
         j_before = json.loads((run2_dir / "journal.json").read_text(encoding="utf-8"))
         self.assertEqual(j_before["started_at"], start_ts)
         self.assertEqual(j_before["phase"], "drive")
+        self.assertEqual((j_before["status"], j_before["reason"]), ("waiting", "awaiting_files"))
 
         # Another run starts AFTER run 2's original start_ts but BEFORE run 2 resumes; run 2 must NOT wait for it.
         run3_dir = self._make_peer_run(
@@ -1120,6 +1148,180 @@ class EntryWaitTests(unittest.TestCase):
             peers = godeps.peer_state_dirs()
         self.assertIn(os.path.realpath(extra_eng), peers)
         self.assertEqual(self._registry_doc()["entries"], {})
+
+    def test_remote_pr_states_and_minute_refresh(self):
+        deps = self._wait_deps(deadline=125, poll_interval=5)
+        self._make_peer_run("peer", phase="ship", plan_specs=deps._specs, children=[{"pr": 17}])
+        # Resume the same waiting run between cases. A disjoint peer must never be queried.
+        self._make_peer_run("disjoint", phase="ship", plan_specs=[{"id": "beta", "allowed_files": ["beta.py"]}],
+                            children=[{"pr": 29}])
+        calls = []
+        def pull(repo, pr):
+            self.assertEqual((repo, pr), (REPO, 17))
+            calls.append(deps.clock())
+            if len(calls) == 1:
+                return {"state": "open"}
+            raise OSError("fixture unavailable")
+
+        deps.pull = pull
+        res, msg = self._start(deps)
+        self.assertEqual(res["reason"], "awaiting_files")
+        self.assertEqual([t - calls[0] for t in calls], [0, 60, 120])
+        self.assertIn("could not read pull request #17", msg)
+        self.assertEqual(msg.count("entry_wait:"), 1)
+        self.assertFalse(deps.drive_journals)
+        waiting = next(p for p in (self.state / "entry").iterdir() if p.name not in ("peer", "disjoint"))
+        for state in ({"state": "closed", "merged": True}, {"state": "closed", "merged": False}):
+            with self.subTest(state=state):
+                deps = self._wait_deps()
+                deps.pull = mock.Mock(return_value=state)
+                res, msg = self._resume(waiting.name, deps)
+                deps.pull.assert_called_once_with(REPO, 17)
+                self.assertEqual((res["reason"], msg, deps._clock.sleeps), ("awaiting_ship", "", []))
+                # Return this synthetic caller to drive for the next case.
+                jpath = waiting / "journal.json"
+                doc = json.loads(jpath.read_text())
+                doc.update(phase="drive", status="running", reason="", children=[])
+                entry._write_json(jpath, doc)
+
+    def test_dead_blocker_with_unreadable_ledger_and_stable_diagnostic(self):
+        with contextlib.ExitStack() as stack:
+            def acquire(poll, seconds):
+                if poll == 1:
+                    stack.enter_context(self._hold_run_lock(peer))
+            deps = self._wait_deps(deadline=9, poll_interval=3, on_sleep=acquire)
+            peer = self._make_peer_run("peer", phase="ship", plan_specs=deps._specs, children=[{"pr": 17}])
+            ledger = peer / "engine" / "ledger.jsonl"
+            ledger.write_text("{")
+            res, msg = self._start(deps)
+        self.assertEqual(res["reason"], "awaiting_files")
+        self.assertEqual(msg.count("entry_wait:"), 1)
+        for snippet in ("dead run peer", "phase=ship", "status=running", "#17", str(ledger), "go --resume peer"):
+            self.assertIn(snippet, msg)
+
+    def test_standalone_engine_and_partial_plan(self):
+        engine = self.tmp / "standalone" / "engine"
+        engine.mkdir(parents=True)
+        entry._write_json(engine.parent / "journal.json", {"jobs": []})
+        host_reservations.register_state_dir(engine, config_dir=self.cfg)
+        deps = self._wait_deps()
+        self._make_peer_run("partial", plan_specs=[{"id": "other", "allowed_files": ["other.py"]}], wave_spec_ids=[])
+        res, msg = self._start(deps)
+        self.assertEqual(res["reason"], "awaiting_files")
+        self.assertIn("partial", msg)
+        self.assertNotIn("standalone", msg)
+        self.assertFalse(deps.gh_calls)
+
+    def test_dead_prior_wave_and_peer_exit_during_observation(self):
+        deps = self._wait_deps()
+        basis = dict(node="first-1-impl", node_type="implement", attempt=1, fence=1, sample_ref="attempt-one")
+        settled = [dict(basis, type="submit", status="submitted"),
+                   dict(basis, type="receipt", status="completed", state="completed", exit_code=0)]
+        peer = self._make_peer_run("first", plan_specs=deps._specs, ledger_events=settled)
+        inspect = entry_wait._inspect_peer_ledgers
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self._hold_run_lock(peer))
+            def publish_then_exit(doc, dirs):
+                snapshot = inspect(doc, dirs)
+                with (peer / "engine/ledger.jsonl").open("a") as ledger:
+                    print(json.dumps(dict(basis, type="pr_opened", pr_number=31)), file=ledger)
+                entry._write_json(peer / "journal.json", dict(doc, phase="ship", children=[{"pr": 31}]))
+                stack.close()
+                return snapshot
+            with mock.patch.object(entry_wait, "_inspect_peer_ledgers", side_effect=publish_then_exit):
+                result, _ = self._start(deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        caller = next(p.name for p in (self.state / "entry").iterdir() if p != peer)
+        res, msg = self._resume(caller, deps)
+        self.assertEqual(res["reason"], "awaiting_files")
+        self.assertIn("#31", msg)
+        jpath = peer / "journal.json"
+        doc = json.loads(jpath.read_text())
+        new_engine = peer / "engine-w2"
+        new_engine.mkdir()
+        host_reservations.register_state_dir(new_engine, config_dir=self.cfg)
+        entry._write_json(jpath, dict(doc, wave=2, phase="drive", state_dir=str(new_engine), merges={"31": self.sha1}))
+        self.assertEqual(self._resume(caller, deps)[0]["reason"], "awaiting_ship")
+
+    def test_registered_before_handoff_journal_publication(self):
+        deps = self._wait_deps()
+        other = self._wait_deps(clock=_FakeClock(deps.clock() + 5))
+        write = entry._write_json
+        def publish(path, journal):
+            write(path, journal)
+            if path.name == "journal.json" and path.parent.name == "first" and journal["phase"] == "handoff":
+                with mock.patch.object(entry.secrets, "token_hex", return_value="second"):
+                    res, msg = self._start(other)
+                self.assertEqual(res["reason"], "awaiting_files")
+                self.assertIn("first", msg)
+        with mock.patch.object(entry.secrets, "token_hex", return_value="first"), mock.patch.object(entry, "_write_json", publish):
+            res, _ = self._start(deps)
+        self.assertEqual(res["reason"], "awaiting_ship")
+        self.assertFalse(other.drive_journals)
+
+    def test_late_wakeup_after_peer_cleared_returns_wait(self):
+        def wake_late(_poll, _seconds):
+            deps._clock.now += 1
+            jpath = peer / "journal.json"
+            entry._write_json(jpath, dict(json.loads(jpath.read_text()), status="refused"))
+        deps = self._wait_deps(deadline=1, on_sleep=wake_late)
+        peer = self._make_peer_run("peer", plan_specs=deps._specs)
+        res, _ = self._start(deps)
+        self.assertEqual((res["reason"], entry.exit_code(res)), ("awaiting_files", 20))
+        self.assertFalse(deps.drive_journals)
+
+    def test_interrupted_wait_refreshes_recorded_checkout_and_pins_base_before_dispatch(self):
+        def kill(*_args):
+            raise KeyboardInterrupt()
+
+        deps = self._wait_deps(deadline=30, on_sleep=kill)
+        peer = self._make_peer_run("peer", plan_specs=deps._specs)
+        with self.assertRaises(KeyboardInterrupt):
+            self._start(deps)
+        run_dir, = [p for p in (self.state / "entry").iterdir() if p != peer]
+        journal_path = run_dir / "journal.json"
+        started = json.loads(journal_path.read_text())["started_at"]
+
+        upstream = self.tmp / "upstream"
+        self._git("clone", "-q", str(self.repo), str(upstream))
+        self._git("remote", "add", "origin", str(upstream))
+        (upstream / "change.txt").write_text("new main")
+        self._git("-C", str(upstream), "add", "change.txt")
+        self._git("-C", str(upstream), "commit", "-qm", "advance main")
+        sha = self._git("-C", str(upstream), "rev-parse", "HEAD")
+        # The config checkout has the new commit. The checkout in the journal
+        # must receive it before the scope check and dispatch.
+        entry._write_json(self.cfg / "local-exec.json", {"repos": {REPO: str(upstream)}})
+        peer_path = peer / "journal.json"
+        entry._write_json(peer_path, dict(json.loads(peer_path.read_text()), phase="ship", children=[{"pr": 11}], merges={"11": sha}))
+
+        def dispatch(batch, specs, journal):
+            self.assertEqual(self._git("rev-parse", "--verify", f"{sha}^{{commit}}"), sha)
+            self.assertEqual(json.loads(journal_path.read_text())["base_sha"], sha)
+            row = dict(type="submit", node=f"{batch}-1-impl", node_type="implement", status="submitted", sha=sha)
+            opened = dict(type="pr_opened", node=row["node"], status="opened", pr_number=12, repo=REPO, sha=self.sha1)
+            ledger = Path(journal["state_dir"]) / "ledger.jsonl"
+            ledger.write_text("".join(json.dumps(e) + "\n" for e in (row, opened)))
+            return deps.drive(batch, specs, journal)
+
+        def stop_after_result(stage, *, phase, **kwargs):
+            if stage == "after_result" and phase == "drive":
+                self.assertEqual(kwargs["result"]["reason"], "awaiting_ship")
+                kill()
+
+        args = mock.Mock(resume=run_dir.name, repo=None)
+        with mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg)}):
+            go = cli._GoDeps(args, self.state, None, None, None, None)
+            go.prepare_engine = None
+            go.checkpoint = stop_after_result
+            with mock.patch.object(go, "drive", side_effect=dispatch), self.assertRaises(KeyboardInterrupt):
+                self._resume(run_dir.name, go)
+            go.checkpoint = None
+            with mock.patch.object(go, "base_sha", side_effect=AssertionError("writer already started")):
+                res, _ = self._resume(run_dir.name, go)
+        self.assertEqual((res["reason"], res["updates"]["base_sha"]), ("awaiting_ship", sha))
+        journal = json.loads(journal_path.read_text())
+        self.assertEqual((journal["started_at"], journal["base_sha"], journal["children"][0]["base_sha"]), (started, sha, sha))
 
     def test_hermetic_deps_without_peer_methods_and_legacy_self_resume(self) -> None:
         # When peer discovery methods are absent on deps, no registry is opened or created even if WORKRO_CONFIG_DIR is set.
