@@ -234,7 +234,63 @@ class SplitWorkerTests(unittest.TestCase):
             self._run(goal, out)
         self.assertEqual(self._kind(self._run(goal, out, reply_source=self._clock_src())[1]), "split_worker_timeout")
         self._set_orca("ok")
-        self.assertEqual(self._kind(self._run(*self._case("other"))[1]), "pool_cap_reached")
+        self.assertEqual(self._kind(self._run(*self._case("other"), reply_source=self._clock_src())[1]), "pool_cap_reached")
         self.assertEqual(len(self._starts()), 1)
+
+    def test_wait_polls_until_seat_then_starts_once(self) -> None:
+        clk = _FakeClock(); calls = {"n": 0}; real = host_reservations.reserve
+        def stagger(*a, **k):
+            calls["n"] += 1
+            return (False, "pool_cap_reached") if calls["n"] < 3 else real(*a, **k)
+        g, out_d = self._case("wait-free")
+        src = split_worker.worker_reply_source(self.state, timeout_s=10.0, poll_s=2.0, clock=clk, sleep=clk.sleep)
+        with mock.patch.object(host_reservations, "reserve", side_effect=stagger):
+            code, _, err = self._run(g, out_d, reply_source=src)
+        self.assertEqual(code, 0, err); self.assertEqual((len(self._starts()), calls["n"]), (1, 3)); self.assertEqual(self._seats(), {})
+
+    def test_pool_cap_refused_at_deadline_not_first_ask(self) -> None:
+        clk = _FakeClock(); calls = {"n": 0}
+        def cap(*a, **k):
+            calls["n"] += 1; return False, "pool_cap_reached"
+        g, out_d = self._case("wait-full")
+        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=clk.sleep)
+        with mock.patch.object(host_reservations, "reserve", side_effect=cap):
+            code, out, _ = self._run(g, out_d, reply_source=src)
+        self.assertEqual((code, self._kind(out), len(self._starts()), self._seats()), (1, "pool_cap_reached", 0, {}))
+        self.assertGreater(calls["n"], 1); self.assertGreater(clk.now, 1000.0)
+
+    def test_kill_during_seat_wait_leaves_no_start_state(self) -> None:
+        clk = _FakeClock(); slept: list[float] = []
+        def kill_sleep(sec: float) -> None:
+            slept.append(sec); clk.now += sec; raise _SimulatedKill
+        cap = lambda *a, **k: (False, "pool_cap_reached")
+        g, out_d = self._case("wait-kill")
+        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=kill_sleep)
+        with mock.patch.object(host_reservations, "reserve", side_effect=cap), self.assertRaises(_SimulatedKill):
+            self._run(g, out_d, reply_source=src)
+        self.assertTrue(slept); self.assertEqual((len(self._starts()), self._seats()), (0, {}))
+        wd_root = self.state / "split-workers"
+        if wd_root.exists():
+            for path in wd_root.rglob("state.json"):
+                self.assertNotEqual(json.loads(path.read_text(encoding="utf-8")).get("status"), "starting")
+
+    def test_reserve_non_cap_refuses_without_wait(self) -> None:
+        clk = _FakeClock(); slept: list[float] = []
+        def track_sleep(sec: float) -> None:
+            slept.append(sec); clk.now += sec
+        g, out_d = self._case("wait-other")
+        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=track_sleep)
+        with mock.patch.object(host_reservations, "reserve", return_value=(False, "registry_unreadable")):
+            code, out, _ = self._run(g, out_d, reply_source=src)
+        self.assertEqual((code, self._kind(out), len(self._starts()), slept, clk.now), (1, "registry_unreadable", 0, [], 1000.0))
+
+    def test_free_seat_on_first_ask_does_not_sleep(self) -> None:
+        clk = _FakeClock(); slept: list[float] = []
+        def track_sleep(sec: float) -> None:
+            slept.append(sec); clk.now += sec
+        g, out_d = self._case("wait-immediate")
+        src = split_worker.worker_reply_source(self.state, timeout_s=5.0, poll_s=2.0, clock=clk, sleep=track_sleep)
+        code, _, err = self._run(g, out_d, reply_source=src)
+        self.assertEqual((code, slept), (0, []), err)
 
 if __name__ == "__main__": unittest.main()
