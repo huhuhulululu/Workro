@@ -856,10 +856,21 @@ def route_after_dispatch_failures(
         try:
             full.update(_full_lane_reasons(key, lanes, kind, caps))
             result = ask_free(required_reviewer_families)
-            if full and not result.get("placement") and result.get("reason") == "two_reviewer_families_unavailable":
-                # Two families are legal and only their seats are short. Seat this reviewer in a free family, or wait.
+            if full and not result.get("placement"):
                 refused_again.clear()
-                if ask(config, by_lane, by_plane, required_reviewer_families).get("placement"): result = ask_free(1)
+                without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
+                if without_shared_caps.get("placement"):
+                    if result.get("reason") == "two_reviewer_families_unavailable":
+                        # Both families are legal. Seat this reviewer in a free family if possible.
+                        result = ask_free(1)
+                    lane = without_shared_caps.get("lane_id")
+                    if not result.get("placement") and isinstance(lane, str) and lane in full:
+                        rows = list(result.get("excluded") or ())
+                        # The router can omit the cap row when its last-resort retry fails.
+                        if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
+                                   and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
+                            rows.append({"cand": lane, "reason": full[lane]})
+                        result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
         if full: result = _name_full_lanes(result, full, excluded)

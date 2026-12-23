@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import time
 import unittest
@@ -797,6 +798,89 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         held[1].close()
         decision = self._routed(second, self.pair_snapshot)
         self.assertEqual((decision["family"], decision["lane_id"]), ("anthropic", "review_b"))
+
+    def _last_resort_review(self, role, *, illegal=None):
+        self._finish_high_risk_writer()
+        self._edit("routing.json", lambda doc: doc["ratings"][1].update(last_resort=True))
+        lane = "local_audit"
+        self._edit("lanes.json", lambda doc: doc["lanes"].remove(
+            next(row for row in doc["lanes"] if row["id"] == "review_b")))
+        account = next(row for row in self.pair_snapshot["accounts"] if row["lane"] == "claude")
+        if illegal == "quota":
+            account.update(state="exhausted", windows={"5h": 0, "7d": 0})
+
+        def finish_blind(seat, family, model, sibling_account):
+            node = self._claim_reviewer(seat)
+            claim = next(ev for ev in reversed(self.ledger.read_events()) if ev["type"] == "claim" and ev["node"] == node)
+            binding = dict(node=node, attempt=claim["attempt"], fence=claim["fence"], placement="local",
+                           family=family, model=model, account=sibling_account, lane="fixture-blind-lane")
+            submission = dict(binding, sample_ref=f"ctx_{seat}")
+            self.ledger.append_many([
+                dict(binding, type="route"),
+                dict(submission, type="submit", status="submitted", state="submitted"),
+                dict(submission, type="receipt", status="completed", state="completed", exit_code=0),
+            ])
+
+        finish_blind("blind_primary", "google", "gemini-2.5-pro",
+                     account["account"] if illegal == "account" else "fixture-primary")
+        if role == "security":
+            family, model = ("anthropic", "claude-sonnet-4-6") if illegal == "family" else ("xai", "grok-4.7")
+            finish_blind("blind_secondary", family, model, "fixture-secondary")
+        return self._claim_reviewer(role), lane
+
+    def _check_last_resort_wait(self, role):
+        node, lane = self._last_resort_review(role)
+        self._cap_lanes(lane)
+        other = self._other_run(lane, kind="light")
+        base = ["workro", "--state-dir", self.state]
+        run_json = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "workro-run"))["run_json"]
+        refusals = []
+
+        def sh(cmd, env):
+            with patch.object(cli.readings, "snapshot", return_value=self.pair_snapshot):
+                code, rows, err = self._route_process(node)
+            if code:
+                refusals.append(rows[0])
+                if len(refusals) == 2:
+                    other.close()
+            return subprocess.CompletedProcess(cmd, code, json.dumps(rows[0]), err)
+
+        with patch.dict(run_json.__globals__, sh=sh):
+            result = run_json([*base, "route", node], {}, str(self.config_dir), f"route {node}", [*base, "status"],
+                              capacity_wait=5)
+        self.assertEqual([self._rows(doc).get(lane) for doc in refusals], ["lane_inflight_cap"] * 2)
+        (line,) = self._waits()
+        self.assertEqual((line["node"], line["status"], line["reason"]), (node, "waiting", "lane_inflight_cap"))
+        self.assertEqual(result["decision"]["lane_id"], lane)
+        self.assertIs(result["decision"]["last_resort"], True)
+        runner, calls = self.make_runner()
+        code, rows, err = self.invoke("dispatch", node, "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual((code, rows[0].get("status")), (0, "submitted"), (rows, err))
+        self.assertEqual(sum(argv[:3] == ["orca", "orchestration", "worker-start"] for argv, _ in calls), 1)
+
+    def test_last_resort_blind_seat_waits_for_capacity(self):
+        self._check_last_resort_wait("blind_secondary")
+
+    def test_last_resort_security_seat_waits_for_capacity(self):
+        self._check_last_resort_wait("security")
+
+    def _check_illegal_last_resort(self, role, illegal):
+        node, lane = self._last_resort_review(role, illegal=illegal)
+        self._cap_lanes(lane)
+        with self._other_run(lane, kind="light"):
+            doc = self._refused(node, self.pair_snapshot)
+        self.assertEqual(doc, self._refused(node, self.pair_snapshot))
+        self.assertEqual(doc["reason"], "no_legal_candidate")
+        self.assertEqual(self._waits(), [])
+
+    def test_full_last_resort_seat_still_refuses_exhausted_quota(self):
+        self._check_illegal_last_resort("blind_secondary", "quota")
+
+    def test_full_last_resort_seat_still_refuses_sibling_family(self):
+        self._check_illegal_last_resort("security", "family")
+
+    def test_full_last_resort_seat_still_refuses_sibling_account(self):
+        self._check_illegal_last_resort("blind_secondary", "account")
 
 
 class VMHostDispatchTest(VMAcceptFixtureMixin, unittest.TestCase):
