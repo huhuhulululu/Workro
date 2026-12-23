@@ -830,7 +830,7 @@ def preflight_batch_data_levels(
 
 def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json):
     """Validate and run the batch requested by the workro-run CLI."""
-    from workro import accept, dispatch, exec_local, ledger, policy, route
+    from workro import accept, dispatch, engine_pin, exec_local, ledger, policy, route
 
     batch = a.run_id or f"run-{time.time_ns()}-{os.getpid()}"
     cfg_dir = policy.resolve_config_dir(a.config_dir).resolve()
@@ -863,6 +863,15 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     spec_cli_levels, _ = preflight_batch_data_levels(
         specs, batch=a.run_id, state_dir_path=sd, cfg_dir=str(cfg_dir), repo=a.repo, cli_data_level=a.data_level,
     )
+    exec_local._validate_identifier(batch, "run_id")
+    try:
+        engine_pin.hold_run_lock(Path(sd, "batch-locks", batch))
+        for index, _, _ in specs:
+            task_run_dir = Path(sd, "runs", f"{batch}-{index}")
+            if task_run_dir.exists():
+                engine_pin.hold_run_lock(task_run_dir)
+    except engine_pin.EngineStartRefused as exc:
+        raise ValueError("engine start check refused: " + str(exc)) from exc
     batch_resume = [str(driver), *accept.driver_resume_args(raw_argv, batch, sd)]
     if dag:
         history = ledger.Ledger(sd)

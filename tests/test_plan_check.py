@@ -1117,5 +1117,167 @@ class PinTaskBaseTests(unittest.TestCase):
                              {"w4-t01": "run-a-1-impl", "w4-t02": "run-a-2-impl"})
             self.assertEqual(path.read_bytes(), before)
 
+
+class RunTaskSpecsLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="workro-plan-lock-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.cfg_dir = self.root / "cfg"
+        self.cfg_dir.mkdir()
+        self.state_dir = self.root / "state"
+        self.repo_dir = self.root / "repo"
+        self.repo_dir.mkdir()
+        self.driver = self.root / "bin" / "workro-run"
+        self.driver.parent.mkdir(parents=True)
+        self.driver.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (self.root / "config").mkdir()
+        (self.root / "config" / "limits.json").write_text(json.dumps({"local_workers": [1, 2]}), encoding="utf-8")
+        (self.cfg_dir / "limits.json").write_text(json.dumps({"local_workers": [1, 2]}), encoding="utf-8")
+        (self.cfg_dir / "local-exec.json").write_text(
+            json.dumps({"repos": {"org-x/repo-y": str(self.repo_dir)}}),
+            encoding="utf-8",
+        )
+        from tests.cli_harness import write_synthetic_repo_policy
+
+        write_synthetic_repo_policy(self.cfg_dir, "org-x/repo-y")
+        (self.root / "task.txt").write_text("Synthetic task.\n", encoding="utf-8")
+
+    def _write_spec(self, name: str, payload: dict) -> str:
+        path = self.root / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+    def _args(self, spec_paths: list[str], *, run_id: str | None = "batch-ok"):
+        import argparse
+
+        return argparse.Namespace(
+            task_spec=spec_paths,
+            repo="org-x/repo-y",
+            data_level="normal",
+            config_dir=str(self.cfg_dir),
+            state_dir=str(self.state_dir),
+            risk="small",
+            run_id=run_id,
+            base_branch="main",
+            base_sha=None,
+            plan_file=None,
+            poll_interval=0.01,
+            timeout=10.0,
+            implement_placement=None,
+            no_rework=False,
+            scope_check_off=True,
+            retry_failed=False,
+        )
+
+    def test_invalid_batch_id_raises_exec_local_error_and_creates_nothing(self) -> None:
+        from workro import exec_local
+
+        s1 = self._write_spec("s1.json", {
+            "id": "t1", "task_file": "task.txt", "allowed_files": ["a.txt"],
+            "verify": ["true"], "title": "t1",
+        })
+        for bad_id in ("../escape", "bad/id", "has space", "a..b"):
+            with self.subTest(run_id=bad_id):
+                spy = Mock()
+                with self.assertRaises(exec_local.ExecLocalError):
+                    plan_check.run_task_specs(
+                        self._args([s1], run_id=bad_id),
+                        ["--repo", "org-x/repo-y", "--data-level", "normal"],
+                        ("normal", "local_only", "phi"),
+                        self.driver, spy, ThreadPoolExecutor, Mock(),
+                    )
+                spy.assert_not_called()
+                self.assertFalse(self.state_dir.exists())
+
+    def test_spec_validation_failure_does_not_take_batch_lock(self) -> None:
+        from workro import engine_pin
+
+        s_bad_est = self._write_spec("bad-est.json", {
+            "id": "t1", "task_file": "task.txt", "allowed_files": ["a.txt"],
+            "verify": ["true"], "title": "t1", "est_lines": -1,
+        })
+        s_bad_risk = self._write_spec("bad-risk.json", {
+            "id": "t1", "task_file": "task.txt", "allowed_files": ["a.txt"],
+            "verify": ["true"], "title": "t1", "risk": "urgent",
+        })
+        s_phi = self._write_spec("phi.json", {
+            "id": "t1", "task_file": "task.txt", "allowed_files": ["a.txt"],
+            "verify": ["true"], "title": "t1", "data_level": "phi",
+        })
+        for label, spec_path in (("est_lines", s_bad_est), ("risk", s_bad_risk), ("data_level", s_phi)):
+            with self.subTest(label=label):
+                with patch.object(engine_pin, "hold_run_lock", side_effect=AssertionError("must not lock")):
+                    with self.assertRaises(ValueError):
+                        plan_check.run_task_specs(
+                            self._args([spec_path], run_id="valfail"),
+                            ["--repo", "org-x/repo-y", "--data-level", "normal"],
+                            ("normal", "local_only", "phi"),
+                            self.driver, Mock(), ThreadPoolExecutor, Mock(),
+                        )
+                self.assertFalse((self.state_dir / "batch-locks").exists())
+
+    def test_locks_batch_and_existing_tasks_only_and_translates_refusal(self) -> None:
+        from workro import engine_pin
+
+        s1 = self._write_spec("p1.json", {
+            "id": "p1", "task_file": "task.txt", "allowed_files": ["a.txt"],
+            "verify": ["true"], "title": "p1", "depends_on": [],
+        })
+        s2 = self._write_spec("p2.json", {
+            "id": "p2", "task_file": "task.txt", "allowed_files": ["b.txt"],
+            "verify": ["true"], "title": "p2", "depends_on": [],
+        })
+        existing_task_dir = self.state_dir / "runs" / "b1-1"
+        existing_task_dir.mkdir(parents=True)
+        missing_task_dir = self.state_dir / "runs" / "b1-2"
+
+        locked: list[Path] = []
+        seen_missing_absent: list[bool] = []
+
+        def fake_hold(path):
+            locked.append(Path(path))
+
+        def fake_run_task(args, _argv, batch=False):
+            if args.run_id == "b1-2":
+                seen_missing_absent.append(not missing_task_dir.exists())
+            return "a" * 40
+
+        with patch.object(engine_pin, "hold_run_lock", side_effect=fake_hold), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = plan_check.run_task_specs(
+                self._args([s1, s2], run_id="b1"),
+                ["--repo", "org-x/repo-y", "--data-level", "normal"],
+                ("normal", "local_only", "phi"),
+                self.driver, fake_run_task, ThreadPoolExecutor, Mock(),
+            )
+        self.assertTrue(ok)
+        self.assertEqual(locked, [self.state_dir / "batch-locks" / "b1", existing_task_dir])
+        self.assertEqual(seen_missing_absent, [True])
+        self.assertFalse(missing_task_dir.exists())
+
+        # EngineStartRefused from hold_run_lock raises the exact ValueError without ledger/metadata writes.
+        state2 = self.root / "state-refused"
+        args2 = self._args([s1, s2], run_id="b2")
+        args2.state_dir = str(state2)
+        spy = Mock()
+        with patch.object(
+            engine_pin,
+            "hold_run_lock",
+            side_effect=engine_pin.EngineStartRefused("run_busy", "another driver holds run.lock"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                plan_check.run_task_specs(
+                    args2,
+                    ["--repo", "org-x/repo-y", "--data-level", "normal"],
+                    ("normal", "local_only", "phi"),
+                    self.driver, spy, ThreadPoolExecutor, Mock(),
+                )
+        self.assertEqual(str(ctx.exception), "engine start check refused: run_busy: another driver holds run.lock")
+        spy.assert_not_called()
+        self.assertFalse((state2 / "ledger.jsonl").exists())
+        self.assertFalse((state2 / "run-metadata.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

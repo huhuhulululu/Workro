@@ -2177,7 +2177,7 @@ class WorkroRunDagTests(unittest.TestCase):
         fake = Mock(side_effect=execute)
         self.run_batch({"a": {}, "b": {}}, fake, 0)
         self.assertEqual(fake.call_count, 2)
-        self.assertFalse(self.state.exists())
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ["batch-locks"])
 
 
 class _WorkroRunRealEndToEndBase:
