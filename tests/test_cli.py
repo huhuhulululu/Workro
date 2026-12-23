@@ -1599,12 +1599,15 @@ class CliTests(unittest.TestCase):
 
     def test_review_route_refuses_second_family_after_collect_timeout(self):
         cloud = {**self.WRITER, "fence": 1, "placement": "cursor_cloud", "lane": "cursor-cloud", "family": "google", "sample_ref": "synthetic-run"}
-        self._claim_review_after(
-            {**cloud, "type": "submit", "state": "submitted", "status": "submitted"},
-            {**cloud, "type": "receipt", "state": "retryable_failed", "status": "backpressure", "reason": "cursor_cloud_collect_timeout"},
-            *self.COMPLETED_RUN,
-        )
-        self._assert_review_family_mismatch()
+        timeout = {**cloud, "type": "receipt", "state": "retryable_failed", "status": "backpressure", "reason": "cursor_cloud_collect_timeout"}
+        root = Path(os.path.realpath(self.tmp.name))
+        for case in ("family_on_both_rows", "family_only_on_receipt"):
+            with self.subTest(case=case), patch.object(self, "state", str(root / case)):
+                submit = {**cloud, "type": "submit", "state": "submitted", "status": "submitted"}
+                if case == "family_only_on_receipt":
+                    del submit["family"]
+                self._claim_review_after(submit, timeout, *self.COMPLETED_RUN)
+                self._assert_review_family_mismatch()
 
     def test_review_route_refuses_unknown_submitted_writer(self):
         self._claim_review_after(self.REFUSED_ROUTE, self.REFUSED_RECEIPT, *self.COMPLETED_RUN)
