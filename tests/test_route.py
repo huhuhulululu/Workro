@@ -4252,11 +4252,11 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         ))
 
     def test_sort_key_order_unknown_quota_and_no_40pct_floor(self):
-        # 1. weekly_remaining < 20% or unknown dominates paid, tier_excess, inflight/cap, -remaining_pct, lane_id.
+        # 1. weekly_remaining < 20% (or, without a 7d window, the lane's required window < 20%) dominates paid, tier_excess, inflight/cap, -remaining_pct, lane_id.
         config, snapshot = self._base_env(
             accounts=[
                 account_row("acct-grok", lane="grok", family="xai", group="xai", windows={"5h": 95, "7d": 19}, cooldown_until=None, reset_at=None),
-                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 95}, cooldown_until=None, reset_at=None),
+                account_row("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 19}, cooldown_until=None, reset_at=None),
                 account_row("acct-agy", lane="agy", family="google", group="google", windows={"5h": 25, "7d": 20}, cooldown_until=None, reset_at=None),
             ],
             readings_map_lanes={
@@ -4266,13 +4266,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             },
             lane_caps={"grok-local": 4, "codex-local": 4, "agy-local": 4},
         )
-        # agy has weekly=20 (>=20, healthy), tier_excess=2, inflight=3/4, 5h=25 -> beats grok (7d=19) and codex (7d unknown).
+        # agy has weekly=20 (>=20, healthy), tier_excess=2, inflight=3/4, 5h=25 -> beats grok (7d=19) and codex (no 7d, its lane's 5h=19).
         res1 = route(self._impl_node(), config, snapshot, self.NOW, inflight_by_lane={"agy-local": 3})
         self.assertEqual(res1["lane_id"], "agy-local")
 
-        # 2. Unknown quota sorted LAST inside its band (weekly < 20% or unknown):
-        # Both grok-a (7d=15), grok-b (7d=5), and codex-unk (7d unknown, 5h=95) are free, same tier S, idle ->
-        # order must be grok-a (15%) < grok-b (5%) < codex-unk (unknown, even with 5h=95!).
+        # 2. An account without a 7d window is ranked by its lane's required window (here 5h):
+        # at 95 it is healthy and beats a known 7d=5; at 4 it is low and sorts after it.
         unk_ratings = [
             {"id": "r-g1", "source": "catalog/model-info.json#grok-4.7/high", "task_type": "implement", "agent": "grok", "family": "xai", "group": "xai", "model": "grok-4.7", "effort": "high", "priority": 0},
             {"id": "r-c1", "source": "owner line", "task_type": "implement", "agent": "codex", "family": "openai", "group": "openai", "model": "gpt-5.4", "effort": "high", "priority": 0, "tier": "S"},
@@ -4293,10 +4292,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
             },
         )
         cfg_unk["routing"]["model_tiers"] = {"gpt-5.4": "S"}
-        # Even though lane-a-unk has alphabetically smaller lane_id and 5h=95%, known 7d=5% MUST beat unknown weekly!
+        res_unk = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
+        self.assertEqual((res_unk["lane_id"], res_unk["account"]), ("lane-a-unk", "acct-unk-95"))
+        snap_unk["accounts"][1]["windows"] = {"5h": 4}
         res_unk = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)
         self.assertEqual((res_unk["lane_id"], res_unk["account"]), ("lane-z-low", "acct-low-5"))
-        # Once known-low is exhausted, unknown-weekly lane is still eligible and picked.
+        # Once known-low is exhausted, the low lane without a 7d window is still eligible and picked.
         snap_unk["accounts"][0]["state"] = "exhausted"
         snap_unk["accounts"][0]["windows"] = {"5h": 0, "7d": 0}
         res_unk2 = route(self._impl_node(), cfg_unk, snap_unk, self.NOW)

@@ -741,7 +741,13 @@ class AccountAndTierValidationTest(unittest.TestCase):
                 ]
                 result = build_bundle(base_task(), [pool[0], pool[2]], synth_rules())
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["reason"], "readings_invalid")
+                self.assertEqual(result["reason"], "no_writer_candidate")
+                self.assertIn("invalid_account", [row["reason"] for row in result["excluded"]
+                                                  if row["cand"].startswith("lane-w-bad/")])
+                result = build_bundle(base_task(), pool, synth_rules())
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["writer"]["cand"], "w-good")
+                self.assertNotIn(account, [alt["account"] for alt in result["fallback"]["writer"]])
 
     def test_g5_missing_size_refuses_bounded_implement(self):
         # Mutation: MUTATION_TIER_BOUNDED_NO_SIZE — bounded_fix would match without lines.
