@@ -24,8 +24,7 @@ def _signature_wait_marker(run_dir: Path, pr, head) -> Path:
 
 
 def _await_signature(
-    run_dir: Path, journal: dict, deps, repo: str, pr, head: str, risk: str, *,
-    first_unmerged: bool, deadline_box: list,
+    run_dir: Path, deps, repo: str, pr, head: str, risk: str, *, deadline_box: list,
     wait_seconds=None, poll_seconds=None, monotonic=None, sleep=None,
 ):
     marker = _signature_wait_marker(run_dir, pr, head)
@@ -41,30 +40,32 @@ def _await_signature(
     except OSError:
         return "entry_state_unavailable"
 
-    already_requested = (not created) or (first_unmerged and journal.get("reason") == "awaiting_signature")
     now_fn = _monotonic if monotonic is None else monotonic
     sleep_fn = _sleep if sleep is None else sleep
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
     interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
 
-    if not already_requested and deadline_box[0] is None:
-        deadline_box[0] = now_fn() + max(0.0, float(limit))
+    started = now_fn() if created and deadline_box[0] is None else None
 
     response = deps.request_signature(repo, pr, head, risk)
     signature = response.get("state") if isinstance(response, dict) else None
     if signature != "awaiting_signature":
-        if created and signature != "signed":
+        if created:
             marker.unlink(missing_ok=True)
         return signature
 
-    if already_requested:
+    if not created:
         return signature
+    if started is not None:
+        deadline_box[0] = started + max(0.0, float(limit))
 
     while signature == "awaiting_signature":
         remaining = deadline_box[0] - now_fn()
         if remaining <= 0:
             break
         sleep_fn(min(max(0.0, float(interval)), remaining))
+        if now_fn() >= deadline_box[0]:
+            break
         response = deps.request_signature(repo, pr, head, risk)
         signature = response.get("state") if isinstance(response, dict) else None
     return signature
@@ -149,7 +150,6 @@ def run(
                     updates=dict(merges=merges, hosts=list(hosts.values())))
 
     commit = None
-    first_unmerged = True
     deadline_box = [None]
     for child in journal["children"]:
         pr, head, risk = child["pr"], child["head"], child["risk"]
@@ -162,12 +162,10 @@ def run(
             if info.get("state") == "closed":
                 return finish("refused", "pr_not_open")
             signature = _await_signature(
-                run_dir, journal, deps, repo, pr, head, risk,
-                first_unmerged=first_unmerged, deadline_box=deadline_box,
+                run_dir, deps, repo, pr, head, risk, deadline_box=deadline_box,
                 wait_seconds=wait_seconds, poll_seconds=poll_seconds,
                 monotonic=monotonic, sleep=sleep,
             )
-            first_unmerged = False
             if signature == "awaiting_signature":
                 return finish("waiting", signature, deps.resume_command())
             if signature != "signed":

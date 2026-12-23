@@ -257,7 +257,7 @@ class EntryShipTests(unittest.TestCase):
         res = self.phase("waiting", "awaiting_signature", wait_seconds=25, poll_seconds=10,
                          monotonic=lambda: now[0], sleep=fake_sleep)
         self.assertEqual((res["next_command"], res["updates"]["merges"]), ("workro resume --run r1", {}))
-        self.assertEqual((sleeps, self.deps.request_signature.call_count), ([10.0, 10.0, 5.0], 4))
+        self.assertEqual((sleeps, self.deps.request_signature.call_count), ([10.0, 10.0, 5.0], 3))
         self.deps.ship.assert_not_called()
         # Subsequent resume after outer limit does a single check and does not open another 12h poll.
         sleeps.clear()
@@ -301,3 +301,57 @@ class EntryShipTests(unittest.TestCase):
                           self.deps.request_signature.call_count),
                          ("waiting", "awaiting_signature", "workro resume --run r1", 2))
         self.deps.ship.assert_not_called()
+
+    def test_signature_is_not_polled_after_sleep_crosses_deadline(self):
+        self.review()
+        self.deps.pull.side_effect = [pull(), pull(MERGE)]
+        now, sleeps = [0.0], []
+
+        def oversleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds + 0.1
+
+        self.deps.request_signature.side_effect = lambda *_: {
+            "state": "signed" if now[0] > 25.0 else "awaiting_signature"
+        }
+        result = self.phase("waiting", "awaiting_signature", wait_seconds=25, poll_seconds=10,
+                            monotonic=lambda: now[0], sleep=oversleep)
+        self.assertEqual((result["next_command"], result["updates"]["merges"]), ("workro resume --run r1", {}))
+        self.assertEqual((len(sleeps), self.deps.request_signature.call_count), (3, 3))
+        self.assertGreater(now[0], 25.0)
+        self.deps.ship.assert_not_called()
+        self.deps.deploy.assert_not_called()
+
+    def test_resume_polls_first_request_for_next_pr_after_external_merge(self):
+        head2 = "f" * 40
+        self.journal["children"].append(dict(self.child, child_run="c2", task="b", pr=8, head=head2))
+        self.review("c2-rev", head=head2)
+        self.deps.request_signature.return_value = {"state": "awaiting_signature"}
+        first = self.phase("waiting", "awaiting_signature", wait_seconds=0)
+        self.journal.update(reason=first["reason"], **first["updates"])
+        self.deps.pull.side_effect = [pull(MERGE), pull(head=head2), pull(LAST, head=head2)]
+        self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}, {"state": "signed"}]
+        sleep = Mock()
+        result = self.phase("done", "ok", wait_seconds=25, poll_seconds=10, monotonic=lambda: 0.0, sleep=sleep)
+        sleep.assert_called_once_with(10.0)
+        self.assertEqual(self.deps.request_signature.call_args_list, [call(REPO, 7, HEAD, "normal"),
+                         call(REPO, 8, head2, "normal"), call(REPO, 8, head2, "normal")])
+        self.assertEqual(result["updates"]["merges"], {"7": MERGE, "8": LAST})
+        self.deps.ship.assert_called_once()
+        self.deps.deploy.assert_called_once()
+
+    def test_resume_polls_first_request_after_signature_disappears(self):
+        self.review()
+        self.deps.ship.side_effect = [(1, "workro-ship: ship_busy\n"), (0, "")]
+        first = self.phase("refused", "ship_refused: workro-ship: ship_busy")
+        self.journal.update(reason=first["reason"], **first["updates"])
+        self.deps.deploy.assert_not_called()
+        self.deps.pull.side_effect = [pull(), pull(MERGE)]
+        self.deps.request_signature.side_effect = [{"state": "awaiting_signature"}, {"state": "signed"}]
+        sleep = Mock()
+        result = self.phase("done", "ok", wait_seconds=25, poll_seconds=10, monotonic=lambda: 0.0, sleep=sleep)
+        sleep.assert_called_once_with(10.0)
+        self.assertEqual(self.deps.request_signature.call_args_list, [call(REPO, 7, HEAD, "normal")] * 3)
+        self.assertEqual(result["updates"]["merges"], {"7": MERGE})
+        self.assertEqual(self.deps.ship.call_count, 2)
+        self.deps.deploy.assert_called_once()

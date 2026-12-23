@@ -241,8 +241,9 @@ class GoEndToEndTests(unittest.TestCase):
             if isinstance(cmd, list) and len(cmd) > 2 and str(cmd[2]).endswith("bin/workro-run"):
                 self._drive_cmds.append((list(cmd), kw.get("cwd")))
                 self._drive_kw.append(dict(kw))
-                cmd = [*cmd, "--poll-interval", "0.05", "--timeout", "60"]
-                kw["timeout"] = 90
+                timeouts = [float(cmd[i + 1]) for i, arg in enumerate(cmd) if arg == "--timeout"]
+                cmd = [*cmd, "--poll-interval", "0.05", "--timeout", str(min([60, *timeouts]))]
+                kw["timeout"] = min(90, kw.get("timeout", 90))
             return orig_sub(cmd, *a, **kw)
         for p in (mock.patch.object(ship, "parse_args", side_effect=b_ship),
                   mock.patch.object(split_worker, "worker_reply_source", side_effect=lambda *a, **kw: orig_src(*a, timeout_s=15.0, poll_s=0.05, **kw)),
