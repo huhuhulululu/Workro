@@ -2661,6 +2661,74 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual((branches, cl_err), ([], "ls_remote_failed"))
 
+    def test_collect_reads_api_base_from_real_dispatch_script_without_executing(self) -> None:
+        import base64
+
+        neutral_key = "neutral-key-realcopy-55"
+        expected_auth = "Basic " + base64.b64encode((neutral_key + ":").encode("utf-8")).decode("ascii")
+        agent_id = "ag_realcopy_1"
+        seen_gets: List[Tuple[str, str]] = []
+
+        class _StatusHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                seen_gets.append((self.path, self.headers.get("Authorization", "")))
+                body = json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        httpd = HTTPServer(("127.0.0.1", 0), _StatusHandler)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), thread.join(timeout=5)))
+        port = httpd.server_address[1]
+
+        script_copy = self._make_real_cursor_dispatch_copy(port, synth_key=neutral_key, tag="status_collect")
+        sentinel = self.root / "script_executed_sentinel"
+        text = script_copy.read_text(encoding="utf-8")
+        self.assertEqual(cursor_cloud._extract_cursor_api_base(str(script_copy)), f"http://127.0.0.1:{port}")
+        # Ensure executing the script during collect would fail loudly and create the sentinel.
+        script_copy.write_text(text.replace("set -u\n", f"set -u\ntouch {shlex.quote(str(sentinel))}\nexit 99\n", 1), encoding="utf-8")
+        script_copy.chmod(0o700)
+
+        self._configure_cursor_env(dispatch_script=str(script_copy), include_repos=False, wait_timeout_s=60, poll_s=5)
+        key_file = self.root / "cursor-fixture.key"
+        key_file.write_text(neutral_key + "\n", encoding="utf-8")
+        key_file.chmod(0o600)
+
+        ledger = Ledger(str(self.root / "state_realcopy_status"))
+        ex = cursor_cloud.execute_cursor_cloud(
+            self._make_record(), placement="cursor_cloud", ledger=ledger,
+            handover={"node": "impl-1", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0,
+            runner=lambda argv, **kw: exec_local.CommandResult(0, f"agent={agent_id} branch=workro/impl-1 url=http://127.0.0.1:{port}/a\n"),
+        )
+        self.assertEqual(ex.status, "submitted")
+
+        # Push a real commit after dispatch whose done marker is followed by a Co-authored-by trailer.
+        clone = self.root / "clone_realcopy_coauthor"
+        self.git(self.root, "clone", "-q", str(self.bare_remote), str(clone))
+        self.git(clone, "checkout", "-q", "-b", "tmp-coauthor", "main")
+        (clone / "src/app.py").write_text("VALUE = 99\n", encoding="utf-8")
+        self.git(clone, "add", "src/app.py")
+        self.git(clone, "commit", "-qm", "real change\n\nCursor-Task: impl-1 done\nCo-authored-by: Synthetic Helper\n")
+        head_sha = self.git(clone, "rev-parse", "HEAD").strip()
+        self.git(clone, "push", "-q", "-f", str(self.bare_remote), "HEAD:refs/heads/workro/impl-1")
+
+        _, mono, slp = self._fake_clock(100.0)
+        cres = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
+        )
+        self.assertEqual((cres.outcome, cres.reason, cres.commit), ("pushed", "pushed", head_sha))
+        self.assertFalse(sentinel.exists(), "collect must read C_API_BASE without executing dispatch script")
+        self.assertEqual(seen_gets, [(f"/v0/agents/{agent_id}", expected_auth)])
+
 
 if __name__ == "__main__":
     unittest.main()

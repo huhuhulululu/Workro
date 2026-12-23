@@ -704,6 +704,210 @@ class SharedSignatureVerifierTests(unittest.TestCase):
                         GATE.verify_head_signatures(**kw)
                     self.assertEqual(exc.exception.code, want)
 
+    def test_j_merge_pr_squash_message_strips_trailers_in_both_gate_modes(self):
+        """Acceptance J: merge-pr.sh passes subject + cleaned body once in both file and --run modes."""
+        with tempfile.TemporaryDirectory(prefix="workro-s2-j-") as td:
+            root = Path(os.path.realpath(td))
+            home, cfg, fake_bin = root / "home", root / "config", root / "bin"
+            for d in (home, cfg, fake_bin):
+                d.mkdir()
+            (cfg / "denylist.txt").write_text("# empty\n", encoding="utf-8")
+            deploy_root = root / "deploy-root"
+            gate_state = deploy_root / "state" / "deploy-main"
+            _write_600(gate_state / "trusted-actors", "operator\nreviewer\n")
+
+            origin, seed = root / "origin.git", root / "seed"
+            origin.mkdir(); seed.mkdir()
+            _run_git(origin, home, "init", "-q", "--bare", "-b", "main")
+            _run_git(origin, home, "config", "uploadpack.allowAnySHA1InWant", "true")
+            _run_git(seed, home, "init", "-q", "-b", "main")
+            (seed / "README.md").write_text("base\n", encoding="utf-8")
+            _run_git(seed, home, "add", "-A"); _run_git(seed, home, "commit", "-q", "-m", "base")
+            main_sha = _run_git(seed, home, "rev-parse", "HEAD")
+            _run_git(seed, home, "remote", "add", "origin", str(origin)); _run_git(seed, home, "push", "-q", "origin", "main")
+
+            rich_msg = (
+                "head commit subject\n\n"
+                "First body paragraph.\n\n"
+                "Second paragraph with Co-authored-by: prose mention kept.\n"
+                "claude-session: lowercase kept\n"
+                "cursor-task: lowercase kept\n"
+                "workro-attempt-uuid: lowercase kept\n\n"
+                "  Co-authored-by : Helper One\n"
+                "CO-AUTHORED-BY: Helper Two\n"
+                "Claude-Session: sess-1\n"
+                "  Cursor-Task : task-1 done\n"
+                "Workro-Attempt-UUID: 00000000-0000-0000-0000-000000000001\n\n"
+            )
+            expected_rich_body = (
+                "First body paragraph.\n\n"
+                "Second paragraph with Co-authored-by: prose mention kept.\n"
+                "claude-session: lowercase kept\n"
+                "cursor-task: lowercase kept\n"
+                "workro-attempt-uuid: lowercase kept"
+            )
+            empty_body_msg = (
+                "subject only commit\n\n"
+                "Cursor-Task: task-2 done\n"
+                "Co-authored-by: Helper One\n"
+            )
+
+            _run_git(seed, home, "checkout", "-q", "-b", "feat-rich", "main")
+            (seed / "rich.txt").write_text("rich\n", encoding="utf-8")
+            _run_git(seed, home, "add", "-A"); _run_git(seed, home, "commit", "-q", "-m", rich_msg)
+            head_rich = _run_git(seed, home, "rev-parse", "HEAD")
+            _run_git(seed, home, "push", "-q", "origin", "feat-rich")
+
+            _run_git(seed, home, "checkout", "-q", "-b", "feat-empty", "main")
+            (seed / "empty.txt").write_text("empty\n", encoding="utf-8")
+            _run_git(seed, home, "add", "-A"); _run_git(seed, home, "commit", "-q", "-m", empty_body_msg)
+            head_empty = _run_git(seed, home, "rev-parse", "HEAD")
+            _run_git(seed, home, "push", "-q", "origin", "feat-empty")
+
+            engine = root / "engine"
+            _run_git(root, home, "clone", "-q", str(origin), str(engine))
+            _run_git(engine, home, "fetch", "-q", "origin", "main", head_rich, head_empty)
+            trees = {
+                head_rich: _run_git(engine, home, "merge-tree", "--write-tree", "origin/main", head_rich).splitlines()[0],
+                head_empty: _run_git(engine, home, "merge-tree", "--write-tree", "origin/main", head_empty).splitlines()[0],
+            }
+
+            calls_log = root / "gh-calls.jsonl"
+            env_log = root / "gh-env.jsonl"
+            squash_json = root / "squash.json"
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f"""#!{sys.executable}
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+calls_path = Path(os.environ["FAKE_GH_CALLS"])
+with calls_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+with open(os.environ["FAKE_GH_ENV"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": args, "gh_host": os.environ.get("GH_HOST")}}) + "\\n")
+repo = os.environ["WORKRO_OPS_REPO"]
+head = os.environ["FAKE_HEAD"]
+tree = os.environ["FAKE_TREE"]
+base = os.environ["FAKE_MAIN"]
+squash_path = Path(os.environ["FAKE_SQUASH"])
+if args[:2] == ["pr", "merge"]:
+    squash_path.write_text(json.dumps({{"sha": "b" * 40, "tree": {{"sha": tree}}, "parents": [{{"sha": base}}]}}), encoding="utf-8")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    print(json.dumps({{"data": {{"repository": {{"pullRequest": {{"reviewThreads": {{"totalCount": 1, "nodes": [{{"isResolved": True}}]}}}}}}}}}}))
+    sys.exit(0)
+if args[:2] == ["run", "download"]:
+    dest = Path(args[args.index("-D") + 1])
+    (dest / "record.txt").write_text(os.environ["FAKE_GATE_BODY"], encoding="utf-8")
+    sys.exit(0)
+assert args[0] == "api" and args[2:] == ["--hostname", os.environ["GH_HOST"]], args
+ep = args[1]
+if ep == "user":
+    print(json.dumps({{"login": "operator", "type": "User"}})); sys.exit(0)
+if ep == f"repos/{{repo}}/pulls/42":
+    merged = any(json.loads(ln)[:2] == ["pr", "merge"] for ln in calls_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+    print(json.dumps({{
+        "number": 42, "state": "closed" if merged else "open", "merged": merged,
+        "merge_commit_sha": "b" * 40 if merged else None,
+        "title": "synthetic pr title", "body": "synthetic pr body",
+        "base": {{"ref": "main", "repo": {{"full_name": repo}}}},
+        "head": {{"sha": head}},
+    }}))
+    sys.exit(0)
+if ep == f"repos/{{repo}}/commits/{{head.lower()}}/statuses?per_page=100":
+    print(json.dumps(json.loads(os.environ["FAKE_STATUSES"]))); sys.exit(0)
+if ep == f"repos/{{repo}}/git/ref/heads/main":
+    print(json.dumps({{"ref": "refs/heads/main", "object": {{"type": "commit", "sha": base}}}})); sys.exit(0)
+if ep == f"repos/{{repo}}/actions/runs/7001":
+    print(json.dumps({{
+        "id": 7001, "path": ".github/workflows/merge-gate.yml", "event": "workflow_dispatch",
+        "head_branch": "main", "status": "completed", "conclusion": "success",
+        "repository": {{"full_name": repo}}, "head_repository": {{"full_name": repo}},
+    }}))
+    sys.exit(0)
+if ep == f"repos/{{repo}}/git/commits/" + ("b" * 40):
+    print(squash_path.read_text(encoding="utf-8")); sys.exit(0)
+sys.stderr.write("unexpected gh call: " + repr(args) + "\\n"); sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o700)
+
+            for head_label, target_head, expected_body in (
+                ("rich_body", head_rich, expected_rich_body),
+                ("empty_body", head_empty, ""),
+            ):
+                gate_body = f"{trees[target_head]}\n10 passed in 1.00s\n2 passed in 0.20s\nleak=0\nsuite_seconds=2\n"
+                gate_file = root / f"gate-{head_label}.txt"
+                gate_file.write_text(gate_body, encoding="utf-8")
+                for mode_label, gate_args in (("file", [str(gate_file)]), ("run", ["--run", "7001"])):
+                    with self.subTest(head=head_label, mode=mode_label):
+                        calls_log.write_text("", encoding="utf-8")
+                        env_log.write_text("", encoding="utf-8")
+                        if squash_json.exists():
+                            squash_json.unlink()
+                        env = {
+                            "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+                            "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
+                            "GH_HOST": test_ops_scripts.SYNTH_HOST,
+                            "WORKRO_OPS_REPO": REPO, "WORKRO_OPS_ENGINE": str(engine),
+                            "WORKRO_CONFIG_DIR": str(cfg), "WORKRO_DEPLOY_ROOT": str(deploy_root),
+                            "FAKE_GH_CALLS": str(calls_log), "FAKE_GH_ENV": str(env_log),
+                            "FAKE_SQUASH": str(squash_json), "FAKE_HEAD": target_head,
+                            "FAKE_TREE": trees[target_head], "FAKE_MAIN": main_sha,
+                            "FAKE_GATE_BODY": gate_body,
+                            "FAKE_STATUSES": json.dumps([_st("88/review", "success", "reviewer")]),
+                        }
+                        cp = subprocess.run(
+                            ["bash", str(MERGE_PR_SH), "42", target_head, *gate_args],
+                            env=env, capture_output=True, text=True, timeout=60,
+                        )
+                        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                        calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        merges = [c for c in calls if c[:2] == ["pr", "merge"]]
+                        self.assertEqual(len(merges), 1, calls)
+                        m = merges[0]
+                        env_recs = [json.loads(ln) for ln in env_log.read_text(encoding="utf-8").splitlines()]
+                        pinned_host = env_recs[0]["gh_host"]
+                        self.assertTrue(pinned_host)
+                        self.assertNotEqual(pinned_host, env["GH_HOST"])
+                        self.assertTrue(all(r["gh_host"] == pinned_host for r in env_recs), env_recs)
+                        self.assertEqual(m[m.index("-R") + 1], f"{pinned_host}/{REPO}")
+                        self.assertIn("--squash", m)
+                        self.assertEqual(m[m.index("--match-head-commit") + 1], target_head)
+                        self.assertEqual(m[m.index("--subject") + 1], "synthetic pr title (#42)")
+                        self.assertEqual(m[m.index("--body") + 1], expected_body)
+                        for forbidden in ("Helper One", "Helper Two", "sess-1", "task-1 done", "00000000-0000-0000-0000-000000000001"):
+                            self.assertNotIn(forbidden, m[m.index("--body") + 1])
+
+            # Negative check: gate checks stay intact (missing 88/review refuses with zero merge calls in both modes).
+            gate_file_neg = root / "gate-neg.txt"
+            neg_body = f"{trees[head_rich]}\n10 passed in 1.00s\n2 passed in 0.20s\nleak=0\nsuite_seconds=2\n"
+            gate_file_neg.write_text(neg_body, encoding="utf-8")
+            for mode_label, gate_args in (("file", [str(gate_file_neg)]), ("run", ["--run", "7001"])):
+                with self.subTest(neg_gate=mode_label):
+                    calls_log.write_text("", encoding="utf-8")
+                    env_log.write_text("", encoding="utf-8")
+                    env = {
+                        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+                        "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
+                        "WORKRO_OPS_REPO": REPO, "WORKRO_OPS_ENGINE": str(engine),
+                        "WORKRO_CONFIG_DIR": str(cfg), "WORKRO_DEPLOY_ROOT": str(deploy_root),
+                        "FAKE_GH_CALLS": str(calls_log), "FAKE_GH_ENV": str(env_log),
+                        "FAKE_SQUASH": str(squash_json), "FAKE_HEAD": head_rich,
+                        "FAKE_TREE": trees[head_rich], "FAKE_MAIN": main_sha,
+                        "FAKE_GATE_BODY": neg_body,
+                        "FAKE_STATUSES": json.dumps([]),
+                    }
+                    cp = subprocess.run(
+                        ["bash", str(MERGE_PR_SH), "42", head_rich, *gate_args],
+                        env=env, capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(cp.returncode, 9, cp.stdout + cp.stderr)
+                    calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    self.assertFalse(any(c[:2] == ["pr", "merge"] for c in calls), calls)
+
 
 if __name__ == "__main__":
     unittest.main()

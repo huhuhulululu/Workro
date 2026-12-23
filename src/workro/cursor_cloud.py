@@ -1,8 +1,9 @@
 """Shared cloud placement adapter (cursor_cloud and claude_cloud) over a dispatch script and git ls-remote."""
 from __future__ import annotations
-import contextlib, dataclasses, hashlib, hmac, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, uuid
+import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 from . import accept, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
 MAX_TASK_LEN = 48
@@ -625,25 +626,306 @@ _CLOUD_ASK_ADD_ROWS = frozenset({
     ("000000", "100644", "A", CLOUD_ASK_FILE),
     ("000000", "100755", "A", CLOUD_ASK_FILE),
 })
-def _cursor_task_marker(commit_msg: str, expected_task: str) -> Optional[str]:
-    """Return 'done' or 'ask' when the commit message ends with the exact Cursor-Task line for expected_task."""
+_CO_AUTHORED_BY_LINE_RE = re.compile(r"^\s*Co-authored-by\s*:", re.IGNORECASE)
+_CURSOR_API_BASE_ASSIGN_RE = re.compile(
+    r'^[ \t]*C_API_BASE=(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^\s"\'\r\n]+))(?:[ \t]+#.*)?[ \t]*$'
+)
+_CURSOR_STATUS_TIMEOUT_S = 5.0
+_CURSOR_STATUS_MAX_BYTES = 1 << 20
+_CURSOR_FINISHED_GRACE_S = 60.0
+_CURSOR_FINISHED_WITHOUT_MARKER_REASON = "cursor_finished_without_marker"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _cursor_task_marker(commit_msg: str, expected_task: str, *, allow_trailing_coauthor: bool = False) -> Optional[str]:
+    """Return 'done' or 'ask' for an exact last-line Cursor-Task marker, or (when allowed) one followed only by Co-authored-by and blank lines."""
     if not isinstance(commit_msg, str) or not expected_task:
         return None
     # Drop the final line terminator while preserving any stored blank line.
     text = commit_msg.replace("\r\n", "\n").removesuffix("\n")
     if not text:
         return None
-    last_line = text.rsplit("\n", 1)[-1]
-    if last_line == f"Cursor-Task: {expected_task} done":
+    done_line = f"Cursor-Task: {expected_task} done"
+    ask_line = f"Cursor-Task: {expected_task} ask"
+    lines = text.split("\n")
+    last_line = lines[-1]
+    if last_line == done_line:
         return "done"
-    if last_line == f"Cursor-Task: {expected_task} ask":
+    if last_line == ask_line:
+        return "ask"
+    if not allow_trailing_coauthor:
+        return None
+    idx = len(lines) - 1
+    while idx >= 0 and (not lines[idx].strip() or _CO_AUTHORED_BY_LINE_RE.match(lines[idx])):
+        idx -= 1
+    if idx < 0:
+        return None
+    if lines[idx] == done_line:
+        return "done"
+    if lines[idx] == ask_line:
         return "ask"
     return None
-def _verify_cursor_branch(
+
+
+def _extract_cursor_api_base(script_path: Optional[str]) -> Optional[str]:
+    """Read the C_API_BASE assignment from the configured dispatch script text without executing it."""
+    if not script_path:
+        return None
+    validated, err = _valid_script(script_path, False, tag="cursor")
+    if err or not validated:
+        return None
+    fd = -1
+    try:
+        fd = os.open(validated, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _CURSOR_STATUS_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_CURSOR_STATUS_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if len(raw) > _CURSOR_STATUS_MAX_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    base: Optional[str] = None
+    for line in text.replace("\r\n", "\n").split("\n"):
+        m = _CURSOR_API_BASE_ASSIGN_RE.match(line)
+        if m is not None:
+            base = m.group(1) or m.group(2) or m.group(3)
+    if not base or any(ch.isspace() for ch in base) or _ledger.has_disallowed_control_or_format_char(base):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        _ = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.path not in ("", "/")
+        or "?" in base
+        or "#" in base
+    ):
+        return None
+    return base.rstrip("/")
+
+
+def _cursor_status_agent_id(
+    events: Sequence[Mapping[str, Any]],
+    execution: exec_local.ExecutionResult,
+    branch: str,
+) -> Optional[str]:
+    """Return the current ledger submit's agent id when attempt, fence, and branch match this collect."""
+    if (
+        not execution.node_id
+        or type(execution.attempt_id) is not int
+        or type(execution.fence) is not int
+        or not branch
+    ):
+        return None
+    current = next(
+        (
+            ev
+            for ev in reversed(events)
+            if ev.get("type") == "submit"
+            and ev.get("node") == execution.node_id
+            and ev.get("placement") in (None, PLACEMENT)
+            and ev.get("attempt") == execution.attempt_id
+            and ev.get("fence") == execution.fence
+            and ev.get("branch") == branch
+            and ev.get("status") in (None, "submitted")
+            and ev.get("state") in (None, "submitted")
+        ),
+        None,
+    )
+    if current is None:
+        return None
+    aid = current.get("sample_ref")
+    return aid if _valid_agent_id(aid) else None
+
+
+def _read_cursor_api_key_for_status(
+    config_dir: Any,
+    *,
+    repo_roots: Sequence[str],
+    state_roots: Sequence[str],
+) -> Optional[str]:
+    """Load the cursor_cloud key file lazily for status GET using the lane's regular/owner/0600 checks."""
+    try:
+        doc = exec_local._read_regular_json(
+            policy.resolve_config_dir(config_dir) / "local-exec.json",
+            missing_code="missing_exec_config",
+            invalid_code="invalid_exec_config",
+        )
+    except exec_local.ExecLocalError:
+        return None
+    cc = doc.get("cursor_cloud")
+    if type(cc) is not dict:
+        return None
+    raw_key_file = cc.get("key_file")
+    if raw_key_file is None:
+        return None
+    val_p, perr = _valid_cursor_path(
+        raw_key_file,
+        field="key_file",
+        require_private=True,
+        repo_roots=repo_roots,
+        state_roots=state_roots,
+    )
+    if perr or not val_p:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    parts = pathlib.Path(val_p).parts
+    try:
+        st0 = os.lstat(val_p)
+        if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
+            return None
+        parent_fd = os.open(parts[0], flags | os.O_DIRECTORY)
+        try:
+            for part in parts[1:-1]:
+                child_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = child_fd
+            fd = os.open(parts[-1], flags | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
+            try:
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or (hasattr(os, "getuid") and st.st_uid != os.getuid())
+                    or stat.S_IMODE(st.st_mode) != 0o600
+                    or st.st_ino != st0.st_ino
+                    or st.st_dev != st0.st_dev
+                    or st.st_size > 4096
+                ):
+                    return None
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read(4097)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        finally:
+            os.close(parent_fd)
+        st2 = os.lstat(val_p)
+        if (
+            stat.S_ISLNK(st2.st_mode)
+            or not stat.S_ISREG(st2.st_mode)
+            or (hasattr(os, "getuid") and st2.st_uid != os.getuid())
+            or stat.S_IMODE(st2.st_mode) != 0o600
+            or st2.st_ino != st.st_ino
+            or st2.st_dev != st.st_dev
+        ):
+            return None
+        if len(raw) > 4096:
+            return None
+        key = raw.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return key if len(key) >= 8 else None
+
+
+def _json_echoes_secret(obj: Any, key: str, b64: str) -> bool:
+    pending = [obj]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str) and (key in value or b64 in value):
+            return True
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
+def _fetch_cursor_agent_status(
+    api_base: str,
+    agent_id: str,
+    *,
+    config_dir: Any,
+    repo_roots: Sequence[str],
+    state_roots: Sequence[str],
+) -> str:
+    """Send one fixed GET <api_base>/v0/agents/<agent_id>; return 'FINISHED', 'RUNNING', or 'error'."""
+    if not _valid_agent_id(agent_id):
+        return "error"
+    key = _read_cursor_api_key_for_status(config_dir, repo_roots=repo_roots, state_roots=state_roots)
+    if not key:
+        return "error"
+    b64 = base64.b64encode((key + ":").encode("utf-8")).decode("ascii")
+    parsed = urllib.parse.urlparse(api_base)
+    url = f"{api_base}/v0/agents/{agent_id}"
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Authorization", "Basic " + b64)
+    handlers: List[Any] = [_NoRedirectHandler]
+    if parsed.hostname == "127.0.0.1":
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=_CURSOR_STATUS_TIMEOUT_S) as resp:
+            length = resp.headers.get("Content-Length")
+            expected = None
+            if length is not None:
+                if not re.fullmatch(r"[0-9]+", length):
+                    return "error"
+                expected = int(length)
+                if expected > _CURSOR_STATUS_MAX_BYTES:
+                    return "error"
+            data = resp.read(_CURSOR_STATUS_MAX_BYTES)
+            if expected is not None and len(data) != expected:
+                return "error"
+            # Without a declared length a full buffer could be a truncated prefix.
+            if expected is None and len(data) == _CURSOR_STATUS_MAX_BYTES:
+                return "error"
+    except urllib.error.HTTPError as exc:
+        with contextlib.suppress(Exception):
+            exc.close()
+        return "error"
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError):
+        return "error"
+    if key.encode("utf-8") in data or b64.encode("ascii") in data:
+        return "error"
+    try:
+        obj = json.loads(data.decode("utf-8"), parse_constant=accept._reject_json_constant, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return "error"
+    if type(obj) is not dict:
+        return "error"
+    if _json_echoes_secret(obj, key, b64):
+        return "error"
+    resp_id = obj.get("id")
+    resp_status = obj.get("status")
+    if type(resp_id) is not str or type(resp_status) is not str:
+        return "error"
+    if resp_id != agent_id:
+        return "error"
+    if resp_status == "FINISHED":
+        return "FINISHED"
+    if resp_status == "RUNNING":
+        return "RUNNING"
+    return "error"
+
+
+def _inspect_cursor_branch(
     git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, expected_task: str,
     owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float,
-    *, push_credential=None, require_changes: bool = True,
-) -> Tuple[str, Optional[str]]:
+    *, push_credential=None, require_changes: bool = True, allow_trailing_coauthor: bool = False,
+) -> Tuple[str, Optional[str], Optional[str]]:
     """Inspect a stable cursor_cloud head in one blobless fetch; CLOUD_ASK.md content is never read."""
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     with _fetched_bare(
@@ -651,38 +933,55 @@ def _verify_cursor_branch(
         push_credential=push_credential, extra_fetch_args=("--filter=blob:none",),
     ) as (bare, _, _, run, ferr):
         if ferr:
-            return ("refused" if ferr in _CRED_REFUSE_ERRORS else "failed"), ferr
+            return ("refused" if ferr in _CRED_REFUSE_ERRORS else "failed"), ferr, None
         if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)):
-            return "failed", "cursor_fetch_failed"
+            return "failed", "cursor_fetch_failed", None
         msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
-        marker = _cursor_task_marker(msg, expected_task)
+        marker = _cursor_task_marker(msg, expected_task, allow_trailing_coauthor=allow_trailing_coauthor)
+        trailing_marker = (
+            None
+            if (marker is not None or allow_trailing_coauthor)
+            else _cursor_task_marker(msg, expected_task, allow_trailing_coauthor=True)
+        )
         ancestor, ancestor_err = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
         if ancestor_err or ancestor is None:
-            return "failed", "cursor_head_not_descendant"
+            return "failed", "cursor_head_not_descendant", None
         if ancestor.returncode != 0:
             # Fetching only the task ref can leave an off-base tip without the base object.
-            return ("pending", None) if marker is None else ("failed", "cursor_head_not_descendant")
+            return ("pending", None, trailing_marker) if marker is None else ("failed", "cursor_head_not_descendant", None)
         if marker == "ask":
-            return "needs_human", None
+            return "needs_human", None, None
         if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")):
-            return "failed", "cursor_out_of_scope"
+            return "failed", "cursor_out_of_scope", None
         out = dif[0].stdout
         if out and not out.endswith("\x00"):
-            return "failed", "cursor_out_of_scope"
+            return "failed", "cursor_out_of_scope", None
         rows, perr = accept._parse_git_diff_raw_z(out)
         if perr:
-            return "failed", "cursor_out_of_scope"
+            return "failed", "cursor_out_of_scope", None
         if any(row in _CLOUD_ASK_ADD_ROWS for row in rows):
-            return "needs_human", None
+            return "needs_human", None, None
         if marker != "done":
-            return "pending", None
+            return "pending", None, trailing_marker
         if not rows:
-            return ("failed", "cursor_empty_change") if require_changes else ("pushed", None)
+            return ("failed", "cursor_empty_change", None) if require_changes else ("pushed", None, None)
         if any(om not in accept.ALLOWED_GIT_FILE_MODES or nm not in accept.ALLOWED_GIT_FILE_MODES for om, nm, _, _ in rows):
-            return "failed", "cursor_link_entry"
+            return "failed", "cursor_link_entry", None
         if any(accept._is_forbidden_git_config_path(p) or not _path_owned(p, owned_files) for _, _, _, p in rows):
-            return "failed", "cursor_out_of_scope"
-        return "pushed", None
+            return "failed", "cursor_out_of_scope", None
+        return "pushed", None, None
+
+
+def _verify_cursor_branch(
+    git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, expected_task: str,
+    owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float,
+    *, push_credential=None, require_changes: bool = True, allow_trailing_coauthor: bool = False,
+) -> Tuple[str, Optional[str]]:
+    verdict, fail_reason, _ = _inspect_cursor_branch(
+        git_cmd, url, branch, commit_sha, base_sha, expected_task, owned_files, state_dir, repo_roots, git_runner, timeout,
+        push_credential=push_credential, require_changes=require_changes, allow_trailing_coauthor=allow_trailing_coauthor,
+    )
+    return verdict, fail_reason
 def _ask_only_diff(seen: Sequence[Any]) -> bool:
     """True when the one captured diff is exactly one added regular CLOUD_ASK.md. File content is never read."""
     if len(seen) != 1: return False
@@ -762,20 +1061,26 @@ def _poll_cursor_branch(
     owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner,
     timeout_s: float, poll_s: float, mono: Callable[[], float], slp: Callable[[float], None],
     *, push_credential=None, require_changes: bool = True,
+    status_fn: Optional[Callable[[], str]] = None,
 ) -> Tuple[str, Optional[str], Optional[str]]:
     """Poll until a stable head carries the task's done/ask marker or adds CLOUD_ASK.md, else wait until timeout."""
-    deadline, prev_sha = mono() + timeout_s, None
+    orig_deadline = mono() + timeout_s
+    finished_deadline: Optional[float] = None
+    prev_sha: Optional[str] = None
     stale_set = set(stale_shas)
-    pending_shas = set()
+    pending_shas: Dict[str, Optional[str]] = {}
     while True:
-        sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential)
+        cur_deadline = finished_deadline if finished_deadline is not None else orig_deadline
+        sha, poll_err = _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, cur_deadline - mono())), repo_roots, push_credential=push_credential)
         if poll_err: return "refused", None, poll_err
-        if sha is not None and sha == prev_sha:
+        # During the grace period the final poll can be the first to see the
+        # delivery. The inspection itself verifies the fetched tip against sha.
+        if sha is not None and (sha == prev_sha or finished_deadline is not None):
             # Publishing the base can be the first step of a new dispatch.
             if sha in stale_set and sha != base_sha:
                 return "failed", sha, "cursor_stale_head"
             if sha not in pending_shas:
-                verdict, fail_reason = _verify_cursor_branch(
+                verdict, fail_reason, trailing_marker = _inspect_cursor_branch(
                     git_cmd, url, br, sha, base_sha, expected_task, owned_files,
                     state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
                     push_credential=push_credential, require_changes=require_changes,
@@ -784,12 +1089,47 @@ def _poll_cursor_branch(
                     # The fetch observed a different tip, so stability must be established anew.
                     sha = None
                 elif verdict == "pending":
-                    pending_shas.add(sha)
+                    pending_shas[sha] = trailing_marker
                 else:
                     if sha in stale_set and verdict != "refused":
                         return "failed", sha, "cursor_stale_head"
                     return verdict, sha, fail_reason
-        if (rem := deadline - mono()) <= 0:
+            if sha is not None and sha in pending_shas and status_fn is not None:
+                trailing_marker = pending_shas[sha]
+                if finished_deadline is None or trailing_marker is not None:
+                    agent_status = status_fn()
+                    if agent_status == "FINISHED":
+                        if trailing_marker is not None:
+                            fresh_deadline = finished_deadline if finished_deadline is not None else orig_deadline
+                            fresh_sha, fresh_err = _poll_ls_remote(
+                                git_cmd, url, br, git_runner,
+                                min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, fresh_deadline - mono())),
+                                repo_roots, push_credential=push_credential,
+                            )
+                            if fresh_err:
+                                return "refused", None, fresh_err
+                            if fresh_sha == sha:
+                                verdict, fail_reason, _ = _inspect_cursor_branch(
+                                    git_cmd, url, br, sha, base_sha, expected_task, owned_files,
+                                    state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
+                                    push_credential=push_credential, require_changes=require_changes,
+                                    allow_trailing_coauthor=True,
+                                )
+                                if fail_reason == "cursor_stale_head":
+                                    sha = None
+                                elif verdict != "pending":
+                                    if sha in stale_set and verdict != "refused":
+                                        return "failed", sha, "cursor_stale_head"
+                                    return verdict, sha, fail_reason
+                            else:
+                                # Head moved after FINISHED: discard this answer and keep polling.
+                                sha = fresh_sha
+                        elif finished_deadline is None:
+                            finished_deadline = mono() + _CURSOR_FINISHED_GRACE_S
+        cur_deadline = finished_deadline if finished_deadline is not None else orig_deadline
+        if (rem := cur_deadline - mono()) <= 0:
+            if finished_deadline is not None:
+                return "timeout", None, _CURSOR_FINISHED_WITHOUT_MARKER_REASON
             return "timeout", None, None
         prev_sha = sha
         slp(min(poll_s, rem))
@@ -1064,14 +1404,16 @@ def _prepare_collect(execution: exec_local.ExecutionResult, *, ledger: _ledger.L
     err = ("not_submitted" if (not ok_st or not (aid and tid and br)) else "invalid_timeout" if (timeout_s is not None and not remote_dispatch._valid_wait_timeout(timeout_s)) else "invalid_poll_s" if (poll_s is not None and not _valid_poll_s(poll_s)) else "invalid_collect_args" if (not ids_ok or ts is None) else sd_err if sd_err else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else "missing_push_url" if not accept._is_valid_push_url(url) else "tmpdir_inside_repo" if _unsafe_tmpdir(repo_roots) else None)
     if err: return None, err
     with ledger.exclusive_lock():
-        sub_ev, st_err = remote_dispatch._submit_state(ledger.read_events(), execution)
+        events = ledger.read_events()
+        sub_ev, st_err = remote_dispatch._submit_state(events, execution)
         if st_err:
             if st_err == "already_collected" and (placement == "claude_cloud" or (sub_ev and sub_ev.get("placement") == "claude_cloud")) and _check_claude_attempt_fenced(state_dir, execution):
                 return None, "claude_cloud_stale_attempt"
             return None, st_err
         if require_submit and sub_ev is None: return None, "missing_submit"
         eff_pl, submit_ts = (placement or (sub_ev.get("placement") if sub_ev else None) or PLACEMENT), (sub_ev.get("timestamp") if sub_ev else None)
-    return (sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br), None
+        status_aid = _cursor_status_agent_id(events, execution, br) if eff_pl == PLACEMENT else None
+    return (sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br, status_aid), None
 def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str], base_sha: Optional[str], state_dir: Optional[str], repo_roots: Sequence[str], git_runner, timeout: float, *, expected_digest: Optional[str] = None, push_credential=None, scratch_dir_name: str = "cursor_scratch") -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if not state_dir or not url: return None, None, rule_bundle.RULES_UNREADABLE_REASON
     start_sha = _valid_sha(base_ref) if isinstance(base_ref, str) else None
@@ -1314,12 +1656,17 @@ def execute_cursor_cloud(dispatch: exec_local.DispatchRecord, *, placement: str,
     eff_p = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
     return _dispatch_cursor_core(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, eff_p=eff_p, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, cursor_config=_cursor_config)[0]
 def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, poll_s: Optional[float] = None, placement: Optional[str] = None, config_dir=None, git_runner=None, now=None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None, owned_files: Optional[Sequence[str]] = None) -> remote_dispatch.CollectResult:
-    """Poll git ls-remote until branch head is stable, verify ancestry and owned_files in a scratch bare clone, and record receipt."""
+    """Poll git ls-remote until branch head is stable, verify ancestry and owned_files in a scratch bare clone, and record receipt.
+
+    The engine never sends a follow-up to an agent: a rework is a new agent with its own submit,
+    and the dispatch script only creates agents. This acceptance must not run while a follow-up is
+    open, should one ever be added.
+    """
     refuse = lambda r: remote_dispatch.CollectResult("refused", execution.dispatch_id, execution.task_id, execution.branch, None, r)
     slp, mono = (time.sleep if sleep_fn is None else sleep_fn), (time.monotonic if monotonic_fn is None else monotonic_fn)
     prep, err = _prepare_collect(execution, ledger=ledger, timeout_s=timeout_s, poll_s=poll_s, placement=placement, config_dir=config_dir, now=now)
     if err or prep is None: return refuse(err or "invalid_collect_args")
-    sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br = prep
+    sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, br, status_aid = prep
     meta: Dict[str, Any] = {}
     if execution.node_id and execution.attempt_id and os.path.lexists(mp := _meta_path(state_dir, tid, execution.node_id, execution.attempt_id)):
         try: meta = policy.read_config_object(pathlib.Path(mp), allow_checkout=True)
@@ -1465,11 +1812,26 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         return remote_dispatch.CollectResult(outcome, aid, tid, adopted_br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
     expected_task = br[len("workro/"):] if br.startswith("workro/") else ""
     if not expected_task: return refuse("invalid_collect_args")
+    status_fn: Optional[Callable[[], str]] = None
+    if eff_pl == PLACEMENT and execution.node_type != "review" and status_aid is not None:
+        api_base = _extract_cursor_api_base(cfg.get("dispatch_script"))
+        if api_base is not None:
+            state_roots = _state_dir_roots(state_dir)
+            def _query_status() -> str:
+                return _fetch_cursor_agent_status(
+                    api_base,
+                    status_aid,
+                    config_dir=config_dir,
+                    repo_roots=repo_roots,
+                    state_roots=state_roots,
+                )
+            status_fn = _query_status
     verdict, commit_sha, fail_reason = _poll_cursor_branch(
         lcfg.git_cmd, url, br, base_sha, expected_task, tuple(stale_shas), eff_owned, state_dir, repo_roots, git_runner,
         float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s),
         float(cfg["poll_s"] if poll_s is None else poll_s),
         mono, slp, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"),
+        status_fn=status_fn,
     )
     if verdict == "refused": return refuse(fail_reason or "ls_remote_failed")
     rec_ts = ts if now is not None else time.time()
@@ -1481,7 +1843,8 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     elif verdict == "pushed" and commit_sha:
         outcome, ev_kw, out_sha = "pushed", dict(state="completed", status="completed", reason="pushed", exit_code=0, branch=br, commit=commit_sha), commit_sha
     else:
-        outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason="cursor_cloud_collect_timeout", exit_code=124), None
+        timeout_reason = fail_reason if fail_reason == _CURSOR_FINISHED_WITHOUT_MARKER_REASON else "cursor_cloud_collect_timeout"
+        outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason=timeout_reason, exit_code=124), None
     if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
     return remote_dispatch.CollectResult(outcome, aid, tid, br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
 
@@ -1781,7 +2144,7 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
     slp, mono = (time.sleep if sleep_fn is None else sleep_fn), (time.monotonic if monotonic_fn is None else monotonic_fn)
     prep, err = _prepare_collect(ex, ledger=ledger, timeout_s=timeout_s, poll_s=poll_s, placement=placement, config_dir=config_dir, now=now, branch_override=caller_br, aid_override=aid, status_ok=st_ok, require_submit=True)
     if err or prep is None: return refuse(err or "invalid_collect_args")
-    sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, caller_br = prep
+    sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, caller_br, _ = prep
     claude = eff_pl == "claude_cloud"
     rec_branch, rec_nonce, rec_sha, rec_aid, rec_vf, raw_exp = sub_ev.get("branch"), sub_ev.get("review_nonce"), sub_ev.get("receipt_sha"), sub_ev.get("dispatched_agent_id"), (sub_ev.get("review_verdict_file") or DEFAULT_REVIEW_VERDICT_FILE), sub_ev.get("expires_at")
     rec_exp = float(raw_exp) if (type(raw_exp) in (int, float) and math.isfinite(raw_exp) and raw_exp >= 0) else None

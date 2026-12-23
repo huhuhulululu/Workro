@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unittest
 from unittest.mock import patch
@@ -115,6 +124,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         *,
         now: float = 1700000030.0,
         fake_clock=None,
+        owned_files: Optional[Sequence[str]] = None,
     ) -> Tuple[remote_dispatch.CollectResult, List[Dict[str, Any]], Dict[str, Any]]:
         clock, mono, slp = self._fake_clock() if fake_clock is None else fake_clock
         cres = cursor_cloud.collect_cursor_cloud(
@@ -125,6 +135,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
             now=now,
             sleep_fn=slp,
             monotonic_fn=mono,
+            owned_files=owned_files,
         )
         events = ledger.read_events()
         for ev in events:
@@ -497,6 +508,661 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         )
         cres2, _, _ = self._collect(ledger2, ex2, off_git)
         self.assertEqual((cres2.outcome, cres2.reason, cres2.commit), ("failed", "cursor_head_not_descendant", None))
+
+    def _start_status_standin(
+        self,
+        responder: Callable[[str, str, int], Tuple[int, Dict[str, str], bytes]],
+    ) -> Tuple[int, List[Dict[str, str]]]:
+        """Start a loopback status stand-in on 127.0.0.1 and record every GET request."""
+        requests: List[Dict[str, str]] = []
+        lock = threading.Lock()
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                with lock:
+                    idx = len(requests)
+                    requests.append({"method": "GET", "path": self.path, "auth": auth})
+                code, hdrs, body = responder(self.path, auth, idx)
+                self.send_response(code)
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                if "Content-Length" not in hdrs:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    try:
+                        self.wfile.write(body)
+                    except OSError:
+                        pass
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        httpd.daemon_threads = True
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+
+        def _stop() -> None:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return httpd.server_address[1], requests
+
+    def _configure_status_dispatch(
+        self,
+        task_id: str,
+        *,
+        api_base: Optional[str],
+        agent_id: str = "ag_neutral_001",
+        neutral_key: str = "neutral-key-alpha-9001",
+        wait_timeout_s: float = 20.0,
+        poll_s: float = 5.0,
+        attempt_id: int = 1,
+        state_tag: str = "",
+    ) -> Tuple[Ledger, exec_local.ExecutionResult, Path]:
+        script_path = self.root / f"status_dispatch_{task_id}_{attempt_id}{state_tag}.sh"
+        assign_line = f'C_API_BASE="{api_base}"\n' if api_base is not None else ""
+        script_path.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"{assign_line}"
+            'TASK=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--task" ] && [ "$#" -ge 2 ]; then TASK="$2"; shift 2; else shift; fi\n'
+            "done\n"
+            f'printf "agent=%s branch=workro/%s url=http://127.0.0.1/agents/%s\\n" "{agent_id}" "$TASK" "{agent_id}"\n',
+            encoding="utf-8",
+        )
+        script_path.chmod(0o700)
+        self._configure_cursor_env(
+            dispatch_script=str(script_path),
+            include_repos=False,
+            wait_timeout_s=wait_timeout_s,
+            poll_s=poll_s,
+        )
+        key_path = self.root / "cursor-fixture.key"
+        key_path.write_text(neutral_key + "\n", encoding="utf-8")
+        key_path.chmod(0o600)
+        ledger = Ledger(str(self.root / f"state_{task_id}_{attempt_id}{state_tag}"))
+        rec = self._make_record(
+            node_id=task_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            fence=attempt_id,
+            branch=f"workro/{remote_dispatch._cloud_task(task_id, attempt_id)}",
+        )
+        ex = cursor_cloud.execute_cursor_cloud(
+            rec,
+            placement="cursor_cloud",
+            ledger=ledger,
+            handover={"node": task_id, "data_level": "normal"},
+            config_dir=self.config_dir,
+            now=1700000000.0,
+        )
+        self.assertEqual(ex.status, "submitted", ex.reason)
+        return ledger, ex, key_path
+
+    # Acceptance A: done marker, then Co-authored-by line, FINISHED, same head on read after answer -> pushed.
+    def test_a_trailing_coauthor_done_and_ask_with_finished_and_same_head(self) -> None:
+        neutral_key = "neutral-key-alpha-9001"
+        expected_auth = "Basic " + base64.b64encode((neutral_key + ":").encode("utf-8")).decode("ascii")
+        agent_id = "ag_neutral_001"
+        port, reqs = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        api_base = f"http://127.0.0.1:{port}"
+
+        # 1. Done marker followed by one Co-authored-by line -> pushed (also verify proxy bypass on 127.0.0.1).
+        for label, msg in (
+            ("single_coauthor", "implement fix\n\nCursor-Task: a-done done\nCo-authored-by: Synthetic Helper\n"),
+            ("mixed_case_ws_and_blanks", "implement fix\n\nCursor-Task: a-done done\n\n  CO-AUTHORED-BY : Helper One\n\tco-authored-by: Helper Two\n\n"),
+        ):
+            with self.subTest(case=label):
+                reqs.clear()
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "a-done", api_base=api_base, agent_id=agent_id, neutral_key=neutral_key, state_tag=f"_{label}",
+                )
+                ls_count = [0]
+                def ls_remote(*a, **kw):
+                    ls_count[0] += 1
+                    return exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", "")
+                fake_git = self._make_fake_git(ls_remote, commits={_SHA_A: (msg, (_SRC_MOD,), True)})
+                with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+                    cres, receipts, _ = self._collect(ledger, ex, fake_git)
+                self.assertEqual((cres.outcome, cres.reason, cres.exit_code, cres.commit), ("pushed", "pushed", 0, _SHA_A))
+                self.assertEqual([r["status"] for r in receipts], ["completed"])
+                self.assertEqual(len(reqs), 1)
+                self.assertEqual(reqs[0], {"method": "GET", "path": f"/v0/agents/{agent_id}", "auth": expected_auth})
+                # Two polls to establish stability + one fresh ls-remote after FINISHED.
+                self.assertEqual(ls_count[0], 3)
+
+        # 2. Ask marker followed by Co-authored-by line + FINISHED -> needs_human.
+        reqs.clear()
+        ledger_ask, ex_ask, _ = self._configure_status_dispatch(
+            "a-ask", api_base=api_base, agent_id=agent_id, neutral_key=neutral_key,
+        )
+        ask_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex_ask.branch}\n", ""),
+            commits={_SHA_A: ("question\n\nCursor-Task: a-ask ask\nCo-authored-by: Synthetic Helper\n", (_SRC_MOD,), True)},
+        )
+        cres_ask, receipts_ask, _ = self._collect(ledger_ask, ex_ask, ask_git)
+        self.assertEqual((cres_ask.outcome, cres_ask.reason, cres_ask.exit_code, cres_ask.commit), ("needs_human", "needs_human", 20, None))
+        self.assertEqual([r["status"] for r in receipts_ask], ["needs_human"])
+        self.assertEqual(len(reqs), 1)
+
+        # 3. Existing checks (ancestry, file modes, scope) stay enforced in full after FINISHED + same head.
+        for label, rows, is_anc, exp_reason in (
+            ("off_base", (_SRC_MOD,), False, "cursor_head_not_descendant"),
+            ("symlink_mode", (_SRC_MOD, ("000000", "120000", "A", "src/link")), True, "cursor_link_entry"),
+            ("out_of_scope", (("100644", "100644", "M", "README.md"),), True, "cursor_out_of_scope"),
+        ):
+            with self.subTest(gate_check=label):
+                reqs.clear()
+                ledger_g, ex_g, _ = self._configure_status_dispatch(
+                    f"a-g-{label[:4]}", api_base=api_base, agent_id=agent_id, neutral_key=neutral_key, state_tag=f"_{label}",
+                )
+                task_name = ex_g.branch[len("workro/"):]
+                g_git = self._make_fake_git(
+                    lambda *a, br=ex_g.branch, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{br}\n", ""),
+                    commits={_SHA_A: (f"work\n\nCursor-Task: {task_name} done\nCo-authored-by: Helper\n", rows, is_anc)},
+                )
+                cres_g, _, _ = self._collect(ledger_g, ex_g, g_git)
+                self.assertEqual((cres_g.outcome, cres_g.reason, cres_g.commit), ("failed", exp_reason, None))
+                self.assertEqual(len(reqs), 1)
+
+    # Acceptance B: RUNNING leaves pending; later FINISHED on same unchanged head collects; status asked again.
+    def test_b_running_then_finished_asks_again_on_unchanged_head(self) -> None:
+        agent_id = "ag_neutral_002"
+        statuses = ["RUNNING", "RUNNING", "FINISHED"]
+        port, reqs = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": statuses[min(idx, len(statuses) - 1)]}).encode("utf-8"),
+            )
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "b-run", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=30.0, poll_s=5.0,
+        )
+        calls: List[List[str]] = []
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: ("work\n\nCursor-Task: b-run done\nCo-authored-by: Synthetic Helper\n", (_SRC_MOD,), True)},
+            calls=calls,
+        )
+        cres, receipts, clock = self._collect(ledger, ex, fake_git)
+        self.assertEqual((cres.outcome, cres.reason, cres.commit), ("pushed", "pushed", _SHA_A))
+        self.assertEqual([r["status"] for r in receipts], ["completed"])
+        self.assertEqual(len(reqs), 3)
+        self.assertEqual(clock["sleeps"], [5.0, 5.0, 5.0])
+        # Initial inspection fetch + final verification fetch only (no redundant fetch on RUNNING polls).
+        self.assertEqual(sum(1 for argv in calls if "fetch" in argv), 2)
+
+    # Acceptance C: head moves between FINISHED answer and fresh read -> discarded, not collected on old answer.
+    def test_c_head_moves_after_finished_discards_answer(self) -> None:
+        agent_id = "ag_neutral_003"
+        # Subtest 1: FINISHED on _SHA_A, fresh read sees _SHA_B; next poll status returns RUNNING -> not collected on old FINISHED.
+        statuses_1 = ["FINISHED", "RUNNING", "RUNNING", "RUNNING"]
+        port1, reqs1 = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": statuses_1[min(idx, len(statuses_1) - 1)]}).encode("utf-8"),
+            )
+        )
+        ledger1, ex1, _ = self._configure_status_dispatch(
+            "c-move1", api_base=f"http://127.0.0.1:{port1}", agent_id=agent_id, wait_timeout_s=15.0, poll_s=5.0,
+        )
+        ls_seq1 = [_SHA_A, _SHA_A, _SHA_B, _SHA_B, _SHA_B]
+        fake_git1 = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{ls_seq1.pop(0) if ls_seq1 else _SHA_B}\trefs/heads/{ex1.branch}\n", ""),
+            commits={
+                _SHA_A: ("v1\n\nCursor-Task: c-move1 done\nCo-authored-by: Helper\n", (_SRC_MOD,), True),
+                _SHA_B: ("v2\n\nCursor-Task: c-move1 done\nCo-authored-by: Helper\n", (_SRC_MOD,), True),
+            },
+        )
+        cres1, _, _ = self._collect(ledger1, ex1, fake_git1)
+        self.assertEqual((cres1.outcome, cres1.reason, cres1.commit), ("timeout", "cursor_cloud_collect_timeout", None))
+        self.assertGreaterEqual(len(reqs1), 2)
+
+        # Subtest 2: FINISHED on _SHA_A, fresh read sees _SHA_B; later FINISHED + fresh read _SHA_B collects _SHA_B.
+        port2, reqs2 = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        ledger2, ex2, _ = self._configure_status_dispatch(
+            "c-move2", api_base=f"http://127.0.0.1:{port2}", agent_id=agent_id, wait_timeout_s=30.0, poll_s=5.0,
+        )
+        ls_seq2 = [_SHA_A, _SHA_A, _SHA_B, _SHA_B, _SHA_B]
+        fake_git2 = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{ls_seq2.pop(0) if ls_seq2 else _SHA_B}\trefs/heads/{ex2.branch}\n", ""),
+            commits={
+                _SHA_A: ("v1\n\nCursor-Task: c-move2 done\nCo-authored-by: Helper\n", (_SRC_MOD,), True),
+                _SHA_B: ("v2\n\nCursor-Task: c-move2 done\nCo-authored-by: Helper\n", (_SRC_MOD,), True),
+            },
+        )
+        cres2, _, _ = self._collect(ledger2, ex2, fake_git2)
+        self.assertEqual((cres2.outcome, cres2.reason, cres2.commit), ("pushed", "pushed", _SHA_B))
+        self.assertEqual(len(reqs2), 2)
+
+    # Acceptance D: done marker followed by any non-blank non-Co-authored-by line never counts even when FINISHED.
+    def test_d_non_coauthor_line_after_marker_never_counts(self) -> None:
+        agent_id = "ag_neutral_004"
+        port, reqs = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        cases = (
+            ("other_trailer", "Cursor-Task: d-bad done\nSigned-off-by: Synthetic\n"),
+            ("prose_mention", "Cursor-Task: d-bad done\nMentioning Co-authored-by: Helper in prose\n"),
+            ("missing_colon", "Cursor-Task: d-bad done\nCo-authored-by Helper\n"),
+            ("line_then_coauthor", "Cursor-Task: d-bad done\nextra line\nCo-authored-by: Helper\n"),
+        )
+        for label, msg in cases:
+            with self.subTest(case=label):
+                reqs.clear()
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "d-bad", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+                    wait_timeout_s=300.0, poll_s=15.0, state_tag=f"_{label}",
+                )
+                fake_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: (msg, (_SRC_MOD,), True)},
+                )
+                cres, receipts, clock = self._collect(ledger, ex, fake_git)
+                self.assertEqual((cres.outcome, cres.reason, cres.exit_code, cres.commit), ("timeout", "cursor_finished_without_marker", 124, None))
+                self.assertEqual(clock["now"], 175.0)  # 100 + 15 (stability) + 60 (grace)
+                self.assertEqual(len(reqs), 1)
+                self.assertEqual(receipts[-1]["reason"], "cursor_finished_without_marker")
+
+    # Acceptance E: another task's marker followed by Co-authored-by never counts even when FINISHED.
+    def test_e_other_task_marker_with_coauthor_never_counts(self) -> None:
+        agent_id = "ag_neutral_005"
+        port, reqs = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        for label, msg in (
+            ("other_done", "Cursor-Task: other-task done\nCo-authored-by: Helper\n"),
+            ("other_ask", "Cursor-Task: other-task ask\nCo-authored-by: Helper\n"),
+        ):
+            with self.subTest(case=label):
+                reqs.clear()
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "e-own", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+                    wait_timeout_s=300.0, poll_s=15.0, state_tag=f"_{label}",
+                )
+                fake_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: (msg, (_SRC_MOD,), True)},
+                )
+                cres, _, clock = self._collect(ledger, ex, fake_git)
+                self.assertEqual((cres.outcome, cres.reason, cres.exit_code, cres.commit), ("timeout", "cursor_finished_without_marker", 124, None))
+                self.assertEqual(clock["now"], 175.0)
+                self.assertEqual(len(reqs), 1)
+
+    # Acceptance F: FINISHED without marker polls 60s -> cursor_finished_without_marker; re-collect works; arrival within 60s collects.
+    def test_f_finished_without_marker_60s_grace_recollect_and_late_arrival(self) -> None:
+        agent_id = "ag_neutral_006"
+        port, reqs = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        # 1. Polls for 60 more seconds (not full 600s wait_timeout_s), ends as backpressure, and later collect works.
+        ledger, ex, _ = self._configure_status_dispatch(
+            "f-grace", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=600.0, poll_s=15.0,
+        )
+        wip_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: ("wip without marker\n", (_SRC_MOD,), True)},
+        )
+        cres, receipts, clock = self._collect(ledger, ex, wip_git)
+        self.assertEqual((cres.outcome, cres.reason, cres.exit_code, cres.commit), ("timeout", "cursor_finished_without_marker", 124, None))
+        # t=100 first poll, t=115 stable + FINISHED -> +60s = 175.0 (4 sleeps of 15s after FINISHED).
+        self.assertEqual(clock["now"], 175.0)
+        self.assertEqual(clock["sleeps"], [15.0, 15.0, 15.0, 15.0, 15.0])
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(
+            (receipts[0]["state"], receipts[0]["status"], receipts[0]["exit_code"], receipts[0]["reason"]),
+            ("retryable_failed", "backpressure", 124, "cursor_finished_without_marker"),
+        )
+        # The later collect must still query this attempt after a newer submit.
+        submit = next(ev for ev in ledger.read_events() if ev["type"] == "submit")
+        ledger.append(dict(submit, attempt=2, fence=2, branch="workro/f-grace-2",
+                           sample_ref="ag_next_attempt", timestamp=1700000100.0))
+        reqs.clear()
+        later_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_B: ("done\n\nCursor-Task: f-grace done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+        )
+        cres2, receipts2, _ = self._collect(ledger, ex, later_git, now=1700000200.0)
+        self.assertEqual((cres2.outcome, cres2.reason, cres2.exit_code, cres2.commit), ("pushed", "pushed", 0, _SHA_B))
+        self.assertEqual([r["status"] for r in receipts2], ["backpressure", "completed"])
+        self.assertEqual([req["path"] for req in reqs], [f"/v0/agents/{agent_id}"])
+
+        # 2. A last-line marker arrives between the penultimate and final grace polls.
+        reqs.clear()
+        ledger_arr, ex_arr, _ = self._configure_status_dispatch(
+            "f-arr-last", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=600.0, poll_s=15.0,
+        )
+        self.git(self.bare_remote, "update-ref", f"refs/heads/{ex_arr.branch}", self.base_sha)
+        clock_arr, mono, sleep = self._fake_clock(0.0)
+        delivered = []
+
+        def push_during_sleep(dt):
+            if mono() < 65.0 <= mono() + dt:
+                delivered.append(self._make_clone_and_push(ex_arr.branch, files={"src/app.py": "VALUE = 2\n"}))
+            sleep(dt)
+
+        cres_arr, _, _ = self._collect(ledger_arr, ex_arr, None, fake_clock=(clock_arr, mono, push_during_sleep))
+        self.assertEqual((cres_arr.outcome, cres_arr.reason), ("pushed", "pushed"))
+        self.assertEqual(delivered, [cres_arr.commit])
+        self.assertEqual(mono(), 75.0)
+        self.assertEqual(len(reqs), 1)
+
+        # 3. A trailing-Co-authored-by marker arriving within the 60s window requires a fresh FINISHED + head read.
+        reqs.clear()
+        ledger_tr, ex_tr, _ = self._configure_status_dispatch(
+            "f-arr-tr", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=600.0, poll_s=15.0,
+        )
+        tr_seq = [_SHA_A, _SHA_A, _SHA_B, _SHA_B, _SHA_B]
+        tr_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{tr_seq.pop(0) if tr_seq else _SHA_B}\trefs/heads/{ex_tr.branch}\n", ""),
+            commits={
+                _SHA_A: ("wip\n", (_SRC_MOD,), True),
+                _SHA_B: ("done\n\nCursor-Task: f-arr-tr done\nCo-authored-by: Helper\n", (_SRC_MOD,), True),
+            },
+        )
+        cres_tr, _, _ = self._collect(ledger_tr, ex_tr, tr_git)
+        self.assertEqual((cres_tr.outcome, cres_tr.reason, cres_tr.commit), ("pushed", "pushed", _SHA_B))
+        self.assertEqual(len(reqs), 2)
+
+    # Acceptance G: status failures/timeouts/redirects/unknowns/wrong-id keep pending & re-ask; mismatched ledger/script makes zero requests.
+    def test_g_status_errors_retry_and_ledger_or_script_mismatch_makes_no_request(self) -> None:
+        self.assertEqual(cursor_cloud._CURSOR_STATUS_TIMEOUT_S, 5.0)
+        agent_id = "ag_neutral_007"
+        redirect_hits = [0]
+        timeout_release = threading.Event()
+        self.addCleanup(timeout_release.set)
+
+        mode = ["500"]
+        def responder(path: str, auth: str, idx: int) -> Tuple[int, Dict[str, str], bytes]:
+            if path == "/redirect-target":
+                redirect_hits[0] += 1
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8")
+            m = mode[0]
+            if m == "500":
+                return 500, {"Content-Type": "application/json"}, b'{"error":"boom"}'
+            if m == "redirect":
+                return 302, {"Location": "/redirect-target"}, b""
+            if m == "unknown_word":
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": "STOPPED"}).encode("utf-8")
+            if m == "other_id":
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": "ag_other_999", "status": "FINISHED"}).encode("utf-8")
+            if m == "non_json":
+                return 200, {"Content-Type": "text/plain"}, b"not json at all"
+            if m == "bad_types":
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": 123, "status": True}).encode("utf-8")
+            if m == "oversize":
+                return 200, {"Content-Type": "application/json"}, b" " * ((1 << 20) + 16)
+            if m == "timeout":
+                timeout_release.wait(timeout=2.0)
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8")
+            return 500, {}, b""
+
+        port, reqs = self._start_status_standin(responder)
+        for case_mode in ("500", "redirect", "unknown_word", "other_id", "non_json", "bad_types", "oversize", "timeout"):
+            with self.subTest(api_error=case_mode):
+                mode[0] = case_mode
+                reqs.clear()
+                redirect_hits[0] = 0
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "g-err", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+                    wait_timeout_s=15.0, poll_s=5.0, state_tag=f"_{case_mode}",
+                )
+                fake_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: g-err done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                )
+                timeout_patch = patch.object(cursor_cloud, "_CURSOR_STATUS_TIMEOUT_S", 0.05) if case_mode == "timeout" else patch.object(cursor_cloud, "_CURSOR_STATUS_TIMEOUT_S", 5.0)
+                with timeout_patch:
+                    cres, receipts, clock = self._collect(ledger, ex, fake_git)
+                self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("timeout", "cursor_cloud_collect_timeout", 124))
+                self.assertEqual(clock["sleeps"], [5.0, 5.0, 5.0])
+                self.assertEqual(receipts[-1]["reason"], "cursor_cloud_collect_timeout")
+                self.assertEqual(redirect_hits[0], 0)
+                # Polls at t=105, 110, 115 all re-ask even though head did not change.
+                self.assertEqual(len(reqs), 3)
+
+        # Transport error (closed loopback port) and unreadable/bad-mode key file are API errors, not refusals.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        ledger_tr, ex_tr, _ = self._configure_status_dispatch(
+            "g-conn", api_base=f"http://127.0.0.1:{closed_port}", agent_id=agent_id, wait_timeout_s=10.0, poll_s=5.0,
+        )
+        fake_git_tr = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex_tr.branch}\n", ""),
+            commits={_SHA_A: ("work\n\nCursor-Task: g-conn done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+        )
+        cres_tr, _, _ = self._collect(ledger_tr, ex_tr, fake_git_tr)
+        self.assertEqual((cres_tr.outcome, cres_tr.reason), ("timeout", "cursor_cloud_collect_timeout"))
+
+        # Missing or bad-mode key file: API error (pending as today, zero HTTP requests opened).
+        for bad_key in ("missing", "mode_644"):
+            with self.subTest(bad_key=bad_key):
+                reqs.clear()
+                mode[0] = "500"
+                ledger_k, ex_k, key_path = self._configure_status_dispatch(
+                    "g-key", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+                    wait_timeout_s=10.0, poll_s=5.0, state_tag=f"_{bad_key}",
+                )
+                if bad_key == "missing":
+                    key_path.unlink()
+                else:
+                    key_path.chmod(0o644)
+                fake_git_k = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex_k.branch}\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: g-key done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                )
+                cres_k, _, _ = self._collect(ledger_k, ex_k, fake_git_k)
+                self.assertEqual((cres_k.outcome, cres_k.reason), ("timeout", "cursor_cloud_collect_timeout"))
+                self.assertEqual(reqs, [])
+
+        # Ledger holding only a submit with different attempt, fence, branch, invalid id, or empty ledger -> zero requests.
+        port_fin, reqs_fin = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        for label, sub_override in (
+            ("no_submit", None),
+            ("other_attempt", {"attempt": 2}),
+            ("other_fence", {"fence": 9}),
+            ("other_branch", {"branch": "workro/other-branch"}),
+            ("invalid_agent_id", {"sample_ref": "bad..id"}),
+        ):
+            with self.subTest(ledger_case=label):
+                reqs_fin.clear()
+                submitted, ex_base, _ = self._configure_status_dispatch(
+                    "g-led", api_base=f"http://127.0.0.1:{port_fin}", agent_id=agent_id,
+                    wait_timeout_s=10.0, poll_s=5.0, state_tag=f"_{label}",
+                )
+                led_m = Ledger(str(self.root / f"state_g_led_only_{label}"))
+                if sub_override is not None:
+                    ev = next(ev for ev in submitted.read_events() if ev["type"] == "submit")
+                    led_m.append({**ev, **sub_override})
+                fake_git_m = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/workro/g-led\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: g-led done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                )
+                cres_m, _, _ = self._collect(led_m, ex_base, fake_git_m, owned_files=["src/app.py"])
+                self.assertEqual((cres_m.outcome, cres_m.reason), ("timeout", "cursor_cloud_collect_timeout"))
+                self.assertEqual(reqs_fin, [])
+
+        # Dispatch script without C_API_BASE or with invalid URL (non-http, userinfo) -> zero requests.
+        for label, bad_base in (
+            ("no_assign", None),
+            ("userinfo", f"http://user:pw@127.0.0.1:{port_fin}"),
+            ("ftp_scheme", f"ftp://127.0.0.1:{port_fin}"),
+            ("extra_path", f"http://127.0.0.1:{port_fin}/prefix"),
+            ("empty_query", f"http://127.0.0.1:{port_fin}?"),
+            ("empty_fragment", f"http://127.0.0.1:{port_fin}#"),
+            ("broken_ipv6", "http://[::1"),
+        ):
+            with self.subTest(bad_base=label):
+                reqs_fin.clear()
+                ledger_b, ex_b, _ = self._configure_status_dispatch(
+                    "g-base", api_base=bad_base, agent_id=agent_id,
+                    wait_timeout_s=10.0, poll_s=5.0, state_tag=f"_{label}",
+                )
+                fake_git_b = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex_b.branch}\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: g-base done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                )
+                cres_b, _, _ = self._collect(ledger_b, ex_b, fake_git_b)
+                self.assertEqual((cres_b.outcome, cres_b.reason), ("timeout", "cursor_cloud_collect_timeout"))
+                valid_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_B}\trefs/heads/{ex_b.branch}\n", ""),
+                    commits={_SHA_B: ("work\n\nCursor-Task: g-base done\n", (_SRC_MOD,), True)},
+                )
+                cres_valid, _, _ = self._collect(ledger_b, ex_b, valid_git)
+                self.assertEqual((cres_valid.outcome, cres_valid.commit), ("pushed", _SHA_B))
+                self.assertEqual(reqs_fin, [])
+
+    def test_malformed_status_reply_retries_same_head_then_accepts_complete_json(self) -> None:
+        agent_id = "ag_neutral_001"
+        finished = json.dumps({"id": agent_id, "status": "FINISHED"}).encode()
+        # Also exercise the echo scan on a valid deeply nested response.
+        nested = finished[:-1] + b',"extra":' + b'[' * 550 + b'0' + b']' * 550 + b'}'
+        cases = (
+            ("non_ascii_id", {}, json.dumps({"id": "caf\u00e9", "status": "FINISHED"}).encode()),
+            ("short_body", {"Content-Length": str(len(finished) + 4), "Connection": "close"}, finished),
+            ("non_json_number", {}, finished[:-1] + b',"usage":NaN}'),
+            ("deep_invalid_json", {}, b'[' * 10000),
+            ("oversize", {}, finished.ljust((1 << 20) + 1)),
+        )
+        for label, headers, malformed in cases:
+            with self.subTest(response=label):
+                port, requests = self._start_status_standin(
+                    lambda path, auth, idx: (200, headers, malformed) if idx == 0 else (200, {}, nested)
+                )
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "g-retry", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, state_tag=f"_{label}",
+                )
+                git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: g-retry done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                )
+                result, _, clock = self._collect(ledger, ex, git)
+                self.assertEqual((result.outcome, result.commit), ("pushed", _SHA_A))
+                self.assertEqual(clock["sleeps"], [5.0, 5.0])
+                self.assertEqual([r["path"] for r in requests], [f"/v0/agents/{agent_id}"] * 2)
+
+    # Acceptance H: key and its Basic encoding never appear in argv, log, ledger, or error text; echoed secret is API error.
+    def test_h_key_and_basic_encoding_never_leak_and_echo_is_api_error(self) -> None:
+        neutral_key = "neutral-key-secret-7788"
+        b64_key = base64.b64encode((neutral_key + ":").encode("utf-8")).decode("ascii")
+        agent_id = "ag_neutral_008"
+        echo_mode = ["plain"]
+
+        def responder(path: str, auth: str, idx: int) -> Tuple[int, Dict[str, str], bytes]:
+            if echo_mode[0] == "plain":
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": "FINISHED", "note": neutral_key}).encode("utf-8")
+            if echo_mode[0] == "b64":
+                return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": "FINISHED", "note": b64_key}).encode("utf-8")
+            return 500, {"Content-Type": "text/plain"}, f"err {neutral_key} {b64_key}".encode("utf-8")
+
+        port, reqs = self._start_status_standin(responder)
+        for label in ("plain", "b64", "http500"):
+            with self.subTest(echo_case=label):
+                echo_mode[0] = label
+                reqs.clear()
+                ledger, ex, _ = self._configure_status_dispatch(
+                    "h-sec", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+                    neutral_key=neutral_key, wait_timeout_s=10.0, poll_s=5.0, state_tag=f"_{label}",
+                )
+                git_argvs: List[List[str]] = []
+                fake_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: ("work\n\nCursor-Task: h-sec done\nCo-authored-by: Helper\n", (_SRC_MOD,), True)},
+                    calls=git_argvs,
+                )
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    cres, _, _ = self._collect(ledger, ex, fake_git)
+                # Echoed key or b64 must be treated as API error (NOT collected as FINISHED).
+                self.assertEqual((cres.outcome, cres.reason), ("timeout", "cursor_cloud_collect_timeout"))
+                self.assertGreaterEqual(len(reqs), 1)
+                raw_ledger = (Path(ledger.state_dir) / "ledger.jsonl").read_text(encoding="utf-8")
+                argv_blob = "\n".join(" ".join(a) for a in git_argvs)
+                result_blob = repr(cres)
+                for blob in (argv_blob, out_buf.getvalue(), err_buf.getvalue(), raw_ledger, result_blob):
+                    self.assertNotIn(neutral_key, blob)
+                    self.assertNotIn(b64_key, blob)
+
+    # Acceptance I: last-line marker collects with zero requests to the service (even when key file is missing).
+    def test_i_last_line_marker_makes_zero_requests(self) -> None:
+        agent_id = "ag_neutral_009"
+        port, reqs = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        for label, suffix, exp_outcome, remove_key in (
+            ("done_last_line", "done", "pushed", False),
+            ("ask_last_line", "ask", "needs_human", False),
+            ("done_missing_key", "done", "pushed", True),
+        ):
+            with self.subTest(case=label):
+                reqs.clear()
+                ledger, ex, key_path = self._configure_status_dispatch(
+                    "i-last", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, state_tag=f"_{label}",
+                )
+                if remove_key:
+                    key_path.unlink()
+                fake_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+                    commits={_SHA_A: (f"work\n\nCursor-Task: i-last {suffix}\n", (_SRC_MOD,), True)},
+                )
+                cres, _, _ = self._collect(ledger, ex, fake_git)
+                self.assertEqual(cres.outcome, exp_outcome)
+                self.assertEqual(reqs, [])
+
+    def test_writer_collect_docstring_documents_no_followup_invariant(self) -> None:
+        doc = cursor_cloud.collect_cursor_cloud.__doc__ or ""
+        low = " ".join(doc.lower().split())
+        self.assertIn("follow-up", low)
+        self.assertIn("rework", low)
+        self.assertIn("only creates agents", low)
+        self.assertIn("while a follow-up is open", low)
 
 
 for _name in dir(tc.CursorCloudAdapterTests):
