@@ -108,6 +108,13 @@ DEFAULT_VERIFY_TIMEOUT_S = 300.0
 MAX_VERIFY_TIMEOUT_S = 1800.0
 _RUNNER_TIMEOUT_ERR = "runner unavailable: command timed out"
 
+_GIT_TRIES, _GIT_PAUSE_S = 3, 2.0
+_git_sleep, _git_clock = time.sleep, time.monotonic
+_GIT_CALL_KINDS = frozenset({
+    "init", "update_ref", "fetch", "clone", "checkout", "rev_parse", "for_each_ref", "merge_base", "diff", "ls_tree", "count_objects",
+})
+GIT_NO_ANSWER_REASONS = frozenset(f"git_no_answer_{kind}" for kind in _GIT_CALL_KINDS | {"call"})
+
 class _DuplicateJSONKeyError(ValueError):
     """Internal error raised when JSON contains duplicate object keys."""
 
@@ -309,6 +316,8 @@ def _invoke_runner(
     fn = default_runner if runner is None else runner
     try:
         raw = fn([str(x) for x in argv], cwd=cwd, env=env, timeout=timeout)
+    except _GitNoAnswer:
+        raise
     except subprocess.TimeoutExpired:
         return None, _RUNNER_TIMEOUT_ERR
     except OSError as exc:
@@ -324,6 +333,90 @@ def _invoke_runner(
     if not isinstance(out, str) or not isinstance(err, str):
         return None, "runner returned non-string output"
     return CommandResult(returncode=rc, stdout=out, stderr=err), None
+
+class _GitNoAnswer(Exception):
+    """A git call of the acceptance gave no answer, which says nothing about the commit."""
+
+    def __init__(self, kind: str, detail: str):
+        self.reason, self.detail = f"git_no_answer_{kind}", _redact_error_text(detail)
+        super().__init__(self.reason)
+
+def _split_git_argv(argv: Sequence[str]) -> Tuple[List[str], str, List[str]]:
+    """Split into (git with its global options, subcommand, arguments)."""
+    idx = 1
+    while argv[idx] in ("-C", "-c"):
+        idx += 2
+    return list(argv[:idx]), argv[idx], list(argv[idx + 1:])
+
+def _drop_partial_checkout(argv: Sequence[str]) -> None:
+    """Clear what a stopped clone or checkout left in the acceptance's own scratch, else the next try refuses it."""
+    prefix, verb, args = _split_git_argv(argv)
+    if verb == "clone":
+        shutil.rmtree(args[-1], ignore_errors=True)
+    elif verb == "checkout":
+        root = Path(prefix[prefix.index("-C") + 1])
+        entries = [p for p in root.iterdir() if p.name != ".git"] if root.is_dir() else []
+        for path in (*entries, root / ".git" / "index", root / ".git" / "index.lock"):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+class _AcceptGit:
+    """Runner for the git calls of one acceptance: returns only answers, repeats the rest, then raises _GitNoAnswer.
+
+    All tries and pauses of a call share ``budget_s``, by default the time limit of that single call.
+    ``answered`` names a failure that is an answer too.
+    """
+
+    def __init__(
+        self, runner: Optional[RunnerFn], *, tries: int = _GIT_TRIES, budget_s: Optional[float] = None,
+        answered: Optional[Callable[[CommandResult], bool]] = None,
+    ):
+        self.runner, self.tries, self.budget_s, self.answered = runner, tries, budget_s, answered
+
+    def repeat(self, call: Callable[["_AcceptGit"], Any], limit_s: float) -> Any:
+        end = _git_clock() + limit_s
+        for left in reversed(range(self.tries)):
+            try:
+                return call(_AcceptGit(self.runner, tries=1, budget_s=end - _git_clock(), answered=self.answered))
+            except _GitNoAnswer:
+                if not left or end - _git_clock() <= _GIT_PAUSE_S:
+                    raise
+            _git_sleep(_GIT_PAUSE_S)
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[int, str, str]:
+        limit = DEFAULT_CMD_TIMEOUT_S if timeout is None else timeout
+        if self.tries > 1:
+            return self.repeat(
+                lambda once: once(argv, cwd=cwd, env=env, timeout=limit), limit if self.budget_s is None else self.budget_s,
+            )
+        if self.budget_s is not None:
+            limit = min(limit, self.budget_s)
+        prefix, verb, args = _split_git_argv(argv)
+        kind = verb.replace("-", "_")
+        kind = kind if kind in _GIT_CALL_KINDS else "call"
+        if limit <= 0:
+            raise _GitNoAnswer(kind, "time limit reached")
+        _drop_partial_checkout(argv)
+        end = _git_clock() + limit
+        res, err = _invoke_runner(self.runner, argv, cwd=cwd, env=env, timeout=limit)
+        if res is None:
+            raise _GitNoAnswer(kind, err or "git gave no result")
+        answer = res.returncode == 0 or (verb == "merge-base" and res.returncode == 1)
+        if not answer and res.returncode > 0 and verb in ("rev-parse", "merge-base"):
+            # Both end with the same code for a missing commit and for a broken read; cat-file -e has a code for "missing".
+            for sha in filter(None, (_normalize_git_sha(arg.removesuffix("^{commit}")) for arg in args)):
+                probe, _ = _invoke_runner(self.runner, [*prefix, "cat-file", "-e", sha], cwd=cwd, env=env,
+                                          timeout=max(0.001, end - _git_clock()))
+                answer = answer or (probe is not None and probe.returncode == 1)
+        if not answer and not (self.answered is not None and self.answered(res)):
+            raise _GitNoAnswer(kind, res.stderr.strip() or f"git {verb} ended with code {res.returncode}")
+        return res.returncode, res.stdout, res.stderr
 
 def _redact_error_text(text: str) -> str:
     out = text
@@ -582,7 +675,8 @@ def _ledger_command_display(command: str) -> str:
     redacted = "[REDACTED]"
 
     def sensitive(text: str) -> bool:
-        return _has_control_chars(text) or any(pattern.search(text) for _, pattern in _LEDGER_SENSITIVE_PATTERNS)
+        patterns = (*_LEDGER_SENSITIVE_PATTERNS, *((None, pattern) for pattern, _ in _CRED_ERROR_PATTERNS))
+        return _has_control_chars(text) or any(pattern.search(text) for _, pattern in patterns)
 
     try:
         words = shlex.split(command)
@@ -594,7 +688,7 @@ def _ledger_command_display(command: str) -> str:
 
 def _record_reject(ledger: Ledger, *, reason: str, timestamp: float, **kwargs: Any) -> Optional[Dict[str, Any]]:
     """Record a whitelisted reject event; falls back to minimal sanitized event so LedgerError never escapes."""
-    if kwargs.get("timed_out") is True and isinstance(command := kwargs.get("command"), str):
+    if isinstance(command := kwargs.get("command"), str):
         kwargs["command"] = _ledger_command_display(command)
     return _record_named(
         ledger, "reject", reason=reason, timestamp=timestamp, fallback="rejected",
