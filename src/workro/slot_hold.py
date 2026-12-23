@@ -352,6 +352,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             overrides = [*(["--base-sha", base_sha, "--branch", dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             batch_writer = batch and not is_review
+            reroute_on_cap = batch_writer or is_review
             lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             capacity_left = lambda: max(0.0, deadline - clock())
             while True:
@@ -375,7 +376,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
                          *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
-                        capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=batch_writer,
+                        capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=reroute_on_cap,
                         review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
                         invoke=holds.dispatch(sh, nid, claim, decision, seat_kind),
                     )
@@ -384,7 +385,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
-                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (batch_writer and reason == "workro_inflight_cap")): break
+                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")): break
                 decision = {}
         if disp.get("status") == "completed": return placement
         if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)

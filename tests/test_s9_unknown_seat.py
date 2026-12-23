@@ -217,6 +217,14 @@ class UnknownSeatTests(SeatHoldTests):
         limits["max_inflight_dispatches"] = 1
         limits["hosts"]["fixture"]["placements"].append("remote-a")
         limits_path.write_text(json.dumps(limits))
+
+        next_claim = self.intake_plan_claim(item_ref="impl-next", owned_files=["src/other.py"])
+        next_node = next_claim["node"]
+        self.assertEqual(next_node, "impl-next")
+        code, rows, err = self.route_node(next_node)
+        self.assertEqual(code, 0, (rows, err))
+        next_lane = rows[0]["decision"]["lane_id"]
+
         did, environment = "ctx_fixture1", "fixture-env"
         remote_route = dict(self.route, placement="remote-a", lane="codex-remote")
         remote_attempt = {key: remote_route[key] for key in _IDENTITY if key in remote_route}
@@ -229,10 +237,10 @@ class UnknownSeatTests(SeatHoldTests):
         ])
         host_reservations.register_state_dir(self.history.state_dir, config_dir=self.config_dir)
 
-        next_claim = self.intake_plan_claim(item_ref="impl-next", owned_files=["src/other.py"])
-        next_node = next_claim["node"]
-        self.assertEqual(next_node, "impl-next")
-        self.assertEqual(self.route_node(next_node)[0], 0)
+        code, rows, err = self.route_node(next_node)
+        self.assertEqual((code, rows[0]["routed"], rows[0]["reason"]), (1, False, "no_legal_candidate"), err)
+        self.assertEqual({row["reason"] for row in rows[0]["excluded"] if row["cand"].split("/")[0] == next_lane},
+                         {"lane_inflight_cap"})
         next_runner, _ = self.make_runner()
         dispatch_next = ("dispatch", next_node, "--spec-file", str(self.spec_file))
         code, rows, _ = self.invoke(*dispatch_next, runner=next_runner)
