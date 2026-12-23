@@ -22,7 +22,7 @@ HOSTS = [dict(name=name, transport="ssh", alias="route-" + name) for name in ("A
 FILES = ("deploy-main.sh", "lib/deploy-gate.sh", "lib/deploy_gate.py", "drift-check.sh", "deploy-host.sh")
 GOOD = dict(ok=True, reason="ok", commit=SHA, pointer=SHA, drift=False,
             start_check_enforced=True, release_sha256=DIGEST)
-REPEATED = {"deploy_refused", "main_unconfirmed", "host_unconfirmed", "host_busy", "host_error", "pointer_changed"}
+REPEATED = {"deploy_refused", "main_unconfirmed", "host_unconfirmed", "host_busy", "host_error"}
 
 
 def failed_answer(reason="deploy_refused"):
@@ -606,17 +606,18 @@ class DeployHostsTests(Fixture):
         self.assertEqual(records, [("A", dict(GOOD, tries=1)), ("B", dict(GOOD, tries=1))])
 
     def test_d17_retry_stops_when_main_fails(self):
-        for main_second, expected, reads in (((0, OTHER, None), "main_moved", 1),
-                                             ((1, "", "gh-error"), "main_unconfirmed", 3)):
+        # The moved main is followed by one compare, which says that it does not contain the commit.
+        for later, expected, pause_count in (([(0, OTHER, None), (0, "diverged " + DIGEST[:40], None)], "main_moved", 1),
+                                             ([(1, "", "gh-error")] * 3, "main_unconfirmed", 3)):
             with self.subTest(expected=expected):
-                calls, mains = [], iter([(0, SHA, None)] + [main_second] * reads)
+                calls, mains = [], iter([(0, SHA, None)] + later)
                 _, pauses, clock, pause = self.clock_and_pause()
                 reason, records = self.phase(
                     HOSTS, lambda cmd, t, l, m=mains: (calls.append("gh" if cmd[0] == "gh" else cmd[-3]) or (
                         next(m) if cmd[0] == "gh" else (1, json.dumps(failed_answer()), None))),
                     clock=clock, pause=pause,
                 )
-                self.assertEqual((reason, calls, len(pauses)), (expected, ["gh", "route-A"] + ["gh"] * reads, reads))
+                self.assertEqual((reason, calls, len(pauses)), (expected, ["gh", "route-A"] + ["gh"] * len(later), pause_count))
                 self.assertEqual(records, [("A", dict(failed_answer(), tries=1))])
 
     def test_d18_retry_real_host_program(self):

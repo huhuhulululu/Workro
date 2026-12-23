@@ -24,7 +24,7 @@ def answer(reason):
     return DROPPED if reason == "host_unconfirmed" else (1, json.dumps(failed(reason)), None)
 
 
-HOST_REASONS = ("host_unconfirmed", "host_busy", "host_error", "pointer_changed")
+HOST_REASONS = ("host_unconfirmed", "host_busy", "host_error")
 
 
 class RetryTests(unittest.TestCase):
@@ -34,7 +34,10 @@ class RetryTests(unittest.TestCase):
         mains, answers, seconds = iter(mains), iter(answers), iter(seconds)
 
         def runner(cmd, timeout, limit):
-            if cmd[0] == "gh":
+            if cmd[0] == "gh" and "/compare/" in cmd[4]:
+                self.calls.append("compare")
+                result = (0, "diverged " + "e" * 40 + "\n", None)
+            elif cmd[0] == "gh":
                 self.calls.append("main")
                 result = next(mains, main)
             else:
@@ -109,8 +112,8 @@ class RetryTests(unittest.TestCase):
         self.assertEqual((self.calls, self.pauses), (["main"] * TRIES, list(RETRY_DELAYS)))
 
     def test_c_the_last_answer_is_reported(self):
-        result = self.deploy(answers=[DROPPED, answer("host_busy"), answer("host_error")], host=answer("pointer_changed"))
-        self.assertEqual(result, ("pointer_changed", [("A", dict(failed("pointer_changed"), tries=4))]))
+        result = self.deploy(answers=[DROPPED, answer("host_busy"), answer("host_error")], host=answer("host_unconfirmed"))
+        self.assertEqual(result, ("host_unconfirmed", [("A", dict(failed("host_unconfirmed"), tries=4))]))
         # Reads of main and calls of the host share one count; the record keeps the last answer of the host.
         result = self.deploy(mains=[UNREAD, MAIN], main=UNREAD, host=answer("host_busy"))
         self.assertEqual(result, ("main_unconfirmed", [("A", dict(failed("host_busy"), tries=1))]))
@@ -118,13 +121,13 @@ class RetryTests(unittest.TestCase):
 
     def test_d_clear_answers_end_at_once(self):
         self.assertEqual(self.deploy(mains=[MAIN], main=MOVED), ("main_moved", [("A", dict(GOOD, tries=1))]))
-        self.assertEqual((self.calls, self.pauses), (["main", "A", "main"], []))
-        # After a repeat as well: a moved main is never deployed.
+        self.assertEqual((self.calls, self.pauses), (["main", "A", "main", "compare"], []))
+        # After a repeat as well: a moved main without the commit is never deployed.
         result = self.deploy(mains=[MAIN], main=MOVED, host=DROPPED)
         self.assertEqual(result, ("main_moved", [("A", dict(failed("host_unconfirmed"), tries=1))]))
-        self.assertEqual(self.calls, ["main", "A", "main"])
+        self.assertEqual(self.calls, ["main", "A", "main", "compare"])
         for reason in ("main_moved", "invalid_request", "invalid_environment", "gate_reinstall_needed",
-                       "drift", "start_check_failed"):
+                       "drift", "start_check_failed", "pointer_changed"):
             with self.subTest(reason=reason):
                 self.assertEqual(self.deploy(host=answer(reason)), (reason, [("A", dict(failed(reason), tries=1))]))
                 self.assertEqual((self.calls, self.pauses), (["main", "A"], []))
@@ -137,7 +140,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.calls, ["main", "main", "main", "A", "main", "B"])
         self.assertEqual(self.pauses, list(RETRY_DELAYS[:2]))
         self.assertEqual(self.deploy(mains=[UNREAD, UNREAD], main=MOVED), ("main_moved", []))
-        self.assertEqual(self.calls, ["main"] * 3)
+        self.assertEqual(self.calls, ["main"] * 3 + ["compare"])
 
     def test_f_deploy_refused_as_before(self):
         result = self.deploy(answers=[answer("deploy_refused")] * 2)
