@@ -9,6 +9,14 @@
 | 产品 bot | 构造交接 JSON、跑自己的验收检查、**合并产品仓 PR**（若同一任务并行交给两套执行链路对照，只合并其中一套开出的 PR） |
 | Workro | `intake-handover` → `plan` → 调度/路由/派出 → 收取 → `open-pr`；在产品仓**只开分支和 PR，不合并** |
 
+## 需求入口（`workro go`）
+
+从一句话需求一路推进到开出 PR 的入口为 `workro go "<requirement>" --repo owner/name`，可选 `--risk` 取值为 `small`、`normal`（默认）或 `high`；同一轮运行用 `workro go --resume <run-id>` 续跑，`--resume` 不能与需求文本或 `--repo` 同时使用（已拆分任务仍可继续走 `bin/workro-run` 或下文交接链路）。
+
+调用方在 Orca 会话外发起时，会交接到一个 Orca 会话并在其中继续执行；已在 Orca 会话内调用时，留在当前会话继续执行。
+
+产品 bot 仍自行负责两件事：提供需求句，以及执行真机验收（这两项职责都不移交给 Workro）；同时保留上表既有的产品 bot 职责，包括跑自己的验收检查与合并产品仓 PR。
+
 ## 交接：产品 bot → Workro
 
 入口：`workro intake-handover <file.json>`。成功回执：`{"accepted":true,"handover_id":"<item_ref>"}`。
