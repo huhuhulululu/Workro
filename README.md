@@ -9,6 +9,7 @@
 
 新读者入口：
 - [示例通道](docs/lanes.md)列出当前配置和启用条件。[主干部署](docs/deploy.md)说明如何安装可信门禁、按审阅 SHA 合并和验证零漂移。
+- [go 运行指南](docs/go.md)：从完整 order 发起一次 `workro go`、读 journal、续跑与 high tier 审阅等待。
 - [快速上手](docs/quickstart.md)：涵盖环境与目录边界、`WORKRO_CONFIG_DIR` 必填配置示例、`bin/workro-run` 参数、端到端各阶段说明及常用运行与续跑命令。
 - [运维排障指南](docs/operator-guide.md)：涵盖常见原因码与远端退出码排障、任务落不到非本机通道时的配置自检清单，以及系统钥匙串下的 `push_credential` 注意事项。
 
