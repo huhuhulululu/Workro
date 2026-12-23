@@ -83,7 +83,7 @@ FORBIDDEN_OWNED_COMPONENTS: FrozenSet[str] = frozenset({".git"}) | FORBIDDEN_OWN
 
 _DISPATCH_REQUIRED_KEYS: FrozenSet[str] = frozenset({"node_id", "task_id", "attempt_id", "lane", "agent", "model", "effort", "account_handle", "target_repo_key", "base_sha", "owned_files", "spec_text"})
 
-_DISPATCH_OPTIONAL_KEYS: FrozenSet[str] = frozenset({"node_type", "family", "fence", "risk", "placement", "tip_sha", "diff_sha256", "submit_point", "branch", "launch_model", "rules_digest"})
+_DISPATCH_OPTIONAL_KEYS: FrozenSet[str] = frozenset({"node_type", "family", "fence", "risk", "placement", "tip_sha", "diff_sha256", "submit_point", "branch", "launch_model", "rules_digest", "review_task_text"})
 
 _DISPATCH_ALLOWED_KEYS: FrozenSet[str] = _DISPATCH_REQUIRED_KEYS | _DISPATCH_OPTIONAL_KEYS
 
@@ -180,6 +180,7 @@ class DispatchRecord:
     branch: Optional[str] = None
     launch_model: Optional[str] = None
     rules_digest: Optional[str] = None
+    review_task_text: Optional[str] = None
 
 
 @dataclass(frozen=True)

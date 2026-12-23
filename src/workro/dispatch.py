@@ -1475,6 +1475,8 @@ def dispatch_node(
             node_type=node_type, family=consumed["family"], fence=initial_fence,
             risk=node.get("risk") or handover.get("risk"), tip_sha=tip_sha, diff_sha256=diff_sha256,
             branch=resolved_branch, rules_digest=computed_rules_digest,
+            review_task_text=(accept.load_review_task_text(ledger.state_dir, node_id, initial_attempt, raw_spec)
+                              if node_type == "review" and target_placement in cursor_cloud._CLOUD_ROWS else None),
         ), allowed_models_by_agent=allowed_models)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 

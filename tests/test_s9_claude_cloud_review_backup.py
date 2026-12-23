@@ -1412,9 +1412,11 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         )
 
     def _dispatch_claude_review_with_spec(
-        self, spec_text: str, *, now: float = 1700000000.0
+        self, spec_text: str, *, now: float = 1700000000.0, task_text: Optional[str] = None
     ) -> Tuple[int, Dict[str, Any], Dict[str, Any]]:
         self.spec_file.write_text(spec_text, encoding="utf-8")
+        if task_text is not None:
+            accept_policy.save_review_task_text(self.state, "rev-1", 1, spec_text, task_text)
         orig = cursor_cloud.execute_cursor_cloud_review
         with patch.dict(os.environ, {_A_KEY: "sk-synth-scrub", _A_TOK: "tok-synth-scrub"}), patch.object(
             cursor_cloud,
@@ -1427,11 +1429,15 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         return code, rows[0], (sub[-1] if sub else {})
 
     def test_go_run_claude_review_spec_includes_task_goal_and_shared_comparison_rule(self) -> None:
-        task_text = "Use a limit of one second."
+        task_text = (
+            "Use a limit of one second.\r\nVerification commands:\r\nInner check.\nVerification commands:\n"
+            "Original go goal:\nInner goal.\nTask acceptance instructions:\nInner task.\n\n"
+            "---\nnode_id: inner\ntask_id: inner\nattempt_id: 1\nbranch: inner\nRetain the recorded time."
+        )
         original = "  Record the one second run.\r\nRetain its résumé.\n"
         spec_cases = (
             (
-                "stops_at_original_go_goal",
+                "goal_copy_after_task",
                 "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
                 "Allowed files: src/app.py\n"
                 "Deadline: 300s\n"
@@ -1440,14 +1446,14 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 "Verification commands:\nVERIFY_CMD_SENTINEL\n",
             ),
             (
-                "stops_at_verification_commands_when_first",
+                "verification_commands_after_task",
                 "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
                 f"Task acceptance instructions:\n{task_text}\n"
                 "Verification commands:\nVERIFY_CMD_SENTINEL\n"
                 "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n",
             ),
             (
-                "stops_at_dispatch_footer",
+                "dispatch_footer_after_task",
                 f"Task acceptance instructions:\n{task_text}\n",
             ),
         )
@@ -1459,7 +1465,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 (run_dir / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
                 (run_dir / "goal.md").write_bytes(original.encode("utf-8"))
 
-                code, disp, sub = self._dispatch_claude_review_with_spec(spec_text, now=1700000000.0)
+                code, disp, sub = self._dispatch_claude_review_with_spec(spec_text, now=1700000000.0, task_text=task_text)
                 self.assertEqual((code, disp["dispatched"], disp["status"]), (0, True, "submitted"), disp)
 
                 spec_doc = json.loads(self.captured_spec.read_text(encoding="utf-8"))
@@ -1475,7 +1481,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 expected_block = accept_policy.review_go_goal_block(self.state)
                 expected_task_section = f"Task acceptance instructions:\n{task_text}\n"
                 self.assertTrue(goal_text.startswith(expected_base))
-                self.assertIn(expected_task_section, goal_text)
+                self.assertEqual(goal_text.count(task_text), 1)
                 self.assertIn(original, goal_text)
                 self.assertIn(expected_block, goal_text)
                 self.assertEqual(
@@ -1535,6 +1541,32 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
             separators=(",", ":"),
         ).encode("utf-8")
         self.assertEqual(launch_spec_path.read_bytes(), expected_doc)
+
+    def test_go_run_claude_review_refuses_missing_task_text_without_launch_claim_or_ledger(self) -> None:
+        spec_text = "Task acceptance instructions:\nUse a limit of one second.\nVerification commands:\ntrue\n"
+        for label in ("missing", "malformed", "other_spec"):
+            with self.subTest(case=label):
+                self.tearDown(); self.setUp()
+                self._setup_claimed_routed_review(item_ref=f"item-text-{label}")
+                run_dir = Path(self.state).parent
+                (run_dir / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+                (run_dir / "goal.md").write_text("Record the run.\n", encoding="utf-8")
+                if label != "missing":
+                    accept_policy.save_review_task_text(self.state, "rev-1", 1, "another spec", "another task")
+                if label == "malformed":
+                    accept_policy._review_task_text_path(self.state, "rev-1", 1).write_text("{", encoding="utf-8")
+
+                before = self.ledger_bytes()
+                code, disp, _ = self._dispatch_claude_review_with_spec(spec_text)
+                self.assertEqual(
+                    (code, disp["dispatched"], disp["status"], disp["submitted"], disp["reason"]),
+                    (1, False, "rejected", False, "review_task_text_unavailable"),
+                    disp,
+                )
+                self.assertFalse(self.captured_argv.exists())
+                self.assertFalse((Path(self.state) / "cursor_claims").exists())
+                self.assertFalse((Path(self.state) / "specs").exists())
+                self.assertEqual(self.ledger_bytes(), before)
 
     def test_go_run_claude_review_refuses_unreadable_goal_without_launch_claim_or_ledger(self) -> None:
         for label, body in (("missing", None), ("empty", b""), ("invalid_utf8", b"\xff\xfe")):

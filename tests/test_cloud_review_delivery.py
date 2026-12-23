@@ -634,11 +634,15 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(ledger2.read_events(), [])
 
     def test_go_run_cursor_review_prompt_includes_task_goal_and_shared_comparison_rule(self) -> None:
-        task_text = "Use a limit of one second.\n\n---\nRetain the recorded time."
+        task_text = (
+            "Use a limit of one second.\r\nVerification commands:\r\nInner check.\nVerification commands:\n"
+            "Original go goal:\nInner goal.\nTask acceptance instructions:\nInner task.\n\n"
+            "---\nnode_id: inner\ntask_id: inner\nattempt_id: 1\nbranch: inner\nRetain the recorded time."
+        )
         original = "  Record the one second run.\r\nRetain its résumé.\n"
         spec_cases = (
             (
-                "stops_at_original_go_goal",
+                "goal_copy_after_task",
                 "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
                 "Allowed files: src/app.py\n"
                 "Deadline: 300s\n"
@@ -647,14 +651,14 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 "Verification commands:\nVERIFY_CMD_SENTINEL\n",
             ),
             (
-                "stops_at_verification_commands_when_first",
+                "verification_commands_after_task",
                 "Goal: Review branch workro/impl-1 PREAMBLE_SENTINEL\n"
                 f"Task acceptance instructions:\n{task_text}\n"
                 "Verification commands:\nVERIFY_CMD_SENTINEL\n"
                 "Original go goal:\nSPEC_COPY_GOAL_SENTINEL\n",
             ),
             (
-                "stops_at_dispatch_footer",
+                "dispatch_footer_after_task",
                 f"Task acceptance instructions:\n{task_text}\n",
             ),
         )
@@ -675,7 +679,10 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                     raw_spec, node_id=node_id, task_id=node_id, attempt_id=1, branch=branch,
                 )
                 res = cursor_cloud.execute_cursor_cloud_review(
-                    self._make_review_record(node_id=node_id, task_id=node_id, branch=branch, spec_text=spec_text),
+                    self._make_review_record(
+                        node_id=node_id, task_id=node_id, branch=branch, spec_text=spec_text,
+                        risk="high" if idx == 2 else "normal", review_task_text=task_text,
+                    ),
                     receipt_sha=self.receipt_sha,
                     branch_to_review=self.writer_branch,
                     ledger=ledger,
@@ -695,7 +702,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 expected_block = accept_policy.review_go_goal_block(str(go_state))
                 expected_task_section = f"Task acceptance instructions:\n{task_text}\n"
                 self.assertTrue(sent_prompt.startswith(expected_base))
-                self.assertIn(expected_task_section, sent_prompt)
+                self.assertEqual(sent_prompt.count(task_text), 1)
                 self.assertIn(original, sent_prompt)
                 self.assertIn(expected_block, sent_prompt)
                 self.assertIn("VERDICT: REJECT", sent_prompt[sent_prompt.index(expected_block) + len(expected_block):])
@@ -748,6 +755,31 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             receipt_sha=self.receipt_sha, nonce=res.nonce, verdict_file=res.verdict_file,
         ).encode("utf-8")
         self.assertEqual(self.fake_prompt_copy.read_bytes(), expected_bytes)
+
+    def test_go_run_cursor_review_needs_stored_task_text_and_accepts_an_empty_one(self) -> None:
+        spec_text = "Task acceptance instructions:\nUse a limit of one second.\nVerification commands:\ntrue"
+        for label, task_text in (("missing", None), ("empty", "")):
+            with self.subTest(case=label):
+                go_root = Path(os.path.realpath(str(self.root / f"text_cursor_{label}")))
+                go_state = go_root / "engine"
+                go_state.mkdir(parents=True)
+                (go_root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+                (go_root / "goal.md").write_text("Record the run.\n", encoding="utf-8")
+                ledger, node_id = Ledger(str(go_state)), f"rev-text-{label}"
+                res = cursor_cloud.execute_cursor_cloud_review(
+                    self._make_review_record(node_id=node_id, task_id=node_id, spec_text=spec_text, review_task_text=task_text),
+                    receipt_sha=self.receipt_sha, branch_to_review=self.writer_branch, ledger=ledger,
+                    handover={"node": node_id, "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0,
+                )
+                if task_text is None:
+                    self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "review_task_text_unavailable"))
+                    self.assertFalse(self.fake_prompt_copy.exists())
+                    self.assertFalse((go_state / "cursor_claims").exists())
+                    self.assertFalse((go_state / "specs").exists())
+                    self.assertEqual(ledger.read_events(), [])
+                else:
+                    self.assertEqual(res.status, "submitted", res)
+                    self.assertIn("\nTask acceptance instructions:\n\nOriginal go goal:\n", self.fake_prompt_copy.read_text(encoding="utf-8"))
 
     def test_go_run_cursor_review_refuses_unreadable_goal_without_launch_claim_or_ledger(self) -> None:
         for label, body in (("missing", None), ("empty", b""), ("invalid_utf8", b"\xff\xfe")):

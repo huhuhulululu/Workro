@@ -533,6 +533,28 @@ class TestReviewPromptSpec(unittest.TestCase):
                     self.assertIn("the goal takes precedence", prompt)
                     self.assertIn("a BLOCK even if the diff follows the task text exactly", prompt)
 
+    def test_go_review_stores_exact_task_text_for_each_remote_seat_only_in_a_go_run(self):
+        from workro import accept_policy
+
+        task = "One.\r\nVerification commands:\nTwo.\nOriginal go goal:\nTask acceptance instructions:\n---\nnode_id: x"
+        root, plain = self.temp_root(), self.temp_root()
+        (root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
+        (root / "goal.md").write_text("Record the run.\n", encoding="utf-8")
+        for risk, stem, seats in (("normal", "rev-prompt", 1), ("high", "rev-attempt-2", 3)):
+            with self.subTest(risk=risk):
+                sd = root / f"engine-{risk}"
+                captured, _, _ = self.capture_review_prompts(sd, task, risk=risk, stem=stem)
+                remote = {review: spec for (review, placement), spec in captured.items() if placement == "remote"}
+                self.assertEqual(len(remote), seats)
+                for review, spec in remote.items():
+                    # dispatch reads the spec file with universal newlines and strips it.
+                    read_back = spec.replace("\r\n", "\n").strip()
+                    self.assertEqual(accept_policy.load_review_task_text(str(sd), review, 1, read_back), task)
+                    self.assertIsNone(accept_policy.load_review_task_text(str(sd), review, 2, read_back))
+                    self.assertIsNone(accept_policy.load_review_task_text(str(sd), review, 1, captured[review, "local"]))
+        self.capture_review_prompts(plain / "engine", task)
+        self.assertFalse((plain / "engine" / "review-task-texts").exists())
+
     def test_go_review_refuses_unreadable_goal_before_dispatch(self):
         root = self.temp_root()
         (root / "journal.json").write_text(json.dumps({"goal_file": "goal.md"}), encoding="utf-8")
