@@ -64,8 +64,13 @@ class _FullDiskNoCut(_FullDisk):
 
 
 def _ledger_opens_as(ledger, file_type):
+    writer = threading.current_thread()
+
     def opener(path, mode="r", **kwargs):
-        return file_type(path, mode.replace("b", "")) if path == ledger.path else open(path, mode, **kwargs)
+        if path == ledger.path and threading.current_thread() is writer:
+            return file_type(path, mode.replace("b", ""))
+        return open(path, mode, **kwargs)
+
     return patch("workro.ledger.open", opener, create=True)
 
 
@@ -151,7 +156,8 @@ class AppendTest(unittest.TestCase):
             def write(self, data):
                 if not at_lock.is_set():
                     second.start()
-                    at_lock.wait(30)
+                    if not at_lock.wait(30):
+                        raise AssertionError("second writer did not reach the ledger lock")
                 self._note("write")
                 return super().write(data)
 
@@ -163,15 +169,15 @@ class AppendTest(unittest.TestCase):
 
         # Another Ledger object, so that only the file lock orders the two appends.
         other = Ledger(self.ledger.state_dir)
-        second = threading.Thread(target=other.append, args=(_submit("n3"),), daemon=True)
-        with patch("workro.ledger.fcntl.flock", flock):
+        second = threading.Thread(target=other.append, args=(_submit("n3"),))
+        # Keep the fault installed while the waiting writer opens the ledger.
+        with patch("workro.ledger.fcntl.flock", flock), _ledger_opens_as(self.ledger, Probed):
             try:
-                with _ledger_opens_as(self.ledger, Probed), self.assertRaisesRegex(OSError, "first error"):
+                with self.assertRaisesRegex(OSError, "first error"):
                     self.ledger.append(_submit("n2"))
             finally:
                 if second.ident is not None:
-                    second.join(30)
-        self.assertFalse(second.is_alive())
+                    second.join()
         self.assertEqual(waited, [True])
         self.assertEqual([step for step, _ in steps], ["look", "look", "write", "write", "cut", "after cut"])
         self.assertTrue(all(held for _, held in steps), steps)
