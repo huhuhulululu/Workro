@@ -1,0 +1,41 @@
+VERDICT: REJECT
+NONCE: 05872275f924563655aead70
+SHA: 23671becc91d5eafd5ffb9510ab2e17ab5dbe105
+Task text compared with the original goal: no departure found. The three Verify commands pass (33, 56, 17 tests), but the test stub hides finding 1.
+
+BLOCK 1 - src/workro/entry_bot_repo.py, _read_checks: every check reading crashes with the real service class.
+Invariant: "the checks of every pull request that is still open are read for exactly the recorded head."
+The inner read() takes no argument, but ship.Hosted.repeat calls read(timeout). Result: TypeError at the first reading; entry.py turns it into refused / TypeError with an empty next_command. No open pull request of a bot repository can reach done / prs_open.
+Reproducer: real ship.Hosted, only ship.read_command replaced by a valid answer: "TypeError: _read_checks.<locals>.read() takes 0 positional arguments but 1 was given".
+The tests miss it because HostedStub.repeat calls read() without the argument. Hosted.api already repeats each query when interval is set, so the extra repeat is not needed. The stub must keep the real signature.
+
+BLOCK 2 - src/workro/entry_bot_repo.py, probe, pull_child call: one failed pull reading during the wait ends the run.
+Invariant: "a failed reading is a missing observation, bounded by the deadline; a clear wrong answer stops at once."
+PhaseRefused from deps.pull is raised again and becomes refused / pr_unverified. deps.pull uses a Hosted without interval, so it has no repeats either.
+Reproducer (check reader replaced to get past BLOCK 1): checks pending, deps.pull fails once at t=10, checks green from t=30. Actual: refused / pr_unverified at t=10. Expected: done / prs_open.
+
+BLOCK 3 - src/workro/entry_bot_repo.py, read_ok: wrong reason when only one pull request is unreadable.
+Invariant: "The checks could not be read, also after the present repeats of the reader and until the limit: status waiting, reason checks_unverified".
+read_ok is one flag for all pull requests and is never reset.
+Reproducer (same replacement): PR 7 never readable, PR 8 green. Actual: waiting / checks_timeout, although nothing is pending. Expected: waiting / checks_unverified.
+
+BLOCK 4 - tests/test_s1b_bot_repo.py, test_pr_checks_wait_sees_head_moved and test_pr_checks_wait_sees_closed_pull_request: acceptance F is not tested.
+Invariant: "During the wait: head moved, closed, merged: the answers of point 8."
+Both tests change the pull request before resume, so the old first loop of run answers and the wait is never entered; they would pass without the new code. The merged test does not assert that the merge commit is recorded.
+
+FINDING 5 - src/workro/entry_bot_repo.py, _pull_outcome: order differs from the present code.
+Invariant: "the answer is the same as when the present code sees it at the start".
+The first loop tests closed before head; _pull_outcome tests head first. Reproducer: pull request closed with a moved head during the wait. Actual: head_moved. At the start: pr_not_open.
+
+FINDING 6 - src/workro/entry_bot_repo.py, saw_check_activity: it also counts pull requests that are no longer open.
+Invariant: "prs_open: no checks when no open pull request has a check".
+Reproducer: PR 7 has a pending check and then merges; PR 8 stays open with no checks for 60 seconds. Actual: prs_open. Expected: prs_open: no checks.
+
+FINDING 7 - src/workro/entry_bot_repo.py, _check_label: control characters and line breaks remain.
+Invariant: "control characters and line breaks removed".
+U+007F, U+0080 to U+009F (including U+0085), U+2028 and U+2029 are kept. Reproducer: a check name containing U+0085 or U+2028 stays unchanged in the reason.
+
+FINDING 8 - src/workro/entry_bot_repo.py, _wait_until: a copy of ship.wait_for instead of its reuse.
+Invariant: "Reuse the code of the merge path in src/workro/ship.py without changing it: ... wait_for polls with a deadline."
+
+NOTE - run has an unused sleep parameter; the file lost its final newline; the change is about 420 added lines against about 150 in the order.
