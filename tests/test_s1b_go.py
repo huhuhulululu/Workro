@@ -1228,7 +1228,11 @@ sys.exit(cli.main())
         def sign_on_poll(seconds):
             state = self._gh_state()
             requested = self._signature_counts(state)
-            pr, = [pr for pr, count in requested.items() if count and pr not in polled]
+            path, = (self.state / "entry").glob("*/journal.json")
+            pending = [str(child["pr"]) for child in json.loads(path.read_text())["children"]
+                       if str(child["pr"]) not in polled]
+            self.assertTrue(all(count == 1 for count in requested.values()))
+            pr = pending[0]
             polled.append(pr)
             self.assertEqual(len(state["prs"]), len(polled) if second_wave else 2)
             self.assertEqual(state["merges"], len(polled) - 1)
@@ -1304,16 +1308,18 @@ sys.exit(cli.main())
         pr1, head1 = str(journal["children"][0]["pr"]), journal["children"][0]["head"]
         pr2, head2 = str(journal["children"][1]["pr"]), journal["children"][1]["head"]
 
-        # Poll PR 1 until signed -> merges PR 1 in this call; then post PR 2 request and kill during PR 2 poll.
+        # Post both requests before polling, merge PR 1, then stop during PR 2's wait.
         now, sleeps = [0.0], []
         def poll_step(dt):
             sleeps.append(dt); now[0] += dt
+            if len(sleeps) == 1:
+                self.assertEqual(self._signature_counts(self._gh_state()), {pr1: 1, pr2: 1})
             if len(sleeps) == 2:
                 self._sign(head1)
             elif len(sleeps) == 3:
                 raise _Kill()
         with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 12 * 60 * 60), \
-                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 15.0), \
+                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 60.0), \
                 mock.patch.object(entry_ship, "_monotonic", side_effect=lambda: now[0]), \
                 mock.patch.object(entry_ship, "_sleep", side_effect=poll_step), \
                 self.assertRaises(_Kill):
@@ -1321,23 +1327,17 @@ sys.exit(cli.main())
         gh_mid = self._gh_state()
         sig_comments = lambda pr: [c for c in gh_mid["comments"].get(pr, []) if "workro-signature-request" in c["body"]]
         self.assertEqual((sleeps, gh_mid["merges"], len(sig_comments(pr1)), len(sig_comments(pr2))),
-                         ([15.0, 15.0, 15.0], 1, 1, 1))
+                         ([60.0, 60.0, 60.0], 1, 1, 1))
 
-        # Resume while PR 2 is still unsigned: single check only, no second request, no 12h poll.
+        # Resume while PR 2 is still unsigned and sign it during the new wait.
         with mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 12 * 60 * 60), \
-                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 15.0), \
-                mock.patch.object(entry_ship, "_sleep", side_effect=AssertionError("resume must not poll")):
-            rc_r, d_r, _, err_r = self._go("--resume", run_id)
-        self.assertEqual((rc_r, d_r["phase"], d_r["status"], d_r["reason"]), (20, "ship", "waiting", "awaiting_signature"), err_r)
-        self.assertIn(f"--resume {run_id}", d_r["next_command"])
-        gh_after = self._gh_state()
-        pr2_sig = [c for c in gh_after["comments"].get(pr2, []) if "workro-signature-request" in c["body"]]
-        self.assertEqual((gh_after["merges"], len(pr2_sig)), (1, 1))
-        # Sign PR 2 and resume -> merges PR 2 and finishes at deploy_by_hand.
-        self._sign(head2)
-        rc_end, d_end, _, err_end = self._run_next(d_r)
+                mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 60.0), \
+                mock.patch.object(entry_ship, "_sleep", side_effect=lambda _: self._sign(head2)) as pause:
+            rc_end, d_end, _, err_end = self._go("--resume", run_id)
+        pause.assert_called_once_with(60.0)
         self.assertEqual((rc_end, d_end["phase"], d_end["status"], d_end["reason"]), (20, "ship", "waiting", "deploy_by_hand"), err_end)
-        self.assertEqual(self._gh_state()["merges"], 2)
+        gh_after = self._gh_state()
+        self.assertEqual((gh_after["merges"], self._signature_counts(gh_after)), (2, {pr1: 1, pr2: 1}))
 
     def test_drive_timeout_and_writer_budget_cutoff_reasons(self):
         class _Kill(BaseException):
