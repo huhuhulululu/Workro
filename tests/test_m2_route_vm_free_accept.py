@@ -47,7 +47,7 @@ def _vm_lane(placement: str = "vm_free", **overrides) -> dict:
     return lane
 
 
-class VmFreeAcceptRouteTests(unittest.TestCase):
+class FreeLaneAcceptRouteTests(unittest.TestCase):
     def test_vm_accept_routes_to_vm_free_vm_lane(self) -> None:
         lane = _vm_lane("vm_free")
         self.assertIsNone(vm_placement_refusal("vm_free", "vm_accept"))
@@ -248,7 +248,7 @@ class VmFreeAcceptRouteTests(unittest.TestCase):
                 self.assertEqual(res["excluded"], [{"cand": bad_lane["id"], "reason": "invalid_vm_accept_lane"}])
 
 
-class VmFreeAcceptRouteDispatchTests(VMAcceptFixtureMixin, unittest.TestCase):
+class FreeLaneAcceptDispatchTests(VMAcceptFixtureMixin, unittest.TestCase):
     """End-to-end route -> dispatch proof for vm_accept on a vm_free VM lane."""
 
     def setUp(self) -> None:
