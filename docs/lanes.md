@@ -2,6 +2,10 @@
 
 `config/lanes.json` 只提供配置样例。使用前在仓外 `WORKRO_CONFIG_DIR` 配置实际入口，按 `probe` 验证连通性与身份，确认限额、策略和账户映射后再将可用项标为 `live`。
 
+工作可落在本机、远端、云端（含 Agy 原生云端、Claude 云端与 **Cursor 云端**，落点 `cursor_cloud`）或虚拟机等位置，由 `lanes.json` 中的 `placement` 与路由决定。下表仅摘录该样例，**没有** Cursor 云端通道（仅有本机 `cursor-local`）；要在 Cursor 云端执行，须在 `WORKRO_CONFIG_DIR/lanes.json` 另行添加 `placement: "cursor_cloud"` 的通道，详见 [运维指南](operator-guide.md) 第 9 节。
+
+在 `repo-policy.json` 与所指 legacy 策略合并后对该仓标记 `local_only: true` 的仓库，其工作**不得离开本机**，路由会拒绝非本机落点（见 [运维指南](operator-guide.md) 第 2 节）。
+
 | 位置 | 通道 | 初始状态 |
 | --- | --- | --- |
 | 本机 | `grok-local`、`cursor-local`、`agy-local` | `entry_present_unprobed` |
