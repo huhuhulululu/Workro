@@ -9,12 +9,16 @@ from unittest.mock import patch
 
 from tests import test_s9_ship_fix
 from tests.test_ship import BASE, CHANGE, HEAD, MAIN, OTHER, OUTSIDE, REPO, RUN, SQUASH, Interrupted
+from workro.entry_ship import SHIP_BUSY, _MAIN_MOVED
 from workro.ledger import Ledger
 from workro.ship import Journal
 
 NEXT_MAIN = "9" * 40
 DISPATCH = f"repos/{REPO}/actions/workflows/merge-gate.yml/dispatches"
 RUN_PATH = re.compile(rf"repos/{re.escape(REPO)}/actions/runs/([0-9]+)")
+UNRECORDED = ("workro-ship: dispatch_unconfirmed no merge gate run is recorded for the last dispatch; "
+              "a person has to look in the runs of the merge gate workflow for one started for this pull request "
+              "before anything is sent again")
 FIRST_ATTEMPT_PATH = re.compile(rf"{RUN_PATH.pattern}/attempts/1")
 
 
@@ -180,12 +184,56 @@ class ShipMainMoved(unittest.TestCase):
         self.assertEqual(receipt.read_bytes(), original)
         self.assert_completed(OTHER, RUN + 1, mail)
 
+    def assert_unrecorded(self):
+        """Two calls stop with the fixed text, change no state and send nothing but the failure status."""
+        def records():
+            # A call on a new main also leaves its empty lock file.
+            return {path: raw for path, raw in self.state_files().items() if path.suffix == ".json"}
+
+        before = records()
+        for _ in range(2):
+            statuses = len(self.cli.statuses)
+            result = self.cli.invoke()
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            last = result.stderr.splitlines()[-1]
+            self.assertEqual(last, UNRECORDED)
+            self.assertNotIn(last, (SHIP_BUSY, _MAIN_MOVED))
+            self.assertEqual([(item["state"], item["description"]) for item in self.cli.statuses[statuses:]],
+                             [("failure", "dispatch_unconfirmed")])
+            self.assertEqual(self.fix.phase(), "dispatching")
+            self.assertEqual(records(), before)
+            self.assertEqual((len(self.cli.dispatches), self.cli.merges), (1, []))
+
     def test_main_moved_with_ambiguous_dispatch_stays_refused(self):
         self.cli.interrupt_at("dispatch")
         self.move_main(OTHER)
-        self.cli.refuse("main_moved")
-        self.assertEqual(self.fix.phase(), "dispatching")
-        self.assertEqual((len(self.cli.dispatches), self.cli.merges), (1, []))
+        self.assert_unrecorded()
+
+    def test_unrecorded_dispatch_on_the_same_main_has_the_same_text(self):
+        self.cli.interrupt_at("dispatch")
+        self.assert_unrecorded()
+
+    def test_two_matching_run_records_stay_refused(self):
+        self.cli.interrupt_at("dispatch")
+        path, = self.cli.state.rglob(f"ship-{HEAD}.json")
+        record = self.record()
+        for run_id in (RUN, RUN + 1):
+            (path.parent / f"run-{run_id}.json").write_text(json.dumps(
+                dict(run_id=run_id, dispatch=record["dispatch"], binding=record["binding"])), encoding="utf-8")
+        self.move_main(OTHER)
+        self.assert_unrecorded()
+
+    def test_check_only_with_unrecorded_dispatch_answers_as_before(self):
+        self.cli.interrupt_at("dispatch")
+        before, statuses = self.state_files(), len(self.cli.statuses)
+        for main, reason in ((MAIN, "dispatch_unconfirmed"), (OTHER, "main_moved")):
+            with self.subTest(main=main):
+                self.move_main(main)
+                result = self.cli.invoke(check_only=True)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertEqual(result.stderr.splitlines()[-1], f"workro-ship: {reason}")
+        self.assertEqual(self.state_files(), before)
+        self.assertEqual((len(self.cli.dispatches), len(self.cli.statuses)), (1, statuses))
 
     def red_gate_then_retry(self, conclusion):
         self.outcomes = [conclusion]
