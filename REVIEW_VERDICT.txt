@@ -1,0 +1,15 @@
+VERDICT: REJECT
+NONCE: b8c3b4095e0fe0f496ecfa56
+SHA: 3af27d2f6ceddb903ea9ec0369322adc0b06bf0c
+BLOCK 1: exit code 0 with a JSON answer without a state no longer always counts as released.
+Location: src/workro/exec_local_report.py, _check_worker_release_output, branch "if raw_state is None: if 'ok' in doc and doc.get('ok') is not True: return 'not_ok'".
+Invariant (goal 3): "An answer that is empty, no JSON, or without a state keeps the meaning of exit code 0 as today, so an older Orca works as before." Acceptance D repeats it: "JSON without a state: as today." Goal 2 rejects only "a state with ok not true", which needs a state to be present.
+Reproducer (run with the stand-in runner): worker-release exits 0 with {"ok":false}, or {"ok":false,"result":{"dispatchId":"ctx_worker_0001"}}, or {"ok":null,"result":{}}; worker-stop exits 0. Expected as at the base: one release, released, seat free. Actual: release, stop, release; release_failed plus unknown_submitted with reason worker_release_not_ok_after_stop; seat held and the next attempt rejected.
+The new test pins the departure: tests/test_local_release_state.py, case ok_false_without_state. Fix: return None when no state is present, and move that case to the acceptance D test.
+
+NOTE 1: retained, then stop succeeds, then the second release exits nonzero: the reason is worker_release_nonzero_after_stop and the first state (retained) is lost. Goal 2 says the reason names the state; naming it here too would help.
+NOTE 2: an answer with another dispatchId and no state is treated as dispatch_mismatch. Goal 3 and acceptance E overlap here; holding the seat is defensible, but no test covers it.
+
+Task text against original goal: no added, omitted or changed requirement found.
+Checked and in order: acceptance A, B, C, E; nonzero exit and timeout; stop failure reason names both parts; stop arguments unchanged; --json added only in exec_local_report.py; only allowed files changed; only the three named tests changed in tests/test_exec_local.py.
+Tests run: test_local_release_state (6), test_exec_local (64), test_s9_release_settled (7), test_orca_probe (9): all pass. Further test modules were started but stopped before giving a result; the full suite was not run.
