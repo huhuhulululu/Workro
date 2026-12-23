@@ -1,4 +1,5 @@
 name: Merge gate
+run-name: Merge gate base=${{ inputs.base_sha }} heads=${{ inputs.head_shas }}
 
 on:
   workflow_dispatch:

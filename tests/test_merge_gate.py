@@ -732,6 +732,8 @@ class MergeGateWorkflowTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(text)
 
+        # ship finds a run by this name, so it has to agree with the title in Journal.dispatch_disproved.
+        self.assertIn((0, "run-name: Merge gate base=${{ inputs.base_sha }} heads=${{ inputs.head_shas }}"), lines)
         triggers = yaml_children(lines, "on")
         self.assertEqual(yaml_mapping(triggers), {"workflow_dispatch": ""})
         inputs = yaml_children(yaml_children(triggers, "workflow_dispatch"), "inputs")

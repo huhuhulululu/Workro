@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 import errno
 import fcntl
 import importlib.util
@@ -40,6 +40,11 @@ ROOT = Path(__file__).resolve().parents[2]
 MERGE_SCRIPT = ROOT / "scripts/ops/merge-pr.sh"
 DEPLOY_GATE_SCRIPT = ROOT / "scripts/lib/deploy_gate.py"
 WORKFLOW = ".github/workflows/merge-gate.yml"
+WORKFLOW_PATHS = (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
+# A dispatch without an answer is disproved only this long after its phase was saved, by two readings this far apart.
+DISPATCH_SETTLE_S, DISPATCH_REREAD_S = 60, 20
+# The start times come from another clock, so the list is read back to this much before the saved time.
+DISPATCH_CLOCK_MARGIN_S = 300
 CONTEXT = "workro/ship"
 _DEPLOY_GATE_MODULE = None
 
@@ -79,7 +84,7 @@ class GateFailed(Refused):
 
 
 class DispatchUnrecorded(Refused):
-    """An earlier dispatch left no single matching run record. Only a person can settle that."""
+    """An earlier dispatch left no single matching run record, and the hosted runs do not settle it."""
 
     def __init__(self):
         super().__init__("dispatch_unconfirmed", detail=(
@@ -100,6 +105,10 @@ class ReadFailed(Refused):
 
     def __init__(self, reason, kind):
         super().__init__(reason, detail=kind)
+
+
+def wall_clock():
+    return datetime.now(timezone.utc).timestamp()
 
 
 def require(condition, reason):
@@ -677,11 +686,28 @@ class Hosted:
         self.dispatched_run = run_id
         return run_id
 
+    def gate_runs(self, since):
+        """List the gate runs started from since on as (start, run), and tell whether the list reached back that far."""
+        runs, page = {}, 1
+        while True:
+            answer = self.api(f"actions/workflows/merge-gate.yml/runs?per_page=100&page={page}",
+                              reason="dispatch_unconfirmed")
+            total, known = answer["total_count"], len(runs)
+            require(type(total) is int and isinstance(answer["workflow_runs"], list), "dispatch_unconfirmed")
+            for run in answer["workflow_runs"]:
+                start = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+                require(type(run["id"]) is int and run["id"] > 0 and start.tzinfo, "dispatch_unconfirmed")
+                runs[run["id"]] = (start.timestamp(), run)
+            complete = len(runs) >= total or any(start < since for start, _ in runs.values())
+            if complete or len(runs) == known:
+                return [item for item in runs.values() if item[0] >= since], complete
+            page += 1
+
     def gate_run(self, endpoint, run_id, main):
         def bound(run, *, check_head=True):
             return (type(run["id"]) is int and run["id"] == run_id and (not check_head or run["head_sha"] == main)
                     and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
-                    and run["path"] in (WORKFLOW, WORKFLOW + "@main", WORKFLOW + "@refs/heads/main")
+                    and run["path"] in WORKFLOW_PATHS
                     and run["repository"]["full_name"].lower() == self.repo.lower()
                     and run["head_repository"]["full_name"].lower() == self.repo.lower()
                     and type(run["run_attempt"]) is int)
@@ -833,18 +859,20 @@ def save_file(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    # The file is in place from here on, so a failed sync of its folder is named but is no failure.
+    try:
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            try:
-                os.fsync(directory)
-            except OSError as exc:
-                # Some filesystems implement fsync for regular files only.
-                if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
-                    raise
+            os.fsync(directory)
         finally:
             os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    except OSError as exc:
+        # Some filesystems implement fsync for regular files only.
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+            print("workro-ship: state_folder_sync_failed", file=sys.stderr)
 
 
 class Journal:
@@ -913,7 +941,7 @@ class Journal:
             self.hosted.status(self.task.head, "pending", "merge_gate_pending")
             # Persist the intent before dispatch so an ambiguous request cannot
             # cause a second dispatch.
-            self.save(phase="dispatching")
+            self.save(phase="dispatching", dispatching_at=math.ceil(wall_clock()))
             run_id = self.hosted.dispatch(binding.main, binding.heads)
             self.claim_run(run_id, binding)
             self.save(phase="gating", run_id=run_id)
@@ -923,6 +951,37 @@ class Journal:
                 raise DispatchUnrecorded()
             self.save(phase="gating", run_id=run_id)
         return self.verify_run(binding)
+
+    def dispatch_disproved(self, binding, deadline):
+        """Settle a dispatch without an answer. False: its run has a record now. True: it started no run."""
+        if self.find_dispatched_run(binding, required=False) is not None:
+            return False
+        title = f"Merge gate base={binding.main} heads={' '.join(binding.heads)}"
+        try:
+            saved = self.record.get("dispatching_at")
+            require(type(saved) is int, "dispatch_unconfirmed")  # An older journal has no time to read back to.
+            settled = wall_clock() - saved >= DISPATCH_SETTLE_S
+            for reading in range(2):
+                if reading:
+                    require(settled and deadline - time.monotonic() > DISPATCH_REREAD_S, "dispatch_unconfirmed")
+                    time.sleep(DISPATCH_REREAD_S)
+                with self.hosted.read_deadline(deadline):
+                    runs, complete = self.hosted.gate_runs(saved - DISPATCH_CLOCK_MARGIN_S)
+                # A run with a record belongs to another dispatch, even if its name is the same.
+                runs = [(start, run["id"], run) for start, run in runs
+                        if not os.path.lexists(self.directory / f"run-{run['id']}.json")]
+                matches = [(start, run_id) for start, run_id, run in runs
+                           if run["display_title"] == title and run["event"] == "workflow_dispatch"
+                           and run["head_branch"] == "main" and run["path"] in WORKFLOW_PATHS]
+                if matches:
+                    break
+                # Any other run without a record may be this one under a name that cannot be recognised.
+                require(complete and not runs, "dispatch_unconfirmed")
+        except (Refused, ValueError, KeyError, TypeError, AttributeError):
+            raise DispatchUnrecorded() from None
+        if matches:
+            self.claim_run(max(matches)[1], binding)
+        return not matches
 
     def claim_run(self, run_id, binding):
         path = self.directory / f"run-{run_id}.json"
@@ -952,13 +1011,16 @@ class Journal:
         if len(matches) == 1:
             return matches[0]
         require(not required, "dispatch_unconfirmed")
+        if matches:
+            raise DispatchUnrecorded()
         return None
 
     def comment_body(self, lines):
         marker = f"<!-- workro/ship {self.record['dispatch']} -->"
         return "\n".join([marker, "", *("    " + line for line in lines), ""])
 
-    def verify_comment(self, lines):
+    def comment_posted(self, lines):
+        """Look for the comment of this dispatch. Only a complete reading without its marker says no."""
         endpoint = f"issues/{self.task.pr}/comments"
         body = self.comment_body(lines)
         page = 1
@@ -966,15 +1028,16 @@ class Journal:
             comments = self.hosted.api(f"{endpoint}?per_page=100&page={page}", reason="comment_unconfirmed")
             require(isinstance(comments, list) and len(comments) <= 100, "comment_unconfirmed")
             if any(comment.get("body") == body for comment in comments):
-                return
-            require(len(comments) == 100, "comment_unconfirmed")
+                return True
+            require(not any(body.splitlines()[0] in (comment.get("body") or "") for comment in comments),
+                    "comment_unconfirmed")
+            if len(comments) < 100:
+                return False
             page += 1
 
     def comment(self, lines):
-        if self.record["phase"] == "commenting":
-            # A prior POST can have succeeded before its result was saved.
-            self.verify_comment(lines)
-        else:
+        # A prior POST can have succeeded before its result was saved.
+        if self.record["phase"] != "commenting" or not self.comment_posted(lines):
             endpoint = f"issues/{self.task.pr}/comments"
             body = self.comment_body(lines)
             self.save(phase="commenting")
@@ -1029,20 +1092,27 @@ def binding_for(hosted, snapshot, main, tasks, lines):
     return GateBinding(hosted.repo.lower(), target.pr, main, heads, tree, first, evidence_digest(tasks, lines))
 
 
-def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
+def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True, deadline=None):
     """Bind this invocation to main. Only a real run (retry) re-binds a stale record;
     the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
     previous = GateBinding.parse(journal.record) if journal.record is not None else None
+    if retry and phase == "merging":
+        # A merge script that still runs holds the ship lock, so an open pull request means no merge was made.
+        try:
+            hosted.pull(tasks[-1])
+        except (Refused, KeyError, TypeError, AttributeError):
+            pass  # The recovery below reads the merge or refuses.
+        else:
+            journal.save(phase="commented")
+            phase = "commented"
     recovering = phase in ("merging", "complete")
     basis = previous.main if recovering else main
     stale = False
     if not recovering:
         if previous is not None:
-            stale = retry and journal.stale(previous, main, phase)
-            if retry and phase == "dispatching" and previous.main != main and not stale:
-                # No later call can leave this state, so do not report it as a main move to wait for.
-                raise DispatchUnrecorded()
+            disproved = retry and phase == "dispatching" and journal.dispatch_disproved(previous, deadline)
+            stale = disproved or (retry and journal.stale(previous, main, phase))
             require(stale or previous.main == main, "main_moved")
         hosted.check_open(tasks)
     snapshot = Snapshot(engine, scratch, basis, tasks, hosted.repeat)
@@ -1104,7 +1174,7 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
         check_gate(hosted, binding, run_id, deadline, interval)
     hosted.wait(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if phase == "commenting":
-        journal.verify_comment(lines[-1] + carried_ranges(lines[:-1]))
+        require(journal.comment_posted(lines[-1] + carried_ranges(lines[:-1])), "comment_unconfirmed")
     merge_precheck(hosted, snapshot, binding, task)
     hosted.check_open(tasks)
     require(hosted.main_sha() == binding.main, "main_moved")
@@ -1126,7 +1196,7 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     journal.pin(binding)
     run_id = journal.ensure_run(binding)
     gate_ready = False
-    if phase != "new":
+    if run_id != hosted.dispatched_run:
         try:
             with hosted.read_deadline(deadline):
                 gate_ready = hosted.gate_green(run_id, binding.main, inspect_rerun=True)
@@ -1260,7 +1330,7 @@ def main(argv=None):
                 deadline = time.monotonic() + args.timeout
                 with tempfile.TemporaryDirectory() as scratch:
                     snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
-                                                       retry=not args.check_only)
+                                                       retry=not args.check_only, deadline=deadline)
                     if args.check_only:
                         mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
                     else:

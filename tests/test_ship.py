@@ -89,6 +89,7 @@ class ShipTest(unittest.TestCase):
         self.comments = []
         self.statuses = []
         self.dispatches = []
+        self.listed_runs = []
         self.merges = []
         self.merge_tiers = []
 
@@ -294,6 +295,9 @@ class ShipTest(unittest.TestCase):
             self.calls.append("dispatch")
             self.interrupt("dispatch")
             return {"workflow_run_id": RUN}
+        if endpoint == "actions/workflows/merge-gate.yml/runs":
+            page = int(args[1].split("&page=")[1])
+            return {"total_count": len(self.listed_runs), "workflow_runs": self.listed_runs[(page - 1) * 100:page * 100]}
         if endpoint == f"actions/runs/{RUN}":
             self.gate_reads += 1
             self.interrupt("gate")
@@ -706,8 +710,9 @@ class ShipTest(unittest.TestCase):
 
     def test_s6_interrupted_merge_still_open(self):
         self.interrupt_at("merge")
-        self.refuse("merge_unverified")
-        self.assertEqual(len(self.merges), 1)
+        self.success()
+        self.assertEqual(len(self.merges), 2)  # The first call ended before it merged.
+        self.assertEqual((len(self.dispatches), len(self.comments)), (1, 1))
 
     def test_s6_interrupted_after_merge(self):
         self.interrupt_at("after_merge")
