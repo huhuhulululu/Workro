@@ -1,6 +1,9 @@
 """Ship reviewed child PRs in journal order, then deploy the last merge."""
 
+import hashlib
 import json
+import os
+import time
 from pathlib import Path
 
 from .accept_core import _normalize_git_sha
@@ -8,6 +11,64 @@ from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
 from .ledger import Ledger
 from .plan_check import _spec_allowed_files
+
+SIGNATURE_WAIT_SECONDS = 12 * 60 * 60
+SIGNATURE_POLL_SECONDS = 15.0
+_monotonic = time.monotonic
+_sleep = time.sleep
+
+
+def _signature_wait_marker(run_dir: Path, pr, head) -> Path:
+    sha = _normalize_git_sha(head) or hashlib.sha256(str(head).encode("utf-8")).hexdigest()
+    return run_dir / f"signature-wait-{pr}-{sha}.json"
+
+
+def _await_signature(
+    run_dir: Path, deps, repo: str, pr, head: str, risk: str, *, deadline_box: list,
+    wait_seconds=None, poll_seconds=None, monotonic=None, sleep=None,
+):
+    marker = _signature_wait_marker(run_dir, pr, head)
+    if marker.is_symlink():
+        return "entry_state_unavailable"
+    created = False
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.close(fd)
+        created = True
+    except FileExistsError:
+        pass
+    except OSError:
+        return "entry_state_unavailable"
+
+    now_fn = _monotonic if monotonic is None else monotonic
+    sleep_fn = _sleep if sleep is None else sleep
+    limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
+    interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
+
+    started = now_fn() if created and deadline_box[0] is None else None
+
+    response = deps.request_signature(repo, pr, head, risk)
+    signature = response.get("state") if isinstance(response, dict) else None
+    if signature != "awaiting_signature":
+        if created:
+            marker.unlink(missing_ok=True)
+        return signature
+
+    if not created:
+        return signature
+    if started is not None:
+        deadline_box[0] = started + max(0.0, float(limit))
+
+    while signature == "awaiting_signature":
+        remaining = deadline_box[0] - now_fn()
+        if remaining <= 0:
+            break
+        sleep_fn(min(max(0.0, float(interval)), remaining))
+        if now_fn() >= deadline_box[0]:
+            break
+        response = deps.request_signature(repo, pr, head, risk)
+        signature = response.get("state") if isinstance(response, dict) else None
+    return signature
 
 
 def _verdicts(state_dir, repo, child):
@@ -66,7 +127,10 @@ def _deploy(run_dir, repo, commit, deps, hosts):
     return reason
 
 
-def run(run_dir: Path, journal: dict, *, deps) -> dict:
+def run(
+    run_dir: Path, journal: dict, *, deps,
+    wait_seconds=None, poll_seconds=None, monotonic=None, sleep=None,
+) -> dict:
     repo, state_dir = journal["repo"], journal["state_dir"]
     merges = dict(journal["merges"])
     hosts = {answer["name"]: answer for answer in journal["hosts"]}
@@ -86,6 +150,7 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
                     updates=dict(merges=merges, hosts=list(hosts.values())))
 
     commit = None
+    deadline_box = [None]
     for child in journal["children"]:
         pr, head, risk = child["pr"], child["head"], child["risk"]
         child_state_dir = child.get("engine_state_dir") or state_dir
@@ -96,7 +161,11 @@ def run(run_dir: Path, journal: dict, *, deps) -> dict:
         if not info.get("merged"):
             if info.get("state") == "closed":
                 return finish("refused", "pr_not_open")
-            signature = deps.request_signature(repo, pr, head, risk).get("state")
+            signature = _await_signature(
+                run_dir, deps, repo, pr, head, risk, deadline_box=deadline_box,
+                wait_seconds=wait_seconds, poll_seconds=poll_seconds,
+                monotonic=monotonic, sleep=sleep,
+            )
             if signature == "awaiting_signature":
                 return finish("waiting", signature, deps.resume_command())
             if signature != "signed":
