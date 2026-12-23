@@ -91,6 +91,63 @@ def run_ok(cmd: list[str], env: dict[str, str], step: str, next_cmd: str, cwd: s
     p = sh(cmd, env, cwd=cwd, timeout=timeout)
     if p.returncode != 0: fail(f"{step} failed: {_git_err(p)}", next_cmd, p.returncode)
     return p.stdout
+_LOCAL_BACKPRESSURE_REASONS = frozenset({
+    "external_procs_saturated",
+    "active_workers_saturated",
+    "local_saturated",
+    "local_saturation_unknown",
+    "reservation_lock_timeout",
+})
+_SEAT_LOCK_REASONS = frozenset({"reservation_lock_timeout", "seats_unreadable"})
+_DRIVER_REFUSAL_KEYS = frozenset({"dispatched", "dispatch_outcome", "reason", "slot_reason"})
+_LOCAL_BACKPRESSURE_PAUSE_S, _WAIT_PAUSE_S = 10.0, 5.0
+def _workro_subcommand(cmd: list[str]) -> str | None:
+    if not cmd: return None
+    if cmd[0] in ("route", "dispatch", "accept", "open-pr", "report", "next", "plan", "intake-handover", "status"):
+        return cmd[0]
+    idx = 1
+    while idx < len(cmd):
+        arg = cmd[idx]
+        if arg == "--state-dir": idx += 2
+        elif arg.startswith("--state-dir="): idx += 1
+        else: return arg
+    return None
+def is_local_backpressure(doc) -> bool:
+    if not isinstance(doc, dict) or doc.get("status") != "backpressure" or doc.get("submitted") is not False:
+        return False
+    reason = doc.get("reason")
+    if (bool(doc.get("dispatched")) or doc.get("dispatch_id") or doc.get("terminal_reason") == "submission_unknown"
+            or not isinstance(reason, str) or reason not in _LOCAL_BACKPRESSURE_REASONS):
+        return False
+    receipt = doc.get("receipt")
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("kind") == "before_submit_point"
+        and receipt.get("reason") in (reason, f"before_submit_point:{reason}")
+        and not receipt.get("submitted")
+        and not receipt.get("reached_submit_point")
+    )
+def _is_route_seat_wait(cmd: list[str], doc) -> bool:
+    return (
+        _workro_subcommand(cmd) == "route"
+        and isinstance(doc, dict)
+        and doc.get("reason") in _SEAT_LOCK_REASONS
+        and doc.get("routed") is not True
+        and not doc.get("dispatch_id")
+        and not doc.get("submitted")
+        and not doc.get("dispatched")
+        and doc.get("status") != "unknown_submitted"
+        and doc.get("terminal_reason") != "submission_unknown"
+    )
+def _is_driver_seat_refusal(doc) -> bool:
+    return (
+        isinstance(doc, dict)
+        and doc.get("dispatched") is False
+        and doc.get("dispatch_outcome") == "refused"
+        and doc.get("reason") in _SEAT_LOCK_REASONS
+        and not doc.get("dispatch_id")
+        and set(doc) <= _DRIVER_REFUSAL_KEYS
+    )
 def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None, invoke=None) -> dict:
     deadline, started = time.monotonic() + capacity_wait, False
     while True:
@@ -105,12 +162,15 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         excluded = doc.get("excluded") or ()
         ex = [i.get("reason") if isinstance(i, dict) else None for i in excluded]
         pool_cap = accept.is_pool_cap_backpressure(doc)
+        local_bp = is_local_backpressure(doc)
+        seat_wait = _is_route_seat_wait(cmd, doc) or _is_driver_seat_refusal(doc)
         neutral = reason == "no_legal_candidate" and p.returncode and rework_writer.capacity_exclusion_can_clear(excluded, cfg_dir)
-        waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
+        waitable = pool_cap or local_bp or seat_wait or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex))
         if not (p.returncode and capacity_wait and waitable and time.monotonic() < deadline): break
         remaining = review_time_left()
+        pause = _LOCAL_BACKPRESSURE_PAUSE_S if local_bp else _WAIT_PAUSE_S
         if wait_lock is not None: wait_lock.release()
-        try: time.sleep(min(0.25, max(0, deadline - time.monotonic()), remaining if remaining is not None else 0.25))
+        try: time.sleep(min(pause, max(0, deadline - time.monotonic()), remaining if remaining is not None else pause))
         finally:
             if wait_lock is not None: wait_lock.acquire()
         if ((allow_reroute and pool_cap) or (reroute_on_cap and reason == "workro_inflight_cap" and doc.get("dispatch_outcome") == "refused")) and time.monotonic() < deadline: return doc
