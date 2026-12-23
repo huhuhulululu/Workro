@@ -5,6 +5,7 @@ runner fails or changes chosen answers; the clock and the pause are replaced, so
 """
 from __future__ import annotations
 
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -201,8 +202,32 @@ class ReadBeforeSubmitTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 git = Git("rules", (1, 2), durations={("init", 1): 1.5})
                 self.assert_refused(self.dispatch(kind, git, timeout_s=4.0), reason)
-                self.assertEqual(git.calls, [("base", 4.0), ("init", 4.0), ("rules", 4.0), ("rules", 0.5)])
+                self.assertEqual(git.calls, [("base", 4.0), ("init", 4.0), ("rules", 4.0), ("init", 0.5), ("rules", 0.5)])
                 self.assertEqual(git.sleeps, [2.0])
+
+    def test_failed_fetch_leaving_shallow_lock_retries_in_fresh_scratch_repo(self):
+        for kind in ("writer", "review", "rework"):
+            with self.subTest(kind=kind):
+                git, seen_bares, cleaned_before_retry = Git(), [], []
+
+                def runner(argv, cwd=None, env=None, timeout=None):
+                    if site_of(argv) == "rules":
+                        bare = Path(argv[argv.index("-C") + 1])
+                        seen_bares.append(bare)
+                        if len(seen_bares) == 1:
+                            (bare / "shallow.lock").write_text("", encoding="utf-8")
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        cleaned_before_retry.append(not seen_bares[0].exists())
+                    return git(argv, cwd=cwd, env=env, timeout=timeout)
+
+                runner.mono, runner.sleep = git.mono, git.sleep
+                result, sent = self.dispatch(kind, runner)
+                self.assertEqual((result.status, sent, git.sleeps), ("submitted", 1, [2.0]), result)
+                self.assertEqual(len(seen_bares), 2)
+                self.assertNotEqual(seen_bares[0], seen_bares[1])
+                self.assertEqual(cleaned_before_retry, [True])
+                self.assertFalse(seen_bares[0].exists())
+                self.assertFalse(seen_bares[1].exists())
 
     def test_f_reads_of_the_collection_and_of_other_callers_are_as_today(self):
         for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 1, 1)):

@@ -530,14 +530,60 @@ def _reread_before(deadline: float, mono: Callable[[], float], slp: Callable[[fl
     return reread
 
 
-def _fetch_error(fn, argv, *, cwd, env, timeout, reread):
-    def fetch(t):
-        result, err = accept._invoke_runner(fn, argv, cwd=cwd, env=env, timeout=t)
-        if err or result is None or result.returncode != 0:
-            return None, _FETCH_NO_ANSWER
-        return result, None
+@contextlib.contextmanager
+def _fetch_scratch_bare(
+    git_cmd: str, url: str, fetch_args: Sequence[str], parent: str, prefix: str,
+    repo_roots: Sequence[str], fn, timeout: float, *, push_credential=None, reread=_read_once,
+):
+    """Initialize a fresh scratch bare repo for each fetch try; clean up failed tries immediately."""
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if _in_repo(parent, repo_roots):
+        yield None, None, None, None, "tmpdir_inside_repo"
+        return
+    ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
+    init_failed = object()
 
-    return reread(fetch, _FETCH_NO_ANSWER, timeout)[1]
+    def attempt(t: float):
+        tmp = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+        try:
+            scratch = os.path.realpath(tmp.name)
+            home, bare = os.path.join(scratch, "home"), os.path.join(scratch, "repo.git")
+            os.mkdir(home, 0o700)
+            os.mkdir(bare, 0o700)
+            if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()):
+                tmp.cleanup()
+                return None, "tmpdir_inside_repo"
+            cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
+            if cred_err:
+                tmp.cleanup()
+                return None, cred_err
+            init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "--bare", "-q", bare]
+            if not ok(accept._invoke_runner(fn, init_argv, cwd=home, env=_git_env(home, scratch), timeout=t)):
+                tmp.cleanup()
+                return None, init_failed
+            fetch_argv = [
+                git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true",
+                *cred_args, "fetch", *fetch_args,
+            ]
+            res, err = accept._invoke_runner(fn, fetch_argv, cwd=home, env=fetch_env, timeout=t)
+            if err or res is None or res.returncode != 0:
+                tmp.cleanup()
+                return None, _FETCH_NO_ANSWER
+            return (tmp, bare, home, scratch), None
+        except BaseException:
+            tmp.cleanup()
+            raise
+
+    got, err = reread(attempt, _FETCH_NO_ANSWER, timeout)
+    if err or got is None:
+        yield None, None, None, None, ("cursor_fetch_failed" if (err is init_failed or err is None) else err)
+        return
+    tmp, bare, home, scratch = got
+    try:
+        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+        yield bare, home, scratch, run, None
+    finally:
+        tmp.cleanup()
 
 def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: float, repo_roots: Sequence[str] = (), *, strict: bool = False, push_credential=None) -> Tuple[Optional[str], Optional[str]]:
     if _unsafe_tmpdir(repo_roots): return None, "tmpdir_inside_repo"
@@ -555,24 +601,11 @@ def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: fl
 @contextlib.contextmanager
 def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = (), reread=_read_once):
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, "cursor_scratch")
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    if _in_repo(parent, repo_roots): yield None, None, None, None, "tmpdir_inside_repo"; return
-    with tempfile.TemporaryDirectory(prefix="bare-", dir=parent) as tmp:
-        scratch = os.path.realpath(tmp); home, bare = os.path.join(scratch, "home"), os.path.join(scratch, "repo.git")
-        os.mkdir(home, 0o700); os.mkdir(bare, 0o700)
-        if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()): yield None, None, None, None, "tmpdir_inside_repo"; return
-        cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
-        if cred_err: yield None, None, None, None, cred_err; return
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+    fetch_args = ("--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched")
+    with _fetch_scratch_bare(git_cmd, url, fetch_args, parent, "bare-", repo_roots, fn, timeout, push_credential=push_credential, reread=reread) as (bare, home, scratch, run, ferr):
+        if ferr or not bare or not run:
+            yield None, None, None, None, (ferr or "cursor_fetch_failed"); return
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        fetch_argv = [
-            git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true",
-            *cred_args, "fetch", "--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched",
-        ]
-        if not ok(run("init", "--bare", "-q", bare)) or _fetch_error(
-            fn, fetch_argv, cwd=home, env=fetch_env, timeout=timeout, reread=reread,
-        ):
-            yield None, None, None, None, "cursor_fetch_failed"; return
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}")):
             yield None, None, None, None, "cursor_head_not_descendant"; return
         if _valid_sha(rev[0].stdout.strip()) != commit_sha:
@@ -1489,24 +1522,11 @@ def _verify_remote_rules_digest(git_cmd: str, url: str, base_ref: Optional[str],
             start_sha, fetch_ref = resolved_sha, f"refs/heads/{base_ref}"
     if not start_sha or not fetch_ref: return None, None, rule_bundle.RULES_UNREADABLE_REASON
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, scratch_dir_name)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    if _in_repo(parent, repo_roots): return None, None, "tmpdir_inside_repo"
-    with tempfile.TemporaryDirectory(prefix="rules-", dir=parent) as tmp:
-        scratch = os.path.realpath(tmp); home, bare = os.path.join(scratch, "home"), os.path.join(scratch, "repo.git")
-        os.mkdir(home, 0o700); os.mkdir(bare, 0o700)
-        if _in_repo(scratch, repo_roots) or home == os.path.realpath(os.getcwd()): return None, None, "tmpdir_inside_repo"
-        cred_args, fetch_env, cred_err = _remote_git_opts(url, push_credential, home, scratch, (*repo_roots, scratch))
-        if cred_err: return None, None, (cred_err if cred_err in _CRED_REFUSE_ERRORS else rule_bundle.RULES_UNREADABLE_REASON)
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+    fetch_args = ("--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref)
+    with _fetch_scratch_bare(git_cmd, url, fetch_args, parent, "rules-", repo_roots, fn, timeout, push_credential=push_credential, reread=reread) as (bare, home, scratch, run, ferr):
+        if ferr or not bare or not home or not scratch or not run:
+            return None, None, (ferr if ferr in _CRED_REFUSE_ERRORS else rule_bundle.RULES_UNREADABLE_REASON)
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        fetch_argv = [
-            git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true",
-            *cred_args, "fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}", "--", url, fetch_ref,
-        ]
-        if not ok(run("init", "--bare", "-q", bare)) or _fetch_error(
-            fn, fetch_argv, cwd=home, env=fetch_env, timeout=timeout, reread=reread,
-        ):
-            return None, None, rule_bundle.RULES_UNREADABLE_REASON
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "FETCH_HEAD^{commit}")) or _valid_sha(rev[0].stdout.strip()) != start_sha:
             return None, None, rule_bundle.RULES_MISMATCH_REASON
         digest, rerr = rule_bundle.verify_git_commit_rules(
