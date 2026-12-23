@@ -1,0 +1,17 @@
+VERDICT: REJECT
+NONCE: f6968136acfc7c35c30cef13
+SHA: eaa6e80bbf61d4d4aad79d19f8b57d0d02f36ec1
+BLOCK 1: a local writer that is waiting on a question is stopped at the time limit and replaced.
+Location: src/workro/slot_hold.py:386 writer_clock (stop at line 396) and src/workro/slot_hold.py:320 record_undelivered (local worktree branch).
+Invariant (goal): "No new attempt when the attempt pushed something, when it asked a question, when a person stopped it with workro stop, or when the failure names the order itself".
+Cause: the local path never reads waitingOnHuman. When the budget is spent it runs the stop, sees receipt operator_stopped with the time-limit release reason and a clean worktree, and records writer_no_delivery. The pending question is not kept in the ledger or shown to the person.
+Reproducer: in the WriterNextAttemptTests fixture, let the local worker-show answer {"state":"running","waitingOnHuman":true} on every poll, confirm the stop, keep the worktree clean, and run drive(LOCAL, DELIVERS).
+Actual: attempts [1, 2]; attempt 1 gets writer_no_delivery "writer reached its time limit" and attempt 2 is submitted and collected.
+Expected: attempts [1], and the run stops. The same answer from a paired-host writer does stop at attempt 1 with waiting_on_human, so the two lanes disagree.
+Test gap: the question cases cover a cloud needs_human receipt and an untracked CLOUD_ASK.md in a local worktree, not a local worker that is waiting on a human.
+
+NOTE 1: an agy_cloud writer closed after a stall (remote_stall_no_progress, stopped_and_released plus attempt_failed) still ends the order, also when its branch is absent. The driver checks the branch only for paired-host writers. The ledger alone does not prove that nothing was pushed, so this is not counted as a blocker.
+NOTE 2: the change is 841 added lines, 580 of them in the new test file, against "about 170 lines including tests".
+NOTE 3: task text and goal were compared first; no departure found. The limit on what may change in accept_policy.py only makes the goal more precise.
+
+Checks run, all passing: tests.test_writer_next_attempt (28), tests.test_s9_slot_hold (27), tests.test_s9_seat_hold (8), tests.test_s9_claude_false_end with tests.test_s9_rework_writer_fallback (10), tests.test_workro_run.WorkroRunDriverFlowTests (11). The full suite was not run. The pull request text was not available for review.
