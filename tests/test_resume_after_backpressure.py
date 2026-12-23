@@ -47,7 +47,6 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
         self.state_path = self.root / "review-state.json"
         self.now, self.cost = 1_800_000_000.0, {}
         self.procs, self.probe_failures, self.kill_after, self.launches = 2, 0, None, 0
-        self.on_time = lambda: None
 
     def rows(self, kind):
         return [ev for ev in self.history.read_events() if ev["type"] == kind and ev.get("node") == NODE]
@@ -64,7 +63,6 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
 
     def advance(self, seconds):
         self.now += seconds
-        self.on_time()
 
     def _orca(self, argv, **kwargs):
         if argv[:3] == ["orca", "orchestration", "worker-start"]:
@@ -94,18 +92,19 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
             raise Killed
         return subprocess.CompletedProcess(cmd, code, out.getvalue(), "")
 
-    def drive(self, *, feedback=""):
+    def drive(self, *, feedback="", pause=None, timeout=1800):
         """Run one driver process up to the delivery. Return the placement, or None after a stop."""
         self.calls, self.task, threads, err = [], SimpleNamespace(review_deadline=None), [], io.StringIO()
         self.runner, _ = self.fixture.make_runner()
         run_dir = self.root / "run"
         run_dir.mkdir(exist_ok=True)
-        clock = SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now - 1_700_000_000, sleep=self.advance)
+        clock = SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now - 1_700_000_000,
+                                sleep=pause or self.advance)
         driver = runpy.run_path(str(ROOT / "bin" / "workro-run"))["main"].__globals__
         time_left = lambda: accept.review_time_remaining(self.task.review_deadline)
         driver.update(sh=self._sh, time=clock, review_time_left=time_left)
         base = ["workro", "--state-dir", self.fixture.state]
-        options = SimpleNamespace(est_lines=None, retry_failed=False, timeout=1800, poll_interval=10, implement_placement=None)
+        options = SimpleNamespace(est_lines=None, retry_failed=False, timeout=timeout, poll_interval=10, implement_placement=None)
         owner = slot_hold._DriverSlots(self.history, str(self.fixture.config_dir))
 
         def thread(**kwargs):
@@ -244,31 +243,34 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
                 else:
                     self.limits(host_pool_caps={"value": {"local": {"local": 0}}})
                     freed = lambda: self.limits(host_pool_caps={"value": {"local": {"local": 1}}})
-                self.on_time = lambda: self.now >= start + 20 * MINUTE and freed()
+
+                def free_during_wait(_seconds):
+                    self.advance(20 * MINUTE)
+                    freed()
+
                 self.cost = {"route": 20, "dispatch": 20}
                 self.state(started=self.now, seen=self.now)
-                self.assertEqual(self.drive(feedback=" Fix it."), "local", self.stderr)
+                self.assertEqual(self.drive(feedback=" Fix it.", pause=free_during_wait), "local", self.stderr)
                 self.assertGreater(self.now, start + 20 * MINUTE)
                 self.assert_one_dispatch()
                 state = self.saved()
-                # The first try and the last one are work: at most two routes and two dispatches.
-                self.assertGreaterEqual(state["spent"], 40)
-                self.assertLessEqual(state["spent"], 81)
+                self.assertEqual(state["spent"], sum(self.cost.get(verb, 0) for verb in self.calls))
                 accept.start_review(self.state_path, state, "c" * 40, submit=self.rows("submit")[0],
                                     events=self.history.read_events())
                 self.assertTrue(self.saved()["reviewing"])
 
     def test_wait_stays_bounded_and_a_resume_goes_on(self):
         self.limits(max_inflight_dispatches={"value": 1})
-        self.cost = {"route": 20}
+        self.cost = {"route": 0.25}
         start = self.now
         self.state(started=self.now, seen=self.now)
         with slots.take("other-run", placement="local", lane="other", config_dir=self.fixture.config_dir):
-            self.assertIsNone(self.drive(feedback=" Fix it."))
-        self.assertLess(self.now - start, 1800 + MINUTE)
+            self.assertIsNone(self.drive(feedback=" Fix it.", timeout=2))
+        self.assertEqual(self.now - start, 2)
+        spent = self.calls.count("route") * self.cost["route"]
         self.advance(60 * MINUTE)
         self.assertEqual(self.drive(feedback=" Fix it."), "local", self.stderr)
-        self.assertGreater(self.left_at_start, BUDGET - MINUTE)
+        self.assertEqual(self.left_at_start, BUDGET - spent)
 
     # D
     def test_stopped_time_is_not_counted(self):
@@ -316,6 +318,24 @@ class ResumeAfterBackpressureTests(unittest.TestCase):
         self.assertAlmostEqual(self.saved()["spent"], 100, delta=accept_policy.REVIEW_CLOCK_STEP_S)
 
     # E
+    def test_repeated_capacity_refusals_charge_route_and_dispatch_time(self):
+        self.limits(host_pool_caps={"value": {"local": {"local": 0}}})
+        self.state(started=self.now, seen=self.now)
+        self.cost = {"route": 20}
+        charges = []
+
+        def pause(seconds):
+            charges.append(self.saved()["spent"])
+            self.advance(seconds)
+            # The next two route/dispatch retries take 360 and 340 seconds.
+            self.cost["dispatch"] = 340 if len(charges) == 1 else 320
+
+        with self.assertRaisesRegex(accept.ReviewNeedsHuman, "coordination budget"):
+            self.drive(feedback=" Fix it.", pause=pause)
+        self.assertEqual(charges, [20, 380])
+        self.assertEqual(self.calls.count("dispatch"), 3)
+        self.assertEqual(self.launches, 0)
+
     def test_twelve_minutes_of_coordination_need_a_human(self):
         self.state(started=self.now, seen=self.now)
         self.cost = {"route": 13 * MINUTE}

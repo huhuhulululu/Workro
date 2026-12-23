@@ -1153,13 +1153,10 @@ def pause_review_clock(path: Path, state: dict, attempt: int, writer_budget: flo
     return resume_review(state, 0)
 
 
-def hold_review_clock(path: Path, state: dict, *, waiting: bool) -> None:
-    """Stop the clock while the rework writer waits for capacity; resume_review_clock starts it again.
-
-    With ``waiting`` the time since the last start was one more refused try of the same wait and is not counted.
-    """
+def hold_review_clock(path: Path, state: dict) -> None:
+    """Charge coordination through the latest refusal, then pause for the capacity wait."""
     if "started" in state and not _clock_closed(state):
-        _stop_clock(state, state["started"] if waiting else time.time())
+        _stop_clock(state, time.time())
         write_json(path, state)
 
 

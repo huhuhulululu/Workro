@@ -401,11 +401,9 @@ class _CapacityWait:
 
     def __init__(self, lock, hold, resume):
         self._lock, self._hold, self._resume = lock, hold, resume
-        self.waiting = False
 
     def release(self):
-        self._hold(waiting=self.waiting)
-        self.waiting = True
+        self._hold()
         if self._lock is not None: self._lock.release()
 
     def acquire(self):
@@ -601,7 +599,6 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
                 if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")): break
-                if pre_submit_failure and nid == impl_id: wait_lock.waiting = False  # This try was work, not a wait.
                 decision = {}
         if disp.get("status") == "completed": return placement
         if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
