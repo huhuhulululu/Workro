@@ -245,7 +245,7 @@ class SeatTest(unittest.TestCase):
                     with slots.take("own-1", **seat):
                         pass
                 self.assertEqual(refused.exception.code, "host_full")
-                self.assertEqual(err.getvalue().count(str(self.bad)), int(bool(suffix)))
+                self.assertEqual(err.getvalue(), "")
                 self.assertEqual(self.bad.read_bytes(), rows + suffix)
                 self.assertEqual(self._registry(), registry)
 
@@ -259,10 +259,22 @@ class SeatTest(unittest.TestCase):
             # The live slot and the entry of the same attempt are one seat.
             with slots.take(slots.slot_key(self.other, "task-a", "n1", 1, 1), **seat), slots.take("own-1", **seat):
                 pass
-            self.assertEqual(err.getvalue().count(str(self.bad)), 2)
+            self.assertEqual(err.getvalue(), "")
             with slots.take("own-1", **seat), self.assertRaises(slots.SlotRefused) as refused:
                 slots.take("own-2", **seat)
         self.assertEqual(refused.exception.code, "host_full")
+
+    def test_one_local_request_reports_a_bad_ledger_once_across_both_checks(self):
+        seat = self._local_seat(3)
+        self.assertEqual(self._reserve("other-1", self.other)[0], (True, None))
+        self.bad.write_bytes(_line(_submit("n1")) + b"\n{torn\n" + _line(_submit("n2")) + b"\n")
+        for token in ("own-1", "own-2"):
+            with self.subTest(token=token), redirect_stderr(io.StringIO()) as err:
+                with slots.take(token, **seat):
+                    self.assertEqual(err.getvalue(), "")
+                    result = reserve("local", "local", token, 1, self.own, cap=3, config_dir=self.cfg, now=NOW)
+                self.assertEqual(result, (True, None))
+                self.assertEqual((err.getvalue().count(str(self.bad)), len(err.getvalue().splitlines())), (1, 1))
 
     def test_counts_for_good_ledgers(self):
         ledger = Ledger(str(self.other))

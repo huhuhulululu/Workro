@@ -830,13 +830,14 @@ def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = Fals
     return events
 
 
-def _read_seat_events(state_dir: str) -> Optional[List[Dict[str, Any]]]:
-    """Read another run's ledger for a seat request; name a bad one on standard error and return None."""
+def _read_seat_events(state_dir: str, *, report_error: bool = True) -> Optional[List[Dict[str, Any]]]:
+    """Return None for an unreadable ledger so its registry entries retain their seats."""
     try:
         return _read_ledger_events_readonly(state_dir, ignore_fragment=True)
     except HostReservationError as exc:
-        path = os.path.join(state_dir, "ledger.jsonl")
-        print(f"workro: {exc.code}, set aside for this seat request: {path}", file=sys.stderr)
+        if report_error:
+            path = os.path.join(state_dir, "ledger.jsonl")
+            print(f"workro: {exc.code}, set aside for this seat request: {path}", file=sys.stderr)
         return None
 
 
@@ -1237,7 +1238,8 @@ def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mappin
     directories = set(doc["state_dirs"])
     directories.update(entry["state_dir"] for entry in doc["entries"].values())
     for state_dir in sorted(directories):
-        events = _read_seat_events(state_dir)
+        # The reservation step reports bad ledgers after the physical seat check.
+        events = _read_seat_events(state_dir, report_error=False)
         if events is None:
             for entry in doc["entries"].values():
                 if entry["state_dir"] == state_dir:
