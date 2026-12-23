@@ -1,0 +1,20 @@
+VERDICT: APPROVE
+NONCE: 6a7057925c459c9559a6c1a2
+SHA: 69e2bc767169d52b2177ef2f538ff615bf9edaf1
+No blocking findings. The task text and the original goal state the same requirements, limits and order.
+
+Checked
+- Point 1: readings.py judges each account by its own oldest reading; snapshot time is the oldest fresh one; with none fresh the result is as before.
+- Point 2: route.py leaves out unreadable rows; a same-group non-paid row or a row without a readable group keeps the paid account refused; the member equality check stays.
+- Point 3: _weekly_band uses the lowest required lane window only without a 7d value; limit 20 kept.
+- All five Verify commands pass (22, 69, 140, 68, 119 tests).
+- 12000 generated routes compared with BASE: no paid account was opened unless both registered subscriptions had valid exhausted readings and the paid account had a balance.
+- 48 further test modules that use routing or readings: 46 pass (tests.test_s1b_go run in parts after a timeout). tests.test_ops_scripts and tests.test_s9_agy_cloud_ask have one failing test each; the same tests fail on BASE in this environment.
+
+Notes (not blocking)
+- NOTE src/workro/route.py _remaining_window, may_choose_paid: a paid account whose lane requires balance, with only a 7d window under a global paid spec where balance is optional, was chosen on BASE and is now capacity_unknown, even when all rows parse. This is stricter than acceptance D read literally, but follows the fixed direction that a paid account without a readable balance stays shut. The commit message states it.
+- NOTE src/workro/route.py _valid_subscription_candidate: a subscription row that parse_accounts refuses (for example an extra 30d window that the global spec does not list) could be chosen on BASE and is now capacity_unknown. This follows "a row that is wrong closes only its own account"; config/routing.json lists 30d, so it is not affected.
+- NOTE tests/test_route.py: the os.path.realpath change on a temporary directory is unrelated to this order.
+- NOTE size: 421 added lines against about 340 in the order.
+
+Gap: the full suite was not run, as the order leaves it to the CI.
