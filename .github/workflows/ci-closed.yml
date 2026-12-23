@@ -1,0 +1,20 @@
+name: CI (PR closed)
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('ci-pr-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: true
+
+jobs:
+  cancel-in-flight:
+    name: cancel-in-flight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel superseded PR CI run
+        run: echo "PR #${{ github.event.pull_request.number }} closed; in-flight CI cancelled via concurrency group."
