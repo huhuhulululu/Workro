@@ -59,12 +59,13 @@ class EntryShipConfirmTests(unittest.TestCase):
         path.write_text("not read here", encoding="utf-8")
         return path
 
-    def phase(self, status, reason, *, pulls, ships=(), deployed=(), merges=None):
+    def phase(self, status, reason, *, pulls, ships=(), deployed=(), merges=None, pull_count=None):
         """Run the phase once with exactly these answers of the pull request and of ship."""
         self.deps.pull.reset_mock()
         self.deps.ship.reset_mock()
         self.deps.deploy.reset_mock()
-        self.deps.pull.side_effect, self.deps.ship.side_effect = list(pulls), list(ships)
+        self.deps.pull.side_effect = pulls if callable(pulls) else list(pulls)
+        self.deps.ship.side_effect = list(ships)
         self.pauses.clear()
 
         def pause(seconds):
@@ -74,7 +75,8 @@ class EntryShipConfirmTests(unittest.TestCase):
         result = entry_ship.run(self.root, self.journal, deps=self.deps, wait_seconds=25, poll_seconds=10,
                                 monotonic=lambda: self.now, sleep=pause)
         self.assertEqual((result["status"], result["reason"]), (status, reason))
-        self.assertEqual((self.deps.pull.call_count, self.deps.ship.call_count), (len(pulls), len(ships)))
+        expected_pulls = len(pulls) if pull_count is None else pull_count
+        self.assertEqual((self.deps.pull.call_count, self.deps.ship.call_count), (expected_pulls, len(ships)))
         self.assertEqual([args[:2] for args, _ in self.deps.deploy.call_args_list], [(REPO, c) for c in deployed])
         if merges is not None:
             self.assertEqual(result["updates"]["merges"], merges)
@@ -141,6 +143,20 @@ class EntryShipConfirmTests(unittest.TestCase):
                 self.assertEqual(self.pauses, [10.0, 10.0])
         self.phase("refused", "ship_refused: workro-ship: ship_busy", pulls=[pull(MERGE)], ships=[BUSY] * 3, merges={})
         self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
+
+    def test_e_busy_retry_deadline_includes_the_merged_pr_read(self):
+        self.record()
+
+        def slow_merged_read(repo, pr):
+            if self.deps.pull.call_count == 3:
+                self.now += 16.0
+                return pull(MERGE)
+            return pull()
+
+        self.phase("refused", "ship_refused: workro-ship: ship_busy",
+                   pulls=slow_merged_read, ships=[BUSY], merges={}, pull_count=3)
+        self.assertEqual(self.pauses, [10.0])
+        self.assertEqual(self.reported("merge_commit"), MERGE)
 
     def test_f_failed_reads_after_a_good_ship_are_repeated(self):
         self.phase("done", "ok", pulls=[pull(), *[UNREAD] * 4, pull(MERGE)], ships=[OK], deployed=[MERGE])

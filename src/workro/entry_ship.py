@@ -324,6 +324,9 @@ def run(
             if refusal:
                 return finish("refused", refusal)
             unconfirmed = True
+        # A busy retry shares the phase deadline with any PR and evidence reads.
+        if unconfirmed and waited and now() >= deadline:
+            return finish_wait()
         if unconfirmed and (refusal := confirm(argv)):
             return finish("refused", refusal)
         merges[str(pr)] = commit
