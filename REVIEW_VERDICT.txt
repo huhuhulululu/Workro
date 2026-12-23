@@ -1,0 +1,13 @@
+VERDICT: APPROVE
+NONCE: 9e2698200c2d539bb6e6debb
+SHA: 64c8c8fd667dfba1dd146133f3c98fe8254f683a
+No blocking findings. The task text and the original goal agree; no departure found. Goals 1-4 and acceptance A-F are implemented and each has a test.
+
+NOTE 1 src/workro/host_reservations.py _consume_reported_bad_dirs: the warning can be lost in a narrow order of events. Reproduced: slots.take is refused (host_full), another holder then takes a local slot, and the same thread calls reserve: the seat is answered and counted correctly, but the bad path is not named for that request. No present caller was found that calls reserve on the same thread after a refused take, so this is not a blocker.
+NOTE 2 src/workro/host_reservations.py unsettled_submissions_locked: this entry does not know the asking run, so a bad ledger of the asking run is set aside here too. The driver and dispatch paths read their own ledger strictly before they take a seat, and reserve still refuses with ledger_unreadable.
+NOTE 3 src/workro/slot_hold.py collecting (unchanged file): its retry asks for a seat every 0.25 s, so a full host together with a bad ledger prints one line per retry.
+NOTE 4 Submissions without a registry entry (non-local placements) in a bad ledger do not count while it is set aside. This follows the goal, which counts registry entries only.
+NOTE 5 The change is 509 added lines against about 320 planned; the thread-local suppression of the second warning is much of the excess.
+
+Checks run at this SHA: test_ledger_torn_append (15), test_ledger (27), test_host_reservations (23): OK. Also OK: test_s9_host_occupancy, test_s9_slots, test_dispatch, test_dispatch_entry, test_dispatch_placement_cap, test_dispatch_placement_cap_e2e, test_exec_local (run alone; two process-count tests failed once while other suites ran beside it).
+test_s9_slot_hold stalled as a whole file at test_r1_refusal_releases_without_receipt, at the base commit as well; the 14 tests before it passed, and it and the later tests passed when run one by one. The full suite was not run.
