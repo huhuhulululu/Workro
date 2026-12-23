@@ -17,7 +17,9 @@ from .schema import unique_object
 LIMIT = 4096
 RETRY_DELAYS = (10, 20, 40)
 RETRY_WINDOW = 120
-RETRY_REASONS = {"deploy_refused", "main_unconfirmed", "host_unconfirmed", "host_busy", "host_error", "pointer_changed"}
+RETRY_REASONS = {"deploy_refused", "main_unconfirmed", "host_unconfirmed", "host_busy", "host_error"}
+MAX_TARGETS = 3
+RESTART = "restart"  # Internal: the hosts start again with a later target.
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
 LABEL = re.compile(r"[a-zA-Z0-9._][a-zA-Z0-9._-]*")
@@ -112,19 +114,41 @@ def checked_answer(commit, rc, output):
     return data if proven else unknown
 
 
-def _check_main(repo, commit, runner):
+def _read(repo, endpoint, query, runner):
+    """Return the filtered answer of the hosted service, or None when the reading failed."""
     try:
-        rc, main, error = runner(["gh", "api", "--hostname", "github.com", f"repos/{repo}/git/ref/heads/main",
-                                  "--jq", ".object.sha"], 30, LIMIT)
+        rc, output, error = runner(["gh", "api", "--hostname", "github.com", f"repos/{repo}/{endpoint}",
+                                    "--jq", query], 30, LIMIT)
     except (OSError, subprocess.SubprocessError):
+        return None
+    return None if error or rc != 0 or not isinstance(output, str) else output.removesuffix("\n")
+
+
+def _check_main(repo, commit, targets, runner):
+    """Return a reason, or None when main is targets[-1]. A later main that contains the commit is appended."""
+    main = _read(repo, "git/ref/heads/main", ".object.sha", runner)
+    if main is None or not SHA.fullmatch(main):
         return "main_unconfirmed"
-    if error or rc != 0 or not isinstance(main, str) or not SHA.fullmatch(main.removesuffix("\n")):
-        return "main_unconfirmed"
-    return None if main.removesuffix("\n") == commit else "main_moved"
+    if targets and main == targets[-1]:
+        return None
+    if len(targets) == MAX_TARGETS:
+        return "main_moved"
+    if main != commit:
+        query = r'select(.status? == "ahead") | .merge_base_commit.sha? | strings | select(length == 40) | "ahead \(.)"'
+        answer = _read(repo, f"compare/{commit}...{main}", query, runner)
+        if answer is None:
+            return "main_unconfirmed"
+        if answer != f"ahead {commit}":
+            return "main_moved"
+    targets.append(main)
+    return None
 
 
 def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, pause=time.sleep):
-    """Return a phase reason. runner(argv, timeout, byte_limit) returns (rc, stdout, error)."""
+    """Return a phase reason. runner(argv, timeout, byte_limit) returns (rc, stdout, error).
+
+    The target is the present main when it contains the commit. A host is recorded again after a restart.
+    """
     if (not isinstance(repo, str) or not REPO.fullmatch(repo) or ".." in repo
             or not isinstance(commit, str) or not SHA.fullmatch(commit)):
         return "invalid_request"
@@ -134,37 +158,52 @@ def deploy_hosts(repo, commit, hosts, runner, record, *, clock=time.monotonic, p
         commands = host_commands(hosts, commit)
     except (ValueError, RuntimeError, OSError):
         return "invalid_hosts"
-    hashes = set()
-    for name, cmd in commands:
-        # The window opens at the first answer to be repeated. tries counts the calls of this host.
-        origin = answer = None
-        tries = 0
-        for delay in (None, *RETRY_DELAYS):
-            if delay is not None:
-                if clock() - origin > RETRY_WINDOW:
-                    break
-                pause(delay)
-                if clock() - origin > RETRY_WINDOW:
-                    break
-            reason = _check_main(repo, commit, runner)
+    hashes, targets, index = set(), [], 0
+    tries = [0] * len(commands)
+    retries = [0] * len(commands)
+    while index < len(commands):
+        name, cmd = commands[index]
+        # The window opens at the first failure to repeat in this visit; retries stay bounded across restarts.
+        answer = origin = None
+        while True:
+            known = len(targets)
+            reason = _check_main(repo, commit, targets, runner)
             if reason is None:
-                # Safe to repeat: the command is the same, and the lock on the host answers host_busy.
+                if index and len(targets) > known:
+                    reason = RESTART
+                    break
+                if answer and answer["reason"] == "main_moved" and answer["commit"] == targets[-1]:
+                    reason = "main_moved"
+                    break
                 try:
-                    rc, output, error = runner(cmd, 600, LIMIT)
+                    rc, output, error = runner([*cmd[:-1], targets[-1]], 600, LIMIT)
                 except (OSError, subprocess.SubprocessError):
                     rc, output, error = None, "", "unreadable"
-                tries += 1
-                answer = checked_answer(commit, rc, "" if error else output)
+                tries[index] += 1
+                answer = checked_answer(targets[-1], rc, "" if error else output)
                 reason = answer["reason"]
-            if reason not in RETRY_REASONS:
+                if reason == "main_moved":
+                    # The host cloned main after our preflight. Read it again before choosing a target.
+                    continue
+            if reason not in RETRY_REASONS or retries[index] == len(RETRY_DELAYS):
                 break
             if origin is None:
                 origin = clock()
+            elif clock() - origin > RETRY_WINDOW:
+                break
+            pause(RETRY_DELAYS[retries[index]])
+            retries[index] += 1
+            if clock() - origin > RETRY_WINDOW:
+                break
         if answer is not None:
-            record(name, dict(answer, tries=tries))
+            record(name, dict(answer, tries=tries[index]))
+        if reason == RESTART:
+            hashes, index = set(), 0
+            continue
         if reason != "ok":
             return reason
         hashes.add(answer["release_sha256"])
+        index += 1
     return "ok" if len(hashes) == 1 else "release_mismatch"
 
 
@@ -173,10 +212,10 @@ def main(argv=None, runner=_run_bounded, *, clock=time.monotonic, pause=time.sle
     parser.add_argument("--repo", required=True)
     parser.add_argument("--commit", required=True)
     args = parser.parse_args(argv)
-    records = []
+    records = {}
 
     def record(name, answer):
-        records.append(dict(name=name, **answer))
+        records[name] = dict(name=name, **answer)
 
     try:
         hosts = configured_hosts()
@@ -185,7 +224,7 @@ def main(argv=None, runner=_run_bounded, *, clock=time.monotonic, pause=time.sle
     else:
         reason = deploy_hosts(args.repo, args.commit, hosts, runner, record, clock=clock, pause=pause)
     ok = reason in ("ok", "stops_at_merge")
-    print(json.dumps(dict(ok=ok, reason=reason, hosts=records), separators=(",", ":")))
+    print(json.dumps(dict(ok=ok, reason=reason, hosts=list(records.values())), separators=(",", ":")))
     return 0 if ok else 1
 
 
