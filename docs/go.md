@@ -35,6 +35,19 @@ cat "$state/entry/$run/journal.json"
 
 `journal.json` 里 `phase` 依次为 `handoff`、`split`、`drive`、`ship`，`status`/`reason`/`next_command` 说明进展，末阶段 `done` 即完成。
 
+## `repo-policy.json` 里单个仓库条目
+
+下面只列 `repos` 下每个 `owner/name` 对象可写的键（不含文件顶层的 `version`、`sha256` 等）。生效策略是 `repo-policy.json` 与同目录 legacy 策略文件按最严并集合并后的结果。
+
+| 键 | 必填 | 对发单者的含义 |
+| --- | --- | --- |
+| `local_only` | 是 | 布尔值。仅当本文件与 legacy 里该仓条目都显式为 `false`，且该条目同时满足出机白名单（见 `repo_class`、`source`，以及可选键合法）时，该仓才可能按 `normal` 数据级别使用非本机通道；否则按 `local_only` 处理，任务只能在本机执行。 |
+| `repo_class` | 否 | 字符串。若填写，必须是 `"normal"` 才参与“允许出机”判定；为 `phi`（大小写不敏感）时该仓按 phi 数据级别处理，拒绝一切模型调用。省略则只看其它字段。 |
+| `source` | 否 | 字符串，标注策略来源。值为 `phi`（大小写不敏感）时与 `repo_class` 为 phi 同等对待。 |
+| `no_self_merge` | 否 | 布尔值。产品仓若希望 `workro go` 在 PR 检查就绪后交回开放 PR、由产品 bot 真机验收并合并，须设为 `true`；缺省或为 `false` 会在建立运行前以 `bot_repo_flag_missing` / `bot_repo_flag_false` 拒绝（工作流仓库本身不走此判定）。 |
+| `require_visual` | 否 | 布尔值。为 `true` 时，开 PR 前的交付校验会把 `visual` 视为必备检查（须有对应且通过的 `product_check` 记录）。 |
+| `denied_placements` | 否 | 非空字符串数组，元素须为 `remote-a`、`agy_cloud`、`claude_cloud`、`cursor_cloud`、`vm_pro`、`vm_free` 之一且不重复，最多 16 项；与 legacy 同仓条目取并集。所列执行平面不会被路由选用（本机 `local` 不在此列）；列表非法或并集超限会使该仓策略收紧或无法合并加载。 |
+
 ## 停下后怎么做
 
 下表的“续跑”指在同一状态目录下执行 `workro go --resume "$run"`，只传运行 ID。若启动被拒且 `run` 为空，修复原因后重跑完整启动命令，保留原 `--repo` 和 `--risk`。
