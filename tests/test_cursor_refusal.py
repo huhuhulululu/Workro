@@ -614,8 +614,9 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
         text = workro_bin.read_text(encoding="utf-8")
         needle = 'runpy.run_module("workro", run_name="__main__", alter_sys=True)'
         self.assertIn(needle, text)
+        # Import subprocess and threading first so they bind the real monotonic clock for child waits.
         patch_code = (
-            "import time as _t; _v = [0.0]; _t.monotonic = lambda: _v[0]; "
+            "import subprocess, threading, time as _t; _v = [0.0]; _t.monotonic = lambda: _v[0]; "
             "_t.sleep = lambda dt: _v.__setitem__(0, _v[0] + max(0.0, float(dt))); "
         )
         workro_bin.write_text(text.replace(needle, patch_code + needle, 1), encoding="utf-8")
