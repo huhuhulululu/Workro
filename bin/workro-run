@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, automerge, cli, delivery, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
+from workro import accept, accept_policy, automerge, cli, delivery, dispatch, exec_local, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 12 * 60
 def review_time_left():
@@ -37,7 +37,7 @@ def dispatch_gone(p, did: str, stdout: dict) -> bool:
     gone = rf"(?<![\w-])(?:(?:unknown|no[ _]such)[ _]{name}|{name}[ _:]+{absent}(?:[ :]+{identifier})?)[ .]*$"
     return any(isinstance(part, str) and re.search(gone, part, re.I | re.M) for part in parts)
 def collect_local(orca_cmd, did, rfile, poll_s, timeout_s, env, verdict_ref, *, clock=None, sleep=None, leg_deadline_s=None):
-    clock, sleep = clock or accept.time.monotonic, sleep or accept.time.sleep
+    clock, sleep = clock or accept_policy.time.monotonic, sleep or accept_policy.time.sleep
     missing_deadline = last_failure = None
 
     def run(cmd, env, step, next_cmd, *, timeout):
