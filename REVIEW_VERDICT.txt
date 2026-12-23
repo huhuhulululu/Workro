@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: aa72fccf917359e8d8f9b607
+SHA: 2dacb287dd5a62f7b38e96e17d56477fea469f02
+No blocking findings. The task text and the original goal state the same requirements; no departure found.
+Checked: key validation and fail-closed merge, legacy union, router filter and pins (writer, review seats, plan, vm_accept), preflight, dispatch check before the lock and again under the lock, vm_accept check before the lease is acquired.
+Own probe: every pair of the six deniable placements on the live example lanes, 1170 route calls; no first or second seat ended on a denied placement.
+Tests: the four Verify commands pass. Related route, dispatch, vm, plan_check, rework and claude_cloud suites pass, except test_collect_poll_states_failed_waiting_unknown_and_deadline in tests.test_remote_dispatch, which did not finish in 55 s here on this commit or on BASE; its result is unknown.
+NOTE src/workro/dispatch.py dispatch_node: the in-flight cap is compared before the first policy check. If the cap is full when a policy change denies the routed place, the first answer is workro_inflight_cap, which the driver polls up to its existing deadline; placement_denied_by_policy follows once the cap clears. Nothing is sent. data_level_local_only has the same order today.
+NOTE src/workro/route.py _route_vm_accept: a stage constraint host:<denied place> gives the top reason no_legal_candidate, with placement_denied_by_policy only in the excluded row; _route_core returns it as the top reason. A run placement pin is correct in both.
+NOTE src/workro/policy.py DENIABLE_PLACEMENTS: a separate fixed list of placement names; a new placement must be added here too, or an entry naming it becomes local_only (the strict side).
+NOTE size: 939 added lines against the estimate of about 240, mostly tests.
