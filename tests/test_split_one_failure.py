@@ -154,6 +154,40 @@ class SplitOneFailureTests(unittest.TestCase):
         answer = (1, json.dumps({"ok": False, "dispatchId": None, "error": {"code": "x"}}), "")
         self._assert_used(self._run(step="worker-start", answers=[answer]))
 
+    def test_orca_error_answers_distinguish_unknown_from_refusal(self) -> None:
+        cases = (
+            ("sent timeout with request id", {"ok": False, "error": {
+                "code": "runtime_timeout", "message": "Timed out waiting for Orca runtime response",
+                "data": {"requestSent": True, "orchestrationRequestId": "req_1",
+                         "recovery": {"disposition": "outcome_unknown"}}}}, 1, True),
+            ("timeout with requestSent false", {"ok": False, "error": {
+                "code": "runtime_timeout", "message": "Timed out connecting to Orca runtime",
+                "data": {"requestSent": False}}}, 3, False),
+            ("closed connection", {"ok": False, "error": {
+                "code": "runtime_unavailable",
+                "message": "Orca closed the connection before responding. Inspect status."}}, 1, True),
+            ("changed runtime", {"ok": False, "error": {
+                "code": "runtime_unavailable",
+                "message": "The Orca runtime changed while the request was in flight."}}, 1, True),
+            ("invalid frame", {"ok": False, "error": {
+                "code": "invalid_runtime_response",
+                "message": "Invalid frame from Orca runtime"}}, 1, True),
+            ("unreadable metadata", {"ok": False, "error": {
+                "code": "runtime_unavailable",
+                "message": "Could not read Orca runtime metadata"}}, 3, False),
+        )
+        for name, payload, starts, seat_held in cases:
+            with self.subTest(name):
+                self.goal, self.out = self.fx._case(name.replace(" ", "-"))
+                self.launches = 0
+                self.clock.sleeps.clear()
+                (self.fx.cfg / host_reservations.REGISTRY_FILENAME).unlink(missing_ok=True)
+                answer = (1, json.dumps(payload), "")
+                code, kind, _ = self._run(step="worker-start", answers=[answer] * 3)
+                expected_kind = "split_start_unknown" if seat_held else "split_start_failed"
+                self.assertEqual((code, kind, self.launches, bool(self.fx._entries())),
+                                 (1, expected_kind, starts, seat_held))
+
     # D
     def test_two_failed_inbox_reads_use_the_same_worker(self) -> None:
         for name, answers in (("exit", [(1, "", ""), (0, "torn", "")]),

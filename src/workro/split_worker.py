@@ -23,6 +23,12 @@ _START_TRIES, _RELEASE_REPEATS = 3, 5
 _LOCK_BUSY = "reservation_lock_timeout"
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
 _DISPATCH_ID_RE = re.compile(r"dispatch_?id\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
+_REQUEST_ID_RE = re.compile(r"orchestrationRequestId\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
+_UNKNOWN_CODES = frozenset({"runtime_timeout", "invalid_runtime_response"})
+_UNKNOWN_UNAVAILABLE = (
+    "orca closed the connection before responding",
+    "the orca runtime changed while the request was in flight",
+)
 _REPLY_ERRS = {"symlink": "split_reply_symlink", "too_large": "split_reply_too_large"}
 
 
@@ -43,6 +49,33 @@ def _never_ran(exc: Exception, argv) -> bool:
     return isinstance(exc, BlockingIOError) or (isinstance(exc, OSError) and exc.filename == argv[0])
 
 
+def _has_request_id(obj: Any) -> bool:
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            for key, value in cur.items():
+                if key == "orchestrationRequestId" and (
+                    bool(value.strip()) if isinstance(value, str) else value not in (None, False)
+                ):
+                    return True
+                if isinstance(value, (Mapping, list)):
+                    stack.append(value)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def _matches_unknown_unavailable(message: str) -> bool:
+    low = message.strip().lower()
+    for prefix in _UNKNOWN_UNAVAILABLE:
+        if low.startswith(prefix):
+            rest = low[len(prefix):]
+            if not rest or not rest[0].isalnum():
+                return True
+    return False
+
+
 def _orca_refused(result) -> bool:
     """A process that ended by itself and answered ``ok: false`` without any sign of a dispatch."""
     doc = accept_policy.parse_driver_response(result.stdout if result.stdout.strip() else result.stderr)
@@ -50,7 +83,21 @@ def _orca_refused(result) -> bool:
         return False
     if _DISPATCH_ID_RE.search(result.stdout) or _DISPATCH_ID_RE.search(result.stderr):
         return False
-    return not exec_local._extract_error_code(result.stdout, result.stderr)[1]
+    if exec_local._extract_error_code(result.stdout, result.stderr)[1]:
+        return False
+    err = doc.get("error") if isinstance(doc.get("error"), Mapping) else {}
+    data = err.get("data") if isinstance(err.get("data"), Mapping) else {}
+    if data.get("requestSent") is False:
+        return True
+    if _has_request_id(doc) or _REQUEST_ID_RE.search(result.stdout) or _REQUEST_ID_RE.search(result.stderr):
+        return False
+    code = err.get("code") if isinstance(err.get("code"), str) else ""
+    if code in _UNKNOWN_CODES:
+        return False
+    message = err.get("message") if isinstance(err.get("message"), str) else ""
+    if code == "runtime_unavailable" and _matches_unknown_unavailable(message):
+        return False
+    return True
 
 
 def _release_seat(token, fence, launch_id, cfg_dir, runner, poll_s, sleep):
