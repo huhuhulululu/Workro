@@ -397,7 +397,7 @@ class RunJsonLocalBackpressureTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(sleeps, [])
 
-    def test_present_workro_inflight_cap_still_pauses_quarter_second(self) -> None:
+    def test_present_workro_inflight_cap_pauses_five_seconds(self) -> None:
         cap = {"dispatched": False, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}
         ok = {"status": "submitted", "dispatched": True}
         calls, sleeps, doc, code, err = self._invoke_run_json(
@@ -408,7 +408,7 @@ class RunJsonLocalBackpressureTests(unittest.TestCase):
         self.assertIsNone(code, err)
         self.assertEqual(doc, ok)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(sleeps, [0.25])
+        self.assertEqual(sleeps, [5.0])
 
     def test_zero_exit_code_does_not_call_pause_seconds(self) -> None:
         ok = {"routed": True, "decision": {"placement": "local"}}

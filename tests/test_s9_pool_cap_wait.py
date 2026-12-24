@@ -146,12 +146,12 @@ class PoolCapWaitDriverTests(_WorkroRunDriverBase, unittest.TestCase):
                 }
             }
         )
-        proc, sleeps = self._run_driver_virtual_clock(["--risk", "high", "--no-rework", "--timeout", "0.6"])
+        proc, sleeps = self._run_driver_virtual_clock(["--risk", "high", "--no-rework", "--timeout", "10.6"])
         self.assertEqual(proc.returncode, 1, proc.stderr)
         failure_lines = [ln for ln in proc.stderr.splitlines() if ln.startswith("workro-run:")]
         self.assertTrue(any("pool_cap_reached" in ln for ln in failure_lines), proc.stderr)
 
-        self.assertEqual(sleeps, [0.25, 0.25, 0.1])
+        self.assertEqual(sleeps, [5.0, 5.0, 0.6])
         calls = self._read_log(self.workro_log)
         self.assertEqual(len([c for c in calls if c[:2] == ["route", secondary]]), 3, calls)
         self.assertEqual(len([c for c in calls if c[:2] == ["dispatch", secondary]]), 3, calls)

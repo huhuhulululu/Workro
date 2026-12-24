@@ -7,6 +7,7 @@ import runpy
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -187,10 +188,18 @@ class BatchGuardrailTests(unittest.TestCase):
             "plane_caps": {"value": {"remote": 1, "local": 1, "cloud": 1, "vm": 1}},
         }))
         self.args.extend(("--run-id", "batch", "--base-sha", "a" * 40,
-                          "--scope-check-off", "--timeout", "2"))
+                          "--scope-check-off", "--timeout", "15"))
         first, second = "batch-1-impl", "batch-2-impl"
         first_at_cap, second_submitted = threading.Event(), threading.Event()
         placements, submits = {first: "remote-a", second: "local"}, []
+
+        now, pauses = [0.0], []
+
+        def fake_sleep(seconds):
+            # The first writer's pause lasts until the second writer has really submitted.
+            pauses.append(seconds)
+            self.assertTrue(second_submitted.wait(30), "second writer never submitted during the pause")
+            now[0] += seconds
 
         def fake_sh(cmd, env, cwd=None, timeout=None):
             step = cmd[3]
@@ -219,9 +228,11 @@ class BatchGuardrailTests(unittest.TestCase):
 
         preflight = Mock(return_value=("orca", "git", str(self.root), "https://example.invalid/r.git", ["true"], None, None))
         with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight,
+                                      "time": SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep),
                                       "collect_local": Mock(side_effect=SystemExit("fixture stops after submit"))}):
             err = self.run_batch([{"verify": ["true"]}, {"verify": ["true"]}], 1)
         self.assertTrue(first_at_cap.is_set(), err)
+        self.assertEqual(pauses, [5.0], err)
         self.assertEqual(submits, [(second, "local"), (first, "remote-a")], err)
 
     def test_no_legal_candidate_waits_when_any_exclusion_is_inflight_cap(self):
@@ -377,15 +388,15 @@ class BatchGuardrailTests(unittest.TestCase):
         busy = self.local_writer_route({"active_workers": 3, "external_procs": 2, "state": "exhausted"})
         free = self.local_writer_route({"active_workers": 1, "external_procs": 2, "state": "enough"})
         self.assertEqual(free["lane_id"], "grok-local", free)
-        calls, doc, code, err = self.run_route_results([busy, free], 3)
+        calls, doc, code, err = self.run_route_results([busy, free], 6)
         self.assertEqual((calls, doc, code), (2, free, None), err)
         self.assert_local_row(busy, "local_busy")
 
         # The patched sleep advances the clock, so the wait ends exactly at the deadline.
         now = [0.0]
         calls, _doc, code, err = self.run_route_results(
-            [busy], 1, monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
-        self.assertEqual((calls, code, now[0]), (4, 1, 1.0), err)
+            [busy], 16, monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual((calls, code, now[0]), (4, 1, 16.0), err)
         self.assertIn("no_legal_candidate (grok-local/grok-4/acct-b1: local_busy)", err)
 
     def test_implement_stops_at_once_when_local_capacity_is_not_a_busy_reading(self):
