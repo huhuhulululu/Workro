@@ -344,35 +344,74 @@ def run(
             # Refreshing the wave and its evidence can exhaust the remaining wait.
             if waited and now() >= deadline:
                 return finish_wait()
-            rc, output = deps.ship(argv)
-            lines = output.rstrip().splitlines()
-            mode = _repeat_mode(output) if rc else None
-            calls = calls + 1 if lines[-1:] == last_refusal else 1
-            last_refusal = lines[-1:]
-            try:
-                info = read_after_ship(child, not rc)
-            except entry.PhaseRefused as exc:
-                if mode is None or exc.reason != "pr_unverified":
-                    return finish("refused", exc.reason, exc.next_command)
-                # Ship records the merge before invoking it. Without that record a later
-                # read of a merged PR would skip confirmation of its parent and tree.
-                if lines[-1] == _SHIP_TAG + "merge_failed" and not _ship_record_exists(repo, child):
-                    return finish("refused", exc.reason, exc.next_command)
-                info = None  # The next try reads the pull request again.
-            outcome = _pr_outcome(info, head) if info is not None else None
-            if outcome != "merged":
-                if mode:
-                    if outcome:
-                        return finish("refused", outcome)
-                    wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
-                    if deadline is None:
-                        deadline = started + max(0.0, float(limit))
-                    if mode != "limited" or calls <= _LIMITED_REPEATS:
-                        if wait(None if mode == "wait" else _quota_pause(repo)):
-                            continue
+            merged_by_ship = False
+            retry_reads = False
+            busy_retry = False
+            while not merged_by_ship:
+                try:
+                    check_deadline()
+                except _WaitExpired:
+                    return finish_wait()
+                rc, output = deps.ship(argv)
+                lines = output.rstrip().splitlines()
+                mode = _repeat_mode(output) if rc else None
+                calls = calls + 1 if lines[-1:] == last_refusal else 1
+                last_refusal = lines[-1:]
+                bare_busy = bool(rc and lines and lines[-1] == SHIP_BUSY)
+                if bare_busy and mode == "wait" and busy_retry:
+                    info = None
+                else:
+                    try:
+                        info = read_after_ship(child, not rc)
+                    except entry.PhaseRefused as exc:
+                        if mode is None or exc.reason != "pr_unverified":
+                            return finish("refused", exc.reason, exc.next_command)
+                        # Ship records the merge before invoking it. Without that record a later
+                        # read of a merged PR would skip confirmation of its parent and tree.
+                        if lines[-1] == _SHIP_TAG + "merge_failed" and not _ship_record_exists(repo, child):
+                            return finish("refused", exc.reason, exc.next_command)
+                        info = None  # The next try reads the pull request again.
+                outcome = _pr_outcome(info, head) if info is not None else None
+                if outcome in ("head_moved", "pr_not_open") and busy_retry:
+                    return finish("refused", outcome)
+                if outcome == "merged":
+                    commit_hint = _normalize_git_sha(info.get("merge_commit_sha"))
+                    if commit_hint:
+                        fields["merge_commit"] = commit_hint
+                    if deadline is not None and now() >= deadline and busy_retry and rc:
+                        return finish("refused", f"ship_refused: {SHIP_BUSY}")
+                    merged_by_ship = True
+                    break
+                if bare_busy and mode == "wait" and deadline is not None and now() >= deadline:
+                    return finish("refused", f"ship_refused: {SHIP_BUSY}")
+                if outcome != "merged":
+                    if mode:
+                        if outcome:
+                            return finish("refused", outcome)
+                        wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
+                        if deadline is None:
+                            deadline = started + max(0.0, float(limit))
+                        if mode != "limited" or calls <= _LIMITED_REPEATS:
+                            if wait(None if mode == "wait" else _quota_pause(repo)):
+                                if bare_busy:
+                                    busy_retry = True
+                                    if later:
+                                        for peer in later:
+                                            try:
+                                                peer_info = entry_bot_repo.pull_child(repo, peer, deps)
+                                            except entry.PhaseRefused as exc:
+                                                return finish("refused", exc.reason, exc.next_command)
+                                            if peer_outcome := _pr_outcome(peer_info, peer["head"]):
+                                                fields.update(pr=peer["pr"], head=peer["head"])
+                                                return finish("refused", peer_outcome)
+                                    continue
+                                retry_reads = True
+                                break
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
                 return finish("refused", "missing_merge")
+            if retry_reads:
+                continue
             unconfirmed = bool(rc)
         commit = _normalize_git_sha(info.get("merge_commit_sha"))
         if not commit:

@@ -123,7 +123,8 @@ class EntryShipConfirmTests(unittest.TestCase):
 
     def test_c_merge_seen_after_a_busy_ship_needs_the_record_check(self):
         self.record()
-        self.phase("refused", MISMATCH_REASON, pulls=[pull(), pull(), pull(MERGE)], ships=[BUSY, MISMATCH], merges={})
+        self.phase("refused", MISMATCH_REASON, pulls=[pull(), pull(), pull(MERGE)], ships=[BUSY, MISMATCH, MISMATCH],
+                   merges={}, pull_count=3)
         self.assertEqual(self.pauses, [10.0])
 
     def test_d_no_record_or_known_merge_asks_nothing(self):
@@ -154,7 +155,7 @@ class EntryShipConfirmTests(unittest.TestCase):
             return pull()
 
         self.phase("refused", "ship_refused: workro-ship: ship_busy",
-                   pulls=slow_merged_read, ships=[BUSY], merges={}, pull_count=3)
+                   pulls=slow_merged_read, ships=[BUSY, FAILED], merges={}, pull_count=3)
         self.assertEqual(self.pauses, [10.0])
         self.assertEqual(self.reported("merge_commit"), MERGE)
 
