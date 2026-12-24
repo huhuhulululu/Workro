@@ -606,13 +606,41 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         if placement != "local":
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
+            collect_deadline = accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind, placement=placement):
                 retry_leg = review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left)
-                p = None if retry_leg else sh([*base, "collect", nid], env)
+                p = None
+                col = {}
+                if not retry_leg:
+                    while True:
+                        review_time_left()
+                        if clock() >= collect_deadline:
+                            if p is not None:
+                                break
+                            fail(f"collect {nid} did not complete before deadline", fmt_cmd(resume_cmd, cfg_dir), 1)
+                        p = sh([*base, "collect", nid], env)
+                        col = parse_json(p.stdout)
+                        if (p.returncode == 0 and col.get("status") == "completed") or (
+                            not is_review and col.get("reason") == "already_collected"
+                            and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))
+                        ):
+                            break
+                        collected_reason = col.get("reason")
+                        if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
+                            break
+                        if renewable(nid):
+                            break
+                        if col.get("status") == "needs_human":
+                            break
+                        if col.get("retryable") is not True:
+                            break
+                        rem = collect_deadline - clock()
+                        if rem <= 0:
+                            break
+                        time.sleep(min(a.poll_interval, rem))
             holds.settle(nid, attempt)
             if retry_leg:
                 return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
-            col = parse_json(p.stdout)
             if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))): return placement
             if nid == impl_id and _released_refused_writer_reason(history.read_events(), nid) is not None:
                 raise _WriterUndelivered
