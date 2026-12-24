@@ -178,6 +178,18 @@ class RedCiTests(unittest.TestCase):
         self.hosted.job["run_attempt"] = 2
         self.assertEqual(self._settle().decision, res.decision)
 
+    def test_first_red_matches_suite_error_before_serial_failures(self):
+        common = "ERROR tests/test_mod.py::test_common - RuntimeError: setup"
+        serial = "FAILED tests/test_workro_run.py::test_serial - AssertionError"
+        self._first_red({201: f"{common}\n=== FAILURES ===\n{serial}\n", 202: common + "\n"},
+                        check_run(201), check_run(202, name="part (py3.12, 1)"))
+        self.hosted.answers = [RED, GREEN]
+        res = self._settle()
+        self.assertEqual((res.reason, res.accepted), ("verify_failed", False))
+        self._assert_ended_at_once()
+        self.assertEqual(self.reads, [(job_id, FLAG) for job_id in (101, 102, 201, 202)])
+        self.assertEqual(res.decision["verify_failure_summary"]["lines"], [serial, common])
+
     def test_first_red_without_agreement_reads_once_and_reruns_when_completed(self):
         same, new = pytest_log("test_same"), "part (py3.12, 1)"
         once = [(201, FLAG), (202, FLAG)]

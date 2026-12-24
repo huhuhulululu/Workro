@@ -63,9 +63,9 @@ def settle(hosted, number, result):
             if job and requested_at is None:
                 if not first_red_read and len({version for version, _ in _failed_jobs(checks)} - {None}) >= 2:
                     first_red_read = True
-                    parts = _failure_parts(hosted, checks, deadline)
-                    if _versions_agree(parts):
-                        decision = _red_decision(result, [line for _, part in parts for line in part])
+                    output = _failure_output(hosted, checks, deadline, require_agreement=True)
+                    if output:
+                        decision = _red_decision(result, output)
                         _now_before(deadline)
                         return decision
                 _now_before(deadline)
@@ -182,24 +182,19 @@ def _failed_jobs(checks):
     return jobs
 
 
-def _failure_parts(hosted, checks, deadline):
-    """Read the log of each failed job once. Pair its version with its failure part."""
-    return [(version, _failure_part(_read_log(hosted, job_id, deadline))) for version, job_id in _failed_jobs(checks)]
-
-
-def _failure_output(hosted, checks, deadline=float("inf")):
-    """Join the failure parts of the logs of all failed jobs."""
-    return [line for _, part in _failure_parts(hosted, checks, deadline) for line in part]
-
-
-def _versions_agree(parts):
-    """Tell whether one named test failed in two Python versions. The messages may differ."""
+def _failure_output(hosted, checks, deadline=float("inf"), *, require_agreement=False):
+    """Join all failure excerpts, optionally requiring a shared test across Python versions."""
+    output = []
     versions = {}
-    for version, part in parts:
-        for line in part:
-            if version and _NAMED_LINE.match(line):
-                versions.setdefault(line.split(" - ", 1)[0], set()).add(version)
-    return any(len(found) >= 2 for found in versions.values())
+    for version, job_id in _failed_jobs(checks):
+        names, part = _parse_failures(_read_log(hosted, job_id, deadline))
+        output.extend(part)
+        if require_agreement and version:
+            for name in names:
+                versions.setdefault(name, set()).add(version)
+    if require_agreement and not any(len(found) >= 2 for found in versions.values()):
+        return []
+    return output
 
 
 def _read_log(hosted, job_id, deadline):
@@ -218,12 +213,14 @@ def _read_log(hosted, job_id, deadline):
     return ""
 
 
-def _failure_part(log):
-    """Keep the log from its FAILURES line, or else its first named test, to its last named test."""
+def _parse_failures(log):
+    """Return all test names and the failure excerpt used for feedback."""
     lines = [accept_remote._ANSI_ESCAPE_RE.sub("", _LOG_TIME.sub("", line)).rstrip()
              for line in log.lstrip("\ufeff").splitlines()]
     named = [index for index, line in enumerate(lines) if _NAMED_LINE.match(line)]
     if not named:
-        return []
+        return set(), []
+    # A suite ERROR can precede the FAILURES header of a later serial pytest run.
+    names = {lines[index].split(" - ", 1)[0] for index in named}
     start = next((index for index, line in enumerate(lines[:named[-1]]) if _FAILURES_LINE.match(line)), named[0])
-    return lines[start:named[-1] + 1]
+    return names, lines[start:named[-1] + 1]
