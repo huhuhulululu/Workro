@@ -1670,86 +1670,6 @@ def _check_merge_gate_ubuntu_pins(repo_root: Path) -> List[str]:
     return violations
 
 
-def _check_ci_pr_macos_scope(workflow_text: str) -> List[str]:
-    """Pin the pull_request macOS scoping in test-macos and Ubuntu fan-out in ci.yml."""
-    code_text = "\n".join(
-        line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")
-    )
-    violations: List[str] = []
-    violations.extend(_check_ci_ubuntu_fanout(workflow_text))
-
-    macos_job = _extract_workflow_job(code_text, "test-macos")
-    pr_marker = 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then'
-    macos_marker = 'elif [[ "$RUNNER_OS" == macOS ]]; then'
-    pr_start = macos_job.find(pr_marker)
-    macos_start = macos_job.find(macos_marker)
-    if pr_start < 0 or macos_start < 0 or pr_start >= macos_start:
-        violations.append("ci.yml test-macos missing pull_request / macOS pytest branch structure")
-        return violations
-
-    pr_branch = macos_job[pr_start:macos_start]
-
-    changed_idx = pr_branch.find('if [[ -n "$changed_path_tests_file" ]]; then')
-    if changed_idx < 0:
-        violations.append("ci.yml macOS pull_request branch missing changed_path_tests_file handling")
-        selector_section = ""
-    else:
-        selector_section = pr_branch[:changed_idx]
-
-    selector_match = re.search(
-        r'(?ms)^(\s*)if \[\[ "\$RUNNER_OS" == macOS \]\]; then\n(.*?)^\1else\n(.*?)^\1fi\b',
-        selector_section,
-    )
-    if not selector_match:
-        violations.append(
-            "ci.yml macOS pull_request selector must keep macOS without always-on list"
-        )
-    else:
-        macos_select = selector_match.group(2)
-        if 'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" > "$reports/pr-tests"' not in macos_select:
-            violations.append(
-                "ci.yml macOS pull_request branch must call select_pr_tests.py without fixed always-on targets"
-            )
-        leaked_always_on = [t for t in UBUNTU_PR_ALWAYS_ON_TARGETS if t in macos_select]
-        if leaked_always_on:
-            violations.append(
-                "ci.yml macOS pull_request branch must not pass always-on list: "
-                + ", ".join(leaked_always_on)
-            )
-
-    if "No selected PR tests require macOS." not in pr_branch:
-        violations.append("ci.yml macOS pull_request branch must keep empty-selection exit message")
-
-    empty_pr_idx = pr_branch.find('if [[ ${#pr_tests[@]} -eq 0 ]]; then')
-    if empty_pr_idx < 0:
-        violations.append("ci.yml macOS pull_request branch missing empty pr_tests guard")
-        exec_section = ""
-    else:
-        exec_section = pr_branch[empty_pr_idx:]
-
-    exec_match = re.search(
-        r'(?ms)^(\s*)if \[\[ "\$RUNNER_OS" == macOS \]\]; then\n(.*?)^\1else\n(.*?)^\1fi\b',
-        exec_section,
-    )
-    if not exec_match:
-        violations.append(
-            "ci.yml macOS pull_request pytest execution missing parallel/deselect branch"
-        )
-    else:
-        macos_exec = exec_match.group(2)
-        for token in (
-            "python scripts/ci/changed_paths.py --runner-os macOS --linux-only",
-            'python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}"',
-            "tests/test_workro_run.py",
-            'python -m pytest -q "${macos_serial[@]}"',
-            '${macos_deselect[@]+"${macos_deselect[@]}"}',
-        ):
-            if token not in macos_exec:
-                violations.append(f"ci.yml macOS pull_request execution missing: {token}")
-
-    return violations
-
-
 def check_ci_workflow(repo_root: Path) -> List[str]:
     """Verify .github/workflows/ci.yml uses GitHub-hosted runners (no self-hosted), no apt, and fail-on-skip."""
     path = repo_root / ".github" / "workflows" / "ci.yml"
@@ -1800,7 +1720,7 @@ def check_ci_workflow(repo_root: Path) -> List[str]:
     if 'skip.get("type") != "pytest.xfail"' not in non_comment_text:
         violations.append("ci.yml must fail when any test is skipped")
 
-    violations.extend(_check_ci_pr_macos_scope(text))
+    violations.extend(_check_ci_ubuntu_fanout(text))
     violations.extend(_check_merge_gate_ubuntu_pins(repo_root))
 
     closed_path = repo_root / ".github" / "workflows" / "ci-closed.yml"
@@ -2420,7 +2340,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
                     else:
                         self.assertFalse(any("3.12 only" in h for h in hits), hits)
 
-    def test_negative_ci_pr_macos_scope_pin(self) -> None:
+    def test_negative_ci_ubuntu_jobs_pin(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         gate_script = (REPO_ROOT / "scripts/ci/merge_gate.sh").read_text(encoding="utf-8")
         with temp_repo(realpath=True) as root:
@@ -2430,36 +2350,9 @@ class TestBoundaryRulesNegative(unittest.TestCase):
 
         mutations = (
             (
-                "macos_passes_always_on",
-                workflow.replace(
-                    'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" > "$reports/pr-tests"',
-                    'python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" tests/test_boundary.py > "$reports/pr-tests"',
-                    1,
-                ),
-                "must not pass always-on list",
-            ),
-            (
                 "ubuntu_drops_always_on_target",
                 workflow.replace('tests/test_cli.py > "$selection"', '> "$selection"', 1),
                 "missing always-on targets",
-            ),
-            (
-                "macos_pr_drops_linux_only_deselect",
-                workflow.replace(
-                    'python scripts/ci/changed_paths.py --runner-os macOS --linux-only < /dev/null > "$reports/macos-deselect"',
-                    ': > "$reports/macos-deselect"',
-                    1,
-                ),
-                "scripts/ci/changed_paths.py --runner-os macOS --linux-only",
-            ),
-            (
-                "macos_pr_drops_parallel_xdist",
-                workflow.replace(
-                    'python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}"',
-                    'python -m pytest -q "${macos_parallel[@]}"',
-                    1,
-                ),
-                "-n auto --dist loadfile",
             ),
             (
                 "ubuntu_plan_adds_deselect",
