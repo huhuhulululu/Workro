@@ -122,6 +122,7 @@ def decompose_node(repo: str, *, risk: str = "normal") -> Dict[str, Any]:
     return {
         "id": DECOMPOSE_NODE_ID, "type": DECOMPOSE_NODE_TYPE, "risk": risk, "repo": repo,
         "stages": [{"name": DECOMPOSE_STAGE}],
+        "placement_constraint": "host:local",
     }
 
 
