@@ -11,6 +11,8 @@ COOLDOWN_SECONDS = 60 * 60
 # Pre-submit refusals made locally or by the scheduler before any VM or lane work: they say
 # nothing about the lane's health, so they must not start a trial cooldown.
 _LOCAL_REFUSAL_REASONS = frozenset({"stale_fence_at_submit", "workro_inflight_cap", "lane_cooldown", "lane_paused"})
+_VM_FREE_RED_MIN = 1
+_VM_FREE_RED_MAX = 123
 
 
 def _timestamp(value):
@@ -53,6 +55,36 @@ def _local_refusal(event):
     return isinstance(reason, str) and reason.split(":", 1)[0] in _LOCAL_REFUSAL_REASONS
 
 
+def _reason_head(reason):
+    return reason.split(":", 1)[0] if isinstance(reason, str) else None
+
+
+def _vm_free_red_test_failure(event):
+    """A vm_free vm_accept receipt that only records an ordinary red verify command."""
+    if (event.get("type") != "receipt" or event.get("status") != "failed"
+            or event.get("node_type") != "vm_accept" or event.get("placement") != "vm_free"):
+        return False
+    if _reason_head(event.get("reason")) != "verify_failed":
+        return False
+    results = event.get("verification_results")
+    if not isinstance(results, list) or not results:
+        return False
+    saw_red = False
+    for result in results:
+        if not isinstance(result, dict):
+            return False
+        code = result.get("exit_code")
+        if type(code) is not int:
+            return False
+        if code == 0:
+            continue
+        if _VM_FREE_RED_MIN <= code <= _VM_FREE_RED_MAX:
+            saw_red = True
+            continue
+        return False
+    return saw_red
+
+
 def lane_limits(events, lanes, now, *, enabled=None):
     """Restart the 24-hour trial on breaker expiry or after a trial failure."""
     starts, bindings = dict(enabled or {}), {}
@@ -77,6 +109,8 @@ def lane_limits(events, lanes, now, *, enabled=None):
         if dispatch._is_open_submit(event):
             starts.setdefault(lane, instant)
         elif _local_refusal(event):
+            continue
+        elif _vm_free_red_test_failure(event):
             continue
         elif kind == "unknown_submitted" or (kind == "receipt" and event.get("status") in ("failed", "before_submit_point", "submit_not_started")):
             start = starts.get(lane, instant)
