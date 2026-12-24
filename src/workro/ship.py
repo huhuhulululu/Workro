@@ -479,7 +479,8 @@ query($prId:ID!, $after:String) {
           nodes {
             __typename
             ... on CheckRun {
-              name status conclusion startedAt completedAt isRequired(pullRequestId:$prId)
+              databaseId name status conclusion startedAt completedAt isRequired(pullRequestId:$prId)
+              checkSuite { workflowRun { workflow { name } } }
             }
             ... on StatusContext { context state isRequired(pullRequestId:$prId) }
           }

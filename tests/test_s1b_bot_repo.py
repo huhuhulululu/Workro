@@ -26,8 +26,24 @@ def link(pr):
     return f"https://example.invalid/{REPO}/pull/{pr}"
 
 
-def check(name="ci", conclusion="SUCCESS", status="COMPLETED"):
-    return dict(__typename="CheckRun", name=name, status=status, conclusion=conclusion, isRequired=False)
+def check(name="ci", conclusion="SUCCESS", status="COMPLETED", *, database_id=None, workflow=None):
+    row = dict(__typename="CheckRun", name=name, status=status, conclusion=conclusion, isRequired=False)
+    if database_id is not None:
+        row["databaseId"] = database_id
+    if workflow is not None:
+        row["checkSuite"] = dict(workflowRun=dict(workflow=dict(name=workflow)))
+    return row
+
+
+def job_answer(head, *, id=1, name="macos-build", **overrides):
+    doc = {
+        "id": id, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "cancelled",
+        "created_at": "2026-12-23T23:46:18Z", "started_at": "2026-12-23T23:46:18Z",
+        "completed_at": "2026-12-24T00:05:33Z", "name": name, "steps": [], "labels": ["macos-15"],
+        "runner_id": 0, "runner_name": "", "runner_group_id": 0, "runner_group_name": "",
+    }
+    doc.update(overrides)
+    return doc
 
 
 def context(name, state):
@@ -44,7 +60,7 @@ class BotRepoTests(unittest.TestCase):
         self.state.mkdir()
         self.policy()
         self.calls, self.pulls, self.specs, self.main, self.reviewed = [], {}, TWO, "1" * 40, True
-        self.now, self.pauses, self.checks = 0, [], {}
+        self.now, self.pauses, self.checks, self.jobs, self.job_calls = 0, [], {}, {}, []
         clock = mock.Mock(monotonic=lambda: self.now, sleep=self.pause)
         self.api = mock.Mock(side_effect=lambda path, *, reason: self.pulls[int(path.split("/")[1])])
         self.forbidden = {name: mock.Mock(side_effect=AssertionError(name)) for name in ("request_signature", "ship", "deploy")}
@@ -73,8 +89,17 @@ class BotRepoTests(unittest.TestCase):
         return json.dumps(self.api("/".join(argv[2].split("/")[-2:]), reason=reason))
 
     def check_command(self, argv, reason, *, env, data, timeout):
+        if argv[2].startswith(f"repos/{REPO}/actions/jobs/"):
+            raw_id = argv[2].rsplit("/", 1)[1]
+            self.job_calls.append(int(raw_id) if raw_id.isdigit() else raw_id)
+            answer = self.jobs[int(raw_id)]
+            answer = answer() if callable(answer) else answer
+            return answer if isinstance(answer, str) else json.dumps(answer)
         self.assertEqual(argv[2], "graphql")
-        node_id = json.loads(data)["variables"]["prId"]
+        payload = json.loads(data)
+        self.assertIn("databaseId", payload["query"])
+        self.assertIn("workflowRun", payload["query"])
+        node_id = payload["variables"]["prId"]
         pr = next(pr for pr, info in self.pulls.items() if info["node_id"] == node_id)
         checks = self.checks.get(pr, [check()])
         if callable(checks):
@@ -507,6 +532,103 @@ class BotRepoTests(unittest.TestCase):
         self.checks.update({7: merging, 8: []})
         self.resume("ship", "done", "prs_open: no checks")
         self.assertEqual((self.now, self.journal()["merges"]), (60, {"7": self.main}))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_cancelled_without_machine_waits_for_queued_then_green(self):
+        self.begin()
+        cancelled = check("macos-build", "CANCELLED", database_id=1, workflow="ci")
+        self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"])
+        self.checks[7] = lambda: [cancelled, check("macos-build", None if self.now < 20 else "SUCCESS",
+                                                   "QUEUED" if self.now < 20 else "COMPLETED", database_id=2, workflow="ci")]
+        self.resume("ship", "done", "prs_open")
+        self.assertEqual((self.now, self.job_calls), (20, [1]))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_cancelled_without_machine_stops_waiting_and_resumes_green(self):
+        self.begin()
+        cancelled = check("macos-build", "CANCELLED", database_id=1, workflow="ci")
+        self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"], runner_id=None, runner_name=None)
+        # Same name from another workflow does not replace the missing check.
+        self.checks[7] = [cancelled, check("macos-build", "SUCCESS", database_id=2, workflow="other")]
+        doc = self.resume("ship", "waiting", "checks_no_machine:macos-build")
+        self.assertEqual(self.now, 3600)
+        self.assertIn(f"--resume {self.run_dir.name}", doc["next_command"])
+        self.checks[7] = [check("macos-build", "CANCELLED", database_id=1), check("macos-build", "SUCCESS", database_id=2)]
+        self.resume("ship", "waiting", "checks_no_machine:macos-build")
+        self.checks[7] = [cancelled]
+        self.checks[8] = [context("ci", "PENDING")]
+        self.resume("ship", "waiting", "checks_timeout")
+        self.checks[8] = lambda: (_ for _ in ()).throw(ship.ReadFailed("checks_unverified", "network"))
+        self.resume("ship", "waiting", "checks_unverified")
+        long_name = "z\n" + "z" * 300
+        self.jobs[3] = job_answer(self.pulls[8]["head"]["sha"], id=3, name=long_name)
+        self.checks[8] = [check(long_name, "CANCELLED", database_id=3, workflow="ci")]
+        self.resume("ship", "waiting", ("checks_no_machine:macos-build, " + "z" * 301)[:300])
+        self.checks.update({7: [cancelled, check("macos-build", "SUCCESS", database_id=4, workflow="ci")], 8: [check()]})
+        self.resume("ship", "done", "prs_open")
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_skipped_or_neutral_does_not_replace_no_machine_check(self):
+        self.begin()
+        cancelled = check("macos-build", "CANCELLED", database_id=1, workflow="ci")
+        self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"])
+        for conclusion in ("SKIPPED", "NEUTRAL"):
+            with self.subTest(conclusion=conclusion):
+                self.checks[7] = [cancelled, check("macos-build", conclusion, database_id=2, workflow="ci")]
+                self.resume("ship", "waiting", "checks_no_machine:macos-build")
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_cancelled_with_machine_or_bad_job_answer_refuses(self):
+        self.begin()
+        head = self.pulls[7]["head"]["sha"]
+        for bad_check in (check("macos-build", "CANCELLED", database_id=None, workflow="ci"),
+                          check("macos-build", "CANCELLED", database_id=0, workflow="ci"),
+                          check("macos-build", "CANCELLED", database_id=True, workflow="ci"),
+                          check("macos-build", "FAILURE", database_id=1, workflow="ci")):
+            self.job_calls.clear()
+            self.checks[7] = [bad_check]
+            self.resume("ship", "refused", "checks_failed:macos-build")
+            self.assertEqual(self.job_calls, [])
+        self.checks[7] = [check("macos-build", "CANCELLED", database_id=1, workflow="ci")]
+        cases = [("runner_id", job_answer(head, runner_id=7)), ("runner_id_bool", job_answer(head, runner_id=False)),
+                 ("runner_name", job_answer(head, runner_name="runner-1")),
+                 ("steps", job_answer(head, steps=[{"name": "Set up job"}])),
+                 ("other_head", job_answer("f" * 40)), ("other_name", job_answer(head, name="other-build")),
+                 ("other_id", job_answer(head, id=99)), ("id_bool", job_answer(head, id=True)),
+                 ("status", job_answer(head, status="in_progress")), ("conclusion", job_answer(head, conclusion="failure")),
+                 ("non_dict", []), ("unreadable", "{bad"),
+                 ("not_found", lambda: (_ for _ in ()).throw(ship.ReadFailed("checks_unverified", "not_found")))]
+        for field in ("id", "head_sha", "name", "status", "conclusion", "steps", "runner_id", "runner_name"):
+            cases.append((f"missing_{field}", {k: v for k, v in job_answer(head).items() if k != field}))
+        for label, answer in cases:
+            with self.subTest(case=label):
+                self.jobs[1] = answer
+                self.resume("ship", "refused", "checks_failed:macos-build")
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_cancelled_without_machine_and_red_same_name_refuses(self):
+        self.begin()
+        self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"])
+        self.checks[7] = [check("macos-build", "CANCELLED", database_id=1, workflow="ci"),
+                          check("macos-build", "FAILURE", database_id=2, workflow="ci")]
+        self.resume("ship", "refused", "checks_failed:macos-build")
+        self.assertEqual((self.pauses, self.job_calls), ([], [1]))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_proven_no_machine_job_is_asked_once_across_polls(self):
+        self.begin()
+        cancelled = check("macos-build", "CANCELLED", database_id=1, workflow="ci")
+        self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"])
+        polls = 0
+
+        def checks():
+            nonlocal polls
+            polls += 1
+            return [cancelled] if polls < 3 else [cancelled, check("macos-build", "SUCCESS", database_id=2, workflow="ci")]
+
+        self.checks[7] = checks
+        self.resume("ship", "done", "prs_open")
+        self.assertEqual((polls, self.pauses, self.job_calls), (3, [10, 10], [1]))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_only_workflow_specs_get_pinned_verify(self):

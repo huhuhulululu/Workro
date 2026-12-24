@@ -74,6 +74,7 @@ cat "$state/entry/$run/journal.json"
 | `pr_not_open`、`head_moved` | 请控制器核对原 PR 与记录的 head。可恢复为原 head 的开放 PR 时续跑，若须更换提交则重新发单审阅。 |
 | `checks_failed:` 后跟检查名列表 | 该 PR head 上仍有未通过的检查。修复或等待检查变绿后续跑同一运行 ID。 |
 | `checks_timeout` | 检查在时限内一直是 pending。变绿后续跑。 |
+| `checks_no_machine:` 后跟检查名列表 | GitHub 未分到机器导致检查被取消。重新启动或等待该检查后，续跑同一运行 ID。 |
 | `checks_unverified` | 在时限内未能核实 PR 或其检查状态。确认能读取该 PR 及其检查后，用同一运行 ID 续跑。 |
 | `awaiting_signature`、`invalid_signature`、`rejected` | 请审阅控制器核对签名及拒审意见。原 head 获批后，若运行已退出就续跑。需要改动提交时重新发单审阅。 |
 | `ship_refused`，后面可能跟 `:` 和一段文字 | 合并步骤拒绝了该 PR，这段文字是原因。先续跑同一运行一次；若再次出现同样的文字，告诉控制器。 |
