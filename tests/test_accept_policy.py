@@ -517,7 +517,9 @@ class TestReviewPromptSpec(unittest.TestCase):
             "Verify synthetic acceptance instructions.\n"
             "Verification commands:\n"
             "The harness runs these automatically after approval. "
-            "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
+            "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding. "
+            "The form of a commit message (order of trailer lines, blank lines between them, lines a tool adds by itself) is at most a note and never a reason to reject, "
+            "even if the task text or the original goal has a rule about it. A secret or a private name in a commit message is still a reason to reject.\n"
             + "\n".join(verify_cmds)
             + "\n"
         )
@@ -645,7 +647,9 @@ class TestReviewPromptSpec(unittest.TestCase):
                             f"{expected_goal_block}"
                             "Verification commands:\n"
                             "The harness runs these automatically after approval. "
-                            "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
+                            "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding. "
+                            "The form of a commit message (order of trailer lines, blank lines between them, lines a tool adds by itself) is at most a note and never a reason to reject, "
+                            "even if the task text or the original goal has a rule about it. A secret or a private name in a commit message is still a reason to reject.\n"
                             + "\n".join(verify_cmds)
                             + "\n"
                         )
