@@ -520,7 +520,15 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             evs, prefailed_event, node=nid, attempt=int(evs[ci].get("attempt") or 1),
             fence=int(evs[ci].get("fence") or 0),
         )) if ci >= 0 else False
-        if retryable_backpressure:
+        lane_refused = active_claim and prefailed is not None and any(
+            e.get("type") == "dispatch_failed" and e.get("status") == "pre_submit_failure"
+            and e.get("fence") == evs[ci].get("fence") for e in post_claim[prefailed + 1:])
+        # A seat that was never submitted goes on, like a replacement writer in the middle of its pre-submit reroute.
+        first_reroute = (lane_refused and not a.retry_failed
+                         and not any(e.get("node") == nid and e.get("type") == "submit" for e in evs)
+                         and not any(scheduler.is_needs_human_receipt(e) for e in post_claim))
+        replacement_reroute = lane_refused and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
+        if retryable_backpressure or first_reroute:
             claim = evs[ci]
             try:
                 _, node_record, _ = cli._find_node_context(evs, history, nid)
@@ -531,12 +539,9 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 fail(f"{nid} task identity unreadable", fmt_cmd(st_cmd, cfg_dir))
             if cursor_cloud.has_inflight_claim(history.state_dir, cloud_task_id, nid):
                 fail(f"{nid} has an in-flight cloud claim", fmt_cmd(st_cmd, cfg_dir))
-        if prefailed is not None and not sub_ev and not a.retry_failed:
-            # Only a replacement in the middle of its normal pre-submit reroute may continue on plain resume.
-            if not retryable_backpressure and not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
-                    and any(e.get("type") == "dispatch_failed" and e.get("status") == "pre_submit_failure"
-                            and e.get("fence") == evs[ci].get("fence") for e in post_claim[prefailed + 1:])):
-                fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
+        if prefailed is not None and not sub_ev and not a.retry_failed and not (
+                retryable_backpressure or first_reroute or replacement_reroute):
+            fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         if pending_sub:
             placement, disp, attempt = dispatch.placement_of(rt_ev, sub_ev), {"status": "submitted", "dispatch_id": sub_ev.get("sample_ref")}, int(sub_ev.get("attempt") or (evs[ci].get("attempt") if ci >= 0 else 1) or 1)
             if on_routed: on_routed()
