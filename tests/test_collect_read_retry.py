@@ -62,6 +62,9 @@ class CloudPollTests(FixtureCase):
     KINDS = {"stable": "", "cursor": "", "fresh": "AA", "claude": "", "listing": ""}
 
     def poll(self, kind, script, *, rest="E", timeout=1000.0, **claude_kw):
+        if kind == "cursor":
+            # Confirm the same head once more after FINISHED in the successful scripts.
+            script = {"AFA": "AFAA", "FFFFAFFFFA": "FFFFAFFFFAA", "AFBB": "AFBBB"}.get(script, script)
         s = Script(self.KINDS[kind] + script, rest)
         common = dict(push_credential=None)
         if kind == "stable":
