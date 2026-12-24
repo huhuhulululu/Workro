@@ -1536,11 +1536,219 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     return passed, rejected
 
 
-def resume_review_rework(state_dir, rejection):
+VERIFY_REWORK_REF = "remote_accept_verify_failed"
+VERIFY_FEEDBACK_MAX_BYTES = 4096
+
+
+def _tail_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= max_bytes:
+        return text
+    sliced = raw[-max_bytes:].decode("utf-8", "ignore")
+    if "\n" in sliced:
+        after = sliced.split("\n", 1)[1]
+        if after:
+            return after
+    return sliced
+
+
+def _fit_lines_tail(lines: Sequence[str], max_bytes: int) -> str:
+    if max_bytes <= 0 or not lines:
+        return ""
+    kept: List[str] = []
+    used = 0
+    for line in reversed(lines):
+        sep = 1 if kept else 0
+        nbytes = len(line.encode("utf-8"))
+        if used + sep + nbytes <= max_bytes:
+            kept.append(line)
+            used += sep + nbytes
+        elif not kept:
+            kept.append(_tail_utf8(line, max_bytes))
+            break
+        else:
+            break
+    kept.reverse()
+    return "\n".join(kept)
+
+
+def read_verify_guard_decision(state_dir: str, path: Union[str, Path], expected_tip: Any) -> Optional[Dict[str, Any]]:
+    """Read and validate a remote accept guard verify_failed decision bound to expected_tip."""
+    from .accept_fs import _read_regular_bytes_nofollow
+
+    norm_tip = _normalize_git_sha(expected_tip)
+    if norm_tip is None:
+        return None
+    raw, err = _read_regular_bytes_nofollow(
+        Path(path), anchor_dir=Path(state_dir), max_bytes=1048576, reject_dir_symlinks=True,
+    )
+    if err or raw is None:
+        return None
+    try:
+        doc, detail = _loads_json_strict(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+    if detail or not isinstance(doc, dict):
+        return None
+    if doc.get("accepted") is not False or doc.get("reason") != "verify_failed":
+        return None
+    if _normalize_git_sha(doc.get("tip_sha")) != norm_tip:
+        return None
+    exit_code = doc.get("verify_exit_code")
+    if type(exit_code) is not int or not (1 <= exit_code <= 125):
+        return None
+    if "verify_commands_run" in doc and doc["verify_commands_run"] is not None:
+        if type(doc["verify_commands_run"]) is not int or doc["verify_commands_run"] < 1:
+            return None
+    if "verify_failure_summary" in doc and doc["verify_failure_summary"] is not None:
+        summary = doc["verify_failure_summary"]
+        if (
+            not isinstance(summary, dict)
+            or type(summary.get("command_index")) is not int
+            or summary["command_index"] < 1
+            or not isinstance(summary.get("lines"), list)
+            or not all(isinstance(line, str) for line in summary["lines"])
+        ):
+            return None
+    if "verify_output_tail" in doc and doc["verify_output_tail"] is not None:
+        if not isinstance(doc["verify_output_tail"], str):
+            return None
+    return doc
+
+
+def format_verify_failure_feedback(
+    decision: Mapping[str, Any], *, verify_commands: Optional[Sequence[Any]] = None, failed_command: Optional[str] = None,
+) -> Tuple[str, List[str]]:
+    """Build bounded (<=4 KB) rework feedback naming failed command, failed tests, and output tail."""
+    from . import accept_remote
+
+    summary = decision.get("verify_failure_summary")
+    cmd_idx = summary.get("command_index") if isinstance(summary, dict) else None
+    if not (_is_strict_int(cmd_idx) and cmd_idx >= 1):
+        cmd_idx = decision.get("verify_commands_run")
+    cmd_text = None
+    if verify_commands is not None and _is_strict_int(cmd_idx) and 1 <= cmd_idx <= len(verify_commands):
+        raw_cmd = verify_commands[cmd_idx - 1]
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            cmd_text = raw_cmd.strip()
+        elif isinstance(raw_cmd, (list, tuple)) and raw_cmd and all(isinstance(t, str) for t in raw_cmd):
+            cmd_text = shlex.join(raw_cmd)
+    if not cmd_text and isinstance(failed_command, str) and failed_command.strip():
+        cmd_text = failed_command.strip()
+    if not cmd_text:
+        cmd_text = f"verify command #{cmd_idx}" if _is_strict_int(cmd_idx) and cmd_idx >= 1 else "(unknown)"
+    cmd_text = accept_remote._truncate_utf8(accept_remote._scrub_verify_failure_line(cmd_text), 512)
+
+    raw_lines = summary.get("lines") if isinstance(summary, dict) else ()
+    lines = [ln for ln in (raw_lines or ()) if isinstance(ln, str) and ln.strip()]
+    tail = decision.get("verify_output_tail")
+    tail = tail.strip("\n") if isinstance(tail, str) else ""
+
+    header = f"\nLocal accept verification failed (exit code {decision['verify_exit_code']}):\nFailed command: {cmd_text}"
+    budget = VERIFY_FEEDBACK_MAX_BYTES - len(header.encode("utf-8"))
+    tests_heading, tail_heading = "\nFailed tests:\n", "\nOutput tail:\n"
+    tests_h_bytes, tail_h_bytes = len(tests_heading.encode("utf-8")), len(tail_heading.encode("utf-8"))
+
+    body = ""
+    if lines and tail:
+        full_tests = tests_heading + "\n".join(lines)
+        full_tail = tail_heading + tail
+        tests_bytes, tail_bytes = len(full_tests.encode("utf-8")), len(full_tail.encode("utf-8"))
+        if tests_bytes + tail_bytes <= budget:
+            body = full_tests + full_tail
+        else:
+            reserved_tail = min(tail_bytes, budget // 2)
+            tests_text = _fit_lines_tail(lines, budget - reserved_tail - tests_h_bytes)
+            tests_part = (tests_heading + tests_text) if tests_text else ""
+            tail_budget = budget - len(tests_part.encode("utf-8")) - tail_h_bytes
+            tail_text = _tail_utf8(tail, tail_budget)
+            tail_part = (tail_heading + tail_text) if tail_text else ""
+            body = tests_part + tail_part
+    elif lines:
+        tests_text = _fit_lines_tail(lines, budget - tests_h_bytes)
+        body = (tests_heading + tests_text) if tests_text else ""
+    elif tail:
+        tail_text = _tail_utf8(tail, budget - tail_h_bytes)
+        body = (tail_heading + tail_text) if tail_text else ""
+    return header + body, lines
+
+
+def resume_review_rework(state_dir, rejection, *, verify_commands=None):
     from . import dispatch
 
-    tip, feedback = dispatch.resume_rework(state_dir, rejection)
+    tip, feedback = dispatch.resume_rework(state_dir, rejection, verify_commands=verify_commands)
+    if rejection.get("sample_ref") == VERIFY_REWORK_REF:
+        return tip, feedback
     return tip, "\n".join(dict.fromkeys(feedback.split("\n")))
+
+
+def rework_verify_failure(
+    history, writer, submit, tip, branch, result, decision_path, no_rework, *,
+    state, state_path, verify_commands=None, failed_command=None,
+):
+    from . import dispatch
+
+    reason = result.reason if result is not None else "verify_failed"
+    if no_rework or reason != "verify_failed":
+        raise ReviewRejected(f"remote accept guard refused {writer}: {reason}")
+    decision = read_verify_guard_decision(history.state_dir, decision_path, tip)
+    if decision is None or (result is not None and result.decision.get("verify_exit_code") != decision["verify_exit_code"]):
+        raise ReviewRejected(f"remote accept guard refused {writer}: {reason}")
+    cmd = failed_command if failed_command is not None else (result.failed_command if result is not None else None)
+    feedback, lines = format_verify_failure_feedback(decision, verify_commands=verify_commands, failed_command=cmd)
+    events = [ev for ev in history.read_events() if ev.get("node") == writer]
+    already = any(
+        ev.get("type") == "reject" and ev.get("reason") == "review_rework"
+        and ev.get("attempt") == submit.get("attempt") and ev.get("fence") == submit.get("fence")
+        for ev in events
+    )
+    prior_reworks = sum(ev.get("type") == "reject" and ev.get("reason") == "review_rework" for ev in events)
+    if not already and prior_reworks + 1 >= MAX_REVIEW_ROUNDS:
+        state.pop("approved_tip", None)
+        state["escalation"] = "needs_human"
+        tail_text = (decision.get("verify_output_tail") or "").strip()
+        summary_text = "; ".join(lines) if lines else (tail_text.splitlines()[-1] if tail_text else "verify_failed")
+        raise ReviewNeedsHuman(
+            f"three revisions exhausted: remote accept verify_failed (exit_code={decision['verify_exit_code']}): "
+            f"{_redact_error_text(summary_text)}; branch={branch or submit.get('branch')} decision={decision_path}"
+        )
+    attempt = submit.get("attempt", 1)
+    saved_path = Path(decision_path).with_name(f"{Path(decision_path).stem}-attempt-{attempt}.json")
+    write_json(saved_path, decision)
+    dispatch.reject_for_rework(history, writer, submit, tip, saved_path, VERIFY_REWORK_REF, command=cmd)
+    state.pop("approved_tip", None)
+    state["escalation"] = "same_writer"
+    join_review_clock(state)
+    write_json(state_path, state)
+    return tip, feedback
+
+
+def resume_rework_state(history, writer, decision_path, no_rework, *, state, state_path, verify_commands=None):
+    """Resume a saved review/verify rework, or convert an unhandled remote_accept_verify_failed row."""
+    from . import dispatch
+
+    events = history.read_events()
+    if pending := dispatch.pending_verify_rework(events, writer):
+        sub, rec, rej = pending
+        tip = _normalize_git_sha(rej.get("sha"))
+        rec_tip = _normalize_git_sha(rec.get("commit") or sub.get("commit"))
+        if tip is None or (rec_tip is not None and rec_tip != tip):
+            raise ReviewRejected(f"remote accept guard refused {writer}: verify_failed")
+        return rework_verify_failure(
+            history, writer, sub, tip, rec.get("branch") or sub.get("branch"), None, decision_path, no_rework,
+            state=state, state_path=state_path, verify_commands=verify_commands, failed_command=rej.get("command"),
+        )
+    if rejection := dispatch.last_rework(events, writer):
+        tip, feedback = resume_review_rework(history.state_dir, rejection, verify_commands=verify_commands)
+        if rejection.get("sample_ref") == VERIFY_REWORK_REF and state.get("approved_tip") == tip:
+            state.pop("approved_tip", None)
+            state["escalation"] = "same_writer"
+            join_review_clock(state)
+            write_json(state_path, state)
+        return tip, feedback
+    return None
 
 
 def writer_escalation(families, rejected):

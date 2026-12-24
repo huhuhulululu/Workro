@@ -312,9 +312,10 @@ def _run_task(a, raw_argv, batch):
         publish_review=publish_review, publish_rework=publish_rework, writer_revision=lambda: (base_sha, feedback), clock=time.monotonic,
     )
     goal, feedback = raw_task.strip(), ""
-    original_base = base_sha
-    if rejection := dispatch.last_rework(history.read_events(), impl_id):
-        base_sha, feedback = accept.resume_review_rework(sd, rejection)
+    original_base, guard_path = base_sha, run_dir / f"{impl_id}-accept-guard.json"
+    if rework := accept.resume_rework_state(history, impl_id, guard_path, a.no_rework, state=review_state, state_path=review_state_path, verify_commands=verify_cmds):
+        base_sha, feedback = rework
+        _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
     while True:
         impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": effective_data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {accept.review_budget_text(cfg_dir, pl, a.timeout, cap=review_time_left())}\n" if pl in ("local", "cursor_cloud") else ""))
         remote_writer, _task.review_deadline = impl_placement != "local", accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
@@ -336,16 +337,25 @@ def _run_task(a, raw_argv, batch):
             resolve_binding=lambda: accept.current_review_binding(history, impl_id, remote_writer=remote_writer, repo=a.repo, base_branch=a.base_branch, risk=a.risk, original_base=original_base, feedback=feedback, repo_path=repo_path, resolve_tip=resolve_tip))
         _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
         if reviews is None: continue
-        if not rejected: write_json(review_state_path, {**review_state, "approved_tip": tip}); break
+        if not rejected:
+            review_state["approved_tip"] = tip
+            write_json(review_state_path, review_state)
+            if not remote_writer: break
+            _task.review_deadline = None
+            with plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=False) as scoped:
+                remote_policy = checked_policy(Path(scoped, policy_path.name))
+                g = exec_local.accept_remote_writer(state_dir=sd, config_dir=scoped, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=policy_commands(remote_policy, a.repo), timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=guard_path)
+            if g.accepted: break
+            checked_policy()
+            base_sha, feedback = accept.rework_verify_failure(history, impl_id, sub, tip, branch, g, guard_path, a.no_rework, state=review_state, state_path=review_state_path, verify_commands=verify_cmds)
+            _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S)
+            continue
         checked_policy()
         base_sha, feedback = accept.rework_revision(history, impl_id, sub, tip, branch, rejected, a.no_rework, state=review_state, state_path=review_state_path, family=fam)
     _task.review_deadline = None
     with plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=not remote_writer) as scoped:
         scoped_path, pr_number = Path(scoped, policy_path.name), None
         if remote_writer:
-            remote_policy = checked_policy(scoped_path)
-            if not (g := exec_local.accept_remote_writer(state_dir=sd, config_dir=scoped, repo_key=a.repo, branch=branch, expected_base=wbase, tip_sha=tip, allowed_files=list(a.allowed_file), verify_commands=policy_commands(remote_policy, a.repo), timeout_s=a.timeout, ledger=history, node=impl_id, decision_path=run_dir / f"{impl_id}-accept-guard.json")).accepted:
-                fail(f"remote accept guard refused {impl_id}: {g.reason}", fmt_cmd(st_cmd, cfg_dir))
             pr_url = remote_open_pr(sd, run_dir, impl_id, reviews, given_body, a.repo, a.base_branch, branch, wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, push_url, push_cred, git_cmd, repo_path); print(pr_url)
         else:
             for nid in (*(review for review, _ in reviews), impl_id):

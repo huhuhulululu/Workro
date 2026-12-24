@@ -1943,12 +1943,66 @@ def review_feedback(state_dir, review_id, decision):
     return raw.decode("utf-8")
 
 
+VERIFY_REWORK_REF = "remote_accept_verify_failed"
+
+
 def last_rework(events, writer):
     return next((e for e in reversed(events) if e.get("node") == writer and
                  e["type"] == "reject" and e.get("reason") == "review_rework"), None)
 
 
-def resume_rework(state_dir, rejection):
+def pending_verify_rework(events, writer):
+    """Return (submit, receipt, reject) for an unhandled remote_accept_verify_failed on writer's latest submit."""
+    si = _rfind(events, lambda ev: ev.get("node") == writer and _is_open_submit(ev))
+    if si < 0:
+        return None
+    sub = events[si]
+    rt = next((e for e in reversed(events[:si]) if e.get("node") == writer and e.get("type") == "route"
+               and (sub.get("fence") is None or e.get("fence") in (None, sub.get("fence")))), {})
+    pl = rt.get("placement") or sub.get("placement")
+    if not isinstance(pl, str) or not pl.strip() or pl.strip() == "local" or pl.strip() in exec_local.LOCAL_LANES:
+        return None
+    after = [e for e in events[si + 1:] if e.get("node") == writer]
+    for ev in after:
+        kind = ev.get("type")
+        if kind in ("accept", "unknown_submitted", "dispatch_unknown"):
+            return None
+        if kind == "release" and ev.get("status") == "released":
+            return None
+        if kind == "claim" and ev.get("status") not in ("heartbeat", "write_ahead") and ev.get("state") != "write_ahead":
+            return None
+        if kind == "reject" and ev.get("reason") == "review_rework":
+            return None
+    rej_pos = _rfind(after, lambda ev: ev.get("type") == "reject")
+    if rej_pos < 0 or after[rej_pos].get("reason") != VERIFY_REWORK_REF:
+        return None
+    rej = after[rej_pos]
+    if sub.get("fence") is not None and rej.get("fence") is not None and rej.get("fence") != sub.get("fence"):
+        return None
+    if sub.get("attempt") is not None and rej.get("attempt") is not None and rej.get("attempt") != sub.get("attempt"):
+        return None
+    rec = next((e for e in reversed(after[:rej_pos]) if e.get("type") == "receipt" and not is_before_submit_receipt(e)), {})
+    if not remote_writer_ok(rec, False):
+        return None
+    return sub, rec, rej
+
+
+def resume_rework(state_dir, rejection, *, verify_commands=None):
+    if rejection.get("sample_ref") == VERIFY_REWORK_REF:
+        relative_path = rejection.get("report_path")
+        if (not isinstance(relative_path, str) or len(relative_path.split("/")) < 2
+                or os.path.isabs(relative_path) or relative_path.startswith("~")):
+            raise ValueError(f"invalid saved rejection path: {relative_path!r}")
+        doc = accept.read_verify_guard_decision(
+            state_dir, os.path.join(os.path.abspath(state_dir), relative_path), rejection.get("commit"),
+        )
+        if doc is None:
+            raise ValueError(f"invalid saved verify rejection {relative_path!r}")
+        feedback, _ = accept.format_verify_failure_feedback(
+            doc, verify_commands=verify_commands, failed_command=rejection.get("command"),
+        )
+        return rejection["commit"], feedback
+
     def load_rejection(relative_path):
         if (not isinstance(relative_path, str) or len(relative_path.split("/")) < 2
                 or os.path.isabs(relative_path) or relative_path.startswith("~")):
@@ -1965,17 +2019,47 @@ def resume_rework(state_dir, rejection):
     return rejection["commit"], f"\nReview findings:\n{findings}"
 
 
-def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=(), now: Optional[float] = None):
+def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=(), now: Optional[float] = None, command: Optional[str] = None):
     with history.exclusive_lock():
         events = history.read_events()
-        state = replay_ledger_nodes(events)[writer]
-        if state["completed_fence"] != submit["fence"]: raise ValueError(f"{writer} changed during review")
+        if review == VERIFY_REWORK_REF:
+            if any(ev.get("node") == writer and ev.get("type") == "reject" and ev.get("reason") == "review_rework"
+                   and ev.get("attempt") == submit["attempt"] and ev.get("fence") == submit["fence"] for ev in events):
+                return
+            guard_idx = _rfind(
+                events,
+                lambda ev: ev.get("node") == writer and ev.get("type") == "reject"
+                and ev.get("reason") == VERIFY_REWORK_REF and ev.get("fence") == submit["fence"]
+                and (ev.get("attempt") is None or ev.get("attempt") == submit["attempt"]),
+            )
+            if guard_idx < 0:
+                raise ValueError(f"{writer} missing {VERIFY_REWORK_REF} rejection")
+            state = replay_ledger_nodes(events[:guard_idx]).get(writer, {})
+            after_guard = [ev for ev in events[guard_idx + 1:] if ev.get("node") == writer]
+            if state.get("completed_fence") != submit["fence"] or any(
+                ev.get("type") != "reject" or ev.get("reason") != VERIFY_REWORK_REF for ev in after_guard
+            ):
+                raise ValueError(f"{writer} changed during accept")
+        else:
+            state = replay_ledger_nodes(events)[writer]
+            if state["completed_fence"] != submit["fence"]:
+                raise ValueError(f"{writer} changed during review")
         ts = exec_local._resolve_now(now)
+        rel_path = os.path.relpath(os.path.realpath(str(path)), history.state_dir)
+        if rel_path == ".." or rel_path.startswith(".." + os.sep) or os.path.isabs(rel_path):
+            raise ValueError(f"rejection path escapes state_dir: {path!r}")
+        extra = {}
+        if other_reviews:
+            extra["review_rework_paths"] = [
+                os.path.relpath(os.path.realpath(str(other_path)), history.state_dir)
+                for _, other_path, _ in other_reviews
+            ]
+        if isinstance(command, str) and command.strip():
+            extra["command"] = accept._ledger_command_display(command.strip())
         history.append({"type": "reject", "node": writer, "attempt": submit["attempt"],
                         "fence": submit["fence"], "reason": "review_rework", "commit": tip,
-                        "timestamp": ts,
-                        "report_path": os.path.relpath(path, history.state_dir), "sample_ref": review,
-                        **({"review_rework_paths": [os.path.relpath(other_path, history.state_dir) for _, other_path, _ in other_reviews]} if other_reviews else {})})
+                        "timestamp": ts, "report_path": rel_path, "sample_ref": review,
+                        **extra})
 
 
 def remote_writer_ok(rec: dict, bad: bool) -> bool:
