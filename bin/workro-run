@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, accept_policy, automerge, cli, delivery, dispatch, exec_local, host_busy, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
+from workro import accept, accept_policy, automerge, cli, delivery, dispatch, early_ci, exec_local, host_busy, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 REVIEW_BUDGET_S = 24 * 60 * 60
 def review_time_left():
@@ -207,11 +207,11 @@ def main(argv: list[str] | None = None) -> None:
         fail(str(exc))
     raise SystemExit(0 if result else 1)
 def run_task(a, raw_argv, batch=False):
-    _task.review_deadline = None
+    _task.review_deadline = _task.early = None
     try:
         return _run_task(a, raw_argv, batch)
     except ReviewNeedsHuman as exc:
-        _task.hook = None
+        _task.hook = None; _task.early and _task.early.stop()
         rework_writer.stop_review(_task.review_state_path, _task.review_state, exc, _task.review_status_cmd, fail)
     except accept.ReviewRejected as exc:
         fail(str(exc), _task.review_status_cmd)
@@ -247,8 +247,8 @@ def _run_task(a, raw_argv, batch):
         )
     except (OSError, ValueError, ledger.LedgerError) as exc:
         fail(str(exc))
-    base = [str(WORKRO_BIN), "--state-dir", sd]
-    st_cmd = [*base, "status"]
+    early = _task.early = early_ci.EarlyPullRequest(env, merged_repo_policy, repo=a.repo, base_branch=a.base_branch, title=a.title, allowed_files=a.allowed_file, state_dir=sd, writer=impl_id)
+    base = [str(WORKRO_BIN), "--state-dir", sd]; st_cmd = [*base, "status"]
     _task.review_status_cmd = fmt_cmd(st_cmd, cfg_dir)
     review_state_path = _task.review_state_path = run_dir / "review-state.json"
     review_state = _task.review_state = accept.load_review_state(review_state_path) if resuming else {}
@@ -325,7 +325,7 @@ def _run_task(a, raw_argv, batch):
         wbase, attempt = (original_base if feedback else wbase), sub.get("attempt", 1)
         review_time_left()
         accept.start_review(review_state_path, review_state, tip, submit=sub, events=history.read_events())
-        _task.review_deadline, stem = None, (f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id)
+        _task.review_deadline, stem = None, (f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id); early.before_review(remote_writer, tip)
         target = f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)" if remote_writer else f"{a.repo} ({wbase}..{tip})"
         reviews, rejected = accept.review_revision(
             history, review_state_path, review_state, stem, (a.repo, wbase, tip), target,
@@ -337,7 +337,7 @@ def _run_task(a, raw_argv, batch):
         _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S) if reviews is None or rejected else None
         if reviews is None: continue
         if not rejected:
-            rework = accept.accept_revision(history, impl_id, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout,
+            rework = early.accept_revision(history, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout,
                 scoped_config=lambda: plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=False), load_commands=lambda scoped: policy_commands(checked_policy(Path(scoped, policy_path.name)), a.repo), check_pin=checked_policy)
             if rework is None: break
             (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S)
@@ -348,7 +348,7 @@ def _run_task(a, raw_argv, batch):
     with plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=not remote_writer) as scoped:
         scoped_path, pr_number = Path(scoped, policy_path.name), None
         if remote_writer:
-            pr_url = remote_open_pr(sd, run_dir, impl_id, reviews, given_body, a.repo, a.base_branch, branch, wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, push_url, push_cred, git_cmd, repo_path); print(pr_url)
+            pr_url = remote_open_pr(sd, run_dir, impl_id, reviews, given_body, a.repo, a.base_branch, (branch := early.deliver(branch, tip)), wbase, tip, a.title, env, cfg_dir, st_cmd, node_ref, push_url, push_cred, git_cmd, repo_path); print(pr_url); early.finish(branch, pr_url, run_dir / f"{impl_id}-pr-body.md")
         else:
             for nid in (*(review for review, _ in reviews), impl_id):
                 node_ref[0] = nid

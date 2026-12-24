@@ -1,0 +1,482 @@
+"""Tests for the early pull request of a writer that is not local."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+from tests import test_red_verify_rework as red
+from tests import test_workro_run as driver_tests
+from tests._helpers_cli_run import policy_docs, write_exec
+from workro import accept, dispatch, early_ci, ledger
+from workro.policy import policy_digest
+
+REPO_KEY = driver_tests.REPO_KEY
+VERIFY = "python3 -I -B -c 'print(1)'"
+EARLY = "workro/r-impl-pr"
+
+# One JSON file holds the branches the engine wrote, the pull requests, the calls and the faults to inject.
+# Engine branches are mirrored to the bare remote, because the driver also reads them with git.
+FAKE_GH = '''#!{python}
+import fcntl, json, subprocess, sys
+from pathlib import Path
+
+state_path, bare, orca_log = Path({state!r}), {bare!r}, Path({orca_log!r})
+args = sys.argv[1:]
+lock = open(str(state_path) + ".lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+state = json.loads(state_path.read_text(encoding="utf-8"))
+starts = [json.loads(line) for line in orca_log.read_text(encoding="utf-8").splitlines()] if orca_log.exists() else []
+reviews = sum(row[:2] == ["orchestration", "worker-start"] and "--help" not in row for row in starts)
+
+def done(answer="", error="", rc=0):
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    if answer != "":
+        print(answer if isinstance(answer, str) else json.dumps(answer))
+    if error:
+        print("gh: " + error, file=sys.stderr)
+    raise SystemExit(rc)
+
+def git(*argv):
+    return subprocess.run(["git", "--git-dir", bare, *argv], text=True, capture_output=True)
+
+def head(branch):
+    return state["branches"].get(branch) or git("rev-parse", "--verify", "-q", "refs/heads/" + branch).stdout.strip()
+
+def row(pull):
+    repo = {{"full_name": pull["repo"]}}
+    return dict(number=pull["number"], state=pull["state"], html_url=pull["url"], title=pull["title"], body=pull["body"],
+                draft=pull["draft"], head=dict(ref=pull["head"], sha=head(pull["head"]), repo=repo),
+                base=dict(ref=pull["base"], repo=repo))
+
+def opened(repo, branch):
+    return [p for p in state["pulls"] if p["repo"] == repo and p["head"] == branch and p["state"] == "open"]
+
+def create(repo, branch, base, title, body, draft=False):
+    if opened(repo, branch) or not head(branch):
+        done(error="a pull request already exists or the head is missing (HTTP 422)", rc=1)
+    number = len(state["pulls"]) + 1
+    state["pulls"].append(dict(number=number, repo=repo, head=branch, base=base, title=title, body=body, draft=draft,
+                               state="open", url=f"https://github.com/{{repo}}/pull/{{number}}", reviews=reviews))
+    return state["pulls"][-1]
+
+def option(name, default=""):
+    return args[args.index(name) + 1] if name in args else default
+
+call = dict(argv=args, reviews=reviews)
+state["calls"].append(call)
+if args[:2] == ["run", "list"]:
+    done("[]")
+if args[:2] == ["pr", "create"]:
+    body = Path(option("--body-file")).read_text(encoding="utf-8") if "--body-file" in args else option("--body")
+    done(create(option("--repo"), option("--head"), option("--base"), option("--title"), body)["url"])
+if args[:2] == ["pr", "view"]:
+    pulls = opened(option("--repo"), args[2])
+    if not pulls:
+        done(error="no pull requests found", rc=1)
+    pull, (owner, name) = pulls[0], option("--repo").split("/")
+    done(dict(number=pull["number"], url=pull["url"], state="OPEN", headRefName=pull["head"], headRefOid=head(pull["head"]),
+              baseRefName=pull["base"], isCrossRepository=False, headRepository=dict(name=name), headRepositoryOwner=dict(login=owner)))
+if args[:1] != ["api"]:
+    done(error="unknown command", rc=2)
+
+fields = {{}}
+for flag, value in zip(args, args[1:]):
+    if flag in ("-f", "--raw-field", "-F"):
+        key, _, value = value.partition("=")
+        if flag == "-F":
+            value = Path(value[1:]).read_text(encoding="utf-8") if value[:1] == "@" else json.loads(value)
+        fields[key] = value
+_, owner, name, endpoint = args[1].split("/", 3)
+repo, method = owner + "/" + name, option("--method", "GET")
+call.update(endpoint=endpoint, method=method, fields=fields)
+faults = state["faults"]
+if endpoint.startswith("git/ref/heads/"):
+    if "read" in faults or ("read_after_review" in faults and reviews):
+        done(error="server error (HTTP 502)", rc=1)
+    sha = head(endpoint[len("git/ref/heads/"):])
+    done(dict(object=dict(sha=sha)) if sha else "", *([] if sha else ["Not Found (HTTP 404)", 1]))
+if endpoint == "git/refs" or endpoint.startswith("git/refs/heads/"):
+    branch = fields["ref"][len("refs/heads/"):] if endpoint == "git/refs" else endpoint[len("git/refs/heads/"):]
+    fast_forward = endpoint == "git/refs" or git("merge-base", "--is-ancestor", head(branch), fields["sha"]).returncode == 0
+    if (endpoint != "git/refs" and "move" in faults) or not fast_forward:
+        done(error="Update is not a fast forward (HTTP 422)", rc=1)
+    state["branches"][branch] = fields["sha"]
+    git("update-ref", "refs/heads/" + branch, fields["sha"]).check_returncode()
+    if "lost_answer" in faults:
+        done(error="connection reset", rc=1)
+    done(dict(object=dict(sha=fields["sha"])))
+if endpoint == "pulls" and method == "GET":
+    rows = [row(p) for p in opened(repo, fields["head"].split(":", 1)[1]) if fields.get("base", p["base"]) == p["base"]]
+    done([rows] if "--slurp" in args else rows)
+if endpoint == "pulls":
+    done(row(create(repo, fields["head"], fields["base"], fields["title"], fields["body"], fields.get("draft", False))))
+pull = next(p for p in state["pulls"] if p["number"] == int(endpoint.split("/")[1]))
+pull.update((key, value) for key, value in fields.items() if key in ("body", "state"))
+done(row(pull))
+'''
+
+
+class _FakeGitHubBase(driver_tests._WorkroRunRealEndToEndBase):
+    observe = "once"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub = self.tmp / "github.json"
+        self.hub.write_text(json.dumps({"branches": {}, "pulls": [], "calls": [], "faults": []}), encoding="utf-8")
+
+    def _install_operator(self, **kwargs) -> None:
+        super()._install_operator(**kwargs)
+        write_exec(self.stub_bin / "gh", FAKE_GH.format(
+            python=sys.executable, state=str(self.hub), bare=str(self.tmp / "remote.git"), orca_log=str(self.orca_log)))
+
+    def _github(self) -> dict:
+        return json.loads(self.hub.read_text(encoding="utf-8"))
+
+    def _set_faults(self, *names: str) -> None:
+        self.hub.write_text(json.dumps(dict(self._github(), faults=names)), encoding="utf-8")
+
+    def _writes(self, prefix: str, method: str) -> list[dict]:
+        return [call["fields"] for call in self._github()["calls"]
+                if call.get("endpoint", "").startswith(prefix) and call["method"] == method]
+
+
+class EarlyPullRequestDriverTests(_FakeGitHubBase, unittest.TestCase):
+    _borrowed = red.RedVerifyReworkEndToEndTests
+    _push_note_commit = _borrowed._push_note_commit
+    _write_dispatch_wrapper = _borrowed._write_dispatch_wrapper
+    _stop_dispatch_of_attempt_2 = _borrowed._stop_dispatch_of_attempt_2
+    _setup_attempts = _borrowed._setup_attempts
+    _run_with_verify = _borrowed._run_with_verify
+    _writer_dispatches = _borrowed._writer_dispatches
+    del _borrowed
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The real driver, with a counter in place of the pauses.
+        self.pauses = self.tmp / "pauses.log"
+        real = self.driver
+        self.driver = self.tmp / "counted-driver"
+        write_exec(self.driver, (
+            f"#!{sys.executable}\n"
+            "import runpy, sys\n"
+            "from workro import early_ci\n"
+            "def pause(seconds):\n"
+            f"    with open({str(self.pauses)!r}, 'a') as log: log.write(f'{{seconds}}\\n')\n"
+            "early_ci.pause = pause\n"
+            f"sys.argv[0] = {str(real)!r}\n"
+            f"runpy.run_path({str(real)!r}, run_name='__main__')\n"
+        ))
+
+    def _e2e_env(self, extra_env=None) -> dict[str, str]:
+        env = super()._e2e_env(extra_env)
+        env.pop("WORKRO_CI_OBSERVE", None)
+        if self.observe is not None:
+            env["WORKRO_CI_OBSERVE"] = self.observe
+        return env
+
+    def _paused(self) -> list[float]:
+        return [float(line) for line in self.pauses.read_text().splitlines()] if self.pauses.exists() else []
+
+    def _pr_rows(self) -> list[dict]:
+        return [row for row in ledger.Ledger(str(self.state_dir)).read_events() if row.get("type") == "pr_opened"]
+
+    def _assert_delivered(self, pull: dict, tip: str, branch: str = EARLY, *, run_id: str = "r") -> None:
+        self.assertEqual((pull["state"], pull["head"], pull["draft"]), ("open", branch, False))
+        body_file = self.state_dir / "runs" / run_id / f"{run_id}-impl-pr-body.md"
+        self.assertEqual(pull["body"], body_file.read_text(encoding="utf-8"))
+        self.assertIn(tip, pull["body"])
+        self.assertNotEqual(pull["body"], early_ci.BODY)
+        self.assertEqual([(row["pr_number"], row["sha"]) for row in self._pr_rows()], [(pull["number"], tip)])
+
+    def test_green_run_ends_with_the_pull_request_opened_before_the_first_review(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        github = self._github()
+        self.assertEqual(len(github["pulls"]), 1)
+        self.assertEqual(github["pulls"][0]["reviews"], 0)
+        self.assertEqual(github["pulls"][0]["title"], "feat: verify rework r")
+        self.assertEqual([fields["body"] for fields in self._writes("pulls", "POST")], [early_ci.BODY])
+        self._assert_delivered(github["pulls"][0], tips[1])
+        self.assertEqual(github["branches"], {EARLY: tips[1]})
+        self.assertEqual(self._writes("git/refs/", "PATCH"), [])
+        self.assertEqual(self._paused(), [])
+        self.assertNotIn("early pull request:", proc.stderr)
+
+        # The second drive of a delivered task ends with already_accepted and only reads its ledger.
+        calls = len(github["calls"])
+        again = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(again.returncode, 1, again.stderr)
+        self.assertIn("already_accepted", again.stderr)
+        self.assertEqual(len(self._github()["calls"]), calls)
+        self.assertEqual(self._github()["pulls"], github["pulls"])
+
+    def test_refused_review_moves_the_branch_once_and_keeps_the_pull_request(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n"], ["reject:", "approve"])
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._writes("git/refs/", "PATCH"), [{"sha": tips[2], "force": False}])
+        pulls = self._github()["pulls"]
+        self.assertEqual(len(pulls), 1)
+        self._assert_delivered(pulls[0], tips[2])
+
+    def test_three_refused_reviews_close_the_pull_request(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n", "three\n"], ["reject:"] * 3)
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("needs_human:", proc.stderr)
+        self.assertEqual([(pull["head"], pull["state"]) for pull in self._github()["pulls"]], [(EARLY, "closed")])
+        self.assertEqual(self._pr_rows(), [])
+
+    def test_resume_takes_the_open_pull_request_over_and_a_further_start_leaves_it_open(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n"], ["reject:", "approve"])
+        flag = self._stop_dispatch_of_attempt_2("stop()")
+        stopped = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertTrue(flag.exists())
+        self.assertEqual([pull["state"] for pull in self._github()["pulls"]], ["open"])
+
+        resumed = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(self._writer_dispatches()), 2)
+        delivered = self._github()["pulls"]
+        self.assertEqual(len(delivered), 1)
+        self._assert_delivered(delivered[0], tips[2])
+
+        again = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertIn("already_accepted", again.stderr)
+        self.assertEqual(self._github()["pulls"], delivered)
+
+    def test_unmovable_branch_closes_the_pull_request_and_delivers_from_the_writer_branch(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n"], ["reject:", "approve"])
+        self._set_faults("move")
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        early, delivered = self._github()["pulls"]
+        self.assertEqual((early["head"], early["state"]), (EARLY, "closed"))
+        self._assert_delivered(delivered, tips[2], "workro/r-impl-attempt-2")
+        # One try before the second review and three on delivery, each with one line per step.
+        self.assertEqual(len(self._writes("git/refs/", "PATCH")), 4)
+        self.assertEqual(proc.stderr.count("early pull request: move branch failed:"), 2)
+        self.assertEqual(sum(self._paused()), 4)
+        self.assertEqual(len(self._paused()), 2)
+
+    def test_unread_branch_at_the_accepted_commit_keeps_and_delivers_the_pull_request(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        self._set_faults("read_after_review")
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pulls = self._github()["pulls"]
+        self.assertEqual(len(pulls), 1)
+        self._assert_delivered(pulls[0], tips[1])
+        self.assertFalse(any("state" in fields for fields in self._writes("pulls/", "PATCH")))
+        self.assertEqual(proc.stderr.count("early pull request: read branch failed:"), 1)
+        self.assertEqual(sum(self._paused()), 4)
+
+    def test_batch_resume_delivers_the_same_accept_after_all_ref_reads_failed(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"], run_id="r-1")
+        spec = self.tmp / "spec.json"
+        spec.write_text(json.dumps({"task_file": self.task_file.name, "allowed_files": ["note.txt"],
+                                    "verify": [VERIFY], "title": "Update note"}), encoding="utf-8")
+        env = self._e2e_env({"FAKE_WAIT_COMMIT": tips[1], "FAKE_BRANCH": "workro/r-1-impl"})
+
+        def drive():
+            return subprocess.run([str(self.driver), "--task-spec", str(spec), "--repo", REPO_KEY,
+                                   "--data-level", "normal", "--state-dir", str(self.state_dir), "--run-id", "r",
+                                   "--poll-interval", "0.01", "--timeout", "60"],
+                                  env=env, text=True, capture_output=True, timeout=180)
+
+        self._set_faults("read")
+        stopped = drive()
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        self.assertIn("remote_branch_missing", stopped.stderr)
+        self.assertEqual(self._github()["pulls"], [])
+        self.assertEqual(sum(self._paused()), 4)
+        self.assertEqual(self._pr_rows(), [])
+
+        self._set_faults()
+        resumed = drive()
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        github = self._github()
+        self.assertEqual(len(github["pulls"]), 1)
+        self._assert_delivered(github["pulls"][0], tips[1], "workro/r-1-impl-pr", run_id="r-1")
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertEqual([row["type"] for row in events if row.get("node") == "r-1-impl"
+                          and row["type"] in ("accept", "pr_open_failed", "pr_opened")],
+                         ["accept", "pr_open_failed", "pr_opened"])
+        self.assertEqual(len(self._writer_dispatches()), 1)
+        self.assertIn("already_accepted", drive().stderr)
+        self.assertEqual(self._github(), github)
+
+    def test_human_stop_closes_the_pull_request_after_a_head_mismatch_voids_accept(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n", "three\n"], ["reject:", "reject:", "approve"])
+        self._set_faults("read_after_review")
+        stopped = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        self.assertIn("remote_branch_sha_mismatch", stopped.stderr)
+        self.assertEqual(self._github()["branches"], {EARLY: tips[1]})
+        self.assertEqual([p["state"] for p in self._github()["pulls"]], ["open"])
+
+        self._set_faults()
+        resumed = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(resumed.returncode, 20, resumed.stderr)
+        self.assertIn("needs_human:", resumed.stderr)
+        self.assertEqual([(p["head"], p["state"]) for p in self._github()["pulls"]], [(EARLY, "closed")])
+        self.assertEqual(self._pr_rows(), [])
+
+    def _assert_no_early_pull_request(self, *extra_args: str) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        if self.flagged:
+            _, doc = policy_docs(REPO_KEY)
+            doc["repos"][REPO_KEY]["no_self_merge"] = True
+            doc["sha256"] = policy_digest(doc)
+            (self.cfg_dir / "repo-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+        proc = self._run_with_verify("r", tips[1], VERIFY, extra_args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        github = self._github()
+        self.assertEqual([call["argv"][:2] for call in github["calls"]], [["pr", "create"], ["pr", "view"]])
+        self._assert_delivered(github["pulls"][0], tips[1], "workro/r-impl")
+
+    flagged = False
+
+    def test_no_early_pull_request_without_the_observe_value(self) -> None:
+        self.observe = None
+        self._assert_no_early_pull_request()
+
+    def test_no_early_pull_request_with_another_observe_value(self) -> None:
+        self.observe = "ONCE"
+        self._assert_no_early_pull_request()
+
+    def test_no_early_pull_request_when_the_product_bot_merges(self) -> None:
+        self.flagged = True
+        self._assert_no_early_pull_request()
+
+    def test_no_early_pull_request_when_a_pattern_covers_the_workflows(self) -> None:
+        self._assert_no_early_pull_request("--allowed-file", ".github/workflows/deploy-*.yml")
+
+    def test_no_early_pull_request_for_a_negated_workflow_character_class(self) -> None:
+        self._assert_no_early_pull_request("--allowed-file", ".github/workflows/[!a-z]*.yml")
+
+    def test_no_early_pull_request_for_a_local_writer(self) -> None:
+        proc = self._run_batch(mixed=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        placement = {row["node"]: row["placement"] for row in events if row.get("type") == "route" and row["node"].endswith("-impl")}
+        self.assertEqual(sorted(placement.values()), ["agy_cloud", "local"])
+        local = next(node for node, where in placement.items() if where == "local")
+        remote = next(node for node, where in placement.items() if where != "local")
+        github = self._github()
+        self.assertEqual(list(github["branches"]), [dispatch.default_branch_for_node(remote) + "-pr"])
+        self.assertEqual(len(github["pulls"]), 2)
+        early_calls = [call for call in github["calls"] if local + "-pr" in json.dumps(call)]
+        self.assertEqual(early_calls, [])
+
+
+class EarlyPullRequestStepTests(_FakeGitHubBase, unittest.TestCase):
+    """The steps against the same fake, without a driver."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tip, _ = self._setup_real_stack(branch="workro/r-impl")
+        self.child = self._push_child(self.tip, "workro/r-impl-attempt-2")
+        self.pauses: list[float] = []
+        for patch in (mock.patch.dict(os.environ, PATH=f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}"),
+                      mock.patch.object(early_ci, "pause", self.pauses.append)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _early(self, *, repo=REPO_KEY, policy=None, allowed=("note.txt",)) -> early_ci.EarlyPullRequest:
+        return early_ci.EarlyPullRequest(
+            {"WORKRO_CI_OBSERVE": "once"}, policy or {"repos": {repo: {}}}, repo=repo, base_branch="main", title="task",
+            allowed_files=list(allowed), state_dir=str(self.state_dir), writer="r-impl")
+
+    def _states(self) -> list[tuple[str, str]]:
+        return [(pull["repo"], pull["state"]) for pull in self._github()["pulls"]]
+
+    def _record(self, **row) -> None:
+        ledger.Ledger(str(self.state_dir)).append({"node": "r-impl", **row})
+
+    def test_policy_entry_decides_and_not_the_document(self) -> None:
+        policy = {"repos": {"org-x/product": {"no_self_merge": True}, REPO_KEY: {"local_only": False}}}
+        for repo in policy["repos"]:
+            self._early(repo=repo, policy=policy).before_review(True, self.tip)
+        self.assertEqual(self._states(), [(REPO_KEY, "open")])
+        for entry in ({REPO_KEY: {"no_self_merge": False}}, {}):
+            self.assertFalse(self._early(policy={"repos": entry}).enabled)
+
+    def test_patterns_that_cover_a_workflow_file(self) -> None:
+        for pattern in (".github/workflows/ci.yml", ".github/workflows", ".github/**", "**", "**/*.yml",
+                        ".github/*/[!a-w]?.yaml", ".github/workflows/nested/*.txt"):
+            self.assertTrue(early_ci.covers_workflows(["note.txt", pattern]), pattern)
+        self.assertFalse(early_ci.covers_workflows(["src/**", "docs/*.yml", ".github/scripts/**", ".github/labels.yml"]))
+
+    def test_workflow_scope_includes_nested_paths_and_case_insensitive_classes(self) -> None:
+        for pattern, filename in ((".github/workflows/[!a-z]*.yml", "1-ci.yml"),
+                                  (".github/workflows/release/**", "release/ci.yml"),
+                                  (".github/workflows/release/", "release/ci.yml"),
+                                  (".GITHUB/*/release/[^a-z0-9]*/**", "release/_build/ci.yml"),
+                                  ("**/workflows/**/build/[0-9].yaml", "release/build/1.yaml")):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(accept.path_within_owned_files(".github/workflows/" + filename, [pattern]))
+                self.assertTrue(early_ci.covers_workflows(["note.txt", pattern]))
+        self.assertFalse(early_ci.covers_workflows([".github/*", ".github/workflows-other/**", "*/scripts/**"]))
+
+    def test_local_revision_closes_an_earlier_early_pull_request(self) -> None:
+        early = self._early()
+        early.before_review(False, self.tip)
+        self.assertEqual(self._github()["calls"], [])
+        self._record(type="route", placement="agy_cloud")
+        early.before_review(True, self.tip)
+        self.assertEqual(self._states(), [(REPO_KEY, "open")])
+        early.before_review(False, self.child)
+        self.assertEqual(self._states(), [(REPO_KEY, "closed")])
+        self.assertEqual(self._github()["branches"], {EARLY: self.tip})
+
+    def test_delivered_writer_is_never_touched(self) -> None:
+        for kind in ("accept", "pr_opened"):
+            with self.subTest(kind):
+                rows = [{"node": "r-impl", "type": "route", "placement": "agy_cloud"}, {"node": "r-impl", "type": kind}]
+                with mock.patch.object(ledger.Ledger, "read_events", return_value=rows):
+                    early = self._early()
+                    early.before_review(True, self.tip)
+                    early.before_review(False, self.tip)
+                    early.stop()
+        self.assertEqual(self._github()["calls"], [])
+
+    def test_revision_that_is_no_descendant_is_never_forced(self) -> None:
+        early = self._early()
+        early.before_review(True, self.child)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(early.deliver("workro/r-impl", self.tip), "workro/r-impl")
+        self.assertEqual(self._states(), [(REPO_KEY, "closed")])
+        self.assertEqual(self._github()["branches"], {EARLY: self.child})
+        self.assertEqual({fields["force"] for fields in self._writes("git/refs/", "PATCH")}, {False})
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertEqual(sum(self.pauses), 4)
+
+    def test_move_that_landed_without_an_answer_counts_as_moved(self) -> None:
+        early = self._early()
+        early.before_review(True, self.tip)
+        self._set_faults("lost_answer")
+        self.assertEqual(early.deliver("workro/r-impl-attempt-2", self.child), EARLY)
+        self.assertEqual(self._states(), [(REPO_KEY, "open")])
+        self.assertEqual(len(self._writes("git/refs/", "PATCH")), 1)
+        self.assertEqual(self.pauses, [])
+
+    def test_missing_gh_prints_one_line_and_never_raises(self) -> None:
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, PATH=str(self.scratch_tmp)), redirect_stderr(err):
+            self._early().before_review(True, self.tip)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertIn("read branch failed:", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
