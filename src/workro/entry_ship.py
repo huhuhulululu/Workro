@@ -344,11 +344,22 @@ def run(
             # Refreshing the wave and its evidence can exhaust the remaining wait.
             if waited and now() >= deadline:
                 return finish_wait()
-            rc, output = deps.ship(argv)
-            lines = output.rstrip().splitlines()
+            waited_for_lock = False
+            while True:
+                rc, output = deps.ship(argv)
+                lines = output.rstrip().splitlines()
+                calls = calls + 1 if lines[-1:] == last_refusal else 1
+                last_refusal = lines[-1:]
+                if not rc or last_refusal != [SHIP_BUSY]:
+                    break
+                # Another run holds the lock. Ask ship again without a read: it checks everything under the lock.
+                waited_for_lock = True
+                wait_status, wait_reason = "refused", f"ship_refused: {SHIP_BUSY}"
+                if deadline is None:
+                    deadline = started + max(0.0, float(limit))
+                if not wait():
+                    return finish("refused", wait_reason)
             mode = _repeat_mode(output) if rc else None
-            calls = calls + 1 if lines[-1:] == last_refusal else 1
-            last_refusal = lines[-1:]
             try:
                 info = read_after_ship(child, not rc)
             except entry.PhaseRefused as exc:
@@ -359,11 +370,12 @@ def run(
                 if lines[-1] == _SHIP_TAG + "merge_failed" and not _ship_record_exists(repo, child):
                     return finish("refused", exc.reason, exc.next_command)
                 info = None  # The next try reads the pull request again.
+            # After a lock wait, ship can fail reading main before it sees that the PR changed.
             outcome = _pr_outcome(info, head) if info is not None else None
             if outcome != "merged":
+                if outcome and rc and (mode or waited_for_lock):
+                    return finish("refused", outcome)
                 if mode:
-                    if outcome:
-                        return finish("refused", outcome)
                     wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
                     if deadline is None:
                         deadline = started + max(0.0, float(limit))
@@ -373,7 +385,8 @@ def run(
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
                 return finish("refused", "missing_merge")
-            unconfirmed = bool(rc)
+            # Ship records its intent before merging. A merge seen after a lock wait without a record was external.
+            unconfirmed = bool(rc) and (not waited_for_lock or _ship_record_exists(repo, child))
         commit = _normalize_git_sha(info.get("merge_commit_sha"))
         if not commit:
             return finish("refused", "missing_merge")

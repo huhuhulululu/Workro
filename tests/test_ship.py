@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import hashlib
 import io
 import json
@@ -15,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_accept_exec import _seed_review_split
-from workro import accept_core, accept_remote, accept_store
+from workro import accept_core, accept_remote, accept_store, ship
 from workro.ledger import Ledger
 
 
@@ -321,15 +322,20 @@ class ShipTest(unittest.TestCase):
         path.write_text(json.dumps({**raw, **changes}), encoding="utf-8")
 
     def refuse(self, reason, *, preflight=False, **options):
+        if preflight:
+            before = self.state.exists(), set(self.state.rglob("*"))
+            check = self.invoke(check_only=True, **options)
+            self.assertEqual((self.state.exists(), set(self.state.rglob("*"))), before)
         result = self.invoke(**options)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(reason, result.stderr)
         self.assertNotIn("success", self.calls)
         if preflight:
-            check = self.invoke(check_only=True, **options)
             self.assertEqual((check.returncode, check.stderr), (result.returncode, result.stderr))
             self.assertEqual(self.calls, [])
-            self.assertFalse(self.state.exists())
+            # A refused real run leaves its lock files and no record.
+            self.assertEqual({path.name for path in self.state.rglob("*") if path.is_file()},
+                             {"repo.lock", f"main-{self.main}.lock"})
         else:
             self.assertEqual(self.statuses[-1]["state"], "failure")
             self.assertIn(reason, self.statuses[-1]["description"])
@@ -731,15 +737,62 @@ class ShipTest(unittest.TestCase):
 
     def test_s7_concurrent_invocation(self):
         def contender():
+            before = len(self.gh_requests)
             result = self.invoke()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("ship_busy", result.stderr)
+            self.assertEqual(self.gh_requests[before:], [])
 
         self.on_comment = contender
         self.success()
         self.assertEqual(len(self.dispatches), 1)
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.calls.count("failure"), 0)
+
+    def test_s7_taken_lock_costs_no_hosted_call_and_no_descriptor(self):
+        directory = self.state / accept_core._canonical_sha256(REPO.lower())
+        directory.mkdir(parents=True)
+        # Only the name of the main lock needs a call: the read of main.
+        for name, reads in (("repo.lock", 0), (f"main-{MAIN}.lock", 1)):
+            with self.subTest(name=name), (directory / name).open("w") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                files = set(directory.iterdir())
+                descriptors = len(os.listdir("/dev/fd"))
+                for check_only in (True, False):
+                    self.gh_requests.clear()
+                    with patch.object(self, "git", side_effect=AssertionError("git was called")):
+                        result = self.invoke(check_only=check_only)
+                    self.assertEqual((result.returncode, result.stderr), (1, "workro-ship: ship_busy\n"))
+                    self.assertEqual(len(self.gh_requests), reads)
+                    self.assertEqual(len(os.listdir("/dev/fd")), descriptors)
+                    if check_only:
+                        self.assertEqual(set(directory.iterdir()), files)
+        self.assertEqual(self.calls, [])
+        self.success()
+
+    def test_s7_locks_are_free_before_the_report_is_printed(self):
+        directory = self.state / accept_core._canonical_sha256(REPO.lower())
+
+        def blocked(*args, **kwargs):
+            if "file" in kwargs:
+                return print(*args, **kwargs)
+            with ship.ship_lock(directory, MAIN, readonly=False):
+                raise BlockingIOError
+
+        with patch.object(ship, "print", side_effect=blocked, create=True):
+            result = self.invoke()
+        self.assertEqual((result.returncode, result.stderr.splitlines()[-1]), (1, "workro-ship: ship_unverified"))
+        self.assertEqual((len(self.merges), self.calls.count("failure")), (1, 0))
+
+    def test_s7_invalid_state_is_refused_before_a_taken_lock(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        self.state.mkdir()
+        (self.state / accept_core._canonical_sha256(REPO.lower())).symlink_to(target)
+        with (target / "repo.lock").open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.assertIn("invalid_ship_state", self.invoke().stderr)
+        self.assertEqual(self.gh_requests, [])
 
     def test_s8_check_only_would_merge(self):
         self.assertEqual(self.success(check_only=True), "would_merge\n")
