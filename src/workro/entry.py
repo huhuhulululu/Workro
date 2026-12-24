@@ -382,6 +382,9 @@ def _run(run_dir, journal, deps):
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
         phase_deps = _HeldNotify(deps) if name == "ship" else deps
         try:
+            before_phase = getattr(deps, "before_phase", None)
+            if callable(before_phase):
+                before_phase()
             if name == "drive":
                 _check_drive_policy(journal, deps)
             result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)

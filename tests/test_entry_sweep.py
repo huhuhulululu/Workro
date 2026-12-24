@@ -14,8 +14,9 @@ import time
 import unittest
 from unittest import mock
 
-from tests import test_s1b_go as go
-from workro import cli, entry, entry_sweep, host_reservations, notify, ship
+from tests import test_claude_cloud, test_remote_dispatch, test_s1b_go as go
+from workro import cli, entry, entry_sweep, host_reservations, notify, orca_remote, remote_dispatch, ship
+from workro.ledger import Ledger
 
 REPO = go.REPO
 
@@ -355,6 +356,85 @@ class SweepTests(unittest.TestCase):
         work.assert_not_called()
         self.assertFalse(self.record.exists())
 
+    def request_stop(self):
+        rc, _, _ = self.command('--state-dir', str(self.state), 'go', '--stop', self.directory.name)
+        self.assertEqual(rc, 0)
+
+    def assert_stopped(self, phase):
+        rc, result, err = self.resume()
+        self.assertEqual(rc, 1, err)
+        for doc in (result, json.loads(self.journal.read_text())):
+            self.assertEqual((doc['phase'], doc['status'], doc['reason']), (phase, 'refused', 'stop_requested'))
+        self.assertTrue((self.directory / 'stop').exists())
+
+    def test_stop_during_file_wait(self):
+        self.save(started_at=1, base_sha='a' * 40)
+        blockers = {'earlier': ((), 'waiting for files')}
+
+        def pause(seconds):
+            if seconds == cli._GoDeps.wait_poll_interval:
+                self.request_stop()
+
+        with mock.patch.object(cli.entry_wait, '_find_blockers', side_effect=[blockers, blockers, {}]), \
+                mock.patch.object(cli.time, 'sleep', side_effect=pause), mock.patch.object(entry, '_drive') as drive:
+            self.assert_stopped('drive')
+        drive.assert_not_called()
+        (self.directory / 'stop').unlink()
+        age(self.journal)
+        self.assertIsNone(self.sweep())
+
+    def test_stop_during_signature_wait(self):
+        head = 'a' * 40
+        self.save(phase='ship', children=[dict(pr=7, head=head, risk='normal')])
+        pending = dict(state='awaiting_signature')
+        with mock.patch.object(cli._GoDeps, 'pull', return_value=dict(state='open', head=dict(sha=head))), \
+                mock.patch.object(cli.signature_request, 'request_signature', side_effect=[pending, pending]), \
+                mock.patch.object(cli.entry_ship, '_sleep', side_effect=lambda _: self.request_stop()) as pause, \
+                mock.patch.object(cli._GoDeps, 'ship') as merge, mock.patch.object(cli._GoDeps, 'deploy') as deploy:
+            self.assert_stopped('ship')
+        pause.assert_called_once()
+        merge.assert_not_called()
+        deploy.assert_not_called()
+
+    def test_stop_before_first_phase(self):
+        self.save(phase='handoff')
+        write = entry._write_json
+
+        def stop_after_record(path, doc):
+            write(path, doc)
+            if path == self.record:
+                self.request_stop()
+
+        with mock.patch.object(entry, '_write_json', side_effect=stop_after_record), \
+                mock.patch.object(cli._GoDeps, '_handoff') as handoff:
+            self.assert_stopped('handoff')
+        handoff.assert_not_called()
+
+    def test_stop_before_next_phase_then_resume_by_hand(self):
+        self.save(started_at=1, base_sha='a' * 40)
+
+        def finish_drive(*args, **kwargs):
+            self.request_stop()
+            return dict(phase='drive', status='done', reason='', next_command='', updates={})
+
+        with mock.patch.object(entry, '_drive', side_effect=finish_drive), mock.patch.object(cli._GoDeps, '_ship') as ship_phase:
+            self.assert_stopped('ship')
+        ship_phase.assert_not_called()
+        rc, result, err = self.command('--state-dir', str(self.state), 'go', '--resume', self.directory.name)
+        self.assertEqual((rc, result['phase'], result['status']), (0, 'ship', 'done'), err)
+        self.assertIn('stop file', err)
+        self.assertTrue((self.directory / 'stop').exists())
+
+    def test_manual_outcome_notifies_once_including_later_sweeps(self):
+        self.save(phase='ship', children=[dict(pr=7, head='a' * 40, risk='normal')])
+        with mock.patch.object(cli._GoDeps, 'pull', return_value=dict(state='open', head=dict(sha='b' * 40))):
+            self.assertEqual(self.resume()[1]['reason'], 'head_moved')
+        self.send.assert_called_once()
+        self.assertIn('head_moved', (self.directory / 'report.md').read_text())
+        age(self.journal)
+        self.assertEqual(self.sweep(), 'head_moved')
+        self.send.assert_called_once()
+
     def test_stop_live_and_dead_then_manual_resume(self):
         self.ledger.write_text(json.dumps(dict(type='submit', node='pending-impl', status='submitted')) + '\n')
         age(self.ledger)
@@ -441,6 +521,83 @@ class SweepTests(unittest.TestCase):
             with mock.patch.object(entry, '_run', return_value=entry._refused('ship', busy)):
                 self.assertEqual(self.resume()[1]['reason'], busy)
                 self.assertFalse(self.record.exists())
+
+    @contextlib.contextmanager
+    def dispatch_fixture(self, case):
+        # Let the dispatch fixtures use local Git and their synthetic CLIs.
+        with mock.patch.object(subprocess, 'Popen', self.popen):
+            case.REPO = REPO
+            case.setUp()
+            try:
+                case.state = str(self.engine)
+                yield case
+            finally:
+                case.tearDown()
+
+    def assert_unknown_launch(self):
+        age(self.ledger)
+        before = self.journal.read_bytes()
+        for _ in range(2):
+            self.assertEqual(self.sweep(), 'unknown_submitted')
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertFalse(self.record.exists())
+        self.launch.assert_not_called()
+        self.send.assert_called_once()
+
+    def test_ambiguous_cloud_dispatch_until_matching_receipt(self):
+        with self.dispatch_fixture(test_claude_cloud.ClaudeCloudAdapterTests()) as case:
+            go.write_exec(case.root / 'claude', '#!/bin/sh\necho "Submitted cloud task" >&2\n')
+            config = case.config_dir / 'local-exec.json'
+            doc = json.loads(config.read_text())
+            doc['claude_cloud']['dispatch_script'] = str(go.ROOT_TREE / 'scripts/cloud/claude-cloud-dispatch.sh')
+            entry._write_json(config, doc)
+            case.intake_plan_claim()
+            self.assertEqual(case.route_node()[0], 0)
+            with mock.patch.dict(os.environ, PATH=str(case.root) + os.pathsep + os.environ['PATH']):
+                rc, rows, err = case.invoke('dispatch', 'impl-1', '--spec-file', str(case.spec_file))
+            self.assertEqual((rc, rows[0]['status'], rows[0]['slot_kept']), (1, 'unknown_submitted', True), err)
+        ledger = Ledger(str(self.engine))
+        events = ledger.read_events()
+        self.assertEqual([event['type'] for event in events[-3:]], ['claim', 'submit', 'dispatch_unknown'])
+        self.assertEqual(events[-1]['status'], 'submission_unknown')
+        self.assert_unknown_launch()
+        submit = events[-2]
+        ledger.append(dict(type='receipt', node=submit['node'], node_type='implement', attempt=submit['attempt'],
+                           fence=submit['fence'], sample_ref=submit['sample_ref'], state='completed', status='completed', exit_code=0))
+        age(self.ledger)
+        self.assertEqual(self.sweep(), 'resume')
+
+    def test_paired_host_lost_submit_reply(self):
+        ledger = Ledger(str(self.engine))
+        with self.dispatch_fixture(test_remote_dispatch.RemoteAOrcaDispatchTests()) as case:
+            result = remote_dispatch.execute_remote(
+                case._make_record(), placement=orca_remote.PLACEMENT, ledger=ledger, config_dir=case.config_dir,
+                runner=mock.Mock(side_effect=subprocess.TimeoutExpired('submit', 1)))
+            self.assertEqual(result.reason, 'orca_submit_unknown')
+        receipts = [event for event in ledger.read_events() if event['type'] == 'receipt']
+        self.assertEqual([event['state'] for event in receipts], ['before_submit_point', 'failed'])
+        self.assert_unknown_launch()
+        completed = dict(receipts[-1], state='completed', status='completed', reason='ok', exit_code=0)
+        ledger.append(dict(completed, fence=completed['fence'] + 1))
+        self.assert_unknown_launch()
+        ledger.append(completed)
+        age(self.ledger)
+        self.assertEqual(self.sweep(), 'resume')
+
+    def test_unsettled_review_launches(self):
+        ledger = Ledger(str(self.engine))
+        observations = (dict(type='unknown_submitted', status='needs_you'),
+                        dict(type='unknown_submitted', state='unknown_submitted', status='needs_you'),
+                        dict(type='receipt', status='unknown'))
+        for attempt, observation in enumerate(observations, 1):
+            with self.subTest(observation=observation):
+                review = dict(node='task-rev', node_type='review', attempt=attempt, fence=attempt, sample_ref=f'review-{attempt}')
+                ledger.append(dict(review, **observation))
+                self.assert_unknown_launch()
+                ledger.append(dict(review, type='receipt', state='completed', status='completed', exit_code=0))
+                age(self.ledger)
+                self.assertEqual(self.sweep(), 'resume')
+                self.launch.reset_mock()
 
     def test_manual_reasons_and_evidence(self):
         for reason in ('needs_human', 'head_moved', 'pr_not_open', 'deploy_by_hand', 'deploy_unconfirmed',

@@ -90,14 +90,23 @@ def _ledger(engine):
     claims = entry_wait._cloud_claims(engine)
     rows = host_reservations._read_ledger_events_readonly(str(engine))
     pending, submitted = set(), set()
+    activity = []
     for _, event in host_reservations.replay_activity(rows):
         if event["type"] in ("unknown_submitted", "dispatch_unknown") and (
                 not isinstance(event.get("node"), str) or type(event.get("attempt")) is not int
                 or event.get("attempt", 0) < 1):
             return len(rows), "unknown_submitted"
-        for key in ("state", "status", "reason"):
-            if event.get(key) in _HUMAN:
-                return len(rows), event[key]
+        # Paired hosts free the slot on a lost reply. Replay both failure
+        # receipts as unknown so only later evidence can settle that launch.
+        if event["type"] == "receipt" and (event.get("reason") or "").partition(":")[0] == "orca_submit_unknown":
+            event = dict(event, status="unknown")
+        activity.append(event)
+        for key in ("type", "state", "status", "reason"):
+            reason = event.get(key)
+            if reason in ("dispatch_unknown", "unknown_submitted") and host_reservations._activity_state(event) == "unknown":
+                continue  # The full replay below accounts for later receipts.
+            if reason in _HUMAN:
+                return len(rows), reason
         if host_reservations.is_needs_human_receipt(event):
             return len(rows), "needs_human"
         node = event.get("node")
@@ -108,8 +117,7 @@ def _ledger(engine):
     if (any((None, node, attempt) not in submitted for _, node, attempt in claims - submitted)
             or any(dispatch.unresolved_write_ahead(rows, node) for node in pending)):
         return len(rows), "prior_attempt_pending_claim"
-    _, _, _, unknown = entry_wait._writer_activity(engine)
-    if unknown:
+    if any(attempt["state"] == "unknown" for attempt in host_reservations._extract_unsettled_ledger_attempts(activity)):
         return len(rows), "unknown_submitted"
     return len(rows), None
 
@@ -209,7 +217,15 @@ def resume_locked(directory, journal, deps, repo):
     path = directory / "resumes.json"
     previous = entry_wait._read_regular_json(path) if path.exists() else {}
 
+    def check_stop():
+        if (directory / "stop").exists():
+            raise entry.PhaseRefused("stop_requested", deps.manual_command("resume", journal))
+
     def on_wait(reason=None, pr=None):
+        check_stop()
+        record_wait(reason, pr)
+
+    def record_wait(reason=None, pr=None):
         # File waits checkpoint the entry journal before sleeping. Signature
         # polling can spend hours in a running ship phase without a checkpoint.
         if reason is None and journal["status"] == "waiting":
@@ -227,21 +243,24 @@ def resume_locked(directory, journal, deps, repo):
             entry._send(deps, directory, fields, journal.get("origin"))
         deps.notified_wait = reason
 
-    deps.on_wait = on_wait
     if journal["status"] == "waiting":
-        record["count"] = 0
-        on_wait()
+        record_wait()
     else:
         entry._write_json(path, record)
     (directory / "stuck").unlink(missing_ok=True)
-    result = entry._run(directory, journal, deps)
+    deps.on_wait = on_wait
+    deps.before_phase = check_stop
+    try:
+        result = entry._run(directory, journal, deps)
+    finally:
+        deps.on_wait = deps.before_phase = None
     if result["reason"] in _BUSY:
         if previous:
             entry._write_json(path, previous)
         else:
             path.unlink()
     elif result["reason"] in _WAIT and result["reason"] != deps.notified_wait:
-        on_wait(result["reason"])
+        record_wait(result["reason"])
     if result["reason"] not in _BUSY | _WAIT and result["status"] != "done":
         try:
             current = entry_wait._read_regular_json(directory / "journal.json")
@@ -249,7 +268,8 @@ def resume_locked(directory, journal, deps, repo):
             if record["count"] == len(_DELAYS) and time.time() - record["last_resume"] >= _DELAYS[-1]:
                 _notice(directory, current, deps, "stuck")
             elif action not in (None, "resume"):
-                _notice(directory, current, deps, action)
+                # _run already sent the phase outcome to the starter.
+                (directory / "sweep-notified").touch(mode=0o600)
         except _READ_ERRORS:
             pass
     return result
