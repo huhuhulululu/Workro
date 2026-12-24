@@ -1,4 +1,4 @@
-"""Wait for full GitHub CI on a pull request head; rerun once on first red, then surface test names."""
+"""Wait for the full GitHub CI of a pull request head: rerun once on the first red, name the tests on the second."""
 from __future__ import annotations
 
 import re
@@ -10,226 +10,133 @@ from . import accept_policy, accept_remote, ship
 
 _POLL_S = 30
 _LIMIT_S = 45 * 60
-_CI_FAILED_COMMAND = "full CI on GitHub"
+_CI_COMMAND = "full CI on GitHub"
+# A failed read, a refusal and an answer of an unexpected shape all mean: ask again.
+_NO_ANSWER = (ship.Refused, LookupError, TypeError, AttributeError, ValueError)
 
-_LOG_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
-_FAILURES_HDR = re.compile(r"^=+ FAILURES =+$")
-_TEST_FAIL_LINE = re.compile(r"^(?:FAILED|ERROR)\b.*tests/\S+\.py")
+_LOG_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
+_FAILURES_LINE = re.compile(r"^=+ FAILURES =+$")
+_NAMED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+tests/\S+\.py")
 
 
 def settle(hosted, number, result):
-    """Wait for CI on the accepted tip; on a second red with named tests return verify_failed."""
-    tip = result.decision.get("tip_sha")
-    if not isinstance(tip, str):
-        return result
+    """Return the result to record: the given one, or verify_failed when a second red names a test."""
+    tip = result.decision["tip_sha"]
     task = SimpleNamespace(pr=number, head=tip)
     rerun_sent = False
     deadline = time.monotonic() + _LIMIT_S
-
     while time.monotonic() < deadline:
-        kind, value = _safe_checks(hosted, task)
-        if kind == "ok" and value is not None:
-            return result
-        if kind == "red":
-            try:
-                pr = hosted.pull_info(number)
-            except (ship.ReadFailed, ship.Refused, KeyError, TypeError, AttributeError):
-                pr = None
-            if isinstance(pr, dict):
-                node_id = pr.get("node_id")
-                if isinstance(node_id, str) and node_id.strip():
-                    action = _red_action(hosted, tip, node_id, result, rerun_sent=rerun_sent)
-                    if action == "rerun":
-                        rerun_sent = True
-                        deadline = time.monotonic() + _LIMIT_S
-                        print("workro: ci rerun requested", file=sys.stderr)
-                        continue
-                    if action is not None and action is not result:
-                        return action
-        if time.monotonic() >= deadline:
-            break
+        checks = None
+        try:
+            if hosted.checks(task) is not None:
+                return result
+        except _NO_ANSWER as exc:
+            if isinstance(exc, ship.Refused) and str(exc) == "required_check_failed":
+                checks = _check_runs(hosted, number, tip)
+        job = _red_job(hosted, checks, tip) if checks else None
+        if job and job["run_attempt"] >= 2:
+            return _second_red(result, _failure_output(hosted, checks))
+        if job and not rerun_sent and _request_rerun(hosted, job["run_id"]):
+            rerun_sent = True
+            deadline = time.monotonic() + _LIMIT_S
+            continue
         time.sleep(_POLL_S)
-
-    print("workro: ci settle limit reached", file=sys.stderr)
+    print("workro: full CI gave no final answer within the limit", file=sys.stderr)
     return result
 
 
 def failed_tests_text(hosted, number, tip):
-    """Read red job logs once and return bounded verify-failure feedback text, or ""."""
-    try:
-        pr = hosted.pull_info(number)
-        node_id = pr["node_id"]
-    except (ship.ReadFailed, ship.Refused, KeyError, TypeError, AttributeError):
-        return ""
-    if not isinstance(node_id, str) or not node_id.strip():
-        return ""
-    output = _collect_failure_output(hosted, tip, node_id)
+    """Read the logs of the jobs that are red now, once. Return the feedback text, or "" when no test is named."""
+    output = _failure_output(hosted, _check_runs(hosted, number, tip) or [])
     if not output:
         return ""
-    summary = accept_remote._summarize_verify_failure(1, output)
-    if not (isinstance(summary, dict) and summary.get("lines")):
-        return ""
-    decision = {
-        "verify_exit_code": 1,
-        "verify_commands_run": 1,
-        "verify_failure_summary": summary,
-        "verify_output_tail": accept_remote._verify_failure_tail(output),
-    }
-    text, _ = accept_policy.format_verify_failure_feedback(decision, failed_command=_CI_FAILED_COMMAND)
-    return text
+    return accept_policy.format_verify_failure_feedback(_verify_fields(1, output), failed_command=_CI_COMMAND)[0]
 
 
-def _safe_checks(hosted, task):
+def _check_runs(hosted, number, tip):
+    """List the check runs of the commit, or None when they cannot be read."""
     try:
-        answer = hosted.checks(task)
-    except ship.ReadFailed:
-        return "miss", None
-    except ship.Refused as exc:
-        if exc.args and exc.args[0] == "required_check_failed":
-            return "red", None
-        return "miss", None
-    except (KeyError, TypeError, AttributeError):
-        return "miss", None
-    return "ok", answer
-
-
-def _failed_required_check(hosted, head, node_id):
-    try:
-        for check in hosted.check_contexts(head, node_id):
-            if check.get("__typename") != "CheckRun":
-                continue
-            if check.get("isRequired") and check.get("status") == "COMPLETED":
-                if check.get("conclusion") != "SUCCESS":
-                    return check
-    except (ship.ReadFailed, ship.Refused, KeyError, TypeError, AttributeError):
+        node_id = hosted.pull_info(number)["node_id"]
+        return [check for check in hosted.check_contexts(tip, node_id) if check["__typename"] == "CheckRun"]
+    except _NO_ANSWER:
         return None
-    return None
 
 
-def _failure_checks(hosted, head, node_id):
-    rows = []
+def _red_job(hosted, checks, tip):
+    """Read the job of a red required check, or None when there is none for this commit."""
     try:
-        for check in hosted.check_contexts(head, node_id):
-            if check.get("__typename") != "CheckRun":
-                continue
-            if check.get("status") != "COMPLETED" or check.get("conclusion") != "FAILURE":
-                continue
-            name = check.get("name")
-            if not isinstance(name, str) or "macos" in name.lower():
-                continue
-            job_id = check.get("databaseId")
-            if type(job_id) is int and job_id > 0:
-                rows.append(check)
-    except (ship.ReadFailed, ship.Refused, KeyError, TypeError, AttributeError):
-        return []
-    return rows
-
-
-def _red_action(hosted, tip, node_id, result, *, rerun_sent):
-    check = _failed_required_check(hosted, tip, node_id)
-    if check is None:
-        return None
-    job_id = check.get("databaseId")
-    if type(job_id) is not int:
-        return None
-    try:
+        job_id = next((check["databaseId"] for check in checks if check["isRequired"]
+                       and check["status"] == "COMPLETED" and check["conclusion"] != "SUCCESS"), None)
+        if type(job_id) is not int:
+            return None
         job = hosted.api(f"actions/jobs/{job_id}", reason="checks_unverified")
-    except (ship.ReadFailed, ship.Refused, KeyError, TypeError, AttributeError):
+        bound = job["head_sha"] == tip and type(job["run_id"]) is int and type(job["run_attempt"]) is int
+        return job if bound else None
+    except _NO_ANSWER:
         return None
-    if not isinstance(job, dict) or job.get("head_sha") != tip:
-        return None
-    run_id, attempt = job.get("run_id"), job.get("run_attempt")
-    if type(run_id) is not int or type(attempt) is not int:
-        return None
-    if attempt >= 2:
-        return _failure_decision(hosted, tip, node_id, result)
-    if rerun_sent:
-        return None
+
+
+def _request_rerun(hosted, run_id):
+    """Send the rerun request when attempt 1 has ended. True means sent, also when its answer was lost."""
     try:
         run = hosted.api(f"actions/runs/{run_id}", reason="checks_unverified")
-    except (ship.ReadFailed, ship.Refused, KeyError, TypeError, AttributeError):
-        return None
-    if not isinstance(run, dict) or run.get("status") != "completed" or run.get("run_attempt") != 1:
-        return None
+        if run["status"] != "completed" or run["run_attempt"] != 1:
+            return False
+    except _NO_ANSWER:
+        return False
+    print("workro: full CI is red; requesting one rerun", file=sys.stderr)
     try:
         hosted.api(f"actions/runs/{run_id}/rerun", {}, reason="ci_rerun_unconfirmed")
-    except (ship.ReadFailed, ship.Refused):
-        pass
-    return "rerun"
+    except _NO_ANSWER:
+        pass  # The next reads show whether attempt 2 has started.
+    return True
 
 
-def _failure_decision(hosted, tip, node_id, result):
-    output = _collect_failure_output(hosted, tip, node_id)
+def _verify_fields(index, output):
+    return {
+        "verify_exit_code": 1,
+        "verify_commands_run": index,
+        "verify_failure_summary": accept_remote._summarize_verify_failure(index, output),
+        "verify_output_tail": accept_remote._verify_failure_tail(output),
+    }
+
+
+def _second_red(result, output):
     if not output:
         return result
-    prior = result.decision.get("verify_commands_run")
-    idx = (prior + 1) if isinstance(prior, int) else 1
-    fields = {
-        k: v
-        for k, v in result.decision.items()
-        if k not in ("accepted", "reason", "verify_commands_run", "verify_exit_code")
-    }
-    return accept_remote._remote_decision(
-        "verify_failed",
-        verify_commands_run=idx,
-        verify_exit_code=1,
-        failed_command=_CI_FAILED_COMMAND,
-        verify_failure_summary=accept_remote._summarize_verify_failure(idx, output),
-        verify_output_tail=accept_remote._verify_failure_tail(output),
-        **fields,
-    )
+    fields = {key: value for key, value in result.decision.items() if key not in ("accepted", "reason")}
+    fields.update(_verify_fields((fields.get("verify_commands_run") or 0) + 1, output))
+    return accept_remote._remote_decision("verify_failed", failed_command=_CI_COMMAND, **fields)
 
 
-def _collect_failure_output(hosted, tip, node_id):
+def _failure_output(hosted, checks):
+    """Join the failure parts of the logs of all failed jobs, except macOS jobs."""
     parts = []
-    for check in _failure_checks(hosted, tip, node_id):
-        blob = _read_job_log(hosted, check["databaseId"])
-        if blob is None:
-            continue
-        extracted = _extract_failure_blob(blob)
-        if extracted:
-            parts.append(extracted)
-    return b"".join(parts)
+    for check in checks:
+        name, job_id = check.get("name"), check.get("databaseId")
+        if check.get("conclusion") == "FAILURE" and type(job_id) is int and "macos" not in str(name).lower():
+            parts.append(_failure_part(_read_log(hosted, job_id)))
+    return "".join(parts).encode("utf-8", "replace")
 
 
-def _read_job_log(hosted, job_id):
-    endpoint = f"repos/{hosted.repo}/actions/jobs/{job_id}/logs"
-    flag = "--allow-escape-sequences"
-    variants = (
-        ["gh", "api", endpoint, "--hostname", hosted.host, flag],
-        ["gh", "api", endpoint, "--hostname", hosted.host],
-        ["gh", "api", endpoint, "--hostname", hosted.host, flag],
-    )
-    for args in variants:
+def _read_log(hosted, job_id):
+    argv = ["gh", "api", f"repos/{hosted.repo}/actions/jobs/{job_id}/logs", "--hostname", hosted.host]
+    flag = ["--allow-escape-sequences"]  # gh 2.97 needs it; an older gh does not know it.
+    for extra in (flag, [], flag):
         try:
-            raw = ship.read_command(args, "ci_log_unread", env=hosted.env)
-        except ship.ReadFailed:
+            return ship.read_command(argv + extra, "ci_log_unread", env=hosted.env)
+        except ship.Refused:
             continue
-        if isinstance(raw, str):
-            return raw.encode("utf-8", "replace")
-        if isinstance(raw, (bytes, bytearray)):
-            return bytes(raw)
-    print("workro: ci job log unread", file=sys.stderr)
-    return None
+    print(f"workro: the log of CI job {job_id} could not be read", file=sys.stderr)
+    return ""
 
 
-def _extract_failure_blob(log_bytes):
-    text = log_bytes.decode("utf-8", "replace").lstrip("\ufeff")
-    lines = [_LOG_TS_RE.sub("", line) for line in text.splitlines()]
-    start = None
-    for index, line in enumerate(lines):
-        if _FAILURES_HDR.match(line.strip()):
-            start = index
-            break
-    named = [index for index, line in enumerate(lines) if _TEST_FAIL_LINE.match(line.strip())]
+def _failure_part(log):
+    """Keep the log from its FAILURES line, or else its first named test, to its last named test."""
+    lines = [_LOG_TIME.sub("", line) for line in log.lstrip("\ufeff").splitlines()]
+    plain = [accept_remote._ANSI_ESCAPE_RE.sub("", line).rstrip() for line in lines]
+    named = [index for index, line in enumerate(plain) if _NAMED_LINE.match(line)]
     if not named:
-        return b""
-    end = named[-1]
-    if start is None:
-        start = named[0]
-    if start > end:
-        start = named[0]
-    chunk = "\n".join(lines[start : end + 1])
-    if chunk:
-        chunk += "\n"
-    return chunk.encode("utf-8")
+        return ""
+    start = next((index for index, line in enumerate(plain[:named[-1]]) if _FAILURES_LINE.match(line)), named[0])
+    return "\n".join(lines[start:named[-1] + 1]) + "\n"
