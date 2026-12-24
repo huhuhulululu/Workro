@@ -28,8 +28,14 @@ _CLEANUP_CMD_ERRORS: FrozenSet[str] = frozenset({"nonzero", "timeout", "failed"}
 
 
 def _safe_release_state_token(raw_state: str) -> str:
-    if _RELEASE_STATE_TOKEN_RE.fullmatch(raw_state) and not _contains_sensitive_ledger_value(raw_state):
-        return raw_state
+    if not _RELEASE_STATE_TOKEN_RE.fullmatch(raw_state) or _contains_sensitive_ledger_value(raw_state):
+        return "invalid"
+    # The ledger has broader secret-shape checks than the input validator.
+    # Normalize separators before recording a state in a reason so an Orca
+    # state such as a short secret-shaped token remains safe to persist.
+    safe_state = raw_state.replace("-", "_")
+    if not _contains_sensitive_ledger_value(safe_state):
+        return safe_state
     return "invalid"
 
 
@@ -39,16 +45,18 @@ def _check_worker_release_output(stdout: str, dispatch_id: str) -> Optional[str]
         return None
     result = doc.get("result")
     raw_state: Any = None
+    raw_did: Any = None
     if isinstance(result, Mapping):
         raw_did = result.get("dispatchId")
-        if raw_did is not None and raw_did != dispatch_id:
-            return "dispatch_mismatch"
         raw_state = result.get("state")
+    dispatch_mismatch = raw_did is not None and raw_did != dispatch_id
     if raw_state is None:
-        return None
+        return "dispatch_mismatch" if dispatch_mismatch else None
     if not _is_canonical_str(raw_state):
-        return "invalid_state"
+        return "dispatch_mismatch_invalid_state" if dispatch_mismatch else "invalid_state"
     state_token = _safe_release_state_token(raw_state)
+    if dispatch_mismatch:
+        return f"dispatch_mismatch_state_{state_token}"
     if doc.get("ok") is not True:
         return f"not_ok_state_{state_token}"
     if raw_state in _CONFIRMED_RELEASE_STATES:
@@ -611,23 +619,39 @@ def record_worker_report(
     # node stays occupied and is never re-dispatched.
     cleanup_t0 = time.monotonic()
     release_argv = [*orca_probe.build_worker_release_argv(orca_cmd, execution.dispatch_id), "--json"]
-    release_rc, rel_err = _invoke_worker_release(active_runner, release_argv, execution.dispatch_id)
+    cleanup_interrupt: Optional[BaseException] = None
+    try:
+        release_rc, rel_err = _invoke_worker_release(active_runner, release_argv, execution.dispatch_id)
+    except BaseException as exc:
+        release_rc, rel_err, cleanup_interrupt = None, "interrupted", exc
     if rel_err is None:
         release_status = "released"
         release_reason: Optional[str] = None
+    elif cleanup_interrupt is not None:
+        release_status = "release_failed"
+        release_reason = "worker_release_interrupted"
     else:
         stop_argv = [orca_cmd, "orchestration", "worker-stop", "--dispatch", execution.dispatch_id]
-        stop_rc, stop_err = _invoke_cleanup_cmd(active_runner, stop_argv)
+        try:
+            stop_rc, stop_err = _invoke_cleanup_cmd(active_runner, stop_argv)
+        except BaseException as exc:
+            stop_rc, stop_err, cleanup_interrupt = None, "interrupted", exc
         if stop_err is None:
-            retry_rc, retry_err = _invoke_worker_release(active_runner, release_argv, execution.dispatch_id)
+            try:
+                retry_rc, retry_err = _invoke_worker_release(active_runner, release_argv, execution.dispatch_id)
+            except BaseException as exc:
+                retry_rc, retry_err, cleanup_interrupt = None, "interrupted", exc
             release_rc = retry_rc
-            if retry_err is None:
+            if cleanup_interrupt is not None:
+                release_status = "release_failed"
+                release_reason = f"worker_release_interrupted_after_stop_first_{rel_err}"
+            elif retry_err is None:
                 release_status = "stopped_and_released"
                 release_reason = "worker_stopped_then_released"
             else:
                 release_status = "release_failed"
                 release_reason = f"worker_release_{retry_err}_after_stop"
-                if retry_err in _CLEANUP_CMD_ERRORS and rel_err not in _CLEANUP_CMD_ERRORS:
+                if (retry_err in _CLEANUP_CMD_ERRORS or retry_err.startswith("dispatch_mismatch")) and rel_err not in _CLEANUP_CMD_ERRORS:
                     release_reason += f"_first_{rel_err}"
         else:
             release_rc = stop_rc
@@ -666,6 +690,8 @@ def record_worker_report(
         ledger.append_terminal_receipt(receipt_event, release_reason=(failure_reason or "failed") if release_status != "release_failed" else None, following=following)
     else:
         ledger.append_many(following)
+    if cleanup_interrupt is not None:
+        raise cleanup_interrupt
 
     cleanup_elapsed = max(0.0, time.monotonic() - cleanup_t0)
     if sub_ev is None and execution.agent == "codex" and execution.fence is not None:

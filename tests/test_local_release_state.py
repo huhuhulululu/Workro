@@ -39,7 +39,7 @@ def _cleanup_calls(runner):
 class LocalReleaseStateTests(unittest.TestCase):
     """Acceptance A-E for interpreting `orca orchestration worker-release --json`."""
 
-    def _run_report(self, *, release_result=None, release_exc=None, stop_result=None, stop_exc=None, exit_code=0, task_id="task-rel-state"):
+    def _run_report(self, *, release_result=None, release_exc=None, stop_result=None, stop_exc=None, exit_code=0, task_id="task-rel-state", captured_errors=None):
         with tempfile.TemporaryDirectory() as raw_td:
             root = Path(os.path.realpath(raw_td))
             home = root / "home"
@@ -58,14 +58,20 @@ class LocalReleaseStateTests(unittest.TestCase):
                 sub = run_exec(h, runner, now=1700000000.0, task_id=task_id, fence=1)
                 self.assertEqual(sub.status, "submitted")
                 assert sub.dispatch_id is not None
-                rep = record_worker_report(
-                    sub,
-                    {"dispatch_id": sub.dispatch_id, "exit_code": exit_code},
-                    ledger=h.ledger,
-                    runner=runner,
-                    config_dir=h.config_dir,
-                    now=1700000010.0,
-                )
+                try:
+                    rep = record_worker_report(
+                        sub,
+                        {"dispatch_id": sub.dispatch_id, "exit_code": exit_code},
+                        ledger=h.ledger,
+                        runner=runner,
+                        config_dir=h.config_dir,
+                        now=1700000010.0,
+                    )
+                except BaseException as exc:
+                    if captured_errors is None:
+                        raise
+                    captured_errors.append(exc)
+                    rep = None
                 events = h.ledger.read_events()
                 held = host_reservations.count_local_attempts(events)
                 retry_runner = _make_fake_runner(h)
@@ -248,6 +254,57 @@ class LocalReleaseStateTests(unittest.TestCase):
         )
         self.assertEqual([e["type"] for e in events[-2:]], ["worker_release", "unknown_submitted"])
         self.assertIn("dispatch_mismatch", events[-2]["reason"])
+        self.assertEqual((next_attempt.status, next_attempt.reason, retry_calls), ("rejected", "prior_attempt_unknown_submitted", []))
+
+    def test_retry_dispatch_mismatch_keeps_first_observed_state_in_reason(self) -> None:
+        replies = iter([
+            CommandResult(0, _release_json("release_pending")),
+            CommandResult(0, _release_json("released", dispatch_id="ctx_other_9999")),
+        ])
+        _, rep, events, held, calls, next_attempt, retry_calls = self._run_report(
+            release_result=lambda _cmd: next(replies),
+            stop_result=CommandResult(0, "stopped\n"),
+            task_id="task-retry-dispatch-mismatch",
+        )
+        self.assertEqual((rep.release_status, rep.slot_kept, held, len(calls)), ("release_failed", True, 1, 3))
+        self.assertIn("release_pending", events[-2]["reason"])
+        self.assertIn("dispatch_mismatch", events[-2]["reason"])
+        self.assertEqual((next_attempt.status, next_attempt.reason, retry_calls), ("rejected", "prior_attempt_unknown_submitted", []))
+
+    def test_sensitive_shaped_state_is_recorded_without_ledger_failure(self) -> None:
+        state = "-".join(("sk", "pending"))
+        sub, rep, events, held, calls, next_attempt, retry_calls = self._run_report(
+            release_result=CommandResult(0, _release_json(state)),
+            stop_result=CommandResult(0, "stopped\n"),
+            task_id="task-sensitive-shaped-state",
+        )
+        self.assertEqual((rep.release_status, rep.slot_kept, held, len(calls)), ("release_failed", True, 1, 3))
+        self.assertIn("sk_pending", events[-2]["reason"])
+        self.assertEqual([event["type"] for event in events[-2:]], ["worker_release", "unknown_submitted"])
+        self.assertEqual((next_attempt.status, next_attempt.reason, retry_calls), ("rejected", "prior_attempt_unknown_submitted", []))
+
+    def test_stop_interruption_persists_unknown_submission_before_propagating(self) -> None:
+        captured_errors = []
+        sub, rep, events, held, calls, next_attempt, retry_calls = self._run_report(
+            release_result=CommandResult(0, _release_json("retained")),
+            stop_exc=KeyboardInterrupt(),
+            task_id="task-stop-interrupted",
+            captured_errors=captured_errors,
+        )
+        self.assertIsNone(rep)
+        self.assertEqual(len(captured_errors), 1)
+        self.assertIsInstance(captured_errors[0], KeyboardInterrupt)
+        self.assertEqual((held, len(calls)), (1, 2))
+        self.assertEqual(
+            calls,
+            [
+                ["orca", "orchestration", "worker-release", "--dispatch", sub.dispatch_id, "--json"],
+                ["orca", "orchestration", "worker-stop", "--dispatch", sub.dispatch_id],
+            ],
+        )
+        self.assertEqual([event["type"] for event in events[-2:]], ["worker_release", "unknown_submitted"])
+        self.assertEqual(events[-2]["status"], "release_failed")
+        self.assertIn("retained", events[-2]["reason"])
         self.assertEqual((next_attempt.status, next_attempt.reason, retry_calls), ("rejected", "prior_attempt_unknown_submitted", []))
 
 
