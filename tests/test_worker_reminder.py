@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests import config_test_dir
 from tests.test_s9_collect_deadline import FakeClock
 from tests.test_s9_session_boundary import DID, NODE, submit
 from workro import accept_policy, exec_local, orca_remote, remote_dispatch
@@ -24,7 +25,7 @@ PATHS = ("local writer", "local reviewer", "paired writer", "paired review leg")
 class WorkerReminderTests(unittest.TestCase):
     def wait(self, path, messages, *, show=None, send="ok", limit=132, finish=125, history=None, inbox_rc=0,
              inbox_cost=0, ok=True):
-        root = tempfile.TemporaryDirectory()
+        root = config_test_dir()
         self.addCleanup(root.cleanup)
         ledger = history or Ledger(root.name)
         row = submit(placement="local") if path.startswith("local") else submit()
@@ -120,6 +121,15 @@ class WorkerReminderTests(unittest.TestCase):
                     reads, mails, ledger = self.wait(path, messages, **options)
                     self.assertEqual((reads, mails), ([0, 60, 120], []))
                     self.assertFalse(any(r.get("status") == "worker_reminded" for r in ledger.read_events()))
+
+    def test_damaged_payload_beside_matching_escalation(self):
+        for path in PATHS:
+            for payload in (None, [], "null", "{"):
+                with self.subTest(path=path, payload=payload):
+                    self.assertEqual(self.wait(path, [dict(ESC, payload=payload), ESC])[1], [SEND])
+                    damaged_report = dict(DONE, payload=payload)
+                    for messages in ([damaged_report, ESC], [ESC, damaged_report]):
+                        self.assertEqual(self.wait(path, messages)[1], [])
 
     def test_missing_run_or_human_wait(self):
         for path in PATHS:

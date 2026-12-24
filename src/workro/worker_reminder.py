@@ -35,9 +35,16 @@ def remind_unreported(command, did, show, history, submit, *, call, clock, deadl
             kind = message.get("type")
             if kind not in ("escalation", "worker_done"):
                 continue
-            payload = message["payload"]
+            payload = message.get("payload")
             if isinstance(payload, str):
-                payload = json.loads(payload)
+                try:
+                    payload = json.loads(payload)
+                except (ValueError, RecursionError):
+                    payload = None
+            if not isinstance(payload, dict):
+                if kind == "worker_done":
+                    return next_check
+                continue
             if payload.get("dispatchId") != did:
                 continue
             if kind == "worker_done":
