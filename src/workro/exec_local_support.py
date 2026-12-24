@@ -1299,7 +1299,86 @@ def _dispatch_field(result: Mapping[str, Any], name: str) -> Optional[str]:
     return _canon(value)
 
 
+def _consistent_with_unmaterialized(record: Mapping[str, Any], dispatch_id: str, stage: Optional[str],
+                                    task_id: Optional[str], *, concise: bool = False) -> bool:
+    """Check every reported resource and activity against a worker that never started."""
+    projection = record.get("projection")
+    blocks = [record]
+    while blocks:
+        block = blocks.pop()
+        if isinstance(block, Mapping):
+            if concise and (block is record or block is record.get("worker")) and block.get("state", "failed") != "failed":
+                return False
+            if (block.get("dispatchId", dispatch_id) != dispatch_id or block.get("worktreeId") is not None
+                    or block.get("taskId", task_id) != task_id or block.get("terminalState") is not None
+                    or block.get("terminalHandle") is not None or block.get("agentTerminalHandle") is not None
+                    or block.get("terminal") is not None):
+                return False
+            resource = block.get("resource")
+            if resource is not None and (not isinstance(resource, Mapping) or resource.get("state") != "absent"
+                                         or resource.get("reason") != "not_materialized"):
+                return False
+            if "observation" in block:
+                observation = block["observation"]
+                if (not isinstance(observation, Mapping) or observation.get("status") != "unattached"
+                        or observation.get("exactWorker", False) is not False):
+                    return False
+            nested_projection = block.get("projection")
+            if isinstance(nested_projection, Mapping):
+                stages = nested_projection.get("stage", {})
+                if (not isinstance(stages, Mapping) or stages.get("activity", "unknown") != "unknown"
+                        or stages.get("worker", "failed") != "failed" or stages.get("dispatch", "failed") != "failed"
+                        or nested_projection.get("outcome", "failed") != "failed"):
+                    return False
+            waiting = block.get("waitingOnHuman", False)
+            if waiting is not False and waiting != "unknown":
+                return False
+            if "liveness" in block:
+                value = block["liveness"]
+                if block is projection:
+                    if not isinstance(value, Mapping):
+                        return False
+                    missing = stage == "worktree_create" and value == {"verdict": "unverifiable", "reason": "missing_status"}
+                    if not missing and value.get("verdict") not in ("dead", "exited"):
+                        return False
+                elif value not in ("dead", "exited") and not (concise and value == "unverifiable"):
+                    return False
+            blocks.extend(block.values())
+        elif isinstance(block, list):
+            blocks.extend(block)
+    return True
+
+
+def _unmaterialized_row(row: Mapping[str, Any], dispatch_id: str, stage: str, task_id: str) -> bool:
+    return (row.get("workerState", "failed") == "failed" and row.get("dispatchStatus", "failed") == "failed"
+            and _consistent_with_unmaterialized(row, dispatch_id, stage, task_id))
+
+
+def _unmaterialized_task(result: Mapping[str, Any], dispatch_id: str) -> Optional[str]:
+    """Return the task only for a verified full show of a dispatch that never acquired a worker."""
+    dispatch, worker, projection = (result.get(key) for key in ("dispatch", "worker", "projection"))
+    if not all(isinstance(block, Mapping) for block in (dispatch, worker, projection)) or _server_record(result):
+        return None
+    resource = projection.get("resource")
+    if (dispatch.get("id") != dispatch_id or worker.get("dispatchId") != dispatch_id
+            or projection.get("dispatchId") != dispatch_id or dispatch.get("status") != "failed"
+            or worker.get("state") != "failed" or worker.get("stage") not in ("worktree_create", "released")
+            or worker.get("effects") != [] or worker.get("residualResources") != []
+            or not isinstance(resource, Mapping)):
+        return None
+    for block, keys in ((dispatch, ("assigneeHandle", "assigneePaneKey", "processIncarnation")),
+                        (worker, ("agentTerminalHandle", "worktreeId")), (result, ("terminal", "terminalResource"))):
+        if any(key not in block or block[key] is not None for key in keys):
+            return None
+    task = _dispatch_field(result, "taskId")
+    if task is None or result.get("state", "failed") != "failed" or not _consistent_with_unmaterialized(
+            result, dispatch_id, worker["stage"], task):
+        return None
+    return task
+
+
 _StopIdentity = Tuple[str, str, str]
+_ResolvedStopIdentity = Tuple[str, Optional[str], Optional[str]]
 # Direct identities are triples. A routed entry keeps its origin binding even after verification.
 _StopCacheEntry = Union[_StopIdentity, Dict[str, str]]
 _StopIdentityCache = Dict[str, Dict[str, _StopCacheEntry]]
@@ -1389,6 +1468,7 @@ class _StopIdentityLookups:
         self.timeout_s = timeout_s
         self.path = Path(state_dir) / "orca-stop-identities.json" if state_dir is not None else None
         self.identities: Optional[_StopIdentityCache] = None
+        self.unmaterialized: Dict[str, Tuple[str, str]] = {}  # task and worker stage from this snapshot
         self.count = 0
         self.deadline: Optional[float] = None
 
@@ -1429,7 +1509,14 @@ class _StopIdentityLookups:
             return None, _IDENTITY_MISSING
         return self._call(argv)
 
-    def _destination_identity(self, dispatch_id: str, binding: Dict[str, str]) -> Tuple[Optional[_StopIdentity], str]:
+    def _check_unmaterialized(self, result: Mapping[str, Any], dispatch_id: str) -> Tuple[Optional[_ResolvedStopIdentity], str]:
+        task = _unmaterialized_task(result, dispatch_id)
+        if task is None:
+            return None, _IDENTITY_MISSING
+        self.unmaterialized[dispatch_id] = (task, result["worker"]["stage"])
+        return (task, None, None), ""
+
+    def _destination_identity(self, dispatch_id: str, binding: Dict[str, str]) -> Tuple[Optional[_ResolvedStopIdentity], str]:
         from workro import orca_remote
 
         if self.environment_id is None:
@@ -1452,17 +1539,17 @@ class _StopIdentityLookups:
             return None, _IDENTITY_MISSING
         identity = _shown_identity(result, dispatch_id)
         if identity is None:
-            return None, _IDENTITY_MISSING
+            return self._check_unmaterialized(result, dispatch_id)
         self._remember(dispatch_id, dict(binding, handle=identity[1], worktreeId=identity[2]))
         return identity, ""
 
-    def resolve(self, row: Mapping[str, Any], *, final_read: bool) -> Tuple[Optional[_StopIdentity], str]:
+    def resolve(self, row: Mapping[str, Any], *, final_read: bool) -> Tuple[Optional[_ResolvedStopIdentity], str]:
         dispatch_id = row["dispatchId"]
         if self.identities is None:
             self.identities = _load_stop_identities(self.path)
         cached = self.identities.get(self.environment, {}).get(dispatch_id)
         entry = cached
-        if entry is None:
+        if entry is None and dispatch_id not in self.unmaterialized:
             if final_read:
                 return None, _IDENTITY_BUDGET_EXCEEDED
             result, reason = self._show(self.environment, dispatch_id)
@@ -1470,12 +1557,14 @@ class _StopIdentityLookups:
                 return None, reason
             entry = _origin_entry(result, dispatch_id, self.environment)
             if entry is None:
-                return None, _IDENTITY_MISSING
+                return self._check_unmaterialized(result, dispatch_id)
 
         # Recheck the binding on every snapshot, including cache hits and retries.
         if isinstance(entry, dict) and (entry["runId"] != self.run_id or row.get("runId") not in (None, self.run_id)
                                        or row.get("taskId") not in (None, entry["taskId"])):
             return None, _IDENTITY_MISSING
+        if dispatch_id in self.unmaterialized:
+            return (self.unmaterialized[dispatch_id][0], None, None), ""
         if cached is None:
             self._remember(dispatch_id, entry)
         if isinstance(entry, tuple):
@@ -1511,17 +1600,31 @@ def confirm_orca_operator_stop(
     stopped, detail, shown = _read_orca_worker_stopped(
         submit_event, resolved_placement=resolved_placement, runner=active_runner, config_dir=config_dir,
     )
-    if not stopped:
-        if detail in _UNCONFIRMED_SHOW_REASONS:
-            return STOP_UNCONFIRMED, _UNCONFIRMED_SHOW_REASONS[detail]
-        return STOP_WORKER_LIVE, detail
     dispatch_id = submit_event.get("sample_ref")
     command, environment, remote, timeout_s = _orca_stop_target(
         submit_event, resolved_placement=resolved_placement, config_dir=config_dir,
     )
     if command is None or environment is None or not isinstance(dispatch_id, str):
+        if not stopped:
+            return STOP_UNCONFIRMED, _UNCONFIRMED_SHOW_REASONS.get(detail, "orca_stop_target_unresolved")
         return STOP_UNCONFIRMED, "orca_stop_target_unresolved"
-
+    lookups = _StopIdentityLookups(active_runner, command, environment, "", timeout_s, state_dir)
+    unmaterialized_task = None
+    if (detail in ("worker_still_live", "worker_status_unreadable", "failed")
+            and _consistent_with_unmaterialized(shown or {}, dispatch_id, _shown_field(shown or {}, "stage"),
+                                                _dispatch_field(shown or {}, "taskId"), concise=True)):
+        argv = _resolve_orca_worker_show_argv(submit_event, resolved_placement=resolved_placement, config_dir=config_dir)
+        if argv is not None:
+            own_full_argv = [*argv, "--full"]
+            result, _ = lookups._call(own_full_argv)
+            if result is not None:
+                unmaterialized_task = _unmaterialized_task(result, dispatch_id)
+                if unmaterialized_task is not None:
+                    stopped, detail = True, "failed"
+    if not stopped:
+        if detail in _UNCONFIRMED_SHOW_REASONS:
+            return STOP_UNCONFIRMED, _UNCONFIRMED_SHOW_REASONS[detail]
+        return STOP_WORKER_LIVE, detail
     # These calls target the originating runtime. Keep the caller's session identity and remove
     # the paired-runtime selectors that Orca uses when argv omits --environment.
     caller_env = dict(os.environ)
@@ -1536,6 +1639,9 @@ def confirm_orca_operator_stop(
     if not isinstance(origin, Mapping):
         return STOP_UNCONFIRMED, "orca_origin_worker_show_failed"
     if origin.get("dispatchId") not in (None, dispatch_id):
+        return STOP_UNCONFIRMED, "orca_origin_worker_show_failed"
+    if unmaterialized_task is not None and not _consistent_with_unmaterialized(
+            origin, dispatch_id, _shown_field(origin, "stage"), unmaterialized_task, concise=True):
         return STOP_UNCONFIRMED, "orca_origin_worker_show_failed"
     task_id, run_id = origin.get("taskId"), origin.get("runId")
     if not _is_valid_orca_id(task_id):
@@ -1569,6 +1675,8 @@ def confirm_orca_operator_stop(
     # its own id on the remote server, so its full worker-show there names the run to list; a local
     # dispatch runs on the caller's side, in the origin run.
     task_ids = {task_id}
+    if unmaterialized_task is not None:
+        task_ids.add(unmaterialized_task)
     handles = {h for h in (_terminal_handle((shown or {}).get("terminal")), _terminal_handle(origin.get("terminal"))) if h}
     worktrees: set = set()
     process_states: List[Any] = []
@@ -1593,7 +1701,7 @@ def confirm_orca_operator_stop(
     process_states.extend(_shown_resource_states(shown or {}))
 
     # Resolve sparse rows between complete reads. A new lookup after read two requires a final snapshot.
-    lookups = _StopIdentityLookups(active_runner, command, environment, list_run_id, timeout_s, state_dir)
+    lookups.run_id = list_run_id
     other_rows: List[Mapping[str, Any]] = []
     for read_number in range(1, _WORKER_LIST_READS + 2):
         rows = _read_worker_list(active_runner, command, environment, list_run_id, timeout_s=timeout_s)
@@ -1603,6 +1711,13 @@ def confirm_orca_operator_stop(
         if len(own_rows) != 1:
             return STOP_UNCONFIRMED, "orca_worker_list_missing_dispatch"
         row = own_rows[0]
+        if unmaterialized_task is not None:
+            fresh, reason = lookups._call(own_full_argv)
+            if fresh is None:
+                return STOP_UNCONFIRMED, reason
+            if (_unmaterialized_task(fresh, dispatch_id) != unmaterialized_task
+                    or not _unmaterialized_row(row, dispatch_id, fresh["worker"]["stage"], unmaterialized_task)):
+                return STOP_UNCONFIRMED, _IDENTITY_MISSING
         handle = _canon(row.get("agentTerminalHandle"))
         if handle is not None:
             handles.add(handle)
@@ -1611,7 +1726,7 @@ def confirm_orca_operator_stop(
             worktrees.add(wt)
         if row.get("terminalState") is not None:
             process_states.append(row.get("terminalState"))
-        if read_number >= _WORKER_LIST_READS:
+        if read_number >= _WORKER_LIST_READS and unmaterialized_task is None:
             if not handles:
                 return STOP_UNCONFIRMED, "orca_terminal_handle_missing"
             if not worktrees:
@@ -1620,8 +1735,13 @@ def confirm_orca_operator_stop(
         # A later snapshot can reveal another handle or worktree for the stopped writer. Compare it
         # with every earlier unreleased row, including identities already resolved by worker-show.
         other_rows.extend(row for row in rows if row.get("dispatchId") != dispatch_id
-                          and row.get("terminalState") != _RELEASED_TERMINAL_STATE)
+                          and (row.get("terminalState") != _RELEASED_TERMINAL_STATE
+                               or _canon(row.get("dispatchId")) in lookups.unmaterialized))
         before = lookups.count
+        # Only the ids survive a snapshot. Each known absence needs another budgeted full show,
+        # even on the final read where discovering a new sparse identity would require a fourth list.
+        recheck = set(lookups.unmaterialized)
+        lookups.unmaterialized.clear()
         for row in other_rows:
             other_dispatch = _canon(row.get("dispatchId"))
             other_task = _canon(row.get("taskId"))
@@ -1631,16 +1751,23 @@ def confirm_orca_operator_stop(
                 return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
             if other_dispatch is None:
                 return STOP_UNCONFIRMED, _IDENTITY_MISSING
-            if other_task is None or not other_handles or other_worktree is None:
-                identity, reason = lookups.resolve(row, final_read=read_number > _WORKER_LIST_READS)
+            if other_dispatch in recheck or other_task is None or not other_handles or other_worktree is None:
+                final_read = read_number > _WORKER_LIST_READS and other_dispatch not in recheck
+                identity, reason = lookups.resolve(row, final_read=final_read)
                 if identity is None:
                     return STOP_UNCONFIRMED, reason
                 task, handle, worktree = identity
                 if task in task_ids or handle in handles or worktree in worktrees:
                     return STOP_UNCONFIRMED, "orca_successor_dispatch_live"
+                if other_dispatch in recheck and handle is not None:
+                    return STOP_UNCONFIRMED, _IDENTITY_MISSING
+                if handle is None:
+                    stage = lookups.unmaterialized[other_dispatch][1]
+                    if other_task != task or not _unmaterialized_row(row, other_dispatch, stage, task):
+                        return STOP_UNCONFIRMED, _IDENTITY_MISSING
         if lookups.expired():
             return STOP_UNCONFIRMED, _IDENTITY_BUDGET_EXCEEDED
-        if read_number >= _WORKER_LIST_READS and lookups.count == before:
+        if read_number >= _WORKER_LIST_READS and lookups.count - before == len(recheck):
             break
     if remote:
         if not process_states:

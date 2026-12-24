@@ -57,6 +57,83 @@ def _full_identity(did: str) -> dict:
     }
 
 
+def unmaterialized_show(did: str, stage: str = "worktree_create") -> dict:
+    return {
+        "dispatch": {"id": did, "taskId": successor.synth_task(did), "runId": successor.ORIGIN_RUN,
+                     "status": "failed", "assigneeHandle": None, "assigneePaneKey": None,
+                     "processIncarnation": None, "completedAt": 1},
+        "worker": {"dispatchId": did, "state": "failed", "stage": stage, "agentTerminalHandle": None,
+                   "worktreeId": None, "effects": [], "residualResources": []},
+        "projection": {"dispatchId": did, "stage": {"worker": "failed", "dispatch": "failed", "detail": stage,
+                                                   "activity": "unknown"}, "workspace": None,
+                       "evidence": {"durable": True, "liveStatus": "unavailable", "lastObservedAt": None},
+                       "outcome": "failed", "resource": {"state": "absent", "reason": "not_materialized"},
+                       "liveness": ({"verdict": "exited", "source": "execution_host"} if stage == "released"
+                                    else {"verdict": "unverifiable", "reason": "missing_status"})},
+        "terminal": None, "terminalResource": None, "observation": {"status": "unattached", "exactWorker": False},
+    }
+
+
+def unmaterialized_row(did, stage="worktree_create"):
+    projection = unmaterialized_show(did, stage)["projection"]
+    projection.update(role="worker", parent=None, provider=None, host={"kind": "local", "id": "local"},
+                      nextAction={"kind": "none", "argv": []}, attention={"categories": ["failure"], "requiresAction": True})
+    return {"dispatchId": did, "taskId": successor.synth_task(did), "workerState": "failed", "dispatchStatus": "failed",
+            "agentTerminalHandle": None, "terminalState": None, "coordinatedFrom": None, "resource": None,
+            "projection": projection}
+
+
+def conflicting_activity(record, stage):
+    projection = record["projection"]
+    missing = {"verdict": "unverifiable", "reason": "missing_status"}
+    yield record, "liveness", "live"
+    yield record, "liveness", None
+    yield record, "liveness", {"verdict": "dead"}
+    yield record, "liveness", "unverifiable"
+    yield record, "waitingOnHuman", True
+    yield record, "waitingOnHuman", 0
+    yield projection, "stage", None
+    yield projection, "stage", {"worker": "running"}
+    yield projection, "stage", {"dispatch": "dispatched"}
+    yield projection, "outcome", "succeeded"
+    yield projection, "liveness", {"verdict": "live"}
+    yield projection, "liveness", "exited"
+    yield projection, "liveness", {"verdict": False}
+    yield projection, "liveness", dict(missing, reason="other")
+    yield projection, "liveness", dict(missing, extra=True)
+    yield record, "history", [{"liveness": "live"}]
+    for state in ("active", "live", "reclaimable", False):
+        yield record, "terminalState", state
+    yield record, "terminalHandle", "term_x"
+    yield record, "resource", {"state": "absent", "reason": "not_materialized", "terminalHandle": "term_x"}
+    for resource in (False, {}, {"state": "present", "terminalHandle": "term_x"},
+                     {"state": "present", "reason": "not_materialized"}, {"state": "absent"},
+                     {"state": "absent", "reason": "other"}):
+        yield record, "resource", resource
+        yield projection, "resource", resource
+    for observation in (False, {"status": "attached"}, {"status": "other"}, {"exactWorker": False},
+                        {"status": "unattached", "exactWorker": True}, {"status": "unattached", "exactWorker": 0}):
+        yield record, "observation", observation
+    yield projection, "stage", {"activity": "running"}
+    yield record, "taskId", "task_other"
+    yield projection, "taskId", "task_other"
+    for nested in ({"taskId": "task_other"}, {"terminalState": "released"}, {"terminalHandle": "term_x"},
+                   {"resource": {"state": "present"}}, {"observation": {"status": "attached"}},
+                   {"projection": {"stage": {"activity": "running"}}}):
+        yield record, "history", [nested]
+    if stage == "released":
+        yield projection, "liveness", missing
+
+
+def conflicting_row_fields():
+    return (
+        {"agentTerminalHandle": "term_x"}, {"terminal": {"handle": "term_x"}},
+        {"worktreeId": "wt_x"}, {"resource": {"worktreeId": "wt_x"}},
+        {"projection": {"worktreeId": "wt_x"}}, {"projection": {"resource": {"worktreeId": "wt_x"}}},
+        {"workerState": "running"}, {"workerState": None}, {"dispatchStatus": "dispatched"},
+    )
+
+
 class _OriginOrca(successor.ScenarioOrca):
     def __init__(self, did: str, local_rows: int, remote_rows: int) -> None:
         super().__init__(did, page_size=100, full_pages=True)
@@ -86,6 +163,120 @@ class _OriginOrca(successor.ScenarioOrca):
 
 
 class StopIdentityTests(successor._StopSuccessorCase):
+    def test_conflicting_unmaterialized_activity_keeps_seat(self):
+        orca = self._open_unmaterialized()
+        row = orca.others[0]
+        did = row["dispatchId"]
+        for stage in ("worktree_create", "released"):
+            full = orca.origins[did] = unmaterialized_show(did, stage)
+            row.update(unmaterialized_row(did, stage))
+            for record in (full, row):
+                for block, key, value in conflicting_activity(record, stage):
+                    with self.subTest(stage=stage, full=record is full, key=key, value=value), patch.dict(block, {key: value}):
+                        code, rows, _ = self._release(orca)
+                        self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                        self.assertEqual(self._seats(), 1)
+        for fields in conflicting_row_fields():
+            with self.subTest(fields=fields), patch.dict(row, fields):
+                code, rows, _ = self._release(orca)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(self._seats(), 1)
+        self._assert_released(self._release(orca))
+
+    def _open_unmaterialized(self, count=1):
+        orca = self._open_origin(local_rows=count, remote_rows=0)
+        for row in orca.others:
+            did = row["dispatchId"]
+            row.update(unmaterialized_row(did))
+            orca.origins[did] = unmaterialized_show(did)
+        _stopped(orca)
+        return orca
+
+    def test_unmaterialized_dispatch_allows_stop(self):
+        orca = self._open_unmaterialized()
+        self._assert_released(self._stop(orca))
+        self.assertEqual([argv[6:] for argv in _lookups(orca)], [["ctx_sparse0", "--json", "--full"]] * 2)
+
+    def test_unmaterialized_dispatch_requires_complete_fresh_proof(self):
+        orca = self._open_unmaterialized()
+        did = orca.others[0]["dispatchId"]
+        result = orca.origins[did] = unmaterialized_show(did, "released")
+        orca.others[0].update(unmaterialized_row(did, "released"))
+        missing = object()
+        for block, changes in (
+            (result, {"terminal": [missing, {}], "terminalResource": [missing, {}], "cached": [True],
+                      "partial": [True], "dispatchId": ["ctx_other"]}),
+            (result["dispatch"], {"id": ["ctx_other"], "status": ["dispatched"], "assigneeHandle": ["term_x"],
+                                  "assigneePaneKey": [1], "processIncarnation": [{}]}),
+            (result["worker"], {"dispatchId": ["ctx_other"], "state": ["running"], "stage": ["ready", "server_record"],
+                                "worktreeId": [missing, "wt_x"], "agentTerminalHandle": [missing, "term_x"],
+                                "effects": [[1], {}], "residualResources": [missing, [1], None]}),
+            (result["projection"], {"dispatchId": ["ctx_other"], "resource": [missing]}),
+            (result["projection"]["resource"], {"state": ["present"], "reason": ["other"], "worktreeId": ["wt_x"]}),
+        ):
+            for field, values in changes.items():
+                for value in values:
+                    with self.subTest(field=field, value=value), patch.dict(block):
+                        if value is missing:
+                            del block[field]
+                        else:
+                            block[field] = value
+                        code, rows, _ = self._release(orca)
+                        self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                        self.assertEqual(self._seats(), 1)
+        self._assert_released(self._release(orca))
+
+    def test_unmaterialized_dispatch_gaining_resources_on_reread_blocks_stop(self):
+        orca = self._open_unmaterialized()
+        _stopped(orca)
+        for change in ({"agentTerminalHandle": "term_x"}, {"resource": {"worktreeId": "wt_x"}},
+                       {"terminalState": "active"}, {"terminalState": "released"},
+                       {"agentTerminalHandle": "term_x", "resource": {"worktreeId": "wt_x"}},
+                       {"projection": {"resource": {"worktreeId": "wt_x"}}}, {"taskId": None}):
+            with self.subTest(change=change), patch.dict(orca.others[0]):
+                orca.read_index = 0
+                def change_row(o, read, offset):
+                    if read == 1:
+                        o.others[0].update(change)
+
+                orca.on_list_page = change_row
+                code, rows, _ = self._release(orca)
+                self.assertEqual((code, rows[0]), (1, {"released": False, "reason": "submission_live"}))
+                self.assertEqual(orca.read_index, 2)
+                self.assertEqual(self._seats(), 1)
+
+    def test_unmaterialized_dispatch_proof_must_hold_on_final_read(self):
+        orca = self._open_unmaterialized(2)
+        new_row = orca.others.pop()
+        def change_snapshot(o, read, offset):
+            if read == 1:
+                o.others.append(new_row)
+            if read == 3:
+                o.origins["ctx_sparse0"]["partial"] = True
+
+        orca.on_list_page = change_snapshot
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
+        self.assertEqual([argv[6] for argv in _lookups(orca)], ["ctx_sparse0", "ctx_sparse0", "ctx_sparse1", "ctx_sparse0"])
+
+    def test_unmaterialized_dispatch_with_same_task_blocks_stop(self):
+        orca = self._open_unmaterialized()
+        row = orca.others[0]
+        del row["taskId"]
+        orca.origins[row["dispatchId"]]["dispatch"]["taskId"] = orca.task
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_successor_dispatch_live")
+
+    @patch.object(exec_local_support, "_IDENTITY_LOOKUP_LIMIT", 3)
+    def test_unmaterialized_dispatches_count_against_budget_on_each_stop(self):
+        orca = self._open_unmaterialized(4)
+        code, rows, _ = self._stop(orca)
+        self._assert_unconfirmed(code, rows, "orca_worker_list_identity_lookup_budget_exceeded")
+        self.assertEqual(len(_lookups(orca)), 3)
+        del orca.others[1:]
+        self._assert_released(self._release(orca))
+        self.assertEqual(_lookups(orca)[3:], [_lookups(orca)[0]] * 2)
+
     def _seats(self) -> int:
         if self.ENV == successor.LOCAL_ENV:
             counts = host_reservations.counts("local", config_dir=self.config_dir, now=1700010000.0)
