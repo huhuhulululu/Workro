@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_wait, host_reservations, orca_probe, ship, split_worker
+from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_wait, host_reservations, notify, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
 from .accept_policy import ReviewRejected, load_review_state
 from .policy import resolve_config_dir
@@ -363,6 +363,16 @@ def will_retry(directory, journal, repo):
         return False
 
 
+def _detached_own_chat(deps, journal_origin):
+    """True when a detached scan must not record or resend for its own starter chat."""
+    if not deps.detached:
+        return False
+    session = deps.origin()
+    if session is None:
+        return False
+    return notify._valid_session_id(journal_origin, "origin", None) == session
+
+
 def _notice_due(directory, reason):
     """Return the marker of this warning if the warning is to be sent now."""
     marker = directory / ("stuck" if reason == "stuck" else "sweep-notified")
@@ -374,6 +384,8 @@ def _notice_due(directory, reason):
 
 
 def _notice(directory, journal, deps, reason):
+    if _detached_own_chat(deps, journal.get("origin")):
+        return
     try:
         # Another sweep can arrive before notify records the in-flight report.
         with ship.file_lock(directory / "sweep-notice.lock", readonly=False):
@@ -503,6 +515,8 @@ def _due_reports(folders, *, deps=None):
         try:
             journal, action = _look(directory, check=deps is None)
             if action != "resend_report":
+                continue
+            if deps is not None and _detached_own_chat(deps, journal.get("origin")):
                 continue
             if deps is not None:
                 if not _resend_report(deps, directory, journal):

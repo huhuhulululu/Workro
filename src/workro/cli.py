@@ -19,7 +19,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, entry_wait, host_reservations, notify, plane_status, ship, signature_request
+from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, entry_wait, host_busy, host_reservations, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import entry_sweep
 from . import doctor as workro_doctor
@@ -1951,11 +1951,11 @@ def _run_status_accel(state_dir, *, include_planes=False, config_dir=None, now=N
     return 3 if findings else 0
 
 
-def _split_route_fn(runner, gateway_runner):
-    """Route the decompose diagnose node with the existing routing; no ledger, no reservations."""
+def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.sleep):
+    """Route the decompose diagnose node, waiting while local capacity can clear; no ledger, no reservations."""
     policy_ref = []
 
-    def route_fn(node):
+    def route_once(node):
         cfg_dir = resolve_config_dir()
         load_kw = {"config_dir": cfg_dir, "enforce_launch_qualification": False}
         if policy_ref and load_config is workro_route.load_config:
@@ -1986,6 +1986,19 @@ def _split_route_fn(runner, gateway_runner):
         snapshot = readings.snapshot(**snapshot_kwargs)
         if isinstance(snapshot, dict) and "reason" in snapshot: return {"reason": snapshot["reason"]}
         return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat())
+
+    def route_fn(node):
+        deadline = clock() + split_worker.DEFAULT_TIMEOUT_S
+        while True:
+            result = route_once(node)
+            if (result.get("reason") != "no_legal_candidate"
+                    or not rework_writer.capacity_exclusion_can_clear(result.get("excluded") or (), resolve_config_dir())):
+                return result
+            left = deadline - clock()
+            if left <= 0:
+                return result
+            sleep(min(host_busy.PAUSE_S, left))
+
     route_fn._policy_ref = policy_ref
     return route_fn
 

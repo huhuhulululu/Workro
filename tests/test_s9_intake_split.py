@@ -513,6 +513,48 @@ class IntakeSplitTests(unittest.TestCase):
         routed = route.route(node, config, snapshot, now, placement_constraint="any")
         self.assertEqual(routed["lane_id"], "codex-remote")
 
+    def _route_with_waits(self, readings, disk=lambda: None):
+        """Route on a virtual clock; the last reading repeats. Return the answer, pauses, and snapshot count."""
+        config, snapshot, node = self._placement_constraint_route_fixture()
+        snapshots, now, pauses = [], [0.0], []
+
+        def take_snapshot(**_kwargs):
+            workers, procs, state = readings[min(len(snapshots), len(readings) - 1)]
+            local = {"active_workers": workers, "external_procs": procs, "state": state}
+            snapshots.append({**snapshot, "taken_at": datetime.now(timezone.utc).isoformat(), "local": local})
+            return snapshots[-1]
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            now[0] += seconds
+
+        route_fn = cli._split_route_fn(None, None, clock=lambda: now[0], sleep=sleep)
+        with mock.patch.object(cli, "load_config", return_value=config), \
+                mock.patch.object(cli.keyallow, "make_key_allow_provider", return_value=object()), \
+                mock.patch.object(cli.readings, "snapshot", side_effect=take_snapshot), \
+                mock.patch.object(route.local_disk, "local_disk_exclusion", side_effect=disk):
+            return route_fn(node), pauses, len(snapshots)
+
+    def test_split_route_waits_for_a_local_seat(self) -> None:
+        full = (99, 0, "exhausted")
+        result, pauses, tries = self._route_with_waits([full, full, (0, 0, "enough")])
+        self.assertEqual((result["placement"], pauses, tries), ("local", [10, 10], 3), result)
+
+    def test_split_route_waits_for_local_disk(self) -> None:
+        low = route.LOCAL_DISK_LOW_REASON
+        result, pauses, tries = self._route_with_waits([(0, 0, "enough")], disk=[low, low, None])
+        self.assertEqual((result["placement"], pauses, tries), ("local", [10, 10], 3), result)
+
+    def test_split_route_wait_ends_at_the_limit(self) -> None:
+        result, pauses, _ = self._route_with_waits([(99, 0, "exhausted")])
+        self.assertEqual((result.get("placement"), result["reason"]), (None, "no_legal_candidate"))
+        self.assertIn("local_busy", [row["reason"] for row in result["excluded"]])
+        self.assertEqual(sum(pauses), 1800)
+
+    def test_split_route_does_not_wait_for_an_unreadable_reading(self) -> None:
+        result, pauses, tries = self._route_with_waits([(None, None, "unknown")])
+        self.assertEqual((result["reason"], pauses, tries), ("no_legal_candidate", [], 1))
+
     def test_without_reply_routes_then_refuses_without_launching(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", self.base, "--out", str(self.out)]
