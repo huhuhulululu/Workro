@@ -18,7 +18,8 @@ from unittest.mock import patch
 from tests import test_s9_stop_verb as stop_verb
 from tests._helpers_cli_run import git_identity_env
 from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
-from workro import accept, cli, ledger, orca_remote, remote_dispatch, slot_hold, slots
+from workro import accept, cli, cursor_cloud, ledger, orca_remote, remote_dispatch, slot_hold, slots
+from workro import exec_local
 from workro.accept_policy import ReviewNeedsHuman
 from workro.host_reservations import unknown_submitted_nodes
 
@@ -94,7 +95,8 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                               check=True, capture_output=True, text=True).stdout.strip()
 
     def events(self, kind=None):
-        return [ev for ev in self.history.read_events() if ev.get("node") == NODE and kind in (None, ev["type"])]
+        seat = getattr(self, "seat", NODE)
+        return [ev for ev in self.history.read_events() if ev.get("node") == seat and kind in (None, ev["type"])]
 
     def attempts(self):
         return [ev["attempt"] for ev in self.events("claim")]
@@ -136,13 +138,15 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 raise Killed
         if verb == "route":
             claim = self.events("claim")[-1]
-            burned = cli.failed_lanes_after_submit(self.events(), NODE, claim["attempt"], fence=claim["fence"])
+            seat = getattr(self, "seat", NODE)
+            burned = cli.failed_lanes_after_submit(self.events(), seat, claim["attempt"], fence=claim["fence"])
             lane = next((lane for lane in self.lanes if lane not in burned), None)
             if lane is None:
                 return reply(1, routed=False, reason="all_lanes_failed", excluded=[])
             script = self.script[claim["attempt"] - 1]
             self.bound = {key: claim[key] for key in ("node", "attempt", "fence")}
-            self.bound.update(graph=NODE, node_type="implement", agent="codex", model="gpt-5.4", family="openai", effort="high")
+            self.bound.update(graph=seat, node_type="implement",
+                              agent="codex", model="gpt-5.4", family="openai", effort="high")
             placement = script.get("lane_placements", {}).get(lane, script["placement"])
             chosen = dict(lane=lane, placement=placement, agent="codex", model="gpt-5.4", family="openai")
             self.rows(dict(chosen, type="route", reason="routed"))
@@ -218,10 +222,12 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         placement, lane = route["placement"], route["lane"]
         if lane == script.get("unlaunchable"):
             reason = "remote_dispatch_exec_failed"
-            self.rows(dict(type="claim", status="write_ahead", state="write_ahead", placement=placement, lane=lane),
-                      dict(type="receipt", state="before_submit_point", status="submit_not_started",
-                           reason=f"before_submit_point:{reason}", placement=placement, lane=lane),
-                      dict(type="dispatch_failed", status="pre_submit_failure", reason=reason, lane=lane))
+            pending = [dict(type="claim", status="write_ahead", state="write_ahead", placement=placement, lane=lane),
+                       dict(type="receipt", state="before_submit_point", status="submit_not_started",
+                            reason=f"before_submit_point:{reason}", placement=placement, lane=lane)]
+            if not script.get("receipt_only_pre_submit"):
+                pending.append(dict(type="dispatch_failed", status="pre_submit_failure", reason=reason, lane=lane))
+            self.rows(*pending)
             return reply(1, dispatched=False, submitted=False, status="before_submit_point", reason=reason,
                          failure_class="pre_submit_failure")
         self.specs.append(Path(cmd[cmd.index("--spec-file") + 1]).read_text())
@@ -251,8 +257,10 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.rows(self.submit)
         return reply(0, dispatched=True, status="submitted", dispatch_id=self.submit["sample_ref"])
 
-    def drive(self, *script, retry_failed=False):
+    def drive(self, *script, retry_failed=False, seat=None, handover=None, publish_review=None):
         """Return the placement, or None after a stop. A second call is a resume in a new process."""
+        seat = seat or NODE
+        self.seat = seat
         self.script = script or self.script
         driver = runpy.run_path(str(ROOT / "bin" / "workro-run"))["main"].__globals__
         virtual = SimpleNamespace(sleep=self._sleep, time=lambda: 1700000000.0, monotonic=lambda: self.now)
@@ -283,10 +291,10 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 NODE, [None], self.review_state, self.root / "review.json", 600, self.task, None, False,
                 batch_route_lock=Lock(), review_time_left=time_left, fmt_cmd=driver["fmt_cmd"], fail=driver["fail"],
                 run_json=driver["run_json"], sh=self._sh, run_ok=run_ok, collect_local=collect_local, pinned_env=dict,
-                publish_review=self.fail, writer_revision=lambda: self.revision, clock=lambda: self.now)
-        handover = {"item_ref": NODE, "repo": self.REPO, "base_sha": self.base, "kind": "implement", "acceptance": ["true"],
-                    "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
-                    "owned_files": ["note.txt"], "source": {"plan_sha256": self.PLAN_SHA, "approval": "fixture"}}
+                publish_review=publish_review or self.fail, writer_revision=lambda: self.revision, clock=lambda: self.now)
+        handover = handover or {"item_ref": NODE, "repo": self.REPO, "base_sha": self.base, "kind": "implement", "acceptance": ["true"],
+                                "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
+                                "owned_files": ["note.txt"], "source": {"plan_sha256": self.PLAN_SHA, "approval": "fixture"}}
         err, self.held = io.StringIO(), None
         slot_threads = []
 
@@ -297,7 +305,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
         with redirect_stderr(err), patch.object(slot_hold, "time", virtual), patch.object(slot_hold, "Thread", slot_thread):
             try:
-                return drive(NODE, handover, lambda attempt, placement: f"Fixture task.{self.revision[1]}\n")
+                return drive(seat, handover, lambda attempt, placement: f"Fixture task.{self.revision[1]}\n")
             except SystemExit:
                 self.held = slots.snapshot(config_dir=self.config_dir).total
                 return None
@@ -778,14 +786,93 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                                  [(1, "lane-1"), (2, "lane-3")])
                 self.assertEqual([ev["attempt"] for ev in self.events("claim") if ev.get("status") != "write_ahead"], [1, 2])
 
-    def test_first_attempt_still_requires_retry_failed_after_pre_submit_failure(self):
+    def test_first_attempt_plain_resume_reroutes_after_pre_submit_failure(self):
         self.kill = ("route", 2)
         with self.assertRaises(Killed):
             self.drive(dict(DELIVERS, unlaunchable="lane-1"))
-        self.assertIsNone(self.drive())
+        self.assertEqual(self.drive(DELIVERS), "claude_cloud", self.stderr)
+        submits = self.events("submit")
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["attempt"], 1)
+        self.assertEqual(submits[0]["lane"], "lane-2")
+
+    def test_pre_submit_resume_requires_dispatch_failed_after_receipt(self):
+        self.bound = dict(node=NODE, attempt=1, fence=1, graph=NODE, node_type="implement")
+        reason = "remote_dispatch_exec_failed"
+        self.rows(dict(type="claim", status="claimed"),
+                  dict(type="route", lane="lane-1", placement="claude_cloud", agent="codex", model="gpt-5.4"),
+                  dict(type="receipt", state="before_submit_point", status="submit_not_started",
+                       reason=f"before_submit_point:{reason}", placement="claude_cloud", lane="lane-1"))
+        self.assertIsNone(self.drive(DELIVERS))
         self.assertIn("failed before submit", self.stderr)
-        self.assertIn("--retry-failed", self.stderr)
         self.assertEqual(self.events("submit"), [])
+        dispatches = sum(call[0] == "dispatch" for call in self.calls)
+        self.assertIsNone(self.drive(DELIVERS))
+        self.assertIn("failed before submit", self.stderr)
+        self.assertEqual(sum(call[0] == "dispatch" for call in self.calls), dispatches)
+
+    def test_pre_submit_resume_after_busy_lanes_frees_on_later_resume(self):
+        self.kill = ("route", 2)
+        with self.assertRaises(Killed):
+            self.drive(dict(DELIVERS, unlaunchable="lane-1"))
+        busy = dict(DELIVERS, capped=ALWAYS,
+                    cap=dict(dispatched=False, dispatch_outcome="refused", reason="workro_inflight_cap"))
+        self.kill = ("dispatch", 1)
+        with self.assertRaises(Killed):
+            self.drive(busy)
+        self.assertEqual(self.events("submit"), [])
+        self.now = ALWAYS[1] + 1
+        self.kill = None
+        self.assertEqual(self.drive(DELIVERS), "claude_cloud", self.stderr)
+        self.assertEqual(len(self.events("submit")), 1)
+        self.assertEqual(self.events("submit")[0]["attempt"], 1)
+
+    def test_review_pre_submit_plain_resume_reroutes_like_writer(self):
+        review_ho = {"item_ref": NODE, "repo": self.REPO, "base_sha": self.base, "kind": "review", "acceptance": ["true"],
+                     "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
+                     "writer_node": {"id": NODE, "type": "implement", "risk": "small", "actual_family": "openai", "mainline": NODE}}
+        self.kill = ("route", 2)
+        with self.assertRaises(Killed):
+            self.drive(dict(DELIVERS, unlaunchable="lane-1"))
+        self.assertEqual(self.drive(DELIVERS, handover=review_ho, publish_review=lambda: None),
+                         "claude_cloud", self.stderr)
+        self.assertEqual(len(self.events("submit")), 1)
+        self.assertEqual(self.events("submit")[0]["attempt"], 1)
+
+    def test_pre_submit_resume_stops_on_in_flight_cloud_claim(self):
+        self.kill = ("route", 2)
+        with self.assertRaises(Killed):
+            self.drive(dict(DELIVERS, unlaunchable="lane-1"))
+        claim = self.events("claim")[-1]
+        task_id = claim.get("graph") or claim.get("feature") or NODE
+        claim_file = (self.state_dir / "cursor_claims" / exec_local._safe_segment(task_id)
+                      / exec_local._safe_segment(NODE) / "in-flight.json")
+        claim_file.parent.mkdir(parents=True, exist_ok=True)
+        claim_file.write_text("{}")
+        self.assertTrue(cursor_cloud.has_inflight_claim(str(self.state_dir), task_id, NODE))
+        routes_before = len(self.events("route"))
+        self.assertIsNone(self.drive())
+        self.assertIn("in-flight cloud claim", self.stderr)
+        self.assertEqual(len(self.events("route")), routes_before)
+        self.assertEqual(self.events("submit"), [])
+
+    def test_pre_submit_resume_stops_when_all_lanes_failed_under_claim(self):
+        self.bound = dict(node=NODE, attempt=1, fence=1, graph=NODE, node_type="implement")
+        reason = "remote_dispatch_exec_failed"
+        self.rows(dict(type="claim", status="claimed"),
+                  dict(type="route", lane="lane-1", placement="claude_cloud", agent="codex", model="gpt-5.4"),
+                  dict(type="receipt", state="before_submit_point", status="submit_not_started",
+                       reason=f"before_submit_point:{reason}", placement="claude_cloud", lane="lane-1"),
+                  dict(type="dispatch_failed", status="pre_submit_failure", reason=reason, lane="lane-1"),
+                  dict(type="route", lane="lane-2", placement="claude_cloud", agent="codex", model="gpt-5.4"),
+                  dict(type="receipt", state="before_submit_point", status="submit_not_started",
+                       reason=f"before_submit_point:{reason}", placement="claude_cloud", lane="lane-2"),
+                  dict(type="dispatch_failed", status="pre_submit_failure", reason=reason, lane="lane-2"))
+        self.lanes = ["lane-1", "lane-2"]
+        dispatches = sum(call[0] == "dispatch" for call in self.calls)
+        self.assertIsNone(self.drive(DELIVERS))
+        self.assertEqual(self.events("submit"), [])
+        self.assertEqual(sum(call[0] == "dispatch" for call in self.calls), dispatches)
 
     def test_resume_of_last_round_after_release_before_no_delivery_marker(self):
         self.assertIsNotNone(self.drive(DELIVERS, DELIVERS, stall(), DELIVERS))
