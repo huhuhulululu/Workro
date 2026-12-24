@@ -11,6 +11,8 @@ import math
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 from . import local_disk
 from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
@@ -94,6 +96,7 @@ def _parse_plane_caps(limits):
 
 REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
 LOCAL_HOST_LOAD_EXCLUSION = "local_host_load"
+LOCAL_HOST_MEMORY_EXCLUSION = "local_host_memory"
 LOCAL_DISK_LOW_REASON = local_disk.LOCAL_DISK_LOW_REASON
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
 OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free", "vm_pro"})
@@ -1937,8 +1940,19 @@ def _local_busy(snapshot, config, fresh):
         return False
     return workers >= worker_cap or procs >= proc_cap
 
+def _local_memory_pressure():
+    """Return True only when macOS reports critical memory pressure; an unreadable value is False."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
+        return int(proc.stdout) == 4
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
 def _local_exclusion(snapshot, config, fresh, node_type, load_limits=None):
-    """Return the first local exclusion in disk, load, then worker capacity order."""
+    """Return the first local exclusion in disk, load, memory, then worker capacity order."""
     disk_reason = local_disk.local_disk_exclusion()
     if disk_reason is not None:
         return disk_reason
@@ -1950,6 +1964,8 @@ def _local_exclusion(snapshot, config, fresh, node_type, load_limits=None):
         threshold = load_limits["review" if node_type == "review" else "writer"]
         if not _is_nonneg_finite_number(load) or load >= threshold:
             return LOCAL_HOST_LOAD_EXCLUSION
+        if _local_memory_pressure():
+            return LOCAL_HOST_MEMORY_EXCLUSION
     if _local_capacity_ok(snapshot, config, fresh):
         return None
     return "local_busy" if node_type in ("implement", "diagnose") and _local_busy(snapshot, config, fresh) else "local_capacity"

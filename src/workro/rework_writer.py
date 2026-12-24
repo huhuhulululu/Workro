@@ -8,7 +8,7 @@ from .accept_policy import ReviewNeedsHuman
 
 _CAPACITY_REASONS = frozenset({
     "plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", "local_busy",
-    route.LOCAL_DISK_LOW_REASON, route.LOCAL_HOST_LOAD_EXCLUSION,
+    route.LOCAL_DISK_LOW_REASON, route.LOCAL_HOST_LOAD_EXCLUSION, route.LOCAL_HOST_MEMORY_EXCLUSION,
 })
 _NO_LEGAL_WRITER = frozenset({"no_legal_candidate", "all_lanes_failed", "data_level_local_only"})
 _PLACEMENT_AT_STOP = "stronger_writer_placement"

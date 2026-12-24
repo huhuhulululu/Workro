@@ -896,7 +896,8 @@ def route_after_dispatch_failures(
         ]
         cap = (
             "plane_inflight_cap", "lane_inflight_cap", "workro_inflight_cap", "local_busy",
-            route.LOCAL_DISK_LOW_REASON, route.LOCAL_HOST_LOAD_EXCLUSION, route.REMOTE_HOST_LOAD_EXCLUSION,
+            route.LOCAL_DISK_LOW_REASON, route.LOCAL_HOST_LOAD_EXCLUSION, route.LOCAL_HOST_MEMORY_EXCLUSION,
+            route.REMOTE_HOST_LOAD_EXCLUSION,
         )
         if (not result.get("placement") and result.get("reason") in _LANE_EXCLUSION_REASONS
                 and not any(item.get("reason") in cap for item in prior)):
