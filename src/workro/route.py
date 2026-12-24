@@ -245,6 +245,7 @@ _EXTENDED_NODE = {
         "spec_revision": TEXT,
         "writer_stickiness": _STICKINESS_OBJ,
         "prior_writer_stickiness": _STICKINESS_OBJ,
+        "placement_constraint": {"type": "str", "enum": {"host:local"}},
     },
 }
 _LANE = { "any_of": [ {**branch, "optional": {**branch.get("optional", {}), "paused_until": _NULLABLE_TEXT, "image": TEXT}}
@@ -2382,8 +2383,9 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         return blocked(reason, rows, taken, task_id=task_id)
 
     run_constraint = None
-    if placement_constraint is not None:
-        rc_err, run_constraint = parse_run_placement_constraint(placement_constraint)
+    run_placement = placement_constraint if placement_constraint is not None else node.get("placement_constraint")
+    if run_placement is not None:
+        rc_err, run_constraint = parse_run_placement_constraint(run_placement)
         if rc_err is not None:
             return stop(rc_err)
     raw_data = node.get("data")
