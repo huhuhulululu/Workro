@@ -22,6 +22,7 @@ from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, 
 from . import dispatch as workro_dispatch
 from . import doctor as workro_doctor
 from . import export as workro_export
+from . import interrupted as workro_interrupted
 from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
 from . import route as workro_route
@@ -935,6 +936,7 @@ def _build_parser():
         (("--out",), {"required": True}), "--reply-file", "--repo-id",
         (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
     ))
+    sub.add_parser("interrupted", help="List go runs with no live owner and a journal that is not done.")
     _add_args(sub.add_parser("go", help="Run or resume the end-to-end delivery flow."), (
         (("requirement",), {"nargs": "?"}),
         "--repo",
@@ -2547,6 +2549,10 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             else:
                 sys.stdout.write(workro_lane_probe.format_probe_report(report))
             return 0 if report["ok"] else 1
+        if args.command == "interrupted":
+            code, payload = workro_interrupted.run_command(args.state_dir or None)
+            _emit(payload)
+            return code
         if args.command == "export":
             payload = workro_export.export_json(args.state_dir or _state_dir())
             if args.output is not None:
