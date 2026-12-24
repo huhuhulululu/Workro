@@ -2352,12 +2352,14 @@ class _GoDeps:
                     raise
                 except (_GoBaseShaTryFailed, subprocess.TimeoutExpired, OSError) as exc:
                     last_exc = exc
+                print(f"workro go: base_sha fetch try {attempt} failed", file=sys.stderr)
                 if attempt < _GO_BASE_FETCH_TRIES:
-                    print(f"workro go: base_sha fetch try {attempt} failed", file=sys.stderr)
                     self.sleep(_GO_BASE_FETCH_PAUSES_S[attempt - 1])
             raise entry.PhaseRefused("base_sha_unavailable", resume) from last_exc
         except workro_dispatch.exec_local.ExecLocalError as exc:
             raise entry.PhaseRefused(exc.code, resume) from exc
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise entry.PhaseRefused("base_sha_unavailable", resume) from exc
 
     def base_contains(self, repo, base_sha, commits):
         valid = lambda sha: isinstance(sha, str) and len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)

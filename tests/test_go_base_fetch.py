@@ -141,6 +141,7 @@ class GoBaseFetchTests(GoBaseFetchHarness):
         sha, err = self._call(gate)
         self.assertEqual(sha, self.main_sha)
         self.assertEqual(err.splitlines(), ["workro go: base_sha fetch try 1 failed"])
+        self.assertNotIn(self.remote.as_uri(), err)
         self.assertNotIn("opaque-push-credential-leak-marker", err)
         self.assertNotIn("credential", err.lower())
 
@@ -162,7 +163,8 @@ class GoBaseFetchTests(GoBaseFetchHarness):
         self.assertTrue(exc.next_command.endswith("--resume run-abc"))
         self.assertEqual(
             err.splitlines(),
-            ["workro go: base_sha fetch try 1 failed", "workro go: base_sha fetch try 2 failed"],
+            ["workro go: base_sha fetch try 1 failed", "workro go: base_sha fetch try 2 failed",
+             "workro go: base_sha fetch try 3 failed"],
         )
 
     def test_import_failure_then_success(self) -> None:
@@ -215,6 +217,32 @@ class GoBaseFetchTests(GoBaseFetchHarness):
         exc2, err2 = self._refuse(lambda: self.deps.base_sha(REPO))
         self.assertEqual(exc2.reason, "base_sha_unavailable")
         self.assertEqual(err2, "")
+
+    def test_remote_address_lookup_timeout_keeps_unavailable_reason(self) -> None:
+        le = json.loads((self.cfg / "local-exec.json").read_text(encoding="utf-8"))
+        le.pop("repo_push_urls")
+        (self.cfg / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.checkout), "remote", "add", "origin", str(self.remote)],
+                       env=self.git_env, check=True, timeout=15)
+        err = subprocess.TimeoutExpired(["git", "remote", "get-url", "origin"], 15)
+        with mock.patch.object(cli.subprocess, "run", side_effect=err) as run:
+            exc, stderr = self._refuse(lambda: self.deps.base_sha(REPO))
+        self.assertEqual(exc.reason, "base_sha_unavailable")
+        self.assertTrue(exc.next_command.endswith("--resume run-abc"))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(stderr, "")
+
+    def test_missing_git_binary_keeps_unavailable_reason(self) -> None:
+        le = json.loads((self.cfg / "local-exec.json").read_text(encoding="utf-8"))
+        le.pop("repo_push_urls")
+        le["entries"]["git_cmd"] = str(self.root / "missing-git")
+        (self.cfg / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.checkout), "remote", "add", "origin", str(self.remote)],
+                       env=self.git_env, check=True, timeout=15)
+        exc, err = self._refuse(lambda: self.deps.base_sha(REPO))
+        self.assertEqual(exc.reason, "base_sha_unavailable")
+        self.assertTrue(exc.next_command.endswith("--resume run-abc"))
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":
