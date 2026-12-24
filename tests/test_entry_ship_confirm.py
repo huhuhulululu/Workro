@@ -59,7 +59,8 @@ class EntryShipConfirmTests(unittest.TestCase):
         path.write_text("not read here", encoding="utf-8")
         return path
 
-    def phase(self, status, reason, *, pulls, ships=(), deployed=(), merges=None, pull_count=None):
+    def phase(self, status, reason, *, pulls, ships=(), deployed=(), merges=None, pull_count=None,
+              wait_seconds=25):
         """Run the phase once with exactly these answers of the pull request and of ship."""
         self.deps.pull.reset_mock()
         self.deps.ship.reset_mock()
@@ -72,7 +73,7 @@ class EntryShipConfirmTests(unittest.TestCase):
             self.pauses.append(seconds)
             self.now += seconds
 
-        result = entry_ship.run(self.root, self.journal, deps=self.deps, wait_seconds=25, poll_seconds=10,
+        result = entry_ship.run(self.root, self.journal, deps=self.deps, wait_seconds=wait_seconds, poll_seconds=10,
                                 monotonic=lambda: self.now, sleep=pause)
         self.assertEqual((result["status"], result["reason"]), (status, reason))
         expected_pulls = len(pulls) if pull_count is None else pull_count
@@ -169,9 +170,9 @@ class EntryShipConfirmTests(unittest.TestCase):
         # merge_failed is retried; a still-unverified pull request read ends the run after those attempts.
         with patch.object(entry_ship, "_github_quota_pause", return_value=None):
             self.phase("refused", "ship_refused: workro-ship: merge_failed",
-                       pulls=[pull(), UNREAD, pull(), UNREAD, pull(), UNREAD, pull()],
-                       ships=[FAILED] * 3, merges={}, pull_count=6)
-        self.assertEqual(self.pauses, [10.0, 10.0])
+                       pulls=[pull(), UNREAD, pull(), UNREAD, pull(), UNREAD, pull(), UNREAD],
+                       ships=[FAILED] * 4, merges={}, pull_count=8, wait_seconds=60)
+        self.assertEqual(self.pauses, [10.0, 10.0, 10.0])
 
     def test_g_unconfirmed_second_merge_stops_the_wave(self):
         self.add_child("c2", 8, HEAD2)

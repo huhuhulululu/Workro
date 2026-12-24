@@ -25,7 +25,7 @@ _SHIP_TAG = "workro-ship: "
 # Read failures attach a fixed kind as the trailing word; see ship.FINAL_KINDS and ship failure kinds.
 _RETRY_KINDS = frozenset({"rate_limit", "server_error", "timeout", "network", "no_answer", "unreadable"})
 _KIND_WORDS = _RETRY_KINDS | frozenset(ship.FINAL_KINDS)
-# Writes and other failures without a kind may hide a real refusal; each reason is retried at most this many times.
+# Writes and other failures without a kind may hide a real refusal; each reason is retried at most this many times in a row.
 _RETRY_REASONS_NO_KIND = frozenset({
     "merge_failed", "merge_precheck_unverified", "status_write_failed", "gate_record_missing",
     "comment_unconfirmed", "gate_timeout",
@@ -52,18 +52,19 @@ class _WaitExpired(Exception):
 
 
 def _parse_ship_refusal(line):
-    """Return reason and kind from a final workro-ship line, or (None, None)."""
+    """Return reason, kind, and whether a trailing detail was present from a final workro-ship line."""
     if not line.startswith(_SHIP_TAG):
-        return None, None
+        return None, None, False
     body = line[len(_SHIP_TAG):]
     if not body:
-        return None, None
+        return None, None, False
     parts = body.split(None, 1)
     reason = parts[0]
+    has_detail = len(parts) > 1
     kind = None
-    if len(parts) > 1 and reason in _SHIP_READ_REASONS and parts[1] in _KIND_WORDS:
+    if has_detail and reason in _SHIP_READ_REASONS and parts[1] in _KIND_WORDS:
         kind = parts[1]
-    return reason, kind
+    return reason, kind, has_detail
 
 
 def _ship_busy_line(output, last_line):
@@ -78,7 +79,7 @@ def _ship_retry_policy(output, last_line, *, limited_streak):
         return False, None
     if _ship_busy_line(output, last_line):
         return True, "busy"
-    reason, kind = _parse_ship_refusal(last_line)
+    reason, kind, has_detail = _parse_ship_refusal(last_line)
     if reason is None:
         return False, None
     if reason in _SHIP_NEVER_RETRY:
@@ -87,7 +88,7 @@ def _ship_retry_policy(output, last_line, *, limited_streak):
         return False, None
     if kind in _RETRY_KINDS:
         return True, "kind"
-    if kind is not None:
+    if has_detail:
         return False, None
     if reason in _RETRY_REASONS_NO_KIND:
         return limited_streak < _LIMITED_REASON_ATTEMPTS, "limited"
@@ -347,7 +348,7 @@ def run(
             lines = output.rstrip().splitlines()
             last_line = lines[-1] if lines else ""
             refused = f"ship_refused: {last_line}" if lines else "ship_refused"
-            reason, kind = _parse_ship_refusal(last_line)
+            reason, kind, _has_detail = _parse_ship_refusal(last_line)
             streak, last_limited_reason = _limited_streak_before_policy(
                 reason, kind, limited_streak, last_limited_reason)
             may_retry, mode = _ship_retry_policy(output, last_line, limited_streak=streak)
@@ -355,7 +356,7 @@ def run(
                 return refused
             if mode == "limited":
                 limited_streak = streak + 1
-                if limited_streak >= _LIMITED_REASON_ATTEMPTS:
+                if limited_streak > _LIMITED_REASON_ATTEMPTS:
                     return refused
             elif mode != "busy":
                 limited_streak, last_limited_reason = 0, None
@@ -430,7 +431,7 @@ def run(
                 rc, output = deps.ship(argv)
                 lines = output.rstrip().splitlines()
                 last_line = lines[-1] if lines else ""
-                reason, kind = _parse_ship_refusal(last_line)
+                reason, kind, _has_detail = _parse_ship_refusal(last_line)
                 streak, last_limited_reason = _limited_streak_before_policy(
                     reason, kind, limited_streak, last_limited_reason)
                 may_retry, mode = (_ship_retry_policy(output, last_line, limited_streak=streak)
@@ -438,9 +439,12 @@ def run(
                 try:
                     info = read_after_ship(child, not rc)
                 except entry.PhaseRefused as exc:
-                    if not (may_retry and exc.reason == "pr_unverified"):
+                    if may_retry and exc.reason == "pr_unverified":
+                        info = None
+                    elif rc and not may_retry:
+                        return finish("refused", f"ship_refused: {last_line}" if lines else "ship_refused")
+                    else:
                         return finish("refused", exc.reason, exc.next_command)
-                    info = None
                 outcome = _pr_outcome(info, head) if info is not None else None
                 if outcome == "merged":
                     break
@@ -453,7 +457,7 @@ def run(
                 wait_status, wait_reason = "refused", f"ship_refused: {last_line}"
                 if mode == "limited":
                     limited_streak = streak + 1
-                    if limited_streak >= _LIMITED_REASON_ATTEMPTS:
+                    if limited_streak > _LIMITED_REASON_ATTEMPTS:
                         return finish("refused", f"ship_refused: {last_line}" if lines else "ship_refused",
                                       deps.resume_command())
                 elif mode != "busy":
