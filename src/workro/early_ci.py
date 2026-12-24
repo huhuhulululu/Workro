@@ -68,9 +68,11 @@ class EarlyPullRequest:
         self.repo, self.base_branch, self.title = repo, base_branch, title
         self.state_dir, self.writer = state_dir, writer
         self.branch = dispatch.default_branch_for_node(writer) + "-pr"
+        self.number = None  # The open pull request, known only when before_review left the branch at its commit.
 
     def before_review(self, remote, tip):
         """Show a revision that is not local to CI. A local one ends an earlier early pull request."""
+        self.number = None
         if not remote:
             self.stop()
             return
@@ -147,6 +149,7 @@ class EarlyPullRequest:
             if moved:
                 at_tip = True
                 found, failure = self._find_or_open()
+                self.number = found[0] if found else None
                 if found and found[1] == tip:
                     break
                 # GitHub shows a moved head on the pull request a little later, so a delivery looks again.

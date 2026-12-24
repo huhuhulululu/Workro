@@ -807,6 +807,7 @@ def accept_remote_writer(
     runner: Optional[RunnerFn] = None,
     now: Optional[float] = None,
     decision_path: Optional[Union[str, Path]] = None,
+    ci_check: Optional[Callable[[Any], Any]] = None,
 ) -> Any:
     """Run the accept guard for a remote writer on a fresh scratch fetch of its receipt SHA.
 
@@ -816,6 +817,8 @@ def accept_remote_writer(
     ends as not accepted without any row. An accept already bound to
     the same (base, tip) is reused without appending a second one. ``timeout_s`` bounds fetch, git and verify
     together; verify runs with its own HOME, separate from the fetch HOME (as on the local verify path).
+    ``ci_check`` maps an accepted decision to the one to record. It may wait long: ``timeout_s`` does not bound it,
+    the ledger lock is not held, and no accept row exists yet.
     """
     from workro import accept as _accept
 
@@ -941,6 +944,8 @@ def accept_remote_writer(
     finally:
         if scratch_root is not None:
             _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)
+    if ci_check is not None and res.accepted:
+        res = ci_check(res)
     return _done(res)
 
 
