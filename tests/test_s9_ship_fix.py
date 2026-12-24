@@ -71,7 +71,9 @@ case "$*" in
     *"rev-list --reverse {MAIN}..{HEAD}") echo {HEAD} ;;
     *"log -1 --format=%B {HEAD}") echo sample ;;
     *"ls-tree -r -z {TREE}") printf '100644 blob {BASE}\\t%s\\0' {shlex.quote(git_path)} ;;
-    *"cat-file --batch") [ "$(cat)" = "{BASE}" ] || exit 1; cat "$WORKRO_CONFIG_DIR/batch" ;;
+    *"cat-file --batch")
+        python3 -I -B -c 'import sys; sys.exit(sys.stdin.buffer.read().rstrip(b"\\n") != b"{BASE}")' || exit 1
+        cat "$WORKRO_CONFIG_DIR/batch" ;;
     *) exit 1 ;;
 esac
 """, encoding="utf-8")
