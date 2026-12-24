@@ -312,11 +312,11 @@ class ClaudeCloudAskTests(cc.ClaudeCloudAdapterTests):
         calls: List[List[str]] = []
         cres, _, after = self._collect(ledger, res, self._ask_git(spec, diff=_ASK_ROW, calls=calls, fail_verify_fetch_once=True))
         base_cres, base_after, base_calls = self._collect_without_ask_route("ask-g", _ASK_ROW, fail_verify_fetch_once=True)
-        self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("failed", "cursor_fetch_failed", 1))
-        self.assertEqual(self._shape(cres, after), self._shape(base_cres, base_after))
+        self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("needs_human", "needs_human", 20))
+        self.assertEqual((base_cres.outcome, base_cres.reason, base_cres.exit_code), ("failed", "cursor_out_of_scope", 1))
         self.assertEqual([[a for a in argv if not a.startswith(str(self.root))] for argv in calls],
                          [[a for a in argv if not a.startswith(str(self.root))] for argv in base_calls])
-        self.assertFalse(any(ev.get("status") == "needs_human" for ev in after))
+        self.assertTrue(any(ev.get("status") == "needs_human" for ev in after))
 
 
 for _name in dir(cc.ClaudeCloudAdapterTests):
