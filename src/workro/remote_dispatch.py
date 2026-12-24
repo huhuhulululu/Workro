@@ -2925,6 +2925,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, did)
     poll, poll_rc, poll_err, timed_out, early_commit_err, early_commit_sha = None, None, None, False, None, None
     poll_deadline, dead_polls, dead_state = deadline, 0, None
+    missing_poll_exhausted, last_missing_reason = False, None
     dead_states = _DEAD_REVIEW_STATES if is_review else _DEAD_WRITER_STATES
     while True:
         rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=poll_deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
@@ -2932,6 +2933,8 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             return refuse(run_err.split(":", 1)[1])
         if run_err == "deadline_exceeded":
             # No command was started: poll and poll_err still describe the last one that was.
+            if poll_deadline < deadline:
+                missing_poll_exhausted = True
             timed_out = poll_deadline == deadline
             break
         observation = orca_remote.parse_worker_show_response(stdout, expected_dispatch_id=did)
@@ -2940,6 +2943,8 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         timed_out = seen_at >= poll_deadline and poll_deadline == deadline
         if seen_at >= poll_deadline and not timed_out and not missing:
             # This answer arrived after the missing observations had already expired.
+            if poll_deadline < deadline:
+                missing_poll_exhausted = True
             break
         poll, poll_rc, poll_err = observation, rc, None
         if run_err is not None or rc is None:
@@ -2951,8 +2956,11 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         if missing:
             dead_polls = 0
             dead_state = None
+            last_missing_reason = f"collect_{poll_err or (poll.reason if poll else 'orca_poll_unknown') or 'orca_poll_unknown'}"
             poll_deadline = min(poll_deadline, seen_at + MAX_MISSING_POLL_S)
             if seen_at >= poll_deadline:
+                if poll_deadline < deadline:
+                    missing_poll_exhausted = True
                 break
             slp(min(float(eff_cfg.poll_interval_s), poll_deadline - seen_at))
             continue
@@ -3031,6 +3039,11 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             else:
                 _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, "collect_timeout", exit_code=poll_rc)])
             result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
+        elif missing_poll_exhausted:
+            reason = last_missing_reason or "collect_orca_poll_unknown"
+            exit_code = 24
+            ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason=reason, exit_code=exit_code, **common))
+            result = CollectResult("failed", did, tid, br, exit_code, reason)
         elif poll_err is not None or poll is None or poll.status == "unknown":
             reason = f"collect_{poll_err or (poll.reason if poll else 'orca_poll_unknown') or 'orca_poll_unknown'}"
             _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, reason, exit_code=poll_rc)])

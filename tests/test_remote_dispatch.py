@@ -3946,7 +3946,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             ("cancelled", {"ok": True, "result": {"dispatchId": "ctx_poll01", "state": "cancelled"}}, "failed", 1, True),
             ("abandoned", {"ok": True, "result": {"dispatchId": "ctx_poll01", "state": "abandoned"}}, "failed", 1, True),
             ("waiting", {"ok": True, "result": {"dispatchId": "ctx_poll01", "state": "running", "waitingOnHuman": True}}, "needs_human", 20, False),
-            ("unknown", None, "failed", 0, False),
+            ("unknown", None, "failed", 24, False),
         ]
         for label, payload, exp_outcome, exp_rc, exp_release in cases:
             with self.subTest(case=label):
@@ -3964,9 +3964,18 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
                         return exec_local.CommandResult(0, "", "")
                     raise AssertionError(f"unexpected argv: {argv}")
 
-                cres = remote_dispatch.collect_remote(
-                    sub, ledger=ledger, placement="remote-a", config_dir=self.config_dir, runner=poll_runner, now=1700000010.0
+                collect_kw: Dict[str, Any] = dict(
+                    execution=sub, ledger=ledger, placement="remote-a", config_dir=self.config_dir,
+                    runner=poll_runner, now=1700000010.0,
                 )
+                if label == "unknown":
+                    now_m = [0.0]
+                    collect_kw["sleep"] = lambda s: now_m.__setitem__(0, now_m[0] + s)
+                    collect_kw["monotonic"] = lambda: now_m[0]
+                    with patch.object(remote_dispatch, "MAX_MISSING_POLL_S", 120.0):
+                        cres = remote_dispatch.collect_remote(**collect_kw)
+                else:
+                    cres = remote_dispatch.collect_remote(**collect_kw)
                 self.assertEqual((cres.outcome, cres.exit_code), (exp_outcome, exp_rc))
                 release_calls = [c for c in calls if "worker-release" in c]
                 self.assertEqual(len(release_calls), 1 if exp_release else 0)

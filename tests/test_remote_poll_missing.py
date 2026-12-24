@@ -5,8 +5,10 @@ import dataclasses
 import json
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from tests import test_remote_dispatch
+from tests._helpers_remote_dispatch import codex_remote_lanes, git_stdio_tuple
 from tests._helpers_remote_dispatch import remote_submit_event, submit_ok
 from workro import accept, exec_local, orca_remote, remote_dispatch
 from workro.ledger import Ledger
@@ -108,6 +110,13 @@ class RemotePollMissingTests(unittest.TestCase):
     def assert_collected(self, result):
         self.assertEqual((result.outcome, result.reason, result.commit), ("pushed", "pushed", self.pushed), result)
 
+    def assert_missing_window_end(self, result, rows, reason):
+        """After 120 seconds of missing worker-show observations the attempt stays open for another collect."""
+        self.assertEqual((result.outcome, result.reason, result.exit_code, result.commit), ("failed", reason, 24, None))
+        self.assertEqual([(row["type"], row["state"], row["status"], row["reason"], row["exit_code"]) for row in rows],
+                         [("receipt", "retryable_failed", "backpressure", reason, 24)])
+        self.assertEqual(set(self.verbs), {"worker-show"})
+
     def assert_unknown(self, result, rows, outcome, reason, rc):
         """The result and the single row that such an end has always produced."""
         self.assertEqual((result.outcome, result.reason, result.exit_code, result.commit), (outcome, reason, rc, None))
@@ -130,7 +139,7 @@ class RemotePollMissingTests(unittest.TestCase):
         for kind, (step, reason, rc) in MISSING.items():
             with self.subTest(kind=kind):
                 result, rows = self.collect(lambda now, n: step)
-                self.assert_unknown(result, rows, "failed", reason, rc)
+                self.assert_missing_window_end(result, rows, reason)
                 # The first failure is seen when its call ends; a timed-out call costs poll_s more each time.
                 cost = CALL_S if kind == "timeout" else 0.0
                 self.assertEqual(self.now, cost + 120.0)
@@ -141,7 +150,7 @@ class RemotePollMissingTests(unittest.TestCase):
             with self.subTest(last=last):
                 other = "empty" if last == "exit_1" else "exit_1"
                 result, rows = self.collect(lambda now, n: RUNNING if n == 1 else MISSING[last if now >= 120 else other][0])
-                self.assert_unknown(result, rows, "failed", *MISSING[last][1:])
+                self.assert_missing_window_end(result, rows, MISSING[last][1])
 
     def test_b_poll_interval_cannot_extend_the_missing_window(self):
         step, reason, rc = MISSING["exit_1"]
@@ -149,14 +158,14 @@ class RemotePollMissingTests(unittest.TestCase):
             with self.subTest(interval=interval):
                 self.fx._write_orca_local_exec(orca_overrides={"poll_interval_s": interval})
                 result, rows = self.collect(lambda now, n: step if now < 120 else SUCCEEDED, timeout=timeout)
-                self.assert_unknown(result, rows, "failed", reason, rc)
+                self.assert_missing_window_end(result, rows, reason)
                 self.assertEqual((self.now, len(self.verbs)), (120, calls))
 
     def test_b_poll_in_flight_at_expiry(self):
         self.fx._write_orca_local_exec(orca_overrides={"poll_interval_s": 119})
         failure, reason, rc = MISSING["exit_1"]
         result, rows = self.script(failure, MISSING["timeout"][0])
-        self.assert_unknown(result, rows, "failed", *MISSING["timeout"][1:])
+        self.assert_missing_window_end(result, rows, MISSING["timeout"][1])
         self.assertEqual(self.now, 120)  # The second call had only one second left.
 
         def late_success(now, n):
@@ -166,7 +175,7 @@ class RemotePollMissingTests(unittest.TestCase):
             return SUCCEEDED
 
         result, rows = self.collect(late_success)
-        self.assert_unknown(result, rows, "failed", reason, rc)
+        self.assert_missing_window_end(result, rows, reason)
 
     def test_c_a_good_answer_starts_the_count_again(self):
         good = {
@@ -229,6 +238,81 @@ class RemotePollMissingTests(unittest.TestCase):
                 result, rows = self.script(step)
                 self.assert_unknown(result, rows, "failed", reason, rc)
                 self.assertEqual((self.verbs, self.sleeps), (["worker-show"], []))
+
+    def test_e_clear_wrong_after_some_missing_observations_still_final(self):
+        failure = MISSING["exit_1"][0]
+        wrong, reason, rc = CLEAR_WRONG["other_dispatch"]
+        result, rows = self.script(failure, failure, wrong)
+        self.assert_unknown(result, rows, "failed", reason, rc)
+        self.assertEqual(self.verbs, ["worker-show"] * 3)
+
+    def test_f_second_collect_after_missing_window_takes_pushed_branch(self):
+        ledger = Ledger(str(self.fx.root / "state-poll-retry-collect"))
+        sub = submit_ok(self.fx._make_record(node_id=NODE, task_id=TASK), ledger, self.fx.config_dir, DID)
+        before = len(ledger.read_events())
+        step = MISSING["exit_1"][0]
+        now, verbs, sleeps = 0.0, [], []
+
+        def exhaust_runner(argv, **kwargs):
+            verbs.append(argv[2])
+            self.assertEqual(argv[2], "worker-show")
+            return step
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            nonlocal now
+            now += seconds
+
+        first = remote_dispatch.collect_remote(
+            sub, ledger=ledger, placement="remote-a", config_dir=self.fx.config_dir, runner=exhaust_runner,
+            now=1700000010.0, sleep=sleep, monotonic=lambda: now)
+        reason = MISSING["exit_1"][1]
+        first_rows = [{k: row.get(k) for k in ("type", "state", "status", "reason", "exit_code")} for row in ledger.read_events()[before:]]
+        self.assertEqual((first.outcome, first.reason, first.exit_code), ("failed", reason, 24))
+        self.assertEqual(first_rows, [{"type": "receipt", "state": "retryable_failed", "status": "backpressure", "reason": reason, "exit_code": 24}])
+
+        verbs.clear()
+        sleeps.clear()
+        now = 0.0
+        poll_n = 0
+
+        def recover_runner(argv, **kwargs):
+            nonlocal poll_n
+            verbs.append(argv[2])
+            if argv[2] == "worker-release":
+                return Result(0, "", "")
+            poll_n += 1
+            return RUNNING if poll_n == 1 else SUCCEEDED
+
+        second = remote_dispatch.collect_remote(
+            sub, ledger=ledger, placement="remote-a", config_dir=self.fx.config_dir, runner=recover_runner,
+            now=1700000020.0, sleep=sleep, monotonic=lambda: now)
+        self.assert_collected(second)
+        self.assertEqual(verbs, ["worker-show", "worker-show", "worker-release"])
+
+    def test_g_cli_collect_reports_retryable_after_missing_window(self):
+        fx = self.fx
+        fx._write_orca_local_exec(lanes=codex_remote_lanes())
+        node, did = "n-cli-miss", "ctx_climiss1"
+        fx.intake_plan_claim(item_ref=node, owned_files=["src/app.py"])
+        self.assertEqual(fx.route_node(node)[0], 0)
+
+        def orch_runner(argv, **kwargs):
+            if argv and argv[0] == "git":
+                return git_stdio_tuple(argv, **kwargs)
+            if "worker-start" in argv:
+                return Result(0, json.dumps({"ok": True, "result": {"dispatchId": did}}), "")
+            if "worker-show" in argv:
+                return Result(0, "", "")
+            if "worker-release" in argv:
+                return Result(0, "", "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        self.assertEqual(fx.invoke("dispatch", node, "--spec-file", str(fx.spec_file), runner=orch_runner)[0], 0)
+        with patch.object(remote_dispatch, "MAX_MISSING_POLL_S", 0.0):
+            code, rows, _ = fx.invoke("collect", node, runner=orch_runner)
+        self.assertEqual((code, rows[0]["exit_code"], rows[0]["reason"]), (1, 24, "collect_empty_orca_output"))
+        self.assertTrue(rows[0]["retryable"])
 
     def test_e_a_changed_configuration_ends_it_before_the_next_call(self):
         for overrides, reason in (({"enabled": False}, "remote_a_orca_unconfigured"),
