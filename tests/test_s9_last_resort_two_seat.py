@@ -1518,6 +1518,77 @@ class LastResortTwoSeatTests(unittest.TestCase):
                 self.assertEqual(rows_b[0]["decision"]["account"], "acct-agy-1")
                 self.assertIs(rows_b[0]["decision"].get("last_resort"), True)
 
+    def test_rerouted_blind_seat_defers_security_family_while_alternatives_exist(self) -> None:
+        """Blind re-read prefers another family over sharing security's when lineage holds a routed security seat."""
+        routing, lanes, base_snapshot = self._background_bundle(include_normal_openai=True)
+        routing["group_members"]["Claude and GPT models"] = ["acct-agy-1", "acct-agy-2"]
+
+        def fresh_retry_state(cursor_state: str) -> tuple[str, Path, str, dict]:
+            snapshot = copy.deepcopy(base_snapshot)
+            for acct in snapshot["accounts"]:
+                if acct["group"] == "Claude and GPT models":
+                    acct["state"] = "enough"
+                    acct["windows"] = {"5h": 80, "7d": 80}
+                if acct["lane"] == "cursor":
+                    acct["state"] = cursor_state
+                    acct["windows"] = {"5h": 80, "7d": 80} if cursor_state == "enough" else {"5h": 0, "7d": 0}
+            snapshot["accounts"].append(
+                _account("acct-agy-2", lane="agy", family="anthropic", group="Claude and GPT models", state="enough"),
+            )
+            state_dir, config_dir, ho_dir = self._new_case_dirs()
+            self._write_configs(config_dir, routing=routing, lanes=lanes)
+            self._seed_writer_done(
+                state_dir, config_dir, ho_dir,
+                writer_family="openai", writer_model="gpt-5.4",
+                writer_lane="codex-local", writer_account="acct-codex-1",
+            )
+            p1 = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir,
+                review_id="task-1-rev-blind_primary", role="blind_primary", writer_family="openai",
+            )
+            self._seed_blind_seat(
+                state_dir, p1, lane="agy-local", agent="agy",
+                family="google", model="gemini-2.5-pro", account="acct-agy-1",
+            )
+            s1 = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir,
+                review_id="task-1-rev-blind_secondary", role="blind_secondary", writer_family="openai",
+            )
+            self._seed_blind_seat(
+                state_dir, s1, lane="cursor-local", agent="cursor",
+                family="xai", model="grok-4.7", account="acct-cursor-1",
+            )
+            sec = self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir,
+                review_id="task-1-rev-security", role="security", writer_family="openai",
+            )
+            self._seed_blind_seat(
+                state_dir, sec, lane="agy-local", agent="agy",
+                family="anthropic", model="claude-opus-4-6", account="acct-agy-2",
+            )
+            Ledger(state_dir).append({
+                "type": "reject", "node": s1["node"], "reason": "invalid_verdict",
+                "attempt": s1["attempt"], "fence": s1["fence"], "timestamp": 1765360965.0,
+            })
+            retry_id = "task-1-rev-blind_secondary-verdict-retry"
+            self._intake_plan_claim_review(
+                state_dir, config_dir, ho_dir,
+                review_id=retry_id, role="blind_secondary", writer_family="openai",
+            )
+            return state_dir, config_dir, retry_id, snapshot
+
+        with self.subTest(cursor_enough=True):
+            state_dir, config_dir, retry_id, snapshot = fresh_retry_state("enough")
+            code, rows, err = self._route_cli(state_dir, config_dir, retry_id, snapshot)
+            self.assertEqual((code, rows[0].get("routed")), (0, True), (rows, err))
+            self.assertEqual(rows[0]["decision"]["family"], "xai")
+
+        with self.subTest(cursor_exhausted=True):
+            state_dir, config_dir, retry_id, snapshot = fresh_retry_state("exhausted")
+            code, rows, err = self._route_cli(state_dir, config_dir, retry_id, snapshot)
+            self.assertEqual((code, rows[0].get("routed")), (0, True), (rows, err))
+            self.assertEqual(rows[0]["decision"]["family"], "anthropic")
+
     def test_rerouted_blind_seat_respects_security_last_resort_only_on_same_attempt(self) -> None:
         """C & D: current security last_resort blocks a rerouted blind seat; ordinary or earlier-attempt security does not."""
         for sec_last_resort in (True, False):
