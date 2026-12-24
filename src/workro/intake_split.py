@@ -45,6 +45,12 @@ _SCOPE_TRIES, _SCOPE_PAUSE_S = 3, 2.0
 _GIT_FAILED = -1
 _sleep = time.sleep
 
+_GOAL_NOTE = (
+    "The whole goal follows, for comparison: do only the task above, with its own allowed files and verify commands. "
+    "Where the task above leaves out or changes a number, a name, a condition or a rule of the goal that concerns it, "
+    "the goal counts."
+)
+
 ORDER_TASK_ID = "order"
 PLAN_MARKER = ".plan-complete.json"
 _ORDER_FILES = (f"{ORDER_TASK_ID}.md", f"{ORDER_TASK_ID}.json", PLAN_MARKER)
@@ -349,7 +355,7 @@ def split_goal(
             )
     kept = _keep_order_text(plan, goal, repo_path, base_sha, repo_id=node["repo"], risk=risk, data_level=data_level)
     try:
-        paths = plan_check.emit_task_specs(kept or plan, out, checkout=repo_path)
+        paths = plan_check.emit_task_specs(kept or _with_goal(plan, goal_text), out, checkout=repo_path)
     except ValueError as exc:
         message = f"plan_check: {exc}"
         raise SplitRefused(_finding_kind(message, exc), message) from exc
@@ -357,6 +363,17 @@ def split_goal(
         # The helper ends every prompt with a line feed. The task file keeps the exact goal bytes.
         exec_local._atomic_write_bytes(str(paths[0].with_suffix(".md")), goal)
     return paths
+
+
+def _with_goal(plan: Mapping[str, Any], goal_text: str) -> Dict[str, Any]:
+    """Put the note and the whole goal below the words of the model in every task."""
+    fence = "`" * max(3, 1 + max(map(len, re.findall("`+", goal_text)), default=0))
+    # splitlines also ends a line where declared_files and the scope check do, so no order line stays bare.
+    goal = "".join(f"  {line}" for line in goal_text.splitlines(keepends=True))
+    below = f"\n{_GOAL_NOTE}\n\n{fence}\n{goal}" + ("" if goal.endswith("\n") else "\n") + f"{fence}\n"
+    tasks = [{**task, "task_prompt": task["task_prompt"] + ("" if task["task_prompt"].endswith("\n") else "\n") + below}
+             for task in plan["tasks"]]
+    return {**plan, "tasks": tasks}
 
 
 def _keep_order_text(
