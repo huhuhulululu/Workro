@@ -246,12 +246,17 @@ def _decision(directory, journal, repo):
 def _notice(directory, journal, deps, reason):
     marker = directory / ("stuck" if reason == "stuck" else "sweep-notified")
     try:
-        marker.touch(mode=0o600, exist_ok=False)
-    except FileExistsError:
-        return
-    fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
-                  next_step=f"Inspect run {directory.name}")
-    entry._send(deps, directory, fields, journal.get("origin"))
+        # Another sweep can arrive before notify records the in-flight report.
+        with ship.file_lock(directory / "sweep-notice.lock", readonly=False):
+            if marker.exists():
+                return
+            fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
+                          next_step=f"Inspect run {directory.name}")
+            outcome = deps.notify(directory, fields, journal.get("origin"), "handoff")
+            if outcome in ("sent", "unknown", "no_origin", "same_session"):
+                marker.touch(mode=0o600, exist_ok=False)
+    except Exception:
+        pass  # A busy lock or notification failure leaves the sweep decision intact.
 
 
 def resume_locked(directory, journal, deps, repo):

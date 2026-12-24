@@ -1,0 +1,123 @@
+"""Retry incomplete sweep warnings and deliver each report once."""
+from __future__ import annotations
+
+from pathlib import Path
+from unittest import mock
+import unittest
+
+from tests import test_entry_sweep as sweep
+from workro import entry, entry_sweep, host_reservations, notify
+
+
+class SweepNoticeTests(unittest.TestCase):
+    def setUp(self):
+        self.case = sweep.SweepTests()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.case.patch(mock.patch.object(entry_sweep.time, "sleep"))
+        self.case.doc.update(reason="head_moved", status="refused")
+        self.case.save()
+        self.marker = self.case.directory / "sweep-notified"
+        self.sweep = self.case.sweep
+        self.send = self.case.send
+
+    def test_failed_then_sent_one_message_and_marker(self):
+        self.send.side_effect = ["failed", "sent"]
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(self.send.call_count, 2)
+        self.sweep()
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_interrupted_send_ignores_previous_report(self):
+        fields = dict(repo=sweep.REPO, phase="drive", state="waiting", reason="awaiting_files")
+        self.assertEqual(notify.notify(self.case.directory, fields, self.case.doc["origin"], "handoff"), "sent")
+        self.send.reset_mock()
+        with mock.patch.object(notify, "write_report", side_effect=OSError):
+            self.assertEqual(self.sweep(), "head_moved")
+        self.assertFalse(self.marker.exists())
+        self.send.assert_not_called()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.send.assert_called_once()
+        self.assertTrue(self.marker.exists())
+
+    def test_overlapping_sweeps_send_once(self):
+        during_send = []
+
+        def overlap(*args):
+            self.send.side_effect = None
+            during_send.append((self.sweep(), self.marker.exists()))
+            return "sent"
+
+        self.send.side_effect = overlap
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(during_send, [("head_moved", False)])
+        self.send.assert_called_once()
+        self.assertTrue(self.marker.exists())
+
+    def test_unknown_writes_marker_no_second_try(self):
+        self.send.return_value = "unknown"
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
+        self.send.assert_called_once()
+        (self.case.directory / "notify.json").unlink()
+        self.send.reset_mock()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.send.assert_not_called()
+
+    def test_no_origin_gets_marker(self):
+        self.case.save(origin=None)
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
+        self.send.assert_not_called()
+
+    def test_kill_between_send_and_marker_no_second_message(self):
+        with mock.patch.object(Path, "touch", autospec=True, side_effect=KeyboardInterrupt) as touch:
+            with self.assertRaises(KeyboardInterrupt):
+                self.sweep()
+        self.assertEqual(touch.call_args.args[0], self.marker)
+        self.assertFalse(self.marker.exists())
+        self.send.assert_called_once()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
+        self.send.assert_called_once()
+
+    def test_marker_write_error_preserves_reason(self):
+        with mock.patch.object(Path, "touch", side_effect=PermissionError):
+            self.assertEqual(self.sweep(), "head_moved")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
+        self.send.assert_called_once()
+
+    def test_two_runs_first_unwarnable_still_sweeps_second(self):
+        other = self.case.state / "entry" / "other"
+        engine = other / "engine"
+        engine.mkdir(parents=True)
+        ledger = engine / "ledger.jsonl"
+        ledger.write_text("")
+        sweep.age(ledger)
+        host_reservations.register_state_dir(engine)
+        journal = other / "journal.json"
+        entry._write_json(journal, dict(self.case.doc, run="other", state_dir=str(engine)))
+        sweep.age(journal)
+        self.send.side_effect = ["failed", "sent"]
+        results_rc, results, _ = self.case.command("go", "--sweep", "--repo", sweep.REPO)
+        self.assertEqual(results_rc, 0)
+        self.assertEqual((results.get(self.case.directory.name), results.get("other")), ("head_moved", "head_moved"))
+        self.assertFalse(self.marker.exists())
+        self.assertTrue((other / "sweep-notified").exists())
+        self.assertEqual(self.send.call_count, 2)
+        self.send.reset_mock()
+        self.send.side_effect = None
+        self.send.return_value = "sent"
+        self.sweep()
+        self.send.assert_called_once()
+        self.assertTrue(self.marker.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
