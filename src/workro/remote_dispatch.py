@@ -3089,10 +3089,20 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     return result
 
 
+def parse_quota_time(raw: str) -> Optional[datetime.datetime]:
+    try:
+        return readings._parse_iso(raw)
+    except OverflowError:  # The UTC offset can push the date outside the datetime range.
+        return None
+
+
 def read_quota_holds(config_dir, after: float) -> Dict[str, float]:
     """Return the lanes whose quota hold ends strictly later than after; a bad file holds none."""
     try:
-        doc = policy.read_config_object(policy.resolve_config_dir(config_dir) / "quota-holds.json")
+        directory = policy.resolve_config_dir() if config_dir is None else policy.resolve_config_dir(config_dir)
+        doc = policy.read_config_object(directory / "quota-holds.json")
+        # The config reader accepts NaN and Infinity, even inside nested values.
+        json.dumps(doc, allow_nan=False)
     except (OSError, ValueError, RuntimeError):
         return {}
     return {lane: until for lane, until in doc.items() if type(until) in (int, float) and until > after}
@@ -3100,12 +3110,13 @@ def read_quota_holds(config_dir, after: float) -> Dict[str, float]:
 
 def _hold_quota_lane(lane: str, stderr: str, config_dir, ts: float) -> None:
     """Hold a refused lane until the latest reset time that the refusal names."""
-    resets = [dt for raw in _QUOTA_RESET_RE.findall(stderr) if (dt := readings._parse_iso(raw)) is not None]
-    until = int(max(resets).timestamp()) if resets else 0
-    if until <= ts:
+    resets = [dt for raw in _QUOTA_RESET_RE.findall(stderr) if (dt := parse_quota_time(raw)) is not None]
+    if not resets or (until := max(resets).timestamp()) <= ts:
         return
     try:
-        accept.write_json(policy.resolve_config_dir(config_dir) / "quota-holds.json", {**read_quota_holds(config_dir, ts), lane: until})
+        holds = read_quota_holds(config_dir, ts)
+        holds[lane] = int(until)
+        accept.write_json(policy.resolve_config_dir(config_dir) / "quota-holds.json", holds)
     except OSError:
         pass
 

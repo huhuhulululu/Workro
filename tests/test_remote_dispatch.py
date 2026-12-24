@@ -1833,6 +1833,43 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         holds = self._refuse_for_quota("session 4%（2001-01-01T00:00:00Z 重置） weekly 4%（2002-01-01T00:00:00Z 重置）")
         self.assertFalse(holds.exists())
 
+    def test_quota_refusal_skips_a_reset_that_overflows_in_utc(self) -> None:
+        holds = self._refuse_for_quota("session 4%（9999-12-31T23:59:59-01:00 重置） weekly 4%（2099-01-01T00:00:00Z 重置）")
+        self.assertEqual(json.loads(holds.read_text(encoding="utf-8")), {"codex-vm": 4070908800})
+
+    def test_quota_hold_ignores_an_unrepresentable_route_time(self) -> None:
+        from workro import dispatch
+
+        (self.config_dir / "quota-holds.json").write_text('{"codex-vm":4070908800}', encoding="utf-8")
+        router = Mock(return_value={"reason": "no_legal_candidate"})
+        dispatch.route_after_dispatch_failures(router, {"id": "impl-1"}, {}, {}, "0001-01-01T00:00:00+01:00",
+                                               events=[], attempt=1, fence=1)
+        self.assertEqual(router.call_args.kwargs["excluded_lanes"], set())
+
+    def test_quota_hold_ignores_malformed_json_constants(self) -> None:
+        holds = self.config_dir / "quota-holds.json"
+        for index, raw in enumerate(('{"codex-vm":Infinity}', '{"codex-vm":4070908800,"other":NaN}')):
+            with self.subTest(raw=raw):
+                holds.write_text(raw, encoding="utf-8")
+                self.assertEqual(self._route_in_new_run(f"impl-{index + 1}")["decision"]["lane_id"], "codex-vm")
+
+    def test_quota_hold_preserves_the_cap_wait_of_a_lane_with_the_same_prefix(self) -> None:
+        local = "codex-vm/local"
+        lanes = self.config_dir / "lanes.json"
+        doc = json.loads(lanes.read_text(encoding="utf-8"))
+        doc["lanes"][1]["id"] = local
+        lanes.write_text(json.dumps(doc), encoding="utf-8")
+        limits = self.config_dir / "limits.json"
+        doc = json.loads(limits.read_text(encoding="utf-8"))
+        doc["max_inflight_dispatches_by_lane"] = {local: 0}
+        limits.write_text(json.dumps(doc), encoding="utf-8")
+        (self.config_dir / "quota-holds.json").write_text('{"codex-vm":4070908800}', encoding="utf-8")
+        with patch.dict(os.environ, {"WORKRO_STATE_DIR": str(self.root / "state-impl-2")}):
+            row = self._route_in_new_run("impl-2", "--placement", local)
+        self.assertIn({"cand": f"{local}/gpt-5.4", "reason": "lane_inflight_cap"}, row["excluded"])
+        waits = [ev["reason"] for ev in Ledger(self.state).read_events() if ev.get("status") == "waiting"]
+        self.assertEqual(waits, ["lane_inflight_cap"])
+
     def test_dispatch_nonzero_scrubs_paths_tokens_emails_hostnames_and_caps_stderr_tail(self) -> None:
         # Build synthetic sensitive-shaped samples through tests.synthetic_shapes.
         home_policy = macos_home_path("alice", ".config", "workro", "repo-policy.json")
