@@ -32,6 +32,7 @@ from tests._helpers_cli_run import (  # noqa: E402
     materialize_e2e_operator,
     policy_docs,
     workro_remote,
+    write_json_docs,
     write_exec as _write_exec,
 )
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
@@ -316,15 +317,20 @@ elif cmd == "route":
         time.sleep(float(cfg["route_delay_s"]))
     placement = cfg.get("impl_placement", "local") if not is_rev else cfg.get("review_placement", "local")
     family = {{"blind_secondary": "google", "security": "xai"}}.get(ho.get("review_role"), "anthropic") if ho["risk_tier"] == "high" and is_rev else (cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a"))
+    if not is_rev and cfg.get("track_attempts") and cfg.get("impl_rework_family"):
+        route_att = db.get("attempts", {{}}).get(nid, 1)
+        if route_att >= 2:
+            family = cfg["impl_rework_family"]
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
     if "implement_route" in cfg.get("recorded", {{}}) and not is_rev:
         route_att = db.get("attempts", {{}}).get(nid, 1)
         append_ledger({{"type": "route", "node": nid, "attempt": route_att, "fence": route_att, "placement": placement}})
-    db["routed"][nid] = {{"placement": placement, "family": family}}
+    _model = {{"openai": "gpt-6.2-astra", "google": "gemini-4-neon", "anthropic": "claude-fable-5-2"}}.get(family, "m1")
+    db["routed"][nid] = {{"placement": placement, "family": family, "model": _model}}
     save_db()
-    print(json.dumps({{"routed": True, "decision": {{"placement": placement, "family": family, "agent": "agy", "model": "m1", "lane_id": "l1"}}}}))
+    print(json.dumps({{"routed": True, "decision": {{"placement": placement, "family": family, "agent": "agy", "model": _model, "lane_id": "l1", "effort": "high"}}}}))
 elif cmd == "dispatch":
     nid = args[1]
     spec_file = args[args.index("--spec-file") + 1]
@@ -363,7 +369,7 @@ elif cmd == "dispatch":
         did += "_retry"
     wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
     binding = {{}} if is_rev else {{"attempt": cur_att, "fence": cur_att, "branch": "workro/" + nid}}
-    append_ledger({{"type": "submit", "node": nid, **binding, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "sample_ref": did}})
+    append_ledger({{"type": "submit", "node": nid, **binding, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": rt["family"], "model": rt.get("model", "m1"), "effort": "high", "risk": ho["risk_tier"], "sample_ref": did}})
     if is_rev:
         vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
         Path(vp).parent.mkdir(parents=True, exist_ok=True)
@@ -419,7 +425,7 @@ elif cmd == "report":
         append_ledger({{"type": "receipt", "node": nid, "attempt": cur_att, "fence": cur_att, "sample_ref": rep.get("dispatchId"), "status": "failed", "state": "failed", "sha": ho["base_sha"], "family": rt["family"], "exit_code": 1, "reason": "local_report_failed"}})
         print(json.dumps({{"reported": False, "status": "failed", "reason": "local_report_failed"}}))
         raise SystemExit(1)
-    ev = {{"type": "receipt", "node": nid, "attempt": cur_att, "fence": cur_att, "status": "completed", "sha": ho["base_sha"], "family": rt["family"], "exit_code": 0}}
+    ev = {{"type": "receipt", "node": nid, "attempt": cur_att, "fence": cur_att, "status": "completed", "sha": ho["base_sha"], "family": rt["family"], "model": rt.get("model", "m1"), "effort": "high", "exit_code": 0}}
     if rep.get("dispatchId"):
         ev["sample_ref"] = rep["dispatchId"]
     if ho["kind"] == "implement":
@@ -1069,6 +1075,7 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         self._write_stubs(workro_overrides={
             "track_attempts": True,
             "impl_family": "openai",
+            "impl_rework_family": "google",
             "review_family": "anthropic",
             "review_verdict": "reject: fix note.txt",
             "impl_report_fail_attempt": 2,
@@ -2689,10 +2696,35 @@ class _WorkroRunRealEndToEndBase:
         subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
         return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
 
+    def _enable_rework_peer_writers(self) -> None:
+        """Round-two rework needs a non-openai implement family once plain-text refusal escalates."""
+        routing_path = self.cfg_dir / "routing.json"
+        lanes_path = self.cfg_dir / "lanes.json"
+        routing = json.loads(routing_path.read_text())
+        if any(rating.get("id") == "impl-agy" for rating in routing["ratings"]):
+            return
+        lanes = json.loads(lanes_path.read_text())
+        impl = next(rating for rating in routing["ratings"] if rating.get("task_type") == "implement")
+        cloud_lane = lanes["lanes"][0]
+        routing["ratings"].append(dict(
+            impl, id="impl-agy", agent="agy", family="google", group="Gemini Models", model="gemini-4-neon",
+            source="catalog/model-info.json#gemini-4-neon/high", effort="high", priority=1,
+        ))
+        routing["groups"]["Gemini Models"] = ["google"]
+        routing["group_members"]["Gemini Models"] = ["acct-g1"]
+        lanes["lanes"].append(dict(cloud_lane, id="agy-rework-google", agent="agy", orca_agent="antigravity", account_lane="agy", priority=1))
+        routing_path.write_text(json.dumps(routing))
+        lanes_path.write_text(json.dumps(lanes))
+        with self.cap_script.open("a") as capacity:
+            capacity.write(
+                "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
+            )
+
     def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None):
         # Each script invocation reports the tip for its own attempt-numbered branch (real pushed commits).
         wrapper = self.tmp / "dispatch.sh"
         tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
+        self._enable_rework_peer_writers()
         self.attempt_tips = {2: self._push_child(tip, "workro/r-impl-attempt-2")}
         self.attempt_tips[3] = self._push_child(self.attempt_tips[2], "workro/r-impl-attempt-3")
         # rework_wait runs only in the attempt-2 `wait`, i.e. after the rework writer was confirmed submitted.
@@ -2705,11 +2737,16 @@ class _WorkroRunRealEndToEndBase:
         proc = self._run_real_driver("r", {"FAKE_WAIT_COMMIT": tip}, extra_args, review_budget)
         calls = [args for args in self._parse_dispatch_calls() if args[0] != "wait"]
         tasks = [args[args.index("--task") + 1] for args in calls]
-        self.assertEqual(tasks, ["r-impl", *[f"r-impl-attempt-{i}" for i in range(2, len(decisions)+1)]], proc.stderr)
+        expected_tasks = ["r-impl", *[f"r-impl-attempt-{i}" for i in range(2, len(decisions)+1)]]
+        if proc.returncode == 0:
+            self.assertEqual(tasks, expected_tasks, proc.stderr)
+        else:
+            self.assertEqual(tasks[: len(expected_tasks)], expected_tasks[: len(tasks)], proc.stderr)
         self.assertEqual([args[args.index("--base")+1] for args in calls], [self.base_sha, tip, self.attempt_tips[2]][:len(tasks)])
-        for index, args in enumerate(calls[1:]):
-            prompt = Path(args[args.index("--prompt-file")+1]).read_text()
-            self.assertIn(decisions[index], prompt)
+        if proc.returncode == 0:
+            for index, args in enumerate(calls[1:]):
+                prompt = Path(args[args.index("--prompt-file")+1]).read_text()
+                self.assertIn(decisions[index], prompt)
         return proc
 
     def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH, *, third_reviewer=True):
@@ -3016,12 +3053,16 @@ raise SystemExit(cli.main(args))
         self.assertFalse(self.gh_log.exists())
 
     def test_second_valid_block_on_codex_stops_before_third_writer(self):
+        """Round-1 prose escalates to a google peer; the round-2 JSON block leaves no third family."""
         block = json.dumps({"findings": [{"location": "note.txt:1", "invariant": "keep whitespace", "reproducer": "compare indent"}]})
         proc = self._rework_run(["reject: first finding", block])
         self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("needs_human", proc.stderr)
         state = json.loads((self.state_dir / "runs/r/review-state.json").read_text())
         self.assertEqual(state["escalation"], "needs_human")
         self.assertFalse(self.gh_log.exists())
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertLessEqual(len([e for e in events if e.get("node") == "r-impl" and e.get("type") == "submit"]), 2)
 
     def test_second_block_escalates_writer_and_rebinds_review(self):
         """Two evidence-backed blocks escalate a non-openai writer to codex and rebind review.

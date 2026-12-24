@@ -255,12 +255,12 @@ raise SystemExit(process.returncode)
         state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
         self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
 
-    def test_w5_unbacked_rejection_keeps_the_same_writer(self):
+    def test_w5_plain_text_rejection_escalates_the_rewriter(self):
         self.configure_family(codex=True, decisions=("reject: preserve whitespace in note.txt", "approve"))
         proc = self._run_rework()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.route_args(), [[], []])
-        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "anthropic")])
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"]])
+        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "openai")])
 
     def test_w7_round_three_after_openai_prefers_an_unused_family(self):
         self.configure_family(codex=True, decisions=("block", "block", "approve"))

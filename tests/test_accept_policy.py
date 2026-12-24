@@ -33,7 +33,19 @@ class TestReviewVerdict(unittest.TestCase):
         self.assertEqual(accept.writer_escalation(["google", "google", "openai"], rejection), "needs_human")
         self.assertEqual(accept.writer_escalation(["google", "google", "openai", "openai"], rejection), "needs_human")
         self.assertEqual(accept.writer_escalation(["openai", "openai"], rejection), "needs_human")
-        self.assertEqual(accept.writer_escalation(["google", "google"], [("rev", "report", "reject: note")]), "same_writer")
+        self.assertEqual(accept.writer_escalation(["openai", "google"], rejection), "needs_human")
+        self.assertEqual(accept.writer_escalation(["google", "google"], [("rev", "report", "reject: note")]), "escalated")
+        plain = "L001:\tmissing guard on empty input\nL002:\tThe Invariant requires a stable snapshot\nL003:\tReproducer: submit twice and compare"
+        self.assertEqual(accept.writer_escalation(["openai"], [("rev", "report", f"reject: {plain}")]), "escalated")
+        self.assertEqual(
+            accept.writer_escalation(
+                ["google", "openai"],
+                [("rev", "report", "reject: cloud prose"), ("rev2", "report", rejection[0][2])],
+            ),
+            "escalated",
+        )
+        self.assertEqual(accept.writer_escalation(["google"], [("rev", "report", "reject: ")]), "same_writer")
+        self.assertEqual(accept.writer_escalation(["cursor"], [("rev", "report", "reject: plain cloud refusal")]), "escalated")
 
     def test_complete_evidence_blocks_despite_speculation_and_baseline_labels(self):
         finding = {"category": "baseline speculation", "location": "src/parse.py:17",
