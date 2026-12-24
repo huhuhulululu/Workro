@@ -12,7 +12,7 @@ from workro import entry
 from workro.ledger import Ledger
 
 GOAL = "Deliver one small module."
-KEYS = set("run repo checkout base_sha risk goal_file origin started_at phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared split_via".split())
+KEYS = set("run repo checkout base_sha risk goal_file origin started_at auto_resume phase status reason next_command state_dir plan_dir specs wave wave_specs deferred children merges hosts engine_commit engine_prepared split_via".split())
 PHASES = ("handoff", "split", "drive", "ship")
 SHIP = dict(phase="ship", status="done", reason="deployed", next_command="", updates={"merges": {"1": "deadbeef", "2": "feedface"}})
 _drive = entry._drive
@@ -134,6 +134,7 @@ class EntryAcceptanceTests(unittest.TestCase):
         self.assertEqual(result["next_command"], f"manual resume {run.name}")
         self.assertEqual((run.stat().st_mode & 0o777, (run / "goal.md").read_text()), (0o700, GOAL))
         self.assertEqual(set(journal), KEYS)
+        self.assertIs(journal["auto_resume"], True)
         self.assertNotIn(GOAL, raw)
         self.assertEqual((journal["phase"], journal["deferred"], journal["wave"]), ("ship", ["b"], 1))
         self.assertEqual((journal["engine_commit"], journal["engine_prepared"], journal["state_dir"]), ("", False, str(run / "engine")))

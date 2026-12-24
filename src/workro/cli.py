@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, entry_wait, host_reservations, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
+from . import entry_sweep
 from . import doctor as workro_doctor
 from . import export as workro_export
 from . import lane_probe as workro_lane_probe
@@ -940,6 +941,9 @@ def _build_parser():
         "--repo",
         (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
         "--resume",
+        "--stop",
+        (("--sweep",), {"action": "store_true"}),
+        (("--auto-resume",), {"help": argparse.SUPPRESS}),
     ))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
@@ -2074,8 +2078,10 @@ def _workro_bin():
 
 
 @contextlib.contextmanager
-def _with_env(updates):
-    saved = {k: os.environ.get(k) for k in updates}
+def _with_env(updates, *, remove=()):
+    saved = {k: os.environ.get(k) for k in (*updates, *remove)}
+    for key in remove:
+        os.environ.pop(key, None)
     os.environ.update(updates)
     try: yield
     finally:
@@ -2086,9 +2092,13 @@ def _with_env(updates):
 
 class _GoDeps:
     wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
+    sweeping = False
+    notified_wait = None
+    on_wait = None
 
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)
+        self.launch_session = {}
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self._launch, self._config_checked, self._wave_commit = None, False, None
@@ -2098,7 +2108,10 @@ class _GoDeps:
         self.phases = {"handoff": self._handoff, "ship": self._ship}
 
     def clock(self): return time.time()
-    def sleep(self, seconds): time.sleep(seconds)
+    def sleep(self, seconds):
+        if self.on_wait:
+            self.on_wait()
+        time.sleep(seconds)
 
     @property
     def wait_deadline(self):
@@ -2156,7 +2169,7 @@ class _GoDeps:
 
         self._observe_peer_registry(register, announcing=True)
 
-    def peer_state_dirs(self):
+    def peer_state_dirs(self, *, timeout=None):
         def read(timeout):
             cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
             if not cfg_dir.exists():
@@ -2165,7 +2178,7 @@ class _GoDeps:
                 doc = host_reservations._read_registry_locked(cfg_dir)
                 return list(doc["state_dirs"])
 
-        return self._observe_peer_registry(read)
+        return self._observe_peer_registry(read) if timeout is None else read(timeout)
 
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
@@ -2211,7 +2224,7 @@ class _GoDeps:
             info = engine_checkout.prepare_engine_checkout(
                 config_dir=cfg_dir, environ=self.env, commit=commit, allow_create=allow_create,
             )
-            launch_env = engine_checkout.build_launch_env(info, self.env)
+            launch_env = engine_checkout.build_launch_env(info, self.env | self.launch_session)
         except engine_checkout.EngineCheckoutRefused as exc:
             print(f"engine_checkout: {exc.reason}: {exc.detail}", file=sys.stderr)
             raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
@@ -2443,7 +2456,11 @@ class _GoDeps:
     def pull(self, repo, pr):
         try: return ship.Hosted(repo).api(f"pulls/{pr}", reason="pr_unverified")
         except ship.Refused as exc: raise entry.PhaseRefused(str(exc), self.resume_command()) from exc
-    def request_signature(self, repo, pr, head, risk): return signature_request.request_signature(repo, pr, head, risk, ship.Hosted(repo))
+    def request_signature(self, repo, pr, head, risk):
+        reply = signature_request.request_signature(repo, pr, head, risk, ship.Hosted(repo))
+        if self.on_wait and reply.get("state") == "awaiting_signature":
+            self.on_wait("awaiting_signature", pr)
+        return reply
     def ship(self, argv):
         buf, extra = io.StringIO(), []
         if "--engine" not in argv and self._checkout: extra.extend(["--engine", self._checkout])
@@ -2465,10 +2482,16 @@ class _GoDeps:
             raise entry.PhaseRefused("engine_deploy_root_unset", self.resume_command())
         return shlex.join([str(root / "scripts/deploy-host.sh"), "deploy", commit])
     def notify(self, run_dir, fields, origin, message_type):
+        if self.notified_wait and fields["state"] == "waiting" and fields["reason"] == self.notified_wait:
+            return
         env = dict(self.env)
+        if self.sweeping:
+            for name in ORCA_SESSION_ENV:
+                env.pop(name, None)
         if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd
         # Every message of a run ends a wait of its starter, and a status message wakes nobody.
-        return notify.notify(run_dir, fields, origin, "handoff", env=env)
+        return notify.notify(run_dir, fields, origin, "handoff", env=env,
+                             timeout_s=1 if self.sweeping else notify.DEFAULT_TIMEOUT_S)
 
 
 def _go_journal(state_root, run_id):
@@ -2489,14 +2512,47 @@ def _go_deferred(state_root, run_id):
     return list(deferred) if isinstance(deferred, list) else []
 
 
+def _sweep_before_start(repo):
+    # Bound the entire scan, including filesystem reads and any notification calls.
+    try:
+        if not host_reservations.registry_path().exists():
+            return
+        scan = subprocess.run([_workro_bin(), "go", "--sweep", "--repo", repo], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=3)
+        if scan.stderr:
+            sys.stderr.write(scan.stderr)
+        elif scan.returncode:
+            print("workro go: sweep failed", file=sys.stderr)
+    except Exception as exc:
+        print(f"workro go: sweep failed ({type(exc).__name__})", file=sys.stderr)
+
+
 def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     deps = None
     state_root = None
     try:
-        state_root = Path(args.state_dir or _state_dir()).resolve()
+        state_root = None if args.sweep else Path(args.state_dir or _state_dir()).resolve()
         deps = _GoDeps(args, state_root, split_reply_source, split_route_fn, runner, gateway_runner)
-        result = (entry.resume(args.resume, state_root=state_root, deps=deps) if args.resume is not None
-                  else entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps))
+        if args.stop is not None:
+            return _emit_result(*entry_sweep.stop(state_root, args.stop))
+        if args.sweep:
+            deps.sweeping = True
+            try:
+                return _emit_result(0, entry_sweep.sweep(args.repo, deps, _workro_bin(), orca_session_env_error))
+            except Exception as exc:
+                print(f"workro go: sweep failed ({getattr(exc, 'code', type(exc).__name__)})", file=sys.stderr)
+                _emit({"reason": "sweep_failed"})
+                return 1
+        if args.resume is not None:
+            # Only split and drive launches borrow the sweeper's session. In particular,
+            # handoff and notify must observe a caller outside the starter's session.
+            if args.auto_resume is not None:
+                deps.launch_session = {k: deps.env.pop(k) for k in ORCA_SESSION_ENV if k in deps.env}
+            with _with_env({}, remove=deps.launch_session):
+                result = entry.resume(args.resume, state_root=state_root, deps=deps, auto_repo=args.auto_resume)
+        else:
+            _sweep_before_start(args.repo)
+            result = entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(delivery.accept._redact_error_text(str(exc)), file=sys.stderr)
         result = entry._refused("handoff", "entry_state_unavailable")
@@ -2521,7 +2577,15 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             return plan_check_main(["--", *paths])
         if args.command == "plan" and args.handover_id is None: parser.error("the following arguments are required: handover_id")
         if args.command == "go":
-            if args.resume is not None:
+            if args.auto_resume is not None and args.resume is None:
+                parser.error("--auto-resume requires --resume")
+            if args.sweep:
+                if not args.repo or any(value is not None for value in (args.requirement, args.resume, args.stop)):
+                    parser.error("--sweep requires only --repo")
+            elif args.stop is not None:
+                if any(value is not None for value in (args.requirement, args.repo, args.resume)):
+                    parser.error("--stop requires only a run id")
+            elif args.resume is not None:
                 if args.requirement is not None or args.repo is not None:
                     parser.error("--resume cannot be combined with requirement or --repo")
             elif not args.requirement or not args.requirement.strip() or not args.repo:

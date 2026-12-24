@@ -39,6 +39,9 @@ if args[:2] == ["orchestration", "worker-list"]: out({{"ok": True, "result": {{"
 if args[:2] == ["terminal", "close"]: out({{"ok": True, "result": {{"close": {{"handle": flag("--terminal"), "ptyKilled": True}}}}}})
 if args[:2] == ["orchestration", "worker-show"]:
     d = upd(lambda st: st["d"][flag("--dispatch")])
+    if (R / "hold-writer").exists() and flag("--dispatch") == "ctx_go_1":
+        (R / "polling-writer").touch()
+        d.update(state="running", liveness="running")
     out({{"ok": True, "result": {{"dispatchId": flag("--dispatch"), "runId": "r1", "taskId": "t1", "state": d["state"], "liveness": d["liveness"], "terminal": d["term"], "stage": "settled"}}}})
 if args[:2] == ["orchestration", "inbox"]:
     msgs = [{{"type": "worker_done", "payload": v}} for v in upd(lambda st: list(st["inbox"].values()))]
@@ -131,7 +134,7 @@ if args[0] == "api":
     if m := re.search(r"/pulls/(\\d+)$", ep): out(upd(lambda st: st["prs"][m.group(1)]))
     if m := re.search(r"/commits/([0-9a-f]{{40}})/statuses", ep):
         signed = upd(lambda st: st["signed"] is True or m.group(1) in (st["signed"] if isinstance(st["signed"], list) else ()))
-        out([{{"id": 1, "context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}] if signed else [])
+        out([{{"id": 1, "context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}] if signed or (R / "signed").exists() else [])
     if m := re.search(r"/issues/(\\d+)/comments", ep):
         n = m.group(1)
         out(upd(lambda st: (lst := st["comments"].setdefault(n, []), item := {{"id": len(lst) + 1, "body": body["body"], "user": {{"login": "operator"}}}}, lst.append(item))[1]) if post else upd(lambda st: st["comments"].get(n, [])))
