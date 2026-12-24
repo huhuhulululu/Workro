@@ -442,7 +442,7 @@ class BotRepoTests(unittest.TestCase):
         self.checks.clear()
         self.checks[7] = lambda: [check(status="IN_PROGRESS")] if self.now == 3600 else [check()]
         self.resume("ship", "done", "prs_open")
-        self.assertEqual((self.now, self.pauses[-1]), (3610, 10))
+        self.assertEqual((self.now, self.pauses[-1]), (3630, 30))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_optional_failures_refuse_first_wave_of_chain(self):
@@ -472,7 +472,7 @@ class BotRepoTests(unittest.TestCase):
         self.assertEqual(self.now, 3600)
         self.checks[7] = lambda: missing() if self.now == 3600 else [check()]
         self.resume("ship", "done", "prs_open")
-        self.assertEqual((self.now, self.pauses[-1]), (3610, 10))
+        self.assertEqual((self.now, self.pauses[-1]), (3630, 30))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_lost_pull_read_during_poll(self):
@@ -480,29 +480,29 @@ class BotRepoTests(unittest.TestCase):
         get_pull = self.api.side_effect
 
         def pull(path, *, reason):
-            if path == "pulls/7" and self.now == 10:
+            if path == "pulls/7" and self.now == 30:
                 raise ship.Refused("pr_unverified")
             return get_pull(path, reason=reason)
 
         self.api.side_effect = pull
-        self.checks[7] = lambda: [check(status="QUEUED")] if self.now < 30 else [check()]
+        self.checks[7] = lambda: [check(status="QUEUED")] if self.now < 90 else [check()]
         self.resume("ship", "done", "prs_open")
-        self.assertEqual(self.pauses, [10] * 3)
+        self.assertEqual(self.pauses, [30] * 3)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_empty_checks_need_confirmation(self):
         self.begin()
         self.checks[7] = lambda: [] if not self.now else [check("late", "FAILURE")]
         self.resume("ship", "refused", "checks_failed:late")
-        self.assertEqual(self.now, 10)
+        self.assertEqual(self.now, 30)
         self.checks[7] = []
         self.resume("ship", "done", "prs_open")
-        self.assertEqual(self.now, 70)
+        self.assertEqual(self.now, 90)
         self.pulls.clear()
         self.begin()
         self.checks[8] = []
         self.resume("ship", "done", "prs_open: no checks")
-        self.assertEqual(self.now, 130)
+        self.assertEqual(self.now, 150)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_head_moves_or_closes_while_pending(self):
@@ -519,7 +519,7 @@ class BotRepoTests(unittest.TestCase):
 
                 self.checks[7] = move
                 self.resume("ship", "refused", reason)
-                self.assertEqual(self.now, 10)
+                self.assertEqual(self.now, 30)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_merge_during_wait_records_commit_and_counts_only_open_checks(self):
@@ -539,10 +539,10 @@ class BotRepoTests(unittest.TestCase):
         self.begin()
         cancelled = check("macos-build", "CANCELLED", database_id=1, workflow="ci")
         self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"])
-        self.checks[7] = lambda: [cancelled, check("macos-build", None if self.now < 20 else "SUCCESS",
-                                                   "QUEUED" if self.now < 20 else "COMPLETED", database_id=2, workflow="ci")]
+        self.checks[7] = lambda: [cancelled, check("macos-build", None if self.now < 60 else "SUCCESS",
+                                                   "QUEUED" if self.now < 60 else "COMPLETED", database_id=2, workflow="ci")]
         self.resume("ship", "done", "prs_open")
-        self.assertEqual((self.now, self.job_calls), (20, [1]))
+        self.assertEqual((self.now, self.job_calls), (60, [1]))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_cancelled_without_machine_stops_waiting_and_resumes_green(self):
@@ -629,7 +629,7 @@ class BotRepoTests(unittest.TestCase):
 
         self.checks[7] = checks
         self.resume("ship", "done", "prs_open")
-        self.assertEqual((polls, self.pauses, self.job_calls), (3, [10, 10], [1]))
+        self.assertEqual((polls, self.pauses, self.job_calls), (3, [30, 30], [1]))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_only_workflow_specs_get_pinned_verify(self):

@@ -210,7 +210,7 @@ def wait_until_green(hosted, batch, binding, run_id, deadline, interval):
     limit, ask_at = deadline, time.monotonic()
     while True:
         if not signed and time.monotonic() >= ask_at:
-            state = signature_request.request_signature(hosted.repo, batch.pr, batch.head, batch.risk, hosted)["state"]
+            state = signature_request.request_signature(hosted.repo, batch.pr, batch.head, batch.risk, hosted, remember=False)["state"]
             signed = state == "signed"
             if not signed and state != "awaiting_signature":
                 refused = state in ("rejected", "invalid_signature")

@@ -2,9 +2,13 @@
 import argparse
 import json
 from itertools import count
+import time
 from types import SimpleNamespace
 
 from . import ship
+
+_SEEN = {}
+_REMEMBER_SECONDS = 600
 
 
 def _has_failed_status(hosted, task):
@@ -58,28 +62,60 @@ def _ask(hosted, task, tier):
     return waiting
 
 
-def request_signature(repo, pr, head, risk, hosted):
+def request_signature(repo, pr, head, risk, hosted, *, remember=True):
     """Return the verifier's decision or a head-specific request for signatures."""
+    key = None
     try:
         ship.require(isinstance(repo, str) and ship.REPO.fullmatch(repo) and ".." not in repo
                      and repo == hosted.repo, "invalid_repo")
         ship.require(type(pr) is int and pr > 0, "invalid_pr")
         ship.require(risk in ("small", "normal", "high"), "invalid_risk")
         task = SimpleNamespace(pr=pr, head=ship.sha(head, "invalid_head"), risk=risk)
+        key = (repo, pr, task.head, risk)
+        statuses = None
+        if remember:
+            try:
+                gate = ship._load_deploy_gate()
+                def read(endpoint, _sha, _label):
+                    return hosted.api_endpoint(endpoint, reason="statuses_unverified")
+                statuses = gate.fetch_head_statuses(None, hosted.repo, task.head, task.pr, api_json=read)
+            except ship.Refused:
+                _SEEN.pop(key, None)
+                statuses = None
+            except gate.SignatureCheckError:
+                _SEEN.pop(key, None)
+                statuses = None
+            else:
+                seen = _SEEN.get(key)
+                if seen is not None and time.monotonic() - seen[1] < _REMEMBER_SECONDS and seen[0] == statuses:
+                    return {"state": "awaiting_signature"}
         try:
             hosted.check_open([task])
         except ship.Refused as exc:
             if str(exc) in ("signature_untrusted", "signer_matches_merger"):
-                return {"state": "invalid_signature"}
-            if str(exc) not in ("review_not_success", "blind_not_success"):
-                raise
-            if _has_failed_status(hosted, task):
-                return {"state": "rejected"}
-            return _ask(hosted, task, exc.tier)
-        return {"state": "signed"}
+                result = {"state": "invalid_signature"}
+            else:
+                if str(exc) not in ("review_not_success", "blind_not_success"):
+                    raise
+                if _has_failed_status(hosted, task):
+                    result = {"state": "rejected"}
+                else:
+                    result = _ask(hosted, task, exc.tier)
+        else:
+            result = {"state": "signed"}
+        if remember:
+            if statuses is not None and result.get("state") == "awaiting_signature" and "request_unconfirmed" not in result:
+                _SEEN[key] = (statuses, time.monotonic())
+            else:
+                _SEEN.pop(key, None)
+        return result
     except ship.Refused as exc:
+        if remember and key is not None:
+            _SEEN.pop(key, None)
         return {"state": "head_moved" if str(exc) == "pr_head_mismatch" else str(exc)}
     except (KeyError, TypeError, AttributeError, IndexError):
+        if remember and key is not None:
+            _SEEN.pop(key, None)
         return {"state": "signature_request_unverified"}
 
 
@@ -95,7 +131,7 @@ def main(argv=None):
     except ValueError:
         result = {"state": "invalid_pr"}
     else:
-        result = request_signature(args.repo, pr, args.head, args.risk, ship.Hosted(args.repo))
+        result = request_signature(args.repo, pr, args.head, args.risk, ship.Hosted(args.repo), remember=False)
     print(json.dumps(result))
     return {"signed": 0, "awaiting_signature": 20}.get(result["state"], 3)
 
