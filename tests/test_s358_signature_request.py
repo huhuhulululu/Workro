@@ -11,7 +11,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from tests.test_s2_signatures import HEAD_A, OLD_HEAD, REPO, _st, _write_600
-from workro import signature_request
+from workro import ship, signature_request
 
 
 ACTOR, SIGNER, OTHER = "operator", "signer", "outsider"
@@ -22,6 +22,7 @@ PATH_REASON = "The change touches a protected path."
 
 class SignatureRequestTests(unittest.TestCase):
     def setUp(self):
+        signature_request._SEEN.clear()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(os.path.realpath(tmp.name))
@@ -189,3 +190,95 @@ class SignatureRequestTests(unittest.TestCase):
         self.pr["changed_files"] = 1
         self.invoke("awaiting_signature", writes=1)
         self.assertEqual(self.comments[0]["body"], self.posts[0])
+
+    def ask(self, state, *, reads=None, risk="normal", head=HEAD_A, gh=None, **options):
+        """Call the function directly. With reads, expect only that many status reads and nothing else."""
+        self.requests.clear()
+        with patch.object(subprocess, "run", gh or self.fake_gh):
+            result = signature_request.request_signature(REPO, 7, head, risk, ship.Hosted(REPO), **options)
+        self.assertEqual(result, state if isinstance(state, dict) else {"state": state})
+        if reads is None:
+            self.assertIn(f"repos/{REPO}/pulls/7", self.requests)
+        else:
+            self.assertEqual(self.requests, [f"repos/{REPO}/commits/{head}/statuses"] * reads)
+
+    def test_unchanged_statuses_cost_one_read_until_a_change(self):
+        self.statuses = [_st("88/review", "pending", SIGNER)]
+        self.ask("awaiting_signature")
+        self.ask("awaiting_signature", reads=1)
+        self.ask("awaiting_signature", reads=1)
+        self.assertEqual(len(self.posts), 1)
+        self.ask("awaiting_signature", risk="high")  # Another risk is another question.
+        self.statuses.insert(0, _st("88/review", "success", SIGNER))
+        self.ask("signed")
+        self.ask("signed")  # Only the full check answers signed.
+
+    def test_rejection_is_reported_at_the_next_call(self):
+        self.ask("awaiting_signature")
+        self.statuses = [_st("88/review", "failure", SIGNER)]
+        self.ask("rejected")
+        self.assertEqual(signature_request._SEEN, {})
+
+    def test_signature_during_a_call_is_seen_at_the_next(self):
+        # Read 1 is the short read. Reads 2 and 3 belong to the full check.
+        for after, risk, context, following in ((1, "high", "88/blind", "awaiting_signature"),
+                                                (2, "normal", "88/review", "signed")):
+            with self.subTest(after=after):
+                signature_request._SEEN.clear()
+                self.statuses = []
+
+                def signing(argv, **kwargs):
+                    reply = self.fake_gh(argv, **kwargs)
+                    if sum(path.endswith("/statuses") for path in self.requests) == after and not self.statuses:
+                        self.statuses = [_st(context, "success", SIGNER)]
+                    return reply
+
+                self.ask("awaiting_signature", risk=risk, gh=signing)
+                self.assertTrue(self.statuses)
+                self.ask(following, risk=risk)
+
+    def test_full_check_runs_again_at_600_seconds(self):
+        with patch.object(signature_request, "time") as clock:
+            clock.monotonic.return_value = 1000
+            self.ask("awaiting_signature")
+            clock.monotonic.return_value = 1599
+            self.ask("awaiting_signature", reads=1)
+            clock.monotonic.return_value = 1600  # The short answer did not renew the entry.
+            self.ask("awaiting_signature")
+            self.ask("awaiting_signature", reads=1)
+
+    def test_failed_short_read_leads_to_the_full_check(self):
+        def failing(argv, **kwargs):
+            reply = self.fake_gh(argv, **kwargs)
+            if len(self.requests) > 1:
+                return reply
+            return subprocess.CompletedProcess(argv, *failure)
+
+        for failure in ((1, b"", b""), (0, b"{}", b"")):  # A refused command, then a gate error.
+            with self.subTest(failure=failure):
+                self.ask("awaiting_signature")
+                self.ask("awaiting_signature", gh=failing)
+                self.assertEqual(signature_request._SEEN, {})
+
+    def test_another_head_is_never_answered_from_memory(self):
+        self.ask("awaiting_signature", head=HEAD_A.upper())
+        self.ask("awaiting_signature", reads=1)
+        self.pr["head"] = {"sha": OLD_HEAD}
+        self.ask("awaiting_signature", head=OLD_HEAD)
+        self.assertEqual(len(self.posts), 2)
+
+    def test_unconfirmed_comment_is_tried_again(self):
+        self.write_outcome = "failed"
+        self.ask({"state": "awaiting_signature", "request_unconfirmed": True})
+        self.write_outcome = "confirmed"
+        self.ask("awaiting_signature")
+        self.assertEqual((len(self.posts), len(self.comments)), (2, 1))
+
+    def test_no_memory_without_remember_or_with_bad_arguments(self):
+        self.ask("awaiting_signature", remember=False)
+        self.assertEqual(signature_request._SEEN, {})
+        self.ask("awaiting_signature")
+        before = dict(signature_request._SEEN)
+        self.ask("awaiting_signature", remember=False)
+        self.ask("invalid_risk", reads=0, risk="other")
+        self.assertEqual(signature_request._SEEN, before)
