@@ -282,7 +282,14 @@ class TestLocalWriterEmptyDiff(unittest.TestCase):
         # Reviews become ready as for a writer that committed its own work.
         self.assertTrue(sched._replay_locked()["states"]["impl-empty"]["done"])
         ready_ids = {node["id"] for node in sched.ready(now=1700000011.0)}
-        self.assertTrue(set(review_ids).issubset(ready_ids))
+        self.assertEqual(
+            {sched.nodes[nid].get("review_role") for nid in review_ids if nid in ready_ids},
+            {"blind_primary", "blind_secondary"},
+        )
+        self.assertEqual(
+            [sched.nodes[nid].get("review_role") for nid in review_ids if nid not in ready_ids],
+            ["security"],
+        )
 
         # Defense-in-depth: accept_worker_result on a clean worktree whose tip == base also rejects as empty_diff.
         clean_wt = self.fx.wt_base / "wt-clean-empty"
@@ -353,7 +360,14 @@ class TestLocalWriterEmptyDiff(unittest.TestCase):
         self.assertEqual(snap["states"]["impl-ok"]["status"], "done")
         self.assertTrue(snap["states"]["impl-ok"]["done"])
         ready_ids = {node["id"] for node in sched.ready(now=1700000011.0)}
-        self.assertTrue(set(review_ids).issubset(ready_ids))
+        self.assertEqual(
+            {sched.nodes[nid].get("review_role") for nid in review_ids if nid in ready_ids},
+            {"blind_primary", "blind_secondary"},
+        )
+        self.assertEqual(
+            [sched.nodes[nid].get("review_role") for nid in review_ids if nid not in ready_ids],
+            ["security"],
+        )
 
         # Scope constraint: no git status check was invoked.
         self.assertEqual(_git_status_calls(runner.calls), [])
