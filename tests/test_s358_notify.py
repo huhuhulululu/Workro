@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import io
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import stat
 import sys
@@ -263,6 +265,66 @@ class NotifyTests(unittest.TestCase):
         doc = (notify.notify.__doc__ or "").lower()
         self.assertIn("status", doc)
         self.assertIn("wake", doc)
+
+    def test_t8_report_has_utc_line_dedup_ignores_time(self):
+        from workro import notify
+
+        fields = _fields(reason="utc_dedup")
+        env = self._env(session="caller-utc")
+        self._set_mode("ok")
+        t_early = datetime(2024, 3, 1, 12, 0, 0, tzinfo=timezone.utc)
+        t_late = datetime(2025, 9, 9, 21, 30, 45, tzinfo=timezone.utc)
+
+        with mock.patch("workro.notify._utc_now", return_value=t_early):
+            first_out = notify.notify(
+                self.run_dir, fields, origin="origin-utc", message_type="handoff",
+                env=env, stdout=io.StringIO(), stderr=io.StringIO(),
+            )
+            report_early = (self.run_dir / "report.md").read_text(encoding="utf-8")
+
+        self.assertEqual(first_out, "sent")
+        self.assertEqual(len(self._calls()), 1)
+        utc_lines = [ln for ln in report_early.splitlines() if "UTC" in ln]
+        self.assertEqual(utc_lines, ["Written at 2024-03-01T12:00:00Z (UTC)"])
+
+        with mock.patch("workro.notify._utc_now", return_value=t_late):
+            second_out = notify.notify(
+                self.run_dir, fields, origin="origin-utc", message_type="handoff",
+                env=env, stdout=io.StringIO(), stderr=io.StringIO(),
+            )
+            report_late = (self.run_dir / "report.md").read_text(encoding="utf-8")
+
+        self.assertEqual(second_out, "sent")
+        self.assertEqual(len(self._calls()), 1)
+        self.assertEqual(
+            [ln for ln in report_late.splitlines() if "UTC" in ln],
+            ["Written at 2025-09-09T21:30:45Z (UTC)"],
+        )
+
+        legacy_digest = hashlib.sha256(notify._render_report(fields).encode("utf-8")).hexdigest()
+        run_legacy = self.root / "run-legacy-notify"
+        run_legacy.mkdir()
+        (run_legacy / "notify.json").write_text(
+            json.dumps(
+                {
+                    "message_type": "handoff",
+                    "origin": "origin-utc",
+                    "outcome": "sent",
+                    "report_sha256": legacy_digest,
+                },
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.log_path.unlink(missing_ok=True)
+        with mock.patch("workro.notify._utc_now", return_value=t_late):
+            legacy_out = notify.notify(
+                run_legacy, fields, origin="origin-utc", message_type="handoff",
+                env=env, stdout=io.StringIO(), stderr=io.StringIO(),
+            )
+        self.assertEqual(legacy_out, "sent")
+        self.assertEqual(self._calls(), [])
 
 
 if __name__ == "__main__":
