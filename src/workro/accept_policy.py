@@ -1184,6 +1184,10 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
     attempt, previous = submit.get("attempt", 1), state.get("writer_attempt", 1)
     if type(attempt) is not int or attempt < previous:
         raise ReviewNeedsHuman("invalid writer attempt")
+    # A repeated check can pass by chance, so a commit that was red here is never reviewed or accepted again.
+    if any(event.get("node") == submit["node"] and event.get("type") == "reject" and event.get("reason") == VERIFY_REWORK_REF
+           and _normalize_git_sha(event.get("sha")) == _normalize_git_sha(tip) for event in events):
+        raise ReviewNeedsHuman(f"writer attempt {attempt} delivered {tip}, which already failed local accept verification")
     if attempt > previous and any(event.get("node") == submit["node"] and event.get("type") == "reject"
                                   and event.get("attempt", 1) == previous for event in events):
         state.pop("approved_tip", None)
@@ -1554,24 +1558,43 @@ def _tail_utf8(text: str, max_bytes: int) -> str:
     return sliced
 
 
-def _fit_lines_tail(lines: Sequence[str], max_bytes: int) -> str:
-    if max_bytes <= 0 or not lines:
-        return ""
-    kept: List[str] = []
-    used = 0
-    for line in reversed(lines):
-        sep = 1 if kept else 0
-        nbytes = len(line.encode("utf-8"))
-        if used + sep + nbytes <= max_bytes:
-            kept.append(line)
-            used += sep + nbytes
-        elif not kept:
-            kept.append(_tail_utf8(line, max_bytes))
-            break
-        else:
-            break
-    kept.reverse()
-    return "\n".join(kept)
+_NAMED_FAILURE_RE = re.compile(r"^(?:---\s+)?(?:FAIL|ERROR|FAILED)\b:?\s+(?!\()\S")
+
+
+def _failed_test_lines(decision: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
+    """Return (lines that name a failed test, other failure lines) from the summary and the output tail.
+
+    The summary is empty when earlier commands filled the output buffer, so the tail is read as well."""
+    from . import accept_remote
+
+    summary = decision.get("verify_failure_summary")
+    lines = list(summary.get("lines") or ()) if isinstance(summary, dict) else []
+    lines += [line.strip() for line in (decision.get("verify_output_tail") or "").split("\n")
+              if accept_remote._VERIFY_FAILURE_LINE_RE.match(line.strip())]
+    # A long subtest parameter follows the test name, so the start of the line is the part to keep.
+    lines = list(dict.fromkeys(accept_remote._truncate_utf8(line, 240) for line in lines if line.strip()))
+    named = [line for line in lines if _NAMED_FAILURE_RE.match(line)]
+    return named, [line for line in lines if line not in named]
+
+
+def _fit_failed_tests(named: Sequence[str], other: Sequence[str], max_bytes: int) -> str:
+    """Join failure lines within max_bytes: shorten lines first, then leave out the oldest ones."""
+    from . import accept_remote
+
+    text = ""
+    for width in (240, 160, 120):
+        text = "\n".join(accept_remote._truncate_utf8(line, width) for line in (*named, *other))
+        if len(text.encode("utf-8")) <= max_bytes:
+            return text
+    kept = [accept_remote._truncate_utf8(line, 120) for line in (named or other)]
+    total = len(kept)
+    while kept:
+        note = [f"({total - len(kept)} more)"] if len(kept) < total else []
+        text = "\n".join((*note, *kept))
+        if len(text.encode("utf-8")) <= max_bytes:
+            return text
+        kept.pop(0)
+    return ""
 
 
 def read_verify_guard_decision(state_dir: str, path: Union[str, Path], expected_tip: Any) -> Optional[Dict[str, Any]]:
@@ -1641,47 +1664,60 @@ def format_verify_failure_feedback(
         cmd_text = f"verify command #{cmd_idx}" if _is_strict_int(cmd_idx) and cmd_idx >= 1 else "(unknown)"
     cmd_text = accept_remote._truncate_utf8(accept_remote._scrub_verify_failure_line(cmd_text), 512)
 
-    raw_lines = summary.get("lines") if isinstance(summary, dict) else ()
-    lines = [ln for ln in (raw_lines or ()) if isinstance(ln, str) and ln.strip()]
-    tail = decision.get("verify_output_tail")
-    tail = tail.strip("\n") if isinstance(tail, str) else ""
-
-    header = f"\nLocal accept verification failed (exit code {decision['verify_exit_code']}):\nFailed command: {cmd_text}"
-    budget = VERIFY_FEEDBACK_MAX_BYTES - len(header.encode("utf-8"))
+    named, other = _failed_test_lines(decision)
+    tail = (decision.get("verify_output_tail") or "").strip("\n")
+    text = f"\nLocal accept verification failed (exit code {decision['verify_exit_code']}):\nFailed command: {cmd_text}"
     tests_heading, tail_heading = "\nFailed tests:\n", "\nOutput tail:\n"
-    tests_h_bytes, tail_h_bytes = len(tests_heading.encode("utf-8")), len(tail_heading.encode("utf-8"))
-
-    body = ""
-    if lines and tail:
-        full_tests = tests_heading + "\n".join(lines)
-        full_tail = tail_heading + tail
-        tests_bytes, tail_bytes = len(full_tests.encode("utf-8")), len(full_tail.encode("utf-8"))
-        if tests_bytes + tail_bytes <= budget:
-            body = full_tests + full_tail
-        else:
-            reserved_tail = min(tail_bytes, budget // 2)
-            tests_text = _fit_lines_tail(lines, budget - reserved_tail - tests_h_bytes)
-            tests_part = (tests_heading + tests_text) if tests_text else ""
-            tail_budget = budget - len(tests_part.encode("utf-8")) - tail_h_bytes
-            tail_text = _tail_utf8(tail, tail_budget)
-            tail_part = (tail_heading + tail_text) if tail_text else ""
-            body = tests_part + tail_part
-    elif lines:
-        tests_text = _fit_lines_tail(lines, budget - tests_h_bytes)
-        body = (tests_heading + tests_text) if tests_text else ""
-    elif tail:
-        tail_text = _tail_utf8(tail, budget - tail_h_bytes)
-        body = (tail_heading + tail_text) if tail_text else ""
-    return header + body, lines
+    budget = VERIFY_FEEDBACK_MAX_BYTES - len(text.encode("utf-8"))
+    if named or other:
+        reserved = min(len((tail_heading + tail).encode("utf-8")), budget // 2) if tail else 0
+        text += tests_heading + _fit_failed_tests(named, other, budget - reserved - len(tests_heading))
+    if tail:
+        text += tail_heading + _tail_utf8(tail, VERIFY_FEEDBACK_MAX_BYTES - len((text + tail_heading).encode("utf-8")))
+    return text, named or other
 
 
 def resume_review_rework(state_dir, rejection, *, verify_commands=None):
     from . import dispatch
 
-    tip, feedback = dispatch.resume_rework(state_dir, rejection, verify_commands=verify_commands)
+    try:
+        tip, feedback = dispatch.resume_rework(state_dir, rejection, verify_commands=verify_commands)
+    except ValueError as exc:
+        if rejection.get("sample_ref") != VERIFY_REWORK_REF:
+            raise
+        raise ReviewRejected(f"remote accept guard refused {rejection['node']}: verify_failed ({exc})") from exc
     if rejection.get("sample_ref") == VERIFY_REWORK_REF:
         return tip, feedback
     return tip, "\n".join(dict.fromkeys(feedback.split("\n")))
+
+
+def accept_revision(
+    history, writer, submit, tip, branch, decision_path, no_rework, *, remote, state, state_path, verify_commands,
+    scoped_config, load_commands, check_pin, **guard,
+):
+    """Accept an approved revision: None when it may be published, else (red commit, feedback) for the writer.
+
+    A local writer is accepted later by the operator commands, so only its approval is recorded here."""
+    from . import exec_local
+
+    write_json(state_path, {**state, "approved_tip": tip})
+    if not remote:
+        return None
+    with scoped_config() as scoped:
+        result = exec_local.accept_remote_writer(
+            state_dir=history.state_dir, config_dir=scoped, branch=branch, tip_sha=tip, verify_commands=load_commands(scoped),
+            ledger=history, node=writer, decision_path=decision_path, **guard,
+        )
+    if result.accepted:
+        return None
+    check_pin()
+    return rework_verify_failure(history, writer, submit, tip, branch, result, decision_path, no_rework,
+                                 state=state, state_path=state_path, verify_commands=verify_commands)
+
+
+def _delivered(events, writer) -> bool:
+    """True once this run accepted the writer or opened its pull request; a later red test starts no round."""
+    return any(ev.get("node") == writer and ev.get("type") in ("accept", "pr_opened") for ev in events)
 
 
 def rework_verify_failure(
@@ -1699,6 +1735,8 @@ def rework_verify_failure(
     cmd = failed_command if failed_command is not None else (result.failed_command if result is not None else None)
     feedback, lines = format_verify_failure_feedback(decision, verify_commands=verify_commands, failed_command=cmd)
     events = [ev for ev in history.read_events() if ev.get("node") == writer]
+    if _delivered(events, writer):
+        raise ReviewRejected(f"remote accept guard refused {writer}: {reason}")
     already = any(
         ev.get("type") == "reject" and ev.get("reason") == "review_rework"
         and ev.get("attempt") == submit.get("attempt") and ev.get("fence") == submit.get("fence")
@@ -1709,7 +1747,7 @@ def rework_verify_failure(
         state.pop("approved_tip", None)
         state["escalation"] = "needs_human"
         tail_text = (decision.get("verify_output_tail") or "").strip()
-        summary_text = "; ".join(lines) if lines else (tail_text.splitlines()[-1] if tail_text else "verify_failed")
+        summary_text = _fit_failed_tests(lines, (), 2048).replace("\n", "; ") or (tail_text.splitlines()[-1] if tail_text else "verify_failed")
         raise ReviewNeedsHuman(
             f"three revisions exhausted: remote accept verify_failed (exit_code={decision['verify_exit_code']}): "
             f"{_redact_error_text(summary_text)}; branch={branch or submit.get('branch')} decision={decision_path}"
@@ -1717,7 +1755,10 @@ def rework_verify_failure(
     attempt = submit.get("attempt", 1)
     saved_path = Path(decision_path).with_name(f"{Path(decision_path).stem}-attempt-{attempt}.json")
     write_json(saved_path, decision)
-    dispatch.reject_for_rework(history, writer, submit, tip, saved_path, VERIFY_REWORK_REF, command=cmd)
+    try:
+        dispatch.reject_for_rework(history, writer, submit, tip, saved_path, VERIFY_REWORK_REF, command=cmd)
+    except ValueError as exc:
+        raise ReviewRejected(f"remote accept guard refused {writer}: {reason} ({exc})") from exc
     state.pop("approved_tip", None)
     state["escalation"] = "same_writer"
     join_review_clock(state)
@@ -1730,6 +1771,9 @@ def resume_rework_state(history, writer, decision_path, no_rework, *, state, sta
     from . import dispatch
 
     events = history.read_events()
+    latest = next((ev for ev in reversed(events) if ev.get("node") == writer and ev.get("type") in ("accept", "reject", "submit")), {})
+    if latest.get("reason") == VERIFY_REWORK_REF and _delivered(events, writer):
+        raise ReviewRejected(f"remote accept guard refused {writer}: verify_failed")
     if pending := dispatch.pending_verify_rework(events, writer):
         sub, rec, rej = pending
         tip = _normalize_git_sha(rej.get("sha"))

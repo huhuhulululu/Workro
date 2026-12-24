@@ -1392,6 +1392,25 @@ def _resolve_claude_cloud_review_target(
     return tip, writer_branch, None
 
 
+def _drop_unlaunched_files(ledger: Ledger, record: exec_local.DispatchRecord) -> None:
+    """Remove the prompt that a stop before the launch record left for this rework attempt and lane.
+
+    The caller holds the ledger lock. Any trace of a launch keeps the files, so the lane still refuses."""
+    if exec_local._check_ledger_dispatch_allowed(ledger, record) is not None or any(
+        ev.get("type") == "submit" and ev.get("node") == record.node_id and ev.get("attempt") == record.attempt_id
+        for ev in ledger.read_events()
+    ):
+        return
+    try:
+        path = lambda kind, leaf: exec_local._attempt_subpath(ledger.state_dir, kind, record, leaf)
+        if os.path.lexists(path("cursor_claims", "in-flight.json")):
+            return
+        for leftover in (path("specs", exec_local._spec_leaf(record)), path("vm_tarballs", f"attempt-{record.attempt_id}.tar.gz")):
+            Path(leftover).unlink(missing_ok=True)
+    except (exec_local.ExecLocalError, OSError):
+        return  # The lane reports the file it cannot replace.
+
+
 def dispatch_node(
     *, ledger: Ledger, node_id: str, spec_file: str,
     find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
@@ -1636,6 +1655,8 @@ def dispatch_node(
                     if val is not None:
                         extra[key] = val
         elif target_placement != "local":
+            if is_rework:
+                _drop_unlaunched_files(ledger, validated)
             result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
         if result.status in ("before_submit_point", "unknown_submitted"):
             diagnostic: Dict[str, Any] = {
@@ -1943,7 +1964,7 @@ def review_feedback(state_dir, review_id, decision):
     return raw.decode("utf-8")
 
 
-VERIFY_REWORK_REF = "remote_accept_verify_failed"
+VERIFY_REWORK_REF = accept.VERIFY_REWORK_REF
 
 
 def last_rework(events, writer):

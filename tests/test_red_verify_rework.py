@@ -28,6 +28,16 @@ if mode == "sleep":
 if mode == "signal":
     import os
     os.kill(os.getpid(), signal.SIGKILL)
+if mode == "noise":
+    print(("y" * 99 + "\\n") * 2700, end="")
+    sys.exit(0)
+if mode in ("red-once", "red-if"):
+    marker = pathlib.Path(sys.argv[2])
+    red = marker.exists() == (mode == "red-if")
+    marker.touch()
+    if red:
+        print("FAIL: test_marker (tests.test_note.NoteCase)")
+    sys.exit(1 if red else 0)
 expected, test_name, code = sys.argv[2], sys.argv[3], int(sys.argv[4])
 tail = sys.argv[5] if len(sys.argv) > 5 else "AssertionError: note mismatch"
 text = pathlib.Path("note.txt").read_text(encoding="utf-8")
@@ -68,6 +78,34 @@ class RedVerifyReworkUnitTests(unittest.TestCase):
         self.assertGreater(len(lines), 0)
         for forbidden in ("Review findings:", "NO-GO", "reviewer"):
             self.assertNotIn(forbidden, feedback)
+
+    def test_feedback_keeps_the_test_name_before_a_long_subtest_parameter(self) -> None:
+        name = "FAIL: test_order (tests.Case)"
+        decision = {
+            "verify_exit_code": 1,
+            "verify_failure_summary": {"command_index": 1, "lines": [f"{name} (value='{'v' * 2300}')", "FAILED (failures=1)"]},
+            "verify_output_tail": f"{name} (value='{'v' * 2300}')\n" + "trace line\n" * 650 + "FAILED (failures=1)\nfinal_diagnostic\n",
+        }
+        feedback, lines = accept.format_verify_failure_feedback(decision, verify_commands=["python3 verify.py"])
+        self.assertLessEqual(len(feedback.encode("utf-8")), 4096)
+        for part in ("python3 verify.py", name, "FAILED (failures=1)", "final_diagnostic"):
+            self.assertIn(part, feedback)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(name))
+
+    def test_feedback_names_tests_from_the_output_tail_when_the_summary_is_empty(self) -> None:
+        many = [f"ERROR: test_{i:03d} (tests.Case)" for i in range(300)]
+        decision = {
+            "verify_exit_code": 1, "verify_failure_summary": {"command_index": 2, "lines": []},
+            "verify_output_tail": "\n".join([*many, "FAILED (errors=300)", "end_marker"]),
+        }
+        feedback, lines = accept.format_verify_failure_feedback(decision, verify_commands=["true", "python3 verify.py"])
+        self.assertLessEqual(len(feedback.encode("utf-8")), 4096)
+        self.assertEqual(lines, many)
+        failed_tests = feedback.split("Failed tests:\n")[1].split("\nOutput tail:")[0]
+        self.assertIn(many[-1], failed_tests)
+        self.assertIn(" more)", failed_tests)
+        self.assertTrue(feedback.endswith("end_marker"))
 
     def test_read_verify_guard_decision_accepts_only_exit_1_to_125_and_matching_tip(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -125,6 +163,45 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         subprocess.run(["git", "-C", str(work), "push", "-q", "-f", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
         return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
 
+    def _write_dispatch_wrapper(self, run_id: str, tips: dict[int, str]) -> None:
+        cases = "".join(
+            f"*attempt-{idx}*) export FAKE_WAIT_COMMIT={sha} FAKE_BRANCH=workro/{run_id}-impl-attempt-{idx} ;;\n"
+            for idx, sha in tips.items() if idx >= 2
+        )
+        _write_exec(
+            self.tmp / f"dispatch-{run_id}.sh",
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            + cases
+            + f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n",
+        )
+
+    def _stop_dispatch_of_attempt_2(self, patch: str) -> Path:
+        """Replace bin/workro with one that ends its process once, at the point that patch installs."""
+        flag = self.tmp / "stop-once.flag"
+        _write_exec(self.stub_bin / "workro", (
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from workro import cli, exec_local, ledger\n"
+            f"flag = Path({str(flag)!r})\n"
+            "args = sys.argv[1:]\n"
+            "def stop():\n"
+            "    flag.touch()\n"
+            "    os._exit(99)\n"
+            "if args[2:4] == ['dispatch', 'r-impl'] and '--branch' in args and not flag.exists():\n"
+            + "".join(f"    {line}\n" for line in patch.splitlines())
+            + "raise SystemExit(cli.main(args))\n"
+        ))
+        return flag
+
+    def _pr_creates(self) -> list[dict]:
+        calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()] if self.gh_log.exists() else []
+        return [call for call in calls if call["argv"][:2] == ["pr", "create"]]
+
+    def _rework_rows(self) -> list[dict]:
+        return [ev for ev in ledger.Ledger(str(self.state_dir)).read_events() if ev.get("reason") == "review_rework"]
+
     def _setup_attempts(self, notes: list[str], decisions: list[str], *, run_id: str = "r", high_risk: bool = False) -> dict[int, str]:
         wrapper = self.tmp / f"dispatch-{run_id}.sh"
         branch1 = f"workro/{run_id}-impl"
@@ -138,29 +215,19 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
             branch = branch1 if idx == 1 else f"workro/{run_id}-impl-attempt-{idx}"
             parent = self._push_note_commit(parent, branch, text)
             tips[idx] = parent
-        cases = "".join(
-            f"*attempt-{idx}*) export FAKE_WAIT_COMMIT={sha} FAKE_BRANCH=workro/{run_id}-impl-attempt-{idx} ;;\n"
-            for idx, sha in tips.items() if idx >= 2
-        )
-        _write_exec(
-            wrapper,
-            "#!/bin/sh\n"
-            'case "$*" in\n'
-            + cases
-            + f"esac\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n",
-        )
+        self._write_dispatch_wrapper(run_id, tips)
         orca_cfg = json.loads(self.orca_state.read_text(encoding="utf-8"))
         orca_cfg["decisions"] = decisions
         self.orca_state.write_text(json.dumps(orca_cfg), encoding="utf-8")
         return tips
 
-    def _run_with_verify(self, run_id: str, tip1: str, verify_cmd: str, extra_args: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    def _run_with_verify(self, run_id: str, tip1: str, verify_cmd: str | list[str], extra_args: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         cmd = [
             str(self.driver),
             "--task-file", str(self.task_file),
             "--repo", REPO_KEY,
             "--allowed-file", "note.txt",
-            "--verify", verify_cmd,
+            *(arg for one in ([verify_cmd] if isinstance(verify_cmd, str) else verify_cmd) for arg in ("--verify", one)),
             "--data-level", "normal",
             "--title", f"feat: verify rework {run_id}",
             "--state-dir", str(self.state_dir),
@@ -226,7 +293,8 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
 
     def test_red_three_times_stops_like_three_refused_reviews_naming_failed_tests(self) -> None:
         tips = self._setup_attempts(["red-1\n", "red-2\n", "red-3\n"], ["approve", "approve", "approve"])
-        verify_cmd = _verify_note_cmd("never-present", "test_always_red")
+        # The first command fills the output buffer, so only the output tail names the failed test.
+        verify_cmd = ["python3 -I -B check_note.py noise", _verify_note_cmd("never-present", "test_always_red")]
         proc = self._run_with_verify("r", tips[1], verify_cmd)
         self.assertEqual(proc.returncode, 20, proc.stderr)
         self.assertIn("needs_human:", proc.stderr)
@@ -330,6 +398,78 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         self.assertEqual(sum(ev.get("type") == "reject" and ev.get("reason") == "review_rework" for ev in events_end), 1)
         self.assertEqual(sum(ev.get("type") == "submit" and ev.get("node") == "r-impl" for ev in events_end), 2)
         self.assertEqual(len([ln for ln in self.gh_log.read_text(encoding="utf-8").splitlines() if '"create"' in ln]), 1)
+
+    def test_stop_after_the_prompt_file_and_before_the_launch_resumes_with_one_writer(self) -> None:
+        tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve", "approve"])
+        verify_cmd = _verify_note_cmd("green-2", "test_stop_spec", extra_tail="stop_spec_tail")
+        flag = self._stop_dispatch_of_attempt_2(
+            "write = exec_local._write_spec_file\n"
+            "exec_local._write_spec_file = lambda *a, **k: (write(*a, **k), stop())"
+        )
+        stopped = self._run_with_verify("r", tips[1], verify_cmd)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertTrue(flag.exists())
+        self.assertEqual(len(self._writer_dispatches()), 1)
+        self.assertEqual(len(list((self.state_dir / "specs").rglob("attempt-2-*.spec.txt"))), 1)
+
+        resumed = self._run_with_verify("r", tips[1], verify_cmd)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        calls = self._writer_dispatches()
+        self.assertEqual(len(calls), 2)
+        prompt = Path(calls[1][calls[1].index("--prompt-file") + 1]).read_text(encoding="utf-8")
+        self.assertIn("test_stop_spec", prompt)
+        self.assertIn("stop_spec_tail", prompt)
+        self.assertEqual(len(self._rework_rows()), 1)
+        self.assertEqual(len(self._pr_creates()), 1)
+
+    def test_stop_after_the_launch_record_never_starts_a_second_writer(self) -> None:
+        # The record says that a writer may be running, so a resume must not replace it.
+        tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve", "approve"])
+        verify_cmd = _verify_note_cmd("green-2", "test_stop_claim")
+        flag = self._stop_dispatch_of_attempt_2(
+            "append = ledger.Ledger.append\n"
+            "def record(self, event):\n"
+            "    append(self, event)\n"
+            "    if event.get('status') == 'write_ahead': stop()\n"
+            "ledger.Ledger.append = record"
+        )
+        self.assertNotEqual(self._run_with_verify("r", tips[1], verify_cmd).returncode, 0)
+        self.assertTrue(flag.exists())
+        resumed = self._run_with_verify("r", tips[1], verify_cmd)
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("prior_attempt_pending_claim", resumed.stderr)
+        self.assertEqual(len(self._writer_dispatches()), 1)
+        self.assertEqual(len(list((self.state_dir / "specs").rglob("attempt-2-*.spec.txt"))), 1)
+
+    def test_red_commit_delivered_again_is_never_opened_even_when_the_check_turns_green(self) -> None:
+        tips = self._setup_attempts(["red-1\n"], ["approve", "approve"])
+        bare = self.tmp / "remote.git"
+        subprocess.run(["git", "-C", str(bare), "update-ref", "refs/heads/workro/r-impl-attempt-2", tips[1]],
+                       env=git_identity_env(self.home_dir), check=True)
+        self._write_dispatch_wrapper("r", {1: tips[1], 2: tips[1]})
+        verify_cmd = f"python3 -I -B check_note.py red-once {self.tmp / 'checked.marker'}"
+        for _ in range(2):  # A resume keeps the stop.
+            proc = self._run_with_verify("r", tips[1], verify_cmd)
+            self.assertEqual(proc.returncode, 20, proc.stderr)
+            self.assertIn("already failed local accept verification", proc.stderr)
+        self.assertEqual(len(self._writer_dispatches()), 2)
+        self.assertEqual(self._pr_creates(), [])
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertFalse(any(ev.get("type") in ("accept", "pr_opened") for ev in events))
+
+    def test_red_check_after_the_pull_request_starts_no_new_round(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n"], ["approve", "approve"])
+        # Green while the marker is absent, red on every later run.
+        verify_cmd = f"python3 -I -B check_note.py red-if {self.tmp / 'delivered.marker'}"
+        first = self._run_with_verify("r", tips[1], verify_cmd)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        for _ in range(2):
+            resumed = self._run_with_verify("r", tips[1], verify_cmd)
+            self.assertEqual(resumed.returncode, 1, resumed.stderr)
+            self.assertIn("remote accept guard refused r-impl: verify_failed", resumed.stderr)
+        self.assertEqual(self._rework_rows(), [])
+        self.assertEqual(len(self._writer_dispatches()), 1)
+        self.assertEqual(len(self._pr_creates()), 1)
 
     def test_resume_old_ledger_row_with_and_without_usable_decision_file(self) -> None:
         # Produce an old-version ending: run round 1 with --no-rework so ledger ends with
