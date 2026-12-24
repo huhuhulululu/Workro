@@ -1,0 +1,24 @@
+VERDICT: REJECT
+NONCE: 9370276db00b55ebbe6e9e54
+SHA: fe003ddb72328eecc62b69b81f1f8f135934a1bd
+
+BLOCK 1 - src/workro/cli.py _scan_soon (Popen env=env) and _GoDeps.session_env
+Invariant (goal, item 4): "env is {**deps.env, **deps.launch_session}, treated as entry_sweep.sweep treats the environment of its children."
+entry_sweep.sweep drops every WORKRO_* variable and then sets WORKRO_CONFIG_DIR to the resolved configuration folder. _scan_soon does neither; it hands the caller's environment to the detached scan unchanged. tests/test_go_scan.py test_the_detached_command asserts the untreated env, so it fixes the wrong behaviour.
+Reproducer: an interrupted, never registered run "orphan" (phase handoff, old journal) lies in the default state root; the registry exists and lists another folder. The driver that calls _scan_soon carries WORKRO_STATE_DIR=<other root>. I captured the env given to Popen and ran "go --sweep --check" with it: code 3, {}. With the same env treated as sweep treats it: code 0, {"orphan":"resume"}. So the detached scan misses a run in the default entry folder. A relative WORKRO_CONFIG_DIR and variables such as WORKRO_DEPLOY_ROOT also pass through unchanged.
+Fix: share one helper between sweep and _scan_soon that strips WORKRO_* and sets the resolved WORKRO_CONFIG_DIR, and correct the test.
+
+BLOCK 2 - tests/test_entry_sweep_outage.py FailedReportTests.test_failed_report_of_a_resumed_run_is_followed_by_a_warning fails at this SHA
+Invariant (goal): "Present tests that state an end which this order removes are the old behaviour. Change only those expectations and name the tests in the commit message."
+Reproducer: PYTHONPATH=src python3 -B -m unittest tests.test_entry_sweep_outage gives 54 tests, 1 failure ([] != ['example']). The same test passes at BASE. scripts/ci/select_pr_tests.py selects this module for the diff, so pull request CI will be red and the change cannot merge alone.
+Cause: the test sets the failed record to 200 seconds ago and expects the warning at once; the required 300 second rule in _notice forbids that. The source follows the goal here and the first commit message discloses the failure, but the expectation is not updated because the file is not in the allowed list. The order needs that file added to the allowed list, with only this expectation moved to 300 seconds. This cannot be solved in source without breaking item 6.
+
+NOTES (not blockers)
+- cli.py _GoDeps._ship: the scan is skipped for an automatic resume, although the goal lists "as the first act of _GoDeps._ship" without a condition. I accept the reading because the goal also says a resume that a scan started and that did not end done never starts a scan.
+- entry_sweep._decision: the 24 hour and 50 total tries limits also apply to the two new long-budget reasons. This matches the present missing-supply rule the goal extends. The task text ("stuck only after 50 tries with no progress") reads wider than that; the docs state the 24 hour limit but not the limit on total tries.
+- entry_sweep._observe_run_lock on Linux matches st_dev with /proc/locks. On file systems where the two differ (for example btrfs or overlay) a held lock can look free to --check. Only the --check answer is affected; the real scan still probes with flock.
+- Task text against goal: no other departure found; the remaining additions only make the goal more precise.
+
+CHECKED
+Passed: tests.test_go_scan (27); tests.test_entry_sweep_notice, test_entry_sweep_limit, test_entry_tells_origin and test_go_run_id (103 together); tests.test_entry_sweep (38); tests.test_docs_cli and test_boundary (37 together).
+Not run: the tests.test_s1b_go verify commands and the full suite. No hosted check runs were listed for this SHA.
