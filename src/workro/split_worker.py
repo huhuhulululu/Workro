@@ -22,6 +22,7 @@ from workro.slot_hold import DRIVER_SLOT_ENV
 DEFAULT_TIMEOUT_S, DEFAULT_WORKER_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 900.0, 2.0, 1024 * 1024
 _START_TRIES, _RELEASE_REPEATS = 3, 5
 _LOCK_BUSY = "reservation_lock_timeout"
+_RELEASE_RETRY = frozenset({_LOCK_BUSY, "reservation_live"})
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
 _DISPATCH_ID_RE = re.compile(r"dispatch_?id\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
 _REQUEST_ID_RE = re.compile(r"orchestrationRequestId\"?\s*[:=](?!\s*(?:null\b|\"\"))", re.IGNORECASE)
@@ -90,10 +91,10 @@ def _orca_refused(result) -> bool:
 
 
 def _release_seat(token, fence, launch_id, cfg_dir, runner, poll_s, sleep):
-    """Free the seat. Repeat only while the host lock is busy."""
+    """Free the seat. Repeat while the host lock is busy or the entry is momentarily in use."""
     for repeats_left in reversed(range(_RELEASE_REPEATS + 1)):
         ok, reason = host_reservations.release(token, fence, config_dir=cfg_dir, launch_id=launch_id, runner=runner)
-        if ok or reason != _LOCK_BUSY or not repeats_left:
+        if ok or reason not in _RELEASE_RETRY or not repeats_left:
             return ok, reason
         sleep(max(poll_s, 0.0))
 
