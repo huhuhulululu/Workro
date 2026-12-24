@@ -110,6 +110,67 @@ class ShipQueueTests(unittest.TestCase):
         self.assertEqual(len(self.err.getvalue().splitlines()), 1)
         self.assertIn("required_check_failed", self.err.getvalue())
 
+    def hold(self, holder):
+        holder.enter_context(ship.repo_lock(self.directory, readonly=False))
+
+    def ship_8_between_two_holders(self, holder):
+        self.assertEqual(self.waits, [7])
+        holder.close()
+        merge = self.finish(8)
+        self.assertEqual(list(self.queue.iterdir()), [])
+        self.hold(holder)
+        return merge
+
+    def assert_locked(self):
+        with self.assertRaisesRegex(ship.Refused, "ship_busy"):
+            with ship.repo_lock(self.directory, readonly=False):
+                pass
+
+    def test_member_sees_its_landing_while_the_lock_is_busy(self):
+        commits = []
+        with ExitStack() as holder:
+            self.hold(holder)
+            commits.append(self.finish(7, pause=lambda: commits.append(self.ship_8_between_two_holders(holder))))
+            self.assert_locked()
+        self.assertEqual((self.waits, self.counts()), ([7], (1, 1, 1, 1)))
+        self.assertEqual(commits, [self.hub.prs[90]["merge_commit_sha"]] * 2)
+
+    def test_member_looks_again_after_a_failed_look_while_the_lock_is_busy(self):
+        commits = []
+        with ExitStack() as holder:
+            self.hold(holder)
+
+            def pause():
+                if not commits:
+                    commits.append(self.ship_8_between_two_holders(holder))
+                    self.hub.faults.append((r"GET commits/\w+/pulls", None))
+
+            commits.append(self.finish(7, pause=pause))
+            self.assert_locked()
+        self.assertEqual((self.waits, self.hub.faults, self.counts()), ([7, 7], [], (1, 1, 1, 1)))
+        self.assertEqual(commits, [self.hub.prs[90]["merge_commit_sha"]] * 2)
+
+    def test_member_removed_as_the_bad_one_ships_alone_when_the_lock_is_free(self):
+        looks = []
+        with ExitStack() as holder:
+            self.hold(holder)
+
+            def pause():
+                looks.append(self.deps[7].landing.call_count)
+                if len(looks) == 1:
+                    self.hub.prs[7]["draft"] = True
+                    self.ship_8_between_two_holders(holder)
+                    self.hub.prs[7]["draft"] = False
+                else:
+                    holder.close()
+
+            merge = self.finish(7, pause=pause)
+        self.assertIn("pr_draft #7", self.err.getvalue())
+        self.assertEqual((self.waits, self.counts()), ([7, 7], (0, 0, 2, 2)))
+        self.assertEqual([count - looks[0] for count in looks], [0, 1])
+        self.assertEqual(merge, self.hub.prs[7]["merge_commit_sha"])
+        self.assertNotIn("--batch", self.deps[7].ship.call_args.args[0])
+
     def green(self):
         self.hub.conclusion = "success"
 

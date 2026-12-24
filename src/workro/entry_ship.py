@@ -330,7 +330,9 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
         return argv, None
 
     def call_ship(child, argv, batch=None):
-        """Call ship once and, unless the lock was taken, look for a landing. A failed look repeats here."""
+        """Call ship once and look for a landing. A failed look repeats here.
+
+        While the lock is busy, look only once, and only if another run removed the queue file of the head."""
         nonlocal turn, deadline, wait_status, wait_reason
         if batch:
             argv = ["--repo", repo]
@@ -339,7 +341,8 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
         rc, output = deps.ship(argv)
         turn += 1
         if output.rstrip().splitlines()[-1:] == [SHIP_BUSY]:
-            return rc, output, None
+            landing = look(child, again=True) if queue.taken(child["head"]) else None
+            return rc, output, None if landing is _UNREAD else landing
         while True:
             landing = look(child, again=True)
             if landing is not _UNREAD and (landing is not None or not batch or (rc and landing is None)):
@@ -351,6 +354,8 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
                 deadline = started + max(0.0, float(limit))
             if not wait():
                 raise _WaitExpired
+        if batch and landing:
+            queue.landed(batch)
         return rc, output, landing
 
     def confirm(child, argv):
