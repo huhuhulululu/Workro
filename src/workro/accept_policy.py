@@ -527,6 +527,30 @@ def is_pool_cap_backpressure(doc: Any) -> bool:
     )
 
 
+def is_unsubmitted_backpressure(events: Sequence[Mapping[str, Any]], receipt: Mapping[str, Any],
+                                *, node: str, attempt: int, fence: int) -> bool:
+    """A capacity refusal is retryable when the bound attempt has no submit evidence."""
+    if (not isinstance(receipt, Mapping) or receipt.get("type") != "receipt" or receipt.get("node") != node
+            or receipt.get("attempt") != attempt or receipt.get("fence") not in (None, fence)
+            or receipt.get("state") != "before_submit_point" or receipt.get("status") != "backpressure"
+            or receipt.get("submitted") is True or receipt.get("sample_ref")):
+        return False
+    attempt_events = [event for event in events if event.get("node") == node and event.get("attempt") == attempt
+                      and event.get("fence") in (None, fence)]
+    if not any(event is receipt for event in attempt_events):
+        return False
+    if any(event.get("type") in ("submit", "unknown_submitted", "dispatch_unknown") or event.get("sample_ref")
+           for event in attempt_events):
+        return False
+    if any(event.get("type") == "claim" and "write_ahead" in (event.get("state"), event.get("status"))
+           for event in attempt_events):
+        return False
+    return all(event.get("status") == "backpressure" and event.get("submitted") is not True
+               and not event.get("sample_ref") for event in attempt_events
+               if event.get("type") == "receipt" and event.get("state") == "before_submit_point"
+               and event.get("fence") in (None, fence))
+
+
 REVIEW_TERM_GRACE_S = 5.0
 
 
