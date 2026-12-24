@@ -274,14 +274,33 @@ class ReportTests(ScanFixture):
 
     def test_detached_scan_whose_chat_is_the_starter(self):
         self.case.save(status="refused", reason="head_moved", origin="caller")
-        self.assertEqual(self.scan("--detached"), {"example": "head_moved"})
-        self.assertEqual(self.outcome(), "failed")
-        self.assertFalse((self.directory / "sweep-notified").exists())
-        os.utime(self.directory / "notify.json", (time.time() - 300,) * 2)
+        marker = self.directory / "sweep-notified"
+        for _ in range(2):
+            self.assertEqual(self.scan("--detached"), {"example": "head_moved"})
+            self.assertFalse((self.directory / "notify.json").exists())
+            self.assertFalse(marker.exists())
+            self.assertEqual(self.command("go", "--sweep", "--check")[:2], (0, {"example": "head_moved"}))
+            os.utime(self.case.journal, (time.time() - 400,) * 2)
         self.assertEqual(self.scan(), {"example": "head_moved"})
         self.assertEqual(self.outcome(), "same_session")
-        self.assertTrue((self.directory / "sweep-notified").exists())
+        self.assertTrue(marker.exists())
         self.send.assert_not_called()
+
+    def test_detached_scan_skips_own_chat_failed_reports(self):
+        self.case.save(status="done", reason="ok")
+        os.utime(self.case.journal)
+        own_old = self.add("own-old", register=True, status="done", reason="ok", origin="caller", age=time.time() - 600)
+        own_newer = self.add("own-newer", register=True, status="done", reason="ok", origin="caller", age=time.time() - 500)
+        other = self.add("other", register=True, status="done", reason="ok", origin="starter", age=time.time() - 400)
+        for directory, seconds in ((own_old, 500), (own_newer, 450), (other, 350)):
+            self.failed_report(directory, seconds)
+        before = {path: path.read_bytes() for path in (own_old / "notify.json", own_newer / "notify.json")}
+        rc, _, err = self.command("go", "--sweep", "--detached")
+        self.assertEqual((rc, err), (0, "workro go: other resend_report\n"))
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertEqual(self.command("go", "--sweep", "--check")[1],
+                         {"own-old": "resend_report", "own-newer": "resend_report"})
+        self.send.assert_called_once()
 
     def test_failed_warning_is_sent_again_after_300_seconds(self):
         self.case.save(status="refused", reason="head_moved")
