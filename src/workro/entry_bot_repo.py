@@ -60,21 +60,59 @@ def _clean_name(name):
     return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", name)
 
 
-def _check_state(hosted, head, node_id, red):
+def _workflow_name(check):
+    try:
+        name = check["checkSuite"]["workflowRun"]["workflow"]["name"]
+    except (KeyError, TypeError):
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+def _no_machine(hosted, head, check, proven):
+    job_id, name = check.get("databaseId"), check["name"]
+    if type(job_id) is not int or job_id <= 0:
+        return False
+    key = (job_id, head, name)
+    if key in proven:
+        return True
+    try:
+        job = hosted.api(f"actions/jobs/{job_id}", reason="checks_unverified")
+        ok = (isinstance(job, dict) and type(job["id"]) is int and job["id"] == job_id
+              and job["head_sha"] == head and job["name"] == name
+              and job["status"] == "completed" and job["conclusion"] == "cancelled"
+              and job["steps"] == []
+              and (job["runner_id"] is None or (type(job["runner_id"]) is int and job["runner_id"] == 0))
+              and job["runner_name"] in (None, ""))
+    except (ship.Refused, KeyError):
+        return False
+    if ok:
+        proven.add(key)
+    return ok
+
+
+def _check_state(hosted, head, node_id, red, missing, proven):
     ship.require(isinstance(node_id, str) and node_id.strip(), "checks_unverified")
-    state = "empty"
+    state, green, cancelled = "empty", set(), []
     for check in hosted.check_contexts(head, node_id):
         if check["__typename"] == "CheckRun":
             pending = check["status"] != "COMPLETED"
-            if not pending and check["conclusion"] not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-                red.add(_clean_name(check["name"]))
+            if not pending:
+                workflow = _workflow_name(check)
+                if check["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+                    if workflow is not None:
+                        green.add((check["name"], workflow))
+                elif check["conclusion"] == "CANCELLED" and _no_machine(hosted, head, check, proven):
+                    cancelled.append((check["name"], workflow))
+                else:
+                    red.add(_clean_name(check["name"]))
         else:
             ship.require(check["__typename"] == "StatusContext", "checks_unverified")
             pending = check["state"] in ("PENDING", "EXPECTED")
             if not pending and check["state"] != "SUCCESS":
                 red.add(_clean_name(check["context"]))
         state = "pending" if pending or state == "pending" else "green"
-    return state
+    missing.update(_clean_name(name) for name, workflow in cancelled if (name, workflow) not in green)
+    return "no_machine" if state == "green" and missing else state
 
 
 def run(run_dir, journal, *, deps):
@@ -135,22 +173,22 @@ def run(run_dir, journal, *, deps):
             return refuse("missing_verdict_file")
         open_nodes[child["pr"]] = info.get("node_id")
 
-    empty_since = {}
-    states = set()
+    empty_since, states, no_machine, proven = {}, set(), set(), set()
 
     def probe():
         states.clear()
+        no_machine.clear()
         failed = set()
         for child in children:
             pr = child["pr"]
             if pr not in open_nodes:
                 continue
-            red = set()
+            red, missing = set(), set()
             try:
-                state = _check_state(hosted, child["head"], open_nodes[pr], red)
+                state = _check_state(hosted, child["head"], open_nodes[pr], red, missing, proven)
             except (ship.Refused, KeyError, TypeError, IndexError, AttributeError):
                 state = "unverified"
-            if state in ("green", "pending") or red:
+            if state in ("green", "pending", "no_machine") or red:
                 empty_since.pop(pr, None)
             # Recheck the PR even on pr_head_mismatch, and before accepting its checks.
             try:
@@ -165,6 +203,8 @@ def run(run_dir, journal, *, deps):
                     continue
                 open_nodes[pr] = info.get("node_id")
             failed.update(red)
+            if state == "no_machine":
+                no_machine.update(missing)
             if state == "empty":
                 now = time.monotonic()
                 if now - empty_since.setdefault(pr, now) < 60:
@@ -182,7 +222,12 @@ def run(run_dir, journal, *, deps):
         try:
             reason = hosted.wait(probe, deadline, hosted.interval, "checks_timeout")
         except ship.Refused:
-            reason = "checks_unverified" if "unverified" in states else "checks_timeout"
+            if "unverified" in states:
+                reason = "checks_unverified"
+            elif "pending" not in states and no_machine:
+                reason = ("checks_no_machine:" + ", ".join(sorted(no_machine)))[:300]
+            else:
+                reason = "checks_timeout"
             return finish("waiting", reason, deps.resume_command())
         except entry.PhaseRefused as exc:
             return refuse(exc.reason)
