@@ -921,7 +921,7 @@ sys.exit(cli.main())
         rc_j, d_j, _, _ = self._go("Overlap in wave 1.", "--repo", REPO)
         self.assertEqual((rc_j, d_j["phase"], d_j["status"]), (1, "split", "refused"))
         self.assertEqual(len(self._drive_cmds), 0)
-        self.assertEqual(len(self._orca_starts()), 1)  # only the split worker; zero drive workers
+        self.assertEqual(len(self._orca_starts()), 2)  # the split worker, asked once more after the refusal; zero drive workers
 
         # A + D + H: move pointer after split and before drive (A); ship does not prepare checkout (H);
         # wave 2 records and uses new commit while wave 1 keeps old commit (D).
