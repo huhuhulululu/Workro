@@ -116,7 +116,7 @@ def _workro_main() -> int:
             patches.enter_context(patch.object(exec_local, "default_runner", side_effect=runner))
             if mode == "rejected":
                 patches.enter_context(patch.object(exec_local, "_check_ledger_dispatch_allowed", return_value="ledger_unreadable"))
-            if mode == "reroute":
+            if mode in ("reroute", "capacity-reroute"):
                 patches.enter_context(patch.object(remote_dispatch, "execute_remote", side_effect=remote_launch))
             rc = cli.main(args, runner=runner)
             if mode == "missing-plane-caps" and args[2] == "route" and rc == 0:
@@ -181,14 +181,14 @@ def _driver_main() -> None:
     namespace["fail"] = observed_fail
     namespace["preflight"] = preflight
     driver_now = [0.0]
-    if mode in ("external-saturated", "kill-after-backpressure"):
+    if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
         namespace["time"] = SimpleNamespace(
             monotonic=lambda: driver_now[0],
             sleep=lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds),
         )
     with ExitStack() as patches:
         patches.enter_context(patch.object(slots, "take", side_effect=observe_refusal))
-        if mode in ("external-saturated", "kill-after-backpressure"):
+        if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
             patches.enter_context(patch.object(accept_policy.time, "monotonic", lambda: driver_now[0]))
             patches.enter_context(patch.object(accept_policy.time, "sleep", lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds)))
         if mode == "kill-after-backpressure":
@@ -449,6 +449,26 @@ class SlotHoldTests(TestCase):
             self._result(proc, err, "in-flight cloud claim")
         self.assertEqual((self._route_count(), self._dispatch_count()), (route_count, dispatch_count))
 
+    def test_cloud_claim_file_uses_feature_without_graph(self):
+        feature = "fixture-feature"
+        self._prepare_claim(feature=feature)
+        claim = self._claim(NODE)
+        self.assertNotIn("graph", claim)
+        self.assertNotIn("feature", claim)
+        self.history.append({"type": "receipt", "node": NODE, "attempt": claim["attempt"], "fence": claim["fence"],
+                             "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:external_procs_saturated", "timestamp": time.time()})
+        self.history.append({"type": "route", "node": NODE, "attempt": claim["attempt"], "fence": claim["fence"],
+                             "lane": REMOTE, "placement": "claude_cloud", "timestamp": time.time()})
+        claim_file = Path(self.fixture.state) / "cursor_claims" / feature / NODE / "in-flight.json"
+        claim_file.parent.mkdir(parents=True, exist_ok=True)
+        claim_file.write_text("{}")
+        self.assertTrue(cursor_cloud.has_inflight_claim(self.fixture.state, feature, NODE))
+        route_count, dispatch_count = self._route_count(), self._dispatch_count()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "in-flight cloud claim")
+        self.assertEqual((self._route_count(), self._dispatch_count()), (route_count, dispatch_count))
+
     def test_resume_retries_ledger_submitted_saturation_on_the_only_lane(self):
         self._prepare_claim()
         self._seed_unsettled_local_submit()
@@ -466,6 +486,43 @@ class SlotHoldTests(TestCase):
         self.assertEqual(self._dispatch_count(), 2)
         self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
                              for ev in self.history.read_events()), 1)
+
+    def test_fresh_ledger_saturation_routes_to_a_free_lane(self):
+        self._prepare_claim()
+        self._seed_unsettled_local_submit()
+        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
+        self._add_alternate(remote=True)
+        script = self.root / "remote-dispatch"
+        script.write_text("#!/bin/sh" + chr(10) + "exit 0" + chr(10))
+        script.chmod(0o700)
+        local_exec_path = self.fixture.config_dir / "local-exec.json"
+        local_exec = json.loads(local_exec_path.read_text())
+        remote_cfg = json.loads(json.dumps(local_exec.get("remote_dispatch", {})))
+        remote_cfg.update({"script": str(script), "host": "fixture-host",
+                           "worktree": f"id:fixture::{self.fixture.repo_dir}", "where": "cloud", "wait_timeout_s": 30})
+        local_exec["remote_dispatch"] = remote_cfg
+        local_exec_path.write_text(json.dumps(local_exec))
+        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
+        (self.root / "finish-worker").touch()
+        with self._start_driver("capacity-reroute", timeout=3) as (proc, err):
+            self._result(proc, err, "fixture_remote_finished")
+        routes = [ev.get("lane") for ev in self.history.read_events()
+                  if ev.get("node") == NODE and ev.get("type") == "route"]
+        self.assertEqual(routes, [LOCAL_A, REMOTE])
+        self.assertEqual(self._dispatch_count(), 2)
+
+    def test_fresh_ledger_saturation_waits_when_no_lane_is_free(self):
+        self._prepare_claim()
+        self._seed_unsettled_local_submit()
+        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
+        with self._start_driver("ledger-saturated", timeout=0.5) as (proc, err):
+            stderr = self._result(proc, err, "ledger_submitted_saturated")
+        self.assertGreaterEqual(self._dispatch_count(), 2)
+        self.assertEqual(self._dispatch_count(), len(self._receipts()))
+        self.assertIn("ledger_submitted_saturated", stderr)
 
     def test_attempt_token_conflict_stops_plain_resume_without_dispatch(self):
         self._prepare_claim()
@@ -515,13 +572,19 @@ class SlotHoldTests(TestCase):
         proc = subprocess.run([self.bin / "workro", "--state-dir", self.fixture.state, *args], env=dict(self.env, **extra_env), capture_output=True, text=True, timeout=15)
         return proc.returncode, json.loads(proc.stdout)
 
-    def _prepare_claim(self, node=NODE, owned_file="src/app.py") -> None:
+    def _prepare_claim(self, node=NODE, owned_file="src/app.py", *, feature=None) -> None:
         handover = self.root / f"{node}-handover.json"
-        handover.write_text(json.dumps({
+        record = {
             "item_ref": node, "repo": self.fixture.REPO, "base_sha": self.base, "kind": "implement",
             "owned_files": [owned_file], "source": {"plan_sha256": self.fixture.PLAN_SHA, "approval": "fixture"},
             "acceptance": ["true"], "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
-        }))
+        }
+        if feature is not None:
+            record.pop("owned_files")
+            record["draft_split"] = [{"id": node, "type": "implement", "feature": feature, "hard_deps": [],
+                                      "owned_files": [owned_file],
+                                      "source": {"plan_sha256": self.fixture.PLAN_SHA, "approval": "fixture"}}]
+        handover.write_text(json.dumps(record))
         for args in (("intake-handover", str(handover)), ("plan", node), ("next",), ("route", node)):
             rc, result = self._operator(*args)
             self.assertEqual(rc, 0, result)

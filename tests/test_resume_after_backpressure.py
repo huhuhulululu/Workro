@@ -136,3 +136,16 @@ class UnsubmittedBackpressureTests(TestCase):
         self.assertFalse(is_unsubmitted_backpressure(
             [capacity_shaped], capacity_shaped, node="fixture-node", attempt=1, fence=1,
         ))
+
+    def test_stale_fence_prefixed_receipt_and_other_lane_exclusions(self):
+        events = [{"type": "claim", "node": "fixture-node", "attempt": 1, "fence": 1},
+                  {"type": "route", "node": "fixture-node", "attempt": 1, "fence": 1,
+                   "lane": "fixture-lane"},
+                  {"type": "receipt", "node": "fixture-node", "attempt": 1, "fence": 1,
+                   "state": "before_submit_point", "status": "submit_not_started",
+                   "reason": "before_submit_point:stale_fence_at_submit", "lane": "fixture-lane"}]
+        self.assertNotIn("fixture-lane", dispatch.failed_lanes(events, "fixture-node", 1, fence=1))
+        for reason in ("workro_inflight_cap", "lane_paused:vm_plane_breaker_open"):
+            with self.subTest(reason=reason):
+                row = {**events[-1], "reason": reason}
+                self.assertNotIn("fixture-lane", dispatch.failed_lanes([*events[:-1], row], "fixture-node", 1, fence=1))

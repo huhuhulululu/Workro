@@ -947,6 +947,7 @@ def _build_parser():
     _add_args(sub.add_parser("stop", parents=[node, state_again]), ((("--reason",), {"required": True}), "--config-dir"))
     _add_args(sub.add_parser("route", parents=[node]), (
         "--placement", (("--codex-rewrite",), {"action": "store_true"}),
+        (("--exclude-lane",), {"action": "append", "default": []}),
         ((rework_writer.EXCLUDE_WRITER_FAMILY,), {"action": "append", "choices": sorted(VALID_FAMILIES),
                                                   "help": "Exclude this writer family for an implement node (repeatable)"}),
     ))
@@ -2873,6 +2874,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         router_fn, route_input, config, snapshot, now, events=ledger.read_events() if earlier_writer_families else events,
                         fence=state["fence"], attempt=state["attempt"], node_id=args.node_id,
                         review_excluded_families=excluded_families, required_reviewer_families=required, **route_extra,
+                        temporary_excluded_lanes=args.exclude_lane,
                     )
 
                 with _pre_submit_failures_keep_lane():
