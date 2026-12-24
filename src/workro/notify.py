@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib, json, math, os, re, subprocess, sys, tempfile
+import hashlib, json, math, os, re, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, TextIO, Tuple, Union
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, TextIO, Union
 
 from .accept_core import _redact_error_text
 
@@ -162,113 +162,58 @@ def _read_record(path: Path) -> Optional[Dict[str, Any]]:
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
-def _redact_notify_error(text: str, env: Mapping[str, str]) -> str:
-    scrubbed = _redact_error_text(text)
-    for key, val in env.items():
-        if not key.startswith("ORCA_"):
-            continue
-        if _TOKEN_ENV_RE.search(key) and isinstance(val, str) and val and val in scrubbed:
-            scrubbed = scrubbed.replace(val, "[REDACTED]")
-    line = " ".join(scrubbed.split())
-    if len(line) > 400:
-        line = line[:400]
-    return line
+class _SendResult(NamedTuple):
+    outcome: str
+    error: str = ""
+    refusal_code: Optional[str] = None
 
 
-def _proc_bytes(proc: Any, name: str) -> bytes:
-    raw = getattr(proc, name, None)
-    return raw if isinstance(raw, (bytes, bytearray)) else b""
+def _redact_notify_error(result: _SendResult, env: Mapping[str, str]) -> str:
+    text = result.error
+    secrets = {v for k, v in env.items() if _TOKEN_ENV_RE.match(k) and isinstance(v, str) and v}
+    for value in sorted(secrets, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    line = " ".join(_redact_error_text(text).split()) or result.outcome
+    # Keep the refusal code, or the end of an unstructured diagnostic.
+    return line[:400] if result.refusal_code else line[-400:]
 
 
-def _orca_error_line(stdout: bytes, stderr: bytes) -> Optional[str]:
-    for raw in (stdout, stderr):
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        err = parsed.get("error")
-        if isinstance(err, dict):
-            code = err.get("code")
-            message = err.get("message")
-            if isinstance(code, str) and isinstance(message, str):
-                return f"{code}: {message}"
-        if parsed.get("ok") is False and isinstance(err, str):
-            return err
-    return None
-
-
-def _send_once(argv: List[str], timeout_s: float, env: Mapping[str, str]) -> Tuple[str, Optional[str]]:
+def _send_cli(argv: List[str], timeout_s: float, env: Mapping[str, str]) -> _SendResult:
     try:
         proc = subprocess.run(argv, capture_output=True, timeout=timeout_s, env=dict(env), check=False)
     except subprocess.TimeoutExpired:
-        return "unknown", "TimeoutExpired"
+        return _SendResult("unknown", "TimeoutExpired")
     except (OSError, ValueError) as exc:
-        return "failed", type(exc).__name__
-    stdout, stderr = _proc_bytes(proc, "stdout"), _proc_bytes(proc, "stderr")
-    if proc.returncode == 0:
-        try:
-            parsed = json.loads(stdout.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return "unknown", (stdout.decode("utf-8", "replace").strip() or "invalid_json")
-        if not isinstance(parsed, dict) or not parsed:
-            return "unknown", (stdout.decode("utf-8", "replace").strip() or "empty_json")
-        if parsed.get("ok") is False or parsed.get("error"):
-            detail = _orca_error_line(stdout, stderr)
-            return "failed", detail or "orca_refused"
-        return "sent", None
-    detail = _orca_error_line(stdout, stderr)
-    if detail:
-        return "failed", detail
-    tail = (stdout or stderr or b"").decode("utf-8", "replace").strip()
-    return "failed", tail or f"exit_{proc.returncode}"
-
-
-def _unpack_send_result(raw: Union[str, Tuple[str, Optional[str]]]) -> Tuple[str, Optional[str]]:
-    if isinstance(raw, tuple):
-        return (raw[0], raw[1] if len(raw) > 1 else None)
-    return str(raw), None
-
-
-def _send_cli(argv: List[str], timeout_s: float, env: Mapping[str, str],
-              *, bot_fallback: Optional[str] = None) -> Union[str, Tuple[str, Optional[str]]]:
-    outcome, detail = _send_once(argv, timeout_s, env)
-    if (outcome != "failed" or not bot_fallback or not detail
-            or not detail.startswith("session_caller_unknown:")):
-        return outcome, detail
-    orca_cmd = argv[0]
-    subj, body, msg_type = None, None, None
-    for i, arg in enumerate(argv):
-        if arg == "--type" and i + 1 < len(argv):
-            msg_type = argv[i + 1]
-        elif arg == "--subject" and i + 1 < len(argv):
-            subj = argv[i + 1]
-        elif arg == "--body-file" and i + 1 < len(argv):
-            body = argv[i + 1]
-    if not (msg_type and subj and body):
-        return outcome, detail
-    bot_argv = [orca_cmd, "orchestration", "send", "--to", f"bot:{bot_fallback}",
-                "--type", msg_type, "--subject", subj, "--body-file", body, "--json"]
-    bot_outcome, bot_detail = _send_once(bot_argv, timeout_s, env)
-    if bot_outcome == "sent":
-        return bot_outcome, f"address=bot:{bot_fallback}"
-    return bot_outcome, bot_detail or detail
-
-
-def _read_session_bot(run_dir: Path) -> Optional[str]:
+        return _SendResult("failed", type(exc).__name__)
+    stdout = proc.stdout or b""
     try:
-        data = json.loads((run_dir / SESSION_BOT_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    bot = data.get("bot")
-    return bot if isinstance(bot, str) and bot.strip() else None
+        parsed = json.loads(stdout.decode("utf-8"))
+    except (ValueError, RecursionError):
+        parsed = None
+    if isinstance(parsed, dict) and parsed:
+        error = parsed.get("error")
+        if proc.returncode == 0 and parsed.get("ok") is not False and not error:
+            return _SendResult("sent")
+        if isinstance(error, dict):
+            code, message = error.get("code"), error.get("message")
+            if isinstance(code, str) and isinstance(message, str):
+                refusal = code if proc.returncode != 0 and parsed.get("ok") is not True else None
+                return _SendResult("failed", f"{code}: {message}", refusal)
+    stderr = proc.stderr or b""
+    detail = (stderr.strip() or stdout.strip()).decode("utf-8", "replace")
+    if proc.returncode != 0:
+        return _SendResult("failed", detail or f"exit_{proc.returncode}")
+    if isinstance(parsed, dict) and parsed:
+        return _SendResult("failed", detail or "orca_refused")
+    return _SendResult("unknown", detail or "invalid_json")
+
+
+def _valid_bot_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value.isprintable() and " " not in value
 
 
 def notify(
@@ -287,7 +232,7 @@ def notify(
     the same report content skips sending after ``sent`` or ``unknown`` (and
     may send again after ``failed``). Returns ``same_session``, ``no_origin``,
     ``sent``, ``failed``, or ``unknown``; never raises for a failed send and
-    never retries by itself.
+    forwards once to the recorded bot only when Orca refuses an unknown origin.
     """
     if not isinstance(message_type, str) or message_type not in _VALID_TYPES:
         raise ValueError("message_type: unsupported value")
@@ -306,11 +251,11 @@ def notify(
     valid_origin = _valid_session_id(origin, "origin", err)
     caller = origin_from_env(environ, stderr=err)
 
-    def _save(outcome: str, error: Optional[str] = None, address: Optional[str] = None) -> None:
-        payload: Dict[str, Any] = {"message_type": message_type, "origin": valid_origin, "outcome": outcome, "report_sha256": digest}
-        if outcome in _ERROR_OUTCOMES and error:
-            payload["error"] = _redact_notify_error(error, environ)
-        if address:
+    def _save(result: _SendResult, address: Optional[str] = None) -> None:
+        payload: Dict[str, Any] = {"message_type": message_type, "origin": valid_origin, "outcome": result.outcome, "report_sha256": digest}
+        if result.outcome in _ERROR_OUTCOMES:
+            payload["error"] = _redact_notify_error(result, environ)
+        if result.outcome == "sent" and address:
             payload["address"] = address
         try:
             _atomic_write(record_path, json.dumps(payload, sort_keys=True) + "\n")
@@ -321,18 +266,18 @@ def notify(
         outcome = "no_origin"
         out.write(report_text)
         if not (prior and prior.get("report_sha256") == digest and prior.get("outcome") in _DEDUP_OUTCOMES):
-            _save(outcome)
+            _save(_SendResult(outcome))
         return outcome
 
     if valid_origin == caller:
         if resumed_by_sweep:
             if not (prior and prior.get("report_sha256") == digest and prior.get("outcome") in _DEDUP_OUTCOMES):
-                _save("failed", _ORIGIN_IS_CALLER)
+                _save(_SendResult("failed", _ORIGIN_IS_CALLER))
             return "failed"
         outcome = "same_session"
         (err if same_session_to_stderr else out).write(report_text)
         if not (prior and prior.get("report_sha256") == digest and prior.get("outcome") in _DEDUP_OUTCOMES):
-            _save(outcome)
+            _save(_SendResult(outcome))
         return outcome
 
     if prior and prior.get("report_sha256") == digest and prior.get("origin") == valid_origin and prior.get("outcome") in _DEDUP_OUTCOMES:
@@ -340,17 +285,25 @@ def notify(
 
     raw_cmd = environ.get("ORCA_CLI_COMMAND")
     if raw_cmd is not None and (not isinstance(raw_cmd, str) or _CTRL_RE.search(raw_cmd)):
-        outcome, detail = "failed", "invalid_orca_cli_command"
-    else:
-        orca_cmd = (raw_cmd or "").strip() or "orca"
-        subj = subject if subject is not None else f"{fields['repo']} {fields['phase']} {fields['state']}"
-        argv = [orca_cmd, "orchestration", "send", "--to", f"orca_session_id:{valid_origin}", "--type", message_type, "--subject", subj, "--body-file", os.path.abspath(str(report_path)), "--json"]
-        bot = _read_session_bot(Path(run_dir))
-        raw_result = _send_cli(argv, timeout_s, environ, bot_fallback=bot)
-        outcome, detail = _unpack_send_result(raw_result)
+        _save(_SendResult("failed", "invalid_orca_cli_command"))
+        return "failed"
+    orca_cmd = (raw_cmd or "").strip() or "orca"
+    subj = subject if subject is not None else f"{fields['repo']} {fields['phase']} {fields['state']}"
+
+    def send(destination: str, timeout: float) -> _SendResult:
+        argv = [orca_cmd, "orchestration", "send", "--to", destination, "--type", message_type,
+                "--subject", subj, "--body-file", os.path.abspath(str(report_path)), "--json"]
+        return _send_cli(argv, timeout, environ)
+
+    deadline = time.monotonic() + timeout_s
+    result = send(f"orca_session_id:{valid_origin}", timeout_s)
     address = None
-    if detail and detail.startswith("address="):
-        address = detail.split("=", 1)[1]
-        detail = None
-    _save(outcome, detail, address)
-    return outcome
+    if result.refusal_code == "session_caller_unknown":
+        note = _read_record(report_path.parent / SESSION_BOT_FILENAME)
+        bot = note.get("bot") if note else None
+        remaining = deadline - time.monotonic()
+        if _valid_bot_id(bot) and remaining > 0:
+            address = f"bot:{bot}"
+            result = send(address, remaining)
+    _save(result, address)
+    return result.outcome

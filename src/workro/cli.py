@@ -2177,29 +2177,24 @@ class _GoDeps:
     def _note_session_bot(self, run_id):
         if not self._state_root or not notify.origin_from_env(self.env):
             return
-        run_dir = Path(self._state_root) / "entry" / run_id
         try:
-            run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        except OSError:
-            return
-        orca_cmd = _resolve_local_orca_cmd(resolve_config_dir(), self.env)
-        argv = [orca_cmd, "bot", "list", "--json"]
-        try:
+            argv = [_resolve_local_orca_cmd(None, self.env), "bot", "list", "--json"]
             proc = subprocess.run(argv, capture_output=True, timeout=5, env=dict(self.env), check=False)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+            if proc.returncode != 0:
+                return
+            parsed = json.loads(proc.stdout)
+        except (OSError, ValueError, TypeError, RuntimeError, subprocess.TimeoutExpired):
             return
-        if proc.returncode != 0:
+        if not isinstance(parsed, dict) or parsed.get("ok") is False or parsed.get("error"):
             return
-        try:
-            parsed = json.loads(proc.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return
-        bots = (parsed.get("result") or {}).get("bots") if isinstance(parsed, dict) else None
+        result = parsed.get("result")
+        bots = result.get("bots") if isinstance(result, dict) else None
         if not isinstance(bots, list):
             return
-        bot_id = next((row.get("id") for row in bots if isinstance(row, dict) and row.get("self") is True and isinstance(row.get("id"), str)), None)
-        if not bot_id:
+        bot_id = next((row.get("id") for row in bots if isinstance(row, dict) and row.get("self") is True), None)
+        if not notify._valid_bot_id(bot_id):
             return
+        run_dir = Path(self._state_root) / "entry" / run_id
         try:
             notify._atomic_write(run_dir / notify.SESSION_BOT_FILENAME, json.dumps({"bot": bot_id}, sort_keys=True) + "\n")
         except OSError:
@@ -2628,8 +2623,8 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
                 _emit({"reason": "sweep_failed"})
                 return 1
         if args.resume is not None:
-            # Only split and drive launches borrow the sweeper's session. In particular,
-            # handoff and notify must observe a caller outside the starter's session.
+            # Only split, drive and notifications borrow the sweeper's session.
+            # Handoff must still see a caller outside the starter's session.
             if args.auto_resume is not None:
                 deps.launch_session = {k: deps.env.pop(k) for k in ORCA_SESSION_ENV if k in deps.env}
             with _with_env({}, remove=deps.launch_session):
