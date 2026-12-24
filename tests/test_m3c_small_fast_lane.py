@@ -68,9 +68,9 @@ class SmallFastLaneTests(unittest.TestCase):
 
     def test_small_bounded_fix_picks_exact_fit_fast_lane_over_l_tier_cloud(self):
         config, snapshot = self._env()
-        # Normal risk, 80 lines, 1 file: class S. grok-4.7/high is an exact fit (tier_excess 0)
+        # Normal risk, 40 lines, 1 file: class S. grok-4.7/high is an exact fit (tier_excess 0)
         # with bounded_fix; gemini-4-neon/high on agy-cloud is L tier (tier_excess 2).
-        node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        node = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
         res = route(node, config, snapshot, NOW, inflight_by_lane={"agy-cloud": 0, "grok-local": 0})
         self.assertEqual((res.get("lane_id"), res.get("placement")), ("grok-local", "local"), res)
         self.assertEqual(res["model"], "grok-4.7", res)
@@ -84,18 +84,27 @@ class SmallFastLaneTests(unittest.TestCase):
         res_s = route(small, config_s, snapshot_s, NOW, inflight_by_lane={"agy-cloud": 0, "grok-local": 0})
         self.assertEqual((res_s.get("lane_id"), res_s.get("placement")), ("grok-local", "local"), res_s)
 
+    def test_small_fix_line_limit_is_40(self):
+        """One file: 40 lines still prefers the fast lane, 41 lines goes to the stronger writer."""
+        config, snapshot = self._env()
+        for est_lines, lane_id in ((40, "grok-local"), (41, "agy-cloud")):
+            with self.subTest(est_lines=est_lines):
+                node = _impl_node("example/repo", risk="normal", est_lines=est_lines, owned_files=["src/app.py"])
+                res = route(node, config, snapshot, NOW)
+                self.assertEqual(res.get("lane_id"), lane_id, res)
+
     def test_class_m_bounded_fix_at_limits_picks_exact_fit_fast_lane(self):
         config, snapshot = self._env(("agy-cloud", "cursor-local", "grok-local"))
-        # 300 lines, 2 files: class M. composer-2.5/high is the M-tier exact fit; grok-4.7 (S)
+        # 40 lines, 2 files: class M. composer-2.5/high is the M-tier exact fit; grok-4.7 (S)
         # is below the minimum tier and gemini-4-neon (L) is over-provisioned.
-        node = _impl_node("example/repo", risk="normal", est_lines=300,
+        node = _impl_node("example/repo", risk="normal", est_lines=40,
                           owned_files=["src/app.py", "src/util.py"])
         res = route(node, config, snapshot, NOW)
         self.assertEqual((res.get("lane_id"), res.get("model")), ("cursor-local", "composer-2.5"), res)
         self.assertIn(("grok-local/grok-4.7", "below_min_tier"), _excluded(res))
 
     def test_spills_off_machine_when_fast_lane_capped_not_live_or_unhealthy(self):
-        node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        node = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
 
         with self.subTest("lane_cap"):
             config, snapshot = self._env()
@@ -130,10 +139,10 @@ class SmallFastLaneTests(unittest.TestCase):
     def test_high_risk_large_or_wide_tasks_keep_off_machine_l_tier_lane(self):
         config, snapshot = self._env(("agy-cloud", "cursor-local", "grok-local"))
         cases = {
-            "risk_high": _impl_node("example/repo", risk="high", est_lines=80, owned_files=["src/app.py"]),
-            "over_300_lines": _impl_node("example/repo", risk="normal", est_lines=301,
-                                         owned_files=["src/app.py", "src/util.py"]),
-            "three_files": _impl_node("example/repo", risk="normal", est_lines=80,
+            "risk_high": _impl_node("example/repo", risk="high", est_lines=40, owned_files=["src/app.py"]),
+            "over_40_lines": _impl_node("example/repo", risk="normal", est_lines=41,
+                                        owned_files=["src/app.py", "src/util.py"]),
+            "three_files": _impl_node("example/repo", risk="normal", est_lines=40,
                                       owned_files=["src/a.py", "src/b.py", "src/c.py"]),
         }
         for name, node in cases.items():
@@ -152,7 +161,7 @@ class SmallFastLaneTests(unittest.TestCase):
     def test_paid_fast_lane_never_beats_subscription(self):
         accounts = [row for row in _accounts(grok_paid=True) if row["lane"] != "cursor"]
         config, snapshot = self._env(accounts=accounts, paid_accounts={"xai": ["acct-grok-paid"]})
-        node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        node = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
         res = route(node, config, snapshot, NOW)
         self.assertEqual((res.get("lane_id"), res.get("account")), ("agy-cloud", "acct-agy"), res)
         # The paid fast lane was legal: capping the subscription lane falls back to it.
@@ -162,8 +171,8 @@ class SmallFastLaneTests(unittest.TestCase):
 
     def test_local_only_and_restricted_repos_unchanged(self):
         config, snapshot = self._env(("agy-cloud", "grok-local", "agy-local"))
-        local_only = _impl_node("private/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
-        restricted = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        local_only = _impl_node("private/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
+        restricted = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
         restricted["data"] = {**restricted["data"], "repo_class": "restricted"}
         for name, node in (("local_only", local_only), ("restricted", restricted)):
             with self.subTest(name):
@@ -178,7 +187,7 @@ class SmallFastLaneTests(unittest.TestCase):
 
     def test_off_machine_placement_constraint_disables_preference(self):
         config, snapshot = self._env()
-        node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        node = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
         res = route(node, config, snapshot, NOW, placement_constraint="agy-cloud")
         self.assertEqual(res.get("lane_id"), "agy-cloud", res)
 
@@ -187,7 +196,7 @@ class SmallFastLaneTests(unittest.TestCase):
         config, snapshot = self._env(("agy-cloud", "cursor-local"))
         for risk in ("medium", "low"):
             with self.subTest(risk):
-                node = _impl_node("example/repo", risk=risk, est_lines=80, owned_files=["src/app.py"])
+                node = _impl_node("example/repo", risk=risk, est_lines=40, owned_files=["src/app.py"])
                 res = route(node, config, snapshot, NOW)
                 self.assertEqual(res.get("lane_id"), "agy-cloud", res)
 
@@ -199,7 +208,8 @@ class SmallFastLaneTests(unittest.TestCase):
                 row["windows"] = {"cursor_models": 90, "7d": 10}
         config, snapshot = self._env(("agy-cloud", "cursor-local"), accounts=accounts)
         config["readings_map"]["lanes"]["cursor"]["required_windows"] = ["cursor_models", "7d"]
-        node = _impl_node("example/repo", risk="normal", est_lines=150, owned_files=["src/app.py"])
+        node = _impl_node("example/repo", risk="normal", est_lines=40,
+                          owned_files=["src/app.py", "src/util.py"])
         res = route(node, config, snapshot, NOW)
         self.assertEqual(res.get("lane_id"), "cursor-local", res)
         # Both the model window and the weekly window below 20: unhealthy, spills off-machine.
@@ -222,7 +232,7 @@ class SmallFastLaneTests(unittest.TestCase):
             ("agy-cloud", "grok-local", "grok-vm"), accounts=accounts,
             lane_overrides={"grok-vm": {"placement": "vm_free", "account_lane": "grokvm"}})
         config["readings_map"]["lanes"]["grokvm"] = copy.deepcopy(config["readings_map"]["lanes"]["grok"])
-        node = _impl_node("example/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        node = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
         res = route(node, config, snapshot, NOW)
         self.assertEqual((res.get("lane_id"), res.get("account")), ("grok-local", "acct-grok"), res)
         # With the eligible fast lane capped, the healthy off-machine lane wins, not the unhealthy one.
