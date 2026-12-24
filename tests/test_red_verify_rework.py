@@ -333,7 +333,7 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
     def test_one_refused_review_and_two_red_tests_exhaust_shared_limit_of_three(self) -> None:
         tips = self._setup_attempts(
             ["rev-bad-1\n", "red-2\n", "red-3\n"],
-            ["reject: preserve blank line", "approve", "approve"],
+            ["reject:", "approve", "approve"],
         )
         verify_cmd = _verify_note_cmd("never-present", "test_mixed_red")
         proc = self._run_with_verify("r", tips[1], verify_cmd)
