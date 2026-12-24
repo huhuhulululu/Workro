@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 082967e36318c511b8a4018e
+SHA: 1e34edaae207ec427478ede2f5aae25068d5d865
+No blocking findings. The task text and the original goal agree; no departure found.
+Checked: diff_digest_args is the single source for the three digest computations, the three reader texts and the stored audit. Command failures keep the present reasons, the patch is still returned for patch-id and read evidence, and an old-form audit does not match.
+Checked: removing core.fsmonitor=false, core.quotepath=true, the audit exit-code check or the patch exit-code check each makes tests.test_diff_digest fail.
+Tests: all five Verify commands were run. As root, two tests that rely on read-only directories failed (test_cleanup_failure_recorded_without_masking_submit, and one decision_write_failed test in tests.test_accept_remote_guard). Both modules pass completely as an unprivileged user; the first also fails as root at the base. The full suite was not run.
+NOTE src/workro/accept_core.py:281 diff_digest_args: the listing is not fully independent of settings for submodules. With submodule.<name>.ignore=all (in config or a checked-out .gitmodules), git 2.43.0 omits a changed gitlink, while a bare clone of the same repository lists it, so the digests differ. The order prescribes this exact command and this repository has no submodules, so this is not a blocker. A later order could add --ignore-submodules=none.
+NOTE src/workro/exec_local.py:576 _compute_review_diff_sha256: the second return value is the listing on the scratch path and the patch on the other path. The only caller ignores it.
