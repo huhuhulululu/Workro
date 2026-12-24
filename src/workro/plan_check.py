@@ -911,6 +911,8 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
                         cmd.extend(("--" + flag.replace("_", "-"), str(item)))
             if a.no_rework:
                 cmd.append("--no-rework")
+            if getattr(a, "no_auto_merge", False):
+                cmd.append("--no-auto-merge")
             if a.scope_check_off:
                 cmd.append("--scope-check-off")
             tip = run_task(args, cmd[1:], batch=True)

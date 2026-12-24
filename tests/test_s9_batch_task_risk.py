@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -555,6 +556,7 @@ class BatchTaskRiskTests(unittest.TestCase):
             timeout=10.0,
             implement_placement=None,
             no_rework=False,
+            no_auto_merge=False,
             scope_check_off=True,
             retry_failed=False,
         )
@@ -640,6 +642,109 @@ class BatchTaskRiskTests(unittest.TestCase):
                 Mock(),
             )
         spy.assert_not_called()
+
+    def test_independent_batch_failure_resume_preserves_no_auto_merge(self) -> None:
+        spec = self._write_spec("solo-fail.json", {
+            "id": "solo-fail",
+            "task_file": "task.txt",
+            "allowed_files": ["a.txt"],
+            "verify": ["true"],
+            "title": "Solo fail",
+        })
+        dep_parent = self._write_spec("dep-resume-parent.json", {
+            "id": "dep-resume-parent",
+            "task_file": "task.txt",
+            "allowed_files": ["a.txt"],
+            "verify": ["true"],
+            "title": "Dep parent",
+            "owned_interfaces": ["api.dep_resume_parent"],
+            "depends_on": [],
+        })
+        dep_child = self._write_spec("dep-resume-child.json", {
+            "id": "dep-resume-child",
+            "task_file": "task.txt",
+            "allowed_files": ["b.txt"],
+            "verify": ["true"],
+            "title": "Dep child fail",
+            "imports": ["api.dep_resume_parent"],
+            "depends_on": [{"id": "dep-resume-parent", "evidence": {"kind": "interface", "ref": "api.dep_resume_parent"}}],
+        })
+
+        def failing_run_task(args, _raw_argv, batch=False):
+            self.assertTrue(batch)
+            raise RuntimeError("simulated task failure")
+
+        def fail_after_parent(args, _raw_argv, batch=False):
+            self.assertTrue(batch)
+            if args.title == "Dep child fail":
+                raise RuntimeError("simulated child failure")
+            return TIP_SHA
+
+        base_ns = dict(
+            task_spec=[str(spec)],
+            repo=REPO_KEY,
+            data_level="normal",
+            config_dir=str(self.cfg_dir),
+            state_dir=str(self.state_dir),
+            risk="small",
+            run_id="noam",
+            base_branch="main",
+            base_sha=None,
+            plan_file=None,
+            poll_interval=0.01,
+            timeout=10.0,
+            implement_placement=None,
+            no_rework=False,
+            scope_check_off=True,
+            retry_failed=False,
+        )
+
+        for no_auto_merge, expect_count in ((True, 1), (False, 0)):
+            with self.subTest(no_auto_merge=no_auto_merge, batch="independent"):
+                raw_argv = ["--repo", REPO_KEY, "--data-level", "normal", "--risk", "small"]
+                if no_auto_merge:
+                    raw_argv.append("--no-auto-merge")
+                ns = argparse.Namespace(**base_ns, no_auto_merge=no_auto_merge)
+                stderr = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    ok = plan_check.run_task_specs(
+                        ns,
+                        raw_argv,
+                        ("normal", "local_only", "phi"),
+                        self.driver,
+                        failing_run_task,
+                        ThreadPoolExecutor,
+                        Mock(),
+                    )
+                self.assertFalse(ok)
+                next_lines = [ln for ln in stderr.getvalue().splitlines() if "[noam-1] Next command:" in ln]
+                self.assertEqual(len(next_lines), 1, stderr.getvalue())
+                toks = shlex.split(next_lines[0].split("Next command:", 1)[1].strip())
+                self.assertEqual(toks.count("--no-auto-merge"), expect_count)
+
+        # Dependency batch failure still resumes via the batch command (unchanged path).
+        with self.subTest(no_auto_merge=True, batch="dependency"):
+            raw_argv = ["--repo", REPO_KEY, "--data-level", "normal", "--risk", "small", "--no-auto-merge"]
+            dag_ns = {**base_ns, "task_spec": [str(dep_parent), str(dep_child)], "run_id": "noamdep", "no_auto_merge": True}
+            ns_dag = argparse.Namespace(**dag_ns)
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                ok_dag = plan_check.run_task_specs(
+                    ns_dag,
+                    raw_argv,
+                    ("normal", "local_only", "phi"),
+                    self.driver,
+                    fail_after_parent,
+                    ThreadPoolExecutor,
+                    Mock(),
+                )
+            self.assertFalse(ok_dag)
+            child_lines = [ln for ln in stderr.getvalue().splitlines() if "[noamdep-2] Next command:" in ln]
+            self.assertEqual(len(child_lines), 1, stderr.getvalue())
+            batch_resume = shlex.split(child_lines[0].split("Next command:", 1)[1].strip())
+            self.assertEqual(batch_resume.count("--no-auto-merge"), 1)
+            self.assertIn("--run-id", batch_resume)
+            self.assertEqual(batch_resume[batch_resume.index("--run-id") + 1], "noamdep")
 
 
 if __name__ == "__main__":
