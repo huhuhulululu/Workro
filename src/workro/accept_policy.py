@@ -15,7 +15,9 @@ from .scheduler import HIGH_RISK_REVIEW_ROLES, replay_lineage
 
 REVIEW_TESTING_INSTRUCTION = (
     "Do not rerun the full suite; run only targeted commands "
-    "needed to reproduce or rule out a specific finding."
+    "needed to reproduce or rule out a specific finding. "
+    "The form of a commit message (order of trailer lines, blank lines between them, lines a tool adds by itself) is at most a note and never a reason to reject, "
+    "even if the task text or the original goal has a rule about it. A secret or a private name in a commit message is still a reason to reject."
 )
 
 def parse_push_credential(raw: Any, *, forbidden_roots: Sequence[Union[str, Path]] = (), push_url: Optional[str] = None) -> Tuple[Optional[PushCredential], Optional[str]]:
