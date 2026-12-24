@@ -667,11 +667,12 @@ class ParseOrderTests(unittest.TestCase):
                 self.assertIsNone(self._parse(*lines, two))
         large = "Size: about 1000 lines"
         self.assertIsNotNone(self._parse(tier, verify, "Allowed files: a.py, tests/a.py, tests/sub/b.py, guide.md", large))
-        for pattern in ("src/*.py", "src/?.py", "src/[ab].py"):
+        for pattern in ("src/*.py", "src/?.py", "src/[ab].py", "src/"):
             with self.subTest(pattern=pattern):
                 order = (tier, verify, f"Allowed files: {pattern}")
                 self.assertIsNone(self._parse(*order))
                 self.assertIsNotNone(self._parse(*order, "Size: about 100 lines"))
+                self.assertIsNone(self._parse(*order, "Size: about 101 lines"))
 
     def test_other_forms_go_to_the_model(self):
         one, tier, files, verify = self.LINES[:4]

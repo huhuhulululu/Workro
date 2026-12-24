@@ -378,7 +378,7 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, A
         return None
     if "est_lines" not in found or found["est_lines"] > 100:
         paths = found["allowed_files"]
-        if any(plan_check._has_glob(path) for path in paths):
+        if any(plan_check._has_glob(path) or path.endswith("/") for path in paths):
             return None
         if sum(not path.startswith("tests/") and not path.endswith(".md") for path in paths) > 1:
             return None
