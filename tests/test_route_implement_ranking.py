@@ -311,9 +311,9 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
         cfg_prio_rev["lanes"]["lanes"].reverse()
         self.assertEqual(route(plain_node, cfg_prio_rev, snap_rev, NOW)["lane_id"], "grok-vm-free")
 
-    def test_vm_free_legal_for_grok_and_codex_implement_and_review_while_vm_pro_stays_vm_accept_only(self):
+    def test_vm_free_legal_for_grok_and_codex_implement_not_review_while_vm_pro_stays_vm_accept_only(self):
         # Constant & direct helper contracts.
-        self.assertIn("vm_free", DELIVERABLE_REVIEW_PLACEMENTS)
+        self.assertNotIn("vm_free", DELIVERABLE_REVIEW_PLACEMENTS)
         self.assertNotIn("vm_pro", DELIVERABLE_REVIEW_PLACEMENTS)
         self.assertIsNone(vm_placement_refusal("vm_free", "implement"))
         self.assertIsNone(vm_placement_refusal("vm_free", "review"))
@@ -328,7 +328,7 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
             make_account("acct-codex", lane="codex", family="openai", group="openai", windows={"5h": 80, "7d": 80}),
         ]
 
-        # 1. grok on vm_free: legal for both implement (beats idle local even at load 1/3) and review (no Orca needed).
+        # 1. grok on vm_free: legal for implement (beats idle local even at load 1/3), never for review (goes to local).
         grok_lanes = [
             _live_lane(self.docs["lanes"]["lanes"], "grok-vm", id="grok-vm-free", placement="vm_free"),
             _live_lane(self.docs["lanes"]["lanes"], "grok-local"),
@@ -352,9 +352,11 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
         grok_rev_node["writer"] = verified_writer("openai")
         grok_rev = route(grok_rev_node, grok_cfg, grok_snap, NOW)
         self.assertEqual((grok_rev["placement"], grok_rev["agent"], grok_rev["lane_id"]),
-                         ("vm_free", "grok", "grok-vm-free"), grok_rev)
+                         ("local", "grok", "grok-local"), grok_rev)
+        self.assertIn({"cand": "grok-vm-free/grok-4.7", "reason": "review_placement_not_deliverable"},
+                      grok_rev["excluded"])
 
-        # 2. codex on vm_free: legal for both implement (beats idle local even at load 1/3) and review (no Orca needed).
+        # 2. codex on vm_free: legal for implement (beats idle local even at load 1/3), never for review (goes to local).
         codex_lanes = [
             make_lane("codex-vm-free", agent="codex", placement="vm_free", priority=0),
             make_lane("codex-local", agent="codex", placement="local", priority=3),
@@ -378,7 +380,9 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
         codex_rev_node["writer"] = verified_writer("xai")
         codex_rev = route(codex_rev_node, codex_cfg, codex_snap, NOW)
         self.assertEqual((codex_rev["placement"], codex_rev["agent"], codex_rev["lane_id"]),
-                         ("vm_free", "codex", "codex-vm-free"), codex_rev)
+                         ("local", "codex", "codex-local"), codex_rev)
+        self.assertIn({"cand": "codex-vm-free/gpt-6.2-sol", "reason": "review_placement_not_deliverable"},
+                      codex_rev["excluded"])
 
         # 3. Local-only repo never routes to vm_free (implement or review).
         local_rev = make_node(task_type="review", risk="normal", repo="private/repo", stage="review")

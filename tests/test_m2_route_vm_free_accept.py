@@ -154,7 +154,7 @@ class FreeLaneAcceptRouteTests(unittest.TestCase):
             [{"cand": "grok-vm-pro/grok-4", "reason": "review_placement_not_deliverable"}],
         )
 
-    def test_vm_free_stays_legal_for_implement_and_review(self) -> None:
+    def test_vm_free_is_legal_for_implement_and_never_for_review(self) -> None:
         self.assertIsNone(vm_placement_refusal("vm_free", "implement"))
         self.assertIsNone(vm_placement_refusal("vm_free", "review"))
 
@@ -185,12 +185,15 @@ class FreeLaneAcceptRouteTests(unittest.TestCase):
             repo="org-a/repo-open",
             writer=verified_writer("openai"),
         )
-        rev_res = route(rev_node, config, snapshot, ROUTE_NOW, placement_constraint="vm_free")
-        self.assertEqual(
-            (rev_res["placement"], rev_res["agent"], rev_res["lane_id"]),
-            ("vm_free", "grok", "grok-vm-free"),
-            rev_res,
-        )
+        for constraint in (None, "vm_free", "host:vm_free", "lane:grok-vm-free"):
+            with self.subTest(placement_constraint=constraint):
+                rev_res = route(rev_node, config, snapshot, ROUTE_NOW, placement_constraint=constraint)
+                self.assertEqual((rev_res["placement"], rev_res["reason"]), (None, "no_legal_candidate"), rev_res)
+                self.assertEqual(
+                    rev_res["excluded"],
+                    [{"cand": "grok-vm-free/grok-4", "reason": "review_placement_not_deliverable"}],
+                    rev_res,
+                )
 
     def test_non_vm_lane_refused_for_vm_accept(self) -> None:
         for placement in ("local", "agy_cloud", "remote-a"):
