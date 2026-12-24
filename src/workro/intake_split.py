@@ -367,8 +367,13 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, A
     lines = text.split("\n")
     exact = {
         f"Tier: {risk}. Repo: {repo_id}.": ("tier", "repo"),
+        f"Tier: {risk}. Repo: {repo_id}": ("tier", "repo"),
+        f"Tier: {risk} Repo: {repo_id}.": ("tier", "repo"),
+        f"Tier: {risk} Repo: {repo_id}": ("tier", "repo"),
         f"Tier: {risk}.": ("tier",),
+        f"Tier: {risk}": ("tier",),
         f"Repo: {repo_id}.": ("repo",),
+        f"Repo: {repo_id}": ("repo",),
     }
     found: Dict[str, Any] = {}
     verify: List[str] = []

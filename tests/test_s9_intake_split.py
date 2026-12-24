@@ -890,7 +890,7 @@ class ParseOrderTests(unittest.TestCase):
             "doubled size": (*self.LINES, "Size: about 1 lines", "Size: about 1 lines"),
         }
         others = {
-            tier: (tier + "\r", tier[:-1], "Tier: small. Repo: example/repo.", "Tier: Normal. Repo: example/repo.",
+            tier: (tier + "\r", "Tier: small. Repo: example/repo.", "Tier: Normal. Repo: example/repo.",
                    "Tier: high. Repo: example/repo.", "Tier: normal. Repo: example/other.", "Tier:normal. Repo: example/repo."),
             files: ("Allowed files:", "Allowed files: ", "Allowed files: a,b", "Allowed files: a, ", "Allowed files: a, , b",
                     "Allowed files: a,  b", "Allowed files:  a", "Allowed files: a ", "Allowed files: a\r"),
@@ -909,6 +909,32 @@ class ParseOrderTests(unittest.TestCase):
             with self.subTest(repo_id=repo_id):
                 self.assertIsNone(self._parse(*self._swap(tier, f"Tier: normal. Repo: {repo_id}."), repo_id=repo_id))
         self.assertIsNone(intake_split.parse_order(b"\xff\n" + "\n".join(self.LINES).encode(), repo_id=self.REPO_ID, risk="normal"))
+
+    def test_tier_and_repo_period_optional(self):
+        one, _, files, verify_a, verify_b, body = self.LINES
+        tail = (body,)
+        for tier_line in ("Tier: normal.", "Tier: normal"):
+            for repo_line in ("Repo: example/repo.", "Repo: example/repo"):
+                for header in ((f"{tier_line} {repo_line}",), (tier_line, repo_line), (repo_line, "between", tier_line)):
+                    with self.subTest(header=header):
+                        lines = (one, *header, files, verify_a, verify_b, *tail)
+                        task, = self._parse(*lines)["tasks"]
+                        self.assertEqual(task["risk"], "normal")
+                        self.assertEqual(task["verify"], ["make a", "make b"])
+                        self.assertEqual(task["task_prompt"], "\n".join(lines))
+        good_repo = "Repo: example/repo"
+        for bad_tier in ("Tier: small", "Tier: high", "Tier: Normal", "Tier: normal ", "Tier: normal..", "Tier: normal work"):
+            with self.subTest(bad_tier=bad_tier):
+                self.assertIsNone(self._parse(one, bad_tier, good_repo, files, verify_a, verify_b, *tail))
+        good_tier = "Tier: normal"
+        for bad_repo in ("Repo: repo", "Repo: example/other", "Repo: example/repository", "Repo: example/repo/a",
+                         "Repo: example/repo is new"):
+            with self.subTest(bad_repo=bad_repo):
+                self.assertIsNone(self._parse(one, good_tier, bad_repo, files, verify_a, verify_b, *tail))
+        base = (one, "Tier: normal Repo: example/repo", files, verify_a, verify_b, *tail)
+        self.assertIsNone(self._parse(*base, "Tier: normal"))
+        self.assertIsNone(self._parse(*base, "Repo: example/repo"))
+        self.assertIsNone(self._parse(*base, "Tier: normal work goes on."))
 
 
 if __name__ == "__main__":
