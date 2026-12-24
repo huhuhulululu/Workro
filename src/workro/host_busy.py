@@ -67,6 +67,13 @@ def _valid_before_submit_receipt(receipt: Any, expected_reason: str | None = Non
     return True
 
 
+def nothing_submitted(doc: Any) -> bool:
+    """Whether a refused answer carries no sign that a worker was or may have been started."""
+    if not isinstance(doc, Mapping) or not _clean_fields(doc, allowed_outcomes=_REFUSED_ONLY):
+        return False
+    return "receipt" not in doc or _valid_before_submit_receipt(doc["receipt"])
+
+
 def pause_seconds(is_route: Any, doc: Any) -> float:
     """Return PAUSE_S when a non-zero driver response is safe to retry, else 0.0."""
     if type(is_route) is not bool or not isinstance(doc, Mapping):
@@ -88,9 +95,7 @@ def pause_seconds(is_route: Any, doc: Any) -> float:
     # Form 2: seat lock or seat read failure on route, or driver pre-dispatch refusal.
     if reason not in _FORM2_REASONS:
         return 0.0
-    if not _clean_fields(doc, allowed_outcomes=_REFUSED_ONLY):
-        return 0.0
-    if "receipt" in doc and not _valid_before_submit_receipt(doc["receipt"]):
+    if not nothing_submitted(doc):
         return 0.0
     if "slot_reason" in doc and doc["slot_reason"] == "ledger_unreadable":
         return 0.0
