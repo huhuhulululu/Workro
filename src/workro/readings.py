@@ -613,6 +613,7 @@ def _parse_local_workers(doc: Dict[str, Any]) -> Tuple[Optional[int], Optional[i
 # for the node kind, or while the reading is missing or stale.
 REMOTE_LOAD_HOST = "remote-a"
 REMOTE_LOAD_LIMIT_KEY = "remote_host_load_max"
+LOCAL_LOAD_LIMIT_KEY = "local_host_load_max"
 DEFAULT_REMOTE_LOAD_MAX = {"writer": 3, "review": 4}
 PLACEMENT_EXEC_HOST_KEY = "placement_exec_host"
 DEFAULT_PLACEMENT_EXEC_HOST = {"remote-a": REMOTE_LOAD_HOST, "agy_cloud": REMOTE_LOAD_HOST}
@@ -654,14 +655,24 @@ def parse_placement_exec_hosts(doc: Any) -> Tuple[Optional[Dict[str, str]], bool
     return dict(value), True
 
 
-def parse_remote_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
-    """Return ({"writer": n, "review": n}, ok). An absent key means the defaults, never no limit."""
-    value = _load_limit_value(doc, REMOTE_LOAD_LIMIT_KEY, DEFAULT_REMOTE_LOAD_MAX)
-    if value is None or set(value) != set(DEFAULT_REMOTE_LOAD_MAX):
+def _validate_load_limits(value: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], bool]:
+    if value is None or set(value) != {"writer", "review"}:
         return None, False
     if not all(_finite_remote_load_number(val) and val > 0 for val in value.values()):
         return None, False
     return dict(value), True
+
+
+def parse_remote_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Return ({"writer": n, "review": n}, ok). An absent key means the defaults, never no limit."""
+    return _validate_load_limits(_load_limit_value(doc, REMOTE_LOAD_LIMIT_KEY, DEFAULT_REMOTE_LOAD_MAX))
+
+
+def parse_local_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """An absent local limit disables load sampling."""
+    if not isinstance(doc, Mapping) or LOCAL_LOAD_LIMIT_KEY not in doc:
+        return None, True
+    return _validate_load_limits(_load_limit_value(doc, LOCAL_LOAD_LIMIT_KEY, {}))
 
 
 def _remote_load_missing(now_dt: datetime, reason: str) -> Dict[str, Any]:
@@ -848,13 +859,16 @@ def parse_limits(doc: Dict[str, Any], filename: str = "limits.json") -> Dict[str
     )
     soft_workers, hard_workers, ok3 = _parse_local_workers(doc)
     remote_load_max, ok4 = parse_remote_load_limits(doc)
+    local_load_max, local_load_ok = parse_local_load_limits(doc)
     result = {
         "freshness_s": freshness_s,
         "max_external_procs": max_procs,
-        "valid": bool(ok1 and ok2 and ok3 and ok4 and parse_placement_exec_hosts(doc)[1]),
+        "valid": bool(ok1 and ok2 and ok3 and ok4 and local_load_ok and parse_placement_exec_hosts(doc)[1]),
     }
     if ok4:
         result["remote_load_max"] = remote_load_max
+    if local_load_max is not None:
+        result["local_load_max"] = local_load_max
     if ok3:
         result["local_workers_soft"] = soft_workers
         result["max_active_workers"] = hard_workers
