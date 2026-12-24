@@ -8,7 +8,7 @@ description: Split an engineering goal into a single plan JSON and emit validate
 Cut the goal into the smallest tasks that can each be reviewed and merged alone.
 Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order.
 Keep one task when a cut would make two tasks edit the same file.
-A goal that says it is one task stays one task.
+Each verify command is one plain command: no shell syntax, no pipe, no redirect, no command chain.
 
 Give each task one reviewable deliverable. Write its scope, acceptance criteria,
 and exclusions in `task_prompt`. In `task_prompt`, a name wrapped in backticks

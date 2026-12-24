@@ -6,9 +6,9 @@ Splitting from bare issue text is unreliable.
 ``split_goal`` builds a read-only decompose brief (the decompose skill plus the goal
 text) and a ``diagnose`` node, routes that node through the existing routing (an
 injectable ``route_fn``; the node names no lane, agent or model), hands the brief, the
-node and the routed decision to an injectable reply source that obtains one plan JSON
-reply from the routed worker, applies repository policy, and runs ``workro.plan_check``
-and the intake scope check. It writes one task-spec JSON plus one task Markdown per
+node and the routed decision to an injectable reply source, applies repository policy,
+and runs ``workro.plan_check`` and the intake scope check. A refused plan gets one
+chance for revision. It writes one task-spec JSON plus one task Markdown per
 task through ``plan_check.emit_task_specs`` once all checks pass.
 
 The split never launches a run, never dispatches a writer, never opens the ledger and
@@ -48,8 +48,7 @@ _sleep = time.sleep
 ORDER_TASK_ID = "order"
 PLAN_MARKER = ".plan-complete.json"
 _ORDER_FILES = (f"{ORDER_TASK_ID}.md", f"{ORDER_TASK_ID}.json", PLAN_MARKER)
-_ONE_TASK_LINE = "This is one task. Do not split it."
-_ORDER_PREFIXES = ("This is one task.", "Tier:", "Repo:", "Allowed files:", "Verify:", "Title:", "Size:")
+_ORDER_PREFIXES = ("Tier:", "Repo:", "Allowed files:", "Verify:", "Title:", "Size:")
 _ORDER_TIERS = ("normal", "high")
 _ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
 _ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
@@ -104,7 +103,7 @@ def build_brief(skill_text: str, goal_text: str, *, repo: str, base_sha: str) ->
         "Cut the goal into the smallest tasks that can each be reviewed and merged alone. "
         "Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order. "
         "Keep one task when a cut would make two tasks edit the same file. "
-        "A goal that says it is one task stays one task.\n\n"
+        "Each verify command is one plain command: no shell syntax, no pipe, no redirect, no command chain.\n\n"
         f"Repository: {repo}\nBase commit: {base_sha}\n\n"
         "# Goal\n\n"
         f"{goal_text.rstrip()}\n"
@@ -271,7 +270,7 @@ def split_goal(
     repo_id: Optional[str] = None,
     skill_path: Optional[os.PathLike[str] | str] = None,
 ) -> List[Path]:
-    """Split one goal file into task specs in ``out_dir``; raise SplitRefused on any finding.
+    """Split one goal file into task specs in ``out_dir``, allowing one revision after a finding.
 
     ``repo_id`` is the repository name the routing policy knows; it defaults to the local
     repo path, which no repo policy lists, so routing then fails closed to local lanes."""
@@ -300,10 +299,23 @@ def split_goal(
         route_fn._policy_ref[:] = [merged_policy]
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
-    plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
-    _apply_repo_policy(plan, node["repo"], data_level=data_level)
-    _check_plan(plan, repo_path)
-    _check_scope(plan, repo_path, base_sha)
+    for attempt in (1, 2):
+        plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+        # Preserve the model's plan before policy fills in fields. The brief keys the worker cache.
+        original = json.dumps(plan, sort_keys=True)
+        try:
+            _apply_repo_policy(plan, node["repo"], data_level=data_level)
+            _check_plan(plan, repo_path)
+            _check_scope(plan, repo_path, base_sha)
+            break
+        except SplitRefused as exc:
+            if attempt == 2 or exc.kind == "scope_unverified":
+                raise
+            print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
+            brief += (
+                "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
+                f"Finding ({exc.kind}): {exc.message}\n\nRefused plan:\n{original}\n"
+            )
     try:
         return plan_check.emit_task_specs(plan, out, checkout=repo_path)
     except ValueError as exc:
@@ -312,7 +324,7 @@ def split_goal(
 
 
 def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, Any]]:
-    """Return the one-task plan of a complete order, or None when the goal goes to the model.
+    """Return a one-task plan for a complete order small in size or scope, else None.
 
     Only exact lines count. A line that starts like an order line but does not match is
     another form, so the whole goal goes to the model. Nothing is guessed or refused here."""
@@ -324,7 +336,6 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, A
         return None
     lines = text.split("\n")
     exact = {
-        _ONE_TASK_LINE: ("one_task",),
         f"Tier: {risk}. Repo: {repo_id}.": ("tier", "repo"),
         f"Tier: {risk}.": ("tier",),
         f"Repo: {repo_id}.": ("repo",),
@@ -363,8 +374,14 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, A
         if not fields or fields.keys() & found.keys():
             return None
         found.update(fields)
-    if not verify or not {"one_task", "tier", "repo", "allowed_files"} <= found.keys():
+    if not verify or not {"tier", "repo", "allowed_files"} <= found.keys():
         return None
+    if "est_lines" not in found or found["est_lines"] > 100:
+        paths = found["allowed_files"]
+        if any(plan_check._has_glob(path) for path in paths):
+            return None
+        if sum(not path.startswith("tests/") and not path.endswith(".md") for path in paths) > 1:
+            return None
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
         "title": found.get("title") or next(line.strip() for line in lines if line.strip()),

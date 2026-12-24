@@ -647,7 +647,7 @@ sys.exit(cli.main())
             shutil.copytree(ROOT_TREE / sub, copy_tree / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"], prompt="Inline `beta_only` into alpha."), verify=["python3 scripts/leak_scan.py"])]})
         p_sp, d_sp = self._run_bin(copy_tree / "bin" / "workro", ["go", "Split check.", "--repo", REPO], outside, sess_env, timeout=30)
-        self.assertEqual((p_sp.returncode, d_sp["phase"], d_sp["reason"], len(self._orca_starts())), (1, "split", "scope", 1), p_sp.stderr)
+        self.assertEqual((p_sp.returncode, d_sp["phase"], d_sp["reason"], len(self._orca_starts())), (1, "split", "scope", 2), p_sp.stderr)
         self.assertIn(f"/tmp/{sentinel}", cap_log.read_text(encoding="utf-8"))
         ship_copy = copy_tree / "src" / "workro" / "entry_ship.py"
         ship_copy.write_text(ship_copy.read_text(encoding="utf-8").replace("SIGNATURE_WAIT_SECONDS = 12 * 60 * 60", "SIGNATURE_WAIT_SECONDS = 0", 1), encoding="utf-8")
@@ -1606,7 +1606,7 @@ class GoDeployCheckoutTests(GoEndToEndTests):
 
 
 class GoOrderPassTests(GoEndToEndTests):
-    """A complete order becomes the plan without a model; every other goal still asks one."""
+    """The engine decides whether a complete order can pass through as one task."""
 
     ONE = "This is one task. Do not split it."
     TIER = f"Tier: normal. Repo: {REPO}."
@@ -1682,16 +1682,23 @@ class GoOrderPassTests(GoEndToEndTests):
         self.assertNotIn("est_lines", spec)
         self.assertEqual((spec["risk"], spec["title"]), ("high", self.ONE))
 
+    def test_engine_decides_whether_to_ask_the_model(self):
+        for wording in ((), (self.ONE, self.ONE), ("This is one task. Please do not split it.",)):
+            with self.subTest(wording=wording):
+                self._assert_passed(self._start(*wording, *self.ORDER[1:]))
+        two = (self.ONE, self.TIER, self.FILES + ", src/pkg/beta.py", self.VERIFY)
+        self._assert_passed(self._start(*two, "Size: about 100 lines"))
+        self._assert_model(self._start(*two, "Size: about 101 lines"))
+
     def test_b_missing_doubled_and_other_forms_ask_the_model(self):
         cases = {}
-        for line in self.ORDER:
+        for line in self.ORDER[1:]:
             cases[f"missing {line}"] = [x for x in self.ORDER if x != line]
             cases[f"doubled {line}"] = [*self.ORDER, line]
         cases.update({
             "doubled title": [*self.ORDER, "Title: a", "Title: b"],
             "doubled size": [*self.ORDER, "Size: about 4 lines", "Size: about 5 lines"],
             "empty files": [self.ONE, self.TIER, "Allowed files: ", self.VERIFY],
-            "other marker": ["This is one task. Please do not split it.", *self.ORDER[1:]],
             "sentence": ["Update alpha."],
         })
         for name, lines in cases.items():

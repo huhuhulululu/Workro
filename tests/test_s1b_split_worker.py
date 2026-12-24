@@ -173,13 +173,33 @@ class SplitWorkerTests(unittest.TestCase):
                 g, out_d = self._case(mode); self._set_orca(mode); code, out, _ = self._run(g, out_d); self.assertEqual((code, self._kind(out), out_d.exists()), (1, kind, False))
         overlap = {"tasks": [_task("alpha", ["src/pkg/alpha.py", "src/pkg/shared.py"]), _task("beta", ["src/pkg/beta.py", "src/pkg/shared.py"])]}
         g, out_d = self._case("overlap"); self._set_orca("ok", plan=overlap); before = len(self._starts()); code, out, err = self._run(g, out_d)
-        self.assertEqual((code, self._kind(out), len(self._starts()), out_d.exists()), (1, "file_overlap", before + 1, False))
-        self.assertIn("new go run", err); self.assertEqual((self._run(g, out_d)[0], len(self._starts())), (1, before + 1))
+        self.assertEqual((code, self._kind(out), len(self._starts()), out_d.exists()), (1, "file_overlap", before + 2, False))
+        self.assertIn("new go run", err)
+        self.assertEqual((self._run(g, out_d)[0], len(self._starts())), (1, before + 2))
         captured = self.root / "captured.json"
         captured.write_text(json.dumps(overlap))
         code, out, err = self._run(g, out_d, extra=("--reply-file", str(captured)))
         self.assertEqual((code, self._kind(out)), (1, "file_overlap"))
         self.assertNotIn("new go run", out + err)
+
+    def test_resume_between_replies_collects_the_revision_without_a_third_worker(self):
+        goal, out = self._case("revision")
+        # JSON can carry a lone surrogate. The refusal must still fit in a UTF-8 worker brief.
+        self._set_orca("ok", plan={"tasks": [dict(self.plan["tasks"][0], task_prompt="Update alpha \ud800")]})
+
+        def interrupt(stage, _directory):
+            if stage == "reply":
+                self._set_orca("ok")  # Supply the corrected plan for the second worker.
+            if stage == "dispatched" and len(self._starts()) == 2:
+                raise _SimulatedKill
+
+        with self.assertRaises(_SimulatedKill):
+            self._run(goal, out, reply_source=self._clock_src(on_stage=interrupt))
+        self.assertFalse(out.exists())
+        self.assertEqual(len(self._starts()), 2)
+        code, _, err = self._run(goal, out)
+        self.assertEqual((code, len(self._starts()), self._entries()), (0, 2, {}), err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["alpha.json", "alpha.md", "beta.json", "beta.md"])
 
     def test_policy_must_match_at_launch(self):
         goal, out = self._case("policy")
