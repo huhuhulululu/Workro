@@ -5749,7 +5749,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         ]
         pr1 = subprocess.run(cmd_rel, env=env_rel, text=True, capture_output=True, check=False)
         self.assertNotEqual(pr1.returncode, 0)
-        self.assertTrue(remote_dispatch.has_pending_orca_release(Ledger(str(state_rel)).read_events(), f"{run_id_rel}-impl"))
+        self.assertFalse(remote_dispatch.has_pending_orca_release(Ledger(str(state_rel)).read_events(), f"{run_id_rel}-impl"))
         pr2 = subprocess.run([*cmd_rel, "--retry-failed"], env=env_rel, text=True, capture_output=True, check=False)
         self.assertNotIn("writer not confirmed stopped", pr2.stderr)
         self.assertNotIn("already_collected", pr2.stderr)

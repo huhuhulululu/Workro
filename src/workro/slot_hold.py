@@ -390,7 +390,7 @@ def record_undelivered(history, node, config_dir):
 def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orca_cmd,
                 impl_id, node_ref, review_state, review_state_path, review_budget_s, task, upstream_tip, batch,
                 *, batch_route_lock, review_time_left, fmt_cmd, fail, run_json, sh, run_ok, collect_local,
-                pinned_env, publish_review, publish_rework=None, writer_revision, clock):
+                pinned_env, publish_review, publish_rework=None, writer_revision, clock, sleep=None):
     """Bind the driver’s route, dispatch, and collection sequence to one slot owner."""
     from . import accept, cli, cursor_cloud, dispatch, exec_local, remote_dispatch, rework_writer, scheduler
     from .accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, undelivered_attempts, write_json
@@ -402,6 +402,53 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         """True when the writer's last attempt delivered nothing and the order may start another."""
         return (nid == impl_id and record_undelivered(history, nid, cfg_dir) is not None
                 and len(undelivered_attempts(history.read_events(), nid)) <= MAX_UNDELIVERED_RETRIES)
+
+    def collected(p, col, nid, did, is_review):
+        return (p.returncode == 0 and col.get("status") == "completed") or (
+            not is_review and col.get("reason") == "already_collected"
+            and cli.reusable_collected_receipt(history.read_events(), nid, did))
+
+    def collect_again(p, col, nid, did, is_review):
+        """True when the answer asks for another collect and no branch of drive_attempt decides it."""
+        if col.get("retryable") is not True or col.get("status") == "needs_human" or collected(p, col, nid, did, is_review):
+            return False
+        reason = col.get("reason")
+        if is_review and col.get("status") == "failed" and isinstance(reason, str) and (
+                reason in dispatch._REVIEW_DEAD_REASONS or reason in MALFORMED_VERDICT):
+            return False
+        return not (nid == impl_id and _released_refused_writer_reason(history.read_events(), nid) is not None) and not renewable(nid)
+
+    def collect_within_deadline(nid, did, is_review, placement, run_deadline):
+        """Collect the submitted node, again while it is retryable, and return the last answer that came in time.
+
+        The first try is not cut. One deadline, fixed before it, bounds every pause and every repeat.
+        """
+        deadline = accept.review_leg_run_deadline(a.timeout, run_deadline, clock=clock)
+        if is_review:
+            leg_left = accept.review_leg_remaining_s(cfg_dir, placement, sub_ev=dispatch.latest_node(history.read_events(), nid)[0])
+            if leg_left is not None:
+                deadline = min(deadline, clock() + leg_left)
+        p = sh([*base, "collect", nid], env)
+        while collect_again(p, parse_json(p.stdout), nid, did, is_review) and (left := deadline - clock()) > 0:
+            try:
+                budget = review_time_left()
+                (sleep or time.sleep)(min(a.poll_interval, left) if budget is None else min(a.poll_interval, left, budget))
+                if (left := deadline - clock()) <= 0:
+                    break
+                repeated = sh([*base, "collect", nid], env, timeout=left)
+            except ReviewNeedsHuman as exc:
+                # The persisted writer timer can stop a repeat just before the collect deadline.
+                if str(exc) != accept.REWORK_WRITER_EXPIRED:
+                    raise
+                break
+            finished = clock()
+            if finished >= deadline:
+                # Keep the last answer on timeout, but always surface a returned question.
+                answer = parse_json(repeated.stdout)
+                if not answer or (finished > deadline and answer.get("status") != "needs_human"):
+                    break
+            p = repeated
+        return p
 
     def drive(nid: str, ho: dict, spec_fn, on_routed=None, *, _run_deadline: float | None = None) -> str:
         while True:
@@ -608,12 +655,11 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
             with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind, placement=placement):
                 retry_leg = review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left)
-                p = None if retry_leg else sh([*base, "collect", nid], env)
-            holds.settle(nid, attempt)
+                p = None if retry_leg else collect_within_deadline(nid, disp.get("dispatch_id"), is_review, placement, _run_deadline)
             if retry_leg:
                 return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
             col = parse_json(p.stdout)
-            if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))): return placement
+            if collected(p, col, nid, disp.get("dispatch_id"), is_review): return placement
             if nid == impl_id and _released_refused_writer_reason(history.read_events(), nid) is not None:
                 raise _WriterUndelivered
             collected_reason = col.get("reason")
