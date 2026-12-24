@@ -905,14 +905,14 @@ class SerialBatchRouteTests(unittest.TestCase):
     def test_batch_capacity_refusal_before_deadline_releases_lock_and_reroutes(self) -> None:
         rc, err, steps, sleeps, held_during_sleep, held_on_steps, locked_after = self._run_capacity_refusal_case(
             run_id="m2capok",
-            timeout_s=2.0,
+            timeout_s=6.0,
             refuse_at=0.0,
         )
         self.assertEqual(rc, 1, err)
         self.assertIn("fixture_stop_after_submit", err)
         self.assertEqual(steps, ["route", "dispatch", "route", "dispatch", "collect"])
         self.assertEqual(len(sleeps), 1, sleeps)
-        self.assertAlmostEqual(sleeps[0], 0.25, places=6)
+        self.assertAlmostEqual(sleeps[0], 5.0, places=6)
         self.assertEqual(held_during_sleep, [False])
         self.assertEqual(
             held_on_steps,
@@ -923,7 +923,7 @@ class SerialBatchRouteTests(unittest.TestCase):
     def test_batch_route_capacity_wait_releases_lock_during_sleep(self) -> None:
         rc, err, steps, sleeps, held_during_sleep, held_on_steps, locked_after = self._run_capacity_refusal_case(
             run_id="m2rtcap",
-            timeout_s=2.0,
+            timeout_s=6.0,
             refuse_at=0.0,
             route_cap_once=True,
             dispatch_cap_once=False,
@@ -932,7 +932,7 @@ class SerialBatchRouteTests(unittest.TestCase):
         self.assertIn("fixture_stop_after_submit", err)
         self.assertEqual(steps, ["route", "route", "dispatch", "collect"])
         self.assertEqual(len(sleeps), 1, sleeps)
-        self.assertAlmostEqual(sleeps[0], 0.25, places=6)
+        self.assertAlmostEqual(sleeps[0], 5.0, places=6)
         self.assertEqual(held_during_sleep, [False])
         self.assertEqual(held_on_steps, [("route", True), ("route", True), ("dispatch", True)])
         self.assertFalse(locked_after)

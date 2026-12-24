@@ -458,12 +458,12 @@ class LocalDiskWaitAndDispatchTests(unittest.TestCase):
                 patch.object(driver["time"], "sleep") as sleep, \
                 redirect_stderr(io.StringIO()) as err:
             try:
-                result = driver["run_json"](["route", "node-disk-1"], {}, str(self.cfg_dir), "route", ["status"], capacity_wait=3)
+                result = driver["run_json"](["route", "node-disk-1"], {}, str(self.cfg_dir), "route", ["status"], capacity_wait=10)
             except SystemExit:
                 self.fail(err.getvalue())
         self.assertTrue(result["routed"])
         self.assertEqual(shell.call_count, 2)
-        sleep.assert_called_once_with(0.25)
+        sleep.assert_called_once_with(5.0)
 
     def test_dispatch_rename_guard_recognizes_local_disk_low(self):
         node, cfg, snap = _route_env(node_type="implement", include_remote=True)

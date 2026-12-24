@@ -497,7 +497,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 self.push()
                 with patch.object(remote_dispatch, "_ls_remote_commit", side_effect=read) as lookup:
                     self.assertIsNone(self.drive(dict(stall(), capped=ALWAYS, cap=cap), DELIVERS))
-                    self.assertGreater(self.capped, 100)
+                    self.assertGreater(self.capped, 10)
                     self.assertEqual((baselines(), lookup.call_count), ([f"pre_head:{self.base}"], 1))
                     # A resume looks again. The same answer adds no row, and the baseline still proves the stall.
                     self.assertEqual(self.drive(dict(stall(), capped=(0, self.now + 20), cap=cap), DELIVERS), "claude_cloud", self.stderr)

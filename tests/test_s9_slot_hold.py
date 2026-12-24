@@ -69,6 +69,9 @@ def _workro_main() -> int:
         with (root / "route-count").open("a", encoding="utf-8") as count:
             count.write(node + "\n")
         _write_observation(root, f"before-route-{node}")
+        if mode == "pool-backpressure":
+            # Let the test inspect the released slot and reopen the pool before routing.
+            _wait_for_file(root / "finish-worker")
     if args[2] == "dispatch":
         with (root / "dispatch-count").open("a", encoding="utf-8") as count:
             count.write(node + "\n")
@@ -180,17 +183,16 @@ def _driver_main() -> None:
 
     namespace["fail"] = observed_fail
     namespace["preflight"] = preflight
-    driver_now = [0.0]
-    if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
-        namespace["time"] = SimpleNamespace(
-            monotonic=lambda: driver_now[0],
-            sleep=lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds),
-        )
     with ExitStack() as patches:
         patches.enter_context(patch.object(slots, "take", side_effect=observe_refusal))
-        if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
-            patches.enter_context(patch.object(accept_policy.time, "monotonic", lambda: driver_now[0]))
-            patches.enter_context(patch.object(accept_policy.time, "sleep", lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds)))
+        if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated", "pool-backpressure"):
+            driver_now = [0.0]
+            namespace["time"] = SimpleNamespace(
+                monotonic=lambda: driver_now[0],
+                sleep=lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds),
+            )
+            # Only accept_policy gets the fake clock. Popen.wait() pauses through the shared time module.
+            patches.enter_context(patch.object(accept_policy, "time", SimpleNamespace(**vars(namespace["time"]), time=time.time)))
         if mode == "kill-after-backpressure":
             driver_sh = namespace["sh"]
 
@@ -383,7 +385,7 @@ class SlotHoldTests(TestCase):
         (self.root / "finish-worker").touch()
 
     def _result(self, proc, err, reason: str) -> str:
-        code = proc.wait(timeout=20)
+        code = proc.wait(timeout=90)
         err.seek(0)
         stderr = err.read()
         self.assertEqual(code, 1, stderr)
@@ -481,7 +483,7 @@ class SlotHoldTests(TestCase):
         self._set_limits(local_workers={"value": [2, 3], "source": "fixture"},
                          plane_caps={"value": {"local": 3, "cloud": 3, "remote": 3, "vm": 3}, "source": "fixture"})
         (self.root / "finish-worker").touch()
-        with self._start_resume_driver(timeout=3) as (proc, err):
+        with self._start_resume_driver(timeout=30) as (proc, err):
             self._result(proc, err, "report fixture-impl failed")
         self.assertEqual(self._dispatch_count(), 2)
         self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
@@ -492,7 +494,7 @@ class SlotHoldTests(TestCase):
         self._seed_unsettled_local_submit()
         self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
                          plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
-        with self._start_driver("ledger-saturated", timeout=0.5) as (proc, err):
+        with self._start_driver("ledger-saturated", timeout=6.0) as (proc, err):
             stderr = self._result(proc, err, "ledger_submitted_saturated")
         self.assertGreaterEqual(self._dispatch_count(), 2)
         self.assertEqual(self._dispatch_count(), len(self._receipts()))
@@ -718,7 +720,7 @@ class SlotHoldTests(TestCase):
             time.sleep(0.01)
 
     def test_driver_waits_for_capacity_before_calling_dispatch(self):
-        with self._hold_only_slot() as blocker, self._start_driver() as (proc, err):
+        with self._hold_only_slot() as blocker, self._start_driver("ledger-saturated", timeout=600) as (proc, err):
             self._until(proc, self._wait_lines)
             polled = self.root / f"before-route-{NODE}"
             polled.unlink()
@@ -782,7 +784,10 @@ class SlotHoldTests(TestCase):
                 self.addCleanup(other[0].close)
             return proc
 
+        now = [0.0]
         namespace["sh"] = sh
+        namespace["time"] = SimpleNamespace(monotonic=lambda: now[0],
+                                            sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         status = [str(self.bin / "workro"), "--state-dir", self.fixture.state, "status"]
         run_dir = self.root / "run"
         run_dir.mkdir()
@@ -792,7 +797,7 @@ class SlotHoldTests(TestCase):
             "fixture-implement", [None], {}, run_dir / "review.json", 60, SimpleNamespace(), None, batch,
             batch_route_lock=Lock(), review_time_left=lambda: None, fmt_cmd=namespace["fmt_cmd"], fail=namespace["fail"],
             run_json=namespace["run_json"], sh=sh, run_ok=namespace["run_ok"], collect_local=self.fail,
-            pinned_env=self.fail, publish_review=self.fail, writer_revision=lambda: (self.base, ""), clock=time.monotonic)
+            pinned_env=self.fail, publish_review=self.fail, writer_revision=lambda: (self.base, ""), clock=lambda: now[0])
         try:
             with redirect_stderr(io.StringIO()):
                 placement = drive(node, handover, lambda attempt, placement: "Fixture task.\n")
@@ -899,7 +904,7 @@ class SlotHoldTests(TestCase):
         self.assertEqual((rc, result["status"], result["route"]["lane"]), (0, "submitted", LOCAL_A), result)
         self.assertEqual(self._snapshot(), set())
         (self.root / "finish-worker").touch()
-        with self._start_driver(specs=(self._batch_spec("src/app.py"),), timeout=4) as (proc, err):
+        with self._start_driver("ledger-saturated", specs=(self._batch_spec("src/app.py"),), timeout=60) as (proc, err):
             self._result(proc, err, f"report {node} failed")
         key = self._claim_key(node)
         self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_A}"), {key})
@@ -938,7 +943,7 @@ class SlotHoldTests(TestCase):
         self._prepare_claim()
         self._set_limits(host_pool_caps={"value": {"local": {"local": 0}}})
         (self.root / f"before-route-{NODE}").unlink()
-        with self._start_driver("pool-backpressure") as (proc, err):
+        with self._start_driver("pool-backpressure", timeout=60) as (proc, err):
             self.assertEqual(self._keys(f"before-route-{NODE}"), set())
             self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:pool_cap_reached")
             self._set_limits(host_pool_caps={"value": {"local": {"local": 1}}})

@@ -32,7 +32,8 @@ class WaitSubmitProofTests(unittest.TestCase):
         now, calls, pauses, err = [0.0], [], [], io.StringIO()
 
         def fake_sh(argv, _env, cwd=None, timeout=None):
-            rc, doc = replies[min(len(calls), len(replies) - 1)]
+            reply = replies[min(len(calls), len(replies) - 1)]
+            rc, doc = reply(now[0]) if callable(reply) else reply
             calls.append(argv)
             return subprocess.CompletedProcess(argv, rc, json.dumps(doc), "")
 
@@ -53,14 +54,28 @@ class WaitSubmitProofTests(unittest.TestCase):
     def test_a_busy_route_is_repeated_until_routed(self) -> None:
         routed = {"routed": True, "decision": {"placement": "local"}}
         calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), (0, routed))
-        self.assertEqual((calls, pauses, answer), (2, [0.25], routed), err)
+        self.assertEqual((calls, pauses, answer), (2, [5.0], routed), err)
 
     def test_a_busy_route_stops_at_the_deadline(self) -> None:
-        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=0.6)
+        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=12.0)
         self.assertEqual((calls, answer), (3, None))
-        self.assertEqual(pauses[:2], [0.25, 0.25])
-        self.assertAlmostEqual(sum(pauses), 0.6)
+        self.assertEqual(pauses, [5.0, 5.0, 2.0])
         self.assertIn("backpressure", err)
+
+    def test_a_minute_of_waiting_starts_few_commands_and_takes_a_free_seat_at_the_next_question(self) -> None:
+        for cmd, busy, taken in (
+            (ROUTE, BUSY_ROUTE, {"routed": True, "decision": {"placement": "local"}}),
+            (DISPATCH, BUSY_DISPATCH, STARTED),
+        ):
+            with self.subTest(cmd=cmd[0], seat="never free"):
+                calls, pauses, answer, err = self.drive(cmd, (1, busy), wait=60.0)
+                self.assertLessEqual(calls, 13)
+                self.assertEqual((sum(pauses), answer), (60.0, None), err)
+            with self.subTest(cmd=cmd[0], seat="free after 47 seconds"):
+                calls, pauses, answer, err = self.drive(
+                    cmd, lambda now: (0, taken) if now >= 47.0 else (1, busy), wait=60.0)
+                self.assertLessEqual(calls, 13)
+                self.assertEqual((sum(pauses), answer), (50.0, taken), err)
 
     def test_b_sign_of_a_submit_stops_after_one_call(self) -> None:
         for sign in (
@@ -85,7 +100,7 @@ class WaitSubmitProofTests(unittest.TestCase):
         for extra in ({}, {"receipt": RECEIPT}):
             with self.subTest(extra=extra):
                 calls, pauses, answer, err = self.drive(DISPATCH, (1, {**BUSY_DISPATCH, **extra}), (0, STARTED))
-                self.assertEqual((calls, pauses, answer), (2, [0.25], STARTED), err)
+                self.assertEqual((calls, pauses, answer), (2, [5.0], STARTED), err)
 
     def test_c_other_waits_keep_their_pause_with_or_without_the_list(self) -> None:
         def held(reason):
@@ -94,8 +109,8 @@ class WaitSubmitProofTests(unittest.TestCase):
 
         for doc, pause in (
             (held("local_saturated"), host_busy.PAUSE_S),
-            (held("pool_cap_reached"), 0.25),
-            ({"dispatched": False, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}, 0.25),
+            (held("pool_cap_reached"), 5.0),
+            ({"dispatched": False, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}, 5.0),
         ):
             for extra in ({}, {"excluded": EXCLUDED}):
                 with self.subTest(reason=doc["reason"], extra=extra):
