@@ -1,0 +1,37 @@
+VERDICT: REJECT
+NONCE: ca08491bab157c4105caa48c
+SHA: 3c27ae7b8e3ef56daaa0decc155bba9684417c71
+Task text and original goal match; no departure found. The three Verify commands pass (9, 12 and 41 tests). Findings below were reproduced with a fake ship and clock unless marked otherwise.
+
+BLOCK 1 - src/workro/entry_ship.py:39 and :63: kinds behind comment_unconfirmed and merge_failed are dropped.
+Invariant: "With a kind ... behind a reason of a read of ship: repeated until the limit of the phase. The kinds of FINAL_KINDS end the run."
+ship emits both: comment_posted reads with reason comment_unconfirmed (ship.py:968), and operate copies the kind of a failed pull read to merge_failed (exc.detail = failed.detail). Neither reason is in _SHIP_READ_REASONS, so the kind is parsed as None and the three-retry table applies.
+Reproducer: "comment_unconfirmed not_found" and "merge_failed refused_credentials" are each called 4 times; expected 1. "comment_unconfirmed rate_limit" and "merge_failed rate_limit" stop after 4 calls with most of the limit left; expected repeats until the limit.
+
+BLOCK 2 - src/workro/entry_ship.py:94 (used in run() and confirm()): the count of one reason is charged to another.
+Invariant: "each reason is called again at most three times in a row for one pull request".
+The policy tests limited_streak before the caller resets it for a changed reason.
+Reproducer: merge_failed three times, then gate_timeout: the run ends at once on the first gate_timeout (4 calls), although gate_timeout was never called again.
+
+BLOCK 3 - src/workro/entry_ship.py:403 with :472: the count is lost within one pull request.
+Invariant: same sentence as BLOCK 2.
+If the refresh after a pause reads a pending signature, reship_pending continues the outer loop, which sets limited_streak back to 0 for the same pull request.
+Reproducer: every ship call answers merge_failed, and the signature reads pending once after each pause: 9 merge_failed answers in a row were all retried; expected an end after 4 calls.
+
+BLOCK 4 - src/workro/entry_ship.py:98 and :129: a quota pause does not set waited, so check_deadline and the check before deps.ship do not apply after it.
+Invariant: "Both share the wait of the phase and its limit; keep that limit."
+Reproducer: limit 25 s, quota pause 20 s, next pull request read takes 50 s: ship is called again at 70 s. With the ordinary pause the same slow read ends the run without another ship call.
+
+BLOCK 5 - tests/test_entry_ship_retry.py: required behaviour is not tested.
+Invariant: "Tests use the replaced clock and pause ...: one per table row or group, the count of three and its reset for the next pull request, the reset time, ... and the detail that only looks like a kind."
+- Count of three: the 25 s limit ends the run after 3 calls. With _LIMITED_REASON_ATTEMPTS = 99 all three suites still pass.
+- Reset for the next pull request: the test runs the phase twice with the same single pull request; no wave of two is used.
+- Reset time: the assertion is only "greater than 10". Replacing "max(resets) + 5" by "min(resets) + 900" still passes all three suites. Two used-up quotas and the bound by the limit are untested.
+- Kind look-alike: the detail is "docs/timeout", which can never equal a kind; the word "timeout" named in the order is untested (the code does handle it).
+
+BLOCK 6 - src/workro/entry_ship.py:64: free text is taken for a kind when its first word matches.
+Invariant: "A detail that is free text ... is never taken for a kind". ship's detail is one fixed word, so the whole detail must match.
+Reproducer: "pr_unverified timeout free text" is repeated until the limit; expected an end at once. (Synthetic line; no current ship message starting with a kind word was found.)
+
+NOTE - changed_files_incomplete is missing from _SHIP_READ_REASONS, although check_open can attach a read kind to it (deploy_gate.py:649-655, ship.py failed_kind). "changed_files_incomplete server_error" ends the run at once. The table also lists reasons that carry no read kind (for example pr_head_mismatch, invalid_main, run_not_found); derive it from the reasons ship really uses.
+NOTE - tests/test_entry_ship_confirm.py test_f: the changed case replaces the UNREAD answer after a refusal with readable ones and changes the scenario, not only the expectation. A failed pull request read after merge_failed is no longer covered.
