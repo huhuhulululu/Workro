@@ -120,8 +120,11 @@ def _cloud_claim_settled(events, node, attempt):
         return False
     rows = [e for e in events if e.get("node") == node and e.get("attempt") in (None, attempt)]
     start, _ = dispatch.latest_route_event(rows, node)
+    # Cloud pre-submit receipts can omit the fence. A collect timeout also
+    # reports backpressure, so only a pre-submit terminal receipt settles it.
     return any(
-        not dispatch.unresolved_write_ahead([dict(row, type="claim", status="write_ahead"), row], node)
+        dispatch._is_open_submit(row)
+        or (row.get("type") == "receipt" and host_reservations._is_pre_submit_terminal(row))
         for row in rows[start + 1:] if row.get("attempt") == attempt
     )
 

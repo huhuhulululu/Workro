@@ -401,6 +401,44 @@ class EntryWaitTests(unittest.TestCase):
         ledger.append(dict(basis, type="receipt", state="before_submit_point", status="submit_not_started"))
         self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
 
+    def _cloud_claim_with_pre_submit_receipt(self, deps, status, **fields):
+        engine, basis = self._claimed_run(deps, "cloud", cloud=True)
+        ledger = Ledger(str(engine))
+        ledger.append(dict(basis, type="route"))
+        del basis["fence"]
+        ledger.append(dict(basis, type="receipt", state="before_submit_point", status=status, **fields))
+
+    def test_leftover_cloud_claim_after_backpressure_does_not_hold(self):
+        deps = self._wait_deps()
+        self._cloud_claim_with_pre_submit_receipt(deps, "backpressure", exit_code=8)
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_leftover_cloud_claim_after_exec_failure_does_not_hold(self):
+        deps = self._wait_deps()
+        self._cloud_claim_with_pre_submit_receipt(
+            deps, "before_submit_point", reason="before_submit_point:cursor_cloud_exec_failed",
+        )
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_own_cloud_backpressure_still_waits_for_an_earlier_run(self):
+        deps = self._wait_deps()
+        earlier = self._make_peer_run("earlier", plan_specs=deps._specs, started_at=1_699_999_999)
+        self._cloud_claim_with_pre_submit_receipt(deps, "backpressure", exit_code=8)
+        with self._hold_run_lock(earlier):
+            result, err = self._resume("cloud", deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertIn("waiting for run earlier", err)
+        self.assertFalse(deps.drive_journals)
+
+    def test_collect_timeout_alone_does_not_settle_cloud_claim(self):
+        deps = self._wait_deps()
+        engine, basis = self._claimed_run(deps, cloud=True)
+        Ledger(str(engine)).append(dict(basis, type="receipt", state="retryable_failed", status="backpressure",
+                                        exit_code=124, reason="cursor_cloud_collect_timeout", sample_ref="ctx_fixture"))
+        result, err = self._start(deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertIn(f"node={basis['node']} launch result unknown", err)
+
     def test_leftover_cloud_claim_after_submit_leaves_the_present_rules(self):
         deps = self._wait_deps()
         engine, basis = self._claimed_run(deps, cloud=True)
