@@ -24,6 +24,7 @@ import urllib.request
 from tests.cli_harness import CliFlowMixin
 from workro import accept as workro_accept
 from workro import exec_local
+from workro.accept_core import _redact_error_text
 from workro.ledger import Ledger
 
 # Assemble synthetic token payloads from short fragments so static leak scanners never flag literals.
@@ -647,6 +648,29 @@ class PushCredentialTests(CliFlowMixin, unittest.TestCase):
             self.assertNotIn(secret, json.dumps(rows_cli))
             self.assertNotIn(secret, stderr_cli)
         self.assertIn("[REDACTED]", stderr_cli)
+
+
+class TestAcceptErrorRedaction(unittest.TestCase):
+    """Shared accept/open-pr error scrubbing; secrets in three common argv/env shapes must not leak."""
+
+    def test_redact_keeps_labels_and_hides_values(self) -> None:
+        secret = _FAKE_RAW_VAL
+        cases = (
+            (f"remote: auth via --password {secret} rejected", "--password [REDACTED]", ("remote:", "rejected")),
+            (f"wrapper failed: MY_API_KEY={secret} missing", "MY_API_KEY=[REDACTED]", ("wrapper failed:", "missing")),
+            (f"try curl -u {_FAKE_USER}:{secret} instead", f"curl -u {_FAKE_USER}:[REDACTED]", ("try", "instead")),
+        )
+        for raw, redacted_fragment, keep in cases:
+            with self.subTest(raw=raw[:40]):
+                out = _redact_error_text(raw)
+                self.assertNotIn(secret, out)
+                self.assertIn(redacted_fragment, out)
+                for part in keep:
+                    self.assertIn(part, out)
+
+    def test_redact_negative_plain_git_message_unchanged(self) -> None:
+        plain = "fatal: unable to access 'https://127.0.0.1:9/x.git/': Empty reply from server"
+        self.assertEqual(_redact_error_text(plain), plain)
 
 
 if __name__ == "__main__":

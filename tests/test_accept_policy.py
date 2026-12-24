@@ -12,14 +12,88 @@ import unittest
 from unittest.mock import patch
 
 from workro import accept
+from workro.accept_core import _redact_error_text
+from workro.accept_policy import parse_push_credential
 
 
 BINDING = ("example/synthetic", "a" * 40, "b" * 40)
+_SYNTH_SECRET = "synth" + "cred" + "99887766"
 
 
 def verdict(decision):
     repo, base, tip = BINDING
     return {"repo": repo, "base": base, "tip": tip, "diff_sha256": "c" * 64, "verdict": decision}
+
+
+class TestRedactErrorText(unittest.TestCase):
+    def test_three_shell_password_shapes_redact_secret_only(self) -> None:
+        user = "sync" + "-bot"
+        raw_flag = f"git push failed: try --password {_SYNTH_SECRET} next"
+        raw_env = f"export SOME_API_KEY={_SYNTH_SECRET} in wrapper"
+        raw_curl = f"hint: curl -u {user}:{_SYNTH_SECRET} https://example.test/repo.git"
+        for label, raw, want_fragments in (
+            ("flag_password", raw_flag, ("--password [REDACTED]", "git push failed:")),
+            ("env_api_key", raw_env, ("SOME_API_KEY=[REDACTED]", "in wrapper")),
+            ("curl_basic", raw_curl, (f"curl -u {user}:[REDACTED]", "https://example.test/repo.git")),
+        ):
+            with self.subTest(label=label):
+                cleaned = _redact_error_text(raw)
+                self.assertNotIn(_SYNTH_SECRET, cleaned)
+                for frag in want_fragments:
+                    self.assertIn(frag, cleaned)
+                self.assertNotEqual(cleaned, raw)
+
+    def test_ordinary_error_lines_are_unchanged(self) -> None:
+        plain = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+        self.assertEqual(_redact_error_text(plain), plain)
+        self.assertEqual(_redact_error_text("VERSION=1.2.3 is not a credential"), "VERSION=1.2.3 is not a credential")
+
+
+class TestPushCredentialRedactBinding(unittest.TestCase):
+    def temp_root(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        return Path(os.path.realpath(temp_dir.name))
+
+    def test_still_accepts_clean_helper_and_env_mapping(self) -> None:
+        root = self.temp_root()
+        helper = root / "bin" / "helper.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        host = "127.0.0.1:8443"
+        cred, err = parse_push_credential(
+            {
+                "host": host,
+                "helper": str(helper),
+                "env_passthrough": {"GH_CONFIG_DIR": str(root / "gh-config")},
+            },
+            forbidden_roots=(),
+        )
+        self.assertIsNone(err, msg=err)
+        self.assertIsNotNone(cred)
+        assert cred is not None
+        self.assertEqual(cred.helper, str(helper))
+
+    def test_still_rejects_helper_or_env_values_that_redact(self) -> None:
+        root = self.temp_root()
+        helper = root / "bin" / "helper.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        host = "127.0.0.1:8443"
+        leaky_helper = f"{helper} --password {_SYNTH_SECRET}"
+        cred_h, err_h = parse_push_credential({"host": host, "helper": leaky_helper}, forbidden_roots=())
+        self.assertIsNone(cred_h)
+        self.assertEqual(err_h, "invalid_push_credential")
+        cred_v, err_v = parse_push_credential(
+            {
+                "host": host,
+                "helper": str(helper),
+                "env_passthrough": {"GH_CONFIG_DIR": f"/tmp/x SOME_API_KEY={_SYNTH_SECRET}"},
+            },
+            forbidden_roots=(),
+        )
+        self.assertIsNone(cred_v)
+        self.assertEqual(err_v, "invalid_push_credential")
 
 
 class TestReviewVerdict(unittest.TestCase):

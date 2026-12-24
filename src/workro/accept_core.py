@@ -76,6 +76,13 @@ _CRED_ERROR_PATTERNS = (
     (re.compile(r"(://)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+|\bbearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(\b(?:password|passwd|token|secret)\s*[=:]\s*['\"]?)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(--password\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(-u\s+)([^\s:]+):([^\s\"']+)"), r"\1\2:[REDACTED]"),
+)
+
+_CRED_ENV_ASSIGN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s\"']+)")
+_CRED_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)(?:_|$)"
 )
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
@@ -456,6 +463,15 @@ class _AcceptGit:
             raise _GitNoAnswer(kind, res.stderr.strip() or f"git {verb} ended with code {res.returncode}")
         return res.returncode, res.stdout, res.stderr
 
+def _redact_sensitive_env_assignments(text: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        if _CRED_SENSITIVE_ENV_KEY_RE.search(match.group(1)):
+            return f"{match.group(1)}=[REDACTED]"
+        return match.group(0)
+
+    return _CRED_ENV_ASSIGN_RE.sub(repl, text)
+
+
 def _redact_error_text(text: str) -> str:
     out = text
     for kind, pat in _LEDGER_SENSITIVE_PATTERNS:
@@ -463,7 +479,7 @@ def _redact_error_text(text: str) -> str:
             out = pat.sub("[REDACTED]", out)
     for pat, repl in _CRED_ERROR_PATTERNS:
         out = pat.sub(repl, out)
-    return out
+    return _redact_sensitive_env_assignments(out)
 
 def _clean_git_env(clean_home: Optional[str] = None) -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV_KEYS and not k.startswith(_STRIPPED_GIT_ENV_PREFIXES)}
