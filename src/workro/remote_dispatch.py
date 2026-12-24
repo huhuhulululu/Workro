@@ -2926,65 +2926,38 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     poll, poll_rc, poll_err, timed_out, early_commit_err, early_commit_sha = None, None, None, False, None, None
     poll_deadline, dead_polls, dead_state = deadline, 0, None
     dead_states = _DEAD_REVIEW_STATES if is_review else _DEAD_WRITER_STATES
-    last_poll_answered = False
-
-    def _still_running_at_collect_timeout() -> bool:
-        raw = poll.raw_state if poll is not None else None
-        return (
-            not is_review
-            and last_poll_answered
-            and poll_err is None
-            and poll is not None
-            and poll.status == "running"
-            and isinstance(raw, str)
-            and raw not in _DEAD_WRITER_STATES
-        )
-
     while True:
-        if mono() >= deadline:
-            timed_out = True
-            break
         rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=poll_deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
             return refuse(run_err.split(":", 1)[1])
         if run_err == "deadline_exceeded":
+            # No command was started: poll and poll_err still describe the last one that was.
             timed_out = poll_deadline == deadline
-            last_poll_answered = False
             break
         observation = orca_remote.parse_worker_show_response(stdout, expected_dispatch_id=did)
         missing = _is_missing_poll(rc, run_err, stdout, observation)
         seen_at = mono()
-        if seen_at >= poll_deadline:
-            if poll_deadline == deadline:
-                timed_out, poll_rc = True, rc
-                poll, poll_rc, poll_err = observation, rc, None
-                if run_err is not None or rc is None:
-                    poll_err = f"orca_poll_{run_err or 'error'}"
-                elif rc != 0:
-                    poll_err = f"orca_poll_exit_{rc}"
-                last_poll_answered = not missing and poll_err is None
-                break
-            if not missing:
-                # This answer arrived after the missing observations had already expired.
-                break
+        timed_out = seen_at >= poll_deadline and poll_deadline == deadline
+        if seen_at >= poll_deadline and not timed_out and not missing:
+            # This answer arrived after the missing observations had already expired.
+            break
         poll, poll_rc, poll_err = observation, rc, None
         if run_err is not None or rc is None:
             poll_err = f"orca_poll_{run_err or 'error'}"
         elif rc != 0:
             poll_err = f"orca_poll_exit_{rc}"
+        if timed_out:
+            break
         if missing:
             dead_polls = 0
             dead_state = None
-            last_poll_answered = False
             poll_deadline = min(poll_deadline, seen_at + MAX_MISSING_POLL_S)
             if seen_at >= poll_deadline:
                 break
             slp(min(float(eff_cfg.poll_interval_s), poll_deadline - seen_at))
             continue
         if poll_err is not None:
-            last_poll_answered = False
             break
-        last_poll_answered = True
         poll_deadline = deadline
         # Workers that are already dead must not wait out collect_timeout. A pushed branch still collects; a missing one reuses the failed-receipt path.
         # waitingOnHuman "unknown" hides a dead state as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
@@ -3050,14 +3023,12 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             commit_err, verdict_raw, report["report_path"] = (fin_err, None, None) if fin_err else (None, verdict_raw, stored)
         common = {"usage": usage, "rules_digest": eff_rules_digest, "local_load_delta": load_delta}
         if timed_out:
-            if _still_running_at_collect_timeout():
-                exit_code = 20 if poll_rc in (None, 0) else poll_rc
-                ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure",
-                                      reason="collect_timeout", exit_code=exit_code, **common))
-                result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
+            if not is_review and poll_err is None and poll is not None and poll.status == "running" and poll.raw_state not in dead_states:
+                # The last poll saw the writer at work: keep the attempt open, so that a resume collects the same dispatch.
+                ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason="collect_timeout", exit_code=20, **common))
             else:
                 _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, "collect_timeout", exit_code=poll_rc)])
-                result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
+            result = CollectResult("needs_human", did, tid, br, poll_rc, "collect_timeout")
         elif poll_err is not None or poll is None or poll.status == "unknown":
             reason = f"collect_{poll_err or (poll.reason if poll else 'orca_poll_unknown') or 'orca_poll_unknown'}"
             _append_terminal_rows(ledger, [_unknown_submitted_row(execution, eff_placement, rec_ts, reason, exit_code=poll_rc)])
