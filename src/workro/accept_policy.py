@@ -1849,20 +1849,14 @@ def resume_rework_state(history, writer, decision_path, no_rework, *, state, sta
 
 
 def writer_escalation(families, rejected):
-    """Only evidence-backed blockers require a stronger rewrite family."""
+    """Every refusal that carries a text, prose or JSON, requires a stronger rewrite family."""
     families = [normalize_family(family) for family in families]
     if len(families) >= MAX_REVIEW_ROUNDS:
         return "needs_human"
-    blocked = False
-    for _, _, text in rejected:
-        if text.startswith("reject: {"):
-            finding, error = _loads_json_strict(text[len("reject: "):].splitlines()[0])
-            if not error and isinstance(finding, dict) and all(_is_verdict_text(finding.get(key)) for key in ("location", "invariant", "reproducer")):
-                blocked = True
-    if not blocked:
+    if all(text.strip().lower() in ("", "reject", "reject:") for _, _, text in rejected):
         return "same_writer"
-    # The first evidence-backed rejection already moves the rework to another family. An openai
-    # writer rejected again after an earlier openai round has no stronger rewrite left.
+    # The first rejection already moves the rework to another family. An openai writer rejected
+    # again after an earlier openai round has no stronger rewrite left.
     if not families or not families[-1] or (families[-1] == "openai" and "openai" in families[:-1]):
         return "needs_human"
     return "escalated"

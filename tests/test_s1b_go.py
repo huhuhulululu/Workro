@@ -217,6 +217,7 @@ class GoEndToEndTests(unittest.TestCase):
                                       "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "fixture", **kw}
         rt = lambda rid, tt, ag, fam, mod, eff, grp=None, pri=0: {"id": rid, "source": f"catalog/model-info.json#{mod}/{eff}", "task_type": tt, "agent": ag, "family": fam, "group": grp or fam, "model": mod, "effort": eff, "priority": pri}
         routing = {"ratings": [rt("diag-o", "diagnose", "codex", "openai", "gpt-6.2-sol", "high"), rt("impl-o", "implement", "codex", "openai", "gpt-6.2-astra", "xhigh"),
+                               rt("impl-g", "implement", "agy", "google", "gemini-4-neon", "high", grp="Gemini Models", pri=1),
                                rt("rev-c", "review", "claude", "anthropic", "claude-fable-5-2", "high"),
                                rt("rev-g", "review", "grok", "xai", "grok-4.7", "high", pri=1),
                                rt("rev-a", "review", "agy", "google", "gemini-4-neon", "high", grp="Gemini Models", pri=2)],

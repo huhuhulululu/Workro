@@ -33,7 +33,32 @@ class TestReviewVerdict(unittest.TestCase):
         self.assertEqual(accept.writer_escalation(["google", "google", "openai"], rejection), "needs_human")
         self.assertEqual(accept.writer_escalation(["google", "google", "openai", "openai"], rejection), "needs_human")
         self.assertEqual(accept.writer_escalation(["openai", "openai"], rejection), "needs_human")
-        self.assertEqual(accept.writer_escalation(["google", "google"], [("rev", "report", "reject: note")]), "same_writer")
+        self.assertEqual(accept.writer_escalation(["google", "google"], [("rev", "report", "reject: note")]), "escalated")
+
+    def test_every_refusal_with_a_text_escalates_whatever_its_format(self):
+        # The collector stores the findings of a cloud reviewer as prose behind "reject: ".
+        prose = ("reject: 1. app.py:1 drops the saved row.\n"
+                 "Invariant: a second save must preserve the data of the first.\n"
+                 "Reproducer: save twice and read the row back.\n\n"
+                 "2. app.py:9 swallows the write error.")
+        clean, reason, detail = accept._validate_strict_verdict(verdict(prose))
+        self.assertEqual((reason, detail, clean["verdict"]), (None, None, prose))
+        finding = {"location": "app.py:1", "invariant": "must preserve data", "reproducer": "save twice"}
+        structured = accept._validate_strict_verdict(verdict(json.dumps({"findings": [finding]})))[0]["verdict"]
+        for texts in ((prose,), (structured,), (prose, structured), (structured, prose)):
+            rejected = [(f"rev-{index}", "report", text) for index, text in enumerate(texts)]
+            for families, expected in (
+                (["cursor"], "escalated"), (["openai"], "escalated"),
+                (["cursor", "openai"], "escalated"), (["openai", "google"], "escalated"),
+                (["cursor", "cursor"], "escalated"),
+                (["openai", "openai"], "needs_human"), (["cursor", None], "needs_human"), ([], "needs_human"),
+                (["cursor", "openai", "google"], "needs_human"),
+            ):
+                with self.subTest(texts=texts, families=families):
+                    self.assertEqual(accept.writer_escalation(families, rejected), expected)
+        # A refusal without any findings text is stored as a bare "reject".
+        for empty in ("reject", "reject: "):
+            self.assertEqual(accept.writer_escalation(["cursor"], [("rev", "report", empty)]), "same_writer")
 
     def test_complete_evidence_blocks_despite_speculation_and_baseline_labels(self):
         finding = {"category": "baseline speculation", "location": "src/parse.py:17",
