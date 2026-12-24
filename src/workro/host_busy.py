@@ -14,6 +14,23 @@ BACKPRESSURE_REASONS = (
     "reservation_lock_timeout",
 )
 
+# Reasons that prove a refusal was caused by capacity before submit. This is
+# separate from BACKPRESSURE_REASONS, whose members also drive pause behavior.
+UNSUBMITTED_CAPACITY_REASONS = frozenset({
+    *BACKPRESSURE_REASONS,
+    "ledger_submitted_saturated",
+    "pool_cap_reached",
+    "workro_inflight_cap",
+    "lane_paused:vm_plane_breaker_open",
+})
+
+
+def unsubmitted_capacity_reason(reason: Any) -> str | None:
+    if type(reason) is not str:
+        return None
+    bare = reason.removeprefix("before_submit_point:")
+    return bare if bare in UNSUBMITTED_CAPACITY_REASONS else None
+
 _FORM1_REASONS = frozenset(BACKPRESSURE_REASONS)
 _FORM2_REASONS = frozenset({"seats_unreadable", "reservation_lock_timeout"})
 _DRIVER_REFUSAL_KEYS = frozenset({"dispatched", "dispatch_outcome", "reason", "slot_reason"})

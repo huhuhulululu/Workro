@@ -243,7 +243,8 @@ def _driver_main() -> None:
 class SlotHoldTests(TestCase):
     def test_unsubmitted_backpressure_requires_absent_submit_evidence(self):
         receipt = {"type": "receipt", "node": NODE, "attempt": 1, "fence": 1,
-                   "state": "before_submit_point", "status": "backpressure"}
+                   "state": "before_submit_point", "status": "backpressure",
+                   "reason": "external_procs_saturated"}
         self.assertTrue(accept_policy.is_unsubmitted_backpressure([receipt], receipt, node=NODE, attempt=1, fence=1))
         for event in (
             {"type": "submit", "node": NODE, "attempt": 1, "fence": 1},
@@ -355,6 +356,15 @@ class SlotHoldTests(TestCase):
         path = self.root / "dispatch-count"
         return len(path.read_text().splitlines()) if path.exists() else 0
 
+    def _seed_unsettled_local_submit(self):
+        self.history.append({
+            "type": "submit", "node": "capacity-holder", "graph": "capacity-holder", "feature": "capacity-holder",
+            "node_type": "implement", "placement": "local_orca_worker", "lane": LOCAL_A,
+            "agent": "codex", "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "state": "submitted", "status": "submitted",
+            "sample_ref": "ctx_capacity_holder", "timestamp": time.time(),
+        })
+
     def _route_count(self) -> int:
         path = self.root / "route-count"
         return len(path.read_text().splitlines()) if path.exists() else 0
@@ -395,8 +405,51 @@ class SlotHoldTests(TestCase):
         with self._start_resume_driver(timeout=3) as (proc, err):
             self._result(proc, err, "report fixture-impl failed")
         self.assertEqual(self._dispatch_count(), 2)
+        self.assertEqual(
+            [ev.get("lane") for ev in self.history.read_events()
+             if ev.get("node") == NODE and ev.get("type") == "route"],
+            [LOCAL_A, LOCAL_A],
+        )
         self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
                              for ev in self.history.read_events()), 1)
+
+    def test_resume_retries_ledger_submitted_saturation_on_the_only_lane(self):
+        self._prepare_claim()
+        self._seed_unsettled_local_submit()
+        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}, "source": "fixture"})
+        rc, result = self._dispatch()
+        self.assertEqual((rc, result["status"], result["reason"]), (1, "backpressure", "ledger_submitted_saturated"), result)
+        self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:ledger_submitted_saturated")
+        self.assertEqual(self._dispatch_count(), 1)
+        self._set_limits(local_workers={"value": [2, 3], "source": "fixture"},
+                         plane_caps={"value": {"local": 3, "cloud": 3, "remote": 3, "vm": 3}, "source": "fixture"})
+        (self.root / "finish-worker").touch()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+        self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
+                             for ev in self.history.read_events()), 1)
+
+    def test_attempt_token_conflict_stops_plain_resume_without_dispatch(self):
+        self._prepare_claim()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "graph": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:attempt_token_conflict", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "failed before submit")
+        self.assertEqual(self._dispatch_count(), 0)
+
+    def test_unknown_backpressure_reason_stops_plain_resume_without_dispatch(self):
+        self._prepare_claim()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "graph": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:unknown_reason", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "failed before submit")
+        self.assertEqual(self._dispatch_count(), 0)
 
     def test_non_backpressure_before_submit_receipt_still_stops(self):
         self._prepare_claim()
