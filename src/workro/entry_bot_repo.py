@@ -115,6 +115,15 @@ def _check_state(hosted, head, node_id, red, missing, proven):
     return "no_machine" if state == "green" and missing else state
 
 
+def _actions_off(hosted):
+    try:
+        # An explicit timeout makes this one try without a repeat.
+        answer = hosted.api("actions/permissions", reason="checks_unverified", timeout=30)
+    except ship.Refused:
+        return False
+    return isinstance(answer, dict) and answer.get("enabled") is False
+
+
 def run(run_dir, journal, *, deps):
     deadline = time.monotonic() + 3600
     repo, merges = journal["repo"], dict(journal["merges"])
@@ -174,11 +183,13 @@ def run(run_dir, journal, *, deps):
         open_nodes[child["pr"]] = info.get("node_id")
 
     empty_since, states, no_machine, proven = {}, set(), set(), set()
+    switch_read = False
 
     def probe():
+        nonlocal switch_read
         states.clear()
         no_machine.clear()
-        failed = set()
+        failed, lists = set(), set()
         for child in children:
             pr = child["pr"]
             if pr not in open_nodes:
@@ -205,6 +216,7 @@ def run(run_dir, journal, *, deps):
             failed.update(red)
             if state == "no_machine":
                 no_machine.update(missing)
+            lists.add(state)
             if state == "empty":
                 now = time.monotonic()
                 if now - empty_since.setdefault(pr, now) < 60:
@@ -214,6 +226,11 @@ def run(run_dir, journal, *, deps):
             raise entry.PhaseRefused(("checks_failed:" + ", ".join(sorted(failed)))[:300])
         if states <= {"green", "empty"}:
             return "prs_open: no checks" if states == {"empty"} else "prs_open"
+        # Without Actions no workflow can report, and no open pull request shows another reporter.
+        if lists == {"empty"} and not switch_read:
+            switch_read = True
+            if _actions_off(hosted):
+                return "prs_open: no checks"
 
     reason = "prs_open"
     if open_nodes:

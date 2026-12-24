@@ -95,4 +95,4 @@ Workro 会在后台扫描中断的运行并续跑，启动命令不等扫描结�
 | `main_moved` | 该提交已合并，但部署前 main 已不再停在它上面，通常是后续合并抢先。请部署方逐台核对主机是否已运行包含该提交的后续 main。 |
 | `deploy_refused`、`release_mismatch` | 请部署方比对 main、部署指针和发布内容，按当前 main 处理失败的部署。 |
 
-在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open`（含 `prs_open: no checks`）时交回开放 PR：记录的 head 上检查已全部通过，或间隔至少 60 秒的两次读取均无检查；随后由产品 bot 真机验收并合并。
+在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open`（含 `prs_open: no checks`）时交回开放 PR：记录的 head 上检查已全部通过，或间隔至少 60 秒的两次读取均无检查（仓库已关闭 GitHub Actions，且本次运行的开放 PR 都没有任何检查时，不等这 60 秒）；随后由产品 bot 真机验收并合并。
