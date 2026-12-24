@@ -275,6 +275,30 @@ class ShipBatchTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.call()
 
+    def run_member(self, number, name="b", risk="normal", files=None):
+        """Member evidence under run-<n>/engine, like a signed run waiting in the queue."""
+        head = self.hub.commit(files or {name: f"{name}\n"}, self.hub.start)
+        self.hub.pull(number, head)
+        self.hub.sign(head, "88/review", *(["88/blind"] if risk == "high" else []))
+        diff = RUN(["git", "-C", str(self.hub.origin), *accept_core.diff_digest_args(self.hub.start, head)],
+                   env=accept_core._clean_git_env(), check=True, capture_output=True).stdout
+        self.tasks[number] = dict(self.evidence(number, head, risk, base=self.hub.start,
+                                                diff=hashlib.sha256(diff).hexdigest(), child_run=f"run-{number}"),
+                                  allowed_files=sorted(files or [name]))
+        return head
+
+    def test_member_stopped_before_push(self):
+        self.run_member(8)
+        (self.root / "run-8" / "stop").touch()
+        self.refused("member_stopped #8")
+
+    def test_stop_during_gate_closes_batch(self):
+        self.run_member(8)
+        self.hub.after["gate"] = lambda: (self.root / "run-8" / "stop").touch()
+        self.closed("member_stopped #8")
+        self.assertEqual(self.counts()[-1], 0)
+        self.assertFalse(any(self.hub.prs[n]["merged"] for n in (7, 8)))
+
     def test_member_that_fails_ends_the_call_before_a_push(self):
         first, second = (self.tasks[number]["head"] for number in (7, 8))
         self.hub.signatures[second] = {}
