@@ -328,7 +328,10 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(spec["agent"], "claude")
         self.assertEqual(spec["model"], _MODEL)
         self.assertEqual(spec["acceptance"], ["checks pass"])
-        self.assertIn("Acceptance commands (run each from the repository root before pushing; all must pass):\n- checks pass", spec["goal"])
+        self.assertIn(
+            "Acceptance commands (run each from the repository root before pushing; all must pass, with the one exception below the list):\n- checks pass",
+            spec["goal"],
+        )
         self.assertLess(spec["goal"].index("- checks pass"), spec["goal"].index(cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY))
         self.assertEqual(stat.S_IMODE(spec_path.stat().st_mode), 0o600)
         env_text = self.fake_env_log.read_text(encoding="utf-8")
@@ -381,6 +384,42 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(captured[0]["acceptance"], ["node verify"])
         _, captured = self._capture_spec_dispatch("acc-3", handover=handover)
         self.assertEqual(captured[0]["acceptance"], ["handover verify"])
+
+    def test_writer_spec_names_the_way_out_for_a_base_failure(self) -> None:
+        cmds = ["python -m pytest -q tests/test_app.py", "python scripts/leak_scan.py"]
+        handover = {"data_level": "normal", "acceptance": cmds}
+        result, captured = self._capture_spec_dispatch("base-fail-1", handover=handover)
+        self.assertEqual(result.status, "submitted")
+        goal = captured[0]["goal"]
+        heading = (
+            "Acceptance commands (run each from the repository root before pushing; "
+            "all must pass, with the one exception below the list):"
+        )
+        self.assertIn(heading, goal)
+        base_i = goal.index(heading)
+        cmd0_i = goal.index(f"- {cmds[0]}", base_i)
+        cmd1_i = goal.index(f"- {cmds[1]}", cmd0_i)
+        base_para_i = goal.index(cursor_cloud.CLAUDE_BASE_FAILURE_PARAGRAPH, cmd1_i)
+        ask_i = goal.index(cursor_cloud.CLAUDE_ASK_PARAGRAPH, base_para_i)
+        trailer = f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {captured[0]['attempt_uuid']}"
+        trailer_i = goal.index(trailer, ask_i)
+        self.assertTrue(base_i < cmd0_i < cmd1_i < base_para_i < ask_i < trailer_i)
+        for phrase in (
+            "run the same command on the base commit",
+            "the task does not ask you to make it pass",
+            "push the finished work",
+            "in a paragraph above the trailer",
+        ):
+            self.assertIn(phrase, cursor_cloud.CLAUDE_BASE_FAILURE_PARAGRAPH)
+        _, captured_none = self._capture_spec_dispatch("base-fail-2", handover=None)
+        self.assertNotIn(cursor_cloud.CLAUDE_BASE_FAILURE_PARAGRAPH, captured_none[0]["goal"])
+        attempt_uuid = str(uuid.uuid4())
+        commit_msg = (
+            "feat: deliver despite base-red check\n\n"
+            "Acceptance command `python scripts/leak_scan.py` failed on the base commit the same way.\n\n"
+            f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}"
+        )
+        self.assertTrue(cursor_cloud._trailer_matches_attempt(commit_msg, attempt_uuid))
 
     def test_writer_spec_without_acceptance_is_unchanged(self) -> None:
         for name, handover in (("acc-4", None), ("acc-5", {"data_level": "normal", "acceptance": ["  ", ""]})):
