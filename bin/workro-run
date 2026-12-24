@@ -337,7 +337,7 @@ def _run_task(a, raw_argv, batch):
         _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S) if reviews is None or rejected else None
         if reviews is None: continue
         if not rejected:
-            rework = accept.accept_revision(history, impl_id, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout,
+            rework = early.accept_revision(history, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout,
                 scoped_config=lambda: plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=False), load_commands=lambda scoped: policy_commands(checked_policy(Path(scoped, policy_path.name)), a.repo), check_pin=checked_policy)
             if rework is None: break
             (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S)

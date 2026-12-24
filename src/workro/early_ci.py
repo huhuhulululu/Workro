@@ -4,10 +4,7 @@ GitHub holds the whole state: one engine branch and its open pull request. A ste
 and never ends the run."""
 from __future__ import annotations
 
-from fnmatch import fnmatchcase
 import json
-import re
-import string
 import sys
 import time
 
@@ -21,21 +18,15 @@ _READ = "read branch"
 pause = time.sleep
 
 
-def _example(segment):
-    """A literal file or directory name that the glob segment matches."""
-    def member(match):
-        glob = match.group().replace("[^", "[!", 1)
-        return next((ch for ch in string.ascii_letters + string.digits if fnmatchcase(ch, glob)), match.group(1)[:1])
-
-    return re.sub(r"\[[!^]?(\]?[^\]]*)\]", member, segment).replace("*", "x").replace("?", "x")
-
-
 def covers_workflows(allowed_files):
     """True when an allowed file or pattern covers a file below .github/workflows."""
-    for pattern in allowed_files:
-        parts = [_example(part) for part in pattern.rstrip("/").split("/") if part != "**"]
-        names = ["x.yml", "x.yaml", *("/".join(parts[index:]) for index in range(len(parts)))]
-        if any(accept.path_within_owned_files(WORKFLOWS + name, [pattern]) for name in names):
+    if accept.path_within_owned_files(WORKFLOWS + "ci.yml", allowed_files):
+        return True
+    # Intersect narrower scopes with all descendants using the same matcher as acceptance.
+    # The first * requires at least one segment below the directory. ** alone can match zero.
+    for entry in allowed_files:
+        pattern, error = accept._validate_owned_pattern(entry)
+        if not error and accept.paths_overlap(pattern, WORKFLOWS + "*/**"):
             return True
     return False
 
@@ -80,19 +71,36 @@ class EarlyPullRequest:
 
     def before_review(self, remote, tip):
         """Show a revision that is not local to CI. A local one ends an earlier early pull request."""
-        rows = self._undelivered_rows()
-        if rows is None:
+        if not remote:
+            self.stop()
             return
-        if remote:
+        rows = self._unopened_rows()
+        if rows is not None and not any(row.get("type") == "accept" for row in rows):
             self._publish(tip)
-        elif self._had_remote_writer(rows):
-            self._close()
 
     def stop(self):
-        """Close the pull request because the run stops for a person."""
-        rows = self._undelivered_rows()
-        if rows is not None and self._had_remote_writer(rows):
+        """Close an undelivered remote PR on a local handoff or a stop for a person."""
+        rows = self._unopened_rows()
+        if not rows or not self._had_remote_writer(rows):
+            return
+        # A head mismatch records a reject that voids the earlier accept.
+        latest = next((row["type"] for row in reversed(rows) if row.get("type") in ("accept", "reject", "submit")), None)
+        if latest != "accept":
             self._close()
+
+    def accept_revision(self, history, submit, tip, *args, remote, expected_base, **kwargs):
+        """Re-run the guard on resume. Only a still-bound accept without a recorded PR can resume delivery."""
+        try:
+            return accept.accept_revision(history, self.writer, submit, tip, *args, remote=remote,
+                                          expected_base=expected_base, **kwargs)
+        except accept.ReviewRejected as exc:
+            if not remote or str(exc) != f"remote accept guard refused {self.writer}: already_accepted":
+                raise
+            rows = self._unopened_rows()
+            if not rows or not accept.find_remote_accept(rows, node=self.writer, repo=self.repo,
+                                                         base_sha=expected_base, tip_sha=tip):
+                raise
+            return None
 
     def deliver(self, writer_branch, tip):
         """Return the branch whose pull request delivers the accepted commit."""
@@ -112,8 +120,8 @@ class EarlyPullRequest:
             if error:
                 _report("update pull request text", error)
 
-    def _undelivered_rows(self):
-        """The ledger rows of the writer, or None when there must be no early step."""
+    def _unopened_rows(self):
+        """The writer's ledger rows until delivery records a PR, or None when disabled."""
         if not self.enabled:
             return None
         try:
@@ -121,7 +129,7 @@ class EarlyPullRequest:
         except (LedgerError, OSError, ValueError) as exc:
             _report("read ledger", type(exc).__name__)
             return None
-        return None if any(row.get("type") in ("accept", "pr_opened") for row in rows) else rows
+        return None if any(row.get("type") == "pr_opened" for row in rows) else rows
 
     @staticmethod
     def _had_remote_writer(rows):
