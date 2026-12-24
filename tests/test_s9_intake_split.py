@@ -17,6 +17,7 @@ from unittest import mock
 
 from tests.cli_harness import write_synthetic_repo_policy
 from tests.replay_helpers import load_replay_fixture
+from tests.test_orca_remote import _valid_orca_dict
 from tests.test_plan_check_emit import REAL_PAIRS, REPO_ROOT
 from workro import cli, dispatch, host_reservations, intake_split, plan_check, policy, route
 
@@ -431,6 +432,76 @@ class IntakeSplitTests(unittest.TestCase):
         facts = route.parse_node_egress(node, lanes)
         self.assertIsNotNone(facts)
         self.assertEqual((facts.repo, facts.stage), ("example/repo", "build"))
+        bad = {**node, "placement_constraint": "any"}
+        self.assertIsNone(route.parse_node_egress(bad, lanes))
+
+    def _placement_constraint_route_fixture(self):
+        config, snapshot = _diagnose_route_fixture()
+        config["orca_remote"] = _valid_orca_dict(enabled=True, agents=["codex"])
+        ratings = config["routing"]["ratings"]
+        for rating in ratings:
+            if rating.get("task_type") == "diagnose" and rating.get("agent") == "grok":
+                rating["priority"] = 0
+            elif rating.get("task_type") == "diagnose":
+                rating["priority"] = 1
+        lanes = config["lanes"]["lanes"]
+        grok_local = next(lane for lane in lanes if lane["id"] == "grok-local")
+        codex_local = {**grok_local, "id": "codex-local", "agent": "codex", "account_lane": "codex"}
+        codex_remote = {**codex_local, "id": "codex-remote", "placement": "remote-a"}
+        config["lanes"]["lanes"] = [grok_local, codex_local, codex_remote]
+        snapshot = copy.deepcopy(snapshot)
+        snapshot["remote_load"] = {
+            "host": "remote-a", "state": "ok", "load_1m": 0,
+            "taken_at": snapshot["taken_at"], "reason": None,
+        }
+        snapshot["key_allow"].append(
+            {"key": codex_local["key"], "account": "acct-a3", "model": "gpt-5.4", "allowed": True},
+        )
+        node = {**intake_split.decompose_node("example/repo"), "data_level": "normal", "data": dict(_NORMAL_DATA)}
+        return config, snapshot, node
+
+    def _patched_split_route(self, config, snapshot):
+        route_fn = cli._split_route_fn(None, None)
+        patches = (
+            mock.patch.object(cli, "load_config", return_value=config),
+            mock.patch.object(cli.keyallow, "make_key_allow_provider", return_value=object()),
+            mock.patch.object(cli.readings, "snapshot", return_value=snapshot),
+        )
+        return route_fn, patches
+
+    def test_decompose_node_placement_constraint_routes_local_only(self) -> None:
+        config, snapshot, node = self._placement_constraint_route_fixture()
+        route_fn, patches = self._patched_split_route(config, snapshot)
+        node_free = {key: value for key, value in node.items() if key != "placement_constraint"}
+        with patches[0], patches[1], patches[2]:
+            self.assertEqual(route_fn(node_free)["lane_id"], "codex-remote")
+            self.assertEqual(route_fn(node)["lane_id"], "grok-local")
+
+        config_no_grok, snapshot_no_grok, node = self._placement_constraint_route_fixture()
+        config_no_grok["lanes"]["lanes"] = [lane for lane in config_no_grok["lanes"]["lanes"] if lane["id"] != "grok-local"]
+        route_fn, patches = self._patched_split_route(config_no_grok, snapshot_no_grok)
+        node_free = {key: value for key, value in node.items() if key != "placement_constraint"}
+        with patches[0], patches[1], patches[2]:
+            self.assertEqual(route_fn(node_free)["lane_id"], "codex-remote")
+            self.assertEqual(route_fn(node)["lane_id"], "codex-local")
+
+        config_remote_only, snapshot_remote_only, node = self._placement_constraint_route_fixture()
+        config_remote_only["lanes"]["lanes"] = [
+            lane for lane in config_remote_only["lanes"]["lanes"] if lane["id"] == "codex-remote"
+        ]
+        route_fn, patches = self._patched_split_route(config_remote_only, snapshot_remote_only)
+        with patches[0], patches[1], patches[2]:
+            self.assertIsNone(route_fn(node).get("placement"))
+
+        now = snapshot["taken_at"]
+        refused = route.route(node, config_remote_only, snapshot_remote_only, now)
+        self.assertEqual(refused["reason"], "unknown_placement_constraint")
+        self.assertEqual(
+            [(row["cand"], row["reason"]) for row in refused["excluded"]],
+            [("host:local", "unknown_placement_constraint")],
+        )
+        routed = route.route(node, config, snapshot, now, placement_constraint="any")
+        self.assertEqual(routed["lane_id"], "codex-remote")
 
     def test_without_reply_routes_then_refuses_without_launching(self) -> None:
         out, err = io.StringIO(), io.StringIO()
