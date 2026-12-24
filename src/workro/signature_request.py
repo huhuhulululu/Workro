@@ -1,22 +1,31 @@
 """Check a reviewed PR head and ask for missing commit statuses in a PR comment."""
 import argparse
 import json
+import time
 from itertools import count
 from types import SimpleNamespace
 
 from . import ship
 
 
-def _has_failed_status(hosted, task):
+SEEN_SECONDS = 600
+_SEEN = {}  # (repo, pr, head, risk) -> (statuses, time.monotonic()) of an unsigned head.
+
+
+def _statuses(hosted, task):
     gate = ship._load_deploy_gate()
 
     def read(endpoint, _sha, _label):
         return hosted.api_endpoint(endpoint, reason="statuses_unverified")
 
     try:
-        statuses = gate.fetch_head_statuses(None, hosted.repo, task.head, task.pr, api_json=read)
+        return gate.fetch_head_statuses(None, hosted.repo, task.head, task.pr, api_json=read)
     except gate.SignatureCheckError as exc:
         raise ship.Refused(exc.code) from None
+
+
+def _has_failed_status(hosted, task):
+    statuses = _statuses(hosted, task)
     latest = {}
     for entry in statuses:  # The API returns the newest status first.
         context = entry.get("context") if isinstance(entry, dict) else None
@@ -58,7 +67,39 @@ def _ask(hosted, task, tier):
     return waiting
 
 
-def request_signature(repo, pr, head, risk, hosted):
+def _check(hosted, task):
+    try:
+        hosted.check_open([task])
+    except ship.Refused as exc:
+        if str(exc) in ("signature_untrusted", "signer_matches_merger"):
+            return {"state": "invalid_signature"}
+        if str(exc) not in ("review_not_success", "blind_not_success"):
+            raise
+        if _has_failed_status(hosted, task):
+            return {"state": "rejected"}
+        return _ask(hosted, task, exc.tier)
+    return {"state": "signed"}
+
+
+def _check_unless_seen(hosted, task):
+    """Skip the full check while the statuses of a waiting head stay the same."""
+    key = (hosted.repo, task.pr, task.head, task.risk)
+    seen = _SEEN.pop(key, None)  # Any answer but a plain wait, also an exception, leaves no entry.
+    try:
+        statuses = _statuses(hosted, task)
+    except ship.Refused:
+        return _check(hosted, task)
+    if seen and seen[0] == statuses and time.monotonic() - seen[1] < SEEN_SECONDS:
+        _SEEN[key] = seen
+        return {"state": "awaiting_signature"}
+    result = _check(hosted, task)
+    if result == {"state": "awaiting_signature"}:
+        # Keep the earlier read, so that a signature that arrived during the check counts as a change.
+        _SEEN[key] = (statuses, time.monotonic())
+    return result
+
+
+def request_signature(repo, pr, head, risk, hosted, *, remember=True):
     """Return the verifier's decision or a head-specific request for signatures."""
     try:
         ship.require(isinstance(repo, str) and ship.REPO.fullmatch(repo) and ".." not in repo
@@ -66,17 +107,7 @@ def request_signature(repo, pr, head, risk, hosted):
         ship.require(type(pr) is int and pr > 0, "invalid_pr")
         ship.require(risk in ("small", "normal", "high"), "invalid_risk")
         task = SimpleNamespace(pr=pr, head=ship.sha(head, "invalid_head"), risk=risk)
-        try:
-            hosted.check_open([task])
-        except ship.Refused as exc:
-            if str(exc) in ("signature_untrusted", "signer_matches_merger"):
-                return {"state": "invalid_signature"}
-            if str(exc) not in ("review_not_success", "blind_not_success"):
-                raise
-            if _has_failed_status(hosted, task):
-                return {"state": "rejected"}
-            return _ask(hosted, task, exc.tier)
-        return {"state": "signed"}
+        return (_check_unless_seen if remember else _check)(hosted, task)
     except ship.Refused as exc:
         return {"state": "head_moved" if str(exc) == "pr_head_mismatch" else str(exc)}
     except (KeyError, TypeError, AttributeError, IndexError):
@@ -95,7 +126,7 @@ def main(argv=None):
     except ValueError:
         result = {"state": "invalid_pr"}
     else:
-        result = request_signature(args.repo, pr, args.head, args.risk, ship.Hosted(args.repo))
+        result = request_signature(args.repo, pr, args.head, args.risk, ship.Hosted(args.repo), remember=False)
     print(json.dumps(result))
     return {"signed": 0, "awaiting_signature": 20}.get(result["state"], 3)
 

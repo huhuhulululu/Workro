@@ -218,9 +218,9 @@ def run(run_dir, journal, *, deps):
     reason = "prs_open"
     if open_nodes:
         hosted = ship.Hosted(repo)
-        hosted.interval = 10
+        hosted.interval = 10  # The pause before a failed read is repeated.
         try:
-            reason = hosted.wait(probe, deadline, hosted.interval, "checks_timeout")
+            reason = hosted.wait(probe, deadline, 30, "checks_timeout")
         except ship.Refused:
             if "unverified" in states:
                 reason = "checks_unverified"
