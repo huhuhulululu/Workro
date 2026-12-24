@@ -996,6 +996,11 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
 
     def _check_last_resort_wait(self, role):
         node, lane = self._last_resort_review(role)
+        if role == "security":
+            # The other blind family has no lane in this fixture.
+            for account in self.pair_snapshot["accounts"]:
+                if account["family"] == "google":
+                    account.update(state="exhausted", windows={"5h": 0, "7d": 0})
         self._cap_lanes(lane)
         other = self._other_run(lane, kind="light")
         base = ["workro", "--state-dir", self.state]
@@ -1030,6 +1035,26 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
     def test_last_resort_security_seat_waits_for_capacity(self):
         self._check_last_resort_wait("security")
 
+    def test_security_uses_a_blind_family_immediately_when_the_third_lane_is_full(self):
+        node, lane = self._last_resort_review("security")
+        self._cap_lanes(lane)
+        with self._other_run(lane, kind="light"):
+            decision = self._routed(node, self.pair_snapshot)
+            self.assertEqual((decision["family"], decision["lane_id"]), ("google", "review_google"))
+            self.assertNotIn("last_resort", decision)
+        self.assertEqual(self._routed(node, self.pair_snapshot)["family"], "anthropic")
+
+    def test_security_refuses_the_only_free_writer_family(self):
+        node, lane = self._last_resort_review("security")
+        self._edit("routing.json", lambda doc: doc["ratings"].append(
+            dict(doc["ratings"][0], id="review-writer", task_type="review")))
+        self._cap_lanes(lane, "review_google")
+        with self._other_run(lane, kind="light"), self._other_run("review_google", kind="light"):
+            doc = self._refused(node, self.pair_snapshot)
+        self.assertEqual(doc["reason"], "no_legal_candidate")
+        self.assertEqual({self._rows(doc)[name] for name in self.WRITER_LANES}, {"writer_family"})
+        self.assertFalse(any(ev["type"] == "route" and ev["node"] == node for ev in self.ledger.read_events()))
+
     def _check_illegal_last_resort(self, role, illegal):
         node, lane = self._last_resort_review(role, illegal=illegal)
         self._cap_lanes(lane)
@@ -1042,8 +1067,14 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
     def test_full_last_resort_seat_still_refuses_exhausted_quota(self):
         self._check_illegal_last_resort("blind_secondary", "quota")
 
-    def test_full_last_resort_seat_still_refuses_sibling_family(self):
-        self._check_illegal_last_resort("security", "family")
+    def test_full_last_resort_seat_allows_the_other_blind_family(self):
+        node, lane = self._last_resort_review("security", illegal="family")
+        self._cap_lanes(lane)
+        with self._other_run(lane, kind="light"):
+            decision = self._routed(node, self.pair_snapshot)
+        self.assertEqual((decision["family"], decision["lane_id"]), ("google", "review_google"))
+        self.assertEqual(self._routed(node, self.pair_snapshot)["family"], "google")
+        self.assertEqual(self._waits(), [])
 
     def test_full_last_resort_seat_still_refuses_sibling_account(self):
         self._check_illegal_last_resort("blind_secondary", "account")

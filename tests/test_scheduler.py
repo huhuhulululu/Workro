@@ -796,6 +796,7 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
         self.assertEqual(resolve_review_exclusion(primary, by_id)["excluded"], {"openai", "google"})
         self.assertEqual(resolve_review_exclusion(secondary, by_id)["excluded"], {"openai", "anthropic"})
         self.assertEqual(resolve_review_exclusion(transitive, by_id)["excluded"], {"openai"})
+        self.assertEqual(resolve_review_exclusion(transitive, by_id)["reason"], "blind_reviews_pending")
         del low["actual"]
         self.assertTrue(resolve_review_exclusion(primary, by_id)["blocked"])
 
@@ -947,7 +948,8 @@ class SchedulerReviewExclusionBackpressureFillAndRedTests(unittest.TestCase):
             )
             cw = sched.claim("w1", now=100.0)
             record_bound_completion(ledger, sched, "w1", cw, actual={"family": "openai", "model": "gpt-5.4"}, now=110.0)
-            self.assertEqual([node["review_role"] for node in sched.ready(now=111.0)], ["security"])
+            self.assertEqual(sched.ready(now=111.0), [])
+            self.assertEqual(sched.blocked_reviews(now=111.0)["rev-w1-security"], "blind_reviews_pending")
 
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
@@ -1338,10 +1340,19 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             ready = {node["id"]: node for node in scheduler.ready(now=200)}
             self.assertEqual(ready["sec"]["exclude_families"], ["anthropic", "google", "openai"])
 
+    def test_security_seat_blocks_when_blind_reviews_have_no_route_records(self):
+        with tempfile.TemporaryDirectory() as state:
+            _, scheduler = self.reviewed_writer(os.path.realpath(state), blind=())
+            detail = scheduler.review_exclusion("sec")
+            self.assertEqual((detail["blocked"], detail["reason"]), (True, "blind_reviews_pending"))
+            self.assertEqual(detail["excluded"], {"openai"})
+            self.assertFalse(detail["live_sibling"])
+
     def test_security_seat_counts_only_blind_reviews_that_returned(self):
         with tempfile.TemporaryDirectory() as state:
             ledger, scheduler = self.reviewed_writer(os.path.realpath(state), blind=self.BLIND[:1])
             detail = scheduler.review_exclusion("sec")
+            self.assertEqual((detail["blocked"], detail["reason"]), (True, "blind_reviews_pending"))
             self.assertEqual(detail["excluded"], {"openai", "anthropic"})
             self.assertEqual((detail["live_sibling"], detail["sibling_last_resort"], detail["sibling_accounts"]),
                              (False, False, frozenset()))
@@ -1349,9 +1360,12 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             ledger.append({"type": "route", "node": "s", "family": "google", "model": "gemini-3",
                            "fence": claim["fence"], "attempt": claim["attempt"]})
             detail = scheduler.review_exclusion("sec")
+            self.assertEqual((detail["blocked"], detail["reason"]), (True, "blind_reviews_pending"))
             self.assertEqual(detail["excluded"], {"openai", "anthropic"})
             self.assertEqual((detail["live_sibling"], detail["sibling_last_resort"], detail["sibling_accounts"]),
                              (False, False, frozenset()))
+            record_bound_completion(ledger, scheduler, "s", claim, actual={"family": "google", "model": "gemini-3"}, now=150)
+            self.assertEqual([node["id"] for node in scheduler.ready(now=151)], ["sec"])
 
     def test_security_seat_last_resort_metadata_and_pending_blind_gate(self):
         with tempfile.TemporaryDirectory() as state:
@@ -1390,20 +1404,21 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             ledger.append({"type": "route", "node": "p2", "family": "xai", "model": "grok-4",
                            "fence": cp2["fence"], "attempt": cp2["attempt"]})
             pending = scheduler.review_exclusion("sec")
+            self.assertEqual((pending["blocked"], pending["reason"]), (True, "blind_reviews_pending"))
             self.assertFalse(pending["live_sibling"])
             self.assertEqual(pending["excluded"], {"openai", "anthropic", "google"})
             self.assertEqual(list(review_exclusion_order(pending)), [pending["excluded"]])
 
     def test_security_seat_forgets_blind_reviews_of_a_reworked_writer(self):
         with tempfile.TemporaryDirectory() as state:
-            ledger, scheduler = self.reviewed_writer(state)
+            ledger, scheduler = self.reviewed_writer(os.path.realpath(state))
             first = next(event for event in ledger.read_events() if event["type"] == "claim" and event["node"] == "w")
             ledger.append({"type": "reject", "node": "w", "reason": "review_rework",
                            "attempt": first["attempt"], "fence": first["fence"]})
             record_bound_completion(ledger, scheduler, "w", scheduler.claim("w", now=300),
                                     actual={"family": "xai", "model": "grok-4"}, now=310)
             detail = scheduler.review_exclusion("sec")
-            self.assertEqual((detail["blocked"], detail["excluded"]), (False, {"xai"}))
+            self.assertEqual((detail["blocked"], detail["reason"], detail["excluded"]), (True, "blind_reviews_pending", {"xai"}))
 
     def test_security_seat_can_share_a_blind_family_in_a_three_family_pool(self):
         with tempfile.TemporaryDirectory() as state:
@@ -1414,11 +1429,12 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             self.assertIn("sec", {node["id"] for node in scheduler.ready(now=200)})
 
     def test_security_seat_blocks_on_a_blind_review_of_unverifiable_family(self):
-        with tempfile.TemporaryDirectory() as state:
-            mismatched = (("p", "anthropic", "claude-sonnet-4-6"), ("s", "google", "gpt-5.4"))
-            _, scheduler = self.reviewed_writer(state, blind=mismatched)
-            detail = scheduler.review_exclusion("sec")
-            self.assertEqual((detail["blocked"], detail["reason"]), (True, "unverifiable_sibling_family"))
+        mismatched = (("p", "anthropic", "claude-sonnet-4-6"), ("s", "google", "gpt-5.4"))
+        for blind in (mismatched, mismatched[1:]):
+            with self.subTest(blind=blind), tempfile.TemporaryDirectory() as state:
+                _, scheduler = self.reviewed_writer(os.path.realpath(state), blind=blind)
+                detail = scheduler.review_exclusion("sec")
+                self.assertEqual((detail["blocked"], detail["reason"]), (True, "unverifiable_sibling_family"))
 
     def test_security_seat_ignores_earlier_writer_attempt_blind_receipts(self):
         for reject_reason in ("verify_failed", "review_rework"):
@@ -1466,8 +1482,9 @@ class SecuritySeatExclusionTests(unittest.TestCase):
                 self.assertEqual(
                     (detail["blocked"], detail["excluded"], detail["live_sibling"],
                      detail["sibling_last_resort"], detail["sibling_accounts"]),
-                    (False, frozenset({"xai"}), False, False, frozenset()),
+                    (True, frozenset({"xai"}), False, False, frozenset()),
                 )
+                self.assertEqual(detail["reason"], "blind_reviews_pending")
 
     def test_blind_seat_sees_current_security_last_resort_only_and_keeps_other_inputs(self):
         with tempfile.TemporaryDirectory() as state:
@@ -1482,7 +1499,9 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             scheduler = Scheduler(nodes, ledger)
             w1 = scheduler.claim("w", now=1)
             record_bound_completion(ledger, scheduler, "w", w1, actual={"family": "openai", "model": "gpt-5.4"}, now=10)
-            csec = scheduler.claim("sec", now=20)
+            # Replay an early security claim recorded before blind receipts were required.
+            csec = {"node": "sec", "attempt": 1, "fence": w1["fence"] + 1}
+            ledger.append({"type": "claim", "timestamp": 20, **csec})
             ledger.append({
                 "type": "route", "node": "sec", "family": "xai", "model": "grok-4",
                 "account": "acct-sec", "fence": csec["fence"], "attempt": csec["attempt"],
@@ -1666,6 +1685,36 @@ class EarlierWriterFamilyTests(unittest.TestCase):
         ])
         self.assertEqual(self.routes()["sec"], ("xai", None))
 
+    def test_security_waits_for_both_receipts_then_prefers_an_unused_family(self):
+        usable = ["google", "anthropic", "xai"]
+        for security_first in (True, False):
+            with self.subTest(security_first=security_first):
+                self.reset(str(security_first))
+                self.write("openai", risk="high")
+                if not security_first:
+                    for seat in ("p", "s"):
+                        self.assertEqual(self.route(seat, usable)[0], 0)
+                scheduler = cli._scheduler_for(self.ledger.read_events(), self.ledger)
+                self.assertEqual(scheduler.blocked_reviews()["sec"], "blind_reviews_pending")
+                with self.assertRaisesRegex(GraphError, "blind_reviews_pending"):
+                    scheduler.claim("sec", now=0)
+                self.assertFalse(self.invoke("next", target="sec")[1]["claimable"])
+                # A claim from an earlier scheduler must also pass the route-time check.
+                self.ledger.append({"type": "claim", "node": "sec", "attempt": 1, "fence": 10})
+                code, refusal = self.route("sec", usable)
+                self.assertEqual((code, refusal["routed"], refusal["reason"]), (1, False, "blind_reviews_pending"))
+                if security_first:
+                    for seat in ("p", "s"):
+                        self.assertEqual(self.route(seat, usable)[0], 0)
+                self.assertEqual(self.routes(), {"p": ("google", None), "s": ("anthropic", None)})
+                self.return_review("p")
+                self.assertEqual(self.detail("sec")["reason"], "blind_reviews_pending")
+                self.return_review("s")
+                self.assertEqual(self.route("sec", usable)[0], 0)
+                self.assertEqual(self.routes()["sec"], ("xai", None))
+                self.assertEqual(self.route("sec", usable[:2])[0], 0)
+                self.assertEqual(self.routes()["sec"], ("google", None))
+
     def test_c_attempts_without_a_delivered_commit_do_not_count(self):
         cases = {
             "no done receipt": {"receipt": False},
@@ -1820,8 +1869,8 @@ class EarlierWriterFamilyTests(unittest.TestCase):
         self.ledger.append({**bound, "type": "route", "family": "google", "model": "gemini-3", "reason": "routed"})
         before = Path(self.ledger.path).read_bytes()
         scheduler = cli._scheduler_for(self.ledger.read_events(), self.ledger)
-        self.assertEqual({node["id"] for node in scheduler.ready(now=0)}, {"s", "sec"})
-        self.assertEqual(scheduler.blocked_reviews(now=0), {})
+        self.assertEqual({node["id"] for node in scheduler.ready(now=0)}, {"s"})
+        self.assertEqual(scheduler.blocked_reviews(now=0), {"sec": "blind_reviews_pending"})
         self.assertEqual(scheduler.review_exclusion("s", now=0)["excluded"], {"google", "openai"})
         self.assertEqual(Path(self.ledger.path).read_bytes(), before)
 

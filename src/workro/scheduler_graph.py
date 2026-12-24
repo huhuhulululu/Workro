@@ -945,14 +945,15 @@ def _latest_writer_exclusion(
                     acct = _stripped(actual.get("account"))
                     if acct is not None:
                         sibling_accounts.add(acct)
-    elif high_writers and lineage is not None and review_node.get("review_role") == "security":
+    elif high_writers and review_node.get("review_role") == "security":
         # Keep blind families out of the first pass, including its last-resort ratings.
+        lineage = lineage or {}
         returned_blind, pending_blind = set(), False
         for nid, other_writers in upstreams.items():
             shared = high_writers & other_writers
-            if (not shared
-                    or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES
-                    or nid not in lineage):
+            if not shared or nodes_by_id[nid].get("review_role") not in BLIND_REVIEW_ROLES:
+                continue
+            if nid not in lineage:
                 continue
             evidence = lineage[nid]
             if not _for_current_writer_attempt(evidence, shared, lineage):
@@ -969,9 +970,14 @@ def _latest_writer_exclusion(
             acct = _stripped(evidence.get("account"))
             if acct is not None:
                 sibling_accounts.add(acct)
+        pending_blind = pending_blind or not {"blind_primary", "blind_secondary"} <= returned_blind
         live_sibling = {"blind_primary", "blind_secondary"} <= returned_blind and not pending_blind
-        if live_sibling:
-            reusable_blind = (pool & excluded) - writer_excluded
+        if not live_sibling:
+            result = _exclusion_result(True, "blind_reviews_pending", excluded, required=1,
+                                       sibling_last_resort=sibling_last_resort, sibling_accounts=sibling_accounts)
+            result["latest_excluded"] = frozenset(writer_excluded)
+            return result
+        reusable_blind = (pool & excluded) - writer_excluded
     eligible = pool - excluded
     if not eligible and not reusable_blind:
         return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
@@ -1029,11 +1035,22 @@ def resolve_review_exclusion(
         review_node, nodes_by_id, ancestors=ancestors, upstreams=upstreams, **state,
     )
     writer_ids = upstreams[review_node["id"]]
-    if latest["blocked"] or not writer_ids:
+    if latest["blocked"] and latest.get("reason") != "blind_reviews_pending":
+        return latest
+    if not writer_ids:
         return latest
     earlier, err = _earlier_writer_families(events, writer_ids, nodes_by_id) if events else (set(), None)
     if err is not None:
         return _exclusion_result(True, err, latest["excluded"])
+    if latest.get("blocked"):
+        earlier = frozenset(earlier - latest["excluded"])
+        blocked = {
+            **latest,
+            "excluded": latest["excluded"] | earlier,
+            "eligible": latest["eligible"] - earlier,
+            "latest_excluded": latest["excluded"],
+        }
+        return blocked
     # A blind seat may itself have used an earlier writer. Never reopen it for security.
     reusable = latest.pop("reusable_blind", frozenset()) - earlier
     if not latest["eligible"]:

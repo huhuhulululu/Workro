@@ -175,7 +175,7 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
             f"审查：blind_primary xai/grok-4 approve {'d' * 64}",
             f"审查：blind_secondary google/gemini-2.5-pro approve {'d' * 64}",
             f"审查：security google/gemini-3 approve {'d' * 64}",
-            "因无其他可用家族，安全审查与一位盲审共用 google 家族，两位盲审来自不同家族。",
+            "安全审查与一位盲审共用 google 家族，两位盲审来自不同家族。",
         ])
 
     def test_worker_artifact_bound_to_sha_accept_then_open_pr_with_ready_notice(self) -> None:

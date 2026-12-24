@@ -157,7 +157,7 @@ def build_pr_body(
     blind = {families.get(role, _UNRECORDED) for role in ("blind_primary", "blind_secondary")}
     security = families.get("security")
     if len(blind) == 2 and _UNRECORDED not in blind and security in blind:
-        lines.append(f"因无其他可用家族，安全审查与一位盲审共用 {security} 家族，两位盲审来自不同家族。")
+        lines.append(f"安全审查与一位盲审共用 {security} 家族，两位盲审来自不同家族。")
     return "\n".join((
         f"变更：{title}", f"仓库：{repo}", f"基线：{base_branch} {base_sha}", f"分支：{branch}", f"提交：{tip_sha}",
         f"作者：{_recorded_identity(events, node_id, attempt)}", *lines,

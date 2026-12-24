@@ -89,12 +89,15 @@ class ReviewRoundSiblingsTests(unittest.TestCase):
         self.assertEqual((code, rows[0].get("node")), (0, node), (rows, err))
         return rows[0]
 
-    def _add_review(self, state_dir: str, ho_dir: Path, rev_id: str, role: str) -> dict:
+    def _plan_review(self, state_dir: str, ho_dir: Path, rev_id: str, role: str) -> None:
         self._intake_plan(state_dir, ho_dir, rev_id, {
             "item_ref": rev_id, "repo": REPO, "acceptance": ["review"], "risk_tier": "high", "handed_at": HANDED_AT,
             "kind": "review", "data_level": "local_only", "base_sha": BASE_SHA, "review_role": role,
             "writer_node": {"id": "w", "type": "implement", "risk": "high", "actual_family": "openai", "mainline": "w"},
         })
+
+    def _add_review(self, state_dir: str, ho_dir: Path, rev_id: str, role: str) -> dict:
+        self._plan_review(state_dir, ho_dir, rev_id, role)
         return self._claim(state_dir, rev_id)
 
     def _route(self, state_dir: str, node: str, *, exhausted=frozenset()):
@@ -281,13 +284,15 @@ class ReviewRoundSiblingsTests(unittest.TestCase):
         self.assertEqual(self._route(sd, "rev3-p")[0], 0)
         s3 = self._add_review(sd, ho_dir, "rev3-s", "blind_secondary")
         self.assertEqual(self._route(sd, "rev3-s")[0], 0)
-        self._add_review(sd, ho_dir, "rev3-sec", "security")
+        self._plan_review(sd, ho_dir, "rev3-sec", "security")
         pending = cli._scheduler_for(ledger.read_events(), ledger).review_exclusion("rev3-sec", now=0)
+        self.assertEqual(pending["reason"], "blind_reviews_pending")
         self.assertEqual((pending["blocked"], pending["excluded"], pending["latest_excluded"],
                           pending["live_sibling"], pending["sibling_last_resort"], pending["sibling_accounts"]),
-                         (False, frozenset({"openai", "anthropic"}), frozenset({"openai"}), False, False, frozenset()))
+                         (True, frozenset({"openai", "anthropic"}), frozenset({"openai"}), False, False, frozenset()))
         self._record_seat(ledger, p3, "cursor", submit_commit=COMMIT_3, with_route=False)
         self._record_seat(ledger, s3, "google", submit_commit=COMMIT_3, with_route=False)
+        self._claim(sd, "rev3-sec")
         ready = cli._scheduler_for(ledger.read_events(), ledger).review_exclusion("rev3-sec", now=0)
         self.assertEqual((ready["blocked"], ready["excluded"], ready["latest_excluded"],
                           ready["live_sibling"], ready["sibling_last_resort"], ready["sibling_accounts"]),

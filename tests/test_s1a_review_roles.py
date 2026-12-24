@@ -294,4 +294,4 @@ class SecurityLegRoutingTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
                 self.assertEqual(dict(zip(writer[0]["review_nodes"], writer[0]["review_families"])), submitted)
                 created = [call for call in map(json.loads, self.gh_log.read_text().splitlines()) if call["argv"][:2] == ["pr", "create"]]
                 self.assertEqual(len(created), 1)
-                self.assertIn("因无其他可用家族，安全审查与一位盲审共用 anthropic 家族，两位盲审来自不同家族。", created[0]["body"].splitlines())
+                self.assertIn("安全审查与一位盲审共用 anthropic 家族，两位盲审来自不同家族。", created[0]["body"].splitlines())
