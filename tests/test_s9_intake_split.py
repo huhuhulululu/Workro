@@ -729,14 +729,34 @@ class IntakeSplitTests(unittest.TestCase):
             "Allowed files: " + ", ".join(("src/pkg/alpha.py", *values)),
             "Verify: PYTHONPATH=src python3 -B -m unittest tests.test_alpha",
             "Verify: cat \u4e2d" + tilde_home_path("safe", "path"),
+            "Prose\rVerify: cat " + tilde_home_path("cfg") + "\r\nMore prose.",
         )), encoding="utf-8")
         code, _, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
         self.assertEqual(code, 0, err)
         self.assertEqual((len(self.calls), len(self.routed)), (1, 1))
+        brief = self.calls[0][0]
+        self.assertTrue(brief.endswith("Prose\nVerify: cat " + tilde_home_path("cfg") + "\nMore prose.\n"))
+
+    def test_split_refuses_tilde_path_after_carriage_return_in_verify(self) -> None:
+        path = _sensitive_values()["tilde_path"]
+        self.goal.write_text(
+            "Tier: normal. Repo: example/repo.\n"
+            "Allowed files: src/pkg/alpha.py\n"
+            f"Verify: \r cat {path}\n",
+            encoding="utf-8",
+        )
+        code, out, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+        self.assertEqual(code, 1, err)
+        payload = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(payload["kind"], "sensitive_verify_line")
+        self.assertIn("plan_check: line 3 (tilde_path).", payload["finding"])
+        self._assert_values_absent(out, err)
+        self.assertEqual((self.calls, self.routed), ([], []))
+        self.assertFalse(self.out.exists())
 
     def test_only_a_line_feed_ends_a_sensitive_verify_line(self) -> None:
         path = _sensitive_values()["abs_path"]
-        for mark in ("\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"):
+        for mark in ("\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"):
             with self.subTest(mark=repr(mark)):
                 text = "\n".join((
                     f"Prose{mark}Verify: ls {path}",

@@ -312,13 +312,15 @@ def split_goal(
     out = Path(out_dir)
     _require_empty_out_dir(out)
     try:
-        goal_text = Path(goal_path).read_text(encoding="utf-8")
+        goal_text = Path(goal_path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise SplitRefused("invalid_arguments", f"goal file unreadable: {goal_path}: {exc}") from exc
     if not goal_text.strip():
         raise SplitRefused("invalid_arguments", f"goal file is empty: {goal_path}")
 
+    # Match parse_order's LF boundaries before normalizing newlines for the cached brief.
     _refuse_sensitive_verify_lines(goal_text)
+    goal_text = goal_text.replace("\r\n", "\n").replace("\r", "\n")
 
     node = decompose_node(repo_id if repo_id is not None else repo_path, risk=risk)
     data_level, merged_policy = _derive_split_data_level(node["repo"], used_path=(repo_id is None))
