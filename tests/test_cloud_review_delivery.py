@@ -611,6 +611,18 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         lines = [f"VERDICT: {verdict}", f"NONCE: {nonce}", f"SHA: {sha}"] + (findings or [])
         return (newline.join(lines) + newline).encode("utf-8")
 
+    def test_cursor_review_sends_targeted_testing_requirement_once(self) -> None:
+        self._dispatch_review(Ledger(self.state))
+        prompt = self.fake_prompt_copy.read_text(encoding="utf-8")
+        targeted = (
+            "Do not rerun the full suite; run only targeted commands "
+            "needed to reproduce or rule out a specific finding."
+        )
+        ci = "The hosted CI runs the full suite."
+        self.assertEqual(prompt.count(targeted), 1)
+        self.assertEqual(prompt.count(ci), 1)
+        self.assertTrue(prompt.endswith(f"\n6. {targeted} {ci}\n"))
+
     def test_dispatch_records_closed_fields_uses_whitelisted_prompt_and_refuses_preexisting_branch(self) -> None:
         ledger = Ledger(self.state)
         res = self._dispatch_review(ledger)

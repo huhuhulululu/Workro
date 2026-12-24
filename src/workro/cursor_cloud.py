@@ -2056,6 +2056,7 @@ def compose_cloud_review_prompt(*, repo: str, base: str, branch_to_review: str, 
         "4. The verdict file must be UTF-8 plain text with no control characters (tabs allowed) and these exact first three lines:",
         "VERDICT: APPROVE or VERDICT: REJECT", f"NONCE: {nonce}", f"SHA: {receipt_sha}",
         "5. Place concise review findings (if any) starting on line 4.",
+        f"6. {accept_policy.REVIEW_TESTING_INSTRUCTION} The hosted CI runs the full suite.",
     )) + "\n"
 
 def parse_cloud_review_verdict(raw_bytes: bytes, *, expected_nonce: str, expected_sha: str) -> Tuple[Optional[str], Optional[list], Optional[str]]:
