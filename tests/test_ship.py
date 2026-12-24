@@ -83,6 +83,7 @@ class ShipTest(unittest.TestCase):
         self.merged = False
         self.merge_result = "merged"
         self.merge_output = b""
+        self.merge_stderr = b""
         self.merge_exit = 0
         self.merge_window = 0
         self.stop_at = None
@@ -202,7 +203,7 @@ class ShipTest(unittest.TestCase):
             if self.merge_exit is None:
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
             code = self.merge_exit or int(self.merge_result == "failed")
-            return subprocess.CompletedProcess(argv, code, self.merge_output, b"")
+            return subprocess.CompletedProcess(argv, code, self.merge_output, self.merge_stderr)
         if not isinstance(data, bytes):
             data = json.dumps(data).encode()
         return subprocess.CompletedProcess(argv, 0, data, b"")
@@ -838,6 +839,28 @@ class ShipTest(unittest.TestCase):
                 self.assertEqual((clock.now - start, json.loads(record.read_bytes())["phase"]), (wait, "commented"))
         self.assertEqual((len(self.merges), len(self.dispatches)), (8, 1))
 
+    def test_s6_merge_pre_request_stderr_and_page_limit_skips_wait(self):
+        clock = self.lost_answer()
+        page_limit = (
+            b"merge-pr: statuses_page_limit_exceeded: PR #7 head "
+            + HEAD.encode()
+            + b" exceeds page limit\n"
+        )
+        tier_line = b"merge-pr: PR #7 tier=high reason=caller\n"
+        for code, output, err, wait in (
+            (9, page_limit, b"", 0),
+            (9, b"", b"merge-pr: missing scripts/lib/deploy_gate.py\n", 0),
+            (9, b"", b"merge-pr: cannot load scripts/lib/deploy_gate.py\n", 0),
+            (9, tier_line, b"merge-pr: missing scripts/lib/deploy_gate.py\n", 120),
+            (9, b"", b"merge-pr: unknown reason\n", 120),
+        ):
+            with self.subTest(output=output, err=err):
+                self.merge_exit, self.merge_output, self.merge_stderr = code, output, err
+                start = clock.now
+                self.refuse("merge_failed", poll_interval=7)
+                record, = self.state.rglob(f"ship-{HEAD}.json")
+                self.assertEqual((clock.now - start, json.loads(record.read_bytes())["phase"]), (wait, "commented"))
+
     def test_s6_failed_last_read_blocks_until_other_pr_finds_squash(self):
         clock = self.lost_answer()
         original = self.task
@@ -855,7 +878,10 @@ class ShipTest(unittest.TestCase):
             self.assertEqual((pending["pr"], pending["head"], pending["main"]), (7, HEAD, MAIN))
             self.assertGreater(pending["time"], 0)
             self.other_pr()
-            self.assertIn("merge_unknown", self.invoke(poll_interval=7).stderr)
+            self.assertEqual(
+                self.invoke(poll_interval=7).stderr.splitlines()[-2:],
+                ["workro-ship: merge_unknown_waits_for #7", "workro-ship: merge_unknown"],
+            )
             self.assertEqual((clock.now, len(self.dispatches), len(self.merges)), (240, 1, 1))
 
         self.merged, self.main = True, SQUASH
