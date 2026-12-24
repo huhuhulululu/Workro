@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
+from pathlib import Path
 import re
 import sys
 import tempfile
@@ -85,6 +86,8 @@ query($owner:String!, $name:String!, $pr:Int!) {
 
 def check_member(hosted, engine, task):
     ship.refuse_landed(hosted, engine, [task])
+    if (Path(task.engine_state_dir).parent / "stop").exists():
+        raise ship.Refused("member_stopped")
     hosted.check_open([task], queued=True)
     owner, name = hosted.repo.split("/")
     try:
