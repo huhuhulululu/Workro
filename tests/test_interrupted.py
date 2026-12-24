@@ -114,10 +114,47 @@ class InterruptedScanTests(unittest.TestCase):
         with mock.patch.object(entry_wait, "_probe_run_lock", return_value="unknown"):
             self.assertEqual(interrupted.scan(str(self.state), clock=self.clock), [])
 
-    def test_status_done_omitted(self) -> None:
+    def test_ship_done_omitted(self) -> None:
         run_dir = self._run_dir("rundone01")
         self._write_journal(run_dir, _base_journal(run="rundone01", status="done", phase="ship"))
         self.assertEqual(interrupted.scan(str(self.state), clock=self.clock), [])
+
+    def test_split_done_listed_with_free_lock(self) -> None:
+        run_dir = self._run_dir("runsplit01")
+        self._write_journal(run_dir, _base_journal(run="runsplit01", status="done", phase="split"))
+        expected = [
+            {
+                "run": "runsplit01",
+                "phase": "split",
+                "stopped_for_s": 500,
+                "resume_command": interrupted.resume_command(str(self.state.resolve()), "runsplit01"),
+                "reason": "",
+            }
+        ]
+        self.assertEqual(interrupted.scan(str(self.state), clock=self.clock), expected)
+
+    def test_drive_done_listed_with_free_lock(self) -> None:
+        run_dir = self._run_dir("rundrive01")
+        self._write_journal(
+            run_dir,
+            _base_journal(run="rundrive01", status="done", phase="drive"),
+            mtime=1_700_000_000.0,
+        )
+        ledger_dir = run_dir / "engine"
+        ledger_dir.mkdir()
+        ledger_path = ledger_dir / "ledger.jsonl"
+        ledger_path.write_text('{"type":"noop"}\n', encoding="utf-8")
+        os.utime(ledger_path, (1_700_000_900.0, 1_700_000_900.0))
+        expected = [
+            {
+                "run": "rundrive01",
+                "phase": "drive",
+                "stopped_for_s": 100,
+                "resume_command": interrupted.resume_command(str(self.state.resolve()), "rundrive01"),
+                "reason": "",
+            }
+        ]
+        self.assertEqual(interrupted.scan(str(self.state), clock=self.clock), expected)
 
     def test_listed_statuses_with_free_lock(self) -> None:
         cases = (
@@ -145,6 +182,30 @@ class InterruptedScanTests(unittest.TestCase):
         (run_dir / "journal.json").write_text("{not-json", encoding="utf-8")
         sym_dir = self._run_dir("runsym01")
         os.symlink(os.devnull, sym_dir / "journal.json")
+        self.assertEqual(interrupted.scan(str(self.state), clock=self.clock), [])
+
+    def test_deep_nested_journal_skipped_without_aborting_scan(self) -> None:
+        good_dir = self._run_dir("rungood01")
+        self._write_journal(good_dir, _base_journal(run="rungood01", status="running"))
+        bad_dir = self._run_dir("runrecur01")
+        depth = 10_000
+        (bad_dir / "journal.json").write_text("[" + "[" * depth + "]" * depth + "]", encoding="utf-8")
+        rows = interrupted.scan(str(self.state), clock=self.clock)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["run"], "rungood01")
+
+    def test_resume_command_uses_entry_directory_name(self) -> None:
+        run_dir = self._run_dir("dirname01")
+        self._write_journal(run_dir, _base_journal(run="otherid01", status="running"))
+        rows = interrupted.scan(str(self.state), clock=self.clock)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["run"], "otherid01")
+        self.assertIn("--resume dirname01", rows[0]["resume_command"])
+
+    def test_finished_run_not_listed_when_lock_freed_after_completion(self) -> None:
+        """Lock probe runs before the journal read so a just-finished run is not listed."""
+        run_dir = self._run_dir("runfinish01")
+        self._write_journal(run_dir, _base_journal(run="runfinish01", status="done", phase="ship"))
         self.assertEqual(interrupted.scan(str(self.state), clock=self.clock), [])
 
     def test_command_writes_nothing_under_state_root(self) -> None:

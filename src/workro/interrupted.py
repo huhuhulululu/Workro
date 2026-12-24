@@ -11,8 +11,6 @@ import time
 
 from . import entry_wait
 
-_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError)
-
 
 def resolve_state_root(state_dir_arg=None) -> str:
     if state_dir_arg:
@@ -41,6 +39,32 @@ def _is_real_dir(path: Path) -> bool:
     return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
 
 
+def _run_finished(journal: dict) -> bool:
+    return journal.get("phase") == "ship" and journal.get("status") == "done"
+
+
+def _ledger_mtime(run_dir: Path, journal: dict) -> float | None:
+    state_dir = journal.get("state_dir")
+    if isinstance(state_dir, str) and state_dir:
+        ledger_path = Path(state_dir) / "ledger.jsonl"
+    else:
+        ledger_path = run_dir / "engine" / "ledger.jsonl"
+    try:
+        st = os.lstat(ledger_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_mtime
+
+
+def _last_activity_mtime(run_dir: Path, journal: dict, journal_mtime: float) -> float:
+    ledger_mt = _ledger_mtime(run_dir, journal)
+    if ledger_mt is None:
+        return journal_mtime
+    return max(journal_mtime, ledger_mt)
+
+
 def _journal_snapshot(run_dir: Path):
     path = run_dir / "journal.json"
     try:
@@ -51,7 +75,7 @@ def _journal_snapshot(run_dir: Path):
         return None
     try:
         doc = entry_wait._read_regular_json(path)
-    except _READ_ERRORS:
+    except entry_wait._READ_ERRORS:
         return None
     if not isinstance(doc.get("status"), str):
         return None
@@ -69,19 +93,19 @@ def scan(state_root: str, *, clock=None) -> list[dict]:
         run_dir = entry / name
         if not _is_real_dir(run_dir):
             continue
+        lock = entry_wait._probe_run_lock(run_dir)
+        if lock != "not_held":
+            continue
         snap = _journal_snapshot(run_dir)
         if snap is None:
             continue
         journal, mtime = snap
-        if journal["status"] == "done":
-            continue
-        lock = entry_wait._probe_run_lock(run_dir)
-        if lock != "not_held":
+        if _run_finished(journal):
             continue
         run_id = journal.get("run")
         if not isinstance(run_id, str) or not run_id:
             run_id = name
-        stopped_for_s = max(0, int(clock_fn() - mtime))
+        stopped_for_s = max(0, int(clock_fn() - _last_activity_mtime(run_dir, journal, mtime)))
         phase = journal.get("phase")
         if not isinstance(phase, str):
             continue
@@ -93,7 +117,7 @@ def scan(state_root: str, *, clock=None) -> list[dict]:
                 "run": run_id,
                 "phase": phase,
                 "stopped_for_s": stopped_for_s,
-                "resume_command": resume_command(str(root), run_id),
+                "resume_command": resume_command(str(root), name),
                 "reason": reason,
             }
         )
