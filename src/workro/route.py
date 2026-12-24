@@ -1941,7 +1941,7 @@ def _local_exclusion(snapshot, config, fresh, node_type, load_limits=None):
     disk_reason = local_disk.local_disk_exclusion()
     if disk_reason is not None:
         return disk_reason
-    if load_limits is not None:
+    if load_limits is not None and node_type != "diagnose":
         try:
             load = os.getloadavg()[0]
         except (AttributeError, OSError, IndexError, TypeError):
