@@ -11,7 +11,10 @@ import os
 import unittest
 from unittest.mock import patch
 
-from tests import test_cloud_review_delivery, test_cursor_cloud, test_remote_review, test_s9_cloud_clean_stop
+from tests import (
+    test_cloud_read_before_submit, test_cloud_review_delivery, test_cursor_cloud, test_remote_review,
+    test_s9_cloud_clean_stop,
+)
 from workro import cursor_cloud, exec_local, remote_dispatch
 from workro.ledger import Ledger
 
@@ -545,6 +548,155 @@ class RemoteCollectTests(FixtureCase):
                     result, _, s = self.collect(kind, "")
                 self.assertIn("invalid_push_credential", result.reason)
                 self.assertEqual((result.outcome, len(calls), s.sleeps), ("failed", 1, []))
+
+
+class ReworkBaseReadTests(FixtureCase):
+    def test_rework_rev_parse_timeout_rejects_before_submit_without_retry(self):
+        case = self.fixture(test_cloud_read_before_submit.ReadBeforeSubmitTests)
+        git = test_cloud_read_before_submit.Git("commit", (1,), how="timeout")
+        case.assert_refused(case.dispatch("rework", git), "rework_base_moved")
+        self.assertEqual(sum(site == "commit" for site, _ in git.calls), 1)
+        self.assertEqual(git.sleeps, [])
+
+
+class PostFetchGitReadTests(FixtureCase):
+    """Local git reads after a good fetch retry like a missing fetch; readable answers keep their meaning."""
+
+    SHA_A, BASE = "a" * 40, "b" * 40
+    NO_RECEIPT = ("refused", "cursor_fetch_failed", [])
+    DELIVERED = ("pushed", "pushed", [("receipt", "pushed")])
+    RAW_ROW = f":100644 100644 {'a' * 40} {'b' * 40} M\x00src/app.py"
+    RAISED, KILLED, FATAL = OSError("synthetic git failure"), Result(-9, "", ""), Result(128, "", "synthetic failure")
+    # Every way a read can stay without a usable answer. Exit code 128 of merge-base is an answer.
+    FAULTS = {
+        "rev-parse": (RAISED, KILLED, FATAL, Result(0, "garbage\n", "")),
+        "cat-file": (RAISED, KILLED, FATAL, Result(0, f"tree {'0' * 40}\n", "")),
+        "merge-base": (RAISED, KILLED, Result(2, "", "")),
+        "diff": (RAISED, KILLED, FATAL, Result(0, RAW_ROW, ""), Result(0, "garbage\x00", "")),
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.cursor = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+        self.claude = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+        self.count = 0
+
+    def faults(self):
+        for cmd, faults in self.FAULTS.items():
+            for fault in faults:
+                yield cmd, fault
+
+    def faulty(self, base, cmd: str, fault, times: int):
+        """Give `fault` for the first `times` reads by `cmd` that follow the fetch of the acceptance."""
+        self.hits, accepting = 0, False
+
+        def runner(argv, **kwargs):
+            nonlocal accepting
+            if "fetch" in argv:
+                accepting = "--depth=1" not in argv  # The trailer probe of a Claude session fetches with a depth.
+            if accepting and cmd in argv:
+                self.hits += 1
+                if self.hits <= times:
+                    if isinstance(fault, Exception):
+                        raise fault
+                    return fault
+            return base(argv, **kwargs)
+
+        return runner
+
+    def cursor_git(self):
+        return self.cursor._fake_verify_git_runner(
+            lambda *a, **kw: Result(0, f"{self.SHA_A}\trefs/heads/workro/impl-1\n", ""), commit_sha=self.SHA_A)
+
+    def claude_git(self, spec, **kw):
+        return self.claude._session_git(
+            branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": self.SHA_A}, **kw)
+
+    def start(self, path: str, **git_kw):
+        """Submit one attempt; return its good git and a collect that gives (outcome, reason, new rows)."""
+        self.count += 1
+        if path == "claude":
+            ledger, ex, spec = self.claude._dispatch(f"post-fetch-{self.count}")
+            git = self.claude_git(spec, **git_kw)
+            read = lambda runner: self.claude._collect(ledger, ex, runner, timeout_s=60.0)[0]
+        else:
+            fx, git = self.cursor, self.cursor_git()
+            ledger = Ledger(str(fx.root / f"post-fetch-{self.count}"))
+            ex = cursor_cloud.execute_cursor_cloud(
+                fx._make_record(), placement="cursor_cloud", ledger=ledger, config_dir=fx.config_dir,
+                handover={"node": "impl-1", "data_level": "normal"}, now=1700000000.0)
+
+            def read(runner):
+                clock = Script("", "G")
+                return cursor_cloud.collect_cursor_cloud(
+                    ex, ledger=ledger, config_dir=fx.config_dir, git_runner=runner, timeout_s=60.0,
+                    poll_s=1.0, now=1700000005.0, sleep_fn=clock.sleep, monotonic_fn=clock.mono)
+
+        def collect(runner):
+            before = len(ledger.read_events())
+            result = read(runner)
+            return result.outcome, result.reason, [(r["type"], r["reason"]) for r in ledger.read_events()[before:]]
+
+        return git, collect
+
+    def test_read_once_returns_fetch_failed_without_raising(self):
+        _, _, spec = self.claude._dispatch("read-once")
+        for cmd, fault in self.faults():
+            with self.subTest(cmd=cmd, fault=fault):
+                verdict = cursor_cloud._inspect_cursor_branch(
+                    "git", self.cursor.REPO, "workro/impl-1", self.SHA_A, self.BASE, "impl-1", ("src/**",),
+                    str(self.cursor.root / "scratch"), (), self.faulty(self.cursor_git(), cmd, fault, 1), 30.0)
+                self.assertEqual((verdict, self.hits), (("failed", "cursor_fetch_failed", None), 1))
+                reason = cursor_cloud._verify_branch(
+                    "git", self.claude.REPO, spec["branch_out"], self.SHA_A, self.BASE, ("src/**",),
+                    str(self.claude.root / "scratch"), (), self.faulty(self.claude_git(spec), cmd, fault, 1), 30.0,
+                    expected_attempt_uuid=spec["attempt_uuid"])
+                self.assertEqual((reason, self.hits), ("cursor_fetch_failed", 1))
+
+    def assert_one_failure_delivers(self, path):
+        for cmd, fault in self.faults():
+            with self.subTest(cmd=cmd, fault=fault):
+                git, collect = self.start(path)
+                self.assertEqual(collect(self.faulty(git, cmd, fault, 1)), self.DELIVERED)
+                self.assertEqual(self.hits, 2)
+
+    def assert_staying_failure_refuses(self, path):
+        for cmd, fault in self.faults():
+            with self.subTest(cmd=cmd, fault=fault):
+                git, collect = self.start(path)
+                self.assertEqual(collect(self.faulty(git, cmd, fault, 3)), self.NO_RECEIPT)
+                self.assertEqual(self.hits, 3)
+                # The attempt is still open: a later collect takes the same work.
+                self.assertEqual(collect(git), self.DELIVERED)
+
+    def test_inspect_one_failure_then_answer_delivers(self):
+        self.assert_one_failure_delivers("cursor")
+
+    def test_verify_one_failure_then_answer_delivers(self):
+        self.assert_one_failure_delivers("claude")
+
+    def test_inspect_staying_failure_refuses_without_receipt(self):
+        self.assert_staying_failure_refuses("cursor")
+
+    def test_verify_staying_failure_refuses_without_receipt(self):
+        self.assert_staying_failure_refuses("claude")
+
+    def test_merge_base_exit_1_and_128_are_answers(self):
+        reason = "cursor_head_not_descendant"
+        for path in ("cursor", "claude"):
+            for code in (1, 128):
+                with self.subTest(path=path, code=code):
+                    git, collect = self.start(path)
+                    out = collect(self.faulty(git, "merge-base", Result(code, "", ""), 9))
+                    self.assertEqual((out, self.hits), (("failed", reason, [("receipt", reason)]), 1))
+
+    def test_reread_diff_still_yields_ask_only_question(self):
+        for fault in self.FAULTS["diff"]:
+            with self.subTest(fault=fault):
+                git, collect = self.start("claude", diff_rows=(("000000", "100644", "A", "CLOUD_ASK.md"),))
+                outcome, reason, rows = collect(self.faulty(git, "diff", fault, 1))
+                self.assertEqual((outcome, reason, rows[-1][1]), ("needs_human", "needs_human", "needs_human"))
+                self.assertEqual(self.hits, 2)
 
 
 if __name__ == "__main__":
