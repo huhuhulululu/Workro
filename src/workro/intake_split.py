@@ -312,7 +312,8 @@ def split_goal(
     out = Path(out_dir)
     _require_empty_out_dir(out)
     try:
-        goal_text = Path(goal_path).read_bytes().decode("utf-8")
+        goal = Path(goal_path).read_bytes()
+        goal_text = goal.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise SplitRefused("invalid_arguments", f"goal file unreadable: {goal_path}: {exc}") from exc
     if not goal_text.strip():
@@ -346,16 +347,47 @@ def split_goal(
                 "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
                 f"Finding ({exc.kind}): {exc.message}\n\nRefused plan:\n{original}\n"
             )
+    kept = _keep_order_text(plan, goal, repo_path, base_sha, repo_id=node["repo"], risk=risk, data_level=data_level)
     try:
-        return plan_check.emit_task_specs(plan, out, checkout=repo_path)
+        paths = plan_check.emit_task_specs(kept or plan, out, checkout=repo_path)
     except ValueError as exc:
         message = f"plan_check: {exc}"
         raise SplitRefused(_finding_kind(message, exc), message) from exc
+    if kept is not None:
+        # The helper ends every prompt with a line feed. The task file keeps the exact goal bytes.
+        exec_local._atomic_write_bytes(str(paths[0].with_suffix(".md")), goal)
+    return paths
 
 
-def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, Any]]:
+def _keep_order_text(
+    plan: Mapping[str, Any], goal: bytes, repo_path: str, base_sha: str, *, repo_id: str, risk: str, data_level: str,
+) -> Optional[Dict[str, Any]]:
+    """Put a complete order into the accepted one-task plan of the model, or return None to keep that plan."""
+    order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True) if len(plan["tasks"]) == 1 else None
+    if order is None:
+        return None
+    model_task, order_task = plan["tasks"][0], order["tasks"][0]
+    # A resume reads the id of the model.
+    task = {**model_task, **order_task, "id": model_task["id"],
+            "risk": max(model_task["risk"], order_task["risk"], key=_VALID_RISKS.index)}
+    kept = {**plan, "tasks": [task]}
+    try:
+        _apply_repo_policy(kept, repo_id, data_level=data_level)
+        _check_plan(kept, repo_path)
+        _check_scope(kept, repo_path, base_sha)
+    except SplitRefused as exc:
+        if exc.kind == "scope_unverified":
+            raise
+        reason = " ".join(exc.message.split())
+        print(f"order text not kept ({exc.kind}): {reason}; using the plan of the model", file=sys.stderr)
+        return None
+    return kept
+
+
+def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
+    ``any_size`` skips only the rule on size, globs and the number of source files.
     Only exact lines count. A line that starts like an order line but does not match is
     another form, so the whole goal goes to the model. Nothing is guessed or refused here."""
     if risk not in _ORDER_TIERS or not _ORDER_REPO_RE.fullmatch(repo_id):
@@ -411,7 +443,7 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str) -> Optional[Dict[str, A
         found.update(fields)
     if not verify or not {"tier", "repo", "allowed_files"} <= found.keys():
         return None
-    if "est_lines" not in found or found["est_lines"] > 100:
+    if not any_size and ("est_lines" not in found or found["est_lines"] > 100):
         paths = found["allowed_files"]
         if any(plan_check._has_glob(path) or path.endswith("/") for path in paths):
             return None
