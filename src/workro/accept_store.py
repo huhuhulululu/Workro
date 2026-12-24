@@ -125,10 +125,11 @@ def capture_review_audit(
             return _cap_fail("invalid_model_identity", "requested_model and served_model must be clean non-empty strings")
         if swapped is not None and not _is_strict_bool(swapped):
             return _cap_fail("invalid_model_identity", "swapped must be a strict bool")
-        actual_diff_sha, diff_text, diff_err = compute_diff_sha256(repo_path, norm_base, norm_tip, runner=runner)
-        if diff_err is not None or actual_diff_sha is None or diff_text is None:
-            return _cap_fail(diff_err or "diff_compute_failed", "failed to compute review diff for audit capture")
-        if actual_diff_sha != norm_diff:
+        outputs = _review_diff_outputs(repo_path, norm_base, norm_tip, runner)
+        if outputs is None:
+            return _cap_fail("diff_compute_failed", "failed to compute review diff for audit capture")
+        listing, patch = outputs
+        if hashlib.sha256(listing.encode("utf-8")).hexdigest() != norm_diff:
             return _cap_fail("audit_binding_mismatch", "computed diff_sha256 does not match requested diff_sha256")
         raw_doc = {
             "session": clean_session,
@@ -137,7 +138,10 @@ def capture_review_audit(
             "base": norm_base,
             "tip": norm_tip,
             "diff_sha256": norm_diff,
-            "commands": [{"command": f"git diff {norm_base}..{norm_tip}", "exit_code": 0, "stdout": diff_text}],
+            "commands": [
+                {"command": shlex.join(["git", *diff_digest_args(norm_base, norm_tip)]), "exit_code": 0, "stdout": listing},
+                {"command": f"git diff {norm_base}..{norm_tip}", "exit_code": 0, "stdout": patch},
+            ],
             "model_identity": {
                 "requested": requested_model,
                 "served": served_model,

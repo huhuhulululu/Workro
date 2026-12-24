@@ -7,11 +7,13 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import exec_local, exec_local_support, orca_probe, policy, remote_adapter
+from .accept_core import diff_digest_args
 
 PLACEMENT = "remote-a"
 SUPPORTED_AGENTS: FrozenSet[str] = frozenset({"codex", "grok"})
@@ -562,13 +564,14 @@ def review_verdict_instructions(
 ) -> str:
     """#70 review delivery: strict 5-key verdict committed on the writer tip."""
     pinned_diff = diff_sha256 if isinstance(diff_sha256, str) and diff_sha256 else "<computed SHA-256>"
+    digest_command = ["git", *diff_digest_args(base_ref, tip)]
     target_ref = f"refs/heads/{verdict_branch}" if isinstance(verdict_branch, str) and verdict_branch else "<verdict-branch>"
     lines = [
         "For this review, the delivery instructions here override any verdict path in the task spec.",
         f"- Fetch the writer branch `refs/heads/{writer_branch}` from origin and review immutable tip `{tip}` against `{base_ref}`.",
         f"- Exact pinned binding: `repo`={json.dumps(repo)}, `base`={json.dumps(base_ref)}, `tip`={json.dumps(tip)}, `diff_sha256`={json.dumps(pinned_diff)}.",
         f"- Write `{REVIEW_VERDICT_FILE}` with exactly five JSON keys: `repo` ({repo}), `base` ({base_ref}), `tip` ({tip}), `diff_sha256` ({pinned_diff}), and `verdict`.",
-        f"- Hash the UTF-8 output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base_ref}..{tip}` with SHA-256 and confirm it equals `{pinned_diff}`.",
+        f"- Hash the output of `{shlex.join(digest_command)}` with SHA-256 and confirm it equals `{pinned_diff}`.",
         "- Use `approve` for a passing verdict or serialize the rejection findings inside the `verdict` string.",
         f"- Validate `{REVIEW_VERDICT_FILE}` locally (exact 5 keys, exact `repo`/`base`/`tip`/`diff_sha256`, non-empty `verdict`), make a single commit directly on `{tip}` adding only `{REVIEW_VERDICT_FILE}`, then push it to the verdict branch above (`git push origin HEAD:{target_ref}`).",
     ]
@@ -579,7 +582,7 @@ def review_verdict_instructions(
             "python3 -c 'import hashlib,json,os,subprocess; "
             f"repo,base,tip,want,br={json.dumps(repo)},{json.dumps(base_ref)},{json.dumps(tip)},{json.dumps(diff_sha256)},{json.dumps(verdict_branch)}; "
             "v=os.environ.get(\"WORKRO_VERDICT\",\"\").strip(); assert v; "
-            "d=subprocess.check_output([\"git\",\"-c\",\"core.quotepath=off\",\"diff\",\"--no-color\",\"--no-ext-diff\",f\"{base}..{tip}\"]); "
+            f"d=subprocess.check_output({json.dumps(digest_command)}); "
             "assert hashlib.sha256(d).hexdigest()==want; "
             "doc={\"repo\":repo,\"base\":base,\"tip\":tip,\"diff_sha256\":want,\"verdict\":v}; "
             "assert list(doc)==[\"repo\",\"base\",\"tip\",\"diff_sha256\",\"verdict\"] and doc[\"repo\"]==repo; "

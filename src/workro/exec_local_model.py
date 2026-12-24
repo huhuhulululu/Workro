@@ -33,6 +33,7 @@ from workro.accept import (
     _read_regular_bytes_nofollow,
     _symlink_ancestors,
     compute_diff_sha256,
+    diff_digest_args,
     extract_and_verify_worktree_tip,
     parse_push_credential,
 )
