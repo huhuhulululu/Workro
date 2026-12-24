@@ -5,6 +5,7 @@ from contextlib import redirect_stderr
 import io
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import unittest
@@ -50,8 +51,9 @@ def head(branch):
 
 def row(pull):
     repo = {{"full_name": pull["repo"]}}
-    return dict(number=pull["number"], state=pull["state"], html_url=pull["url"], title=pull["title"], body=pull["body"],
-                draft=pull["draft"], head=dict(ref=pull["head"], sha=head(pull["head"]), repo=repo),
+    return dict(number=pull["number"], node_id=f"PR_{{pull['number']}}", state=pull["state"], html_url=pull["url"],
+                title=pull["title"], body=pull["body"], draft=pull["draft"],
+                head=dict(ref=pull["head"], sha=head(pull["head"]), repo=repo),
                 base=dict(ref=pull["base"], repo=repo))
 
 def opened(repo, branch):
@@ -67,6 +69,19 @@ def create(repo, branch, base, title, body, draft=False):
 
 def option(name, default=""):
     return args[args.index(name) + 1] if name in args else default
+
+def attempt(sha):
+    return 1 + sum(call.get("rerun") == sha for call in state["calls"])
+
+def run_id(sha):
+    return int(sha[:12], 16)
+
+def check_runs(sha):
+    """Both required checks: green, unless the test made this attempt of the commit red. Job ids end with the attempt."""
+    red = attempt(sha) in state["red"].get(sha, dict(attempts=[]))["attempts"]
+    return [dict(__typename="CheckRun", databaseId=run_id(sha) * 100 + index * 10 + attempt(sha), isRequired=True,
+                 name=f"test (ubuntu-latest, {{version}})", status="COMPLETED", conclusion="FAILURE" if red and not index else "SUCCESS",
+                 startedAt="2026-01-01T00:00:00Z", completedAt="2026-01-01T00:00:10Z") for index, version in enumerate(("py3.9", "py3.12"))]
 
 call = dict(argv=args, reviews=reviews)
 state["calls"].append(call)
@@ -85,6 +100,17 @@ if args[:2] == ["pr", "view"]:
 if args[:1] != ["api"]:
     done(error="unknown command", rc=2)
 
+if args[1] == "graphql":
+    asked = json.load(sys.stdin)["variables"]
+    number = asked["pr"] if "pr" in asked else int(asked["prId"][len("PR_"):])
+    sha = head(next(p for p in state["pulls"] if p["number"] == number)["head"])
+    if "pr" in asked:
+        done(dict(data=dict(repository=dict(pullRequest=dict(id=f"PR_{{number}}", headRefOid=sha, isInMergeQueue=False,
+                                                             isMergeQueueEnabled=False, autoMergeRequest=None)))))
+    contexts = dict(pageInfo=dict(hasNextPage=False, endCursor=None), nodes=check_runs(sha))
+    commit = dict(oid=sha, statusCheckRollup=dict(contexts=contexts))
+    done(dict(data=dict(node=dict(headRefOid=sha, commits=dict(nodes=[dict(commit=commit)])))))
+
 fields = {{}}
 for flag, value in zip(args, args[1:]):
     if flag in ("-f", "--raw-field", "-F"):
@@ -96,6 +122,18 @@ _, owner, name, endpoint = args[1].split("/", 3)
 repo, method = owner + "/" + name, option("--method", "GET")
 call.update(endpoint=endpoint, method=method, fields=fields)
 faults = state["faults"]
+if endpoint.startswith("actions/"):
+    _, kind, wanted, *rest = endpoint.split("/")
+    # Only a red commit has its jobs and its run read.
+    sha = next(sha for sha in state["red"] if run_id(sha) == int(wanted) // (100 if kind == "jobs" else 1))
+    if rest == ["logs"]:
+        test = state["red"][sha]["test"]
+        done("\\n".join(("setup", "===== FAILURES =====", f"E   trace end of {{test}}",
+                         f"FAILED tests/test_note.py::{{test}} - AssertionError", "cleanup")))
+    if rest == ["rerun"]:
+        call["rerun"] = sha
+        done({{}})
+    done(dict(head_sha=sha, run_id=run_id(sha), run_attempt=attempt(sha), status="completed"))
 if endpoint.startswith("git/ref/heads/"):
     if "read" in faults or ("read_after_review" in faults and reviews):
         done(error="server error (HTTP 502)", rc=1)
@@ -128,7 +166,7 @@ class _FakeGitHubBase(driver_tests._WorkroRunRealEndToEndBase):
     def setUp(self) -> None:
         super().setUp()
         self.hub = self.tmp / "github.json"
-        self.hub.write_text(json.dumps({"branches": {}, "pulls": [], "calls": [], "faults": []}), encoding="utf-8")
+        self.hub.write_text(json.dumps({"branches": {}, "pulls": [], "calls": [], "faults": [], "red": {}}), encoding="utf-8")
 
     def _install_operator(self, **kwargs) -> None:
         super()._install_operator(**kwargs)
@@ -146,7 +184,9 @@ class _FakeGitHubBase(driver_tests._WorkroRunRealEndToEndBase):
                 if call.get("endpoint", "").startswith(prefix) and call["method"] == method]
 
 
-class EarlyPullRequestDriverTests(_FakeGitHubBase, unittest.TestCase):
+class _EarlyDriverBase(_FakeGitHubBase):
+    """The real driver against the fake, without tests."""
+
     _borrowed = red.RedVerifyReworkEndToEndTests
     _push_note_commit = _borrowed._push_note_commit
     _write_dispatch_wrapper = _borrowed._write_dispatch_wrapper
@@ -194,6 +234,23 @@ class EarlyPullRequestDriverTests(_FakeGitHubBase, unittest.TestCase):
         self.assertNotEqual(pull["body"], early_ci.BODY)
         self.assertEqual([(row["pr_number"], row["sha"]) for row in self._pr_rows()], [(pull["number"], tip)])
 
+    flagged = False
+
+    def _assert_no_early_pull_request(self, *extra_args: str) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        if self.flagged:
+            _, doc = policy_docs(REPO_KEY)
+            doc["repos"][REPO_KEY]["no_self_merge"] = True
+            doc["sha256"] = policy_digest(doc)
+            (self.cfg_dir / "repo-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+        proc = self._run_with_verify("r", tips[1], VERIFY, extra_args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        github = self._github()
+        self.assertEqual([call["argv"][:2] for call in github["calls"]], [["pr", "create"], ["pr", "view"]])
+        self._assert_delivered(github["pulls"][0], tips[1], "workro/r-impl")
+
+
+class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
     def test_green_run_ends_with_the_pull_request_opened_before_the_first_review(self) -> None:
         tips = self._setup_attempts(["one\n"], ["approve"])
         proc = self._run_with_verify("r", tips[1], VERIFY)
@@ -330,21 +387,6 @@ class EarlyPullRequestDriverTests(_FakeGitHubBase, unittest.TestCase):
         self.assertEqual([(p["head"], p["state"]) for p in self._github()["pulls"]], [(EARLY, "closed")])
         self.assertEqual(self._pr_rows(), [])
 
-    def _assert_no_early_pull_request(self, *extra_args: str) -> None:
-        tips = self._setup_attempts(["one\n"], ["approve"])
-        if self.flagged:
-            _, doc = policy_docs(REPO_KEY)
-            doc["repos"][REPO_KEY]["no_self_merge"] = True
-            doc["sha256"] = policy_digest(doc)
-            (self.cfg_dir / "repo-policy.json").write_text(json.dumps(doc), encoding="utf-8")
-        proc = self._run_with_verify("r", tips[1], VERIFY, extra_args)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        github = self._github()
-        self.assertEqual([call["argv"][:2] for call in github["calls"]], [["pr", "create"], ["pr", "view"]])
-        self._assert_delivered(github["pulls"][0], tips[1], "workro/r-impl")
-
-    flagged = False
-
     def test_no_early_pull_request_without_the_observe_value(self) -> None:
         self.observe = None
         self._assert_no_early_pull_request()
@@ -376,6 +418,83 @@ class EarlyPullRequestDriverTests(_FakeGitHubBase, unittest.TestCase):
         self.assertEqual(len(github["pulls"]), 2)
         early_calls = [call for call in github["calls"] if local + "-pr" in json.dumps(call)]
         self.assertEqual(early_calls, [])
+
+
+class RedCiDriverTests(_EarlyDriverBase, unittest.TestCase):
+    """The full CI of an approved revision ends before its accept row is written."""
+
+    def _set_red(self, tests: dict[str, tuple[str, list[int]]]) -> None:
+        """Make the CI of these commits red: commit -> (failed test, red attempts)."""
+        red = {sha: {"test": test, "attempts": attempts} for sha, (test, attempts) in tests.items()}
+        self.hub.write_text(json.dumps(dict(self._github(), red=red)), encoding="utf-8")
+
+    def _reruns(self) -> list[str]:
+        return [call["rerun"] for call in self._github()["calls"] if "rerun" in call]
+
+    def _rows(self, **wanted) -> list[dict]:
+        return [row for row in ledger.Ledger(str(self.state_dir)).read_events()
+                if all(row.get(key) == value for key, value in wanted.items())]
+
+    def _second_prompt(self, red_tip: str) -> str:
+        """The prompt of the second and last writer, which starts from the red commit."""
+        calls = self._writer_dispatches()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index("--base") + 1], red_tip)
+        return Path(calls[1][calls[1].index("--prompt-file") + 1]).read_text(encoding="utf-8")
+
+    def _assert_one_delivery(self, tip: str) -> None:
+        self.assertEqual([row["sha"] for row in self._rows(type="accept", node="r-impl")], [tip])
+        pulls = self._github()["pulls"]
+        self.assertEqual(len(pulls), 1)
+        self._assert_delivered(pulls[0], tip)
+
+    def test_red_twice_goes_back_to_the_writer(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n"], ["approve", "approve"])
+        self._set_red({tips[1]: ("test_ci_one", [1, 2])})
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._reruns(), [tips[1]])
+        prompt = self._second_prompt(tips[1])
+        self.assertIn("tests/test_note.py::test_ci_one", prompt)
+        self.assertIn("trace end of test_ci_one", prompt)
+        self.assertEqual([row["node"] for row in self._rows(type="submit", node_type="review")], ["r-rev", "r-rev-attempt-2"])
+        self.assertEqual(len(self._rows(reason="review_rework")), 1)
+        self._assert_one_delivery(tips[2])
+
+    def test_red_then_green_on_the_second_attempt_delivers(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        self._set_red({tips[1]: ("test_ci_one", [1])})
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._reruns(), [tips[1]])
+        self.assertEqual(len(self._writer_dispatches()), 1)
+        self.assertEqual(self._rows(reason="review_rework"), [])
+        self._assert_one_delivery(tips[1])
+
+    def test_refused_review_with_red_ci_is_one_round(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n"], ["reject: preserve whitespace", "approve"])
+        self._enable_rework_peer_writers()
+        self._set_red({tips[1]: ("test_ci_one", [1, 2])})
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        findings, _, failed = self._second_prompt(tips[1]).partition("Failed command: full CI on GitHub")
+        self.assertIn("preserve whitespace", findings)
+        self.assertIn("tests/test_note.py::test_ci_one", failed)
+        self.assertEqual(len(self._rows(reason="review_rework")), 1)
+        self.assertEqual(self._reruns(), [])
+        self._assert_one_delivery(tips[2])
+
+    def test_three_red_revisions_stop_for_a_person(self) -> None:
+        tips = self._setup_attempts(["one\n", "two\n", "three\n"], ["approve"] * 3)
+        self._set_red({tip: (f"test_ci_{number}", [1, 2]) for number, tip in tips.items()})
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("needs_human:", proc.stderr)
+        self.assertIn("tests/test_note.py::test_ci_3", proc.stderr)
+        self.assertEqual(self._reruns(), list(tips.values()))
+        self.assertEqual(len(self._writer_dispatches()), 3)
+        self.assertEqual([(pull["head"], pull["state"]) for pull in self._github()["pulls"]], [(EARLY, "closed")])
+        self.assertEqual(self._rows(type="accept", node="r-impl"), [])
 
 
 class EarlyPullRequestStepTests(_FakeGitHubBase, unittest.TestCase):
