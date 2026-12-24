@@ -1,0 +1,27 @@
+VERDICT: REJECT
+NONCE: d5efb68a57337eb604365fdc
+SHA: 3d85e1577a9a41a4a4edac6c8940bfe3178735ea
+BLOCK 1: src/workro/entry_ship.py, _LIMITED_REASON_ATTEMPTS and both "limited_streak >= _LIMITED_REASON_ATTEMPTS" tests (run and confirm).
+Invariant: "each reason is called again at most three times in a row for one pull request, then the run ends with that reason".
+Ship is called again only twice: the limit counts all calls, not the repeated ones.
+Reproducer: ship answers merge_failed three times and would succeed on the fourth call. The goal allows that third repeat; the code ends the run after call 3.
+Probed for all six reasons without a kind: 3 calls in total each, expected 4. The comment in the source says "retried at most this many times", which the code does not do.
+The tests in test_entry_ship_retry.py and the changed test_f in test_entry_ship_confirm.py fix the wrong count.
+BLOCK 2: src/workro/entry_ship.py, _parse_ship_refusal and _ship_retry_policy.
+Invariant: "There is no catch-all: a reason or detail that is not in the tables ends the run as today."
+An unknown detail is dropped as kind None, so the line then matches the table of reasons without a kind.
+Reproducer: "workro-ship: gate_timeout surprise", "merge_failed some text" and "merge_precheck_unverified not_found" are each repeated (3 calls); all must end after 1 call.
+Ship does not print these details today, but the closed tables are an explicit acceptance point. Match these reasons only when no detail follows.
+BLOCK 3: tests/test_entry_ship_retry.py, test_limited_reason_resets_for_the_next_pull_request.
+Invariant: tests cover "the count of three and its reset for the next pull request".
+The first pull request ships without any failure, so there is no count to reset. Confirmed by mutation: all 16 tests still pass with the reset after "index += 1" removed.
+It needs limited failures on the first pull request, then the full count on the second.
+NOTE 1: the inner loop in run() catches only _WaitExpired around check_later(later); before, PhaseRefused was caught there too.
+With a fake pull of a later child that raises another PhaseRefused, run() raises instead of returning a result, so merges of this phase are not recorded. The present cli pull raises only pr_unverified, so it is not reachable today.
+NOTE 2: in the inner loop the current pull request is read before the later ones and not again after them; the outer loop reads it again last. Ship checks head and signatures itself. Returning to the outer loop with continue would remove both notes and the duplicate code.
+NOTE 3: ship_busy between two merge_failed answers does not reset the count, although the goal says "in a row".
+NOTE 4: the path test uses "docs/timeout", not the word timeout alone. The code handles "denylist_hit timeout" correctly (1 call).
+NOTE 5: the quota reset times are tested only on the helper, not through run() with a rate_limit answer.
+NOTE 6: the last commit message ends with a Co-authored-by trailer below the Cursor-Task line; the rules forbid that trailer and want Cursor-Task last. It may come from the platform.
+Task text and original goal: no difference found.
+Checks: the three Verify commands pass (16, 12 and 41 tests). The full suite was not run, as ordered.
