@@ -1,0 +1,26 @@
+VERDICT: REJECT
+NONCE: 7c446796804c51e96f961ed4
+SHA: 295f54ff5e4687fa008e3d7d18cb7ec385c59077
+Task text vs original goal: no departure found.
+Verify commands at SHA: tests.test_push_credential OK (9 tests), tests.test_accept_policy OK (27 tests).
+
+BLOCK 1 - push credential settings accepted at BASE are now refused
+location: src/workro/accept_core.py:79-86 and :482; reached from src/workro/accept_policy.py:32 and :46, which still compare against the widened _redact_error_text
+invariant: "A helper or env_passthrough value that is accepted today must still be accepted after this change"
+reproducer: parse_push_credential({"host": "h.example.test", "helper": "/abs/bin/h --password b"}) returns a credential at BASE and invalid_push_credential at SHA. Same flip for helpers containing "-u x:y" or "SOME_API_KEY=prod", and for env_passthrough {"GH_CONFIG_DIR": "/etc/SOME_API_KEY=prod/gh"}.
+note: the loader needs to keep comparing with the BASE rules, separately from the widened display cleaning.
+
+BLOCK 2 - new test asserts the regression as if it were existing behavior
+location: tests/test_accept_policy.py:77-96 (test_still_rejects_helper_or_env_values_that_redact)
+invariant: "a push credential setting accepted today must stay accepted"
+reproducer: run this test against BASE src: it fails at line 85 because BASE accepts the "--password" helper. The test name says "still rejects", but the refusal is new; a correct fix would fail this test.
+
+BLOCK 3 - quoted secrets stay readable
+location: src/workro/accept_core.py:79 and :83 (value class [^\s"']+ with no optional opening quote, unlike the existing password= rule)
+invariant: "the word after --password is always hidden" / "In all three forms the secret part is replaced"
+reproducer: _redact_error_text("--password 'hunter2' x") and _redact_error_text("SOME_API_KEY='hunter2' x") both return the input unchanged; double quotes behave the same.
+
+BLOCK 4 - ordinary text is altered by the -u rule
+location: src/workro/accept_core.py:80 (matches any "-u a:b", not only curl)
+invariant: "Ordinary text without a secret stays exactly as it is."
+reproducer: "docker run -u 1000:1000 img" becomes "docker run -u 1000:[REDACTED] img"; "git push -u origin:main failed" becomes "git push -u origin:[REDACTED] failed".
