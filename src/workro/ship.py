@@ -1217,17 +1217,27 @@ MERGE_PRE_REQUEST = re.compile(
     r"|(?:deploy_config_invalid|deploy_tilde_unsupported|deploy_root_unavailable|deploy_root_unset"
     r"|deploy_home_invalid|trusted_actors_invalid|trusted_signers_invalid|high_tier_paths_invalid"
     r"|merger_missing|merger_invalid|merger_untrusted|invalid_head|invalid_tier|invalid_caller"
-    r"|api_failed|changed_files_incomplete|statuses_unverified|statuses_snapshot_unstable"
+    r"|api_failed|changed_files_incomplete|statuses_unverified|statuses_page_limit_exceeded|statuses_snapshot_unstable"
     r"|review_not_success|blind_not_success|signature_not_success|signature_failed|signature_untrusted"
     r"|signer_matches_merger): .+|main moved before merge \([a-f0-9]{40} -> [a-f0-9]{40}\), refusing)"
+)
+
+
+_MERGE_PRE_REQUEST_STDERR = (
+    "merge-pr: missing scripts/lib/deploy_gate.py",
+    "merge-pr: cannot load scripts/lib/deploy_gate.py",
 )
 
 
 def merge_refused_before_request(exc):
     if not isinstance(exc, CommandFailed) or exc.result.returncode != 9:
         return False
-    lines = exc.result.stdout.decode("utf-8", errors="replace").splitlines()
-    return bool(lines and MERGE_PRE_REQUEST.fullmatch(lines[-1]))
+    stdout = exc.result.stdout.decode("utf-8", errors="replace")
+    if stdout:
+        lines = stdout.splitlines()
+        return bool(lines and MERGE_PRE_REQUEST.fullmatch(lines[-1]))
+    lines = exc.result.stderr.decode("utf-8", errors="replace").splitlines()
+    return bool(lines and lines[-1] in _MERGE_PRE_REQUEST_STDERR)
 
 
 SQUASH_MISMATCH = ("merge_parent_mismatch", "merge_tree_mismatch")
@@ -1276,6 +1286,7 @@ def settle_merge(directory, hosted, binding, *, recovering=False):
         except OSError:
             # The durable merging record still guards the next call.
             print(f"workro-ship: cannot write {marker.name}", file=sys.stderr)
+    print(f"workro-ship: merge_unknown_waits_for #{binding.pr}", file=sys.stderr)
     raise Refused("merge_unknown")
 
 
