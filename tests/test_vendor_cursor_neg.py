@@ -82,6 +82,7 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_POST(self):
+        self.server.post_count = getattr(self.server, "post_count", 0) + 1
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length:
             self.rfile.read(length)
@@ -101,6 +102,7 @@ class _Server(object):
         self.httpd = HTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.status_code = status
         self.httpd.payload = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+        self.httpd.post_count = 0
         self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05})
         self.thread.daemon = True
         self.thread.start()
@@ -128,7 +130,11 @@ class CursorDispatchNegTests(unittest.TestCase):
         for path in (self.home, self.tmpdir, self.bin_dir, self.snap, self.refs):
             path.mkdir()
         _link_tools(self.bin_dir)
+        self.git_ls_remote_count = self.root / "git-ls-remote-count"
+        self.git_fail_max = self.root / "git-fail-max"
+        self.sleep_log = self.root / "sleep-log.txt"
         self._install_fake_git()
+        self._install_fake_sleep()
         self._install_fake_rm()
         self.key_file = self.root / "cursor-api-key"
         self.key_file.write_text(SYNTHETIC_KEY + "\n", encoding="utf-8")
@@ -146,20 +152,50 @@ class CursorDispatchNegTests(unittest.TestCase):
             self.server.close()
         self._td.cleanup()
 
+    def _set_git_fail_max(self, n):
+        self.git_fail_max.write_text("%d\n" % n, encoding="utf-8")
+        if self.git_ls_remote_count.exists():
+            self.git_ls_remote_count.unlink()
+
     def _install_fake_git(self):
         git_path = self.bin_dir / "git"
+        counter = _realpath(self.git_ls_remote_count)
+        failmax = _realpath(self.git_fail_max)
         if git_path.is_symlink() or git_path.exists():
             git_path.unlink()
+        self.git_fail_max.write_text("0\n", encoding="utf-8")
         _write_exe(
             git_path,
             "#!/bin/sh\n"
             "if [ \"$1\" = ls-remote ]; then\n"
+            "  n=0\n"
+            "  [ -f '%s' ] && n=$(cat '%s')\n"
+            "  n=$((n + 1))\n"
+            "  printf '%%s\\n' \"$n\" > '%s'\n"
+            "  fm=0\n"
+            "  [ -f '%s' ] && fm=$(cat '%s')\n"
+            "  if [ \"$n\" -le \"$fm\" ]; then\n"
+            "    exit 1\n"
+            "  fi\n"
             "  printf 'ref: refs/heads/main\\tHEAD\\n'\n"
             "  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\trefs/heads/main\\n'\n"
             "  exit 0\n"
             "fi\n"
             "printf 'unexpected git\\n' >&2\n"
-            "exit 1\n",
+            "exit 1\n"
+            % (counter, counter, counter, failmax, failmax),
+        )
+
+    def _install_fake_sleep(self):
+        sleep_path = self.bin_dir / "sleep"
+        if sleep_path.is_symlink() or sleep_path.exists():
+            sleep_path.unlink()
+        log = _realpath(self.sleep_log)
+        _write_exe(
+            sleep_path,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$1\" >> '%s'\n"
+            "exit 0\n" % log,
         )
 
     def _install_fake_rm(self):
@@ -203,8 +239,10 @@ class CursorDispatchNegTests(unittest.TestCase):
         console = self.root / "layout" / "scripts" / "console"
         lib = self.root / "layout" / "scripts" / "lib"
         legion = self.root / "layout" / "scripts" / "legion"
-        for path in (cloud, console, lib, legion):
+        fleet = self.root / "layout" / "scripts" / "fleet"
+        for path in (cloud, console, lib, legion, fleet):
             path.mkdir(parents=True, exist_ok=True)
+        _write_exe(fleet / "capacity.sh", "#!/bin/sh\nexit 0\n")
         text = CURSOR_DISPATCH.read_text(encoding="utf-8")
         text = text.replace(
             'C_API_BASE="https://api.cursor.com"',
@@ -340,6 +378,40 @@ class CursorDispatchNegTests(unittest.TestCase):
         proc = self._run(script)
         self.assertEqual(proc.returncode, 10, proc.stderr)
         self.assertIn("额度", proc.stderr)
+
+    _REFS_ERR_LINE = "无法读取远端引用，未发送请求，未启动代理"
+
+    def test_refs_ls_remote_one_fail_then_success(self):
+        self._set_git_fail_max(1)
+        script = self._start(
+            200,
+            {"id": "bc-retry1", "target": {"url": "https://cursor.com/agents?id=bc-retry1"}},
+        )
+        proc = self._run(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.git_ls_remote_count.read_text(encoding="utf-8").strip(), "2")
+        self.assertEqual(self.sleep_log.read_text(encoding="utf-8").splitlines(), ["2"])
+        self.assertEqual(self.server.httpd.post_count, 1)
+        snaps = list(self.refs.glob("refs-before-*"))
+        self.assertEqual(len(snaps), 1)
+        snap_text = snaps[0].read_text(encoding="utf-8")
+        self.assertIn("ref: refs/heads/main", snap_text)
+        self.assertIn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", snap_text)
+
+    def test_refs_ls_remote_three_failures_no_request_exit_10(self):
+        self._set_git_fail_max(3)
+        script = self._start(
+            200,
+            {"id": "bc-nosend", "target": {"url": "https://cursor.com/agents?id=bc-nosend"}},
+        )
+        proc = self._run(script)
+        self.assertEqual(proc.returncode, 10, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr.strip(), self._REFS_ERR_LINE)
+        self.assertEqual(self.git_ls_remote_count.read_text(encoding="utf-8").strip(), "3")
+        self.assertEqual(self.sleep_log.read_text(encoding="utf-8").splitlines(), ["2", "5"])
+        self.assertEqual(self.server.httpd.post_count, 0)
+        self.assertEqual(list(self.refs.glob("refs-before-*")), [])
 
 
 if __name__ == "__main__":
