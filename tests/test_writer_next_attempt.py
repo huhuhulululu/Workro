@@ -109,6 +109,12 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         did = cmd[cmd.index("--dispatch") + 1]
         script = self.script[self.bound["attempt"] - 1]
         result = {"dispatchId": did, "state": script.get("worker_state", "running"), "waitingOnHuman": False}
+        if "worker_liveness" in script:
+            result["liveness"] = script["worker_liveness"]
+        if "worker_stage" in script:
+            result["stage"] = script["worker_stage"]
+        if script.get("worker_waiting_unknown"):
+            result["waitingOnHuman"] = "unknown"
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": result}), "")
 
     def _waits(self, script):
@@ -533,7 +539,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
     # D: a writer on the paired host or a local writer ends as before this change.
     def test_paired_writer_is_neither_stopped_nor_replaced(self):
-        cases = ((PAIRED, "collect_timeout", "collect_timeout"), (PAIRED_FAILED, "orca_worker_failed", "orca_worker_failed"))
+        cases = ((PAIRED, "collect_timeout", "unknown_submitted"), (PAIRED_FAILED, "orca_worker_failed", "orca_worker_failed"))
         for first, reason, resumed in cases:
             with self.subTest(reason=reason):
                 self.tearDown()

@@ -13,6 +13,9 @@ from .accept_core import _canonical_sha256
 from .policy import resolve_config_dir
 
 _ENGINE = re.compile(r"engine(?:-w[1-9][0-9]*)?")
+_COLLECT_LIMIT_REFUSED = re.compile(
+    r"^collect (?P<node>[^\s]+) did not complete \(status='needs_human', rc=\d+\): collect_timeout"
+)
 _WAIT = {"awaiting_signature", "awaiting_files"}
 _BUSY = {"host_busy", "ship_refused: workro-ship: ship_busy"}
 _RETRY = {
@@ -89,17 +92,58 @@ def stop(root, run):
     return 0, dict(run=run, stop=True, live_writers=sorted(live))
 
 
+def _open_collect_timeout_receipt(event):
+    return (event.get("type") == "receipt" and event.get("state") == "retryable_failed"
+            and event.get("status") == "backpressure" and event.get("reason") == "collect_timeout")
+
+
+def _writer_last_row(rows, node):
+    for event in reversed(rows):
+        if event.get("node") == node:
+            return event
+    return None
+
+
+def _collect_limit_resume(journal, directory):
+    """True when a refused drive ended at collect limit while the writer ledger row is still open."""
+    if journal.get("phase") != "drive" or journal.get("status") != "refused":
+        return False
+    match = _COLLECT_LIMIT_REFUSED.match(journal.get("reason") or "")
+    if match is None:
+        return False
+    node = match.group("node")
+    if node.endswith("-rev") or node == "review":
+        return False
+    for engine in _engines(directory):
+        rows = host_reservations._read_ledger_events_readonly(str(engine))
+        last = _writer_last_row(rows, node)
+        if last is not None and _open_collect_timeout_receipt(last):
+            if last.get("node_type") == "review":
+                return False
+            return True
+    return False
+
+
+def _progress_row(event):
+    if event.get("type") == "supervisor_message":
+        return False
+    if _open_collect_timeout_receipt(event):
+        return False
+    return True
+
+
 def _ledger(engine):
     # Both cloud lanes write the same claim before appending their submit.
     claims = entry_wait._cloud_claims(engine)
     rows = host_reservations._read_ledger_events_readonly(str(engine))
+    progress_rows = sum(1 for event in rows if _progress_row(event))
     pending, submitted = set(), set()
     activity = []
     for _, event in host_reservations.replay_activity(rows):
         if event["type"] in ("unknown_submitted", "dispatch_unknown") and (
                 not isinstance(event.get("node"), str) or type(event.get("attempt")) is not int
                 or event.get("attempt", 0) < 1):
-            return len(rows), "unknown_submitted"
+            return progress_rows, "unknown_submitted"
         # Paired hosts free the slot on a lost reply. Replay both failure
         # receipts as unknown so only later evidence can settle that launch.
         if event["type"] == "receipt" and (event.get("reason") or "").partition(":")[0] == "orca_submit_unknown":
@@ -110,9 +154,9 @@ def _ledger(engine):
             if reason in ("dispatch_unknown", "unknown_submitted") and host_reservations._activity_state(event) == "unknown":
                 continue  # The full replay below accounts for later receipts.
             if reason in _HUMAN:
-                return len(rows), reason
+                return progress_rows, reason
         if host_reservations.is_needs_human_receipt(event):
-            return len(rows), "needs_human"
+            return progress_rows, "needs_human"
         node = event.get("node")
         if event["type"] == "claim" and "write_ahead" in (event.get("status"), event.get("state")):
             pending.add(node)
@@ -120,10 +164,10 @@ def _ledger(engine):
             submitted.add((host_reservations._event_task_id(event), node, event["attempt"]))
     if (any((None, node, attempt) not in submitted for _, node, attempt in claims - submitted)
             or any(dispatch.unresolved_write_ahead(rows, node) for node in pending)):
-        return len(rows), "prior_attempt_pending_claim"
+        return progress_rows, "prior_attempt_pending_claim"
     if any(attempt["state"] == "unknown" for attempt in _unsettled_attempts(activity)):
-        return len(rows), "unknown_submitted"
-    return len(rows), None
+        return progress_rows, "unknown_submitted"
+    return progress_rows, None
 
 
 def _evidence(directory, journal, mark):
@@ -182,7 +226,7 @@ def _decision(directory, journal, repo):
     mark = dict(phase=journal["phase"], rows=0, ship={}, merges=journal["merges"], deploy={})
     if problem := _evidence(directory, journal, mark):
         return problem, None
-    if journal["reason"] not in _RETRY.get(journal["status"], ()):
+    if journal["reason"] not in _RETRY.get(journal["status"], ()) and not _collect_limit_resume(journal, directory):
         return None, None
     path = directory / "resumes.json"
     last = entry_wait._read_regular_json(path) if path.exists() else None
