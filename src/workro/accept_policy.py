@@ -1544,44 +1544,16 @@ def resume_review_rework(state_dir, rejection):
 
 
 def writer_escalation(families, rejected):
-    """A non-empty refusal requires a stronger rewrite family (plain text or structured)."""
+    """Every refusal that carries a text, prose or JSON, requires a stronger rewrite family."""
     families = [normalize_family(family) for family in families]
     if len(families) >= MAX_REVIEW_ROUNDS:
         return "needs_human"
-    def _refusal_has_body(text: str) -> bool:
-        if not isinstance(text, str) or not text.strip():
-            return False
-        body = text[7:].strip() if text.startswith("reject: ") else text.strip()
-        return bool(body)
-
-    blocked = any(_refusal_has_body(text) for _, _, text in rejected)
-    if not blocked:
+    if all(text.strip().lower() in ("", "reject", "reject:") for _, _, text in rejected):
         return "same_writer"
-    # The first evidence-backed rejection already moves the rework to another family. An openai
-    # writer rejected again after an earlier openai round has no stronger rewrite left.
+    # The first rejection already moves the rework to another family. An openai writer rejected
+    # again after an earlier openai round has no stronger rewrite left.
     if not families or not families[-1] or (families[-1] == "openai" and "openai" in families[:-1]):
         return "needs_human"
-    # openai then a peer family: a second evidence-backed JSON block has no third rewrite.
-    if len(families) == 2 and families[0] == "openai" and families[1] == "google":
-        def _structured_evidence_block(text: str) -> bool:
-            body = text[7:].strip() if text.startswith("reject: ") else text.strip()
-            if not body:
-                return False
-            doc, err = _loads_json_strict(body)
-            if err is None and isinstance(doc, dict) and "findings" in doc:
-                decision, _ = _structured_review_decision(body)
-                return isinstance(decision, str) and decision.startswith("reject: ")
-            for line in body.splitlines():
-                piece = line.strip()
-                if not piece:
-                    continue
-                obj, line_err = _loads_json_strict(piece)
-                if line_err is None and isinstance(obj, dict) and all(obj.get(k) for k in ("location", "invariant", "reproducer")):
-                    return True
-            return False
-
-        if any(_structured_evidence_block(text) for _, _, text in rejected):
-            return "needs_human"
     return "escalated"
 
 

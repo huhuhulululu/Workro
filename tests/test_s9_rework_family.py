@@ -1,11 +1,16 @@
-"""Round-two rework moves to a writer of another family after the first evidence-backed rejection."""
+"""Round-two rework moves to a writer of another family after the first rejection, prose or JSON."""
 import json
+import shlex
+import subprocess
 import sys
 import unittest
 
+from tests import test_cursor_refusal as cursor_run
 from tests import test_s9_peer_writer as peer
 from tests import test_s9_rework_writer_fallback as prior_rework
-from tests.test_workro_run import _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_cli_run import git_identity_env
+from tests.test_rework_claude_first import CLAUDE_FLAGS
+from tests.test_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
 from workro import ledger
 
 CLAUDE = peer.CLAUDE
@@ -13,6 +18,12 @@ GEMINI = peer.GEMINI
 GROK = "grok-4.7"
 EXCLUDE = "--exclude-writer-family"
 LANE_CAP_KEY = "max_inflight_dispatches_by_lane"
+# The form in which the collector stores a refusal of a cloud reviewer: prose over several lines.
+CLOUD_REFUSAL = """reject: 1. note.txt:1 loses the leading whitespace.
+Invariant: an update keeps the whitespace of every line it does not name.
+Reproducer: save the note twice and compare the indent.
+
+2. note.txt:4 has no newline at the end of the file."""
 
 
 def read_json(path):
@@ -30,6 +41,7 @@ class ReworkFamilyTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
     _run_rework = prior_rework.ReworkWriterFallbackTests._run_rework
     _writer_events = prior_rework.ReworkWriterFallbackTests._writer_events
     route_calls = peer.PeerReworkTests.route_calls
+    _make_cursor_dispatch_copy = cursor_run.CursorDriverRefusalFallbackTests._make_cursor_dispatch_copy
 
     def setUp(self):
         super().setUp()
@@ -144,6 +156,55 @@ raise SystemExit(process.returncode)
         doc = read_json(self.orca_state)
         doc.update(decisions=[block if item == "block" else item for item in decisions])
         write_json(self.orca_state, doc)
+
+    def configure_cursor_writer(self, *, peers=True):
+        """Round one of a small task goes to a cursor cloud writer; codex and google writers rank below it."""
+        self.configure_family(writer="cursor", codex=peers, google=peers, decisions=(CLOUD_REFUSAL, "approve"))
+        bare, env = self.tmp / "remote.git", git_identity_env(self.home_dir)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(bare), *args], env=env, text=True).strip()
+
+        git("update-ref", "refs/heads/main", self.base_sha)
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+        first = git("commit-tree", f"{self.first_tip}^{{tree}}", "-p", self.base_sha,
+                    "-m", "round one", "-m", "Cursor-Task: r-impl done")
+        git("update-ref", "refs/heads/fixture/cursor", first)
+        second = git("commit-tree", "refs/heads/workro/r-impl-attempt-2^{tree}", "-p", first, "-m", "round two")
+        git("update-ref", "refs/heads/workro/r-impl-attempt-2", second)
+        # The vendor publishes the branch of round one only once the writer is created.
+        git("update-ref", "-d", "refs/heads/workro/r-impl")
+        _write_exec(self.tmp / "fixture-dispatch.sh", f"#!/bin/sh\nexport FAKE_WAIT_COMMIT={second}\n"
+                    f"exec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n")
+
+        def respond(_raw, _index):
+            git("update-ref", "refs/heads/workro/r-impl", first)
+            return 200, {"Content-Type": "application/json"}, json.dumps(
+                {"id": "bc-d1", "target": {"url": "https://cursor.example/agents/bc-d1"}}).encode()
+
+        server = cursor_run._LoopbackServer(respond)
+        self.addCleanup(server.close)
+        script, key_file, policy_file, lane_file = self._make_cursor_dispatch_copy(server.port, bare)
+        routing_path, lanes_path, exec_path = (self.cfg_dir / name for name in
+                                               ("routing.json", "lanes.json", "local-exec.json"))
+        routing, lanes, local_exec = map(read_json, (routing_path, lanes_path, exec_path))
+        routing["ratings"].append({"id": "impl-cursor", "source": "owner line", "task_type": "implement",
+                                   "agent": "cursor", "family": "cursor", "group": "cursor",
+                                   "model": "composer-2.5", "effort": "high", "priority": -1})
+        routing["groups"]["cursor"], routing["group_members"]["cursor"] = ["cursor"], ["acct-c1"]
+        audit = next(lane for lane in lanes["lanes"] if lane["agent"] == "claude" and lane["status"] == "live")
+        lanes["lanes"].append(dict(audit, id="cursor-cloud", agent="cursor", account_lane="cursor",
+                                   placement="cursor_cloud", priority=0, entry="scripts/cloud/cursor-dispatch.sh",
+                                   submit_point="cursor_cloud_dispatch_invoked", reject_codes=[8, 10, 64, 65, 66]))
+        local_exec["cursor_cloud"] = {"dispatch_script": str(script), "base": "main", "wait_timeout_s": 60, "poll_s": 0.05,
+                                      "key_file": str(key_file), "repo_policy": str(policy_file),
+                                      "cloud_lane_file": str(lane_file)}
+        write_json(routing_path, routing)
+        write_json(lanes_path, lanes)
+        write_json(exec_path, local_exec)
+        with self.cap_script.open("a") as capacity:
+            capacity.write("printf 'cursor   acct-c1   Cursor Models 90%%       可用     -                 实测/cursor\\n'\n")
+        return server
 
     def writers(self):
         return [(row["attempt"], row["family"], row.get("agent")) for row in self._writer_events("route")
@@ -261,6 +322,30 @@ raise SystemExit(process.returncode)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.route_args(), [[], ["--codex-rewrite"]])
         self.assertEqual(self.submits(), [(1, "anthropic"), (2, "openai")])
+
+    def test_w5_cursor_writer_refused_in_prose_hands_round_two_to_another_family(self):
+        server = self.configure_cursor_writer()
+        proc = self._run_rework(None, "--est-lines", "50")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Round two asks for another family and never repeats the plain route of round one.
+        self.assertEqual(self.route_args(), [[], CLAUDE_FLAGS, ["--codex-rewrite"]])
+        self.assertEqual(self.writers(), [(1, "cursor", "cursor"), (2, "openai", "codex")])
+        self.assertEqual(self.submits(), [(1, "cursor"), (2, "openai")])
+        self.assertEqual(len(server.bodies), 1)
+        rejection = self._writer_events("reject")[0]
+        self.assertEqual(read_json(self.state_dir / rejection["report_path"])["verdict"], CLOUD_REFUSAL)
+
+    def test_w5_cursor_writer_refused_in_prose_stops_without_another_family(self):
+        server = self.configure_cursor_writer(peers=False)
+        proc = self._run_rework(None, "--est-lines", "50")
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("needs_human", proc.stderr)
+        self.assertIn("round 2 rewrite excluding writer family cursor", proc.stderr)
+        self.assertEqual(self.submits(), [(1, "cursor")])
+        self.assertEqual(len(server.bodies), 1)
+        state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
+        self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
+        self.assertIn("no stronger writer available", state["reason"])
 
     def test_w7_round_three_after_openai_prefers_an_unused_family(self):
         self.configure_family(codex=True, decisions=("block", "block", "approve"))
