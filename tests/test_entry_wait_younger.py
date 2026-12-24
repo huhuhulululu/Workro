@@ -162,7 +162,7 @@ class EntryWaitYoungerTests(EntryWaitTests):
         older = self._make_peer_run("older-refresh", started_at=50.0, phase="drive", status="running",
                                     plan_specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}])
         younger = self._make_peer_run(
-            "young-refresh", started_at=600.0, phase="drive", status="waiting", reason="awaiting_files",
+            "young-refresh", started_at=600.0, phase="drive", status="running",
             plan_specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
         )
         younger_j = younger / "journal.json"
@@ -171,10 +171,25 @@ class EntryWaitYoungerTests(EntryWaitTests):
             dict(json.loads(younger_j.read_text(encoding="utf-8")), base_sha="", next_command="workro go --resume young-refresh"),
         )
 
+        failed = _WaitDeps(self.state, self.cfg, self.repo, clock=_FakeClock(100.0),
+                           specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
+                           base_sha_fn=lambda: (_ for _ in ()).throw(OSError("refresh failed")), deadline=0.0)
+        res_failed, _ = self._run_with_stderr(
+            lambda: entry.resume("young-refresh", state_root=self.state, deps=failed)
+        )
+        self.assertEqual(res_failed["status"], "refused")
+        self.assertEqual(json.loads(younger_j.read_text(encoding="utf-8"))["base_sha"], "")
+
         clock = _FakeClock(100.0)
+        sleeping = []
+
+        def inspect_sleep(_poll: int, _secs: float) -> None:
+            sleeping.append(json.loads(younger_j.read_text(encoding="utf-8")))
+
         deps_y = _WaitDeps(self.state, self.cfg, self.repo, clock=clock,
                            specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
-                           base_sha_fn=lambda: self.current_base, deadline=0.0)
+                           base_sha_fn=lambda: self.current_base, deadline=5.0,
+                           on_sleep=inspect_sleep)
         with self._hold_run_lock(older):
             res_y, _ = self._run_with_stderr(
                 lambda: entry.resume("young-refresh", state_root=self.state, deps=deps_y)
@@ -182,6 +197,9 @@ class EntryWaitYoungerTests(EntryWaitTests):
         j_y = json.loads(younger_j.read_text(encoding="utf-8"))
         self.assertEqual((j_y["status"], j_y["reason"], j_y["base_sha"]), ("waiting", "awaiting_files", ""))
         self.assertEqual(res_y["reason"], "awaiting_files")
+        self.assertEqual(len(sleeping), 1)
+        self.assertEqual((sleeping[0]["status"], sleeping[0]["reason"], sleeping[0]["base_sha"]),
+                         ("waiting", "awaiting_files", ""))
 
         deps_o = self._wait_deps(clock=_FakeClock(200.0))
         res_o, err_o = self._resume("older-refresh", deps_o)
@@ -327,6 +345,15 @@ class EntryWaitYoungerTests(EntryWaitTests):
         self.assertEqual(entry_wait.declared_files(run_dir, j), {"src/pkg/alpha.py"})
         self.assertEqual(entry_wait.declared_files(run_dir, dict(j, phase="handoff")), {"src/pkg/alpha.py"})
         self.assertIsNone(entry_wait.declared_files(run_dir, dict(j, status="refused")))
+
+        malformed = (
+            "Allowed files: src/pkg/alpha.py,src/pkg/beta.py",
+            "Allowed files: src/pkg/alpha.py,",
+            "Allowed files: src/pkg/alpha.py" + chr(10) + "Allowed files:src/pkg/beta.py",
+        )
+        for body in malformed:
+            run_dir.joinpath("goal.md").write_text(self._goal(body), encoding="utf-8")
+            self.assertIsNone(entry_wait.declared_files(run_dir, j), body)
 
 
 if __name__ == "__main__":

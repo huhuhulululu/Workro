@@ -95,11 +95,18 @@ def declared_files(run_dir, journal):
             text = _read_regular_text(Path(run_dir) / journal["goal_file"])
         except _READ_ERRORS:
             return None
-        prefixes = [line[len("Allowed files: "):] for line in text.splitlines() if line.startswith("Allowed files: ")]
-        if len(prefixes) != 1:
+        lines = [line for line in text.splitlines() if line.startswith("Allowed files:")]
+        if len(lines) != 1:
             return None
-        parts = prefixes[0].split(", ")
-        if not parts or any(not part or any(ch.isspace() for ch in part) for part in parts):
+        value = lines[0][len("Allowed files:"):]
+        if not value.startswith(" "):
+            return None
+        value = value[1:]
+        parts = value.split(", ")
+        if not parts or any(
+            not part or "," in part or any(ch.isspace() for ch in part)
+            for part in parts
+        ):
             return None
         return set(parts)
     return _collect_run_files(journal)
