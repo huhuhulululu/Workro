@@ -25,7 +25,7 @@ mode = open(os.environ["WORKRO_TEST_MODE"], encoding="utf-8").read().strip()
 if mode == "ok":
     sys.stdout.write(json.dumps({{"ok": True, "id": "msg-1"}}) + "\\n"); sys.exit(0)
 if mode == "error":
-    sys.stderr.write("send refused\\n"); sys.exit(2)
+    sys.stdout.write(json.dumps({{"ok": False, "error": {{"code": "no_active_sender_terminal", "message": "no sender"}}}}) + "\\n"); sys.exit(2)
 if mode == "timeout":
     time.sleep(5)
 if mode == "rubbish":
@@ -251,6 +251,8 @@ class NotifyTests(unittest.TestCase):
 
         deps = cli._GoDeps.__new__(cli._GoDeps)
         deps.env = self._env(session="caller-8")
+        deps.launch_session = {}
+        deps.sweeping = False
         for message_type in ("status", "handoff"):
             self.log_path.unlink(missing_ok=True)
             self.assertEqual(deps.notify(self.run_dir, _fields(reason=f"case_{message_type}"), "origin-8", message_type), "sent")
@@ -325,6 +327,91 @@ class NotifyTests(unittest.TestCase):
             )
         self.assertEqual(legacy_out, "sent")
         self.assertEqual(self._calls(), [])
+
+    def test_t9_failed_and_unknown_record_bounded_error_line(self):
+        from workro import notify
+
+        for name, mode, expected_outcome in (("failed", "error", "failed"), ("unknown", "rubbish", "unknown")):
+            with self.subTest(case=name):
+                run_dir = self.root / f"run-t9-{name}"
+                self._set_mode(mode)
+                self.log_path.unlink(missing_ok=True)
+                outcome = notify.notify(
+                    run_dir, _fields(reason=f"case_{name}"), origin="origin-9", message_type="handoff",
+                    env=self._env(session="caller-9"), stdout=io.StringIO(), stderr=io.StringIO(),
+                )
+                self.assertEqual(outcome, expected_outcome)
+                record = json.loads((run_dir / "notify.json").read_text(encoding="utf-8"))
+                self.assertEqual(record["outcome"], expected_outcome)
+                self.assertIn("error", record)
+                self.assertLessEqual(len(record["error"]), 400)
+                if name == "failed":
+                    self.assertIn("no_active_sender_terminal", record["error"])
+
+    def test_t10_session_caller_unknown_forwards_once_to_session_bot(self):
+        from workro import notify
+
+        run_dir = self.root / "run-t10"
+        run_dir.mkdir()
+        (run_dir / "session_bot.json").write_text(json.dumps({"bot": "my-bot"}), encoding="utf-8")
+        attempts = []
+
+        def fake_once(argv, timeout_s, env):
+            attempts.append(argv)
+            if len(attempts) == 1:
+                return "failed", "session_caller_unknown: origin session is gone"
+            return "sent", None
+
+        with mock.patch.object(notify, "_send_once", side_effect=fake_once):
+            outcome = notify.notify(
+                run_dir, _fields(reason="bot_path"), origin="origin-10", message_type="handoff",
+                env=self._env(session="caller-10"), stdout=io.StringIO(), stderr=io.StringIO(),
+            )
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1][attempts[1].index("--to") + 1], "bot:my-bot")
+        self.assertEqual(outcome, "sent")
+        record = json.loads((run_dir / "notify.json").read_text(encoding="utf-8"))
+        self.assertEqual(record.get("address"), "bot:my-bot")
+
+    def test_t11_announce_run_notes_session_bot_once(self):
+        from workro import cli, notify
+
+        deps = cli._GoDeps.__new__(cli._GoDeps)
+        deps.env = self._env(session="caller-bot")
+        deps.launch_session = {}
+        deps.sweeping = False
+        deps._resuming = False
+        deps._state_root = str(self.root / "state")
+        run_id = "run-bot-note"
+        with mock.patch.object(cli.subprocess, "run") as proc_run:
+            proc_run.return_value = mock.Mock(
+                returncode=0,
+                stdout=json.dumps({"result": {"bots": [{"id": "main-bot", "self": True}]}}).encode("utf-8"),
+                stderr=b"",
+            )
+            deps.announce_run(run_id)
+        note = (self.root / "state" / "entry" / run_id / notify.SESSION_BOT_FILENAME).read_text(encoding="utf-8")
+        self.assertEqual(json.loads(note)["bot"], "main-bot")
+        deps._resuming = True
+        proc_run.reset_mock()
+        deps.announce_run(run_id)
+        proc_run.assert_not_called()
+
+    def test_t12_resumed_sweep_origin_is_caller_failed_without_print(self):
+        from workro import notify
+
+        run_dir = self.root / "run-t12"
+        out, err = io.StringIO(), io.StringIO()
+        env = self._env(session="caller-11")
+        outcome = notify.notify(
+            run_dir, _fields(), origin="caller-11", message_type="handoff",
+            env=env, stdout=out, stderr=err, resumed_by_sweep=True,
+        )
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(out.getvalue(), "")
+        record = json.loads((run_dir / "notify.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["outcome"], "failed")
+        self.assertIn("origin matches the calling session", record["error"])
 
 
 if __name__ == "__main__":

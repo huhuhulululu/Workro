@@ -47,7 +47,7 @@ class SweepNoticeTests(unittest.TestCase):
     def test_overlapping_sweeps_send_once(self):
         during_send = []
 
-        def overlap(*args):
+        def overlap(*args, **kwargs):
             self.send.side_effect = None
             during_send.append((self.sweep(), self.marker.exists()))
             return "sent"

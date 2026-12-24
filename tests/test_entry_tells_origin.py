@@ -226,6 +226,7 @@ class TellsOriginTests(unittest.TestCase):
         self.assertEqual((expected[:4], len(self.sent)), ((0, "ship", "done", "ok"), 1))
         record = json.loads((self.run_dir / "notify.json").read_text(encoding="utf-8"))
         self.assertEqual(record["outcome"], "failed")
+        self.assertIn("error", record)
         first_message = self.sent[0]
         self.send = "ok"
         self.assertEqual(self.resume(caller="worker-2")[:4], expected[:4])

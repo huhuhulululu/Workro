@@ -2171,6 +2171,39 @@ class _GoDeps:
             # print() would send later messages to standard output, or fail again
             # and change the outcome or the exit code of the run.
             sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        if not self._resuming:
+            self._note_session_bot(run_id)
+
+    def _note_session_bot(self, run_id):
+        if not self._state_root or not notify.origin_from_env(self.env):
+            return
+        run_dir = Path(self._state_root) / "entry" / run_id
+        try:
+            run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError:
+            return
+        orca_cmd = _resolve_local_orca_cmd(resolve_config_dir(), self.env)
+        argv = [orca_cmd, "bot", "list", "--json"]
+        try:
+            proc = subprocess.run(argv, capture_output=True, timeout=5, env=dict(self.env), check=False)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return
+        if proc.returncode != 0:
+            return
+        try:
+            parsed = json.loads(proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        bots = (parsed.get("result") or {}).get("bots") if isinstance(parsed, dict) else None
+        if not isinstance(bots, list):
+            return
+        bot_id = next((row.get("id") for row in bots if isinstance(row, dict) and row.get("self") is True and isinstance(row.get("id"), str)), None)
+        if not bot_id:
+            return
+        try:
+            notify._atomic_write(run_dir / notify.SESSION_BOT_FILENAME, json.dumps({"bot": bot_id}, sort_keys=True) + "\n")
+        except OSError:
+            return
 
     def announce_state_dir(self, state_dir):
         def register(timeout):
@@ -2535,13 +2568,13 @@ class _GoDeps:
     def notify(self, run_dir, fields, origin, message_type):
         if self.notified_wait and fields["state"] == "waiting" and fields["reason"] == self.notified_wait:
             return
-        env = dict(self.env)
-        if self.sweeping:
-            for name in ORCA_SESSION_ENV:
-                env.pop(name, None)
+        launch_session = getattr(self, "launch_session", None) or {}
+        env = {**self.env, **launch_session}
         if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd
         # Every message of a run ends a wait of its starter, and a status message wakes nobody.
         return notify.notify(run_dir, fields, origin, "handoff", env=env,
+                             same_session_to_stderr=self.sweeping,
+                             resumed_by_sweep=bool(launch_session),
                              timeout_s=1 if self.sweeping else notify.DEFAULT_TIMEOUT_S)
 
 
