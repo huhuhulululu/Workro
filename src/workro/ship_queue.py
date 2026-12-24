@@ -45,6 +45,23 @@ class Queue:
         if path := self.paths.pop(head, None):
             _remove(path)
 
+    def landed(self, batch):
+        """Remove the files of all members, so that each of them looks for its landing on its next try."""
+        for path in batch.values():
+            _remove(path)
+
+    def taken(self, head):
+        """Tell whether another run removed the file that this run published for the head."""
+        if head not in self.paths or not self.current or self.current["head"] != head:
+            return False
+        try:
+            self.paths[head].lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        return False
+
     def publish(self, member):
         head = member["head"]
         if head not in self.paths or member == self.current:
@@ -100,7 +117,8 @@ class Queue:
                     if len(selected) == batch_proof.MAX_MEMBERS:
                         break
         except OSError:
-            self.withdraw(child["head"])
+            if not self.taken(child["head"]):  # A taken head stays known, so that a busy lock leads to a look.
+                self.withdraw(child["head"])
             return {}
         if len(selected) == 1:
             return {}
