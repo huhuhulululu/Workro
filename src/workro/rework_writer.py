@@ -202,10 +202,8 @@ def _try_claude_first(request, events, node, rejected):
 
 
 def writer_decision(decision, base, node, placement, rewrite, env, config_dir, status_cmd, *,
-                    run_json, capacity_wait, wait_lock, events, step, temporary_excluded_lanes=()):
+                    run_json, capacity_wait, wait_lock, events, step):
     cmd = [*base, "route", node]
-    for lane in temporary_excluded_lanes:
-        cmd.extend(("--exclude-lane", lane))
     if placement is not None:
         cmd.extend(("--placement", placement))
 

@@ -484,7 +484,6 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             lock, deadline = (batch_route_lock if batch_writer else None), accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
             capacity_left = lambda: max(0.0, deadline - clock())
             noted_branches = set()  # A capacity wait repeats the dispatch, also through a new route. Look once per claim.
-            temporary_excluded_lanes = set()
             while True:
                 if lock is not None: lock.acquire()
                 try:
@@ -492,7 +491,6 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                         decision = rework_writer.writer_decision(
                             decision, base, nid, impl_pl, rewrite, env, cfg_dir, st_cmd,
                             run_json=run_json, capacity_wait=capacity_left, wait_lock=lock, events=evs,
-                            temporary_excluded_lanes=temporary_excluded_lanes,
                             step=rework_writer.review_route_step(evs, impl_id, nid) if is_review else
                             f"route {nid}" + (f" (last attempt: {last_reason})" if last_reason else ""),
                         )
@@ -502,7 +500,6 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     placement = decision.get("placement")
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
-                    wait_on_ledger_cap = (decision.get("lane_id") or decision.get("lane")) in temporary_excluded_lanes
                     branch = dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")
                     if undelivered:
                         if placement != "local":
@@ -546,7 +543,6 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                          *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=reroute_on_cap,
-                        wait_on_ledger_cap=wait_on_ledger_cap,
                         review=is_review, resume=resume_cmd if reworking else None, wait_lock=lock,
                         invoke=holds.dispatch(launch, nid, claim, decision, seat_kind),
                     )
@@ -555,13 +551,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 # Dispatch atomically checks caps and submits. A capacity refusal lets us read fresh routing state.
                 reason = disp.get("reason")
                 pre_submit_failure = disp.get("failure_class") == "pre_submit_failure" or reason == "pre_submit_failure"
-                if reason == "ledger_submitted_saturated":
-                    lane = decision.get("lane_id") or decision.get("lane")
-                    if isinstance(lane, str): temporary_excluded_lanes.add(lane)
-                    decision = {}
-                    continue
-                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp)
-                        or (reroute_on_cap and reason == "workro_inflight_cap")): break
+                if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")): break
                 decision = {}
         if disp.get("status") == "completed": return placement
         if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)

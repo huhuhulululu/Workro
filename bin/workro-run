@@ -97,7 +97,7 @@ def _is_route_cmd(cmd: list[str]) -> bool:
     if len(cmd) > 3 and cmd[1] == "--state-dir": return cmd[3] == "route"
     if len(cmd) > 2 and isinstance(cmd[1], str) and cmd[1].startswith("--state-dir="): return cmd[2] == "route"
     return len(cmd) > 1 and os.path.basename(str(cmd[0])) == "workro" and cmd[1] == "route"
-def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, wait_on_ledger_cap=False, review=False, resume=None, wait_lock=None, invoke=None) -> dict:
+def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cmd: list[str], capacity_wait=0, *, allow_reroute=False, reroute_on_cap=False, review=False, resume=None, wait_lock=None, invoke=None) -> dict:
     deadline, started, is_route = time.monotonic() + capacity_wait, False, _is_route_cmd(cmd)
     while True:
         if started and time.monotonic() >= deadline: break
@@ -111,7 +111,6 @@ def run_json(cmd: list[str], env: dict[str, str], cfg_dir: str, step: str, st_cm
         excluded = doc.get("excluded") if isinstance(doc.get("excluded"), list) else ()
         ex = [i.get("reason") if isinstance(i, dict) else None for i in excluded]
         pool_cap = accept.is_pool_cap_backpressure(doc)
-        if allow_reroute and reason == "ledger_submitted_saturated" and not wait_on_ledger_cap: return doc
         neutral = reason == "no_legal_candidate" and p.returncode and rework_writer.capacity_exclusion_can_clear(excluded, cfg_dir)
         waitable = pool_cap or (isinstance(reason, str) and reason in ("ledger_submitted_saturated", "workro_inflight_cap")) or (reason == "no_legal_candidate" and neutral) or (isinstance(reason, str) and reason not in ("no_legal_candidate", "all_lanes_failed") and all(isinstance(r, str) for r in ex) and any(r == "local_capacity" for r in ex) and host_busy.nothing_submitted(doc))
         pause = 0.25 if waitable else (host_busy.pause_seconds(is_route, doc) if p.returncode else 0.0)

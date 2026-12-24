@@ -808,11 +808,9 @@ def route_after_dispatch_failures(
     review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
     required_reviewer_families: Optional[int] = None,
     placement_constraint: Optional[str] = None,
-    temporary_excluded_lanes: Sequence[str] = (),
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
-    temporary_excluded = {lane for lane in temporary_excluded_lanes if isinstance(lane, str) and lane.strip()}
     extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
     by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
     full: Dict[str, str] = {}
@@ -824,7 +822,7 @@ def route_after_dispatch_failures(
             inflight_by_lane=lane_counts,
             inflight_by_plane=plane_counts,
             review_excluded_families=review_excluded_families,
-            excluded_lanes=excluded | refused_again | temporary_excluded,
+            excluded_lanes=excluded | refused_again,
             required_reviewer_families=required,
             **extra,
         )
@@ -881,12 +879,6 @@ def route_after_dispatch_failures(
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
         if full: result = _name_full_lanes(result, full, excluded)
-    if not result.get("placement") and temporary_excluded:
-        temporary_excluded.clear()
-        try:
-            result = ask_free(required_reviewer_families)
-        except slots.SlotError:
-            return blocked("seats_unreadable", task_id=target_id)
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]
         result = dict(result)

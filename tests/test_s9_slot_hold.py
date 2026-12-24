@@ -116,7 +116,7 @@ def _workro_main() -> int:
             patches.enter_context(patch.object(exec_local, "default_runner", side_effect=runner))
             if mode == "rejected":
                 patches.enter_context(patch.object(exec_local, "_check_ledger_dispatch_allowed", return_value="ledger_unreadable"))
-            if mode in ("reroute", "capacity-reroute"):
+            if mode == "reroute":
                 patches.enter_context(patch.object(remote_dispatch, "execute_remote", side_effect=remote_launch))
             rc = cli.main(args, runner=runner)
             if mode == "missing-plane-caps" and args[2] == "route" and rc == 0:
@@ -486,32 +486,6 @@ class SlotHoldTests(TestCase):
         self.assertEqual(self._dispatch_count(), 2)
         self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
                              for ev in self.history.read_events()), 1)
-
-    def test_fresh_ledger_saturation_routes_to_a_free_lane(self):
-        self._prepare_claim()
-        self._seed_unsettled_local_submit()
-        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
-                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
-        self._add_alternate(remote=True)
-        script = self.root / "remote-dispatch"
-        script.write_text("#!/bin/sh" + chr(10) + "exit 0" + chr(10))
-        script.chmod(0o700)
-        local_exec_path = self.fixture.config_dir / "local-exec.json"
-        local_exec = json.loads(local_exec_path.read_text())
-        remote_cfg = json.loads(json.dumps(local_exec.get("remote_dispatch", {})))
-        remote_cfg.update({"script": str(script), "host": "fixture-host",
-                           "worktree": f"id:fixture::{self.fixture.repo_dir}", "where": "cloud", "wait_timeout_s": 30})
-        local_exec["remote_dispatch"] = remote_cfg
-        local_exec_path.write_text(json.dumps(local_exec))
-        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
-                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
-        (self.root / "finish-worker").touch()
-        with self._start_driver("capacity-reroute", timeout=3) as (proc, err):
-            self._result(proc, err, "fixture_remote_finished")
-        routes = [ev.get("lane") for ev in self.history.read_events()
-                  if ev.get("node") == NODE and ev.get("type") == "route"]
-        self.assertEqual(routes, [LOCAL_A, REMOTE])
-        self.assertEqual(self._dispatch_count(), 2)
 
     def test_fresh_ledger_saturation_waits_when_no_lane_is_free(self):
         self._prepare_claim()
