@@ -1,0 +1,191 @@
+"""Wait for the full GitHub CI of a pull request head: rerun once on the first red, name the tests on the second."""
+from __future__ import annotations
+
+import re
+import sys
+import time
+from types import SimpleNamespace
+
+from . import accept_policy, accept_remote, ship
+
+_POLL_S = 30
+_LIMIT_S = 45 * 60
+_CI_COMMAND = "full CI on GitHub"
+# A failed read, a refusal and an answer of an unexpected shape all mean: ask again.
+_NO_ANSWER = (ship.Refused, LookupError, TypeError, AttributeError, ValueError)
+
+_LOG_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
+_FAILURES_LINE = re.compile(r"^=+ FAILURES =+$")
+_NAMED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+tests/[^:\s]+\.py(?=::|\s|$)")
+
+
+def _now_before(deadline):
+    """Check the clock between reads, especially before sending a write."""
+    now = time.monotonic()
+    if now >= deadline:
+        raise TimeoutError
+    return now
+
+
+def settle(hosted, number, result):
+    """Return the result to record: the given one, or verify_failed when a second red names a test."""
+    tip = result.decision["tip_sha"]
+    task = SimpleNamespace(pr=number, head=tip)
+    requested_at = None
+    deadline = time.monotonic() + _LIMIT_S
+    while time.monotonic() < deadline:
+        try:
+            checks = None
+            try:
+                answer = hosted.checks(task)
+                if isinstance(answer, list) and answer and all(isinstance(item, str) for item in answer):
+                    _now_before(deadline)
+                    return result
+            except _NO_ANSWER as exc:
+                if isinstance(exc, ship.Refused) and str(exc) == "required_check_failed":
+                    checks = _check_runs(hosted, number, tip, deadline)
+            _now_before(deadline)
+            job = _red_job(hosted, checks, tip) if checks else None
+            if job and job["run_attempt"] >= 2:
+                decision = _second_red(result, _failure_output(hosted, checks, deadline))
+                _now_before(deadline)
+                return decision
+            if job and requested_at is None:
+                _now_before(deadline)
+                requested_at = _request_rerun(hosted, job["run_id"], deadline)
+                if requested_at is not None:
+                    deadline = requested_at + _LIMIT_S
+                    continue
+            time.sleep(min(_POLL_S, deadline - _now_before(deadline)))
+        except TimeoutError:
+            break
+    print("workro: full CI gave no final answer within the limit", file=sys.stderr)
+    return result
+
+
+def failed_tests_text(hosted, number, tip):
+    """Read the logs of the jobs that are red now, once. Return the feedback text, or "" when no test is named."""
+    output = _failure_output(hosted, _check_runs(hosted, number, tip) or [])
+    if not output:
+        return ""
+    return accept_policy.format_verify_failure_feedback(_verify_fields(1, output), failed_command=_CI_COMMAND)[0]
+
+
+def _check_runs(hosted, number, tip, deadline=float("inf")):
+    """List the check runs of the commit, or None when they cannot be read."""
+    try:
+        _now_before(deadline)
+        node_id = hosted.pull_info(number)["node_id"]
+        _now_before(deadline)
+        checks = []
+        for check in hosted.check_contexts(tip, node_id):
+            _now_before(deadline)
+            if check["__typename"] == "CheckRun":
+                checks.append(check)
+        return checks
+    except _NO_ANSWER:
+        return None
+
+
+def _positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _red_job(hosted, checks, tip):
+    """Read the job of a red required check, or None when there is none for this commit."""
+    try:
+        job_id = next((check["databaseId"] for check in checks if check["isRequired"] is True
+                       and check["status"] == "COMPLETED" and isinstance(check["conclusion"], str)
+                       and check["conclusion"] and check["conclusion"] != "SUCCESS"), None)
+        if not _positive_int(job_id):
+            return None
+        job = hosted.api(f"actions/jobs/{job_id}", reason="checks_unverified")
+        bound = job["head_sha"] == tip and _positive_int(job["run_id"]) and _positive_int(job["run_attempt"])
+        return job if bound else None
+    except _NO_ANSWER:
+        return None
+
+
+def _request_rerun(hosted, run_id, deadline):
+    """Return the time of the request even when the reply was lost, or None if no request was sent."""
+    try:
+        run = hosted.api(f"actions/runs/{run_id}", reason="checks_unverified")
+        if run["status"] != "completed" or type(run["run_attempt"]) is not int or run["run_attempt"] != 1:
+            return None
+    except _NO_ANSWER:
+        return None
+    requested_at = _now_before(deadline)
+    print("workro: full CI is red; requesting one rerun", file=sys.stderr)
+    try:
+        hosted.api(f"actions/runs/{run_id}/rerun", {}, reason="ci_rerun_unconfirmed")
+    except _NO_ANSWER:
+        pass  # The next reads show whether attempt 2 has started.
+    return requested_at
+
+
+def _verify_fields(index, lines):
+    # The feedback keeps the first 240 bytes of each test line. Reserve those
+    # across jobs even when one assertion alone would fill the whole summary.
+    named, tail = [], []
+    for line in lines:
+        if _NAMED_LINE.match(line):
+            cleaned = accept_remote._scrub_verify_failure_line(line)
+            named.append(accept_remote._truncate_utf8(cleaned, 240))
+        elif accept_remote._VERIFY_FAILURE_LINE_RE.match(line.strip()):
+            # Feedback also scans the tail for failures. Quote ordinary ERROR logs.
+            line = "| " + line
+        tail.append(line)
+    summary = "\n".join(dict.fromkeys(named)).encode("utf-8", "replace")
+    output = ("\n".join(tail) + "\n").encode("utf-8", "replace")
+    return {
+        "verify_exit_code": 1,
+        "verify_commands_run": index,
+        "verify_failure_summary": accept_remote._summarize_verify_failure(index, summary),
+        "verify_output_tail": accept_remote._verify_failure_tail(output),
+    }
+
+
+def _second_red(result, output):
+    if not output:
+        return result
+    fields = {key: value for key, value in result.decision.items() if key not in ("accepted", "reason")}
+    fields.update(_verify_fields((fields.get("verify_commands_run") or 0) + 1, output))
+    return accept_remote._remote_decision("verify_failed", failed_command=_CI_COMMAND, **fields)
+
+
+def _failure_output(hosted, checks, deadline=float("inf")):
+    """Join the failure parts of the logs of all failed jobs, except macOS jobs."""
+    lines = []
+    for check in checks:
+        name, job_id = check.get("name"), check.get("databaseId")
+        if (check.get("conclusion") == "FAILURE" and _positive_int(job_id)
+                and isinstance(name, str) and "macos" not in name.lower()):
+            lines.extend(_failure_part(_read_log(hosted, job_id, deadline)))
+    return lines
+
+
+def _read_log(hosted, job_id, deadline):
+    argv = ["gh", "api", f"repos/{hosted.repo}/actions/jobs/{job_id}/logs", "--hostname", hosted.host]
+    flag = ["--allow-escape-sequences"]  # gh 2.97 needs it; an older gh does not know it.
+    for extra in (flag, [], flag):
+        _now_before(deadline)
+        try:
+            log = ship.read_command(argv + extra, "ci_log_unread", env=hosted.env)
+            _now_before(deadline)
+            if isinstance(log, str):
+                return log
+        except ship.Refused:
+            continue
+    print(f"workro: the log of CI job {job_id} could not be read", file=sys.stderr)
+    return ""
+
+
+def _failure_part(log):
+    """Keep the log from its FAILURES line, or else its first named test, to its last named test."""
+    lines = [accept_remote._ANSI_ESCAPE_RE.sub("", _LOG_TIME.sub("", line)).rstrip()
+             for line in log.lstrip("\ufeff").splitlines()]
+    named = [index for index, line in enumerate(lines) if _NAMED_LINE.match(line)]
+    if not named:
+        return []
+    start = next((index for index, line in enumerate(lines[:named[-1]]) if _FAILURES_LINE.match(line)), named[0])
+    return lines[start:named[-1] + 1]
