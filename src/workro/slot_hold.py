@@ -14,7 +14,7 @@ from . import slots
 from .accept_policy import parse_driver_response
 from .host_reservations import unknown_submitted_nodes
 from .ledger import LedgerError
-from .scheduler_graph import is_needs_human_receipt
+from .scheduler_graph import GraphError, is_needs_human_receipt
 from .slots import slot_key as slot_key
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
@@ -465,10 +465,28 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         last_sub = dispatch.latest_node(evs, nid)[0]
         last_reason = refused_reason or undelivered.get(last_sub.get("attempt"))
         prefailed = next((i for i in reversed(range(len(post_claim))) if post_claim[i].get("type") == "receipt"
-                          and post_claim[i].get("state") == "before_submit_point"), None)
+                          and post_claim[i].get("state") == "before_submit_point"
+                          and post_claim[i].get("attempt") == evs[ci].get("attempt")
+                          and post_claim[i].get("fence") in (None, evs[ci].get("fence"))), None) if ci >= 0 else None
+        prefailed_event = post_claim[prefailed] if prefailed is not None else None
+        retryable_backpressure = (prefailed is not None and accept.is_unsubmitted_backpressure(
+            evs, prefailed_event, node=nid, attempt=int(evs[ci].get("attempt") or 1),
+            fence=int(evs[ci].get("fence") or 0),
+        )) if ci >= 0 else False
+        if retryable_backpressure:
+            claim = evs[ci]
+            try:
+                _, node_record, _ = cli._find_node_context(evs, history, nid)
+                cloud_task_id = dispatch.node_task_id(node_record) if node_record else None
+            except (OSError, ValueError, KeyError, TypeError, GraphError):
+                cloud_task_id = None
+            if not cloud_task_id:
+                fail(f"{nid} task identity unreadable", fmt_cmd(st_cmd, cfg_dir))
+            if cursor_cloud.has_inflight_claim(history.state_dir, cloud_task_id, nid):
+                fail(f"{nid} has an in-flight cloud claim", fmt_cmd(st_cmd, cfg_dir))
         if prefailed is not None and not sub_ev and not a.retry_failed:
             # Only a replacement in the middle of its normal pre-submit reroute may continue on plain resume.
-            if not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
+            if not retryable_backpressure and not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
                     and any(e.get("type") == "dispatch_failed" and e.get("status") == "pre_submit_failure"
                             and e.get("fence") == evs[ci].get("fence") for e in post_claim[prefailed + 1:])):
                 fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
@@ -498,6 +516,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 attempt = int(claim.get("attempt") or 1)
             failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
+            if retryable_backpressure:
+                decision = {}
             overrides = [*(["--base-sha", base_sha] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             used_branches = {e["branch"] for e in evs if e.get("node") == nid and e.get("branch")
                              and (e.get("type") == "submit" or e.get("type") == "receipt" and e.get("commit"))}

@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests._helpers_cli_run import git_identity_env, policy_docs
-from workro import accept, cli, exec_local, ledger, orca_probe, remote_dispatch, slot_hold, slots
+from workro import accept, accept_policy, cli, cursor_cloud, exec_local, ledger, orca_probe, remote_dispatch, slot_hold, slots
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = "fixture-impl"
@@ -66,8 +66,12 @@ def _workro_main() -> int:
     args = sys.argv[1:]
     node = args[3] if len(args) > 3 else None
     if args[2] == "route":
+        with (root / "route-count").open("a", encoding="utf-8") as count:
+            count.write(node + "\n")
         _write_observation(root, f"before-route-{node}")
     if args[2] == "dispatch":
+        with (root / "dispatch-count").open("a", encoding="utf-8") as count:
+            count.write(node + "\n")
         _write_observation(root, "before-dispatch")
         history = ledger.Ledger(fixture.state)
         route = next(ev for ev in reversed(history.read_events()) if ev["type"] == "route" and ev["node"] == node)
@@ -105,7 +109,10 @@ def _workro_main() -> int:
 
     try:
         with ExitStack() as patches:
-            patches.enter_context(patch.object(cli.readings, "snapshot", return_value=fixture.fresh_snapshot()))
+            snapshot = fixture.fresh_snapshot()
+            if mode in ("external-saturated", "kill-after-backpressure"):
+                snapshot["local"]["external_procs"] = 12
+            patches.enter_context(patch.object(cli.readings, "snapshot", return_value=snapshot))
             patches.enter_context(patch.object(exec_local, "default_runner", side_effect=runner))
             if mode == "rejected":
                 patches.enter_context(patch.object(exec_local, "_check_ledger_dispatch_allowed", return_value="ledger_unreadable"))
@@ -173,8 +180,27 @@ def _driver_main() -> None:
 
     namespace["fail"] = observed_fail
     namespace["preflight"] = preflight
+    driver_now = [0.0]
+    if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
+        namespace["time"] = SimpleNamespace(
+            monotonic=lambda: driver_now[0],
+            sleep=lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds),
+        )
     with ExitStack() as patches:
         patches.enter_context(patch.object(slots, "take", side_effect=observe_refusal))
+        if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
+            patches.enter_context(patch.object(accept_policy.time, "monotonic", lambda: driver_now[0]))
+            patches.enter_context(patch.object(accept_policy.time, "sleep", lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds)))
+        if mode == "kill-after-backpressure":
+            driver_sh = namespace["sh"]
+
+            def kill_after_receipt(cmd, env, *args, **kwargs):
+                result = driver_sh(cmd, env, *args, **kwargs)
+                if len(cmd) > 3 and cmd[3] == "dispatch" and accept.parse_driver_response(result.stdout).get("status") == "backpressure":
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return result
+
+            namespace["sh"] = kill_after_receipt
         if mode == "take-io":
             take_for_dispatch = slot_hold._DriverSlots._take_for_dispatch
             failures = iter((("exclusive_lock", OSError("fixture lock failure")),
@@ -215,6 +241,22 @@ def _driver_main() -> None:
 
 
 class SlotHoldTests(TestCase):
+    def test_unsubmitted_backpressure_requires_absent_submit_evidence(self):
+        receipt = {"type": "receipt", "node": NODE, "attempt": 1, "fence": 1,
+                   "state": "before_submit_point", "status": "backpressure",
+                   "reason": "external_procs_saturated"}
+        self.assertTrue(accept_policy.is_unsubmitted_backpressure([receipt], receipt, node=NODE, attempt=1, fence=1))
+        for event in (
+            {"type": "submit", "node": NODE, "attempt": 1, "fence": 1},
+            {"type": "unknown_submitted", "node": NODE, "attempt": 1, "fence": 1},
+            {"type": "dispatch_unknown", "node": NODE, "attempt": 1, "fence": 1},
+            {"type": "receipt", "node": NODE, "attempt": 1, "fence": 1, "sample_ref": "dispatch-x"},
+            {"type": "claim", "node": NODE, "attempt": 1, "fence": 1, "state": "write_ahead", "status": "write_ahead"},
+        ):
+            with self.subTest(event=event["type"]):
+                self.assertFalse(accept_policy.is_unsubmitted_backpressure(
+                    [receipt, event], receipt, node=NODE, attempt=1, fence=1))
+
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -291,6 +333,55 @@ class SlotHoldTests(TestCase):
                         proc.kill()
                     proc.wait(timeout=20)
 
+    @contextmanager
+    def _start_resume_driver(self, *, timeout=15):
+        command = [sys.executable, "-B", "-c", "from tests.test_s9_slot_hold import _driver_main; _driver_main()",
+                   str(self.driver), "--repo", self.fixture.REPO, "--data-level", "normal",
+                   "--state-dir", self.fixture.state, "--run-id", "fixture", "--base-sha", self.base,
+                   "--poll-interval", "0.03", "--timeout", str(timeout), "--scope-check-off",
+                   "--task-file", str(self.fixture.spec_file), "--allowed-file", "src/app.py",
+                   "--verify", "true", "--title", "Fixture"]
+        with (self.root / "resume-stdout").open("w+") as out, (self.root / "resume-stderr").open("w+") as err:
+            with subprocess.Popen(command, env=dict(self.env, SLOT_FIXTURE_MODE="normal"),
+                                  stdout=out, stderr=err) as proc:
+                try:
+                    yield proc, err
+                finally:
+                    (self.root / "exit-launch").touch()
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=20)
+
+    def _dispatch_count(self) -> int:
+        path = self.root / "dispatch-count"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def _seed_unsettled_local_submit(self):
+        self.history.append({
+            "type": "submit", "node": "capacity-holder", "graph": "capacity-holder", "feature": "capacity-holder",
+            "node_type": "implement", "placement": "local_orca_worker", "lane": LOCAL_A,
+            "agent": "codex", "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "attempt": 1, "fence": 1, "state": "submitted", "status": "submitted",
+            "sample_ref": "ctx_capacity_holder", "timestamp": time.time(),
+        })
+
+    def _route_count(self) -> int:
+        path = self.root / "route-count"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def _prepare_backpressure_exit(self, mode="external-saturated"):
+        self._prepare_claim()
+        with self._start_driver(mode, timeout=3) as (proc, err):
+            if mode == "kill-after-backpressure":
+                self.assertEqual(proc.wait(timeout=10), -signal.SIGKILL)
+            else:
+                self._result(proc, err, "dispatch fixture-impl failed")
+        self.assertEqual(self._receipts()[-1]["status"], "backpressure")
+        self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:external_procs_saturated")
+        self.assertEqual(self._dispatch_count(), 1)
+        self._set_limits(external_procs={"value": 13, "source": "fixture"})
+        (self.root / "finish-worker").touch()
+
     def _result(self, proc, err, reason: str) -> str:
         code = proc.wait(timeout=20)
         err.seek(0)
@@ -299,17 +390,175 @@ class SlotHoldTests(TestCase):
         self.assertIn(reason, stderr)
         return stderr
 
+    def test_resume_retries_external_process_backpressure(self):
+        self._prepare_backpressure_exit()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+        submits = [ev for ev in self.history.read_events() if ev.get("node") == NODE and ev.get("type") == "submit"]
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["attempt"], 1)
+        self.assertEqual(self._route_count(), 2)
+
+    def test_resume_retries_after_kill_following_backpressure_receipt(self):
+        self._prepare_backpressure_exit("kill-after-backpressure")
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+        self.assertEqual(
+            [ev.get("lane") for ev in self.history.read_events()
+             if ev.get("node") == NODE and ev.get("type") == "route"],
+            [LOCAL_A, LOCAL_A],
+        )
+        self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
+                             for ev in self.history.read_events()), 1)
+
+    def test_resume_ignores_capacity_receipt_from_another_attempt(self):
+        self._prepare_backpressure_exit()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "attempt": claim["attempt"] + 1,
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:external_procs_saturated", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+
+    def test_resume_ignores_capacity_receipt_from_another_fence(self):
+        self._prepare_backpressure_exit()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"] + 1, "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:external_procs_saturated", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+
+    def test_cloud_claim_file_blocks_capacity_resume_before_rerouting(self):
+        self._prepare_backpressure_exit()
+        claim = self._claim(NODE)
+        task_id = claim.get("graph") or claim.get("feature") or NODE
+        self.history.append({"type": "route", "node": NODE, "attempt": claim["attempt"], "fence": claim["fence"],
+                             "lane": REMOTE, "placement": "claude_cloud", "timestamp": time.time()})
+        claim_file = (Path(self.fixture.state) / "cursor_claims" / exec_local._safe_segment(task_id)
+                      / exec_local._safe_segment(NODE) / "in-flight.json")
+        claim_file.parent.mkdir(parents=True, exist_ok=True)
+        claim_file.write_text("{}")
+        self.assertTrue(cursor_cloud.has_inflight_claim(self.fixture.state, task_id, NODE))
+        route_count, dispatch_count = self._route_count(), self._dispatch_count()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "in-flight cloud claim")
+        self.assertEqual((self._route_count(), self._dispatch_count()), (route_count, dispatch_count))
+
+    def test_cloud_claim_file_uses_feature_without_graph(self):
+        feature = "fixture-feature"
+        self._prepare_claim(feature=feature)
+        claim = self._claim(NODE)
+        self.assertNotIn("graph", claim)
+        self.assertNotIn("feature", claim)
+        self.history.append({"type": "receipt", "node": NODE, "attempt": claim["attempt"], "fence": claim["fence"],
+                             "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:external_procs_saturated", "timestamp": time.time()})
+        self.history.append({"type": "route", "node": NODE, "attempt": claim["attempt"], "fence": claim["fence"],
+                             "lane": REMOTE, "placement": "claude_cloud", "timestamp": time.time()})
+        claim_file = Path(self.fixture.state) / "cursor_claims" / feature / NODE / "in-flight.json"
+        claim_file.parent.mkdir(parents=True, exist_ok=True)
+        claim_file.write_text("{}")
+        self.assertTrue(cursor_cloud.has_inflight_claim(self.fixture.state, feature, NODE))
+        route_count, dispatch_count = self._route_count(), self._dispatch_count()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "in-flight cloud claim")
+        self.assertEqual((self._route_count(), self._dispatch_count()), (route_count, dispatch_count))
+
+    def test_resume_retries_ledger_submitted_saturation_on_the_only_lane(self):
+        self._prepare_claim()
+        self._seed_unsettled_local_submit()
+        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}, "source": "fixture"})
+        rc, result = self._dispatch()
+        self.assertEqual((rc, result["status"], result["reason"]), (1, "backpressure", "ledger_submitted_saturated"), result)
+        self.assertEqual(self._receipts()[-1]["reason"], "before_submit_point:ledger_submitted_saturated")
+        self.assertEqual(self._dispatch_count(), 1)
+        self._set_limits(local_workers={"value": [2, 3], "source": "fixture"},
+                         plane_caps={"value": {"local": 3, "cloud": 3, "remote": 3, "vm": 3}, "source": "fixture"})
+        (self.root / "finish-worker").touch()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+        self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
+                             for ev in self.history.read_events()), 1)
+
+    def test_fresh_ledger_saturation_waits_when_no_lane_is_free(self):
+        self._prepare_claim()
+        self._seed_unsettled_local_submit()
+        self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
+                         plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
+        with self._start_driver("ledger-saturated", timeout=0.5) as (proc, err):
+            stderr = self._result(proc, err, "ledger_submitted_saturated")
+        self.assertGreaterEqual(self._dispatch_count(), 2)
+        self.assertEqual(self._dispatch_count(), len(self._receipts()))
+        self.assertIn("ledger_submitted_saturated", stderr)
+
+    def test_attempt_token_conflict_stops_plain_resume_without_dispatch(self):
+        self._prepare_claim()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "graph": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:attempt_token_conflict", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "failed before submit")
+        self.assertEqual(self._dispatch_count(), 0)
+
+    def test_unknown_backpressure_reason_stops_plain_resume_without_dispatch(self):
+        self._prepare_claim()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "graph": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:unknown_reason", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "failed before submit")
+        self.assertEqual(self._dispatch_count(), 0)
+
+    def test_non_backpressure_before_submit_receipt_still_stops(self):
+        self._prepare_claim()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "graph": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "submit_not_started",
+                             "reason": "before_submit_point:invalid_config", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "failed before submit")
+        self.assertEqual(self._dispatch_count(), 0)
+
+    def test_submitted_attempt_with_backpressure_receipt_is_not_dispatched_again(self):
+        self._prepare_claim()
+        code, result = self._dispatch()
+        self.assertEqual((code, result["status"]), (0, "submitted"), result)
+        submit = next(ev for ev in reversed(self.history.read_events()) if ev.get("node") == NODE and ev.get("type") == "submit")
+        self.history.append({key: submit[key] for key in ("type", "node", "graph", "feature", "node_type", "attempt", "fence",
+                                                          "placement", "lane", "agent", "model", "effort", "account", "family", "timestamp")
+                             if key in submit} | {"type": "receipt", "state": "before_submit_point", "status": "backpressure",
+                                                  "reason": "before_submit_point:external_procs_saturated"})
+        (self.root / "finish-worker").touch()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 1)
+
     def _operator(self, *args, **extra_env):
         proc = subprocess.run([self.bin / "workro", "--state-dir", self.fixture.state, *args], env=dict(self.env, **extra_env), capture_output=True, text=True, timeout=15)
         return proc.returncode, json.loads(proc.stdout)
 
-    def _prepare_claim(self, node=NODE, owned_file="src/app.py") -> None:
+    def _prepare_claim(self, node=NODE, owned_file="src/app.py", *, feature=None) -> None:
         handover = self.root / f"{node}-handover.json"
-        handover.write_text(json.dumps({
+        record = {
             "item_ref": node, "repo": self.fixture.REPO, "base_sha": self.base, "kind": "implement",
             "owned_files": [owned_file], "source": {"plan_sha256": self.fixture.PLAN_SHA, "approval": "fixture"},
             "acceptance": ["true"], "data_level": "normal", "risk_tier": "small", "handed_at": "2026-01-01T00:00:00Z",
-        }))
+        }
+        if feature is not None:
+            record.pop("owned_files")
+            record["draft_split"] = [{"id": node, "type": "implement", "feature": feature, "hard_deps": [],
+                                      "owned_files": [owned_file],
+                                      "source": {"plan_sha256": self.fixture.PLAN_SHA, "approval": "fixture"}}]
+        handover.write_text(json.dumps(record))
         for args in (("intake-handover", str(handover)), ("plan", node), ("next",), ("route", node)):
             rc, result = self._operator(*args)
             self.assertEqual(rc, 0, result)

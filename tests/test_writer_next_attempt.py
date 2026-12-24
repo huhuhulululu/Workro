@@ -71,6 +71,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.history = ledger.Ledger(str(self.state_dir))
         self.lanes = [f"lane-{n}" for n in range(1, 9)]
         self.capped = 0
+        self.capacity_refused = set()
         self.now, self.kill, self.calls, self.specs, self.shows = 0.0, None, [], [], 0
         self.revision, self.review_state = (self.base, ""), {}
         self.task = SimpleNamespace(review_deadline=None)
@@ -200,9 +201,14 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         if self._waits(dict(waits=script.get("capped", (0, 0)))):
             self.capped += 1
             return reply(1, **script["cap"])
+        route = self.events("route")[-1]
         if "refused" in script:
             return reply(1, dispatched=False, dispatch_outcome="refused", reason=script["refused"])
-        route = self.events("route")[-1]
+        if script.get("refuse_once") and attempt not in self.capacity_refused:
+            self.capacity_refused.add(attempt)
+            self.rows(dict(type="receipt", state="before_submit_point", status="backpressure",
+                           reason="before_submit_point:external_procs_saturated", placement="local", lane=route["lane"]))
+            return reply(1, dispatched=False, submitted=False, status="backpressure", reason="external_procs_saturated")
         placement, lane = route["placement"], route["lane"]
         if lane == script.get("unlaunchable"):
             reason = "remote_dispatch_exec_failed"
@@ -720,6 +726,21 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 ] * 2)
                 self.assertAlmostEqual(self.review_state["spent"], 80.0, delta=5.0)
                 self.assertEqual(self.review_state["writer_expiry_attempt"], 3)
+
+    def test_rework_resume_retries_capacity_refused_writer_once(self):
+        self.assertIsNotNone(self.drive(DELIVERS), self.stderr)
+        self._reject()
+        self.assertIsNone(self.drive(DELIVERS, dict(DELIVERS, refuse_once=True)))
+        self.assertIn("external_procs_saturated", self.stderr)
+        self.assertEqual(self.attempts(), [1, 2])
+        before = len(self.events("submit"))
+        dispatch_calls_before = sum(call[0] == "dispatch" for call in self.calls)
+        self.assertEqual(self.drive(), "claude_cloud", self.stderr)
+        submits = self.events("submit")[before:]
+        routes = self.events("route")
+        self.assertEqual([(event["attempt"], event["lane"]) for event in submits], [(2, routes[0]["lane"])])
+        self.assertEqual(sum(call[0] == "dispatch" for call in self.calls) - dispatch_calls_before, 1)
+        self.assertEqual([event["attempt"] for event in self.events("claim") if event.get("status") != "write_ahead"], [1, 2])
 
     def test_rework_writer_at_its_expiry(self):
         for writer in (LOCAL, PAIRED, cloud(), dict(LOCAL, waits=ALWAYS)):
