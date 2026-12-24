@@ -27,7 +27,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from workro import exec_local, plan_check, policy, route, scopecheck
+from workro import exec_local, ledger, plan_check, policy, route, scopecheck
 
 DECOMPOSE_NODE_TYPE = "diagnose"
 DECOMPOSE_NODE_ID = "intake-split-decompose"
@@ -251,6 +251,31 @@ def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> None:
     raise SplitRefused("scope_unverified", "\n".join(unverified))
 
 
+_SENSITIVE_VERIFY_REMEDIATION = (
+    "Take the sensitive value out of each Verify line. "
+    "For a path, use a command name on PATH or a path relative to the repository."
+)
+
+
+def _refuse_sensitive_verify_lines(text: str) -> None:
+    """Refuse when a ``Verify:`` line would fail ledger sensitive checks once JSON-encoded."""
+    findings: List[str] = []
+    # Only a line feed ends a line, as in parse_order.
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        if not line.startswith("Verify:"):
+            continue
+        encoded = json.dumps(line)
+        for kind, pattern in ledger._SENSITIVE_PATTERNS:
+            if pattern.search(encoded):
+                findings.append(f"line {lineno} ({kind})")
+    if findings:
+        detail = ", ".join(findings)
+        raise SplitRefused(
+            "sensitive_verify_line",
+            f"plan_check: {detail}. {_SENSITIVE_VERIFY_REMEDIATION}",
+        )
+
+
 def _require_empty_out_dir(out_dir: Path) -> None:
     if os.path.lexists(out_dir):
         if out_dir.is_symlink() or not out_dir.is_dir():
@@ -287,11 +312,15 @@ def split_goal(
     out = Path(out_dir)
     _require_empty_out_dir(out)
     try:
-        goal_text = Path(goal_path).read_text(encoding="utf-8")
+        goal_text = Path(goal_path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise SplitRefused("invalid_arguments", f"goal file unreadable: {goal_path}: {exc}") from exc
     if not goal_text.strip():
         raise SplitRefused("invalid_arguments", f"goal file is empty: {goal_path}")
+
+    # Match parse_order's LF boundaries before normalizing newlines for the cached brief.
+    _refuse_sensitive_verify_lines(goal_text)
+    goal_text = goal_text.replace("\r\n", "\n").replace("\r", "\n")
 
     node = decompose_node(repo_id if repo_id is not None else repo_path, risk=risk)
     data_level, merged_policy = _derive_split_data_level(node["repo"], used_path=(repo_id is None))
@@ -422,6 +451,11 @@ def publish_order(
     Return None, with nothing written, when a check fails. A policy that cannot be derived
     raises SplitRefused, as it does before a model is asked. So does a scope check without
     an answer: a resume can check the same order again."""
+    tasks = plan.get("tasks") or []
+    if tasks and isinstance(tasks[0], dict):
+        prompt = tasks[0].get("task_prompt")
+        if isinstance(prompt, str):
+            _refuse_sensitive_verify_lines(prompt)
     repo_path, out = os.path.realpath(os.fspath(repo)), Path(out_dir)
     data_level, _ = _derive_split_data_level(repo_id)
     try:

@@ -19,7 +19,8 @@ from tests.cli_harness import write_synthetic_repo_policy
 from tests.replay_helpers import load_replay_fixture
 from tests.test_orca_remote import _valid_orca_dict
 from tests.test_plan_check_emit import REAL_PAIRS, REPO_ROOT
-from workro import cli, dispatch, host_reservations, intake_split, plan_check, policy, route
+from tests.synthetic_shapes import linux_home_path, mail_address, tilde_home_path
+from workro import cli, dispatch, entry, host_reservations, intake_split, ledger, plan_check, policy, route
 
 _GIT_READ_ONLY = frozenset({"rev-parse", "ls-tree", "ls-files", "cat-file"})
 
@@ -86,6 +87,15 @@ def _task(task_id: str, allowed: list, prompt: str = None, depends_on: list = No
         "verify": [f"PYTHONPATH=src python3 -B -m unittest tests.test_{task_id}"],
         "risk": "small",
         "depends_on": depends_on or [],
+    }
+
+
+def _sensitive_values() -> dict:
+    return {
+        "abs_path": linux_home_path("synth-op", "proj"),
+        "tilde_path": tilde_home_path(".config", "workro", "cfg"),
+        "email": mail_address("synth-op", "example.invalid"),
+        "secret_sk": "sk" + "-" + "a" * 20,
     }
 
 
@@ -679,6 +689,129 @@ class IntakeSplitTests(unittest.TestCase):
         payload_ip = json.loads(out_ip.strip().splitlines()[-1])
         self.assertEqual(payload_ip["kind"], "invalid_plan_reply")
         self.assertEqual(sorted(payload_ip.keys()), ["finding", "kind", "ok"])
+
+    def _assert_values_absent(self, *texts: str) -> None:
+        for kind, value in _sensitive_values().items():
+            for text in texts:
+                # A plain assertNotIn would print the value on failure.
+                self.assertFalse(value in text, f"{kind} value leaked")
+
+    def test_split_refuses_each_sensitive_verify_line_and_matches_ledger(self) -> None:
+        values = _sensitive_values()
+        self.goal.write_text("\n".join((
+            "This is one task. Do not split it.",
+            "Tier: normal. Repo: example/repo.",
+            "Allowed files: src/pkg/alpha.py",
+            *(f"Verify: cat {value}" for value in values.values()),
+        )), encoding="utf-8")
+        code, out, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+        self.assertEqual(code, 1, err)
+        self.assertFalse(self.out.exists())
+        self.assertEqual((self.calls, self.routed), ([], []))
+        payload = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(payload["kind"], "sensitive_verify_line")
+        self.assertTrue(payload["finding"].startswith("plan_check:"))
+        self.assertIn("line 4 (abs_path), line 5 (tilde_path), line 6 (email), line 7 (secret_sk).", payload["finding"])
+        self.assertIn("Take the sensitive value out", payload["finding"])
+        self.assertIn("command name on PATH or a path relative to the repository", payload["finding"])
+        self._assert_values_absent(out, err)
+        for kind, value in values.items():
+            with self.subTest(kind=kind):
+                graph = json.dumps({"verify": [f"cat {value}"]})
+                with self.assertRaisesRegex(ledger.LedgerError, rf"sensitive value \({kind}\) rejected in field 'graph'"):
+                    ledger.validate_event({"type": "handover", "node": "order", "graph": graph})
+
+    def test_other_lines_do_not_trigger_sensitive_verify_refusal(self) -> None:
+        values = _sensitive_values().values()
+        self.goal.write_text("\n".join((
+            *(f"Prose mentions {value} here." for value in values),
+            *(f"{indent}Verify: cat {value}" for indent in (" ", "\t") for value in values),
+            "Allowed files: " + ", ".join(("src/pkg/alpha.py", *values)),
+            "Verify: PYTHONPATH=src python3 -B -m unittest tests.test_alpha",
+            "Verify: cat \u4e2d" + tilde_home_path("safe", "path"),
+            "Prose\rVerify: cat " + tilde_home_path("cfg") + "\r\nMore prose.",
+        )), encoding="utf-8")
+        code, _, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual((len(self.calls), len(self.routed)), (1, 1))
+        brief = self.calls[0][0]
+        self.assertTrue(brief.endswith("Prose\nVerify: cat " + tilde_home_path("cfg") + "\nMore prose.\n"))
+
+    def test_split_refuses_tilde_path_after_carriage_return_in_verify(self) -> None:
+        path = _sensitive_values()["tilde_path"]
+        self.goal.write_text(
+            "Tier: normal. Repo: example/repo.\n"
+            "Allowed files: src/pkg/alpha.py\n"
+            f"Verify: \r cat {path}\n",
+            encoding="utf-8",
+        )
+        code, out, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+        self.assertEqual(code, 1, err)
+        payload = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(payload["kind"], "sensitive_verify_line")
+        self.assertIn("plan_check: line 3 (tilde_path).", payload["finding"])
+        self._assert_values_absent(out, err)
+        self.assertEqual((self.calls, self.routed), ([], []))
+        self.assertFalse(self.out.exists())
+
+    def test_only_a_line_feed_ends_a_sensitive_verify_line(self) -> None:
+        path = _sensitive_values()["abs_path"]
+        for mark in ("\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"):
+            with self.subTest(mark=repr(mark)):
+                text = "\n".join((
+                    f"Prose{mark}Verify: ls {path}",
+                    "Tier: normal. Repo: example/repo.",
+                    "Allowed files: src/pkg/alpha.py",
+                    f"Verify: ls a{mark}{path}",
+                ))
+                self.goal.write_text(text, encoding="utf-8")
+                code, out, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+                self.assertEqual(code, 1, err)
+                self.assertIn("plan_check: line 4 (abs_path).", json.loads(out.strip().splitlines()[-1])["finding"])
+                order = intake_split.parse_order(text.encode("utf-8"), repo_id="example/repo", risk="normal")
+                self.assertEqual(order["tasks"][0]["verify"], [f"ls a{mark}{path}"])
+                with self.assertRaises(intake_split.SplitRefused) as caught:
+                    intake_split.publish_order(order, self.repo, self.base, self.out, repo_id="example/repo")
+                self.assertEqual(caught.exception.kind, "sensitive_verify_line")
+                self.assertIn("plan_check: line 4 (abs_path).", caught.exception.message)
+                self._assert_values_absent(out, err, caught.exception.message)
+                self.assertFalse(self.out.exists())
+        self.assertEqual((self.calls, self.routed), ([], []))
+
+    def test_go_split_refuses_before_route_and_records_new_run_command(self) -> None:
+        verify = [f"Verify: cat {value}" for value in _sensitive_values().values()]
+        cases = {
+            "passed_through": ("This is one task. Do not split it.", "Tier: normal. Repo: example/repo.",
+                               "Allowed files: src/pkg/alpha.py", *verify),
+            "model": ("Change alpha only.", *verify),
+        }
+        for via, lines in cases.items():
+            with self.subTest(via=via):
+                run_dir = self.root / f"run-{via}"
+                plan_dir, goal_path = run_dir / "plan", run_dir / "goal.md"
+                plan_dir.mkdir(parents=True)
+                goal_path.write_text("\n".join(lines), encoding="utf-8")
+                args = mock.Mock(resume=run_dir.name, repo="example/repo")
+                deps = cli._GoDeps(args, self.root / "state-go", None, None, None, None)
+                deps._checkout = str(self.repo)
+                deps._split_route_fn = self._route()
+                deps._split_reply_source = self._source({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+                new_run = deps.go_command("example/repo", "normal")
+                self.assertNotEqual(new_run, deps.resume_command())
+                for attempt in (1, 2):
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.object(deps, "_prepare_launch", return_value=(None, {})), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                            self.assertRaises(entry.PhaseRefused) as caught:
+                        deps.split(goal_path, "example/repo", str(self.repo), self.base, plan_dir, "normal")
+                    if attempt == 1:
+                        self.assertEqual(deps.split_via, via)
+                        self.assertIn("sensitive_verify_line", err.getvalue())
+                    self.assertEqual(caught.exception.reason, "sensitive_verify_line")
+                    self.assertEqual(caught.exception.next_command, new_run)
+                    self._assert_values_absent(out.getvalue(), err.getvalue(), str(caught.exception))
+                    self.assertEqual(list(plan_dir.iterdir()), [])
+        self.assertEqual((self.calls, self.routed), ([], []))
 
 
 class ParseOrderTests(unittest.TestCase):
