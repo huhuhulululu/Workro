@@ -904,6 +904,7 @@ def _latest_writer_exclusion(
     excluded, live_sibling = set(writer_excluded), False
     reusable_blind = frozenset()
     sibling_last_resort, sibling_accounts = False, set()
+    security_family_defer = None
     if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
         for nid, other_writers in upstreams.items():
             shared = high_writers & other_writers
@@ -913,8 +914,12 @@ def _latest_writer_exclusion(
             if role == "security":
                 if lineage is not None:
                     ev = lineage.get(nid)
-                    if ev and _for_current_writer_attempt(ev, shared, lineage) and ev.get("last_resort") is True:
-                        sibling_last_resort = True
+                    if ev and _for_current_writer_attempt(ev, shared, lineage):
+                        if ev.get("last_resort") is True:
+                            sibling_last_resort = True
+                        defer = _normalize_family(ev.get("family"))
+                        if defer is not None:
+                            security_family_defer = defer
                 else:
                     actual = nodes_by_id[nid].get("actual")
                     if isinstance(actual, dict) and actual.get("last_resort") is True:
@@ -992,6 +997,8 @@ def _latest_writer_exclusion(
     )
     if reusable_blind:
         result["reusable_blind"] = reusable_blind
+    if security_family_defer is not None:
+        result["security_family_defer"] = security_family_defer
     return result
 
 def _earlier_writer_families(events, writer_ids, nodes_by_id):
@@ -1072,6 +1079,12 @@ def resolve_review_exclusion(
 
 def review_exclusion_order(detail):
     """Try all existing routes before sharing a blind family with security."""
+    defer = detail.get("security_family_defer")
+    if defer is not None:
+        for excluded in _writer_exclusion_order(detail):
+            yield excluded | {defer}
+        yield from _writer_exclusion_order(detail)
+        return
     yield from _writer_exclusion_order(detail)
     if "security_fallback" in detail:
         yield detail["security_fallback"]
