@@ -21,7 +21,8 @@ def state(name, waiting=False, **fields):
     return Result(0, json.dumps({"ok": True, "result": {"dispatchId": DID, "state": name, "waitingOnHuman": waiting, **fields}}), "")
 
 
-RUNNING, SUCCEEDED = state("running"), state("succeeded")
+RUNNING, SUCCEEDED = state("running", liveness="live"), state("succeeded", stage="settled", liveness="exited", waiting="unknown")
+AT_WORK = state("ready", stage="input_accepted", liveness="live", waiting="unknown")
 MISSING = Result(1, "", "synthetic failure")
 
 
@@ -74,7 +75,7 @@ class CollectStillRunningTests(unittest.TestCase):
     def test_running_at_limit_writes_backpressure_then_resume_collects(self):
         pushed = self.push()
         timeout = 2.5 * POLL_S
-        result, rows, ledger, execution = self.collect(state("running"), timeout_s=timeout)
+        result, rows, ledger, execution = self.collect(AT_WORK, timeout_s=timeout)
         self.assertEqual((result.outcome, result.reason, result.commit), ("needs_human", "collect_timeout", None))
         self.assertEqual([(row["type"], row["state"], row["status"], row["reason"]) for row in rows],
                          [("receipt", "retryable_failed", "backpressure", "collect_timeout")])
@@ -139,7 +140,7 @@ class CollectStillRunningTests(unittest.TestCase):
 
     def test_an_answer_that_arrives_at_or_after_the_limit_counts_with_what_it_says(self):
         cases = ((RUNNING, True), (MISSING, False), (Result(0, "not json", ""), False), (SUCCEEDED, False),
-                 (state("dead", liveness="live"), False), (state("running", True), False), (state("running", "unknown"), False))
+                 (state("dead"), False), (state("running"), False), (state("running", "unknown"), False))
         for late, still_open in cases:
             for seen_at in (10.0, 11.0):
                 with self.subTest(late=late.stdout, seen_at=seen_at):
@@ -182,7 +183,7 @@ class CollectStillRunningDriverTests(unittest.TestCase):
         case = writer_next_attempt.WriterNextAttemptTests()
         case.setUp()
         self.addCleanup(case.tearDown)
-        self.assertIsNone(case.drive(writer_next_attempt.PAIRED))
+        self.assertIsNone(case.drive(dict(writer_next_attempt.PAIRED, worker_liveness="live")))
         case.assert_stopped(1, "collect_timeout")
         timeout_rows = [ev for ev in case.events("receipt") if ev.get("reason") == "collect_timeout"]
         self.assertEqual((len(timeout_rows), timeout_rows[0]["status"]), (1, "backpressure"))

@@ -3023,7 +3023,9 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             commit_err, verdict_raw, report["report_path"] = (fin_err, None, None) if fin_err else (None, verdict_raw, stored)
         common = {"usage": usage, "rules_digest": eff_rules_digest, "local_load_delta": load_delta}
         if timed_out:
-            if not is_review and poll_err is None and poll is not None and poll.status == "running" and poll.raw_state not in dead_states:
+            if (not is_review and poll_err is None and poll is not None and poll.raw_state not in dead_states
+                    and (poll.status == "running" or (poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"))
+                    and not poll.liveness_allows_death):
                 # The last poll saw the writer at work: keep the attempt open, so that a resume collects the same dispatch.
                 ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed", status="backpressure", reason="collect_timeout", exit_code=20, **common))
             else:
