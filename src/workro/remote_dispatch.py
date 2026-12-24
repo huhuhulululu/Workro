@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
-from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
+from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, readings, remote_adapter, rule_bundle, vm_adapter
 from .host_reservations import unknown_submitted_nodes
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
@@ -278,6 +278,8 @@ _DISPATCH_EXIT_REASONS: Mapping[int, str] = {
 # create/parse/ready, 12/255=SSH lost, signals, or unknown rc) must classify as unknown_submitted /
 # dispatch_unknown even when ls-remote has no branch yet.
 _PROVEN_PRE_LAUNCH_EXIT_CODES = frozenset({3, 9, 10, 64, 65, 66, 69})
+_QUOTA_LOW_EXIT_CODE = 3
+_QUOTA_RESET_RE = re.compile(r"（([^（）]+) 重置）")
 _SUBMISSION_ID_RE = re.compile(
     r'(?i)(?:["\']|\b)(?:terminal(?:[_-]?id)?|(?:run|session|dispatch|agent)[_-]?id)["\']?\s*[:=]\s*'
     r'(?!(?:null|none)\b|""(?![^"])|\'\'(?![^\'])|[,}\]]|$)\S'
@@ -3087,6 +3089,27 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     return result
 
 
+def read_quota_holds(config_dir, after: float) -> Dict[str, float]:
+    """Return the lanes whose quota hold ends strictly later than after; a bad file holds none."""
+    try:
+        doc = policy.read_config_object(policy.resolve_config_dir(config_dir) / "quota-holds.json")
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    return {lane: until for lane, until in doc.items() if type(until) in (int, float) and until > after}
+
+
+def _hold_quota_lane(lane: str, stderr: str, config_dir, ts: float) -> None:
+    """Hold a refused lane until the latest reset time that the refusal names."""
+    resets = [dt for raw in _QUOTA_RESET_RE.findall(stderr) if (dt := readings._parse_iso(raw)) is not None]
+    until = int(max(resets).timestamp()) if resets else 0
+    if until <= ts:
+        return
+    try:
+        accept.write_json(policy.resolve_config_dir(config_dir) / "quota-holds.json", {**read_quota_holds(config_dir, ts), lane: until})
+    except OSError:
+        pass
+
+
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh) and record in ledger."""
     if _uses_orca_remote(dispatch.agent, placement):
@@ -3215,6 +3238,8 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
                 _, ref_error = _ls_remote_commit(dispatch.target_repo_key, expected_branch, config_dir=config_dir, git_runner=ls_runner)
                 if ref_error == "remote_commit_not_found":
                     ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{unk}", exit_code=rc))
+                    if rc == _QUOTA_LOW_EXIT_CODE:
+                        _hold_quota_lane(dispatch.lane, stderr, config_dir, ts)
                     return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, spec_file=spec_file, submit_point=SUBMIT_POINT, reason=unk, exit_code=rc)
                 unk = f"{unk}:{ref_error or 'remote_ref_exists'}"
         if unk or not term or not br:
