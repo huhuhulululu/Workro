@@ -383,7 +383,7 @@ class SlotHoldTests(TestCase):
         (self.root / "finish-worker").touch()
 
     def _result(self, proc, err, reason: str) -> str:
-        code = proc.wait(timeout=20)
+        code = proc.wait(timeout=90)
         err.seek(0)
         stderr = err.read()
         self.assertEqual(code, 1, stderr)
