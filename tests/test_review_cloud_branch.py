@@ -101,7 +101,7 @@ def _build_remote_and_registered(
     tip_sha = _run_git(seed, home_dir, "rev-parse", "HEAD")
     _run_git(seed, home_dir, "push", "-q", str(bare), f"HEAD:refs/heads/{branch}")
 
-    expected_diff = _run_git(seed, home_dir, "-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base_sha}..{tip_sha}") + "\n"
+    expected_diff = _run_git(seed, home_dir, *accept.diff_digest_args(base_sha, tip_sha)) + "\n"
     expected_diff_sha = accept.compute_diff_sha256(seed, base_sha, tip_sha)[0]
 
     # Build a separate registered repo at base_sha (does NOT have tip_sha or writer branch).
@@ -365,8 +365,8 @@ class ReviewCloudBranchTests(unittest.TestCase):
                 self.assertIn("core.symlinks=false", scratch_git_calls[5][0])
                 self.assertIn("--detach", scratch_git_calls[5][0])
                 self.assertEqual(scratch_git_calls[5][0][-1], git_info["tip_sha"])
-                self.assertIn("diff", scratch_git_calls[6][0])
-                self.assertIn(f"{git_info['base_sha']}..{git_info['tip_sha']}", scratch_git_calls[6][0])
+                self.assertIn("diff-tree", scratch_git_calls[6][0])
+                self.assertEqual(scratch_git_calls[6][0][-2:], [git_info["base_sha"], git_info["tip_sha"]])
                 expected_hooks_pair = ["-c", f"core.hooksPath={os.devnull}"]
                 for cmd, cwd, env, timeout in scratch_git_calls:
                     self.assertIsNotNone(timeout)
@@ -1289,7 +1289,7 @@ class ReviewCloudBranchTests(unittest.TestCase):
 
         def runner(argv, *, cwd=None, env=None, timeout=None):
             cmd = list(argv)
-            if cmd and cmd[0] == "git" and "diff" in cmd:
+            if cmd and cmd[0] == "git" and "diff-tree" in cmd:
                 diff_calls.append((cmd, cwd, dict(env) if env is not None else None, timeout))
             if cmd and (cmd[0] == str(h.script) or cmd[0] == "git"):
                 return default_runner(cmd, cwd=cwd, env=env, timeout=timeout)

@@ -456,6 +456,9 @@ class FakeRunner:
             ]
             return ACommandResult(0, _make_ls_tree_z(rows), "")
 
+        if sub == "diff-tree":
+            return ACommandResult(0, self.diff_text, "")
+
         if sub == "diff":
             if "--raw" in args:
                 return ACommandResult(0, _make_diff_raw_z(self.diff_raw_rows), "")

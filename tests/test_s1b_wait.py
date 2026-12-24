@@ -1380,7 +1380,8 @@ class EntryWaitTests(unittest.TestCase):
         write = entry._write_json
         def publish(path, journal):
             write(path, journal)
-            if path.name == "journal.json" and path.parent.name == "first" and journal["phase"] == "handoff":
+            if (path.name == "journal.json" and path.parent.name == "first" and journal["phase"] == "handoff"
+                    and "started_at" in journal):
                 with mock.patch.object(entry.secrets, "token_hex", return_value="second"):
                     res, msg = self._start(other)
                 self.assertEqual(res["reason"], "awaiting_files")
