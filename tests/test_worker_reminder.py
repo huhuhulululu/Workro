@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ from workro.worker_reminder import remind_unreported
 
 ESC = {"id": "msg_1", "type": "escalation", "payload": json.dumps({"dispatchId": DID, "stopReason": "finished"})}
 DONE = {"type": "worker_done", "payload": json.dumps({"taskId": NODE, "dispatchId": DID, "outcome": "succeeded"})}
-SEND = ["orca", "orchestration", "send", "--to", f"dispatch:{DID}", "--type", "handoff", "--subject",
+SEND = ["orca", "orchestration", "send", "--environment", "local", "--to", f"dispatch:{DID}", "--type", "handoff", "--subject",
         "Send worker_done for the finished work", "--body", "Your turn ended without worker_done. If your work is "
         "finished, send worker_done for this dispatch now, as your instructions say. If it is not finished, "
         "finish it first and then send worker_done."]
@@ -35,6 +36,9 @@ class WorkerReminderTests(unittest.TestCase):
             ledger.append(row)
         cfg = orca_remote.OrcaRemoteConfig("orca", "paired", None, {}, frozenset(), orca_remote.WorkerIdentity("", ""),
                                            enabled=True, poll_interval_s=5)
+        environment = "local" if path.startswith("local") else cfg.environment
+        run_id = "run_local" if environment == "local" else "run_paired"
+        driver_env = os.environ.copy()
         clock = FakeClock(0)
         reads, mails, ready = [], [], True
 
@@ -44,13 +48,17 @@ class WorkerReminderTests(unittest.TestCase):
             self.assertLessEqual(timeout, limit - clock.now)
             verb, rc = cmd[2], 0
             if verb == "worker-show":
+                self.assertEqual(cmd[cmd.index("--environment") + 1], environment)
                 ready = clock.now < finish
-                result = dict(dispatchId=DID, state="ready" if ready else "succeeded", runId="run_1")
+                result = dict(dispatchId=DID, state="ready" if ready else "succeeded", runId=run_id)
                 result.update(show or {})
             elif verb == "inbox":
                 if ready:
                     reads.append(clock.now)
-                    self.assertEqual(cmd[3:], ["--environment", "local", "--run", "run_1", "--limit", "50", "--full", "--json"])
+                    target = cmd[cmd.index("--environment") + 1] if "--environment" in cmd else env.get("ORCA_ENVIRONMENT", "local")
+                    if target == "local" and cmd[cmd.index("--run") + 1] == "run_paired":
+                        return exec_local.CommandResult(1, json.dumps({"ok": False, "error": {"code": "run_not_found"}}), "")
+                    self.assertEqual(cmd[3:], ["--environment", environment, "--run", run_id, "--limit", "50", "--full", "--json"])
                     clock.sleep(inbox_cost)
                     rc = inbox_rc
                 result = {"messages": messages if ready else [DONE]}
@@ -84,10 +92,10 @@ class WorkerReminderTests(unittest.TestCase):
                 leg = accept_policy.ReviewLegCollection(ledger, NODE, 1, cfg_dir=root.name, placement="local", did=DID,
                     is_review=path.endswith("reviewer"), pending_submit=row, timeout_s=limit, run_deadline=None, clock=clock)
                 report = Path(root.name, "report")
-                self.assertFalse(leg.collect_local("orca", DID, report, 5, {}, collect=collect, sh=runner))
+                self.assertFalse(leg.collect_local("orca", DID, report, 5, driver_env, collect=collect, sh=runner))
                 self.assertIn(DID, report.read_text())
             elif path == "paired review leg":
-                result = accept_policy.wait_remote_orca_review_leg(root.name, row, DID, 5, limit, {}, run_ok=self.fail,
+                result = accept_policy.wait_remote_orca_review_leg(root.name, row, DID, 5, limit, driver_env, run_ok=self.fail,
                     sh=runner, fail=lambda reason, *_: self.fail(reason), review_time_left=lambda: None, clock=clock, sleep=clock.sleep,
                     leg_deadline_s=limit, history=ledger, node_id=NODE, attempt=1)
                 self.assertEqual(result, (None, False))
@@ -102,6 +110,7 @@ class WorkerReminderTests(unittest.TestCase):
                 self.assertEqual(result.reason, expected)
         return reads, mails, ledger
 
+    @patch.dict(os.environ, ORCA_ENVIRONMENT="other")
     def test_finished_turn_and_then_normal_collection(self):
         for path in PATHS:
             with self.subTest(path=path):
@@ -167,7 +176,7 @@ class WorkerReminderTests(unittest.TestCase):
                 return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"messages": [ESC]}}), "")
 
             def check(history, binding, *, deadline=10):
-                return remind_unreported("orca", DID, {"runId": "run_1"}, history, binding, call=call,
+                return remind_unreported("orca", DID, {"runId": "run_1"}, history, binding, inbox_environment="local", call=call,
                                          clock=clock, deadline=deadline, next_check=0)
 
             check(None, row)
@@ -204,7 +213,7 @@ class WorkerReminderTests(unittest.TestCase):
                     append(event)
                     clock.sleep(3)
                 with patch.object(ledger, "append", record):
-                    remind_unreported("orca", DID, {"runId": "run_1"}, ledger, row, call=call,
+                    remind_unreported("orca", DID, {"runId": "run_1"}, ledger, row, inbox_environment="local", call=call,
                                       clock=clock, deadline=3, next_check=0)
                 self.assertEqual(calls, ["inbox"])
                 self.assertEqual(len(ledger.read_events()), 2 if step == "append" else 1)

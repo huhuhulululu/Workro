@@ -11,7 +11,7 @@ _BODY = ("Your turn ended without worker_done. If your work is finished, send wo
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
-def remind_unreported(command, did, show, history, submit, *, call, clock, deadline, next_check):
+def remind_unreported(command, did, show, history, submit, *, inbox_environment, call, clock, deadline, next_check):
     """Return the earliest next inbox check. Recording the send first also covers interrupted sends."""
     now = clock()
     run = show.get("runId")
@@ -25,7 +25,7 @@ def remind_unreported(command, did, show, history, submit, *, call, clock, deadl
     next_check = now + 60
     prefix = [command, "orchestration"]
     try:
-        inbox = call([*prefix, "inbox", "--environment", "local", "--run", run, "--limit", "50", "--full", "--json"],
+        inbox = call([*prefix, "inbox", "--environment", inbox_environment, "--run", run, "--limit", "50", "--full", "--json"],
                      min(10, deadline - now))
         doc = json.loads(inbox.stdout)
         if inbox.returncode != 0 or doc.get("ok") is not True:
@@ -65,7 +65,7 @@ def remind_unreported(command, did, show, history, submit, *, call, clock, deadl
             history.append({**marker, "reason": escalation, "timestamp": time.time()})
         remaining = deadline - clock()
         if remaining > 0:
-            call([*prefix, "send", "--to", f"dispatch:{did}", "--type", "handoff", "--subject", _SUBJECT,
+            call([*prefix, "send", "--environment", "local", "--to", f"dispatch:{did}", "--type", "handoff", "--subject", _SUBJECT,
                   "--body", _BODY], min(10, remaining))
         return float("inf")
     except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError):

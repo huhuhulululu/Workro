@@ -769,7 +769,7 @@ def wait_remote_orca_review_leg(
             return None, False
         next_inbox = remind_unreported(
             eff_cfg.command, eff_did, parse_driver_response(proc.stdout)["result"], history, sub_ev,
-            call=lambda argv, limit: sh(argv, env, timeout=limit), clock=clock,
+            inbox_environment=eff_cfg.environment, call=lambda argv, limit: sh(argv, env, timeout=limit), clock=clock,
             deadline=min(run_deadline, leg_deadline), next_check=next_inbox,
         )
         review_left = review_time_left()
@@ -874,7 +874,8 @@ def collect_local_review_aware(
         if reminder is not None:
             history, submit, sh = reminder
             next_inbox = remind_unreported(
-                orca_cmd, did, res, history, submit, call=lambda argv, limit: sh(argv, env, timeout=limit),
+                orca_cmd, did, res, history, submit, inbox_environment="local",
+                call=lambda argv, limit: sh(argv, env, timeout=limit),
                 clock=clock, deadline=deadline if leg_deadline is None else min(deadline, leg_deadline), next_check=next_inbox,
             )
         # The review callback may itself take time, so sample the overall budget after it.

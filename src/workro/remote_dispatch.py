@@ -2979,7 +2979,7 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
             break
         next_inbox = remind_unreported(
             eff_cfg.command, did, accept.parse_driver_response(stdout)["result"], ledger, sub_ev,
-            call=reminder_call, clock=mono, deadline=deadline, next_check=next_inbox,
+            inbox_environment=eff_cfg.environment, call=reminder_call, clock=mono, deadline=deadline, next_check=next_inbox,
         )
         remaining = deadline - mono()
         if remaining <= 0:
