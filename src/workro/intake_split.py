@@ -260,7 +260,8 @@ _SENSITIVE_VERIFY_REMEDIATION = (
 def _refuse_sensitive_verify_lines(text: str) -> None:
     """Refuse when a ``Verify:`` line would fail ledger sensitive checks once JSON-encoded."""
     findings: List[str] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    # Only a line feed ends a line, as in parse_order.
+    for lineno, line in enumerate(text.split("\n"), start=1):
         if not line.startswith("Verify:"):
             continue
         encoded = json.dumps(line)
