@@ -393,6 +393,52 @@ class EntryWaitTests(unittest.TestCase):
         )
         self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
 
+    def test_leftover_cloud_claim_after_submit_not_started_does_not_hold(self):
+        deps = self._wait_deps()
+        engine, basis = self._claimed_run(deps, cloud=True)
+        ledger = Ledger(str(engine))
+        ledger.append(dict(basis, type="route"))
+        ledger.append(dict(basis, type="receipt", state="before_submit_point", status="submit_not_started"))
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_leftover_cloud_claim_after_submit_leaves_the_present_rules(self):
+        deps = self._wait_deps()
+        engine, basis = self._claimed_run(deps, cloud=True)
+        ledger = Ledger(str(engine))
+        basis["sample_ref"] = "ctx_fixture"
+        ledger.append(dict(basis, type="claim", state="write_ahead", status="write_ahead"))
+        ledger.append(dict(basis, type="submit", status="submitted"))
+        result, err = self._start(deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertNotIn("launch result unknown", err)
+        ledger.append_terminal_receipt(
+            dict(basis, type="receipt", state="completed", status="completed", exit_code=0, commit="a" * 40),
+            release_reason="completed",
+        )
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_result_of_an_older_launch_does_not_settle_a_cloud_claim(self):
+        def older_attempt(engine, basis):
+            write_cloud_claim(engine, basis["node"], basis["node"], attempt=2)
+
+        def older_route(engine, basis):
+            write_cloud_claim(engine, basis["node"], basis["node"])
+            Ledger(str(engine)).append(dict(basis, type="route"))
+
+        def unreadable_claim(engine, basis):
+            write_cloud_claim(engine, basis["node"], basis["node"]).write_text("{", encoding="utf-8")
+
+        for relaunch in (older_attempt, older_route, unreadable_claim):
+            with self.subTest(case=relaunch.__name__):
+                deps = self._wait_deps()
+                engine, basis = self._claimed_run(deps, run=relaunch.__name__)
+                Ledger(str(engine)).append(
+                    dict(basis, type="receipt", state="before_submit_point", status="submit_not_started"))
+                relaunch(engine, basis)
+                result, err = self._start(deps)
+                self.assertEqual(result["reason"], "awaiting_files")
+                self.assertIn(f"node={basis['node']} launch result unknown", err)
+
     def test_non_writer_claims_do_not_hold_files(self):
         deps = self._wait_deps()
         for kind in ("review", "vm_accept"):

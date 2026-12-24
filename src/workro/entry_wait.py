@@ -89,23 +89,47 @@ def _collect_run_files(journal):
         return None
 
 
-def _cloud_claim_nodes(state_dir):
+def _cloud_claims(state_dir):
+    """Return (node, attempt) per claim file. The attempt is None if the file does not tell it."""
     try:
         tasks = list((state_dir / "cursor_claims").iterdir())
     except FileNotFoundError:
-        return set()
-    return {
-        node.name
-        for task in tasks if task.is_dir()
-        for node in task.iterdir()
-        if cursor_cloud.has_inflight_claim(state_dir, task.name, node.name)
-    }
+        return []
+    claims = []
+    for node in (node for task in tasks if task.is_dir() for node in task.iterdir()):
+        if not cursor_cloud.has_inflight_claim(state_dir, node.parent.name, node.name):
+            continue
+        try:
+            attempt = _read_regular_json(node / "in-flight.json").get("attempt")
+        except FileNotFoundError:
+            continue  # The lane removed it, so the ledger read after this has the result.
+        except _READ_ERRORS:
+            attempt = None
+        claims.append((node.name, attempt if type(attempt) is int else None))
+    return claims
+
+
+def _cloud_claim_settled(events, node, attempt):
+    """Whether the ledger has the result of the launch that left this claim file.
+
+    A driver can die after it appended the result and before it removed the file.
+    A launch that never reached its submit point can be followed by another one in
+    the same attempt. A new route separates them, so older results do not count.
+    """
+    if attempt is None:
+        return False
+    rows = [e for e in events if e.get("node") == node and e.get("attempt") in (None, attempt)]
+    start, _ = dispatch.latest_route_event(rows, node)
+    return any(
+        not dispatch.unresolved_write_ahead([dict(row, type="claim", status="write_ahead"), row], node)
+        for row in rows[start + 1:] if row.get("attempt") == attempt
+    )
 
 
 def _writer_activity(state_dir, prefix=""):
     # Cloud lanes append the submit before removing the file. Reading the
     # ledger first could miss both sides of that handoff.
-    cloud_claims = _cloud_claim_nodes(state_dir)
+    cloud_claims = _cloud_claims(state_dir)
     events = host_reservations._read_ledger_events_readonly(str(state_dir))
     types = {e.get("node"): e["node_type"] for e in events if e.get("node_type")}
 
@@ -129,7 +153,10 @@ def _writer_activity(state_dir, prefix=""):
         writers.append(event)
         by_node.setdefault(node, []).append(event)
 
-    unknown_launches = {node for node in cloud_claims if is_writer(node)}
+    unknown_launches = {
+        node for node, attempt in cloud_claims
+        if is_writer(node) and not _cloud_claim_settled(events, node, attempt)
+    }
     unknown_launches.update(node for node, rows in by_node.items() if dispatch.unresolved_write_ahead(rows, node))
     started = sent or bool(unknown_launches)
     active = bool(unknown_launches or host_reservations._extract_unsettled_ledger_attempts(writers))

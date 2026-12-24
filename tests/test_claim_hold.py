@@ -11,10 +11,10 @@ from tests._helpers_accept_exec import _FakeEnv, _make_valid_dispatch
 from workro import exec_local, remote_dispatch
 
 
-def write_cloud_claim(state_dir, task, node):
+def write_cloud_claim(state_dir, task, node, attempt=1):
     path = Path(state_dir) / "cursor_claims" / task / node / "in-flight.json"
     path.parent.mkdir(parents=True)
-    claim = dict(state="write_ahead", node=node, task=task, attempt=1,
+    claim = dict(state="write_ahead", node=node, task=task, attempt=attempt,
                  entry=exec_local._entry_binding_tag("fixture"))
     path.write_text(json.dumps(claim), encoding="utf-8")
     return path
