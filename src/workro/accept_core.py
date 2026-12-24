@@ -78,19 +78,23 @@ _CRED_ERROR_PATTERNS_LEGACY = (
     (re.compile(r"(?i)(\b(?:password|passwd|token|secret)\s*[=:]\s*['\"]?)[^\s\"']+"), r"\1[REDACTED]"),
 )
 
-_CRED_QUOTED_OR_BARE_VALUE_RE = r"(?:'[^']*'|\"[^\"]*\"|[^\s\"']+)"
+# One shell argv token (allows mixed quoting; unclosed quotes consume through end of token).
+_CRED_SECRET_VALUE_RE = (
+    r"(?:(?:'(?:[^']|'')*(?:'|$))"
+    r'|(?:"(?:[^"\\]|\\.)*(?:"|$))'
+    r"|(?:[^\s\"']+))+"
+)
 
 _CRED_ERROR_PATTERNS_DISPLAY_EXTRA = (
-    (re.compile(rf"(?i)(--password\s+){_CRED_QUOTED_OR_BARE_VALUE_RE}"), r"\1[REDACTED]"),
+    (re.compile(rf"(?i)(--password\s+){_CRED_SECRET_VALUE_RE}"), r"\1[REDACTED]"),
 )
 
 _CRED_ERROR_PATTERNS = (*_CRED_ERROR_PATTERNS_LEGACY, *_CRED_ERROR_PATTERNS_DISPLAY_EXTRA)
 
-_CRED_CURL_BASIC_AUTH_RE = re.compile(
-    rf"(?i)(\bcurl\b\s+(?:\S+\s+)*-u\s+)([^\s:]+):{_CRED_QUOTED_OR_BARE_VALUE_RE}"
-)
+_CURL_CMD_SEGMENT_RE = re.compile(r"(?is)\bcurl\b.*?(?=(?:\s+(?:&&|\|\|))|(?:[;\n|&])|$)")
+_CURL_U_BASIC_AUTH_RE = re.compile(rf"(?i)(-u\s+)([^\s:]+):({_CRED_SECRET_VALUE_RE})")
 
-_CRED_ENV_ASSIGN_RE = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)=({_CRED_QUOTED_OR_BARE_VALUE_RE})")
+_CRED_ENV_ASSIGN_RE = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)=({_CRED_SECRET_VALUE_RE})")
 _CRED_SENSITIVE_ENV_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)(?:_|$)"
 )
@@ -505,8 +509,15 @@ def _redact_error_text(text: str) -> str:
             out = pat.sub("[REDACTED]", out)
     out = _apply_cred_error_patterns(out, _CRED_ERROR_PATTERNS_LEGACY)
     out = _apply_cred_error_patterns(out, _CRED_ERROR_PATTERNS_DISPLAY_EXTRA)
-    out = _CRED_CURL_BASIC_AUTH_RE.sub(r"\1\2:[REDACTED]", out)
+    out = _redact_curl_basic_auth_segments(out)
     return _redact_sensitive_env_assignments(out)
+
+
+def _redact_curl_basic_auth_segments(text: str) -> str:
+    def scrub_segment(match: re.Match[str]) -> str:
+        return _CURL_U_BASIC_AUTH_RE.sub(r"\1\2:[REDACTED]", match.group(0))
+
+    return _CURL_CMD_SEGMENT_RE.sub(scrub_segment, text)
 
 def _clean_git_env(clean_home: Optional[str] = None) -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV_KEYS and not k.startswith(_STRIPPED_GIT_ENV_PREFIXES)}

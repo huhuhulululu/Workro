@@ -679,6 +679,17 @@ class TestAcceptErrorRedaction(unittest.TestCase):
         self.assertNotIn(secret, _redact_error_text(f"fail: --password '{secret}'"))
         self.assertNotIn(secret, _redact_error_text(f"{key_name}='{secret}' in env"))
 
+    def test_redact_curl_segments_do_not_bleed_across_commands(self) -> None:
+        raw = "curl -u a:FIRSTpw URL && curl -u b:SECONDpw URL"
+        out = _redact_error_text(raw)
+        self.assertNotIn("FIRSTpw", out)
+        self.assertNotIn("SECONDpw", out)
+        self.assertEqual(_redact_error_text("curl failed; git push -u origin:main"), "curl failed; git push -u origin:main")
+
+    def test_redact_mixed_quote_password_argv_token(self) -> None:
+        self.assertNotIn("cd", _redact_error_text("remote: --password ab'cd rejected"))
+        self.assertIn("--password [REDACTED]", _redact_error_text("remote: --password ab'cd rejected"))
+
 
 if __name__ == "__main__":
     unittest.main()

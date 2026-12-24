@@ -49,6 +49,22 @@ class TestRedactErrorText(unittest.TestCase):
         self.assertEqual(_redact_error_text("VERSION=1.2.3 is not a credential"), "VERSION=1.2.3 is not a credential")
         self.assertEqual(_redact_error_text("docker run -u 1000:1000 img"), "docker run -u 1000:1000 img")
         self.assertEqual(_redact_error_text("git push -u origin:main failed"), "git push -u origin:main failed")
+        self.assertEqual(
+            _redact_error_text("curl failed; git push -u origin:main"),
+            "curl failed; git push -u origin:main",
+        )
+
+    def test_curl_redacts_each_command_segment_without_touching_other_tools(self) -> None:
+        joined = "curl -u a:FIRSTpw URL && curl -u b:SECONDpw URL"
+        cleaned = _redact_error_text(joined)
+        self.assertNotIn("FIRSTpw", cleaned)
+        self.assertNotIn("SECONDpw", cleaned)
+        self.assertIn("curl -u a:[REDACTED] URL", cleaned)
+        self.assertIn("curl -u b:[REDACTED] URL", cleaned)
+        multi_u = "curl -u sync-a:pw1 -u sync-b:pw2 https://example.test/x"
+        cleaned_multi = _redact_error_text(multi_u)
+        self.assertNotIn("pw1", cleaned_multi)
+        self.assertNotIn("pw2", cleaned_multi)
 
     def test_quoted_secrets_in_three_shapes_are_redacted(self) -> None:
         secret = _SYNTH_SECRET
@@ -64,6 +80,14 @@ class TestRedactErrorText(unittest.TestCase):
                 cleaned = _redact_error_text(raw)
                 self.assertNotIn(secret, cleaned)
                 self.assertIn("[REDACTED]", cleaned)
+
+    def test_shell_mixed_and_unclosed_quote_password_tokens_are_fully_redacted(self) -> None:
+        tail_secret = "cd"
+        self.assertNotIn(tail_secret, _redact_error_text(f"fail: --password ab'{tail_secret}"))
+        self.assertNotIn("cutoff", _redact_error_text("fail: --password 'cutoff"))
+        env_cleaned = _redact_error_text(f"export SOME_API_KEY=ab'cd' ok")
+        self.assertNotIn("cd", env_cleaned.split("=")[1])  # value side only
+        self.assertIn("SOME_API_KEY=[REDACTED]", env_cleaned)
 
 
 class TestPushCredentialRedactBinding(unittest.TestCase):
