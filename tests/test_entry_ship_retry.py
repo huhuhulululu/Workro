@@ -2,7 +2,6 @@
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -58,9 +57,10 @@ class EntryShipRetryTests(unittest.TestCase):
         self.deps.deploy.return_value = "ok"
         self.deps.resume_command.return_value = "workro resume --run r1"
         self.now, self.pauses = 0.0, []
-        self.quota_patch = patch.object(entry_ship, "_github_quota_pause", return_value=None)
-        self.quota_patch.start()
-        self.addCleanup(self.quota_patch.stop)
+        # No test asks GitHub. By default the quota cannot be read.
+        quota = patch.object(ship.Hosted, "api_endpoint", side_effect=ship.ReadFailed("api_failed", "no_answer"))
+        self.quota = quota.start()
+        self.addCleanup(quota.stop)
 
     def run_phase(self, **kwargs):
         self.pauses.clear()
@@ -174,6 +174,7 @@ class EntryShipRetryTests(unittest.TestCase):
         result = self.run_phase(wait_seconds=80, poll_seconds=10)
         self.assertEqual(result["reason"], "ship_refused: workro-ship: merge_failed")
         self.assertEqual(self.deps.ship.call_count, 4)
+        self.assertEqual(len(self.pauses), 4)  # Three after ship and one for the signature.
 
     def test_exact_timeout_kind_retries_but_free_text_does_not(self):
         self.deps.ship.side_effect = [(1, TIMEOUT_READ)] * 3
@@ -186,88 +187,125 @@ class EntryShipRetryTests(unittest.TestCase):
         self.assertEqual(once["reason"], f"ship_refused: {TIMEOUT_TEXT.strip()}")
         self.assertEqual(self.deps.ship.call_count, 1)
 
-    def test_rate_limit_pause_uses_quota_reset(self):
-        self.quota_patch.stop()
-        pauses = []
-        wall = 1_700_000_000.0
-        doc = {"resources": {"core": {"remaining": 0, "reset": int(wall + 40)},
-                             "graphql": {"remaining": 1, "reset": 0}}}
+    def quota_run(self, answer, line=MERGE_LIMIT, **kwargs):
+        """Ship refuses once with ``line`` and then merges. The wall clock stands at 1000."""
+        self.quota.reset_mock()
+        self.quota.side_effect = [answer]
+        self.deps.ship.reset_mock()
+        self.deps.ship.side_effect = [(1, line), (0, "")]
+        merged = lambda *_: pull(MERGE) if self.deps.ship.call_count > 1 else pull()  # noqa: E731
+        self.deps.pull.side_effect = merged
+        with patch.object(entry_ship.time, "time", return_value=1000.0):
+            return self.run_phase(**kwargs)
 
-        def pause(seconds):
-            pauses.append(seconds)
+    @staticmethod
+    def quota_answer(core, graphql):
+        return {"resources": {name: {"remaining": remaining, "reset": reset}
+                              for name, (remaining, reset) in (("core", core), ("graphql", graphql))}}
 
-        with patch("workro.entry_ship.ship.Hosted") as hosted:
-            hosted.return_value.api_endpoint.return_value = doc
-            with patch.object(time, "time", lambda: wall):
-                kept = entry_ship._github_quota_pause(REPO, deadline=100.0, now=lambda: 0.0, pause=pause)
-        self.assertIs(kept, True)
-        self.assertEqual(pauses, [45.0])
-        self.quota_patch.start()
+    def test_used_up_quota_pauses_until_the_latest_reset(self):
+        for line in (MERGE_LIMIT, WRITE_LINE):
+            for core, graphql, seconds in (((0, 1040), (1, 2000), 45.0), ((9, 2000), (0, 1030), 35.0),
+                                           ((0, 1012), (0, 1030), 35.0)):
+                with self.subTest(line=line, core=core, graphql=graphql):
+                    result = self.quota_run(self.quota_answer(core, graphql), line, wait_seconds=100)
+                    self.assertEqual((result["status"], self.pauses), ("done", [seconds]))
+                    self.quota.assert_called_once_with("rate_limit")
 
-    def test_two_exhausted_quotas_wait_for_latest_reset(self):
-        self.quota_patch.stop()
-        pauses = []
-        wall = 100.0
-        doc = {"resources": {"core": {"remaining": 0, "reset": int(wall + 12)},
-                             "graphql": {"remaining": 0, "reset": int(wall + 30)}}}
+    def test_quota_pause_ends_at_the_limit_of_the_phase(self):
+        result = self.quota_run(self.quota_answer((0, 9000), (1, 0)))
+        self.assertEqual((result["reason"], result["next_command"], self.pauses, self.deps.ship.call_count),
+                         (f"ship_refused: {MERGE_LIMIT.strip()}", "workro resume --run r1", [25.0], 1))
 
-        def pause(seconds):
-            pauses.append(seconds)
+    def test_quota_without_a_usable_reset_uses_the_ordinary_pause(self):
+        for answer in (ship.ReadFailed("api_failed", "no_answer"), [], None, {}, {"resources": []},
+                       self.quota_answer((5, 1040), (5, 1040)), self.quota_answer((0, 900), (5, 1040)),
+                       self.quota_answer((0, "soon"), (5, 1040)), self.quota_answer((0, None), (0, 1010)),
+                       self.quota_answer((False, 1010), (5, 1040)), self.quota_answer((0, 10 ** 400), (5, 1040))):
+            with self.subTest(answer=str(answer)[:80]):
+                result = self.quota_run(answer)
+                self.assertEqual((result["status"], self.pauses), ("done", [10.0]))
 
-        with patch("workro.entry_ship.ship.Hosted") as hosted:
-            hosted.return_value.api_endpoint.return_value = doc
-            with patch.object(time, "time", lambda: wall):
-                kept = entry_ship._github_quota_pause(REPO, deadline=200.0, now=lambda: 0.0, pause=pause)
-        self.assertIs(kept, True)
-        self.assertEqual(pauses, [35.0])
-        self.quota_patch.start()
+    def test_quota_is_not_read_for_other_waits(self):
+        for line in (BUSY, READ_LINE, TIMEOUT_READ):
+            with self.subTest(line=line):
+                result = self.quota_run(self.quota_answer((0, 1040), (0, 1040)), line)
+                self.assertEqual((result["status"], self.pauses), ("done", [10.0]))
+                self.quota.assert_not_called()
 
-    def test_quota_pause_is_bounded_by_phase_deadline(self):
-        self.quota_patch.stop()
-        pauses = []
-        wall = 0.0
-        doc = {"resources": {"core": {"remaining": 0, "reset": 10_000}}}
+    def refuse(self, *lines, **kwargs):
+        """Return the reason and the number of calls when ship answers with these lines."""
+        self.deps.ship.reset_mock()
+        self.deps.ship.side_effect = [(1, line) for line in lines]
+        result = self.run_phase(**kwargs)
+        self.assertEqual((result["status"], result["next_command"]), ("refused", "workro resume --run r1"))
+        return result["reason"], self.deps.ship.call_count
 
-        def pause(seconds):
-            pauses.append(seconds)
+    def test_every_reason_and_kind_of_the_tables(self):
+        for reason in ("api_failed", "pr_unverified", "queued_head_not_open", "merger_missing", "statuses_unverified",
+                       "changed_files_incomplete", "git_fetch_failed", "run_binding_mismatch", "checks_unverified",
+                       "comment_unconfirmed", "merge_failed"):
+            for kind in ("rate_limit", "server_error", "timeout", "network", "no_answer", "unreadable"):
+                with self.subTest(reason=reason, kind=kind):
+                    line = f"workro-ship: {reason} {kind}"
+                    self.assertEqual(self.refuse(*[line + "\n"] * 9, wait_seconds=60), (f"ship_refused: {line}", 6))
+            for kind in ship.FINAL_KINDS:
+                with self.subTest(reason=reason, kind=kind):
+                    line = f"workro-ship: {reason} {kind}"
+                    self.assertEqual(self.refuse(line + "\n"), (f"ship_refused: {line}", 1))
+        for reason in ("merge_failed", "merge_precheck_unverified", "status_write_failed", "gate_record_missing",
+                       "comment_unconfirmed", "gate_timeout"):
+            with self.subTest(reason=reason):
+                line = f"workro-ship: {reason}"
+                self.assertEqual(self.refuse(*[line + "\n"] * 9, wait_seconds=600), (f"ship_refused: {line}", 4))
 
-        with patch("workro.entry_ship.ship.Hosted") as hosted:
-            hosted.return_value.api_endpoint.return_value = doc
-            with patch.object(time, "time", lambda: wall):
-                kept = entry_ship._github_quota_pause(REPO, deadline=15.0, now=lambda: 0.0, pause=pause)
-        self.assertIs(kept, True)
-        self.assertEqual(pauses, [15.0])
-        self.quota_patch.start()
+    def test_lines_outside_the_tables_end_at_once(self):
+        for text in ("gate_failed", "gate_failed timeout", "required_check_failed", "required_check_failed network",
+                     "dispatch_unconfirmed", "dispatch_unconfirmed timeout", "merge_tree_mismatch",
+                     "denylist_hit timeout", "pr_head_mismatch", "pr_not_open", "evidence_mismatch",
+                     "out_of_scope_file", "api_failed", "gate_timeout timeout", "merge_failed  timeout",
+                     "pr_unverified timeout x", "ship_unverified", "merge_failed_x"):
+            with self.subTest(text=text):
+                line = f"workro-ship: {text}"
+                self.assertEqual(self.refuse(line + "\n"), (f"ship_refused: {line}", 1))
+                self.assertEqual(self.pauses, [])
+        self.assertEqual(self.refuse("workro-ship: merge_failed \n"), ("ship_refused: workro-ship: merge_failed", 1))
+        self.assertEqual(self.refuse(""), ("ship_refused", 1))
 
-    def test_quota_pause_counts_toward_phase_wait_limit(self):
-        self.quota_patch.stop()
-        wall = 0.0
-        doc = {"resources": {"core": {"remaining": 0, "reset": 25}}}
+    def unreadable_after_ship(self, *_):
+        """The pull request is readable again after each pause."""
+        if self.deps.ship.call_count > len(self.pauses):
+            raise entry.PhaseRefused("pr_unverified", "workro resume --run r1")
+        return pull()
 
-        def slow_pull(*_a, **_k):
-            self.now += 50.0
-            return pull()
+    def test_unreadable_pull_request_after_a_line_outside_the_tables_keeps_its_reason(self):
+        self.deps.pull.side_effect = self.unreadable_after_ship
+        for line in (GATE, DENY, DISPATCH, FINAL, "workro-ship: required_check_failed\n"):
+            with self.subTest(line=line):
+                self.assertEqual(self.refuse(line), ("pr_unverified", 1))
+                self.assertEqual(self.pauses, [])
 
-        with patch("workro.entry_ship.ship.Hosted") as hosted:
-            hosted.return_value.api_endpoint.return_value = doc
-            with patch.object(time, "time", lambda: wall):
-                self.deps.ship.side_effect = [(1, WRITE_LINE), (1, WRITE_LINE)]
-                self.deps.pull.side_effect = slow_pull
-                result = self.run_phase()
-        self.quota_patch.start()
-        self.assertEqual(result["reason"], "ship_refused: workro-ship: merge_failed")
-        self.assertEqual(self.deps.ship.call_count, 1)
+    def test_unreadable_pull_request_after_a_passing_fault_is_read_again(self):
+        self.deps.pull.side_effect = self.unreadable_after_ship
+        self.assertEqual(self.refuse(*[READ_LINE] * 9), (f"ship_refused: {READ_LINE.strip()}", 3))
+        # Without a kind the end is the same as before.
+        self.assertEqual(self.refuse(WRITE_LINE), ("pr_unverified", 1))
 
-    def test_unreadable_quota_answer_uses_ordinary_pause(self):
-        self.quota_patch.stop()
-        with patch.object(ship.Hosted, "api_endpoint", side_effect=ship.ReadFailed("api_failed", "no_answer")):
-            self.deps.ship.side_effect = [(1, WRITE_LINE), (0, "")]
-            prs = iter([pull(), pull(), pull(MERGE)])
-            self.deps.pull.side_effect = lambda *_: next(prs)
-            result = self.run_phase()
-        self.quota_patch.start()
-        self.assertEqual(result["status"], "done")
-        self.assertEqual(self.pauses, [10.0])
+    def test_any_other_reason_starts_the_count_again(self):
+        for other in (BUSY, "workro-ship: main_moved\n", READ_LINE, GATE_TIMEOUT):
+            for before in (2, 3):
+                with self.subTest(other=other, before=before):
+                    lines = [WRITE_LINE] * before + [other] + [WRITE_LINE] * 9
+                    self.assertEqual(self.refuse(*lines, wait_seconds=600),
+                                     ("ship_refused: workro-ship: merge_failed", before + 5))
+
+    def test_changed_pull_request_after_a_passing_fault_ends_at_once(self):
+        for changed, reason in ((pull(head=LAST), "head_moved"), (pull(closed=True), "pr_not_open")):
+            for line in (READ_LINE, WRITE_LINE):
+                with self.subTest(line=line, reason=reason):
+                    self.deps.pull.side_effect = lambda *_: changed if self.deps.ship.call_count else pull()
+                    self.assertEqual(self.refuse(line), (reason, 1))
+                    self.assertEqual(self.pauses, [])
 
     def test_limited_reason_with_unknown_detail_ends_at_once(self):
         for line in (
