@@ -230,7 +230,7 @@ class ReadBeforeSubmitTests(unittest.TestCase):
                 self.assertFalse(seen_bares[1].exists())
 
     def test_f_reads_of_the_collection_and_of_other_callers_are_as_today(self):
-        for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 1, 1)):
+        for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 3, [1.0, 2.0, 5.0])):
             with self.subTest(site=site):
                 name, sent = f"collect-{site}", []
                 ledger = Ledger(str(self.fx.root / f"state-{name}"))
