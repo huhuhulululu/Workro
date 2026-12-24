@@ -1,0 +1,46 @@
+VERDICT: REJECT
+NONCE: aa53c458112450fd323e3820
+SHA: d57dcb229bf78669846f6f6800dad74a23b77fe4
+Task text and original goal were compared: no departure found. Findings are against the goal.
+
+BLOCK 1 - src/workro/cursor_cloud.py:14, 586-587, 614-619: the fetch sentinel leaks to the review paths.
+_FETCH_NO_ANSWER is now object(), and _fetched_bare yields it to every caller. Callers that compare with "cursor_fetch_failed" no longer match: _verify_and_read_review_verdict (two places in cursor_cloud.py) and remote_dispatch.py:615 and 2717.
+Invariant: "The path of a review delivery keeps its present reasons."
+Reproducer: _fetched_bare with a runner whose fetch returns 128 yields <object object>, which is not equal to "cursor_fetch_failed". By reading: a cloud review fetch failure then becomes stale_or_wrong_tip instead of fetch_failed, and remote_dispatch returns the raw object as reason instead of review_fetch_failed.
+
+BLOCK 2 - src/workro/cursor_cloud.py:673-674 and 1322-1329: an unanswered trailer fetch is cached as "not our branch".
+_inspect_claude_branch_trailer returns (False, None) for a missing answer, so _poll_claude_branch stores trailer_cache[key] = False and never inspects that head again.
+Invariant: "When the last try has no answer either, the collection is refused without a receipt, a release or a fence ... so that a later resume can collect the same finished work."
+Reproducer: Claude cloud, the first three fetches (including --depth=1) return 128, all later ones are good, timeout 60 s. The base commit delivers this case (pushed). Here the result is: timeout / claude_cloud_collect_timeout after 3 fetches, with a receipt row; a later collect in the fixture is refused as claude_cloud_stale_attempt.
+The existing pending_inspection guard is bypassed too, so by reading an ended session can reach claude_cloud_no_delivery. The new tests miss this because their fault helper exempts --depth=1.
+
+BLOCK 3 - src/workro/cursor_cloud.py:1023-1024, 1193-1194, 1223-1224: exhausted Cursor fetches do not refuse the collection.
+"missing" only resets sha, so polling goes on past three tries and ends in a timeout receipt.
+Invariant: "at most three tries" and "refused without a receipt" (it "holds for Cursor cloud and Claude cloud").
+Reproducer: Cursor cloud, every fetch returns 128, timeout 60 s. Result: 21 fetches, then timeout with one new receipt row (backpressure, cursor_cloud_collect_timeout).
+tests/test_collect_read_retry.py test_g asserts this wrong end (len(rows) == 1) and has no later collect for either cloud, although the goal asks for "three failed ones leave the ledger without a new row and a later collect succeeds".
+
+BLOCK 4 - src/workro/slot_hold.py:565-566: a retryable review is never collected again.
+The loop breaks for every failed review with any string reason, not only for dead review reasons and malformed verdicts.
+Invariant: "When collect answers with retryable exactly true and none of the present branches (completed, already collected, dead review reasons, malformed verdict, renewable writer) applies, the same node is collected again".
+Reproducer: node_driver with a review node, collect answering status failed, retryable true, reason collect_ls_remote_failed. Result: 1 collect, no pause, run ends.
+
+BLOCK 5 - src/workro/cursor_cloud.py:1929-1930: an answered ls-remote without the branch is treated as a missing answer.
+deliv_err None with deliv_sha None means the remote answered and the branch is gone.
+Invariant: "Only a missing answer is repeated" and a delivered head that differs "is still claude_cloud_delivery_unverified and final".
+Reproducer: tests.test_claude_cloud test_branch_adoption_adopts_only_matching_uuid_trailer_and_verifies_delivery fails: got refused / cursor_fetch_failed, expected failed / claude_cloud_delivery_unverified. It passes on the base commit.
+
+BLOCK 6 - tests/test_cloud_read_before_submit.py:233: the changed test cannot pass.
+pauses is now a list but the assertion still computes [1.0] * pauses, so test_f_reads_of_the_collection_and_of_other_callers_are_as_today raises TypeError. It passes on the base commit.
+
+BLOCK 7 - commit message of d57dcb229bf78669846f6f6800dad74a23b77fe4: a blank line separates Workro-Attempt-UUID from Cursor-Task.
+Invariant: the trailer "must stay in the last paragraph", with Cursor-Task "in that same last paragraph, below the trailer". git interpret-trailers --parse returns only Cursor-Task. The message also names test files, not the changed tests.
+
+NOTE - src/workro/slot_hold.py:550-554: if the deadline has already passed before the first try, the run now fails without any collect; before, one collect always ran.
+NOTE - tests/test_collect_retryable.py: the "one dispatch" case starts from a seeded submit and asserts zero dispatches, so a dispatch followed by repeats is not exercised.
+
+Checks run:
+PASS tests.test_collect_retryable (5), tests.test_collect_read_retry (17), tests.test_s9_claude_cloud_ask (10): all Verify commands pass.
+PASS tests.test_cursor_cloud (26); tests.test_workro_run (105, run in shards after the single run and one shard hit the time limit).
+FAIL tests.test_cloud_read_before_submit (1 error of 11), tests.test_claude_cloud (1 failure of 24); both modules pass on the base commit.
+Full suite not run, as ordered.
