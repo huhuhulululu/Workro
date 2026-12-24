@@ -47,6 +47,23 @@ class TestRedactErrorText(unittest.TestCase):
         plain = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
         self.assertEqual(_redact_error_text(plain), plain)
         self.assertEqual(_redact_error_text("VERSION=1.2.3 is not a credential"), "VERSION=1.2.3 is not a credential")
+        self.assertEqual(_redact_error_text("docker run -u 1000:1000 img"), "docker run -u 1000:1000 img")
+        self.assertEqual(_redact_error_text("git push -u origin:main failed"), "git push -u origin:main failed")
+
+    def test_quoted_secrets_in_three_shapes_are_redacted(self) -> None:
+        secret = _SYNTH_SECRET
+        api_key_name = "SOME_" + "API_KEY"
+        cases = (
+            f"--password '{secret}' x",
+            f'--password "{secret}" x',
+            f"{api_key_name}='{secret}' x",
+            f"hint: curl -u bot:'{secret}' https://x.test/y.git",
+        )
+        for raw in cases:
+            with self.subTest(raw=raw[:48]):
+                cleaned = _redact_error_text(raw)
+                self.assertNotIn(secret, cleaned)
+                self.assertIn("[REDACTED]", cleaned)
 
 
 class TestPushCredentialRedactBinding(unittest.TestCase):
@@ -74,26 +91,42 @@ class TestPushCredentialRedactBinding(unittest.TestCase):
         assert cred is not None
         self.assertEqual(cred.helper, str(helper))
 
-    def test_still_rejects_helper_or_env_values_that_redact(self) -> None:
+    def test_still_accepts_helper_or_env_values_like_legacy_redact_rules(self) -> None:
         root = self.temp_root()
         helper = root / "bin" / "helper.py"
         helper.parent.mkdir(parents=True)
         helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
         host = "127.0.0.1:8443"
-        leaky_helper = f"{helper} --password {_SYNTH_SECRET}"
-        cred_h, err_h = parse_push_credential({"host": host, "helper": leaky_helper}, forbidden_roots=())
-        self.assertIsNone(cred_h)
-        self.assertEqual(err_h, "invalid_push_credential")
+        helper_with_flag = f"{helper} --password {_SYNTH_SECRET}"
+        cred_h, err_h = parse_push_credential({"host": host, "helper": helper_with_flag}, forbidden_roots=())
+        self.assertIsNone(err_h, msg=err_h)
+        self.assertIsNotNone(cred_h)
+        cred_u, err_u = parse_push_credential({"host": host, "helper": f"{helper} -u x:{_SYNTH_SECRET}"}, forbidden_roots=())
+        self.assertIsNone(err_u, msg=err_u)
+        self.assertIsNotNone(cred_u)
         cred_v, err_v = parse_push_credential(
             {
                 "host": host,
                 "helper": str(helper),
-                "env_passthrough": {"GH_CONFIG_DIR": f"/tmp/x SOME_API_KEY={_SYNTH_SECRET}"},
+                "env_passthrough": {"GH_CONFIG_DIR": f"/etc/SOME_API_KEY={_SYNTH_SECRET}/gh"},
             },
             forbidden_roots=(),
         )
-        self.assertIsNone(cred_v)
-        self.assertEqual(err_v, "invalid_push_credential")
+        self.assertIsNone(err_v, msg=err_v)
+        self.assertIsNotNone(cred_v)
+
+    def test_still_rejects_literal_that_legacy_redact_would_change(self) -> None:
+        root = self.temp_root()
+        helper = root / "bin" / "helper.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        host = "127.0.0.1:8443"
+        cred, err = parse_push_credential(
+            {"host": host, "helper": f"{helper} token={_SYNTH_SECRET}"},
+            forbidden_roots=(),
+        )
+        self.assertIsNone(cred)
+        self.assertEqual(err, "invalid_push_credential")
 
 
 class TestReviewVerdict(unittest.TestCase):

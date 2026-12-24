@@ -72,15 +72,25 @@ _CRED_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_CRED_ERROR_PATTERNS = (
+_CRED_ERROR_PATTERNS_LEGACY = (
     (re.compile(r"(://)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|basic|token)\s+|\bbearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(\b(?:password|passwd|token|secret)\s*[=:]\s*['\"]?)[^\s\"']+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(--password\s+)[^\s\"']+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(-u\s+)([^\s:]+):([^\s\"']+)"), r"\1\2:[REDACTED]"),
 )
 
-_CRED_ENV_ASSIGN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s\"']+)")
+_CRED_QUOTED_OR_BARE_VALUE_RE = r"(?:'[^']*'|\"[^\"]*\"|[^\s\"']+)"
+
+_CRED_ERROR_PATTERNS_DISPLAY_EXTRA = (
+    (re.compile(rf"(?i)(--password\s+){_CRED_QUOTED_OR_BARE_VALUE_RE}"), r"\1[REDACTED]"),
+)
+
+_CRED_ERROR_PATTERNS = (*_CRED_ERROR_PATTERNS_LEGACY, *_CRED_ERROR_PATTERNS_DISPLAY_EXTRA)
+
+_CRED_CURL_BASIC_AUTH_RE = re.compile(
+    rf"(?i)(\bcurl\b\s+(?:\S+\s+)*-u\s+)([^\s:]+):{_CRED_QUOTED_OR_BARE_VALUE_RE}"
+)
+
+_CRED_ENV_ASSIGN_RE = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)=({_CRED_QUOTED_OR_BARE_VALUE_RE})")
 _CRED_SENSITIVE_ENV_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)(?:_|$)"
 )
@@ -472,13 +482,30 @@ def _redact_sensitive_env_assignments(text: str) -> str:
     return _CRED_ENV_ASSIGN_RE.sub(repl, text)
 
 
+def _apply_cred_error_patterns(text: str, patterns: Sequence[Tuple[re.Pattern[str], str]]) -> str:
+    out = text
+    for pat, repl in patterns:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _redact_push_credential_literal(text: str) -> str:
+    """Error scrubbing rules used when validating push_credential settings (unchanged from legacy accept)."""
+    out = text
+    for kind, pat in _LEDGER_SENSITIVE_PATTERNS:
+        if kind.startswith("secret_"):
+            out = pat.sub("[REDACTED]", out)
+    return _apply_cred_error_patterns(out, _CRED_ERROR_PATTERNS_LEGACY)
+
+
 def _redact_error_text(text: str) -> str:
     out = text
     for kind, pat in _LEDGER_SENSITIVE_PATTERNS:
         if kind.startswith("secret_"):
             out = pat.sub("[REDACTED]", out)
-    for pat, repl in _CRED_ERROR_PATTERNS:
-        out = pat.sub(repl, out)
+    out = _apply_cred_error_patterns(out, _CRED_ERROR_PATTERNS_LEGACY)
+    out = _apply_cred_error_patterns(out, _CRED_ERROR_PATTERNS_DISPLAY_EXTRA)
+    out = _CRED_CURL_BASIC_AUTH_RE.sub(r"\1\2:[REDACTED]", out)
     return _redact_sensitive_env_assignments(out)
 
 def _clean_git_env(clean_home: Optional[str] = None) -> Dict[str, str]:

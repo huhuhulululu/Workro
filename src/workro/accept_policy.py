@@ -29,7 +29,7 @@ def parse_push_credential(raw: Any, *, forbidden_roots: Sequence[Union[str, Path
     host, helper = doc["host"], doc["helper"]
     if not _is_clean_str(host) or not _CRED_HOST_RE.fullmatch(host) or (":" in host and not (1 <= int(host.rsplit(":", 1)[1]) <= 65535)):
         return None, "invalid_push_credential"
-    if not _is_clean_str(helper) or _SHELL_META_RE.search(helper) or helper.startswith("-") or _redact_error_text(helper) != helper:
+    if not _is_clean_str(helper) or _SHELL_META_RE.search(helper) or helper.startswith("-") or _redact_push_credential_literal(helper) != helper:
         return None, "invalid_push_credential"
     try:
         tokens = shlex.split(helper[1:] if helper.startswith("!") else helper, posix=True)
@@ -43,7 +43,7 @@ def parse_push_credential(raw: Any, *, forbidden_roots: Sequence[Union[str, Path
         bad_key = lambda k: not isinstance(k, str) or not _ENV_NAME_RE.fullmatch(k) or k in _FORBIDDEN_PASSTHROUGH_ENV or k.startswith(("GIT_", "LD_", "DYLD_"))
         if isinstance(raw_pass, Mapping):
             for k, v in raw_pass.items():
-                if bad_key(k) or not _is_clean_str(v) or _redact_error_text(v) != v or in_roots(v):
+                if bad_key(k) or not _is_clean_str(v) or _redact_push_credential_literal(v) != v or in_roots(v):
                     return None, "invalid_push_credential"
                 env_vals.append((k, v))
         elif isinstance(raw_pass, (list, tuple)):

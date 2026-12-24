@@ -671,6 +671,13 @@ class TestAcceptErrorRedaction(unittest.TestCase):
     def test_redact_negative_plain_git_message_unchanged(self) -> None:
         plain = "fatal: unable to access 'https://127.0.0.1:9/x.git/': Empty reply from server"
         self.assertEqual(_redact_error_text(plain), plain)
+        self.assertEqual(_redact_error_text("docker run -u 1000:1000 img"), "docker run -u 1000:1000 img")
+
+    def test_redact_quoted_password_flag_and_env_assignment(self) -> None:
+        secret = _FAKE_RAW_VAL
+        key_name = "MY_" + "API_KEY"
+        self.assertNotIn(secret, _redact_error_text(f"fail: --password '{secret}'"))
+        self.assertNotIn(secret, _redact_error_text(f"{key_name}='{secret}' in env"))
 
 
 if __name__ == "__main__":
