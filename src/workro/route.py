@@ -700,7 +700,7 @@ def _catalog_effort_tier(by_effort, effort, task_type, configured_tier):
     return _effective_rating_tier(tier, configured_tier), task_type in avoided_kinds
 
 _SMALL_FIX_KIND = "bounded_fix"
-_SMALL_FIX_MAX_LINES = 300
+_SMALL_FIX_MAX_LINES = 40
 _SMALL_FIX_MAX_FILES = 2
 _SMALL_FIX_MIN_WINDOW = 20
 # Only the literal small/normal risks qualify; aliases such as "low" or "medium" do not.
@@ -2866,7 +2866,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             #    capped, not live) is never promoted over an over-provisioned lane; between ineligible
             #    candidates today's order below decides.
             #    Active only for implement, risk small/normal, classify_complexity S or M,
-            #    est_lines <= 300, <= 2 owned_files, repo not restricted/local_only, and no placement
+            #    est_lines <= 40, <= 2 owned_files, repo not restricted/local_only, and no placement
             #    constraint forcing off-machine. Eligible fast lane: catalog best_for has bounded_fix
             #    (not in avoid_for), cand_tier_excess == 0, live lane, weekly (7d) or model
             #    (cursor_models) window >= 20%,

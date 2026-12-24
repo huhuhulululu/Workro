@@ -44,8 +44,8 @@ def _accounts(*, grok_exhausted=True, extra=()):
 
 
 def _s_node(risk="normal"):
-    # 80 lines, 1 file, normal risk: class S, bounded-fix shaped.
-    return _impl_node("example/repo", risk=risk, est_lines=80, owned_files=["src/app.py"])
+    # 40 lines, 1 file, normal risk: class S, bounded-fix shaped.
+    return _impl_node("example/repo", risk=risk, est_lines=40, owned_files=["src/app.py"])
 
 
 def _excluded(res):
@@ -146,7 +146,7 @@ class STierFastLaneTests(unittest.TestCase):
 
     def test_local_only_repo_still_fails_closed(self):
         config, snapshot = self._env()
-        node = _impl_node("private/repo", risk="normal", est_lines=80, owned_files=["src/app.py"])
+        node = _impl_node("private/repo", risk="normal", est_lines=40, owned_files=["src/app.py"])
         res = route(node, config, snapshot, NOW, inflight_by_lane={"cursor-local": 3})
         self.assertFalse(res.get("ok", False), res)
         self.assertIn(("agy-cloud/gemini-4-neon", "local_only"), _excluded(res))
