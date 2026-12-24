@@ -30,7 +30,7 @@ from .policy import (ConfigFileError, load_json_config, read_config_object,
                      read_optional_config_object, resolve_config_dir)
 from .route import BANNED_MODEL_EFFORT
 
-DEFAULT_GATEWAY_TIMEOUT_S = 10.0
+DEFAULT_GATEWAY_TIMEOUT_S = 60.0
 _VALID_LANE_STATUSES = frozenset({"live", "stopped", "forbidden", "entry_present_unprobed"})
 _STRICT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _STRICT_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:/-]*[A-Za-z0-9])?$")

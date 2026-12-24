@@ -25,7 +25,7 @@ from . import keyallow
 from .policy import ConfigFileError, read_config_object, read_optional_config_object, resolve_config_dir
 from .types import strict_reading_token
 
-DEFAULT_TIMEOUT_S: float = 30.0
+DEFAULT_TIMEOUT_S: float = 90.0
 MAX_TIMEOUT_S: float = 600.0
 DEFAULT_MAX_OUTPUT_BYTES: int = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES_LIMIT: int = 16 * 1024 * 1024
