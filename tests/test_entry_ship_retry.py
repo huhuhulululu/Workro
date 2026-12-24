@@ -24,7 +24,7 @@ DISPATCH = "workro-ship: dispatch_unconfirmed no_answer\n"
 DENY = "workro-ship: denylist_hit docs/timeout\n"
 FINAL = "workro-ship: pr_unverified not_found\n"
 LIMITED_REASONS = ("merge_failed", "merge_precheck_unverified", "status_write_failed", "gate_record_missing",
-                   "comment_unconfirmed", "gate_timeout")
+                   "comment_unconfirmed", "gate_timeout", "gate_failed")
 
 
 def pull(merge=None, *, head=HEAD, closed=False):
@@ -90,7 +90,7 @@ class EntryShipRetryTests(unittest.TestCase):
                 self.assertGreaterEqual(self.deps.request_signature.call_count, 3)
 
     def test_final_kind_and_non_table_reason_end_at_once(self):
-        for line, count in ((FINAL, 1), (GATE, 1), (DISPATCH, 1), (DENY, 1)):
+        for line, count in ((FINAL, 1), (DISPATCH, 1), (DENY, 1)):
             with self.subTest(line=line):
                 self.deps.ship.reset_mock()
                 self.deps.ship.side_effect = [(1, line)] * 3
@@ -113,11 +113,6 @@ class EntryShipRetryTests(unittest.TestCase):
         self.ledger.append_many([dict(row, type="submit", status="submitted"),
                                  dict(row, type="receipt", status="completed", exit_code=0, report_path=path),
                                  dict(row, type="accept", status="accepted", commit=BASE, sha=LAST)])
-        journal = dict(self.journal, children=[self.child, other])
-        self.deps.ship.side_effect = (
-            [(1, WRITE_LINE), (1, WRITE_LINE), (0, "")]
-            + [(1, WRITE_LINE)] * 4
-        )
 
         def pulls(repo, pr, *_a, **_k):
             if pr == 7:
@@ -125,17 +120,14 @@ class EntryShipRetryTests(unittest.TestCase):
             return pull(head=LAST)
 
         self.deps.pull.side_effect = pulls
-        self.pauses.clear()
-        self.now = 0.0
-
-        def pause(seconds):
-            self.pauses.append(seconds)
-            self.now += seconds
-
-        result = entry_ship.run(self.root, journal, deps=self.deps, wait_seconds=80, poll_seconds=10,
-                                monotonic=lambda: self.now, sleep=pause)
-        self.assertEqual(result["reason"], "ship_refused: workro-ship: merge_failed")
-        self.assertEqual(self.deps.ship.call_count, 7)
+        for line in (WRITE_LINE, GATE):
+            with self.subTest(line=line):
+                self.journal = dict(self.journal, children=[self.child, other], merges={})
+                self.deps.ship.reset_mock()
+                self.deps.ship.side_effect = [(1, line)] * 2 + [(0, "")] + [(1, line)] * 4
+                result = self.run_phase(wait_seconds=80)
+                self.assertEqual(result["reason"], f"ship_refused: {line.strip()}")
+                self.assertEqual(self.deps.ship.call_count, 7)
 
     def test_merged_while_ship_reported_merge_failed_is_confirmed_once(self):
         self.deps.pull.side_effect = [pull(), pull(MERGE)]
@@ -285,7 +277,7 @@ class EntryShipRetryTests(unittest.TestCase):
                 self.assertEqual(self.refuse(*[line + "\n"] * 9, wait_seconds=600), (f"ship_refused: {line}", 4))
 
     def test_lines_outside_the_tables_end_at_once(self):
-        for text in ("gate_failed", "gate_failed timeout", "required_check_failed", "required_check_failed network",
+        for text in ("gate_failed timeout", "required_check_failed", "required_check_failed network",
                      "dispatch_unconfirmed", "dispatch_unconfirmed timeout", "merge_tree_mismatch",
                      "denylist_hit timeout", "pr_head_mismatch", "pr_not_open", "evidence_mismatch",
                      "out_of_scope_file", "api_failed", "gate_timeout timeout", "merge_failed  timeout",
@@ -305,7 +297,7 @@ class EntryShipRetryTests(unittest.TestCase):
 
     def test_unreadable_pull_request_after_a_line_outside_the_tables_keeps_its_reason(self):
         self.deps.pull.side_effect = self.unreadable_after_ship
-        for line in (GATE, DENY, DISPATCH, FINAL, "workro-ship: required_check_failed\n"):
+        for line in (DENY, DISPATCH, FINAL, "workro-ship: required_check_failed\n"):
             with self.subTest(line=line):
                 self.assertEqual(self.refuse(line), ("pr_unverified", 1))
                 self.assertEqual(self.pauses, [])
@@ -335,9 +327,13 @@ class EntryShipRetryTests(unittest.TestCase):
                     self.assertEqual(self.refuse(*lines, wait_seconds=600),
                                      ("ship_refused: workro-ship: merge_failed", before + 5))
 
+    def test_red_gates_are_counted_across_other_lines(self):
+        lines = [GATE, BUSY, GATE, "workro-ship: main_moved\n", GATE, READ_LINE] + [GATE] * 9
+        self.assertEqual(self.refuse(*lines, wait_seconds=600), (f"ship_refused: {GATE.strip()}", 7))
+
     def test_changed_pull_request_after_a_passing_fault_ends_at_once(self):
         for changed, reason in ((pull(head=LAST), "head_moved"), (pull(closed=True), "pr_not_open")):
-            for line in (READ_LINE, WRITE_LINE):
+            for line in (READ_LINE, WRITE_LINE, GATE):
                 with self.subTest(line=line, reason=reason):
                     self.deps.pull.side_effect = lambda *_: changed if self.deps.ship.call_count else pull()
                     self.assertEqual(self.refuse(line), (reason, 1))

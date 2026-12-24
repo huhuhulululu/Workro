@@ -110,6 +110,22 @@ class ShipQueueTests(unittest.TestCase):
         self.assertEqual(len(self.err.getvalue().splitlines()), 1)
         self.assertIn("required_check_failed", self.err.getvalue())
 
+    def green(self):
+        self.hub.conclusion = "success"
+
+    def test_red_gate_of_a_lone_run_gets_a_new_gate_after_one_pause(self):
+        self.hub.conclusion = "failure"
+        self.finish(7, pause=self.green)
+        self.assertEqual((self.waits, self.counts()), ([7], (0, 0, 2, 1)))
+
+    def test_red_batch_goes_alone_and_then_repeats_alone(self):
+        self.enqueue(8)
+        self.hub.conclusion = "failure"
+        self.finish(7, pause=self.green)
+        self.assertEqual((self.waits, self.counts()), ([7], (1, 1, 3, 1)))
+        self.assertEqual(len(self.err.getvalue().splitlines()), 1)
+        self.assertIn("gate_failed", self.err.getvalue())
+
     def test_busy_batch_reads_the_queue_again(self):
         self.member(9, "c")
         self.enqueue(8)

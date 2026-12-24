@@ -97,12 +97,12 @@ class EntryShipTests(unittest.TestCase):
 
     def test_ship_failure_reconciles_remote_result(self):
         self.review()
-        self.deps.ship.return_value = (1, "notice\nworkro-ship: gate_failed\n")
+        self.deps.ship.return_value = (1, "notice\nworkro-ship: required_check_failed\n")
         self.deps.pull.side_effect = [pull(), pull(), pull(), pull(MERGE)]
-        self.phase("refused", "ship_refused: workro-ship: gate_failed")
-        self.assertIn("workro-ship: gate_failed", (self.run_dir / "report.md").read_text())
+        self.phase("refused", "ship_refused: workro-ship: required_check_failed")
+        self.assertIn("workro-ship: required_check_failed", (self.run_dir / "report.md").read_text())
         self.deps.deploy.assert_not_called()
-        result = self.phase("refused", "ship_refused: workro-ship: gate_failed")  # Merged, but not confirmed.
+        result = self.phase("refused", "ship_refused: workro-ship: required_check_failed")  # Merged, but not confirmed.
         self.assertEqual(result["updates"]["merges"], {})
         self.assertEqual(self.deps.ship.call_count, 3)
         self.deps.deploy.assert_not_called()
@@ -666,12 +666,12 @@ class EntryShipTests(unittest.TestCase):
 
     def test_other_refusals_do_not_wait(self):
         self.review()
-        for output, last in ((MOVED + "workro-ship: gate_failed\n", "workro-ship: gate_failed"),
+        for output, last in ((MOVED + "workro-ship: required_check_failed\n", "workro-ship: required_check_failed"),
                              ("workro-ship: main_moved \n", "workro-ship: main_moved"),
                              (MOVED + "\n", "workro-ship: main_moved"),
                              ("workro-ship: main_moved docs/a\n", "workro-ship: main_moved docs/a"),
                              ("note workro-ship: main_moved\n", "note workro-ship: main_moved"),
-                             (BUSY + "workro-ship: gate_failed\n", "workro-ship: gate_failed"),
+                             (BUSY + "workro-ship: required_check_failed\n", "workro-ship: required_check_failed"),
                              ("workro-ship: denylist_hit docs/ship_busy\n", "workro-ship: denylist_hit docs/ship_busy"),
                              ("workro-ship: ship_busy docs/a\n", "workro-ship: ship_busy docs/a"),
                              ("note workro-ship: ship_busy\n", "note workro-ship: ship_busy")):
@@ -1145,10 +1145,10 @@ class LandingTests(unittest.TestCase):
 
         def ship_once(argv):
             self.hub.faults = [("GET commits/", None)] * 2
-            return 1, "workro-ship: gate_failed\n"
+            return 1, "workro-ship: required_check_failed\n"
 
         self.deps.ship = Mock(side_effect=ship_once)
-        self.refused("ship_refused: workro-ship: gate_failed")
+        self.refused("ship_refused: workro-ship: required_check_failed")
         self.assertEqual((self.pauses, self.deps.ship.call_count), ([10.0, 10.0], 1))
 
     def test_squash_that_does_not_match_is_waited_for(self):

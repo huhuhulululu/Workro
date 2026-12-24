@@ -38,9 +38,10 @@ _KIND_REASONS = frozenset({
 # Kinds that another read can change, so not those of ship.FINAL_KINDS.
 _RETRY_KINDS = frozenset({"rate_limit", "server_error", "timeout", "network", "no_answer", "unreadable"})
 # Without a detail these may hide a real refusal, so the repeats in a row are counted.
+# Red gates are also counted in total for each pull request: other lines between them do not start that count again.
 _LIMITED_REASONS = frozenset({
     "merge_failed", "merge_precheck_unverified", "status_write_failed", "gate_record_missing",
-    "comment_unconfirmed", "gate_timeout",
+    "comment_unconfirmed", "gate_timeout", "gate_failed",
 })
 _LIMITED_REPEATS = 3
 _QUOTA_MARGIN_SECONDS = 5
@@ -380,11 +381,11 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
             pause(max(0.0, float(interval)))  # The count bounds this, not the deadline: the merge is done.
 
     def advance(child, merged):
-        nonlocal commit, index, last_refusal, calls, waited, wait_status, wait_reason
+        nonlocal commit, index, last_refusal, calls, red_gates, waited, wait_status, wait_reason
         queue.withdraw(child["head"])
         merges[str(child["pr"])] = fields["merge_commit"] = commit = merged
         index += 1
-        last_refusal, calls = None, 0
+        last_refusal, calls, red_gates = None, 0, 0
         waited = False
         wait_status, wait_reason = "waiting", "awaiting_signature"
 
@@ -424,6 +425,7 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
     for child in children:
         look(child)
     last_refusal, calls = None, 0  # The last line of ship and how many calls in a row ended with it.
+    red_gates = 0  # How many calls for the current pull request alone ended with a red gate.
     while index < len(children):  # A passing fault of ship repeats the same child from here.
         child = children[index]
         pr, head = child["pr"], child["head"]
@@ -485,6 +487,7 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
                     continue
                 calls = calls + 1 if lines[-1:] == last_refusal else 1
                 last_refusal = lines[-1:]
+                red_gates += last_refusal == [_SHIP_TAG + "gate_failed"]
                 if not rc or landing or not lines or lines[-1] not in _WAIT_FOR_SHIP:
                     break
                 # Ship resolves pending merges and checks everything under the lock on retry.
@@ -517,7 +520,7 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
                     wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
                     if deadline is None:
                         deadline = started + max(0.0, float(limit))
-                    if mode != "limited" or calls <= _LIMITED_REPEATS:
+                    if mode != "limited" or max(calls, red_gates) <= _LIMITED_REPEATS:
                         if wait(None if mode == "wait" else _quota_pause(repo)):
                             continue
                 if rc:
