@@ -141,6 +141,7 @@ class CollectRetryableTests(unittest.TestCase):
         state = json.loads((self.root / "review.json").read_text())
         self.assertEqual(state["writer_expiry_attempt"], 2)
         self.assertIn("writer_expires", state)
+        self.assertEqual(state["writer_expires"], 1000.0 + 3 * 6.0)  # submitted at 1000.0
 
     def test_the_first_try_is_not_cut_and_is_not_repeated_after_the_deadline(self):
         self.assertEqual(self.drive(DONE, timeout=6.0, takes=(15.0,)), "remote-a")

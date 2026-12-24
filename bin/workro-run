@@ -12,7 +12,7 @@ WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
 from workro import accept, accept_policy, automerge, cli, delivery, dispatch, exec_local, host_busy, ledger, plan_check, policy, remote_dispatch, rework_writer, route, scopecheck, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
-REVIEW_BUDGET_S = 12 * 60
+REVIEW_BUDGET_S = 24 * 60 * 60
 def review_time_left():
     return accept.review_time_remaining(getattr(_task, "review_deadline", None))
 def fail(reason: str, next_cmd: str | None = None, rc: int = 1) -> None:

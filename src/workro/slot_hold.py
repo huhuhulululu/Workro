@@ -646,7 +646,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 if not (pre_submit_failure or accept.is_pool_cap_backpressure(disp) or (reroute_on_cap and reason == "workro_inflight_cap")): break
                 decision = {}
         if disp.get("status") == "completed": return placement
-        if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, a.timeout)
+        if reworking and disp.get("status") == "submitted" and (placement != "local" or (isinstance(disp.get("dispatch_id"), str) and bool(disp["dispatch_id"].strip()))): task.review_deadline = accept.pause_review_clock(review_state_path, review_state, attempt, 3 * a.timeout)
         did = disp.get("dispatch_id")
         review_leg = accept.ReviewLegCollection(history, nid, attempt, cfg_dir=cfg_dir, placement=placement, did=did, is_review=is_review,
                                                pending_submit=sub_ev if pending_sub else None, timeout_s=a.timeout, run_deadline=_run_deadline, clock=clock)
