@@ -55,7 +55,7 @@ _CUT_SENTENCES = (
     "Cut the goal into the smallest tasks that can each be reviewed and merged alone.",
     "Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order.",
     "Keep one task when a cut would make two tasks edit the same file.",
-    "A goal that says it is one task stays one task.",
+    "Each verify command is one plain command: no shell syntax, no pipe, no redirect, no command chain.",
 )
 _OVERLAP_SENTENCES = (
     "Unlisted companion tests emit a non-blocking advisory warning on stderr during plan and scope checks.",
@@ -131,10 +131,13 @@ class IntakeSplitTests(unittest.TestCase):
         self.calls = []
         self.routed = []
 
-    def _source(self, plan) -> callable:
+    def _source(self, plan, revision=None) -> callable:
+        replies = iter((plan, revision if revision is not None else plan))
+
         def source(brief, node, decision):
             self.calls.append((brief, dict(node), dict(decision)))
-            return plan if isinstance(plan, str) else "```json\n" + json.dumps(plan) + "\n```\n"
+            reply = next(replies)
+            return reply if isinstance(reply, str) else "```json\n" + json.dumps(reply) + "\n```\n"
         return source
 
     def _route(self, decision=_DECISION) -> callable:
@@ -143,10 +146,10 @@ class IntakeSplitTests(unittest.TestCase):
             return dict(decision)
         return route_fn
 
-    def _split(self, plan, *, route_fn="default", extra=(), base_sha=None):
+    def _split(self, plan, *, revision=None, route_fn="default", extra=(), base_sha=None):
         out, err = io.StringIO(), io.StringIO()
         argv = ["split", str(self.goal), "--repo", str(self.repo), "--base-sha", base_sha or self.base, "--out", str(self.out), *extra]
-        kwargs = {} if plan is None else {"split_reply_source": self._source(plan)}
+        kwargs = {} if plan is None else {"split_reply_source": self._source(plan, revision)}
         if route_fn is not None:
             kwargs["split_route_fn"] = self._route() if route_fn == "default" else route_fn
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -325,11 +328,13 @@ class IntakeSplitTests(unittest.TestCase):
         for sentence in _CUT_SENTENCES:
             self.assertIn(sentence, skill)
             self.assertIn(sentence, brief)
+        for text in (skill, brief):
+            self.assertNotIn("A goal that says it is one task stays one task.", text)
         for sentence in (*_OVERLAP_SENTENCES, _TITLE_SENTENCE):
             self.assertIn(sentence, skill)
         self.assertNotIn("still fails hard", skill)
         self.assertTrue(brief.endswith(f"# Goal\n\n{goal}\n"))
-        # The sentence is guidance only: a two-task reply to such a goal is not refused.
+        # The original goal is preserved and a two-task reply is allowed.
         self.goal.write_text(goal, encoding="utf-8")
         code, _, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"]), _task("beta", ["src/pkg/beta.py"])]})
         self.assertEqual(code, 0, err)
@@ -356,7 +361,37 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertIn("scope check refused task", err)
         self.assertIn("shared_helper", err)
         self.assertEqual(json.loads(out.strip().splitlines()[-1])["kind"], "scope")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("ref shared_helper: src/pkg/shared.py", self.calls[1][0])
         self.assertFalse(self.out.exists())
+
+    def test_revise_rejected_verify_command_on_the_same_route(self) -> None:
+        task = _task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])
+        bad = {"tasks": [dict(task, verify=["make test | cat"])]}
+        code, _, err = self._split(bad, revision={"tasks": [task]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.splitlines(), ["split plan refused (plan_check), asking for one revision"])
+        (first, node, decision), (second, next_node, next_decision) = self.calls
+        self.assertEqual(self.routed, [node])
+        self.assertEqual((next_node, next_decision), (node, decision))
+        self.assertTrue(second.startswith(first))
+        finding, refused = second[len(first):].split("Refused plan:\n")
+        self.assertIn("alpha: verify command at position 1 rejected", finding)
+        self.assertEqual(json.loads(refused), bad)
+        self.assertEqual(json.loads((self.out / "alpha.json").read_bytes())["verify"], task["verify"])
+
+    def test_second_refusal_reports_only_the_revised_plan_finding(self) -> None:
+        task = _task("alpha", ["src/pkg/alpha.py"])
+        bad = {"tasks": [dict(task, data_level="normal")]}
+        revision = {"tasks": [dict(task, task_prompt="Update `beta`.")]}
+        code, out, err = self._split(bad, revision=revision)
+        self.assertEqual((code, len(self.calls), self._out_entries()), (1, 2, []))
+        self.assertIn("data_level_policy_mismatch", err.splitlines()[0])
+        self.assertIn("Repository policy requires 'local_only'", self.calls[1][0])
+        result = json.loads(out.splitlines()[-1])
+        self.assertEqual(result["kind"], "scope")
+        self.assertIn("ref beta: src/pkg/beta.py", result["finding"])
+        self.assertNotIn("data_level", result["finding"])
 
     def test_no_route_refuses_before_reply_and_writes_nothing(self) -> None:
         plan = {"tasks": [_task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])]}
@@ -549,6 +584,7 @@ class IntakeSplitTests(unittest.TestCase):
         code, out, err = self._split(overlap_plan)
         self.assertNotEqual(code, 0)
         self.assertEqual(err.strip().splitlines(), [
+            "split plan refused (file_overlap), asking for one revision",
             "split refused (file_overlap): plan_check: batch conflict: file_overlap between nodes 'alpha' and 'beta' ('src/pkg/shared.py', 'src/pkg/shared.py') without dependency ordering",
             note,
         ])
@@ -564,7 +600,9 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertEqual(payload_nr["kind"], "no_decompose_route")
         self.assertEqual(sorted(payload_nr.keys()), ["finding", "kind", "ok"])
 
+        self.calls.clear()
         code_ip, out_ip, err_ip = self._split("not plan json")
+        self.assertEqual(len(self.calls), 1)
         self.assertNotEqual(code_ip, 0)
         self.assertEqual(err_ip.strip(), "split refused (invalid_plan_reply): decompose reply is not one plan JSON object")
         payload_ip = json.loads(out_ip.strip().splitlines()[-1])
@@ -617,11 +655,29 @@ class ParseOrderTests(unittest.TestCase):
                 self.assertEqual(task["est_lines"], 10**4300 - 1)
                 self.assertIsNone(self._parse(*self.LINES, f"Size: about {digits}0 lines"))
 
+    def test_size_or_file_count_decides_with_or_without_a_declaration(self):
+        one, tier, files, verify = self.LINES[:4]
+        two = "Allowed files: src/a.py, src/b.py"
+        for wording in ((), (one,), (one, one), (one + " ",), (one + "\r",), ("This is one task.",)):
+            with self.subTest(wording=wording):
+                lines = (*wording, tier, verify)
+                self.assertIsNotNone(self._parse(*lines, files))
+                self.assertIsNotNone(self._parse(*lines, two, "Size: about 100 lines"))
+                self.assertIsNone(self._parse(*lines, two, "Size: about 101 lines"))
+                self.assertIsNone(self._parse(*lines, two))
+        large = "Size: about 1000 lines"
+        self.assertIsNotNone(self._parse(tier, verify, "Allowed files: a.py, tests/a.py, tests/sub/b.py, guide.md", large))
+        for pattern in ("src/*.py", "src/?.py", "src/[ab].py"):
+            with self.subTest(pattern=pattern):
+                order = (tier, verify, f"Allowed files: {pattern}")
+                self.assertIsNone(self._parse(*order))
+                self.assertIsNotNone(self._parse(*order, "Size: about 100 lines"))
+
     def test_other_forms_go_to_the_model(self):
         one, tier, files, verify = self.LINES[:4]
         cases = {
-            **{f"missing {line}": self._swap(line) for line in (one, tier, files)},
-            **{f"doubled {line}": (*self.LINES, line) for line in (one, tier, files, verify)},
+            **{f"missing {line}": self._swap(line) for line in (tier, files)},
+            **{f"doubled {line}": (*self.LINES, line) for line in (tier, files, verify)},
             "no verify": (one, tier, files),
             "both tier shapes": (*self.LINES, "Tier: normal."), "both repo shapes": (*self.LINES, "Repo: example/repo."),
             "tier without repo": self._swap(tier, "Tier: normal."), "repo without tier": self._swap(tier, "Repo: example/repo."),
@@ -629,7 +685,6 @@ class ParseOrderTests(unittest.TestCase):
             "doubled size": (*self.LINES, "Size: about 1 lines", "Size: about 1 lines"),
         }
         others = {
-            one: (one + " ", one + "\r", "This is one task."),
             tier: (tier + "\r", tier[:-1], "Tier: small. Repo: example/repo.", "Tier: Normal. Repo: example/repo.",
                    "Tier: high. Repo: example/repo.", "Tier: normal. Repo: example/other.", "Tier:normal. Repo: example/repo."),
             files: ("Allowed files:", "Allowed files: ", "Allowed files: a,b", "Allowed files: a, ", "Allowed files: a, , b",

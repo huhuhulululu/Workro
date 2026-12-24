@@ -4,7 +4,6 @@
 
 ```text
 Title: 在 README 中加入运行指南入口
-This is one task. Do not split it.
 Tier: normal. Repo: owner/name.
 Allowed files: README.md
 Verify: PYTHONPATH=src python3 -B -m unittest tests.test_docs_cli
@@ -13,7 +12,8 @@ Goal: 在 README.md 的新读者入口中加入 docs/go.md 的链接。
 Acceptance: 从该列表点击链接可打开运行指南，Verify 命令通过。
 ```
 
-解析器允许省略 `Title:` 和 `Size:`，但缺少单任务声明、与命令匹配的 `Tier:` 或 `Repo:`、`Allowed files:`，或没有任何 `Verify:` 行，都会转交模型拆分。单任务直通支持 `normal`（默认）和 `high`，`small` 走模型拆分。
+完整订单需包含与命令匹配的 `Tier:` 和 `Repo:`、`Allowed files:` 及至少一行 `Verify:`，`Title:` 和 `Size:` 可省略。
+对于 `normal`（默认）或 `high` 的完整订单，若 `Size:` 估计不超过 100 行，或除 `tests/` 下的测试和以 `.md` 结尾的文档外最多只允许改一个文件（通配模式按多个文件计），引擎校验通过后直接生成一个任务，其他情况（包括 `small`）交给模型拆分。
 
 ## 启动并看进度
 

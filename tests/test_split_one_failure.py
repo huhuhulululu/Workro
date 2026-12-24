@@ -321,12 +321,12 @@ class GoScopeUnverifiedTests(unittest.TestCase):
     def test_resume_checks_the_finished_reply_without_a_new_worker(self) -> None:
         fx = self._fixture(go_harness.GoEndToEndTests, "test_goal_write_failure_returns_go_result")
         self.assertEqual(self._refuse_then_resume(fx, "Update alpha."), 1)
-        # A reference outside the files of the task stays a final refusal.
+        # Both replies refer to a symbol outside the task. Resume keeps the final refusal.
         self.sleeps.clear()
         fx._set_orca({"tasks": [_task("alpha", ["src/pkg/alpha.py"], prompt="Inline `beta_only` into alpha.")]})
         _, first, _, _ = fx._go("Bad scope.", "--repo", go_harness.REPO)
         _, second, _, _ = fx._go("--resume", first["run"])
-        self.assertEqual((first["reason"], second, self.sleeps, len(fx._orca_starts())), ("scope", first, [], 2))
+        self.assertEqual((first["reason"], second, self.sleeps, len(fx._orca_starts())), ("scope", first, [], 3))
         self.assertNotIn("--resume", first["next_command"])
 
     def test_complete_order_is_checked_again_without_asking_a_model(self) -> None:
