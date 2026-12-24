@@ -61,6 +61,7 @@ class BotRepoTests(unittest.TestCase):
         self.policy()
         self.calls, self.pulls, self.specs, self.main, self.reviewed = [], {}, TWO, "1" * 40, True
         self.now, self.pauses, self.checks, self.jobs, self.job_calls = 0, [], {}, {}, []
+        self.switch, self.switch_reads = {"enabled": True}, []
         clock = mock.Mock(monotonic=lambda: self.now, sleep=self.pause)
         self.api = mock.Mock(side_effect=lambda path, *, reason: self.pulls[int(path.split("/")[1])])
         self.forbidden = {name: mock.Mock(side_effect=AssertionError(name)) for name in ("request_signature", "ship", "deploy")}
@@ -95,6 +96,11 @@ class BotRepoTests(unittest.TestCase):
             self.job_calls.append(int(raw_id) if raw_id.isdigit() else raw_id)
             answer = self.jobs[int(raw_id)]
             answer = answer() if callable(answer) else answer
+            return answer if isinstance(answer, str) else json.dumps(answer)
+        if argv[2] == f"repos/{REPO}/actions/permissions":
+            self.assertEqual((reason, data), ("checks_unverified", None))
+            self.switch_reads.append(timeout)
+            answer = self.switch() if callable(self.switch) else self.switch
             return answer if isinstance(answer, str) else json.dumps(answer)
         self.assertEqual(argv[2], "graphql")
         payload = json.loads(data)
@@ -503,6 +509,46 @@ class BotRepoTests(unittest.TestCase):
         self.checks[8] = []
         self.resume("ship", "done", "prs_open: no checks")
         self.assertEqual(self.now, 150)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_actions_off_ends_the_wait_for_empty_checks(self):
+        self.begin()
+        self.checks, self.switch = {7: [], 8: []}, {"enabled": False}
+        self.resume("ship", "done", "prs_open: no checks")
+        self.assertEqual((self.pauses, self.switch_reads), ([], [30]))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_any_other_actions_answer_keeps_the_wait(self):
+        def failure(kind):
+            return lambda: (_ for _ in ()).throw(ship.ReadFailed("checks_unverified", kind))
+
+        self.checks = {7: [], 8: []}
+        for label, answer in (("true", {"enabled": True}), ("null", {"enabled": None}), ("zero", {"enabled": 0}),
+                              ("text", {"enabled": "false"}), ("missing", {}), ("list", []), ("not_json", "{bad"),
+                              ("network", failure("network")), ("not_found", failure("not_found"))):
+            with self.subTest(case=label):
+                self.now, self.switch = 0, answer
+                for record in (self.pauses, self.switch_reads, self.pulls):
+                    record.clear()
+                self.begin()
+                self.resume("ship", "done", "prs_open: no checks")
+                self.assertEqual((self.pauses, self.switch_reads), ([30, 30], [30]))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_actions_off_still_waits_beside_a_reporter_or_an_unread_list(self):
+        self.switch = {"enabled": False}
+        failed = [context("bot", "FAILURE")]
+        for label, checks in (
+                ("reporter", {7: [context("bot", "SUCCESS")], 8: lambda: failed if self.now else []}),
+                ("unread", {7: [], 8: lambda: failed if self.now else [{}]})):
+            with self.subTest(case=label):
+                self.now = 0
+                self.pauses.clear()
+                self.pulls.clear()
+                self.begin()
+                self.checks = checks
+                self.resume("ship", "refused", "checks_failed:bot")
+                self.assertEqual((self.pauses, self.switch_reads), ([30], []))
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_head_moves_or_closes_while_pending(self):
