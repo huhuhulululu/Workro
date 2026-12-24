@@ -230,7 +230,7 @@ class ReadBeforeSubmitTests(unittest.TestCase):
                 self.assertFalse(seen_bares[1].exists())
 
     def test_f_reads_of_the_collection_and_of_other_callers_are_as_today(self):
-        for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 1, 1)):
+        for site, reason, reads, pauses in (("own", "ls_remote_failed", 5, 4), ("rules", "cursor_fetch_failed", 3, [1.0, 2.0, 5.0])):
             with self.subTest(site=site):
                 name, sent = f"collect-{site}", []
                 ledger = Ledger(str(self.fx.root / f"state-{name}"))
@@ -248,7 +248,8 @@ class ReadBeforeSubmitTests(unittest.TestCase):
 
                 result = cursor_cloud.collect_cursor_cloud(ex, ledger=ledger, placement="claude_cloud", config_dir=self.fx.config_dir, timeout_s=60.0,
                                                            poll_s=1.0, git_runner=runner, now=1700000010.0, sleep_fn=git.sleep, monotonic_fn=git.mono)
-                self.assertEqual((result.reason, len(failed), git.sleeps), (reason, reads, [1.0] * pauses))
+                expected_sleeps = [1.0] * pauses if isinstance(pauses, int) else pauses
+                self.assertEqual((result.reason, len(failed), git.sleeps), (reason, reads, expected_sleeps))
         git = Git("rules", range(1, 99))
         with patch.object(cursor_cloud, "time", wraps=cursor_cloud.time) as clock:
             clock.sleep.side_effect = AssertionError("paused")
