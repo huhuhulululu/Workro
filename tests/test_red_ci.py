@@ -161,6 +161,67 @@ class RedCiTests(unittest.TestCase):
         self.assertEqual((self.hosted.reruns, self.now), (1, 160 * 30))
         self.assertNotIn("limit", self.stderr.getvalue())
 
+    def test_rerun_limit_includes_time_waiting_for_the_reply(self):
+        def slow_reply():
+            self.now += 35
+
+        self.hosted.answers = [None, RED, None]
+        self.hosted.on_rerun = slow_reply
+        self.assertIs(self._settle(), self.result)
+        self.assertEqual((self.hosted.reruns, self.now), (1, 30 + 2700))
+
+    def test_job_or_run_read_past_limit_cannot_start_rerun(self):
+        for slow_endpoint in ("actions/jobs/101", f"actions/runs/{RUN}"):
+            with self.subTest(slow_endpoint=slow_endpoint):
+                self.hosted = FakeHosted()
+                self.hosted.answers = [None] * 89 + [RED]
+                self.now = 0
+                api = self.hosted.api
+
+                def slow_read(endpoint, body=None, *, reason):
+                    if endpoint == slow_endpoint:
+                        self.now += 35
+                    return api(endpoint, body, reason=reason)
+
+                self.hosted.api = slow_read
+                self.assertIs(self._settle(), self.result)
+                self.assertEqual((self.hosted.reruns, self.hosted.asked, self.now), (0, 90, 2705))
+
+    def test_last_sleep_uses_only_remaining_time(self):
+        def pending(task):
+            self.now += 1
+
+        self.hosted.checks = pending
+        self.assertIs(self._settle(), self.result)
+        self.assertEqual((self.now, self.sleeps[-1]), (2700, 2))
+
+    def test_log_arriving_at_limit_cannot_change_the_decision(self):
+        def slow_log(*args, **kwargs):
+            self.now += 30
+            return self._read_command(*args, **kwargs)
+
+        self.hosted.answers = [None] * 89 + [RED]
+        with mock.patch.object(ship, "read_command", slow_log):
+            res = self._second_red({101: pytest_log("test_late"), 201: UNREAD}, check_run(201))
+        self.assertIs(res, self.result)
+        self.assertEqual((self.now, self.reads), (2700, [(101, FLAG)]))
+        self.assertEqual(self.stderr.getvalue().count("limit"), 1)
+
+    def test_unexpected_check_answers_are_polled_again(self):
+        self.hosted.answers = [{}, False, [None], GREEN]
+        self.assertIs(self._settle(), self.result)
+        self.assertEqual((self.sleeps, self.hosted.reruns), ([30, 30, 30], 0))
+
+    def test_rerun_requires_integer_attempt_one_on_both_job_and_run(self):
+        for job, run in ((0, 1), (-1, 1), (True, 1), (1, True), (1, 1.0), (1, 2)):
+            with self.subTest(job=job, run=run):
+                self.hosted = FakeHosted()
+                self.hosted.answers = [RED, GREEN]
+                self.hosted.job["run_attempt"] = job
+                self.hosted.run["run_attempt"] = run
+                self.assertIs(self._settle(), self.result)
+                self.assertEqual((self.hosted.reruns, self.hosted.asked), (0, 2))
+
     def test_lost_rerun_answer_with_attempt_two_still_names_test(self):
         def lost():
             self.hosted.job["run_attempt"] = 2
@@ -243,6 +304,13 @@ class RedCiTests(unittest.TestCase):
         self.assertEqual(self.reads, [(101, FLAG), (201, FLAG), (202, FLAG)])
         self._assert_ended_at_once()
 
+    def test_python_extension_must_end_the_path(self):
+        log = "ERROR tests/test_client.pyc - Permission denied\nFAILED tests/test_client.py.bak\n"
+        self.assertIs(self._second_red({101: log}), self.result)
+        self.assertEqual(red_ci.failed_tests_text(self.hosted, PR, TIP), "")
+        self.logs = {101: "ERROR tests/test_client.py\n"}
+        self.assertIn("ERROR tests/test_client.py", red_ci.failed_tests_text(self.hosted, PR, TIP))
+
     def test_unreadable_log_unchanged_after_three_tries(self):
         self.assertIs(self._second_red({101: UNREAD}), self.result)
         self.assertEqual(self.reads, [(101, FLAG), (101, ()), (101, FLAG)])
@@ -254,6 +322,31 @@ class RedCiTests(unittest.TestCase):
                                check_run(601), check_run(602, name="part (py3.12, 1)"))
         self.assertEqual(res.decision["verify_failure_summary"]["lines"],
                          [f"FAILED tests/test_mod.py::{name} - AssertionError" for name in ("test_alpha", "test_beta")])
+
+    def test_later_error_messages_do_not_displace_an_earlier_test(self):
+        noise = "".join(f"ERROR    client:client.py:123 network timeout, retrying {i}\n" for i in range(350))
+        logs = {601: pytest_log("test_alpha"),
+                602: "= FAILURES =\n" + noise + "FAILED tests/test_mod.py::test_beta - AssertionError\n"}
+        res = self._second_red(logs, check_run(601), check_run(602))
+        self.assertEqual(res.decision["verify_failure_summary"]["lines"],
+                         [f"FAILED tests/test_mod.py::{name} - AssertionError" for name in ("test_alpha", "test_beta")])
+        feedback, _ = accept_policy.format_verify_failure_feedback(res.decision, failed_command=res.failed_command)
+        current = red_ci.failed_tests_text(self.hosted, PR, TIP)
+        for text in (feedback, current):
+            self.assertLessEqual(len(text.encode("utf-8")), 4096)
+            self.assertIn("tests/test_mod.py::test_alpha", text)
+            self.assertIn("tests/test_mod.py::test_beta", text)
+            self.assertIn("retrying 349", text)
+
+    def test_long_assertion_keeps_both_test_names_and_the_end_of_the_message(self):
+        log = "FAILED tests/test_mod.py::test_beta - " + "长" * 7000 + " end of assertion\n"
+        res = self._second_red({601: pytest_log("test_alpha"), 602: log}, check_run(601), check_run(602))
+        feedback, _ = accept_policy.format_verify_failure_feedback(res.decision, failed_command=res.failed_command)
+        for text in (feedback, red_ci.failed_tests_text(self.hosted, PR, TIP)):
+            self.assertLessEqual(len(text.encode("utf-8")), 4096)
+            self.assertIn("tests/test_mod.py::test_alpha", text)
+            self.assertIn("tests/test_mod.py::test_beta", text)
+            self.assertIn("end of assertion", text)
 
     def test_log_read_without_flag_when_flag_refused(self):
         res = self._second_red({101: {FLAG: UNREAD, (): pytest_log("test_old_gh")}})
