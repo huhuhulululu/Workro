@@ -17,6 +17,7 @@ from . import cursor_cloud, dispatch, host_reservations, intake_split, plan_chec
 DEFAULT_WAIT_DEADLINE_S = 12 * 60 * 60
 DEFAULT_POLL_INTERVAL_S = 5
 _PR_POLL_INTERVAL_S = 60
+_SETTLED_PR_POLL_INTERVAL_S = 600
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError)
 
 
@@ -251,8 +252,17 @@ def _pull_state(deps, repo, pr, cache, clock):
             state = "unreadable"
             if pr not in cache or cache[pr][1] != state:
                 print(f"workro go: could not read pull request #{pr} for {repo}", file=sys.stderr)
-        cache[pr] = (clock() + _PR_POLL_INTERVAL_S, state)
+        interval = _SETTLED_PR_POLL_INTERVAL_S if state == "settled" else _PR_POLL_INTERVAL_S
+        cache[pr] = (clock() + interval, state)
     return cache[pr][1]
+
+
+def _sweep_resumes(run_dir, journal):
+    """True if the sweep takes up this stopped run by itself, so it still needs its files."""
+    if journal["status"] != "running":
+        return False
+    from . import entry_sweep  # entry_sweep imports this module.
+    return entry_sweep.will_retry(run_dir, journal, journal["repo"])
 
 
 def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
@@ -278,6 +288,8 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 if lock == "not_held":
                     continue
                 raise
+            if doc.get("parts"):
+                continue  # Each part of a split order is a run and holds its own files.
             run, repo = doc["run"], doc["repo"]
             if run == journal["run"] or repo != journal["repo"]:
                 continue
@@ -305,7 +317,7 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
             elif not (open_prs or active or unreadable or lock == "unknown"):
                 if doc["status"] == "refused" and not started:
                     continue
-                if lock == "not_held":
+                if lock == "not_held" and not _sweep_resumes(peer, doc):
                     continue
                 if not doc["deferred"] and (named or (doc["phase"], doc["status"]) == ("ship", "done")):
                     continue
@@ -379,7 +391,7 @@ def before_phase(run_dir, journal, *, deps, save):
     waiting = dict(phase="drive", status="waiting", reason="awaiting_files",
                    next_command=deps.manual_command("resume", journal), updates={})
     while True:
-        blockers = _find_blockers(run_dir, journal, my_order, files, deps, cache, clock)
+        blockers = {} if journal.get("parts") else _find_blockers(run_dir, journal, my_order, files, deps, cache, clock)
         remaining = limit - clock()
         if not blockers:
             if previous is not None and remaining <= 0:
@@ -400,6 +412,8 @@ def before_phase(run_dir, journal, *, deps, save):
     if journal["base_sha"] and journal["reason"] != "awaiting_files":
         return None
     ready = dict(status="running", reason="", next_command="", base_sha="")
+    if journal["reason"] == "awaiting_files":
+        ready.update(engine_commit="", engine_prepared=False)  # The live engine can have changed during the wait.
     if any(journal.get(k) != v for k, v in ready.items()):
         journal.update(ready)
         save(path, journal)
