@@ -67,7 +67,7 @@ def go(mode, *argv):
         stubs["announce_state_dir"] = lambda deps, state_dir: os._exit(KILLED)
     if mode == "noisy":  # A later message must not reach standard output either.
         stubs["_handoff"] = lambda self, *a, **kw: print("later message", file=sys.stderr, flush=True) or dict(HALT)
-    with mock.patch.multiple(cli._GoDeps, **stubs), \
+    with mock.patch.multiple(cli._GoDeps, **stubs), mock.patch.object(cli, "_scan_soon"), \
             mock.patch.object(entry, "_write_json", write_then_die if mode == "journal" else write):
         return cli.main(list(argv))
 
@@ -79,6 +79,9 @@ class GoRunIdTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
         self.root = self.tmp / "state"
+        scan = mock.patch.object(cli, "_scan_soon")
+        scan.start()
+        self.addCleanup(scan.stop)
 
     def start(self, deps):
         return entry.start(GOAL, REPO, risk="normal", state_root=self.root, deps=deps)

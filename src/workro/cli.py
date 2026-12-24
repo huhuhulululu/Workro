@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -943,7 +944,9 @@ def _build_parser():
         "--resume",
         "--stop",
         (("--sweep",), {"action": "store_true"}),
+        (("--check",), {"action": "store_true", "help": "With --sweep: only print what a scan would do (exit 0), or nothing (exit 3)."}),
         (("--auto-resume",), {"help": argparse.SUPPRESS}),
+        (("--detached",), {"action": "store_true", "help": argparse.SUPPRESS}),
     ))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
@@ -2101,6 +2104,9 @@ class _GoBaseShaTryFailed(Exception):
 class _GoDeps:
     wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
     sweeping = False
+    detached = False  # Nobody reads the output of a scan that _scan_soon started.
+    launch_session = {}
+    _auto = False  # True for a resume that a scan started.
     notified_wait = None
     on_wait = None
     before_phase = None
@@ -2108,6 +2114,7 @@ class _GoDeps:
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)
         self.launch_session = {}
+        self._auto = getattr(args, "auto_resume", None) is not None
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self._launch, self._config_checked, self._wave_commit = None, False, None
@@ -2162,6 +2169,9 @@ class _GoDeps:
                 break
         raise entry.PhaseRefused("awaiting_files", self.resume_command())
 
+    def session_env(self):
+        return {**self.env, **self.launch_session}
+
     def announce_run(self, run_id):
         try:
             if sys.stderr is None:
@@ -2171,6 +2181,8 @@ class _GoDeps:
             # print() would send later messages to standard output, or fail again
             # and change the outcome or the exit code of the run.
             sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        if not self._auto:
+            _scan_soon(self.session_env())
         if not self._resuming:
             self._note_session_bot(run_id)
 
@@ -2216,6 +2228,13 @@ class _GoDeps:
                 return list(doc["state_dirs"])
 
         return self._observe_peer_registry(read) if timeout is None else read(timeout)
+
+    def read_state_dirs(self):
+        """Read the registry without its lock: the file is always replaced as a whole."""
+        cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
+        return host_reservations._read_registry_locked(cfg_dir)["state_dirs"]
+
+    def default_entry_dir(self): return Path(_state_dir()).resolve() / "entry"
 
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
@@ -2300,7 +2319,11 @@ class _GoDeps:
             return res
         self._check_launch_config()
         return entry_handoff.run(run_dir, journal, deps=deps)
-    def _ship(self, run_dir, journal, *, deps): self._bind(journal); return entry_ship.run(run_dir, journal, deps=deps)
+    def _ship(self, run_dir, journal, *, deps):
+        if not self._auto:
+            _scan_soon(self.session_env())
+        self._bind(journal)
+        return entry_ship.run(run_dir, journal, deps=deps)
     def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
     def origin(self): return notify.origin_from_env(self.env)
 
@@ -2563,13 +2586,12 @@ class _GoDeps:
     def notify(self, run_dir, fields, origin, message_type):
         if self.notified_wait and fields["state"] == "waiting" and fields["reason"] == self.notified_wait:
             return
-        launch_session = getattr(self, "launch_session", None) or {}
-        env = {**self.env, **launch_session}
+        env = self.session_env()
         if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd
         # Every message of a run ends a wait of its starter, and a status message wakes nobody.
         return notify.notify(run_dir, fields, origin, "handoff", env=env,
                              same_session_to_stderr=self.sweeping,
-                             resumed_by_sweep=bool(launch_session),
+                             resumed_by_sweep=self.detached or bool(self.launch_session),
                              timeout_s=1 if self.sweeping else notify.DEFAULT_TIMEOUT_S)
 
 
@@ -2591,19 +2613,64 @@ def _go_deferred(state_root, run_id):
     return list(deferred) if isinstance(deferred, list) else []
 
 
-def _sweep_before_start(repo):
-    # Bound the entire scan, including filesystem reads and any notification calls.
+_SCAN_LIMIT_S = 120
+SCAN_LOCK_FILENAME = "go-scan.lock"
+
+
+def _scan_soon(env):
+    """Start a detached scan of all repos. A caller without a session or a registry starts none."""
     try:
-        if not host_reservations.registry_path().exists():
+        if (any(not str(env.get(name) or "").strip() for name in ORCA_SESSION_ENV)
+                or not host_reservations.registry_path(resolve_config_dir(env=env)).exists()):
             return
-        scan = subprocess.run([_workro_bin(), "go", "--sweep", "--repo", repo], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=3)
-        if scan.stderr:
-            sys.stderr.write(scan.stderr)
-        elif scan.returncode:
-            print("workro go: sweep failed", file=sys.stderr)
-    except Exception as exc:
-        print(f"workro go: sweep failed ({type(exc).__name__})", file=sys.stderr)
+        subprocess.Popen([_workro_bin(), "go", "--sweep", "--detached"], env=entry_sweep.child_env(env),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass  # The next event or the scheduled scan sees the same state.
+
+
+@contextlib.contextmanager
+def _scan_lock():
+    """Yield True if this is the only scan. The kernel frees the lock of a killed scan."""
+    fd = os.open(resolve_config_dir() / SCAN_LOCK_FILENAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("the scan lock is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _end_scan(signum, frame):
+    raise SystemExit(f"workro go: sweep ended after {_SCAN_LIMIT_S} seconds")
+
+
+def _run_sweep(args, deps):
+    if not host_reservations.registry_path().exists():
+        _emit({})
+        return 3 if args.check else 0
+    if args.check:
+        due = entry_sweep.check(deps)
+        _emit(due)
+        return 0 if due else 3
+    deps.sweeping, deps.detached = True, args.detached
+    results = {}
+    with _scan_lock() as alone:
+        if alone:
+            previous = signal.signal(signal.SIGALRM, _end_scan)
+            signal.alarm(_SCAN_LIMIT_S)
+            try:
+                results = entry_sweep.sweep(args.repo, deps, _workro_bin(), orca_session_env_error)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+    _emit(results)
+    return 0
 
 
 def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
@@ -2615,9 +2682,8 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
         if args.stop is not None:
             return _emit_result(*entry_sweep.stop(state_root, args.stop))
         if args.sweep:
-            deps.sweeping = True
             try:
-                return _emit_result(0, entry_sweep.sweep(args.repo, deps, _workro_bin(), orca_session_env_error))
+                return _run_sweep(args, deps)
             except Exception as exc:
                 print(f"workro go: sweep failed ({getattr(exc, 'code', type(exc).__name__)})", file=sys.stderr)
                 _emit({"reason": "sweep_failed"})
@@ -2630,12 +2696,14 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
             with _with_env({}, remove=deps.launch_session):
                 result = entry.resume(args.resume, state_root=state_root, deps=deps, auto_repo=args.auto_resume)
         else:
-            _sweep_before_start(args.repo)
             result = entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(delivery.accept._redact_error_text(str(exc)), file=sys.stderr)
         result = entry._refused("handoff", "entry_state_unavailable")
     run_id = deps._run if deps else args.resume or ""
+    # run.lock is free again. A refused automatic resume must not start the scan that would start it again.
+    if deps and run_id and (args.auto_resume is None or result["status"] == "done"):
+        _scan_soon(deps.session_env())
     journal = _go_journal(state_root, run_id)
     _emit({"run": run_id, **{k: result[k] for k in ("phase", "status", "reason", "next_command")},
            "deferred": _go_deferred(state_root, run_id),
@@ -2659,8 +2727,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             if args.auto_resume is not None and args.resume is None:
                 parser.error("--auto-resume requires --resume")
             if args.sweep:
-                if not args.repo or any(value is not None for value in (args.requirement, args.resume, args.stop)):
-                    parser.error("--sweep requires only --repo")
+                if any(value is not None for value in (args.requirement, args.resume, args.stop)):
+                    parser.error("--sweep cannot be combined with requirement, --resume, or --stop")
+                if args.check and args.detached:
+                    parser.error("--detached cannot be combined with --check")
+            elif args.check or args.detached:
+                parser.error("--check and --detached require --sweep")
             elif args.stop is not None:
                 if any(value is not None for value in (args.requirement, args.repo, args.resume)):
                     parser.error("--stop requires only a run id")

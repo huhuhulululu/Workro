@@ -30,6 +30,7 @@ def age(path):
 _DRIVER = """
 import os, signal, subprocess, sys
 from workro import cli, entry_ship
+cli._scan_soon = lambda env: None
 stage = sys.argv.pop(1)
 def interrupt(*args):
     os.kill(os.getpid(), signal.SIGKILL)
@@ -125,8 +126,10 @@ class SweepKillTests(go.GoEndToEndTests):
         children = []
         popen = subprocess.Popen
 
-        def capture(*args, **kwargs):
-            child = popen(*args, **kwargs)
+        def capture(cmd, *, env, **kwargs):
+            # The resumed driver must not leave a scan of its own behind.
+            env = dict(env, PYTHONPATH=str(go.ROOT_TREE / 'src'))
+            child = popen([sys.executable, '-B', '-c', _DRIVER, 'resume', *cmd[1:]], env=env, **kwargs)
             children.append(child)
             self.addCleanup(cleanup, child)
             return child
@@ -191,6 +194,7 @@ class SweepTests(unittest.TestCase):
         self.popen = subprocess.Popen
         self.launch = self.patch(mock.patch.object(subprocess, 'Popen'))
         self.patch(mock.patch.object(cli._GoDeps, 'landing', return_value=None))
+        self.scan_soon = self.patch(mock.patch.object(cli, '_scan_soon'))
 
     def patch(self, patch):
         self.addCleanup(patch.stop)
@@ -236,25 +240,19 @@ class SweepTests(unittest.TestCase):
         self.assertIn('orca_session_id:starter', argv)
         self.assertEqual(self.send.call_args.kwargs['env'], kw['env'])
 
-    def start_with_sweep(self):
-        run = subprocess.run
-
-        def run_sweep(cmd, *, timeout, **options):
-            self.assertEqual((cmd[1:], timeout), (['go', '--sweep', '--repo', REPO], 3))
-            return run(cmd, timeout=WAIT_SECONDS, **options)
-
-        with mock.patch.object(subprocess, 'Popen', self.popen), \
-                mock.patch.object(subprocess, 'run', side_effect=run_sweep), \
-                mock.patch.object(entry, 'start', return_value=entry._refused('handoff', 'new_run')) as start:
+    def start_run(self):
+        with mock.patch.object(entry, 'start', return_value=entry._refused('handoff', 'new_run')) as start:
             _, result, err = self.command('go', 'new', '--repo', REPO)
         self.assertEqual(result['reason'], 'new_run')
         start.assert_called_once()
         return err
 
     def test_automatic_sweep_precedes_new_start(self):
+        # No scan runs in the foreground of a start any more.
         self.save(reason='head_moved', status='refused', origin=None)
-        self.assertIn('example head_moved', self.start_with_sweep())
-        self.assertTrue((self.directory / 'sweep-notified').exists())
+        self.assertEqual(self.start_run(), '')
+        self.assertFalse((self.directory / 'sweep-notified').exists())
+        self.launch.assert_not_called()
 
     def test_same_session_sweep_prints_report_on_stderr(self):
         self.save(reason='head_moved', status='refused', origin='caller')
@@ -317,7 +315,9 @@ class SweepTests(unittest.TestCase):
         self.launch.assert_not_called()
 
     def test_consent_repo_age_and_closed_reasons(self):
-        for changes in (dict(repo='other/project'), dict(auto_resume=1), dict(status='waiting', reason='checks_timeout'),
+        self.save(repo='other/project')
+        self.assertEqual(self.sweep(), 'repo_policy_missing')
+        for changes in (dict(auto_resume=1), dict(status='waiting', reason='checks_timeout'),
                         dict(status='refused', reason='ship_refused: workro-ship: ship_busy extra'),
                         dict(phase='ship', status='refused', reason='checks_failed'), dict(status='done')):
             self.save(**changes)
@@ -776,6 +776,5 @@ class SweepTests(unittest.TestCase):
 
     def test_registry_failure_does_not_stop_start(self):
         host_reservations.registry_path().write_text('{')
-        err = self.start_with_sweep()
-        self.assertEqual(err.splitlines(), ['workro go: sweep failed (registry_unreadable)'])
+        self.assertEqual(self.start_run(), '')
         self.assertEqual(self.command('go', '--sweep', '--repo', REPO)[0], 1)

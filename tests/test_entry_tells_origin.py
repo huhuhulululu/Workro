@@ -62,7 +62,7 @@ class TellsOriginTests(unittest.TestCase):
         self.bot_list = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"result":{"bots":[]}}'))
         lookup = SimpleNamespace(run=self.bot_list, TimeoutExpired=subprocess.TimeoutExpired)
         for patch in (mock.patch.multiple(cli._GoDeps, **stubs), mock.patch.object(notify, "subprocess", orca),
-                      mock.patch.object(cli, "subprocess", lookup),
+                      mock.patch.object(cli, "subprocess", lookup), mock.patch.object(cli, "_scan_soon"),
                       mock.patch.object(cli.ship, "Hosted", return_value=mock.Mock(host="example.invalid")),
                       mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.root / "cfg"), "ORCA_CLI_COMMAND": "orca",
                                                    "WORKRO_STATE_DIR": str(self.root / "state")})):

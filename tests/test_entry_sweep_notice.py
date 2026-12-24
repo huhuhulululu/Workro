@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import time
 from unittest import mock
 import unittest
 
@@ -26,6 +28,10 @@ class SweepNoticeTests(unittest.TestCase):
         self.sweep = self.case.sweep
         self.send = self.case.send
 
+    def age_failure(self):
+        old = time.time() - 300
+        os.utime(self.case.directory / "notify.json", (old, old))
+
     def test_failed_then_sent_one_message_and_marker(self):
         self.send.side_effect = [FAILED, SENT]
         self.assertEqual(self.sweep(), "head_moved")
@@ -35,6 +41,10 @@ class SweepNoticeTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.kwargs["timeout"], 1)
         record = json.loads((self.case.directory / "notify.json").read_text())
         self.assertEqual(record["error"], "connection refused")
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.send.call_count, 1)
+        self.age_failure()
         self.assertEqual(self.sweep(), "head_moved")
         self.assertTrue(self.marker.exists())
         self.assertEqual(self.send.call_count, 2)
@@ -63,7 +73,7 @@ class SweepNoticeTests(unittest.TestCase):
 
         self.send.side_effect = overlap
         self.assertEqual(self.sweep(), "head_moved")
-        self.assertEqual(during_send, [("head_moved", False)])
+        self.assertEqual(during_send, [(None, False)])
         self.send.assert_called_once()
         self.assertTrue(self.marker.exists())
 
@@ -123,6 +133,9 @@ class SweepNoticeTests(unittest.TestCase):
         self.send.reset_mock()
         self.send.side_effect = None
         self.send.return_value = SENT
+        self.sweep()
+        self.send.assert_not_called()
+        self.age_failure()
         self.sweep()
         self.send.assert_called_once()
         self.assertTrue(self.marker.exists())
