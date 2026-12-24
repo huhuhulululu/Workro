@@ -592,7 +592,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
 
         orca_calls = self._read_log(self.orca_log)
         self.assertIn(
-            ["orchestration", "worker-stop", "--dispatch", "ctx_synth_blind_secondary_a1"],
+            ["orchestration", "worker-stop", "--environment", "local", "--dispatch", "ctx_synth_blind_secondary_a1"],
             orca_calls,
             orca_calls,
         )
@@ -958,7 +958,7 @@ class ReviewLegDeadlineDriverTests(_WorkroRunDriverBase, unittest.TestCase):
 
         orca_calls = self._read_log(self.orca_log)
         self.assertIn(
-            ["orchestration", "worker-stop", "--dispatch", "ctx_synth_blind_secondary_a1"],
+            ["orchestration", "worker-stop", "--environment", "local", "--dispatch", "ctx_synth_blind_secondary_a1"],
             orca_calls,
             orca_calls,
         )

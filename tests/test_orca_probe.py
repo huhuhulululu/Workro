@@ -144,7 +144,7 @@ class OrcaContractTests(unittest.TestCase):
     def test_worker_release_argv_contract(self) -> None:
         self.assertEqual(
             orca_probe.build_worker_release_argv("orca", "ctx_synth_0099"),
-            ["orca", "orchestration", "worker-release", "--dispatch", "ctx_synth_0099"],
+            ["orca", "orchestration", "worker-release", "--environment", "local", "--dispatch", "ctx_synth_0099"],
         )
 
 

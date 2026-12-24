@@ -881,7 +881,7 @@ def collect_local_review_aware(
             _call_timeouts.propagate = prior
 
     def stop_for_leg_timeout() -> Optional[str]:
-        stop_cmd = [orca_cmd, "orchestration", "worker-stop", "--dispatch", did]
+        stop_cmd = [orca_cmd, "orchestration", "worker-stop", "--environment", "local", "--dispatch", did]
         if bounded_call(stop_cmd, f"worker-stop {did}", check_leg=False) is None:
             return None
         return "review_leg_timeout"

@@ -241,7 +241,7 @@ def build_worker_release_argv(orca_cmd: str, dispatch_id: str) -> List[str]:
         raise ValueError("orca_cmd must be a canonical non-empty string")
     if not is_valid_dispatch_id(dispatch_id):
         raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
-    return [orca_cmd, *WORKER_RELEASE_SUBCOMMAND, "--dispatch", dispatch_id]
+    return [orca_cmd, *WORKER_RELEASE_SUBCOMMAND, "--environment", "local", "--dispatch", dispatch_id]
 
 
 def format_receipt_line(
