@@ -32,7 +32,7 @@ def batches(hosted, state):
         rows = hosted.pages(f"pulls?state={state}", UNREAD)
         for row in rows:
             ship.require(row["state"] == state and type(row["number"]) is int and row["number"] > 0, UNREAD)
-        return [row for row in rows if ship.has_batch_head(hosted.repo, row)]
+        return [row for row in rows if ship.is_batch(hosted.repo, row)]
     except (ship.Refused, KeyError, TypeError, AttributeError) as exc:
         raise ship.ReadFailed(UNREAD, kind_of(exc)) from None
 
@@ -41,7 +41,7 @@ def close(hosted, number):
     """Close the pull request of a batch. Return False if it was merged or closed before."""
     row = hosted.api(f"pulls/{number}", reason=UNREAD)
     ship.require(row["number"] == number and row["state"] in ("open", "closed"), UNREAD)
-    if row["state"] == "closed":
+    if row["state"] == "closed" or not ship.is_batch(hosted.repo, row):
         return False
     # Closing twice does no harm, so this write is repeated like a read.
     row = hosted.repeat(lambda timeout: hosted.api(f"pulls/{number}", {"state": "closed"}, reason=UNREAD,
@@ -54,7 +54,8 @@ def close_open(hosted):
     """Close every batch that a dead call left open. No other call carries one on."""
     for row in batches(hosted, "open"):
         try:
-            close(hosted, row["number"])
+            if close(hosted, row["number"]):
+                print(f"workro-ship: batch_closed #{row['number']}", file=sys.stderr)
         except (ship.Refused, KeyError, TypeError, AttributeError) as exc:
             kind = kind_of(exc)
             print(f"workro-ship: batch_still_open #{row['number']} {kind}", file=sys.stderr)
@@ -73,9 +74,33 @@ def naming(task):
         raise ship.Refused("ship_unverified", detail=f"#{task.pr}") from None
 
 
+MEMBER_REVIEW = """
+query($owner:String!, $name:String!, $pr:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$pr) { headRefOid isDraft reviewThreads(first:100) { totalCount nodes { isResolved } } }
+  }
+}
+"""
+
+
 def check_member(hosted, engine, task):
     ship.refuse_landed(hosted, engine, [task])
     hosted.check_open([task], queued=True)
+    owner, name = hosted.repo.split("/")
+    try:
+        pr = hosted.graphql(MEMBER_REVIEW, owner=owner, name=name, pr=task.pr)["repository"]["pullRequest"]
+        threads = pr["reviewThreads"]
+        total, nodes = threads["totalCount"], threads["nodes"]
+        ship.require(type(pr["isDraft"]) is bool and type(total) is int and total >= 0, UNREAD)
+        ship.require(isinstance(nodes, list) and all(type(node["isResolved"]) is bool for node in nodes), UNREAD)
+    except (ship.Refused, KeyError, TypeError, AttributeError) as exc:
+        raise ship.ReadFailed("threads_unverified", kind_of(exc)) from None
+    ship.require(pr["headRefOid"] == task.head, "pr_head_mismatch")
+    ship.require(not pr["isDraft"], "pr_draft")
+    ship.require(total <= 100, "too_many_threads")
+    if len(nodes) != total:
+        raise ship.ReadFailed("threads_unverified", "unreadable")
+    ship.require(all(node["isResolved"] for node in nodes), "unresolved_threads")
     ship.require(hosted.checks(task), "required_checks_not_green")
 
 

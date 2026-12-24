@@ -97,17 +97,18 @@ class ShipTest(unittest.TestCase):
         self.merge_tiers = []
         self.head_pulls = {}
 
-    def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST):
-        directory = self.root / f"evidence-{pr}"
+    def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST, child_run=None):
+        directory = self.root / child_run / "engine" if child_run else self.root / f"evidence-{pr}"
+        prefix = f"{child_run}-rev" if child_run else "review"
         ledger = Ledger(str(directory))
         binding = dict(repo=REPO, commit=base, sha=head, diff_sha256=diff, risk=risk)
         ledger.append(dict(binding, type="accept", node="writer", node_type="implement",
                            status="accepted", family="openai", model="gpt-synthetic"))
         if risk == "high" and not any(e["type"] == "handover" for e in ledger.read_events()):
-            _seed_review_split(ledger, REPO, "writer", [f"review-{family}" for family, _ in REVIEWERS])
+            _seed_review_split(ledger, REPO, "writer", [f"{prefix}-{family}" for family, _ in REVIEWERS])
         verdicts = []
         for family, model in REVIEWERS:
-            node = f"review-{family}"
+            node = f"{prefix}-{family}"
             report = f"{node}.json"
             verdict = dict(repo=REPO, base=base, tip=head, diff_sha256=diff, verdict="approve")
             (directory / report).write_text(json.dumps(verdict), encoding="utf-8")
@@ -571,7 +572,7 @@ class ShipTest(unittest.TestCase):
         squash = self.git_command("commit-tree", tree or f"{tip}^{{tree}}", "-p", base, "-m", "batch").decode().strip()
         batch = dict(number=90, state="closed", merged=True, merged_at="2025-01-01T00:00:00Z", merge_commit_sha=squash,
                      base=dict(ref="main", repo=dict(full_name=REPO)),
-                     head=dict(ref="workro/batch-1", sha=tip, repo=dict(full_name=REPO)))
+                     head=dict(ref=f"workro/batch-{tip}", sha=tip, repo=dict(full_name=REPO)))
         self.git_command("checkout", "-B", "main", squash)
         after = self.git_change(CHANGE, reset, "restore") if reset else squash
         gh = self.gh

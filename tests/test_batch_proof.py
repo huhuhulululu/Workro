@@ -71,7 +71,7 @@ class BatchWorld:
         """Squash the chain onto main as GitHub does. Return the merge commit."""
         merge = self.join(tree or f"{tip}^{{tree}}", parent or self.start)
         self.main(merge)
-        self.pull(BATCH, tip, **{"ref": "workro/batch-1", "merge": merge, **pull})
+        self.pull(BATCH, tip, **{"ref": f"workro/batch-{tip}", "merge": merge, **pull})
         return merge
 
     def run(self, argv, **kwargs):
@@ -206,10 +206,16 @@ class BatchProofTests(unittest.TestCase):
         self.assertEqual(self.reason(self.world.start), "batch_empty")
 
     def test_branch_of_another_repository_or_another_name(self):
-        for pull in (dict(repo="other/project"), dict(ref="workro/batch-"), dict(ref="topic")):
+        for pull in (dict(repo="other/project"), dict(ref="workro/batch-"), dict(ref="topic"),
+                     dict(ref="workro/batch-proof-impl"), dict(ref="workro/batch-" + "a" * 39),
+                     dict(ref="workro/batch-" + "a" * 41), dict(ref="workro/batch-" + "A" * 40)):
             with self.subTest(pull=pull):
                 self.world.land(self.world.chain(self.head), **pull)
                 self.assertIsNone(self.landing())
+        self.world.land(self.world.chain(self.head))
+        self.world.prs[BATCH]["base"]["ref"] = "other"
+        self.assertIsNone(self.landing())
+        self.world.prs[BATCH]["base"]["ref"] = "main"
         self.world.prs[BATCH]["head"]["repo"] = None
         self.assertIsNone(self.landing())
 
@@ -229,7 +235,7 @@ class BatchProofTests(unittest.TestCase):
         tip = self.world.chain(self.head)
         for state in ("open", "closed"):
             with self.subTest(state=state):
-                self.world.pull(BATCH, tip, ref="workro/batch-1", state=state)
+                self.world.pull(BATCH, tip, ref=f"workro/batch-{tip}", state=state)
                 self.assertIsNone(self.landing())
 
     def test_answer_that_cannot_be_understood_is_no_answer(self):
