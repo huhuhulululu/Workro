@@ -23,6 +23,7 @@ import urllib.request
 
 from tests.cli_harness import CliFlowMixin
 from workro import accept as workro_accept
+from workro import dispatch as workro_dispatch
 from workro import exec_local
 from workro.ledger import Ledger
 
@@ -647,6 +648,76 @@ class PushCredentialTests(CliFlowMixin, unittest.TestCase):
             self.assertNotIn(secret, json.dumps(rows_cli))
             self.assertNotIn(secret, stderr_cli)
         self.assertIn("[REDACTED]", stderr_cli)
+
+    def _accepted_with_one_fault(self, verb: str = "", fault=None):
+        """Accept impl-1 for a file:// push; the first git call with this verb gets the fault instead of real git."""
+        self._update_local_exec(push_url=f"file://{self.bare_remote}", remove_cred=True)
+        real, recorded = self._make_cred_exercising_runner(pr_number=310)
+        faults = [fault] if fault is not None else []
+
+        def runner(argv, cwd=None, env=None, timeout=None):
+            if faults and argv[0] == "git" and verb in argv:
+                hit = faults.pop()
+                if isinstance(hit, Exception):
+                    raise hit
+                return hit
+            return real(argv, cwd=cwd, env=env, timeout=timeout)
+
+        wt, tip_sha, _, _ = self.run_to_accept(dispatch_id="ctx_push_cred_1", runner=runner)
+        return wt, tip_sha, runner, recorded
+
+    def _rows_of(self, kind: str) -> list:
+        return [ev for ev in Ledger(self.state).read_events() if ev["type"] == kind]
+
+    def _remote_heads(self) -> list:
+        return self.git(self.bare_remote, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").splitlines()
+
+    def test_lost_network_keeps_the_approval_and_the_next_try_opens(self) -> None:
+        no_net = exec_local.CommandResult(128, "", "remote: ! [rejected] is no mark here\nfatal: unable to access the remote\n")
+        refused = exec_local.CommandResult(1, "", " ! [remote rejected] tip -> branch (hook declined)\n")
+        for verb, fault, reason in (
+            ("push", no_net, "git_push_failed"),
+            ("push", refused, "git_push_failed"),
+            ("push", subprocess.TimeoutExpired("git", 1), "git_push_failed"),
+            ("ls-remote", no_net, "ls_remote_failed"),
+        ):
+            with self.subTest(verb=verb, fault=fault):
+                self.tearDown()
+                self.setUp()
+                _wt, tip_sha, runner, _ = self._accepted_with_one_fault(verb, fault)
+                code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+                self.assertEqual((code, rows[0]["reason"]), (1, reason))
+                self.assertEqual([ev["reason"] for ev in self._rows_of("pr_open_failed")], [reason])
+
+                code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+                self.assertEqual(code, 0, rows)
+                self.assertTrue(rows[0]["opened"])
+                self.assertEqual(self._remote_heads(), [f"{tip_sha} refs/heads/{rows[0]['branch']}"])
+                self.assertEqual(self._rows_of("reject"), [])
+                self.assertEqual(len(self._rows_of("submit")), 1)
+
+    def test_kept_approval_does_not_cover_a_later_commit(self) -> None:
+        wt, _tip, runner, _ = self._accepted_with_one_fault("push", exec_local.CommandResult(128, "", "fatal: no network\n"))
+        self.assertEqual(self.invoke("open-pr", "impl-1", runner=runner)[1][0]["reason"], "git_push_failed")
+        self.git(wt, "commit", "--allow-empty", "-m", "later work")
+        code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "head_changed_after_accept"))
+        self.assertEqual(self._remote_heads(), [])
+
+    def test_other_work_on_the_remote_branch_voids_the_approval(self) -> None:
+        wt, tip_sha, runner, recorded = self._accepted_with_one_fault()
+        ref = f"refs/heads/{workro_dispatch.default_branch_for_node('impl-1')}"
+        other = self.git(wt, "commit-tree", f"{tip_sha}^{{tree}}", "-m", "other work")
+        self.git(wt, "push", str(self.bare_remote), f"{other}:{ref}")
+        code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "git_push_failed"))
+        self.assertEqual([ev["reason"] for ev in self._rows_of("reject")], ["git_push_failed"])
+        self.assertEqual(self._rows_of("pr_open_failed"), [])
+
+        code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "missing_accept"))
+        self.assertEqual(sum("push" in cmd for cmd, _cwd, _env in recorded), 1)
+        self.assertEqual(self._remote_heads(), [f"{other} {ref}"])
 
 
 if __name__ == "__main__":
