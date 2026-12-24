@@ -205,7 +205,7 @@ class CloudAskEndsTests(_WorkroRunClaudeCloudBase):
 
     # Acceptance A + E
     def test_a_idle_and_closed_session_ends_attempt_frees_seat_and_files(self) -> None:
-        for idx, status in enumerate(("idle", "closed", "ended")):
+        for idx, status in enumerate(("idle", "closed")):
             with self.subTest(session_status=status):
                 self.state_dir = self.tmp / f"state_a_{idx}_{status}"
                 self.dispatch_log = self.tmp / f"dispatch_a_{idx}.log"
@@ -278,9 +278,12 @@ class CloudAskEndsTests(_WorkroRunClaudeCloudBase):
                 now_box[0] += dt
             return mono, slp, sleeps
 
-        # 1. Session running, unknown, or unreadable (corrupt JSON / wrong dispatch_id / missing).
+        # 1. Session running, CLI-watcher ended/finished/stopped, unknown, or unreadable (corrupt JSON / wrong dispatch_id / missing).
         for label, payload in (
             ("running", {"dispatch_id": did, "status": "running"}),
+            ("ended", {"dispatch_id": did, "status": "ended"}),
+            ("finished", {"dispatch_id": did, "status": "finished"}),
+            ("stopped", {"dispatch_id": did, "status": "stopped"}),
             ("unknown", {"dispatch_id": did, "status": "unknown"}),
             ("wrong_id", {"dispatch_id": "other_sess", "status": "idle"}),
             ("corrupt", "{not-json"),
@@ -293,6 +296,27 @@ class CloudAskEndsTests(_WorkroRunClaudeCloudBase):
                 self.assertEqual(sleeps, [])
                 self.assertEqual(ledger.read_events(), before_events)
                 self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 1)
+                self.assertNotEqual(self._peer_blockers_for_shared_file(self.state_dir, "note.txt"), {})
+
+        # 1b. End-to-end driver reproducer: CLI watcher writes "ended" after local CLI exit while cloud session may still run.
+        self.state_dir = self.tmp / "state_b_cli_ended"
+        self.dispatch_log = self.tmp / "dispatch_b_cli_ended.log"
+        self.ask_sha_file = self.tmp / "sha_b_cli_ended.txt"
+        self.clock_path.write_text(json.dumps({"now": 100.0, "sleeps": []}), encoding="utf-8")
+        proc_ended = self._run_ask_driver(run_id="goaskbe", session_status="ended", dispatch_id="sess_b_ended")
+        self.assertNotEqual(proc_ended.returncode, 0, proc_ended.stderr)
+        ended_ledger = Ledger(str(self.state_dir))
+        ended_events = ended_ledger.read_events()
+        ended_node_evs = [ev for ev in ended_events if ev.get("node") == "goaskbe-impl"]
+        self.assertEqual(ended_node_evs[-1]["type"], "receipt")
+        self.assertEqual((ended_node_evs[-1]["state"], ended_node_evs[-1]["status"]), ("writer_unconfirmed", "needs_human"))
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ended_ledger), 1)
+        self.assertNotEqual(self._peer_blockers_for_shared_file(self.state_dir, "note.txt"), {})
+        self.assertEqual(self._dispatch_count(), 1)
+        # Restore state_dir/ledger for remaining subtests.
+        self.state_dir = Path(ledger.state_dir)
+        self.dispatch_log = self.tmp / "dispatch_count.log"
+        self.ask_sha_file = self.tmp / "ask_sha.txt"
 
         # 2. Branch unreadable: bounded missing-observation retries, then stays held.
         self._write_session_file(did, {"dispatch_id": did, "status": "idle"})

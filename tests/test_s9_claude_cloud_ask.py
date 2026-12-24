@@ -326,16 +326,17 @@ class ClaudeCloudAskTests(cc.ClaudeCloudAdapterTests):
         self.assertEqual(cres.outcome, "needs_human")
         self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 1)
         mono, slp = self._clock(200.0)
-        # Missing session or running session keeps the attempt unconfirmed and held.
+        # Missing session, running session, or CLI-watcher terminal statuses keep the attempt unconfirmed and held.
         self.assertIsNone(cursor_cloud.confirm_claude_ask_end(
             ledger, "ask-h", config_dir=self.config_dir, git_runner=self._ask_git(spec, diff=_ASK_ROW, calls=[]),
             now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
         ))
-        self._write_session(ledger.state_dir, res.dispatch_id, "running")
-        self.assertIsNone(cursor_cloud.confirm_claude_ask_end(
-            ledger, "ask-h", config_dir=self.config_dir, git_runner=self._ask_git(spec, diff=_ASK_ROW, calls=[]),
-            now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
-        ))
+        for held_status in ("running", "ended", "finished", "stopped"):
+            self._write_session(ledger.state_dir, res.dispatch_id, held_status)
+            self.assertIsNone(cursor_cloud.confirm_claude_ask_end(
+                ledger, "ask-h", config_dir=self.config_dir, git_runner=self._ask_git(spec, diff=_ASK_ROW, calls=[]),
+                now=1700000020.0, sleep_fn=slp, monotonic_fn=mono,
+            ), held_status)
         # Idle session with second file, modified/symlink CLOUD_ASK.md, or wrong trailer keeps the attempt held.
         self._write_session(ledger.state_dir, res.dispatch_id, "idle")
         mod_ask = f":100644 100644 {'a' * 40} {'c' * 40} M\x00CLOUD_ASK.md\x00"

@@ -1210,9 +1210,13 @@ def _poll_cursor_branch(
         slp(min(poll_s, rem))
 _CLAUDE_SESSION_ACTIVE = frozenset({"running", "queued", "pending", "in_progress", "starting"})
 _CLAUDE_SESSION_TERMINAL = frozenset({"ended", "finished", "stopped"})
-_CLAUDE_ASK_ENDED_STATUSES = _CLAUDE_SESSION_TERMINAL | frozenset({"closed", "idle"})
+_CLAUDE_ASK_ENDED_STATUSES = frozenset({"closed", "idle"})
 def _claude_ask_session_ended(state_dir: str, dispatch_id: Optional[str]) -> bool:
-    """True when the Claude session receipt explicitly answers closed, idle, or terminal."""
+    """True only when the Claude session itself explicitly answers closed or idle.
+
+    CLI-watcher terminal values (such as 'ended' written when the local CLI exits)
+    are treated as unknown because the cloud session may still be running.
+    """
     doc = _claude_session_doc(state_dir, dispatch_id)
     if doc is None:
         return False
@@ -2039,8 +2043,9 @@ def confirm_claude_ask_end(
 ) -> Optional[str]:
     """Confirm and record a Claude cloud ask attempt as failed with a confirmed end on same-look evidence.
 
-    Requires session closed/idle/ended, readable branch head, and base..head adding CLOUD_ASK.md alone
-    with this attempt's Workro-Attempt-UUID trailer. Never reads CLOUD_ASK.md content.
+    Requires the session itself to answer closed or idle (CLI-watcher 'ended' is treated as unknown),
+    readable branch head, and base..head adding CLOUD_ASK.md alone with this attempt's Workro-Attempt-UUID
+    trailer. Never reads CLOUD_ASK.md content.
     """
     from . import scheduler as _scheduler
     try:
