@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_wait, host_reservations, orca_probe, ship, split_worker
+from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, host_reservations, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
 from .accept_policy import ReviewRejected, load_review_state
 from .policy import resolve_config_dir
@@ -145,7 +145,7 @@ def _locks_free(directory, *, check=False, locked=False):
 
 
 def _idle(directory, *, check=False, locked=False):
-    if (directory / "stop").exists() or not _locks_free(directory, check=check, locked=locked):
+    if entry_parts.stopped(directory) or not _locks_free(directory, check=check, locked=locked):
         return False
     cutoff = time.time() - 120
     journal = directory / "journal.json"
@@ -173,9 +173,18 @@ def stop(root, run):
     journal = directory / "journal.json"
     if directory.is_symlink() or journal.is_symlink() or not journal.is_file():
         return 1, dict(reason="unknown_run")
+    # The stop file of a split order counts for its parts too, so it comes before theirs.
     (directory / "stop").touch(mode=0o600)
-    live = set()
-    for engine in _engines(directory):
+    live, engines = set(), _engines(directory)
+    try:
+        parts = [part for part in entry_parts.folders(entry_wait._read_regular_json(journal)).values()
+                 if part.is_dir() and not part.is_symlink()]
+    except _READ_ERRORS:
+        parts = []
+    for part in parts:
+        (part / "stop").touch(mode=0o600)
+        engines.extend(_engines(part))
+    for engine in engines:
         try:
             events, _, _, unknown = entry_wait._writer_activity(engine)
             live.update(unknown)
@@ -185,7 +194,7 @@ def stop(root, run):
                 if event.get("node_type") == "implement" or node.endswith("-impl"):
                     live.add(node)
         except _READ_ERRORS:
-            print(f"workro go: {run} unreadable ledger", file=sys.stderr)
+            print(f"workro go: {engine.parent.name} unreadable ledger", file=sys.stderr)
     return 0, dict(run=run, stop=True, live_writers=sorted(live))
 
 
@@ -311,6 +320,10 @@ def _evidence(directory, journal, mark):
         mark["deploy"][receipt.name] = _canonical_sha256(answers)
 
 
+def _read_pull(repo, pr):
+    return ship.Hosted(repo).api(f"pulls/{pr}", reason="pr_unverified")
+
+
 def _decision(directory, journal, repo, *, in_pause="paused"):
     if not _eligible(journal, repo):
         return None, None
@@ -320,10 +333,16 @@ def _decision(directory, journal, repo, *, in_pause="paused"):
             or any(c.get("engine_state_dir") and Path(c["engine_state_dir"]) not in engines for c in journal["children"])):
         return "unreadable_journal", None
     mark = dict(phase=journal["phase"], rows=0, ship={}, merges=journal["merges"], deploy={})
+    waits_for_parts = False
+    if journal.get("parts"):
+        mark["parts"] = entry_parts.progress(journal)
+        waits_for_parts = (journal["status"], journal["reason"]) == ("waiting", "parts_open")
     if problem := _evidence(directory, journal, mark):
         return problem, None
+    if waits_for_parts and not entry_parts.due(journal, _read_pull):
+        return None, None
     by_engine = _engine_resume(journal, directory)
-    if (not by_engine and journal["reason"] not in _RETRY.get(journal["status"], ())
+    if (not waits_for_parts and not by_engine and journal["reason"] not in _RETRY.get(journal["status"], ())
             and not _collect_limit_resume(journal, directory)):
         return None, None
     # A ship phase and a waiting run keep their own rules.
@@ -357,7 +376,7 @@ def _decision(directory, journal, repo, *, in_pause="paused"):
 def will_retry(directory, journal, repo):
     """True if the sweep takes this run up now or after a pause that is not over. Writes nothing."""
     try:
-        return (not (directory / "stop").exists()
+        return (not entry_parts.stopped(directory)
                 and _decision(directory, journal, repo, in_pause="resume")[0] == "resume")
     except _READ_ERRORS:
         return False
@@ -406,7 +425,7 @@ def resume_locked(directory, journal, deps, repo):
     previous = entry_wait._read_regular_json(path) if path.exists() else {}
 
     def check_stop():
-        if (directory / "stop").exists():
+        if entry_parts.stopped(directory):
             raise entry.PhaseRefused("stop_requested", deps.manual_command("resume", journal))
 
     def on_wait(reason=None, pr=None):
@@ -465,7 +484,7 @@ def resume_locked(directory, journal, deps, repo):
 def _failed_report(directory, journal):
     """Only a report that can be built from the journal can spend a retry slot."""
     try:
-        if (journal.get("auto_resume") is not True or (directory / "stop").exists()
+        if (journal.get("auto_resume") is not True or entry_parts.stopped(directory)
                 or not isinstance(journal.get("repo"), str) or not journal["repo"].strip()
                 or not _notify_failed(directory) or not _journal_fresh(directory / "journal.json")
                 or time.time() - (directory / "notify.json").stat().st_mtime <= _NOTICE_PAUSE):
@@ -537,7 +556,7 @@ def _run_folders(state_dirs, default_entry):
 
 def _look(directory, *, check=False):
     """Look twice at one run. Return its journal and what to do, or None for each that does not exist."""
-    if (directory / "stop").exists() or not directory.is_dir():
+    if entry_parts.stopped(directory) or not directory.is_dir():
         return None, None
     try:
         try:
@@ -545,6 +564,8 @@ def _look(directory, *, check=False):
         except _READ_ERRORS:
             # The immutable destination can authorize a warning only.
             journal = entry_wait._read_regular_json(directory / "origin.json")
+            if journal.get("parent") and not (directory / "journal.json").exists():
+                return None, None  # The split order was stopped while it made this folder, and makes it again.
         repo = journal.get("repo")
         if journal.get("status") == "done":
             if _failed_report(directory, journal) and _locks_free(directory, check=check):
@@ -575,12 +596,16 @@ def _look(directory, *, check=False):
 def _launch(directory, journal, executable, env, session_error):
     if (journal["phase"] in ("split", "drive") or journal.get("deferred")) and session_error(env["WORKRO_CONFIG_DIR"], env):
         return "orca_session_env_missing"
-    cmd = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", directory.name,
-           "--auto-resume", journal["repo"]]
-    with (directory / "resume.log").open("ab") as output:
-        subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=output,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+    spawn(directory, executable, env, "--auto-resume", journal["repo"])
     return "resume"
+
+
+def spawn(directory, executable, env, *options):
+    """Start a detached resume of one run, with its output in the folder of the run."""
+    cmd = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", directory.name, *options]
+    with (directory / "resume.log").open("ab") as output:
+        return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def check(deps):

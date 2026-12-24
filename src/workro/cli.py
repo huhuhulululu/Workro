@@ -19,7 +19,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_ship, entry_wait, host_reservations, notify, plane_status, ship, signature_request
+from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_parts, entry_ship, entry_wait, host_reservations, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import entry_sweep
 from . import doctor as workro_doctor
@@ -947,6 +947,7 @@ def _build_parser():
         (("--check",), {"action": "store_true", "help": "With --sweep: only print what a scan would do (exit 0), or nothing (exit 3)."}),
         (("--auto-resume",), {"help": argparse.SUPPRESS}),
         (("--detached",), {"action": "store_true", "help": argparse.SUPPRESS}),
+        (("--part",), {"action": "store_true", "help": argparse.SUPPRESS}),
     ))
     _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
     sub.add_parser("next")
@@ -2103,6 +2104,7 @@ class _GoBaseShaTryFailed(Exception):
 
 class _GoDeps:
     wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
+    parts_as_runs = True  # Each part of a split order is a run of its own.
     sweeping = False
     detached = False  # Nobody reads the output of a scan that _scan_soon started.
     launch_session = {}
@@ -2325,6 +2327,8 @@ class _GoDeps:
         self._bind(journal)
         return entry_ship.run(run_dir, journal, deps=deps)
     def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
+    def part_lock(self, run_dir): return _GoRunLock(run_dir, create=True)
+    def start_part(self, run_dir): return entry_sweep.spawn(run_dir, _workro_bin(), self.session_env(), "--part")
     def origin(self): return notify.origin_from_env(self.env)
 
     def checkout(self, repo):
@@ -2586,6 +2590,9 @@ class _GoDeps:
     def notify(self, run_dir, fields, origin, message_type):
         if self.notified_wait and fields["state"] == "waiting" and fields["reason"] == self.notified_wait:
             return
+        # A scan sends what the split order has not told for a while, even if that one still works.
+        if not self.sweeping and entry_parts.hold_report(Path(run_dir), fields, origin):
+            return "failed"
         env = self.session_env()
         if not env.get("ORCA_CLI_COMMAND") and (orca_cmd := _resolve_local_orca_cmd(None, env)) != "orca": env["ORCA_CLI_COMMAND"] = orca_cmd
         # Every message of a run ends a wait of its starter, and a status message wakes nobody.
@@ -2691,10 +2698,10 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
         if args.resume is not None:
             # Only split, drive and notifications borrow the sweeper's session.
             # Handoff must still see a caller outside the starter's session.
-            if args.auto_resume is not None:
+            if args.auto_resume is not None or args.part:
                 deps.launch_session = {k: deps.env.pop(k) for k in ORCA_SESSION_ENV if k in deps.env}
             with _with_env({}, remove=deps.launch_session):
-                result = entry.resume(args.resume, state_root=state_root, deps=deps, auto_repo=args.auto_resume)
+                result = entry.resume(args.resume, state_root=state_root, deps=deps, auto_repo=args.auto_resume, part=args.part)
         else:
             result = entry.start(args.requirement, args.repo, risk=args.risk, state_root=state_root, deps=deps)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
@@ -2707,7 +2714,7 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     journal = _go_journal(state_root, run_id)
     _emit({"run": run_id, **{k: result[k] for k in ("phase", "status", "reason", "next_command")},
            "deferred": _go_deferred(state_root, run_id),
-           "prs": entry_bot_repo.pr_links(journal.get("repo"), journal.get("children") or [])})
+           "prs": entry_bot_repo.pr_links(journal.get("repo"), entry_parts.children(journal))})
     return entry.exit_code(result)
 
 
@@ -2726,6 +2733,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "go":
             if args.auto_resume is not None and args.resume is None:
                 parser.error("--auto-resume requires --resume")
+            if args.part and (args.resume is None or args.auto_resume is not None):
+                parser.error("--part requires --resume and cannot be combined with --auto-resume")
             if args.sweep:
                 if any(value is not None for value in (args.requirement, args.resume, args.stop)):
                     parser.error("--sweep cannot be combined with requirement, --resume, or --stop")

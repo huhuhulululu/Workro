@@ -65,6 +65,7 @@ class BotRepoTests(unittest.TestCase):
         self.api = mock.Mock(side_effect=lambda path, *, reason: self.pulls[int(path.split("/")[1])])
         self.forbidden = {name: mock.Mock(side_effect=AssertionError(name)) for name in ("request_signature", "ship", "deploy")}
         stubs = dict(
+            parts_as_runs=False,  # These tests keep the waves of old runs.
             checkout=lambda deps, repo: self.calls.append("checkout") or str(root), _handoff=self.handoff,
             prepare_engine=lambda deps, *a, **kw: ("", False), engine_commit=lambda deps, journal: "",
             base_sha=lambda deps, repo: self.main, base_contains=lambda deps, repo, base, commits: base in commits,

@@ -260,6 +260,7 @@ class GoEndToEndTests(unittest.TestCase):
                   mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0.0),
                   mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 0.01),
                   mock.patch.object(cli, "_scan_soon"),
+                  mock.patch.object(cli._GoDeps, "parts_as_runs", False),  # These tests keep the waves of old runs.
                   mock.patch.object(cli.subprocess, "run", side_effect=b_sub)):
             p.start(); self.addCleanup(p.stop)
 
