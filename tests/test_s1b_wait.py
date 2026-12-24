@@ -15,7 +15,7 @@ from unittest import mock
 from tests._helpers_cli_run import git_identity_env
 from tests.test_s1b_entry import pause_after_drive
 from tests.test_split_one_failure import _failing_git
-from workro import cli, entry, entry_wait, host_reservations, intake_split
+from workro import cli, entry, entry_sweep, entry_wait, host_reservations, intake_split
 
 REPO = entry.GO_REPOS[0]
 GOAL = "Deliver one focused change."
@@ -1459,6 +1459,87 @@ class EntryWaitTests(unittest.TestCase):
         self.assertEqual((res["reason"], res["updates"]["base_sha"]), ("awaiting_ship", sha))
         journal = json.loads(journal_path.read_text())
         self.assertEqual((journal["started_at"], journal["base_sha"], journal["children"][0]["base_sha"]), (started, sha, sha))
+
+    def _set_journal(self, run_dir, **fields):
+        path = run_dir / "journal.json"
+        entry._write_json(path, dict(json.loads(path.read_text()), **fields))
+
+    def test_dead_running_peer_that_the_sweep_resumes_keeps_its_files(self):
+        deps = self._wait_deps()
+        peer = self._make_peer_run("peer", plan_specs=deps._specs)
+        self._set_journal(peer, auto_resume=True)
+        res, msg = self._start(deps)
+        self.assertEqual(res["reason"], "awaiting_files")
+        self.assertIn("waiting for dead run peer", msg)
+        caller, = [p.name for p in (self.state / "entry").iterdir() if p != peer]
+        # The sweep also retries this refusal, but only a running peer keeps its files.
+        self._set_journal(peer, status="refused", reason="run_busy")
+        self.assertTrue(entry_sweep.will_retry(peer, json.loads((peer / "journal.json").read_text()), REPO))
+        journal = json.loads((self.state / "entry" / caller / "journal.json").read_text())
+        find = lambda: entry_wait._find_blockers(
+            self.state / "entry" / caller, journal, (journal["started_at"], caller), {"src/pkg/alpha.py"}, deps, {}, deps.clock)
+        self.assertEqual(find(), {})
+        self._set_journal(peer, status="running", reason="")
+        self.assertEqual(set(find()), {"peer"})
+        self._set_journal(peer, auto_resume=False)
+        self.assertEqual(find(), {})
+        self._set_journal(peer, auto_resume=True)
+        (peer / "stop").touch()
+        self.assertEqual(self._resume(caller, deps)[0]["reason"], "awaiting_ship")
+
+    def test_engine_is_cleared_only_after_a_wait(self):
+        def kill(*_args):
+            raise KeyboardInterrupt()
+
+        for case, name in (("waited", "alpha"), ("interrupted", "beta"), ("no_wait", "shared")):
+            with self.subTest(case=case):
+                deps = self._wait_deps(deadline=30, specs=[{"id": name, "allowed_files": [f"src/pkg/{name}.py"]}])
+                peer = self._make_peer_run(f"peer-{case}", plan_specs=deps._specs)
+                own = self._make_peer_run(f"own-{case}", started_at=1_700_000_005.0, plan_specs=deps._specs)
+                self._set_journal(own, engine_commit="a" * 40, engine_prepared=True)
+                with contextlib.ExitStack() as held:
+                    if case != "no_wait":
+                        held.enter_context(self._hold_run_lock(peer))
+                        deps._on_sleep = kill if case == "interrupted" else lambda *_args: held.close()
+                    if case == "interrupted":
+                        with self.assertRaises(KeyboardInterrupt):
+                            self._resume(own.name, deps)
+                        held.close()
+                        self.assertEqual(json.loads((own / "journal.json").read_text())["engine_commit"], "a" * 40)
+                    writes, write = [], entry._write_json
+                    with mock.patch.object(entry, "_write_json",
+                                           side_effect=lambda path, doc: (writes.append(dict(doc)), write(path, doc))):
+                        self.assertEqual(self._resume(own.name, deps)[0]["reason"], "awaiting_ship")
+                expected = ("a" * 40, True) if case == "no_wait" else ("", False)
+                drive, = deps.drive_journals
+                self.assertEqual((drive["engine_commit"], drive["engine_prepared"]), expected)
+                for doc in writes:
+                    if doc["status"] == "running" and not doc["base_sha"]:
+                        self.assertEqual((doc["engine_commit"], doc["engine_prepared"]), expected)
+
+    def test_settled_pull_request_is_asked_again_after_ten_minutes(self):
+        for info, state, seconds in (({"state": "closed"}, "settled", 600), ({"state": "open"}, "open", 60)):
+            with self.subTest(state=state):
+                clock, cache = _FakeClock(), {}
+                deps = mock.Mock(pull=mock.Mock(return_value=info))
+                for step, calls in ((0, 1), (seconds - 1, 1), (1, 2)):
+                    clock.now += step
+                    self.assertEqual(entry_wait._pull_state(deps, REPO, 17, cache, clock), state)
+                    self.assertEqual(deps.pull.call_count, calls)
+
+    def test_split_order_neither_blocks_nor_waits(self):
+        deps = self._wait_deps()
+        peer = self._make_peer_run("peer", plan_specs=deps._specs)
+        own = self._make_peer_run("own", started_at=1_700_000_005.0, plan_specs=deps._specs)
+        with self._hold_run_lock(peer):
+            self.assertEqual(self._resume("own", deps)[0]["reason"], "awaiting_files")
+            for holder in (own, peer):
+                with self.subTest(parts=holder.name):
+                    self._set_journal(own, phase="drive", status="running", reason="", base_sha=self.sha1, children=[])
+                    self._set_journal(holder, parts=["part-1"])
+                    res, msg = self._resume("own", deps)
+                    self.assertEqual((res["reason"], msg), ("awaiting_ship", ""))
+                    self._set_journal(holder, parts=[])
 
     def test_hermetic_deps_without_peer_methods_and_legacy_self_resume(self) -> None:
         # When peer discovery methods are absent on deps, no registry is opened or created even if WORKRO_CONFIG_DIR is set.
