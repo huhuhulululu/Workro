@@ -13,6 +13,11 @@ from .accept_core import *
 from .accept_paths import *
 from .scheduler import HIGH_RISK_REVIEW_ROLES, replay_lineage
 
+REVIEW_TESTING_INSTRUCTION = (
+    "Do not rerun the full suite; run only targeted commands "
+    "needed to reproduce or rule out a specific finding."
+)
+
 def parse_push_credential(raw: Any, *, forbidden_roots: Sequence[Union[str, Path]] = (), push_url: Optional[str] = None) -> Tuple[Optional[PushCredential], Optional[str]]:
     """Validate operator push_credential fail-closed; when push_url is set, enforce exact host match."""
     in_roots = lambda c: bool(forbidden_roots and os.path.isabs(c) and any(os.path.realpath(c) == os.path.realpath(str(r)) or _is_path_within_dir(c, r) for r in forbidden_roots if r))
@@ -1437,7 +1442,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
                     f"{goal_comparison}"
                     "Verification commands:\n"
                     "The harness runs these automatically after approval. "
-                    "Do not rerun the full suite; run only targeted commands needed to reproduce or rule out a specific finding.\n"
+                    f"{REVIEW_TESTING_INSTRUCTION}\n"
                     + "\n".join(verify_commands) + "\n")
             if goal_comparison and placement != "local":
                 # Without a copy, a cloud dispatch refuses with review_task_text_unavailable; other reviewers do not need it.

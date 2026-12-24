@@ -926,6 +926,20 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         sub = [ev for ev in ledger.read_events() if ev.get("node") == "rev-1" and ev.get("type") == "submit"]
         return code, rows[0], (sub[-1] if sub else {})
 
+    def test_claude_review_sends_targeted_testing_requirement_once(self) -> None:
+        self._setup_claimed_routed_review(item_ref="item-review")
+        code, disp, _ = self._dispatch_claude_review_via_cli()
+        self.assertEqual((code, disp["status"]), (0, "submitted"), disp)
+        prompt = json.loads(self.captured_spec.read_text(encoding="utf-8"))["goal"]
+        targeted = (
+            "Do not rerun the full suite; run only targeted commands "
+            "needed to reproduce or rule out a specific finding."
+        )
+        ci = "The hosted CI runs the full suite."
+        self.assertEqual(prompt.count(targeted), 1)
+        self.assertEqual(prompt.count(ci), 1)
+        self.assertTrue(prompt.endswith(f"\n6. {targeted} {ci}\n"))
+
     def test_4_dispatch_through_execute_cursor_cloud_review_readonly_prompt_order_and_pre_submit_check(self) -> None:
         ledger, _, _ = self._setup_claimed_routed_review(item_ref="item-disp")
         code, disp, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
