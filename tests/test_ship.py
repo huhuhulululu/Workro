@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import hashlib
 import io
 import json
@@ -729,11 +730,27 @@ class ShipTest(unittest.TestCase):
         self.refuse("pr_head_mismatch")
         self.assertEqual(self.merges, [])
 
+    def test_s7_busy_repo_lock_skips_hosted_reads(self):
+        directory = self.state / accept_core._canonical_sha256(REPO.lower())
+        directory.mkdir(parents=True)
+        path = directory / "repo.lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            result = self.invoke()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ship_busy", result.stderr)
+            self.assertEqual(self.gh_requests, [])
+        finally:
+            os.close(fd)
+
     def test_s7_concurrent_invocation(self):
         def contender():
+            before = len(self.gh_requests)
             result = self.invoke()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("ship_busy", result.stderr)
+            self.assertEqual(self.gh_requests[before:], [])
 
         self.on_comment = contender
         self.success()
