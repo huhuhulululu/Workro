@@ -1041,20 +1041,26 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
     def test_resume_keeps_the_first_review_deadline(self):
         review_state = self.state_dir / "runs" / "t1" / "review-state.json"
         review_state.parent.mkdir(parents=True)
-        review_state.write_text(json.dumps({"started": time.time() - 721}), encoding="utf-8")
+        review_state.write_text(json.dumps({"started": time.time() - 86401}), encoding="utf-8")
         result = self._run_driver(["--retry-failed"])
         self.assertEqual(result.returncode, 20, result.stderr)
-        self.assertIn("12-minute coordination budget from joined review verdicts", result.stderr)
+        self.assertIn("24-hour coordination budget from joined review verdicts", result.stderr)
         self.assertEqual(self._read_log(self.workro_log), [])
+
+        # A clock that began 13 minutes ago is far inside the budget.
+        review_state.write_text(json.dumps({"started": time.time() - 13 * 60}), encoding="utf-8")
+        result = self._run_driver(["--retry-failed"])
+        self.assertNotIn("coordination budget from joined review verdicts", result.stderr)
+        self.assertNotEqual(self._read_log(self.workro_log), [])
 
     def test_resume_keeps_coordination_time_spent_before_the_writer_pause(self):
         review_state = self.state_dir / "runs" / "t1" / "review-state.json"
         review_state.parent.mkdir(parents=True)
-        # Only 10s since the writer finished, but 715s were already spent before it.
-        review_state.write_text(json.dumps({"started": time.time() - 10, "spent": 715.0, "writer_expiry_attempt": 2}), encoding="utf-8")
+        # Only 10s since the writer finished, but 86395s were already spent before it.
+        review_state.write_text(json.dumps({"started": time.time() - 10, "spent": 86395.0, "writer_expiry_attempt": 2}), encoding="utf-8")
         result = self._run_driver(["--retry-failed"])
         self.assertEqual(result.returncode, 20, result.stderr)
-        self.assertIn("12-minute coordination budget", result.stderr)
+        self.assertIn("24-hour coordination budget", result.stderr)
         self.assertEqual(self._read_log(self.workro_log), [])
 
     def test_resume_keeps_the_persisted_rework_writer_expiry(self):
@@ -1088,7 +1094,7 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertEqual(state["writer_expiry_attempt"], 2)
 
         # Resuming with --retry-failed must bound attempt 3's pre-submit coordination by the
-        # 12-minute coordination budget (not attempt 2's 60s writer_expires).
+        # 24-hour coordination budget (not attempt 2's 60s writer_expires).
         self._write_stubs(workro_overrides={
             "track_attempts": True,
             "review_verdict": "approve",
@@ -1096,7 +1102,7 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         })
         stopped = self._run_driver(["--retry-failed", "--timeout", "60"], review_budget=0.25)
         self.assertEqual(stopped.returncode, 20, stopped.stderr)
-        self.assertIn("12-minute coordination budget", stopped.stderr)
+        self.assertIn("24-hour coordination budget", stopped.stderr)
         self.assertNotIn("rework writer expiry", stopped.stderr)
 
     def test_failed_remote_rework_writer_and_stale_paused_state_resume_coordination_clock(self):
@@ -1168,7 +1174,7 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         # 3. Conversely, if a crashed driver left a long stale writer_expires after attempt 2 failed,
         #    pre-submit coordination for attempt 3 must still trip REVIEW_STOP_LOSS (not wait out writer_expires).
         review_state.write_text(json.dumps({
-            "writer_attempt": 1, "spent": 719.7, "writer_expires": time.time() + 1800.0, "writer_expiry_attempt": 2,
+            "writer_attempt": 1, "spent": 86399.7, "writer_expires": time.time() + 1800.0, "writer_expiry_attempt": 2,
         }), encoding="utf-8")
         # Reset ledger to the post-attempt-2 confirmed failure state.
         lp = self.state_dir / "ledger.jsonl"
@@ -1183,7 +1189,7 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         })
         bounded = self._run_driver(["--retry-failed", "--timeout", "1800"])
         self.assertEqual(bounded.returncode, 20, bounded.stderr)
-        self.assertIn("12-minute coordination budget", bounded.stderr)
+        self.assertIn("24-hour coordination budget", bounded.stderr)
         self.assertNotIn("rework writer expiry", bounded.stderr)
 
     def test_repo_typo_is_a_binding_rejection_without_retry(self):

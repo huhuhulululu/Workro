@@ -306,7 +306,7 @@ def _accepted_review_error(ledger, events, families, *, node, repo, base, tip, d
                                    diff=diff, writer_family=writer_family)
 
 
-REVIEW_STOP_LOSS = "review stop-loss elapsed (12-minute coordination budget from joined review verdicts)"
+REVIEW_STOP_LOSS = "review stop-loss elapsed (24-hour coordination budget from joined review verdicts)"
 REWORK_WRITER_EXPIRED = "rework writer expiry elapsed (persisted writer budget exhausted)"
 MAX_REVIEW_ROUNDS = 3
 MALFORMED_VERDICT = frozenset({"invalid_verdict_file", "invalid_verdict_schema", "missing_verdict_file",
