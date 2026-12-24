@@ -693,10 +693,17 @@ def _poll_ls_remote(
     sha = _valid_sha(parts[0]) if (len(raw_lines) == 1 and len(parts := raw_lines[0].split("\t")) == 2 and parts[1] == full_ref) else None
     return (sha, None) if sha is not None else (None, "cursor_precheck_invalid_ref" if strict else None)
 @contextlib.contextmanager
-def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = (), reread=_read_once):
+def _fetched_bare(
+    git_cmd: str, url: str, branch: str, commit_sha: str, state_dir: str, repo_roots: Sequence[str],
+    git_runner, timeout: float, *, push_credential=None, extra_fetch_args: Sequence[str] = (),
+    reread=_read_once, reread_fetch=None,
+):
     fn, parent = _wrap_git_runner(git_runner), os.path.join(state_dir, "cursor_scratch")
     fetch_args = ("--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched")
-    with _fetch_scratch_bare(git_cmd, url, fetch_args, parent, "bare-", repo_roots, fn, timeout, push_credential=push_credential, reread=reread) as (bare, home, scratch, run, ferr):
+    with _fetch_scratch_bare(
+        git_cmd, url, fetch_args, parent, "bare-", repo_roots, fn, timeout, push_credential=push_credential,
+        reread=reread if reread_fetch is None else reread_fetch,
+    ) as (bare, home, scratch, run, ferr):
         if ferr or not bare or not run:
             yield None, None, None, None, (ferr or "cursor_fetch_failed"); return
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
@@ -1188,7 +1195,11 @@ def _verify_rework_base(git_cmd: str, url: str, branch: str, receipt_sha: str, s
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     blob_filter = f"--filter=blob:limit={rule_bundle.MAX_RULE_BYTES + 1}"
     fetch_args = ("--depth=1", blob_filter) if tip_sha == receipt_sha else (blob_filter,)
-    with _fetched_bare(git_cmd, url, branch, tip_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=fetch_args, reread=reread) as (bare, home, scratch, run, ferr):
+    # Rework dispatch may retry the fetch but verifies the fetched tip only once.
+    with _fetched_bare(
+        git_cmd, url, branch, tip_sha, state_dir, repo_roots, git_runner, timeout,
+        push_credential=push_credential, extra_fetch_args=fetch_args, reread_fetch=reread,
+    ) as (bare, home, scratch, run, ferr):
         if ferr in _CRED_REFUSE_ERRORS: return None, None, ferr
         if ferr: return None, None, "rework_base_moved"
         if tip_sha != receipt_sha:

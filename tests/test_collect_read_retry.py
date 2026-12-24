@@ -11,7 +11,10 @@ import os
 import unittest
 from unittest.mock import patch
 
-from tests import test_cloud_review_delivery, test_cursor_cloud, test_remote_review, test_s9_cloud_clean_stop
+from tests import (
+    test_cloud_read_before_submit, test_cloud_review_delivery, test_cursor_cloud, test_remote_review,
+    test_s9_cloud_clean_stop,
+)
 from workro import cursor_cloud, exec_local, remote_dispatch
 from workro.ledger import Ledger
 
@@ -545,6 +548,15 @@ class RemoteCollectTests(FixtureCase):
                     result, _, s = self.collect(kind, "")
                 self.assertIn("invalid_push_credential", result.reason)
                 self.assertEqual((result.outcome, len(calls), s.sleeps), ("failed", 1, []))
+
+
+class ReworkBaseReadTests(FixtureCase):
+    def test_rework_rev_parse_timeout_rejects_before_submit_without_retry(self):
+        case = self.fixture(test_cloud_read_before_submit.ReadBeforeSubmitTests)
+        git = test_cloud_read_before_submit.Git("commit", (1,), how="timeout")
+        case.assert_refused(case.dispatch("rework", git), "rework_base_moved")
+        self.assertEqual(sum(site == "commit" for site, _ in git.calls), 1)
+        self.assertEqual(git.sleeps, [])
 
 
 class PostFetchGitReadTests(FixtureCase):
