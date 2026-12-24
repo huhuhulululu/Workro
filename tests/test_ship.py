@@ -95,6 +95,7 @@ class ShipTest(unittest.TestCase):
         self.dispatches = []
         self.merges = []
         self.merge_tiers = []
+        self.head_pulls = {}
 
     def evidence(self, pr, head, risk, *, base=BASE, diff=DIGEST):
         directory = self.root / f"evidence-{pr}"
@@ -280,6 +281,9 @@ class ShipTest(unittest.TestCase):
             return {"number": pr, "changed_files": len(files), "base": {"ref": "main", "repo": {"full_name": REPO}},
                     "head": {"sha": self.prs[pr]}, "merged": merged, "merge_commit_sha": SQUASH if merged else None,
                     "state": "closed" if merged or not self.prs[pr] else "open"}
+        if endpoint.startswith("commits/") and endpoint.endswith("/pulls"):
+            page = int(args[1].split("&page=")[1])
+            return self.head_pulls.get(endpoint.split("/")[1], [])[(page - 1) * 100:page * 100]
         if endpoint.startswith("commits/") and endpoint.endswith("/statuses"):
             sha = endpoint.split("/")[1]
             if self.head_statuses is not None:
@@ -553,6 +557,78 @@ class ShipTest(unittest.TestCase):
     def test_s1_queued_own_verdict(self):
         self.change_verdict(self.queued, tip=HEAD)
         self.refuse("verdict_tip_mismatch", preflight=True, queue=True)
+
+    def landed(self, *, tree=None, reset=None):
+        """Bind a reviewed head whose batch can land. Return the function that lands it."""
+        self.init_real_git()
+        base = self.git_change(CHANGE, "original\n", "item")
+        self.git_command("checkout", "--detach", base)
+        head = self.git_change(CHANGE, "reviewed change\n", "task change")
+        self.set_real_binding(base, base, head)
+        tip = self.git_merge_commit(self.git_merge(base, head), base, head)
+        squash = self.git_command("commit-tree", tree or f"{tip}^{{tree}}", "-p", base, "-m", "batch").decode().strip()
+        batch = dict(number=90, state="closed", merged=True, merged_at="2025-01-01T00:00:00Z", merge_commit_sha=squash,
+                     base=dict(ref="main", repo=dict(full_name=REPO)),
+                     head=dict(ref="workro/batch-1", sha=tip, repo=dict(full_name=REPO)))
+        self.git_command("checkout", "-B", "main", squash)
+        after = self.git_change(CHANGE, reset, "restore") if reset else squash
+        gh = self.gh
+
+        def with_batch(args, payload):
+            if args[1] == f"repos/{REPO}/pulls/90":
+                return batch
+            if args[1] == f"repos/{REPO}/git/commits/{squash}":
+                return dict(sha=squash, parents=[dict(sha=base)],
+                            tree=dict(sha=self.git_command("rev-parse", f"{squash}^{{tree}}").decode().strip()))
+            return gh(args, payload)
+
+        def land(at=None):
+            self.head_pulls[at or head] = [batch]
+            self.main = after
+
+        self.gh = with_batch
+        return land
+
+    def assert_landed(self, **options):
+        result = self.invoke(**options)
+        self.assertEqual((result.returncode, result.stderr.splitlines()[-1]), (1, "workro-ship: head_landed"))
+        self.assertEqual(self.merges, [])
+        self.assertNotIn("failure", self.calls)
+
+    def test_s1_landed_head_does_not_undo_a_later_change(self):
+        self.landed(reset="original\n")()
+        self.merge_result = "open"
+        self.assert_landed(check_only=True)
+        self.assert_landed()
+        self.assertEqual(self.calls, [])
+        # Without the read, the same call merges a tree that takes the later change of main back.
+        base, head = self.task["base_sha"], self.task["head"]
+        self.set_real_binding(base, self.main, head)
+        with patch.object(ship, "find_landing", return_value=None):
+            self.invoke()
+        self.assertEqual(self.merges, [["7", head, "--run", str(RUN)]])
+        self.assertEqual(self.git_command("show", f"{self.main}:{CHANGE}"), b"original\n")
+        self.assertEqual(self.git_command("show", f"{self.gate_tree}:{CHANGE}"), b"reviewed change\n")
+
+    def test_s7_head_lands_while_the_gate_runs(self):
+        self.on_comment = self.landed()
+        self.assert_landed()
+        self.assertEqual(self.calls, ["pending", "dispatch", "comment"])
+
+    def test_s1_queued_head_has_landed(self):
+        land = self.landed()
+        head, self.prs[6] = self.task["head"], self.task["head"]
+        self.queued = dict(self.task, pr=6)
+        self.task, self.prs[7] = self.evidence(7, OTHER, "high"), OTHER
+        land(head)
+        self.assert_landed(queue=True)
+        self.assertEqual(self.calls, [])
+
+    def test_s1_landing_without_an_answer_merges_nothing(self):
+        self.landed(tree="4b825dc642cb6eb9a060e54bf8d69288fbee4904")()
+        result = self.invoke()
+        self.assertEqual((result.returncode, result.stderr), (1, "workro-ship: landing_unverified squash_mismatch\n"))
+        self.assertEqual(self.calls, [])
 
     def test_s2_resume_after_dispatch(self):
         self.interrupt_at("gate")

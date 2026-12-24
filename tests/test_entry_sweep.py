@@ -185,6 +185,7 @@ class SweepTests(unittest.TestCase):
         self.send = self.patch(mock.patch.object(notify, '_send_cli', return_value='sent'))
         self.popen = subprocess.Popen
         self.launch = self.patch(mock.patch.object(subprocess, 'Popen'))
+        self.patch(mock.patch.object(cli._GoDeps, 'landing', return_value=None))
 
     def patch(self, patch):
         self.addCleanup(patch.stop)

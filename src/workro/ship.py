@@ -29,7 +29,7 @@ import tempfile
 import time
 import uuid
 
-from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store
+from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store, batch_proof
 from .ledger import Ledger, resolve_state_dir
 from .model_lineage import infer_family_from_model
 from .remote_dispatch import MISSING_READ_REASON, read_past_missing
@@ -58,6 +58,10 @@ def _load_deploy_gate():
     return module
 BASE_NOT_IN_MAIN = "task_base_not_in_main"
 MERGE_BASE_MISMATCH = "task_merge_base_mismatch"
+BATCH_PREFIX = "workro/batch-"
+HEAD_LANDED = "head_landed"
+LANDING_UNVERIFIED = "landing_unverified"
+SQUASH_UNPROVEN = "squash_mismatch"  # The kind of LANDING_UNVERIFIED for a member of a batch with a wrong squash.
 SHA = re.compile(r"[a-f0-9]{40}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
 GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*"
@@ -365,14 +369,14 @@ def read_command(argv, reason, *, env, data=None, timeout=READ_TIMEOUT):
 class Snapshot:
     """Fetch and construct temporary trees without changing the operator's checkout or refs."""
 
-    def __init__(self, engine, scratch, main, tasks, repeat):
+    def __init__(self, engine, scratch, main, tasks, repeat, *, commits=()):
         self.engine = engine
         self.env = dict(accept_core._clean_git_env(), GIT_NO_REPLACE_OBJECTS="1")
         objects = self.git("rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
         require(os.path.isabs(objects) and os.pathsep not in objects, "invalid_checkout")
         self.env.update(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
         fetch = ["git", "-C", engine, "fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
-                 "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks)]
+                 "--no-auto-maintenance", "--refmap=", "origin", main, *(task.head for task in tasks), *commits]
         # The kind of a failure is read from the untranslated error text.
         repeat(lambda timeout: read_command(fetch, "git_fetch_failed", env=dict(self.env, LC_ALL="C"), timeout=timeout))
         self.ranges = {task.head: self.check_ancestry(main, task) for task in tasks}
@@ -511,6 +515,8 @@ class Hosted:
 
     def repeat(self, read):
         """Repeat a failed read, up to five failures in a row or the deadline of the current wait."""
+        if self.interval is None:
+            return read(READ_TIMEOUT)
         failure = None
 
         def attempt():
@@ -546,11 +552,12 @@ class Hosted:
         with self.read_deadline(deadline):
             return wait_for(probe, deadline, interval, reason)
 
-    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", missing_head=None, timeout=None):
+    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", missing_head=None, timeout=None,
+                     method="POST"):
         args = ["gh", "api", full_endpoint, "--hostname", self.host]
         data = None
         if body is not None:
-            args.extend(["--method", "POST", "--input", "-"])
+            args.extend(["--method", method, "--input", "-"])
             data = accept_core._canonical_json_bytes(body)
 
         def parse(raw):
@@ -588,6 +595,18 @@ class Hosted:
     def api(self, endpoint, body=None, **options):
         url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
         return self.api_endpoint(url, body, **options)
+
+    def pages(self, endpoint, reason):
+        """Read every page of a list. One page that cannot be understood spoils the whole answer."""
+        rows, page = [], 1
+        while True:
+            part = self.api(f"{endpoint}?per_page=100&page={page}", reason=reason)
+            if not (isinstance(part, list) and len(part) <= 100 and all(isinstance(row, dict) for row in part)):
+                raise ReadFailed(reason, "unreadable")
+            rows.extend(part)
+            if len(part) < 100:
+                return rows
+            page += 1
 
     def graphql(self, query, **variables):
         response = self.api("graphql", {"query": query, "variables": variables}, reason="checks_unverified")
@@ -812,6 +831,64 @@ class Hosted:
         require(len(squash["parents"]) == 1 and squash["parents"][0]["sha"] == main, "merge_parent_mismatch")
         require(squash["tree"]["sha"] == tree, "merge_tree_mismatch")
         return commit
+
+
+@dataclass(frozen=True)
+class Landing:
+    """The merged batch that carried a head."""
+
+    batch: int
+    commit: str
+
+
+def is_batch(repo, pr):
+    base, head = pr["base"], pr["head"]
+    # GitHub names no repository for the head of a deleted fork.
+    return (base["ref"] == "main" and base["repo"]["full_name"].lower() == repo.lower()
+            and head["repo"] is not None and head["repo"]["full_name"].lower() == repo.lower()
+            and head["ref"].startswith(BATCH_PREFIX) and head["ref"] != BATCH_PREFIX)
+
+
+def find_landing(hosted, engine, head):
+    """Return the landing of this head, or None if it is in no merged batch.
+
+    Every other end raises LANDING_UNVERIFIED with the kind of the failure.
+    """
+    try:
+        numbers = []
+        for row in hosted.pages(f"commits/{head}/pulls", LANDING_UNVERIFIED):
+            number, merged_at = row["number"], row["merged_at"]
+            require(type(number) is int and number > 0 and (merged_at is None or merged_at and isinstance(merged_at, str)),
+                    LANDING_UNVERIFIED)
+            if merged_at and is_batch(hosted.repo, row):
+                numbers.append(number)
+        mismatch = False
+        for number in dict.fromkeys(numbers):
+            pr = hosted.pull_info(number, reason=LANDING_UNVERIFIED)
+            require(pr["merged"] is True and is_batch(hosted.repo, pr), LANDING_UNVERIFIED)
+            # Main is read after the merge was seen, so it holds the start of the chain.
+            chain, _ = batch_proof.read_chain(engine, hosted.main_sha(), sha(pr["head"]["sha"], LANDING_UNVERIFIED),
+                                              hosted.repeat)
+            if chain is None or head not in chain.members:
+                continue
+            try:
+                return Landing(number, hosted.verify_squash(pr, chain.start, chain.tree))
+            except Refused as exc:
+                if str(exc) not in SQUASH_MISMATCH:
+                    raise
+                mismatch = True
+    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        kind = exc.detail if isinstance(exc, ReadFailed) else "unreadable"
+        raise ReadFailed(LANDING_UNVERIFIED, kind) from None
+    if mismatch:
+        raise ReadFailed(LANDING_UNVERIFIED, SQUASH_UNPROVEN)
+    return None
+
+
+def refuse_landed(hosted, engine, tasks):
+    """The squash of a batch leaves its members outside main. Another merge of one could undo a later change."""
+    for task in tasks:
+        require(find_landing(hosted, engine, task.head) is None, HEAD_LANDED)
 
 
 @dataclass(frozen=True)
@@ -1304,6 +1381,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
         require(hosted.gate_green(run_id, binding.main), "run_binding_mismatch")
         durations = hosted.checks(task)
     require(durations, "required_checks_changed")
+    # A batch that lands after this read moves main, which the last read of main finds.
+    refuse_landed(hosted, snapshot.engine, tasks)
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
     journal.save(phase="merging", durations=durations, merge_outcome=None)
@@ -1426,6 +1505,7 @@ def main(argv=None):
                 journal = Journal(directory, target, hosted)
                 try:
                     deadline = time.monotonic() + args.timeout
+                    refuse_landed(hosted, engine, tasks)
                     with tempfile.TemporaryDirectory() as scratch:
                         snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
                                                            retry=not args.check_only)
@@ -1437,7 +1517,7 @@ def main(argv=None):
                 except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
                     reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
                     if (not args.check_only and journal.record is not None
-                            and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH)):
+                            and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH, HEAD_LANDED)):
                         try:
                             hosted.status(target.head, "failure", reason)
                         except (Refused, KeyError, TypeError, AttributeError):

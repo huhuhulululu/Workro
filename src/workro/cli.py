@@ -2457,6 +2457,11 @@ class _GoDeps:
     def pull(self, repo, pr):
         try: return ship.Hosted(repo).api(f"pulls/{pr}", reason="pr_unverified")
         except ship.Refused as exc: raise entry.PhaseRefused(str(exc), self.resume_command()) from exc
+    def landing(self, repo, head):
+        engine = self._checkout or os.environ.get("WORKRO_OPS_ENGINE", str(ship.ROOT))
+        try: return ship.find_landing(ship.Hosted(repo), engine, head)
+        except ship.Refused as exc: raise entry.PhaseRefused(str(exc), self.resume_command()) from exc
+    def close_landed(self, repo, pr, head, batch): entry_ship.close_landed(ship.Hosted(repo), pr, head, batch)
     def request_signature(self, repo, pr, head, risk):
         reply = signature_request.request_signature(repo, pr, head, risk, ship.Hosted(repo))
         if self.on_wait and reply.get("state") == "awaiting_signature":

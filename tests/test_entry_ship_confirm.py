@@ -38,6 +38,7 @@ class EntryShipConfirmTests(unittest.TestCase):
                             origin=None)
         self.add_child("c1", 7, HEAD)
         self.deps = Mock()
+        self.deps.landing.return_value = None
         self.deps.request_signature.return_value = {"state": "signed"}
         self.deps.deploy.return_value = "ok"
         self.deps.resume_command.return_value = "workro resume --run r1"
