@@ -1,0 +1,38 @@
+VERDICT: REJECT
+NONCE: a665203fdc70304302724934
+SHA: ffe9c37c30e96bc2d3e3b71e4cdb357a6ec68e17
+
+BLOCK 1 - src/workro/interrupted.py:76 - runs killed during split or first-wave drive are never listed (task text departs from the goal)
+Invariant (goal): "列出进程已经不在、却还没有结束的运行"
+The task text equates "not finished" with journal status != done. In the go journal, status is the result of the last phase. entry._run stores status=done with phase=split after handoff, and status=done with phase=drive after split; it only resets status to running after drive (entry.py:375). A run is finished only when phase=ship and status=done (entry.py:310).
+Reproducer: run entry.start with the real run lock and SIGKILL the process inside a phase, then run "workro --state-dir <root> interrupted".
+  killed in split: journal (split, done), output {"runs":[]}
+  killed in drive: journal (drive, done), output {"runs":[]}
+  killed in ship:  journal (ship, running), run listed
+Goal result: all three are listed. Drive is the long writer phase, so this is the main interruption case, and a later auto-resume command built on this list would miss it too.
+Fix: exclude only phase == ship with status == done. Correct the task text and add tests for (split, done) and (drive, done) with a free lock.
+
+BLOCK 2 - src/workro/interrupted.py:84 - stopped_for_s is not how long the run has been stopped (task text departs from the goal)
+Invariant (goal): "停了多久"
+The task text defines it as the age of journal.json. The journal is normally written at phase boundaries, not during a phase, so the value also includes time the process was alive and working.
+Reproducer: a run spends 6 hours in ship and is killed; scan at that instant returns stopped_for_s=21599. Goal result: about 0.
+Fix: use later evidence of activity as well (for example the run's ledger), or have the goal owner accept and name this as time since the last journal write.
+
+BLOCK 3 - src/workro/interrupted.py:72-78 - a run that finishes during the scan is reported as interrupted
+Invariant: a run whose journal is done must not be listed.
+The journal is read before the lock is probed. entry_wait._find_blockers documents and uses the opposite order for this reason.
+Reproducer: the scan reads (ship, running) while the owner holds the lock; the owner writes (ship, done) and exits; the probe returns not_held. The finished run is listed with a resume command.
+Fix: probe first, then read the journal.
+
+BLOCK 4 - src/workro/interrupted.py:14,54 - one bad journal aborts the whole command
+Invariant (task): unreadable journals are skipped and the command exits 0.
+_READ_ERRORS leaves out RecursionError, which entry_wait._READ_ERRORS includes, and cli.main does not catch it either.
+Reproducer: one valid interrupted run plus one journal.json holding a 200000-level nested array. The command exits 1 with a traceback and empty stdout, so the valid run is lost.
+Fix: reuse entry_wait._READ_ERRORS and add a test.
+
+NOTE - src/workro/interrupted.py - run is taken from the journal, not the directory. If they differ, resume_command names another directory (directory "dirname" with journal run "other" gives "--resume other").
+NOTE - _workro_bin and the resume argv are copies of the cli.py helpers. Output matches today, but no test compares them with the go helper.
+
+Checks: tests.test_interrupted, test_boundary, test_docs_cli and test_leak_scan pass (76 tests). The reproducers above were run on this SHA.
+Each test file was run separately. 12 files had failures; the same number of tests fail in each on the base commit, so none is attributed to this change.
+Not completed: test_workro_run.py and two of three shards of test_s1b_go.py hit the time limit; no result is claimed for them.
