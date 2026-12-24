@@ -1189,58 +1189,48 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     return journal.complete(binding, run_id, decision, durations)
 
 
-def _open_ship_lock(path, *, readonly):
+@contextmanager
+def file_lock(path, *, readonly):
+    """Hold one lock file. Yield its descriptor, or nothing if a read-only call finds no file."""
     flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
     try:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except FileNotFoundError:
-        if readonly:
-            return None
-        raise
-    require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return fd
+        if not readonly:
+            raise
+        fd = None
+    if fd is None:
+        yield ()
+        return
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("ship_busy") from None
+        yield (fd,)
+    finally:
+        os.close(fd)
 
 
 @contextmanager
 def repo_lock(directory, *, readonly):
-    """Repo-wide lock before any hosted read. The main lock follows main_sha()."""
+    """The repo lock needs no hosted read. It also covers transitions to a new main and run ID ownership."""
     if not readonly:
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    fd = None
-    try:
-        fd = _open_ship_lock(directory / "repo.lock", readonly=readonly)
-        yield () if fd is None else (fd,)
-    except BlockingIOError:
-        raise Refused("ship_busy") from None
-    finally:
-        if fd is not None:
-            os.close(fd)
+    with file_lock(directory / "repo.lock", readonly=readonly) as fds:
+        yield fds
+
+
+def main_lock(directory, main, *, readonly):
+    return file_lock(directory / f"main-{main}.lock", readonly=readonly)
 
 
 @contextmanager
 def ship_lock(directory, main, *, readonly):
-    """Repo and main commit locks together (used by the merge child and tests)."""
-    with repo_lock(directory, readonly=readonly) as repo_fds:
-        with main_ship_lock(directory, main, readonly=readonly, repo_fds=repo_fds) as lock_fds:
-            yield lock_fds
-
-
-@contextmanager
-def main_ship_lock(directory, main, *, readonly, repo_fds):
-    """Main commit lock while the repo lock from repo_fds stays held."""
-    fd = None
-    fds = list(repo_fds)
-    try:
-        fd = _open_ship_lock(directory / f"main-{main}.lock", readonly=readonly)
-        if fd is not None:
-            fds.append(fd)
-        yield tuple(fds)
-    except BlockingIOError:
-        raise Refused("ship_busy") from None
-    finally:
-        if fd is not None:
-            os.close(fd)
+    """Hold both locks for a main commit that is known already."""
+    with repo_lock(directory, readonly=readonly) as repo_fds, main_lock(directory, main, readonly=readonly) as main_fds:
+        yield repo_fds + main_fds
 
 
 def parse_args(argv):
@@ -1290,10 +1280,10 @@ def main(argv=None):
         hosted.interval = args.poll_interval
         directory = state / accept_core._canonical_sha256(args.repo.lower())
         require(not directory.is_symlink(), "invalid_ship_state")
-        journal = Journal(directory, target, hosted)
+        # A taken lock must cost no hosted read, so main is read under the repo lock.
         with repo_lock(directory, readonly=args.check_only) as repo_fds:
             main_sha = hosted.main_sha()
-            with main_ship_lock(directory, main_sha, readonly=args.check_only, repo_fds=repo_fds) as lock_fds:
+            with main_lock(directory, main_sha, readonly=args.check_only) as main_fds:
                 journal = Journal(directory, target, hosted)
                 try:
                     deadline = time.monotonic() + args.timeout
@@ -1304,7 +1294,7 @@ def main(argv=None):
                             mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
                         else:
                             mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
-                                           args.poll_interval, lock_fds)
+                                           args.poll_interval, repo_fds + main_fds)
                 except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
                     reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
                     if (not args.check_only and journal.record is not None
@@ -1314,8 +1304,8 @@ def main(argv=None):
                         except (Refused, KeyError, TypeError, AttributeError):
                             print("workro-ship: failure_status_unconfirmed", file=sys.stderr)
                     raise
-                print(mail, end="")
-                return 0
+        print(mail, end="")
+        return 0
     except Refused as exc:
         detail = f" {exc.detail}" if exc.detail else ""
         print(f"workro-ship: {exc}{detail}", file=sys.stderr)
