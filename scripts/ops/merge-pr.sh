@@ -287,12 +287,12 @@ def _denylist_field_hit(text: str, patterns: list) -> int:
     return 0
 
 
-def _git_tree_bytes(*args: str) -> bytes:
+def _git_tree_bytes(*args: str, stdin_bytes: bytes = b"") -> bytes:
     try:
         cp = subprocess.run(
             ["git", "-C", engine, "-c", "core.quotepath=off", *args],
             env=deploy_gate.clean_git_env(),
-            stdin=subprocess.DEVNULL,
+            input=stdin_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=30,
@@ -310,6 +310,7 @@ def _tree_hit_paths(tree_sha: str, patterns: list):
     if not patterns:
         return
     ls_raw = _git_tree_bytes("ls-tree", "-r", "-z", tree_sha)
+    blobs = []
     for entry in ls_raw.split(b"\0"):
         if not entry:
             continue
@@ -318,29 +319,25 @@ def _tree_hit_paths(tree_sha: str, patterns: list):
         if not tab or len(parts) != 3 or parts[1] not in (b"blob", b"tree", b"commit"):
             print("merge-pr: cannot scan merge tree for denylist")
             sys.exit(9)
-        if parts[1] != b"blob":
-            continue
-        blob_sha = parts[2].decode("ascii")
-        try:
-            blob_cp = subprocess.run(
-                ["git", "-C", engine, "cat-file", "-p", blob_sha],
-                env=deploy_gate.clean_git_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        if parts[1] == b"blob":
+            blobs.append((parts[2], path))
+    raw = _git_tree_bytes("cat-file", "--batch", stdin_bytes=b"".join(sha + b"\n" for sha, _ in blobs))
+    pos = 0
+    for blob_sha, path in blobs:
+        header = re.compile(rb"([0-9a-f]+) blob ([0-9]{1,18})\n").match(raw, pos)
+        end = header.end() + int(header[2]) if header else 0
+        if not header or header[1] != blob_sha or raw[end:end + 1] != b"\n":
             print("merge-pr: cannot scan merge tree for denylist")
             sys.exit(9)
-        if blob_cp.returncode != 0:
-            print("merge-pr: cannot scan merge tree for denylist")
-            sys.exit(9)
-        payload = blob_cp.stdout
+        payload = raw[header.end():end]
+        pos = end + 1
         if b"\x00" in payload:
             continue
         if _denylist_text_hits(payload.decode("utf-8", errors="replace"), patterns) > 0:
             yield path
+    if pos != len(raw):
+        print("merge-pr: cannot scan merge tree for denylist")
+        sys.exit(9)
 
 
 def _pr_commit_messages_for_denylist() -> list:
