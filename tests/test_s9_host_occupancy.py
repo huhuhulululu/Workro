@@ -10,6 +10,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import time
+from types import SimpleNamespace
 import unittest
 from typing import Any, Dict, Iterator, Optional
 from unittest.mock import patch
@@ -1001,6 +1002,11 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         base = ["workro", "--state-dir", self.state]
         run_json = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "workro-run"))["run_json"]
         refusals = []
+        now, pauses = [0.0], []
+
+        def virtual_sleep(seconds):
+            pauses.append(seconds)
+            now[0] += seconds
 
         def sh(cmd, env):
             with patch.object(cli.readings, "snapshot", return_value=self.pair_snapshot):
@@ -1011,10 +1017,12 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
                     other.close()
             return subprocess.CompletedProcess(cmd, code, json.dumps(rows[0]), err)
 
-        with patch.dict(run_json.__globals__, sh=sh):
+        with patch.dict(run_json.__globals__, sh=sh,
+                        time=SimpleNamespace(monotonic=lambda: now[0], sleep=virtual_sleep)):
             result = run_json([*base, "route", node], {}, str(self.config_dir), f"route {node}", [*base, "status"],
                               capacity_wait=15)
         self.assertEqual([self._rows(doc).get(lane) for doc in refusals], ["lane_inflight_cap"] * 2)
+        self.assertEqual(pauses, [5.0, 5.0])
         (line,) = self._waits()
         self.assertEqual((line["node"], line["status"], line["reason"]), (node, "waiting", "lane_inflight_cap"))
         self.assertEqual(result["decision"]["lane_id"], lane)

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -27,18 +28,21 @@ class WaitSubmitProofTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.driver = runpy.run_path(str(DRIVER_PATH))["run_json"].__globals__
 
-    def drive(self, cmd, *replies, wait=30.0):
+    def drive(self, cmd, *replies, wait=30.0, after_sleep=None):
         """Run run_json on a virtual clock; return (calls, pauses, answer or None, stderr)."""
         now, calls, pauses, err = [0.0], [], [], io.StringIO()
 
         def fake_sh(argv, _env, cwd=None, timeout=None):
-            rc, doc = replies[min(len(calls), len(replies) - 1)]
+            reply = replies[min(len(calls), len(replies) - 1)]
+            rc, doc = reply(now[0], len(calls)) if callable(reply) else reply
             calls.append(argv)
             return subprocess.CompletedProcess(argv, rc, json.dumps(doc), "")
 
         def fake_sleep(seconds):
             pauses.append(seconds)
             now[0] += seconds
+            if after_sleep is not None:
+                after_sleep(now[0])
 
         with patch.dict(self.driver, {"sh": fake_sh}), \
                 patch.object(self.driver["time"], "monotonic", lambda: now[0]), \
@@ -56,10 +60,11 @@ class WaitSubmitProofTests(unittest.TestCase):
         self.assertEqual((calls, pauses, answer), (2, [5.0], routed), err)
 
     def test_a_busy_route_stops_at_the_deadline(self) -> None:
-        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=0.6)
-        self.assertEqual((calls, answer), (1, None))
-        self.assertEqual(pauses, [0.6])
-        self.assertAlmostEqual(sum(pauses), 0.6)
+        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=10.6)
+        self.assertEqual((calls, answer), (3, None))
+        self.assertEqual(pauses[:2], [5.0, 5.0])
+        self.assertAlmostEqual(pauses[2], 0.6)
+        self.assertAlmostEqual(sum(pauses), 10.6)
         self.assertIn("backpressure", err)
 
     def test_b_sign_of_a_submit_stops_after_one_call(self) -> None:
@@ -104,12 +109,22 @@ class WaitSubmitProofTests(unittest.TestCase):
 
     def test_waitable_sixty_second_cap_asks_thirteen_times_then_waits_for_a_free_seat(self) -> None:
         routed = {"routed": True, "decision": {"placement": "local"}}
-        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=60.0)
-        self.assertIsNone(answer)
-        self.assertLessEqual(calls, 13)
-        self.assertAlmostEqual(sum(pauses), 60.0)
-        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), (0, routed), wait=60.0)
-        self.assertEqual((calls, pauses, answer), (2, [5.0], routed), err)
+        questions, seat_available = [], Event()
+
+        def reply_for_seat(now, _call_number):
+            questions.append(now)
+            return (0, routed) if seat_available.is_set() else (1, BUSY_ROUTE)
+
+        def free_seat_after_fifty_six_seconds(now):
+            if now >= 56.0:
+                seat_available.set()
+
+        calls, pauses, answer, err = self.drive(ROUTE, reply_for_seat, wait=60.1, after_sleep=free_seat_after_fifty_six_seconds)
+        self.assertLessEqual(calls, 13, err)
+        self.assertEqual((calls, answer), (13, routed), err)
+        self.assertEqual(questions, [float(seconds) for seconds in range(0, 61, 5)])
+        self.assertEqual(pauses, [5.0] * 12)
+        self.assertTrue(seat_available.is_set())
 
 
 if __name__ == "__main__":

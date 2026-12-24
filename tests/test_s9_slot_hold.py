@@ -481,7 +481,7 @@ class SlotHoldTests(TestCase):
         self._set_limits(local_workers={"value": [2, 3], "source": "fixture"},
                          plane_caps={"value": {"local": 3, "cloud": 3, "remote": 3, "vm": 3}, "source": "fixture"})
         (self.root / "finish-worker").touch()
-        with self._start_resume_driver(timeout=3) as (proc, err):
+        with self._start_resume_driver(timeout=6) as (proc, err):
             self._result(proc, err, "report fixture-impl failed")
         self.assertEqual(self._dispatch_count(), 2)
         self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
@@ -899,7 +899,7 @@ class SlotHoldTests(TestCase):
         self.assertEqual((rc, result["status"], result["route"]["lane"]), (0, "submitted", LOCAL_A), result)
         self.assertEqual(self._snapshot(), set())
         (self.root / "finish-worker").touch()
-        with self._start_driver(specs=(self._batch_spec("src/app.py"),), timeout=14) as (proc, err):
+        with self._start_driver("ledger-saturated", specs=(self._batch_spec("src/app.py"),), timeout=14) as (proc, err):
             self._result(proc, err, f"report {node} failed")
         key = self._claim_key(node)
         self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_A}"), {key})

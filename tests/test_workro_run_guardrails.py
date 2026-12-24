@@ -7,6 +7,7 @@ import runpy
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -191,6 +192,13 @@ class BatchGuardrailTests(unittest.TestCase):
         first, second = "batch-1-impl", "batch-2-impl"
         first_at_cap, second_submitted = threading.Event(), threading.Event()
         placements, submits = {first: "remote-a", second: "local"}, []
+        now, sleeps = [0.0], []
+
+        def virtual_sleep(seconds):
+            sleeps.append(seconds)
+            if not second_submitted.wait(5):
+                raise AssertionError("peer writer did not submit while capacity was held")
+            now[0] += seconds
 
         def fake_sh(cmd, env, cwd=None, timeout=None):
             step = cmd[3]
@@ -219,10 +227,12 @@ class BatchGuardrailTests(unittest.TestCase):
 
         preflight = Mock(return_value=("orca", "git", str(self.root), "https://example.invalid/r.git", ["true"], None, None))
         with patch.dict(self.driver, {"sh": fake_sh, "preflight": preflight,
+                                      "time": SimpleNamespace(monotonic=lambda: now[0], sleep=virtual_sleep),
                                       "collect_local": Mock(side_effect=SystemExit("fixture stops after submit"))}):
             err = self.run_batch([{"verify": ["true"]}, {"verify": ["true"]}], 1)
         self.assertTrue(first_at_cap.is_set(), err)
         self.assertEqual(submits, [(second, "local"), (first, "remote-a")], err)
+        self.assertEqual(sleeps, [5.0])
 
     def test_no_legal_candidate_waits_when_any_exclusion_is_inflight_cap(self):
         plane = {

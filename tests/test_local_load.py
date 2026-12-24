@@ -62,10 +62,10 @@ class LocalLoadTests(unittest.TestCase):
         run_json = runpy.run_path(str(_ROOT / "bin" / "workro-run"))["run_json"]
         with patch.object(dispatch.slots, "load_caps", return_value=None), \
                 patch("time.monotonic", return_value=0), patch("time.sleep") as sleep:
-            routed = run_json(["route", args[0]["id"]], {}, "cfg", "route", ["status"], capacity_wait=3, invoke=invoke)
+            routed = run_json(["route", args[0]["id"]], {}, "cfg", "route", ["status"], capacity_wait=10, invoke=invoke)
         self.assertEqual(results[0]["reason"], "no_legal_candidate")
         self.assertIn("local_host_load", [row["reason"] for row in results[0]["excluded"]])
-        sleep.assert_called_once_with(3)
+        sleep.assert_called_once_with(5.0)
         self.assertEqual(routed["placement"], "local")
 
     def test_unreadable_or_invalid_load_blocks_local(self):
