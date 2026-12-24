@@ -9,10 +9,11 @@ import dataclasses
 import json
 import os
 import unittest
+from typing import Sequence
 from unittest.mock import patch
 
 from tests import test_cloud_review_delivery, test_cursor_cloud, test_remote_review, test_s9_cloud_clean_stop
-from workro import cursor_cloud, exec_local, remote_dispatch
+from workro import accept, cursor_cloud, exec_local, remote_dispatch
 from workro.ledger import Ledger
 
 FAILED = "ls_remote_failed"
@@ -545,6 +546,172 @@ class RemoteCollectTests(FixtureCase):
                     result, _, s = self.collect(kind, "")
                 self.assertIn("invalid_push_credential", result.reason)
                 self.assertEqual((result.outcome, len(calls), s.sleeps), ("failed", 1, []))
+
+
+class PostFetchGitReadTests(FixtureCase):
+    """Local git reads after a good fetch retry like a missing fetch; readable answers keep their meaning."""
+
+    LOST = Result(128, "", "synthetic failure")
+    SHA_A = "a" * 40
+    BASE = "b" * 40
+    NO_RECEIPT = ("refused", "cursor_fetch_failed", [])
+    DELIVERED = ("pushed", "pushed", [("receipt", "pushed")])
+
+    _READ_CMDS = ("rev-parse", "cat-file", "merge-base", "diff")
+
+    @staticmethod
+    def _hits(argv: Sequence[str], cmd: str) -> bool:
+        parts = [str(p) for p in argv]
+        if cmd == "rev-parse":
+            return any("refs/heads/fetched" in p for p in parts)
+        if cmd == "cat-file":
+            return "cat-file" in parts and "-p" in parts
+        if cmd == "merge-base":
+            return "merge-base" in parts and "--is-ancestor" in parts
+        if cmd == "diff":
+            return "diff" in parts and "--raw" in parts
+        return False
+
+    def _cursor_base_runner(self, fx):
+        return fx._fake_verify_git_runner(
+            lambda *a, **kw: Result(0, f"{self.SHA_A}\trefs/heads/workro/impl-1\n", ""),
+            commit_sha=self.SHA_A,
+        )
+
+    def _wrap_no_answer(self, base, cmd: str, fail_count: int):
+        """Git gave no usable answer (distinct from merge-base exit code 1 or 128)."""
+        left = {"n": fail_count}
+
+        def runner(argv, cwd=None, env=None, timeout=None):
+            if left["n"] > 0 and self._hits(argv, cmd):
+                left["n"] -= 1
+                raise OSError("synthetic git failure")
+            return base(argv, cwd=cwd, env=env, timeout=timeout)
+
+        return runner
+
+    def _collect_cursor(self, fx, git_runner, *, limit: float = 60.0):
+        ledger = Ledger(str(fx.root / f"post-fetch-{id(git_runner)}"))
+        ex = cursor_cloud.execute_cursor_cloud(
+            fx._make_record(), placement="cursor_cloud", ledger=ledger, config_dir=fx.config_dir,
+            handover={"node": "impl-1", "data_level": "normal"}, now=1700000000.0,
+        )
+        now = {"t": 0.0}
+
+        def mono():
+            return now["t"]
+
+        def sleep(seconds):
+            now["t"] += seconds
+
+        before = len(ledger.read_events())
+        result = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=fx.config_dir, git_runner=git_runner, timeout_s=limit,
+            poll_s=1.0, now=1700000005.0, sleep_fn=sleep, monotonic_fn=mono,
+        )
+        rows = [(r["type"], r["reason"]) for r in ledger.read_events()[before:]]
+        return result.outcome, result.reason, rows
+
+    def test_inspect_read_once_returns_fetch_failed_without_raising(self):
+        state_dir_suffix = 0
+        for cmd in self._READ_CMDS:
+            with self.subTest(cmd=cmd):
+                fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+                base = self._cursor_base_runner(fx)
+                state_dir = str(fx.root / f"scratch-{state_dir_suffix}")
+                state_dir_suffix += 1
+                verdict, reason, _ = cursor_cloud._inspect_cursor_branch(
+                    "git", fx.REPO, "workro/impl-1", self.SHA_A, self.BASE, "impl-1", ("src/**",),
+                    state_dir, (), self._wrap_no_answer(base, cmd, 1),
+                    accept.DEFAULT_CMD_TIMEOUT_S, reread=cursor_cloud._read_once,
+                )
+                self.assertEqual((verdict, reason), ("failed", "cursor_fetch_failed"))
+
+    def test_verify_read_once_returns_fetch_failed_without_raising(self):
+        for cmd in self._READ_CMDS:
+            with self.subTest(cmd=cmd):
+                fx = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+                _, _, spec = fx._dispatch(f"verify-once-{cmd}")
+                base = fx._session_git(
+                    branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": self.SHA_A},
+                )
+                reason = cursor_cloud._verify_branch(
+                    "git", fx.REPO, spec["branch_out"], self.SHA_A, self.BASE, ("src/**",),
+                    str(fx.root / "scratch"), (), self._wrap_no_answer(base, cmd, 1),
+                    accept.DEFAULT_CMD_TIMEOUT_S, expected_attempt_uuid=spec["attempt_uuid"],
+                    reread=cursor_cloud._read_once,
+                )
+                self.assertEqual(reason, "cursor_fetch_failed")
+
+    def test_post_fetch_one_failure_then_answer_collects_for_cursor_inspect(self):
+        for cmd in self._READ_CMDS:
+            with self.subTest(cmd=cmd, path="cursor"):
+                fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+                base = self._cursor_base_runner(fx)
+                outcome, reason, rows = self._collect_cursor(fx, self._wrap_no_answer(base, cmd, 1))
+                self.assertEqual((outcome, reason, rows), self.DELIVERED)
+
+    def test_post_fetch_persistent_failure_refuses_without_receipt(self):
+        for cmd in self._READ_CMDS:
+            with self.subTest(cmd=cmd, path="cursor"):
+                fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+                base = self._cursor_base_runner(fx)
+                outcome, reason, rows = self._collect_cursor(fx, self._wrap_no_answer(base, cmd, 3), limit=12.0)
+                self.assertEqual((outcome, reason, rows), self.NO_RECEIPT)
+
+    def _verify_reread(self, fx, spec, cmd: str, fail_count: int, *, limit: float = 60.0):
+        base = fx._session_git(
+            branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": self.SHA_A},
+        )
+        now = {"t": 0.0}
+
+        def mono():
+            return now["t"]
+
+        def sleep(seconds):
+            now["t"] += seconds
+
+        return cursor_cloud._verify_branch(
+            "git", fx.REPO, spec["branch_out"], self.SHA_A, self.BASE, ("src/**",),
+            str(fx.root / "scratch"), (), self._wrap_no_answer(base, cmd, fail_count),
+            accept.DEFAULT_CMD_TIMEOUT_S, expected_attempt_uuid=spec["attempt_uuid"],
+            reread=cursor_cloud._reread_delivery(limit, mono, sleep),
+        )
+
+    def test_post_fetch_verify_one_failure_then_delivery(self):
+        for cmd in self._READ_CMDS:
+            with self.subTest(cmd=cmd, path="verify"):
+                fx = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+                _, _, spec = fx._dispatch(f"post-fetch-verify-{cmd}")
+                self.assertIsNone(self._verify_reread(fx, spec, cmd, 1))
+
+    def test_post_fetch_verify_persistent_failure_raises_unanswered(self):
+        for cmd in self._READ_CMDS:
+            with self.subTest(cmd=cmd, path="verify"):
+                fx = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+                _, _, spec = fx._dispatch(f"post-fetch-refuse-{cmd}")
+                with self.assertRaises(cursor_cloud._DeliveryUnanswered):
+                    self._verify_reread(fx, spec, cmd, 3, limit=12.0)
+
+    def test_reread_diff_still_yields_ask_only_question(self):
+        fx = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+        ask_row = f":000000 100644 {'0' * 40} {'c' * 40} A\x00CLOUD_ASK.md\x00"
+        ledger, ex, spec = fx._dispatch("ask-after-diff-retry")
+        inner = fx._session_git(branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": self.SHA_A})
+        left = {"n": 1}
+
+        def runner(cmd, cwd=None, env=None, timeout=None):
+            argv = [str(p) for p in cmd]
+            if left["n"] and self._hits(argv, "diff"):
+                left["n"] -= 1
+                raise OSError("synthetic git failure")
+            if self._hits(argv, "diff"):
+                return Result(0, ask_row, "")
+            return inner(cmd, cwd=cwd, env=env, timeout=timeout)
+
+        result, _, rows = fx._collect(ledger, ex, runner, timeout_s=60.0)
+        self.assertEqual((result.outcome, result.reason), ("needs_human", "needs_human"))
+        self.assertEqual(rows[-1]["reason"], "needs_human")
 
 
 if __name__ == "__main__":

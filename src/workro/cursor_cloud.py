@@ -563,6 +563,23 @@ def _reread_delivery(deadline: float, mono: Callable[[], float], slp: Callable[[
     return answered
 
 
+def _git_read_timeout(per_try: float, **kw) -> float:
+    rt = kw.get("retry_timeout")
+    return rt() if rt is not None else per_try
+
+
+def _reread_git_read(reread, timeout, read_fn):
+    """read_fn(cmd_timeout) -> (payload, err) with err None or _FETCH_NO_ANSWER when git gave no usable answer."""
+
+    def read(per_try, **kw):
+        return read_fn(_git_read_timeout(per_try, **kw))
+
+    got = reread(read, _FETCH_NO_ANSWER, timeout)
+    if got[-1] == _FETCH_NO_ANSWER:
+        return None, _FETCH_NO_ANSWER
+    return got[0], None
+
+
 @contextlib.contextmanager
 def _fetch_scratch_bare(
     git_cmd: str, url: str, fetch_args: Sequence[str], parent: str, prefix: str,
@@ -617,7 +634,9 @@ def _fetch_scratch_bare(
         return
     tmp, bare, home, scratch = got
     try:
-        run = lambda *a: accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=timeout)
+        def run(*a, _git_timeout=None):
+            cmd_t = timeout if _git_timeout is None else _git_timeout
+            return accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=cmd_t)
         yield bare, home, scratch, run, None
     finally:
         tmp.cleanup()
@@ -648,9 +667,17 @@ def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_di
         if ferr or not bare or not run:
             yield None, None, None, None, (ferr or "cursor_fetch_failed"); return
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
-        if not ok(rev := run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}")):
-            yield None, None, None, None, "cursor_head_not_descendant"; return
-        if _valid_sha(rev[0].stdout.strip()) != commit_sha:
+
+        def read_rev(cmd_t):
+            rev = run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}", _git_timeout=cmd_t)
+            if not ok(rev):
+                return None, _FETCH_NO_ANSWER
+            return _valid_sha(rev[0].stdout.strip()), None
+
+        tip_sha, rev_err = _reread_git_read(reread, timeout, read_rev)
+        if rev_err == _FETCH_NO_ANSWER:
+            yield None, None, None, None, "cursor_fetch_failed"; return
+        if tip_sha != commit_sha:
             yield None, None, None, None, "cursor_stale_head"; return
         yield bare, home, scratch, run, None
 def _extract_attempt_uuid_trailers(commit_msg: str) -> Tuple[str, ...]:
@@ -710,12 +737,38 @@ def _verify_branch(git_cmd: str, url: str, branch: str, commit_sha: str, base_sh
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--filter=blob:none",), reread=reread) as (bare, _, _, run, ferr):
         if ferr: return ferr
         if expected_attempt_uuid is not None:
-            if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)): return "claude_cloud_trailer_mismatch"
-            msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
-            if not _trailer_matches_attempt(msg, expected_attempt_uuid): return "claude_cloud_trailer_mismatch"
-        if not ok(run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)): return "cursor_head_not_descendant"
-        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")): return "cursor_out_of_scope"
-        out = dif[0].stdout
+            def read_cat(cmd_t):
+                if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha, _git_timeout=cmd_t)):
+                    return None, _FETCH_NO_ANSWER
+                msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
+                return msg, None
+
+            msg, cat_err = _reread_git_read(reread, timeout, read_cat)
+            if cat_err == _FETCH_NO_ANSWER:
+                return _FETCH_NO_ANSWER
+            if not _trailer_matches_attempt(msg or "", expected_attempt_uuid):
+                return "claude_cloud_trailer_mismatch"
+
+        def read_ancestor(cmd_t):
+            anc = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha, _git_timeout=cmd_t)
+            if anc[1] or anc[0] is None:
+                return None, _FETCH_NO_ANSWER
+            return anc[0], None
+
+        ancestor, anc_err = _reread_git_read(reread, timeout, read_ancestor)
+        if anc_err == _FETCH_NO_ANSWER:
+            return _FETCH_NO_ANSWER
+        if ancestor.returncode != 0:
+            return "cursor_head_not_descendant"
+
+        def read_diff(cmd_t):
+            if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}", _git_timeout=cmd_t)):
+                return None, _FETCH_NO_ANSWER
+            return dif[0].stdout, None
+
+        out, diff_err = _reread_git_read(reread, timeout, read_diff)
+        if diff_err == _FETCH_NO_ANSWER:
+            return _FETCH_NO_ANSWER
         if out and not out.endswith("\x00"): return "cursor_out_of_scope"
         rows, perr = accept._parse_git_diff_raw_z(out)
         if perr: return "cursor_out_of_scope"
@@ -1046,26 +1099,46 @@ def _inspect_cursor_branch(
     ) as (bare, _, _, run, ferr):
         if ferr:
             return ("refused" if ferr in _CRED_REFUSE_ERRORS else "failed"), ferr, None
-        if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)):
+
+        def read_cat(cmd_t):
+            if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha, _git_timeout=cmd_t)):
+                return None, _FETCH_NO_ANSWER
+            msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
+            return msg, None
+
+        msg, cat_err = _reread_git_read(reread, timeout, read_cat)
+        if cat_err == _FETCH_NO_ANSWER:
             return "failed", "cursor_fetch_failed", None
-        msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
         marker = _cursor_task_marker(msg, expected_task, allow_trailing_coauthor=allow_trailing_coauthor)
         trailing_marker = (
             None
             if (marker is not None or allow_trailing_coauthor)
             else _cursor_task_marker(msg, expected_task, allow_trailing_coauthor=True)
         )
-        ancestor, ancestor_err = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha)
-        if ancestor_err or ancestor is None:
-            return "failed", "cursor_head_not_descendant", None
+
+        def read_ancestor(cmd_t):
+            anc = run("-C", bare, "merge-base", "--is-ancestor", base_sha, commit_sha, _git_timeout=cmd_t)
+            if anc[1] or anc[0] is None:
+                return None, _FETCH_NO_ANSWER
+            return anc[0], None
+
+        ancestor, anc_err = _reread_git_read(reread, timeout, read_ancestor)
+        if anc_err == _FETCH_NO_ANSWER:
+            return "failed", "cursor_fetch_failed", None
         if ancestor.returncode != 0:
             # Fetching only the task ref can leave an off-base tip without the base object.
             return ("pending", None, trailing_marker) if marker is None else ("failed", "cursor_head_not_descendant", None)
         if marker == "ask":
             return "needs_human", None, None
-        if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}")):
-            return "failed", "cursor_out_of_scope", None
-        out = dif[0].stdout
+
+        def read_diff(cmd_t):
+            if not ok(dif := run("-C", bare, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{commit_sha}", _git_timeout=cmd_t)):
+                return None, _FETCH_NO_ANSWER
+            return dif[0].stdout, None
+
+        out, diff_err = _reread_git_read(reread, timeout, read_diff)
+        if diff_err == _FETCH_NO_ANSWER:
+            return "failed", "cursor_fetch_failed", None
         if out and not out.endswith("\x00"):
             return "failed", "cursor_out_of_scope", None
         rows, perr = accept._parse_git_diff_raw_z(out)

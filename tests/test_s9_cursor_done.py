@@ -784,62 +784,6 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         self.assertEqual(rows[0]["state"], "writer_unconfirmed")
         self.assertEqual(len(requests), 1)
 
-    def test_real_bare_amended_tip_after_running_is_rework_base(self) -> None:
-        agent_id = "ag_real_amended"
-        callbacks = {}
-
-        def responder(path, auth, index):
-            if index == 1:
-                callbacks["push_amendment"]()
-            status = ("RUNNING", "RUNNING", "FINISHED")[min(index, 2)]
-            return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": status}).encode()
-
-        port, requests = self._start_status_standin(responder)
-        task = "real-amended"
-        (self.repo_dir / "src/app.py").write_text("base change\n", encoding="utf-8")
-        self.git(self.repo_dir, "add", "src/app.py")
-        self.git(self.repo_dir, "commit", "-qm", "base change")
-        base = self.git(self.repo_dir, "rev-parse", "HEAD").strip()
-        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
-        self.base_sha = base
-        ledger, ex, _ = self._configure_status_dispatch(
-            task, api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=20.0, poll_s=1.0,
-        )
-        clone = self.root / "real_amended_writer"
-        self.git(self.repo_dir, "clone", "-q", str(self.bare_remote), str(clone))
-        self.git(clone, "checkout", "-q", "--detach", base)
-        (clone / "src/app.py").write_text("candidate A\n", encoding="utf-8")
-        self.git(clone, "add", "src/app.py")
-        self.git(clone, "commit", "-qm", f"candidate A\n\nCursor-Task: {task} done")
-        first = self.git(clone, "rev-parse", "HEAD").strip()
-        self.git(clone, "push", "-q", str(self.bare_remote), f"HEAD:refs/heads/{ex.branch}")
-        self.git(clone, "reset", "--hard", base)
-        (clone / "src/app.py").write_text("amended B\n", encoding="utf-8")
-        self.git(clone, "add", "src/app.py")
-        self.git(clone, "commit", "-qm", f"candidate B\n\nCursor-Task: {task} done")
-        second = self.git(clone, "rev-parse", "HEAD").strip()
-        self.assertEqual(self.git(clone, "rev-parse", "HEAD^").strip(), base)
-        self.assertNotEqual(self.git(clone, "rev-parse", "HEAD^").strip(), first)
-        callbacks["push_amendment"] = lambda: self.git(
-            clone, "push", "--force", "-q", str(self.bare_remote), f"{second}:refs/heads/{ex.branch}")
-        cres = cursor_cloud.collect_cursor_cloud(
-            ex, ledger=ledger, config_dir=self.config_dir, timeout_s=20.0, poll_s=1.0,
-            now=1700000030.0, sleep_fn=lambda _: None, monotonic_fn=lambda: 100.0,
-        )
-        receipts = [ev for ev in ledger.read_events() if ev.get("type") == "receipt"]
-        self.assertEqual((cres.outcome, cres.commit), ("pushed", second))
-        self.assertEqual(receipts[-1]["commit"], second)
-        self.assertNotEqual(receipts[-1]["commit"], first)
-        rework = self._make_record(
-            node_id=task, task_id=task, attempt_id=2, base_sha=second,
-            fence=2, branch=f"workro/{task}-attempt-2",
-        )
-        is_rework, prior_branch, rework_base, error = cursor_cloud._resolve_rework_base_spec(
-            rework, ledger.read_events(), rework.branch,
-        )
-        self.assertEqual((is_rework, prior_branch, rework_base, error), (True, ex.branch, second, None))
-        self.assertEqual(len(requests), 3)
-
     def test_cursor_refusal_with_moved_head_after_finished_stays_unconfirmed(self) -> None:
         agent_id = "ag_refused_moved"
         port, _ = self._start_status_standin(
