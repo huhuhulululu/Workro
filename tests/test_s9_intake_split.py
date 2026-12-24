@@ -494,6 +494,12 @@ class IntakeSplitTests(unittest.TestCase):
             self.assertIsNone(route_fn(node).get("placement"))
 
         now = snapshot["taken_at"]
+        refused = route.route(node, config_remote_only, snapshot_remote_only, now)
+        self.assertEqual(refused["reason"], "unknown_placement_constraint")
+        self.assertEqual(
+            [(row["cand"], row["reason"]) for row in refused["excluded"]],
+            [("host:local", "unknown_placement_constraint")],
+        )
         routed = route.route(node, config, snapshot, now, placement_constraint="any")
         self.assertEqual(routed["lane_id"], "codex-remote")
 
