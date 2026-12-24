@@ -269,6 +269,8 @@ class ShipTest(unittest.TestCase):
         endpoint = args[1][len(prefix):].split("?")[0]
         if endpoint == "git/ref/heads/main":
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.main}}
+        if endpoint == "pulls":
+            return []  # No batch is open.
         if endpoint.startswith("pulls/"):
             pr = int(endpoint.split("/")[1])
             files = self.pr_files.get(pr, [])
@@ -615,6 +617,18 @@ class ShipTest(unittest.TestCase):
         self.assert_landed()
         self.assertEqual(self.calls, ["pending", "dispatch", "comment"])
 
+    def test_s7_head_that_landed_during_the_gate_gets_no_comment(self):
+        land, gh = self.landed(), self.gh
+
+        def lands_with_the_gate(args, payload):
+            if args[:2] == ["run", "download"]:
+                land()
+            return gh(args, payload)
+
+        self.gh = lands_with_the_gate
+        self.assert_landed()
+        self.assertEqual((self.calls, self.comments), (["pending", "dispatch"], []))
+
     def test_s1_queued_head_has_landed(self):
         land = self.landed()
         head, self.prs[6] = self.task["head"], self.task["head"]
@@ -942,7 +956,7 @@ class ShipTest(unittest.TestCase):
     def test_s7_taken_lock_costs_no_hosted_call_and_no_descriptor(self):
         directory = self.state / accept_core._canonical_sha256(REPO.lower())
         directory.mkdir(parents=True)
-        # Only the name of the main lock needs a call: the read of main.
+        # The name of the main lock needs the read of main. A call that may merge looks for an open batch before it.
         for name, reads in (("repo.lock", 0), (f"main-{MAIN}.lock", 1)):
             with self.subTest(name=name), (directory / name).open("w") as holder:
                 fcntl.flock(holder, fcntl.LOCK_EX)
@@ -953,7 +967,7 @@ class ShipTest(unittest.TestCase):
                     with patch.object(self, "git", side_effect=AssertionError("git was called")):
                         result = self.invoke(check_only=check_only)
                     self.assertEqual((result.returncode, result.stderr), (1, "workro-ship: ship_busy\n"))
-                    self.assertEqual(len(self.gh_requests), reads)
+                    self.assertEqual(len(self.gh_requests), reads and reads + (not check_only))
                     self.assertEqual(len(os.listdir("/dev/fd")), descriptors)
                     if check_only:
                         self.assertEqual(set(directory.iterdir()), files)

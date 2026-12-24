@@ -133,6 +133,7 @@ if args[0] == "api":
         out([{{"filename": f}} for f in git("diff", "--name-only", f"{{git('merge-base', 'refs/heads/main', pr['head']['sha'])}}..{{pr['head']['sha']}}").splitlines() if f])
     if m := re.search(r"/pulls/(\\d+)$", ep): out(upd(lambda st: st["prs"][m.group(1)]))
     if re.search(r"/commits/[0-9a-f]{{40}}/pulls[?]", ep): out([])
+    if ep.startswith("repos/{repo}/pulls?state=open&"): out([])
     if m := re.search(r"/commits/([0-9a-f]{{40}})/statuses", ep):
         signed = upd(lambda st: st["signed"] is True or m.group(1) in (st["signed"] if isinstance(st["signed"], list) else ()))
         out([{{"id": 1, "context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}] if signed or (R / "signed").exists() else [])

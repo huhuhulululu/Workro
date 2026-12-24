@@ -16,7 +16,7 @@ REASONS = {
     "main": "api_failed", "user": "merger_missing", "pull": "pr_unverified", "statuses": "statuses_unverified",
     "fetch": "git_fetch_failed", "run": "run_binding_mismatch", "pr_checks": "checks_unverified",
     "check_page": "checks_unverified", "merged_pull": "pr_unverified", "squash": "api_failed",
-    "landing": "landing_unverified",
+    "landing": "landing_unverified", "open_batches": "pr_unverified",
 }
 
 
@@ -83,6 +83,8 @@ class ShipReadRetry(unittest.TestCase):
             return "pr_checks" if "pr" in json.loads(payload)["variables"] else "check_page"
         if payload:
             return None
+        if args[1].startswith(f"repos/{REPO}/pulls?"):
+            return "open_batches"
         if "/pulls?" in args[1]:
             return "landing"
         if "/pulls/" in args[1]:
