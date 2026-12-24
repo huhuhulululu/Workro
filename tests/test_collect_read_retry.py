@@ -266,7 +266,7 @@ class DeliveredBranchReadTests(FixtureCase):
         return result.outcome, result.reason, [(row["type"], row["reason"]) for row in rows[len(before):]]
 
     DELIVERED = ("pushed", "pushed", [("receipt", "pushed")])
-    LOST = Result(128, "", "synthetic failure")
+    LOST = Result(129, "", "synthetic failure")
 
     def test_one_or_two_missing_answers_then_a_good_one_deliver(self):
         for site in self.SITES:
@@ -545,6 +545,156 @@ class RemoteCollectTests(FixtureCase):
                     result, _, s = self.collect(kind, "")
                 self.assertIn("invalid_push_credential", result.reason)
                 self.assertEqual((result.outcome, len(calls), s.sleeps), ("failed", 1, []))
+
+
+class BareGitReadRetryTests(FixtureCase):
+    """Post-fetch git reads during inspect and verify: no answer retries, answered git keeps its meaning."""
+
+    LOST = Result(129, "", "synthetic failure")
+    BASE = "0" * 40
+    BR = "workro/impl-x"
+    TASK = "impl-x"
+
+    def setUp(self):
+        super().setUp()
+        self.fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+        self.state = str(self.fx.root / "state-bare-git-read")
+        os.makedirs(os.path.join(self.state, "cursor_scratch"), mode=0o700, exist_ok=True)
+        self.url = self.fx.bare_remote.as_uri()
+        self.head = SHA["A"]
+
+    def _ls(self, cmd, **kwargs):
+        return Result(0, f"{self.head}\t{cmd[-1]}\n", "")
+
+    def _base_git(self, attempt_uuid=None, **kwargs):
+        inner = self.fx._fake_verify_git_runner(self._ls, commit_sha=self.head, **kwargs)
+        if not attempt_uuid:
+            return inner
+        trailer = f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}"
+
+        def runner(cmd, **kw):
+            if "cat-file" in cmd:
+                body = f"work\n\nCursor-Task: {self.TASK} done\n{trailer}\n"
+                return Result(0, f"tree {'0' * 40}\nparent {'0' * 40}\n\n{body}", "")
+            return inner(cmd, **kw)
+
+        return runner
+
+    def _fail_n(self, base, token, times):
+        seen = []
+
+        def runner(cmd, **kwargs):
+            if token in cmd:
+                seen.append(token)
+                if seen.count(token) <= times:
+                    return self.LOST
+            return base(cmd, **kwargs)
+
+        return runner
+
+    def _delivery_reread(self, limit=60.0):
+        clock = {"t": 0.0}
+        return cursor_cloud._reread_delivery(
+            clock["t"] + limit, lambda: clock["t"], lambda s: clock.__setitem__("t", clock["t"] + s)
+        )
+
+    def _inspect(self, git, *, reread=cursor_cloud._read_once):
+        return cursor_cloud._inspect_cursor_branch(
+            "git", self.url, self.BR, self.head, self.BASE, self.TASK, ("src/app.py",),
+            self.state, (), git, 120.0, reread=reread,
+        )
+
+    def _verify(self, git, *, reread=cursor_cloud._read_once, attempt_uuid=None):
+        return cursor_cloud._verify_branch(
+            "git", self.url, self.BR, self.head, self.BASE, ("src/app.py",), self.state, (), git, 120.0,
+            reread=reread, expected_attempt_uuid=attempt_uuid,
+        )
+
+    def test_inspect_one_failure_then_answer_delivers(self):
+        reread = self._delivery_reread()
+        for token in ("cat-file", "merge-base", "diff", "rev-parse"):
+            with self.subTest(step=token):
+                if token == "rev-parse":
+                    git = self._fail_n(self._base_git(), "rev-parse", 1)
+                else:
+                    git = self._fail_n(self._base_git(), token, 1)
+                verdict, reason, _ = self._inspect(git, reread=reread)
+                self.assertEqual((verdict, reason), ("pushed", None))
+
+    def test_verify_one_failure_then_answer_passes(self):
+        reread = self._delivery_reread()
+        uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        for token in ("cat-file", "merge-base", "diff", "rev-parse"):
+            with self.subTest(step=token):
+                git = self._fail_n(self._base_git(attempt_uuid=uuid), token, 1)
+                reason = self._verify(
+                    git, reread=reread, attempt_uuid=uuid if token == "cat-file" else None,
+                )
+                self.assertIsNone(reason)
+
+    def test_persistent_failure_refuses_without_receipt(self):
+        reread = self._delivery_reread(limit=12.0)
+        for token in ("cat-file", "merge-base", "diff", "rev-parse"):
+            with self.subTest(step=token):
+                git = self._fail_n(self._base_git(), token, 9)
+                if token == "rev-parse":
+                    verdict, reason, _ = self._inspect(git, reread=reread)
+                    self.assertEqual((verdict, reason), ("refused", "cursor_fetch_failed"))
+                else:
+                    with self.assertRaises(cursor_cloud._DeliveryUnanswered):
+                        self._inspect(git, reread=reread)
+        ledger = Ledger(str(self.fx.root / f"state-no-rcpt-{token}"))
+        ex = cursor_cloud.execute_cursor_cloud(
+            self.fx._make_record(), placement="cursor_cloud", ledger=ledger, config_dir=self.fx.config_dir,
+            handover={"node": "impl-1", "data_level": "normal"}, now=1700000000.0,
+        )
+        git = self._fail_n(self._base_git(), "cat-file", 9)
+        clock = {"t": 0.0}
+        before = len(ledger.read_events())
+        result = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=self.fx.config_dir, git_runner=git, timeout_s=12.0, poll_s=1.0,
+            now=1700000005.0, sleep_fn=lambda s: clock.__setitem__("t", clock["t"] + s), monotonic_fn=lambda: clock["t"],
+        )
+        self.assertEqual((result.outcome, result.reason), ("refused", "cursor_fetch_failed"))
+        self.assertEqual(ledger.read_events()[before:], [])
+
+    def test_read_once_gives_fetch_failed_without_retry(self):
+        git = self._fail_n(self._base_git(), "cat-file", 5)
+        with self.assertRaises(cursor_cloud._DeliveryUnanswered):
+            self._inspect(git, reread=cursor_cloud._read_once)
+        verdict, reason = cursor_cloud._verify_cursor_branch(
+            "git", self.url, self.BR, self.head, self.BASE, self.TASK, ("src/app.py",), self.state, (), git, 120.0,
+        )
+        self.assertEqual((verdict, reason), ("refused", "cursor_fetch_failed"))
+
+    def test_answered_merge_base_128_is_not_descendant(self):
+        base = self._base_git()
+
+        def runner(cmd, **kwargs):
+            if "merge-base" in cmd:
+                return Result(128, "", "")
+            return base(cmd, **kwargs)
+
+        verdict, reason, _ = self._inspect(runner, reread=cursor_cloud._read_once)
+        self.assertEqual((verdict, reason), ("failed", "cursor_head_not_descendant"))
+
+    def test_ask_only_diff_after_retried_diff_read(self):
+        ask_rows = (("000000", "100644", "A", cursor_cloud.CLOUD_ASK_FILE),)
+        inner = self._base_git(raw_diff_rows=ask_rows)
+        uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        trailer = f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {uuid}"
+
+        def ask_commit(cmd, **kwargs):
+            if "cat-file" in cmd:
+                body = f"work\n\nCursor-Task: {self.TASK} ask\n{trailer}\n"
+                return Result(0, f"tree {'0' * 40}\nparent {'0' * 40}\n\n{body}", "")
+            return inner(cmd, **kwargs)
+
+        git = self._fail_n(ask_commit, "diff", 1)
+        runner, seen = cursor_cloud._diff_capturing_runner(git, self.BASE, self.head)
+        reason = self._verify(runner, reread=self._delivery_reread(), attempt_uuid=uuid)
+        self.assertEqual(reason, "cursor_out_of_scope")
+        self.assertTrue(cursor_cloud._ask_only_diff(seen))
 
 
 if __name__ == "__main__":
