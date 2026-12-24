@@ -1892,8 +1892,11 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         # A held attempt is settled late by design; its contract receipt stays inside the attempt window.
         fin_ts = min(max(rec_ts, attempt_rec.started_at), attempt_rec.deadline) if held else rec_ts
         contract_receipt: Optional[lane_contract.Receipt] = None
-        # Off-base head from a session the dispatch script reports as terminal cannot push again; anything else stays fail-closed.
-        writer_stopped = clean_stop or bool(fail_reason == "cursor_head_not_descendant" and commit_sha is not None and _claude_session_phase(state_dir, execution.dispatch_id) == "ended")
+        # A terminal Claude session proves an implement writer cannot push again after a result refusal.
+        writer_stopped = clean_stop or bool(
+            execution.node_type == "implement" and fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope")
+            and _claude_session_phase(state_dir, execution.dispatch_id) == "ended"
+        )
         if asked:
             # Same receipt shape as the agy ask path; the pointer names the branch and commit, never the file content.
             # Not passed through the free-text scrub: branch and SHA come from git, and the branch already passed the
@@ -1953,13 +1956,45 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                     state_roots=state_roots,
                 )
             status_fn = _query_status
+    last_agent_status: List[Optional[str]] = []
+    poll_status_fn = status_fn
+    if status_fn is not None:
+        def poll_status_fn() -> str:
+            try:
+                status = status_fn()
+            except Exception:
+                status = "error"
+            last_agent_status.append(status)
+            return status
     verdict, commit_sha, fail_reason = _poll_cursor_branch(
         lcfg.git_cmd, url, br, base_sha, expected_task, tuple(stale_shas), eff_owned, state_dir, repo_roots, git_runner,
         float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s),
         float(cfg["poll_s"] if poll_s is None else poll_s),
         mono, slp, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"),
-        status_fn=status_fn,
+        status_fn=poll_status_fn,
     )
+    if (execution.node_type == "implement" and eff_pl == PLACEMENT and verdict in ("failed", "refused", "timeout")
+            and status_fn is not None):
+        if last_agent_status:
+            terminal_status = last_agent_status[-1]
+        else:
+            try:
+                terminal_status = status_fn()
+            except Exception:
+                terminal_status = "error"
+        if terminal_status == "FINISHED" and fail_reason != _CURSOR_FINISHED_WITHOUT_MARKER_REASON:
+            terminal = fail_reason or "cursor_cloud_collect_timeout"
+            settled = True
+            if terminal in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
+                head, head_err = _poll_ls_remote(lcfg.git_cmd, url, br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots, strict=True, push_credential=lcfg.push_credential)
+                settled = not head_err and head == commit_sha
+            if settled:
+                verdict, fail_reason = "failed", terminal
+                rec_ts = ts if now is not None else time.time()
+                ev_kw = dict(state="failed", status="failed", reason=terminal, exit_code=1)
+                if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=terminal)):
+                    return refuse(re_err)
+                return remote_dispatch.CollectResult("failed", aid, tid, br, 1, terminal, None)
     if verdict == "refused": return refuse(fail_reason or "ls_remote_failed")
     rec_ts = ts if now is not None else time.time()
     if verdict == "needs_human" and commit_sha:

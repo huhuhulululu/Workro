@@ -34,8 +34,8 @@ class Killed(BaseException):
     pass
 
 
-def cloud(reason=NONE, *, state="failed", status="failed", released=True, before="pre_head:absent", exit_code=1):
-    return dict(placement="claude_cloud", submit=before, released=released,
+def cloud(reason=NONE, *, placement="claude_cloud", state="failed", status="failed", released=True, before="pre_head:absent", exit_code=1):
+    return dict(placement=placement, submit=before, released=released,
                 receipt=dict(state=state, status=status, reason=reason, exit_code=exit_code))
 
 
@@ -146,11 +146,14 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             return self._collect_stalled(self.script[self.bound["attempt"] - 1], reply)
         if verb == "collect" and self.submit["placement"] != PAIRED["placement"]:
             script, submit = self.script[self.bound["attempt"] - 1], self.events("submit")[-1]
-            receipt = {**script["receipt"], "type": "receipt", "sample_ref": submit["sample_ref"], "lane": submit["lane"], "placement": "claude_cloud"}
+            receipt = {**script["receipt"], "type": "receipt", "sample_ref": submit["sample_ref"], "lane": submit["lane"], "placement": script["placement"]}
             if receipt["status"] == "completed":
                 receipt["commit"] = TIP
-            released = [dict(type="worker_release", status="released", state="released", sample_ref=submit["sample_ref"], placement="claude_cloud"),
-                        dict(type="release", status="attempt_failed", reason=receipt["reason"])] if script["released"] else []
+            released = [dict(type="worker_release", status="released", state="released", sample_ref=submit["sample_ref"], placement=script["placement"]),
+                        dict(type="release", status="attempt_failed", reason=receipt["reason"], sample_ref=submit["sample_ref"])] if script["released"] else []
+            if released:
+                released[0]["reason"] = receipt["reason"]
+                released[0]["sample_ref"] = submit["sample_ref"]
             self.rows(receipt, *released)
             status = {"completed": "completed", "needs_human": "needs_human"}.get(receipt["status"], "failed")
             return reply(status != "completed", status=status, reason=receipt["reason"])
@@ -226,7 +229,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         elif placement == "agy_cloud":
             self.submit["reason"] = remote_dispatch.HOST_BINDING_NONE
         else:
-            self.submit["reason"] = script["submit"]
+            self.submit["reason"] = script.get("submit", "pre_head:absent")
             if script.get("rate_limited"):
                 self.rows(dict(type="receipt", state="before_submit_point", status="backpressure", exit_code=8,
                                placement=placement, branch=self.submit["branch"]))
@@ -304,6 +307,73 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assertEqual([ev["lane"] for ev in self.events("route")], ["lane-1", "lane-2"])
         self.assertEqual([ev["branch"] for ev in self.events("submit")], [f"workro/{NODE}", f"workro/{NODE}-attempt-2"])
         self.assertIn(f"workro/{NODE}-attempt-2", self.calls[-2])
+
+    def test_finished_cloud_refusals_start_one_attempt_on_a_fresh_branch(self):
+        for placement in ("cursor_cloud", "claude_cloud"):
+            for reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
+                with self.subTest(placement=placement, reason=reason):
+                    self.tearDown()
+                    self.setUp()
+                    refused = cloud(reason, placement=placement)
+                    self.assertEqual(self.drive(refused, DELIVERS), "claude_cloud", self.stderr)
+                    submits = self.events("submit")
+                    self.assertEqual([event["branch"] for event in submits],
+                                     [f"workro/{NODE}", f"workro/{NODE}-attempt-2"])
+                    self.assertEqual([event["sha"] for event in submits], [self.base, self.base])
+                    self.assertIn({
+                        "cursor_head_not_descendant": "the head was not a descendant of the base commit",
+                        "cursor_empty_change": "it changed nothing",
+                        "cursor_out_of_scope": "it changed files outside the allowed files",
+                    }[reason], self.specs[-1])
+                    self.assertEqual([ev["type"] for ev in self.events("receipt")[:1]], ["receipt"])
+                    self.assertEqual([ev["type"] for ev in self.events() if ev["type"] in ("worker_release", "release")][:2],
+                                     ["worker_release", "release"])
+
+    def test_three_refused_results_end_after_third_attempt(self):
+        reason = "cursor_empty_change"
+        scripts = [cloud(reason) for _ in range(3)]
+        with self.assertRaisesRegex(ReviewNeedsHuman, "exhausted writer attempts.*cursor_empty_change"):
+            self.drive(*scripts)
+        self.assertEqual(len(self.attempts()), 3)
+        self.assertIn(reason, str(self.stderr) + str(self.events()))
+        with self.assertRaisesRegex(ReviewNeedsHuman, "exhausted writer attempts.*cursor_empty_change"):
+            self.drive()
+        self.assertEqual(self.attempts(), [1, 2, 3])
+        self.assertEqual(len(self.events("submit")), 3)
+
+    def test_review_rejection_and_refused_results_share_the_three_attempt_budget(self):
+        self.assertEqual(self.drive(DELIVERS), "claude_cloud")
+        self._reject(TIP)
+        with self.assertRaisesRegex(ReviewNeedsHuman, "exhausted writer attempts.*cursor_empty_change"):
+            self.drive(DELIVERS, cloud("cursor_empty_change"), cloud("cursor_empty_change"))
+        self.assertEqual(self.attempts(), [1, 2, 3])
+        self.assertEqual(len(self.events("submit")), 3)
+
+    def test_resume_after_refusal_release_before_next_claim_makes_one_attempt(self):
+        self.kill = ("next", 2)
+        with self.assertRaises(Killed):
+            self.drive(cloud("cursor_out_of_scope"), DELIVERS)
+        self.assertEqual([ev["type"] for ev in self.events() if ev["type"] in ("worker_release", "release")],
+                         ["worker_release", "release"])
+        self.assertEqual(self.drive(), "claude_cloud", self.stderr)
+        self.assertEqual(self.attempts(), [1, 2])
+
+    def test_refused_receipt_requires_both_release_rows(self):
+        binding = dict(node=NODE, attempt=1, fence=1, sample_ref="agent-1")
+        receipt = dict(type="receipt", placement="cursor_cloud", state="failed", status="failed", reason="cursor_empty_change")
+        releases = (dict(type="worker_release", status="released", reason="cursor_empty_change"),
+                    dict(type="release", status="attempt_failed", reason="cursor_empty_change"))
+        for missing in releases:
+            events = [dict(binding, type="submit", status="submitted"), dict(binding, **receipt)]
+            events.extend(dict(binding, **release) for release in releases if release["type"] != missing["type"])
+            self.assertIsNone(slot_hold._released_refused_writer_reason(events, NODE))
+    def test_refused_result_in_rework_keeps_feedback_and_base(self):
+        self.assertEqual(self.drive(DELIVERS, DELIVERS), "claude_cloud")
+        self._reject(TIP)
+        self.assertEqual(self.drive(DELIVERS, cloud("cursor_empty_change"), DELIVERS), "claude_cloud", self.stderr)
+        self.assertEqual(self.events("submit")[-1]["sha"], TIP)
+        self.assertIn("Feedback: keep whitespace.", self.specs[-1])
+        self.assertIn("it changed nothing", self.specs[-1])
 
     def test_branch_still_at_its_old_commit_is_no_delivery(self):
         old = "d" * 40
@@ -545,6 +615,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             "pushed, bad base": cloud("cursor_head_not_descendant"),
             "pushed, branch moved": cloud(NONE.replace("absent", TIP)),
             "file outside the allowed files": cloud("cursor_out_of_scope", state="writer_unconfirmed", released=False),
+            "refused without release rows": cloud("cursor_out_of_scope", released=False),
             "ambiguous branch": cloud("claude_cloud_ambiguous_branch", state="writer_unconfirmed", released=False),
             "question": cloud("needs_human", state="writer_unconfirmed", status="needs_human", released=False, exit_code=20),
             "session still open": cloud("claude_cloud_collect_timeout", state="retryable_failed", status="backpressure", released=False, exit_code=124),
@@ -557,6 +628,10 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             with self.subTest(case=name):
                 self.tearDown()
                 self.setUp()
+                if name == "pushed, bad base":
+                    self.assertEqual(self.drive(script, DELIVERS), "claude_cloud", self.stderr)
+                    self.assertEqual(self.attempts(), [1, 2])
+                    continue
                 self.assertIsNone(self.drive(script, DELIVERS))
                 self.assert_stopped(1, script.get("refused") or script["receipt"]["reason"])
                 self.assertIsNone(self.drive())
