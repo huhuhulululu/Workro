@@ -48,7 +48,7 @@ class OutageFixture(unittest.TestCase):
             raise AttributeError(name)
         return getattr(self.harness, name)
 
-    def stamp(self, seconds=200):
+    def stamp(self, seconds=400):
         for path in (self.journal, self.ledger, self.directory / "notify.json"):
             if path.exists():
                 os.utime(path, (self.clock.return_value - seconds,) * 2)
