@@ -187,7 +187,8 @@ class EntryShipConfirmTests(unittest.TestCase):
 
         self.phase("refused", "ship_refused: x", pulls=[pull(), pull()], ships=[(1, "x")])
         argv = self.deps.ship.call_args.args[0]
-        with patch.object(ship, "Hosted"), patch.object(ship, "Journal", side_effect=journal), patch("sys.stderr"):
+        with patch.object(ship, "Hosted") as hosted, patch.object(ship, "Journal", side_effect=journal), patch("sys.stderr"):
+            hosted.return_value.pages.return_value = []  # No batch is open.
             self.assertEqual(ship.main(argv), 1)
         self.assertFalse(entry_ship._ship_record_exists(REPO, self.journal["children"][0]))
         self.assertEqual(used, [self.record()])

@@ -96,6 +96,8 @@ class BatchWorld:
     def answer(self, path, body):
         page = int(path.partition("&page=")[2] or 1)
         path = path.partition("?")[0]
+        if path == "pulls":
+            return []  # No batch is open.
         kind, _, rest = path.partition("/")
         if path == "git/ref/heads/main":
             return dict(ref="refs/heads/main", object=dict(type="commit", sha=self.git("rev-parse", "main")))
@@ -134,7 +136,12 @@ class BatchProofTests(unittest.TestCase):
     def no_batch(self, tip, reason):
         self.assertEqual(self.reason(tip), reason)
         self.world.land(tip)
-        self.assertIsNone(self.landing())
+        self.unread()
+
+    def unread(self):
+        with self.assertRaises(ship.ReadFailed) as failed:
+            self.landing()
+        self.assertEqual((str(failed.exception), failed.exception.detail), ("landing_unverified", "chain_unread"))
 
     def test_one_member(self):
         tip = self.world.chain(self.head)
@@ -179,6 +186,21 @@ class BatchProofTests(unittest.TestCase):
 
     def test_five_members(self):
         self.no_batch(self.world.chain(self.head, *(self.world.member(name) for name in "bcde")), "batch_too_long")
+
+    def test_fifth_link_on_top_of_four_members(self):
+        tip = self.world.chain(self.head, *(self.world.member(name) for name in "bcd"))
+        self.world.land(tip)
+        self.assertEqual(self.landing().batch, BATCH)
+        # "Update branch" takes a newer main into the branch of the batch.
+        self.world.land(self.world.chain(self.world.member("later"), start=tip))
+        self.unread()
+
+    def test_ordinary_commit_on_top_of_a_landed_batch(self):
+        tip = self.world.chain(self.head, self.world.member("b"))
+        self.world.land(tip)
+        self.assertEqual(self.landing().batch, BATCH)
+        self.world.land(self.world.commit({"extra": "x\n"}, tip))
+        self.unread()
 
     def test_commit_of_main_is_no_chain(self):
         self.assertEqual(self.reason(self.world.start), "batch_empty")

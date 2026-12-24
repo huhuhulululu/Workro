@@ -1,4 +1,4 @@
-"""Ship one reviewed PR using a recorded hosted merge gate.
+"""Ship one reviewed PR, or one batch of them, using a recorded hosted merge gate.
 
 ship, merge-pr.sh and the deploy gate share the same signature verifier in
 scripts/lib/deploy_gate.py. All required contexts must pass (AND): 88/review
@@ -29,7 +29,7 @@ import tempfile
 import time
 import uuid
 
-from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store, batch_proof
+from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store, batch_proof, ship_batch
 from .ledger import Ledger, resolve_state_dir
 from .model_lineage import infer_family_from_model
 from .remote_dispatch import MISSING_READ_REASON, read_past_missing
@@ -62,6 +62,7 @@ BATCH_PREFIX = "workro/batch-"
 HEAD_LANDED = "head_landed"
 LANDING_UNVERIFIED = "landing_unverified"
 SQUASH_UNPROVEN = "squash_mismatch"  # The kind of LANDING_UNVERIFIED for a member of a batch with a wrong squash.
+CHAIN_UNREAD = "chain_unread"  # The kind of LANDING_UNVERIFIED for a merged batch whose members cannot be read.
 SHA = re.compile(r"[a-f0-9]{40}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
 GATE_SUMMARY = re.compile(r"[1-9][0-9]* passed(?:, [1-9][0-9]* (?:deselected|warnings?))*"
@@ -600,7 +601,7 @@ class Hosted:
         """Read every page of a list. One page that cannot be understood spoils the whole answer."""
         rows, page = [], 1
         while True:
-            part = self.api(f"{endpoint}?per_page=100&page={page}", reason=reason)
+            part = self.api(f"{endpoint}{'&' if '?' in endpoint else '?'}per_page=100&page={page}", reason=reason)
             if not (isinstance(part, list) and len(part) <= 100 and all(isinstance(row, dict) for row in part)):
                 raise ReadFailed(reason, "unreadable")
             rows.extend(part)
@@ -639,7 +640,8 @@ class Hosted:
             self._printed_notices.add(line)
             print(line, file=sys.stderr)
 
-    def check_open(self, tasks):
+    def check_open(self, tasks, *, queued=False):
+        """Check the pull requests and signatures. The last task is the target, unless all of them are queued."""
         gate = _load_deploy_gate()
         try:
             droot = gate.resolve_deploy_root(self.env)
@@ -673,7 +675,7 @@ class Hosted:
                 raise gate.SignatureCheckError("api_failed", str(exc)) from None
 
         for task in tasks:
-            pr = self.pull(task, queued=task != tasks[-1])
+            pr = self.pull(task, queued=queued or task != tasks[-1])
             try:
                 gate.verify_head_signatures(
                     repo=self.repo,
@@ -841,12 +843,17 @@ class Landing:
     commit: str
 
 
-def is_batch(repo, pr):
-    base, head = pr["base"], pr["head"]
+def has_batch_head(repo, pr):
+    head = pr["head"]
     # GitHub names no repository for the head of a deleted fork.
-    return (base["ref"] == "main" and base["repo"]["full_name"].lower() == repo.lower()
-            and head["repo"] is not None and head["repo"]["full_name"].lower() == repo.lower()
+    return (head["repo"] is not None and head["repo"]["full_name"].lower() == repo.lower()
             and head["ref"].startswith(BATCH_PREFIX) and head["ref"] != BATCH_PREFIX)
+
+
+def is_batch(repo, pr):
+    base = pr["base"]
+    return (base["ref"] == "main" and base["repo"]["full_name"].lower() == repo.lower()
+            and has_batch_head(repo, pr))
 
 
 def find_landing(hosted, engine, head):
@@ -862,26 +869,29 @@ def find_landing(hosted, engine, head):
                     LANDING_UNVERIFIED)
             if merged_at and is_batch(hosted.repo, row):
                 numbers.append(number)
-        mismatch = False
+        unproven = None
         for number in dict.fromkeys(numbers):
             pr = hosted.pull_info(number, reason=LANDING_UNVERIFIED)
             require(pr["merged"] is True and is_batch(hosted.repo, pr), LANDING_UNVERIFIED)
             # Main is read after the merge was seen, so it holds the start of the chain.
             chain, _ = batch_proof.read_chain(engine, hosted.main_sha(), sha(pr["head"]["sha"], LANDING_UNVERIFIED),
                                               hosted.repeat)
-            if chain is None or head not in chain.members:
+            if chain is None:
+                unproven = CHAIN_UNREAD  # GitHub names this batch for the head, so it may have carried it.
+                continue
+            if head not in chain.members:
                 continue
             try:
                 return Landing(number, hosted.verify_squash(pr, chain.start, chain.tree))
             except Refused as exc:
                 if str(exc) not in SQUASH_MISMATCH:
                     raise
-                mismatch = True
+                unproven = SQUASH_UNPROVEN
     except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         kind = exc.detail if isinstance(exc, ReadFailed) else "unreadable"
         raise ReadFailed(LANDING_UNVERIFIED, kind) from None
-    if mismatch:
-        raise ReadFailed(LANDING_UNVERIFIED, SQUASH_UNPROVEN)
+    if unproven:
+        raise ReadFailed(LANDING_UNVERIFIED, unproven)
     return None
 
 
@@ -1300,7 +1310,7 @@ def recover_merges(directory, hosted, target):
             require(binding.repo == hosted.repo.lower() and path.name == f"ship-{head}.json", "merge_unknown")
             if path == marked:
                 require((data["pr"], data["head"], data.get("main")) == (binding.pr, head, binding.main), "merge_unknown")
-            elif (binding.pr, head) == (target.pr, target.head):
+            elif target is not None and (binding.pr, head) == (target.pr, target.head):
                 continue  # prepare resumes this journal under both locks.
         except Refused:
             raise Refused("merge_unknown", detail=marker.name if path == marked else path.name) from None
@@ -1373,6 +1383,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
         raise
     durations = hosted.wait(lambda: hosted.checks(task), deadline, interval, "checks_timeout")
     if journal.record["phase"] != "commented":
+        # A batch can land while the gate runs. Its members get no evidence of another landing.
+        refuse_landed(hosted, snapshot.engine, tasks)
         journal.comment(decision)
     # Review decisions and queued heads can change while the gate is running.
     hosted.check_open(tasks)
@@ -1385,6 +1397,12 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     refuse_landed(hosted, snapshot.engine, tasks)
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
+    request_merge(journal, binding, hosted, snapshot, task, run_id, durations, lock_fds)
+    return journal.complete(binding, run_id, decision, durations)
+
+
+def request_merge(journal, binding, hosted, snapshot, task, run_id, durations, lock_fds):
+    """Send the one merge request. Return only when the pull request is known to be merged."""
     journal.save(phase="merging", durations=durations, merge_outcome=None)
     env = dict(hosted.env, WORKRO_OPS_ENGINE=snapshot.engine, WORKRO_OPS_REPO=hosted.repo)
     tier_arg = "high" if task.risk == "high" else "normal"
@@ -1402,7 +1420,6 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
         if outcome != "merged":
             journal.save(merge_outcome=outcome)
             raise
-    return journal.complete(binding, run_id, decision, durations)
 
 
 @contextmanager
@@ -1450,31 +1467,71 @@ def ship_lock(directory, main, *, readonly):
 
 
 def parse_args(argv):
+    # A batch names each pull request in a file, so nothing about a single one is required then.
+    batch = any(arg.partition("=")[0] == "--batch" for arg in (sys.argv[1:] if argv is None else argv))
     parser = argparse.ArgumentParser(
-        description="Ship one reviewed PR using a recorded hosted merge gate.",
+        description="Ship one reviewed PR, or two to four as one batch, using a recorded hosted merge gate.",
         epilog="ship, merge-pr.sh and the deploy gate share the same signature verifier "
                "(AND across all required contexts; high tier requires both 88/review and 88/blind).")
     parser.add_argument("--repo", required=True, metavar="OWNER/REPO")
     parser.add_argument("--engine", default=os.environ.get("WORKRO_OPS_ENGINE", str(ROOT)), help="trusted Git checkout")
     parser.add_argument("--state-dir", default=str(Path.home() / ".local/state/workro-ship"),
                         help="shared ship state directory for all invocations on this machine")
-    parser.add_argument("--pr", required=True, type=int)
-    parser.add_argument("--head", required=True)
+    parser.add_argument("--pr", required=not batch, type=int)
+    parser.add_argument("--head", required=not batch)
     parser.add_argument("--base-sha", help="task base, also accepted from a Base line in --task-file")
-    parser.add_argument("--risk", required=True, choices=("small", "normal", "high"))
-    parser.add_argument("--engine-state-dir", required=True, help="engine run's ledger and evidence directory")
-    parser.add_argument("--verdict", action="append", required=True, help="verdict path relative to the engine state directory")
-    scope = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument("--risk", required=not batch, choices=("small", "normal", "high"))
+    parser.add_argument("--engine-state-dir", required=not batch, help="engine run's ledger and evidence directory")
+    parser.add_argument("--verdict", action="append", required=not batch, help="verdict path relative to the engine state directory")
+    scope = parser.add_mutually_exclusive_group(required=not batch)
     scope.add_argument("--allowed-file", action="append", help="allowed path or pattern (repeatable)")
     scope.add_argument("--task-file", type=Path, help="task text with one comma-separated Allowed files line")
     parser.add_argument("--queued", action="append", default=[], type=Path, metavar="JSON",
                         help="ordered queued PR specifications with pr, head, base_sha, risk, engine_state_dir, "
                              "verdicts, and either allowed_files or task_file")
+    parser.add_argument("--batch", action="append", default=[], type=Path, metavar="JSON",
+                        help="land two to four PR specifications in the form of --queued as one batch, in the order "
+                             "of landing; not allowed with the arguments of a single PR")
     parser.add_argument("--timeout", type=float, default=3600, help="seconds to wait for gate and checks")
     parser.add_argument("--poll-interval", type=float, default=10, help="seconds between polls")
     parser.add_argument("--check-only", action="store_true",
                         help="read-only preflight, including any recorded gate and current required checks")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.batch:
+        given = [name for name in ("pr", "head", "base_sha", "risk", "engine_state_dir", "verdict", "allowed_file",
+                                   "task_file", "queued") if getattr(args, name) not in (None, [])]
+        if given:
+            parser.error("not allowed with --batch: " + ", ".join("--" + name.replace("_", "-") for name in given))
+    return args
+
+
+def ship_one(hosted, engine, directory, main_sha, tasks, args, lock_fds):
+    target = tasks[-1]
+    journal = Journal(directory, target, hosted)
+    try:
+        deadline = time.monotonic() + args.timeout
+        refuse_landed(hosted, engine, tasks)
+        with tempfile.TemporaryDirectory() as scratch:
+            snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
+                                               retry=not args.check_only)
+            if args.check_only:
+                return check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
+            return operate(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval, lock_fds)
+    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
+        reason = failure_reason(exc)
+        if (not args.check_only and journal.record is not None
+                and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH, HEAD_LANDED)):
+            try:
+                hosted.status(target.head, "failure", reason)
+            except (Refused, KeyError, TypeError, AttributeError):
+                print("workro-ship: failure_status_unconfirmed", file=sys.stderr)
+        raise
+
+
+def failure_reason(exc):
+    if isinstance(exc, Refused):
+        return str(exc)
+    return "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
 
 
 def main(argv=None):
@@ -1486,11 +1543,15 @@ def main(argv=None):
         engine = os.path.realpath(args.engine)
         require(Path(engine).is_dir(), "invalid_checkout")
         state = Path(resolve_state_dir(args.state_dir))
-        target = Task.parse(dict(pr=args.pr, head=args.head, base_sha=args.base_sha, risk=args.risk,
-                                 allowed_files=args.allowed_file, task_file=str(args.task_file) if args.task_file else None,
-                                 engine_state_dir=args.engine_state_dir, verdicts=args.verdict), Path.cwd())
-        queue = [path.absolute() for path in args.queued]
-        tasks = [*(Task.parse(read_json(path, "invalid_queue"), path.parent) for path in queue), target]
+        files = [path.absolute() for path in args.batch or args.queued]
+        require(not args.batch or 2 <= len(files) <= batch_proof.MAX_MEMBERS, "invalid_batch_size")
+        target = None if args.batch else Task.parse(
+            dict(pr=args.pr, head=args.head, base_sha=args.base_sha, risk=args.risk,
+                 allowed_files=args.allowed_file, task_file=str(args.task_file) if args.task_file else None,
+                 engine_state_dir=args.engine_state_dir, verdicts=args.verdict), Path.cwd())
+        tasks = [Task.parse(read_json(path, "invalid_queue"), path.parent) for path in files]
+        if target is not None:
+            tasks.append(target)
         require(len({task.head for task in tasks}) == len({task.pr for task in tasks}) == len(tasks), "duplicate_queued_head")
         hosted = Hosted(args.repo)
         hosted.interval = args.poll_interval
@@ -1500,29 +1561,11 @@ def main(argv=None):
         with repo_lock(directory, readonly=args.check_only) as repo_fds:
             if not args.check_only:
                 recover_merges(directory, hosted, target)
+                ship_batch.close_open(hosted)
             main_sha = hosted.main_sha()
             with main_lock(directory, main_sha, readonly=args.check_only) as main_fds:
-                journal = Journal(directory, target, hosted)
-                try:
-                    deadline = time.monotonic() + args.timeout
-                    refuse_landed(hosted, engine, tasks)
-                    with tempfile.TemporaryDirectory() as scratch:
-                        snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
-                                                           retry=not args.check_only)
-                        if args.check_only:
-                            mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
-                        else:
-                            mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
-                                           args.poll_interval, repo_fds + main_fds)
-                except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
-                    reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
-                    if (not args.check_only and journal.record is not None
-                            and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH, HEAD_LANDED)):
-                        try:
-                            hosted.status(target.head, "failure", reason)
-                        except (Refused, KeyError, TypeError, AttributeError):
-                            print("workro-ship: failure_status_unconfirmed", file=sys.stderr)
-                    raise
+                land = ship_batch.land if args.batch else ship_one
+                mail = land(hosted, engine, directory, main_sha, tasks, args, repo_fds + main_fds)
         print(mail, end="")
         return 0
     except Refused as exc:

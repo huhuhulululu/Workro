@@ -26,6 +26,20 @@ SRC_ROOT="$source_tree" bash "$DEST_ROOT/scripts/drift-check.sh"
 
 `workro-ship`、`scripts/ops/merge-pr.sh` 与部署门禁（`verify` 与 `merge`）共用 `scripts/lib/deploy_gate.py` 中的同一签名核验函数。`workro-ship` 与 `merge-pr.sh` 对所有级别都要求 `88/review`，调用方声明为高风险（`workro-ship` 任务风险或 `merge-pr.sh --tier high`）时还要求 `88/blind`；路径命中也将 PR 提升为高风险，四处门禁均要求高风险 PR 的两项签名。部署门禁还要求其配置的全部 `review_contexts`（默认 `88/review`）。无论 PR 属于何种级别，只要头提交上存在 `88/blind` 状态，该状态就必须有效。`merge-pr.sh` 为 PR 打印级别及原因。未安装 `high-tier-paths` 时，保留调用方声明的级别及原因 `merge_pr_tier_option`，未指定 `--tier` 时输出 `tier=unknown reason=tier_not_known`。已安装时，调用方声明高风险的原因仍为 `merge_pr_tier_option`，否则使用首个匹配条目的原文，无匹配时输出 `tier=normal reason=no_path_match`。`workro-ship` 不打印级别行；在部署门禁处，仅在未安装路径文件时输出级别未知（`tier=unknown reason=tier_not_known`）。读取头提交 statuses 最多翻页至 20 页（2000 条），超过 2000 条以 `statuses_page_limit_exceeded` 拒绝；多页读取后复检第 1 页首条 `id` 以确认快照一致，变动时重读一次，仍变动则以 `statuses_snapshot_unstable` 拒绝并提示稍后重试；恰好 100 条状态时会多请求一次第 2 页且返回空数组，这仍计作单页（不复检第 1 页，也不要求首条 `id`），该次额外请求以及该请求失败时的拒绝为既定行为。引擎绝不写入任何 `88/*` 状态。只执行 `gh pr merge` 的 `--squash --match-head-commit` 形式。等待远端合并完成后再快进主干。
 
+## 合批上线
+
+`workro-ship` 可以把二到四个任务合成一个合并请求，只跑一次门禁、只合并一次。`--batch` 按上线顺序各给一次，文件格式与 `--queued` 相同；它不能与单个合并请求的参数同用。`workro go` 目前不使用合批，由人调用：
+
+```sh
+bin/workro-ship --repo example-org/demo --batch first.json --batch second.json
+```
+
+每个成员先按 `--queued` 的规则核验，必需检查须为绿色。调用随后在当前主干上生成提交链，用引擎自己的推送地址和凭据（`local-exec.json`）推送 `workro/batch-` 分支并打开合并请求，级别固定为 high，因此合批头提交需要 `88/review` 与 `88/blind` 两项签名。门禁和检查变绿后，签名最多再等二十分钟，且不超过 `--timeout`。合并前会重读全部条件，只合并本次调用生成的那个提交；成功后输出批次号、门禁运行号和合并提交，成员自己的合并请求保持不动。加 `--check-only` 时只读核验，不推送、不打开、不触发也不关闭任何内容。
+
+没有合并的批次会被关闭，不会重开或重建，其成员只能各自单独上线。调用中途被终止时，下一次可能合并的 `workro-ship` 调用（不论是否带 `--batch`）会先关闭遗留的批次；读不到或关不掉时以 `pr_unverified` 结束，可稍后重试。推送或打开合并请求缺少权限时以 `batch_right_missing` 结束。
+
+已知限制：最后一次读取与合并之间的一秒内，有人在 GitHub 上手动合并或撤回签名，无法阻止，与现在的单个合并请求相同；事后的父提交与树核对能发现前一种情况。
+
 ## 可选门禁配置文件
 
 在 `DEST_ROOT/state/deploy-main/` 下、`trusted-actors` 同级目录，可放置可选文件 `trusted-signers` 与 `high-tier-paths`，执行与 `trusted-actors` 相同的属主、权限 `0600` 与非符号链接普通文件校验：
