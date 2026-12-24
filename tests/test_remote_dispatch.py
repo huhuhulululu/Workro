@@ -1795,6 +1795,81 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual((code2, rows2[0]["reason"]), (1, "unknown_submitted"))
                 self.assertEqual(self.ledger_bytes(), before)
 
+    def _refuse_for_quota(self, err_line: str) -> Path:
+        bare = self.root / "quota-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        stub = self._write_stub_dispatch("quota_low.sh", f"printf '%s\\n' {shlex.quote(err_line)} >&2\nexit 3\n")
+        self._configure_remote_env(script=str(stub), push_url=bare.as_uri())
+        self._prepare_remote_routed_node()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        self.assertEqual((code, rows[0]["status"]), (1, "before_submit_point"), rows)
+        receipt = next(ev for ev in Ledger(self.state).read_events() if ev.get("status") == "submit_not_started")
+        self.assertEqual(receipt["exit_code"], 3)
+        self.assertTrue(receipt["reason"].startswith("before_submit_point:remote_dispatch_quota_low: "))
+        return self.config_dir / "quota-holds.json"
+
+    def _route_in_new_run(self, item_ref: str, *args: str) -> dict:
+        self.state = str(self.root / f"state-{item_ref}")
+        self.intake_plan_claim(item_ref=item_ref)
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            _, rows, _ = self.invoke("route", item_ref, *args)
+        return rows[0]
+
+    def test_quota_refusal_holds_the_lane_for_every_run_until_reset(self) -> None:
+        self._refuse_for_quota("session 4%（2099-01-01T00:00:00Z 重置） weekly 4%（2001-01-01T00:00:00Z 重置）")
+        row = self._route_in_new_run("impl-2", "--placement", "codex-vm")
+        decision = row.get("decision") or row
+        self.assertIsNone(decision.get("lane_id"), row)
+        self.assertIn("remote_dispatch_quota_low", [item["reason"] for item in decision["excluded"]])
+
+    def test_quota_hold_leaves_the_other_lane_and_ends_at_the_reset(self) -> None:
+        holds = self._refuse_for_quota("session 4%（2099-01-01T00:00:00Z 重置） weekly 4%（2001-01-01T00:00:00Z 重置）")
+        self.assertEqual(json.loads(holds.read_text(encoding="utf-8")), {"codex-vm": 4070908800})
+        self.assertEqual(self._route_in_new_run("impl-2")["decision"]["lane_id"], "local_orca_worker")
+        holds.write_text(json.dumps({"codex-vm": 978307200}), encoding="utf-8")
+        self.assertEqual(self._route_in_new_run("impl-3")["decision"]["lane_id"], "codex-vm")
+
+    def test_quota_refusal_without_a_future_reset_holds_nothing(self) -> None:
+        holds = self._refuse_for_quota("session 4%（2001-01-01T00:00:00Z 重置） weekly 4%（2002-01-01T00:00:00Z 重置）")
+        self.assertFalse(holds.exists())
+
+    def test_quota_refusal_skips_a_reset_that_overflows_in_utc(self) -> None:
+        holds = self._refuse_for_quota("session 4%（9999-12-31T23:59:59-01:00 重置） weekly 4%（2099-01-01T00:00:00Z 重置）")
+        self.assertEqual(json.loads(holds.read_text(encoding="utf-8")), {"codex-vm": 4070908800})
+
+    def test_quota_hold_ignores_an_unrepresentable_route_time(self) -> None:
+        from workro import dispatch
+
+        (self.config_dir / "quota-holds.json").write_text('{"codex-vm":4070908800}', encoding="utf-8")
+        router = Mock(return_value={"reason": "no_legal_candidate"})
+        dispatch.route_after_dispatch_failures(router, {"id": "impl-1"}, {}, {}, "0001-01-01T00:00:00+01:00",
+                                               events=[], attempt=1, fence=1)
+        self.assertEqual(router.call_args.kwargs["excluded_lanes"], set())
+
+    def test_quota_hold_ignores_malformed_json_constants(self) -> None:
+        holds = self.config_dir / "quota-holds.json"
+        for index, raw in enumerate(('{"codex-vm":Infinity}', '{"codex-vm":4070908800,"other":NaN}')):
+            with self.subTest(raw=raw):
+                holds.write_text(raw, encoding="utf-8")
+                self.assertEqual(self._route_in_new_run(f"impl-{index + 1}")["decision"]["lane_id"], "codex-vm")
+
+    def test_quota_hold_preserves_the_cap_wait_of_a_lane_with_the_same_prefix(self) -> None:
+        local = "codex-vm/local"
+        lanes = self.config_dir / "lanes.json"
+        doc = json.loads(lanes.read_text(encoding="utf-8"))
+        doc["lanes"][1]["id"] = local
+        lanes.write_text(json.dumps(doc), encoding="utf-8")
+        limits = self.config_dir / "limits.json"
+        doc = json.loads(limits.read_text(encoding="utf-8"))
+        doc["max_inflight_dispatches_by_lane"] = {local: 0}
+        limits.write_text(json.dumps(doc), encoding="utf-8")
+        (self.config_dir / "quota-holds.json").write_text('{"codex-vm":4070908800}', encoding="utf-8")
+        with patch.dict(os.environ, {"WORKRO_STATE_DIR": str(self.root / "state-impl-2")}):
+            row = self._route_in_new_run("impl-2", "--placement", local)
+        self.assertIn({"cand": f"{local}/gpt-5.4", "reason": "lane_inflight_cap"}, row["excluded"])
+        waits = [ev["reason"] for ev in Ledger(self.state).read_events() if ev.get("status") == "waiting"]
+        self.assertEqual(waits, ["lane_inflight_cap"])
+
     def test_dispatch_nonzero_scrubs_paths_tokens_emails_hostnames_and_caps_stderr_tail(self) -> None:
         # Build synthetic sensitive-shaped samples through tests.synthetic_shapes.
         home_policy = macos_home_path("alice", ".config", "workro", "repo-policy.json")

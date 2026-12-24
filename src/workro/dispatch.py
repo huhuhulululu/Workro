@@ -784,12 +784,17 @@ def _present_full_lanes(config, lanes, full, by_lane, by_plane):
 
 
 def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed) -> Dict[str, Any]:
-    """Give the exclusion rows of full lanes their cap reason, whichever comparison excluded them."""
+    """Name exclusions without replacing a prior dispatch failure or a cap with a quota hold."""
+    # A candidate is a lane or lane/model, and lane IDs can themselves contain slashes.
+    lanes = sorted(full.keys() | failed, key=len, reverse=True)
+
     def named(row):
         cand = row.get("cand")
         if row.get("reason") not in (*_SEAT_CAP_REASONS, "previous_attempt_failed") or not isinstance(cand, str): return row
-        reason = next((why for lane, why in full.items() if lane not in failed and (cand == lane or cand.startswith(lane + "/"))), None)
-        return row if reason is None else {**row, "reason": reason}
+        lane = next((lane for lane in lanes if cand == lane or cand.startswith(lane + "/")), None)
+        if lane is None or lane in failed: return row
+        if row["reason"] in _SEAT_CAP_REASONS and full[lane] not in _SEAT_CAP_REASONS: return row
+        return {**row, "reason": full[lane]}
 
     return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
 
@@ -815,6 +820,8 @@ def route_after_dispatch_failures(
     by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
     full: Dict[str, str] = {}
     refused_again: set[str] = set()
+    now_dt = remote_dispatch.parse_quota_time(now)
+    quota_lanes = set() if now_dt is None else set(remote_dispatch.read_quota_holds(None, now_dt.timestamp()))
 
     def ask(cfg, lane_counts, plane_counts, required):
         return router(
@@ -822,7 +829,7 @@ def route_after_dispatch_failures(
             inflight_by_lane=lane_counts,
             inflight_by_plane=plane_counts,
             review_excluded_families=review_excluded_families,
-            excluded_lanes=excluded | refused_again,
+            excluded_lanes=excluded | refused_again | quota_lanes,
             required_reviewer_families=required,
             **extra,
         )
@@ -878,7 +885,8 @@ def route_after_dispatch_failures(
                         result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
-        if full: result = _name_full_lanes(result, full, excluded)
+        if full: result = _name_full_lanes(result, full, excluded | quota_lanes)
+    if quota_lanes: result = _name_full_lanes(result, dict.fromkeys(quota_lanes, "remote_dispatch_quota_low"), excluded)
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]
         result = dict(result)
