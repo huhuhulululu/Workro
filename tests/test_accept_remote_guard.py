@@ -126,16 +126,19 @@ _GOOGLE = ("gemini-3", "google")
 _OPENAI = ("gpt-5.4", "openai")
 _XAI = ("grok-4", "xai")
 _REVIEWERS = (_ANTHROPIC, _GOOGLE, _XAI)
+_SHARED_REVIEWERS = (_ANTHROPIC, _GOOGLE, ("claude-opus-4-6", "anthropic"))
 _REVIEW_NODES = ["review-0", "review-1", "review-2"]
 _HIGH_RISK_CASES = (
     ("one", [_ANTHROPIC], {}, "insufficient_high_risk_reviews"),
     ("two", [_ANTHROPIC, _GOOGLE], {}, "insufficient_high_risk_reviews"),
-    ("duplicate", [_ANTHROPIC, _GOOGLE, ("claude-opus-4-6", "anthropic")], {}, "duplicate_reviewer_family"),
+    ("shared", _SHARED_REVIEWERS, {}, None),
+    ("duplicate", [_ANTHROPIC, ("claude-opus-4-6", "anthropic"), _GOOGLE], {}, "duplicate_reviewer_family"),
     ("writer", [_ANTHROPIC, _GOOGLE, _OPENAI], {}, "duplicate_reviewer_family"),
     ("spoofed", [_ANTHROPIC, _XAI, ("claude-opus-4-6", "google")], {}, "insufficient_high_risk_reviews"),
     ("unknown", [_ANTHROPIC, _XAI, ("unmapped-model", "google")], {}, "insufficient_high_risk_reviews"),
     ("unrelated", _REVIEWERS, {"unrelated": True}, "insufficient_high_risk_reviews"),
     ("security", _REVIEWERS, {"secondary_role": "security"}, "insufficient_high_risk_reviews"),
+    ("unknown-role", _SHARED_REVIEWERS, {"secondary_role": "unknown"}, "insufficient_high_risk_reviews"),
     ("repo", _REVIEWERS, {"verdict_override": {"repo": "other/repo"}}, "insufficient_high_risk_reviews"),
     ("base", _REVIEWERS, {"verdict_override": {"base": "f" * 40}}, "insufficient_high_risk_reviews"),
     ("tip", _REVIEWERS, {"verdict_override": {"tip": "f" * 40}}, "insufficient_high_risk_reviews"),
@@ -201,8 +204,12 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                 else:
                     self.assertTrue(result.accepted, result)
                     event = ledger.read_events()[-1]
-                    self.assertEqual(event["review_nodes"], _REVIEW_NODES)
-                    self.assertEqual(event["review_families"], ["anthropic", "google", "xai"])
+                    if case == "shared":
+                        self.assertEqual(event["review_nodes"], ["review-0", "review-2", "review-1"])
+                        self.assertEqual(event["review_families"], ["anthropic", "anthropic", "google"])
+                    else:
+                        self.assertEqual(event["review_nodes"], _REVIEW_NODES)
+                        self.assertEqual(event["review_families"], ["anthropic", "google", "xai"])
 
     def test_normal_risk_review_diff_sha_is_checked_against_snapshot(self):
         # A valid-hex but wrong review diff_sha256 must not reach an accept, whatever the risk tier.
@@ -525,10 +532,10 @@ class OpenRemotePRTests(unittest.TestCase):
                                      base_sha=self.info["base"], tip_sha=self.info["tip"], title="t", body_file=self.body,
                                      push_url=self.info["bare_url"], runner=self._runner(head_oid or self.info["tip"]))
 
-    def _accept_reviewed_writer(self, *, extra_reject=False, dispatch_overrides=None):
+    def _accept_reviewed_writer(self, *, reviewers=_REVIEWERS, extra_reject=False, dispatch_overrides=None):
         harness = _CloudReviewHarness(self.root / "env", push_url=self.info["bare_url"], reg_repo=self.info["reg_repo"])
         self.ledger = Ledger(str(harness.env.state_dir))
-        models = list(_REVIEWERS)
+        models = list(reviewers)
         if extra_reject:
             models.append(("cursor-synthetic", "cursor"))
         _high_risk_evidence(self.ledger, "n-impl", self.info, models,
@@ -581,6 +588,19 @@ class OpenRemotePRTests(unittest.TestCase):
         self.assertEqual(ship.coverage("owner/demo-repo", task, diff), [
             f"family={family} range={task.base_sha}..{task.head} diff={diff} verdict={path} model={model}"
             for (model, family), path in zip(_REVIEWERS, task.verdicts)])
+
+    def test_shared_family_keeps_each_review_through_open_and_ship(self):
+        task = self._accept_reviewed_writer(reviewers=_SHARED_REVIEWERS)
+        self.assertTrue(self._open().ok)
+        events = self.ledger.read_events()
+        self.assertEqual(events[-1]["type"], "pr_opened")
+        reviews = [e for e in events[:-1] if e["type"] == "accept" and e["node_type"] == "review"]
+        self.assertCountEqual([(e["node"], e["model"], e["family"]) for e in reviews],
+                              [(node, *identity) for node, identity in zip(_REVIEW_NODES, _SHARED_REVIEWERS)])
+        diff = self.info["diff_sha"]
+        self.assertEqual(ship.coverage("owner/demo-repo", task, diff), sorted(
+            f"family={family} range={task.base_sha}..{task.head} diff={diff} verdict={path} model={model}"
+            for (model, family), path in zip(_SHARED_REVIEWERS, task.verdicts)))
 
     def _assert_remote_review_evidence_skipped(self, task, reason):
         stderr = io.StringIO()

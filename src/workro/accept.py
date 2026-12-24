@@ -493,7 +493,9 @@ def accept_worker_result(
 
         if risk == "high":
             if len(set(reviewer_families.values())) != len(clean_rev_nodes):
-                return _reject("duplicate_reviewer_family", None, rev_results=tuple(review_results))
+                scheduler, _ = _review_scheduler(ledger, ledger_events)
+                if len(reviewer_families) != len(clean_rev_nodes) or _duplicate_reviewer_family(scheduler, reviewer_families):
+                    return _reject("duplicate_reviewer_family", None, rev_results=tuple(review_results))
             if len(clean_rev_nodes) != len(HIGH_RISK_REVIEW_ROLES):
                 return _reject("insufficient_high_risk_reviews", None, rev_results=tuple(review_results))
 

@@ -97,39 +97,40 @@ class _RemoteReview:
 
 
 def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
-    """Verify the same review evidence at remote acceptance and before PR creation.
+    """Return (family, review) pairs in the same order at acceptance and PR creation.
 
     For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
     """
     scheduler, err = _remote_review_scheduler(ledger, events)
     if err:
-        return {}, err
+        return [], err
     writer = scheduler.nodes.get(node) if scheduler else None
     lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
     writer_state = lineage.get(node, {})
     writer_submit = writer_state.get("submit", {})
     if not _writer_requires_high_risk_reviews(events, node, writer):
         diff_err = _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff)
-        return {}, diff_err
+        return [], diff_err
     writer_family = writer_state.get("family")
     writer_receipt = writer_state.get("receipt")
     if not writer or not writer_family or not writer_receipt or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:
-        return {}, "insufficient_high_risk_reviews"
+        return [], "insufficient_high_risk_reviews"
     recorded_tip = writer_receipt.get("commit") or writer_submit.get("commit")
     if recorded_tip is not None and _normalize_git_sha(recorded_tip) != tip:
-        return {}, "tip_mismatch"
+        return [], "tip_mismatch"
     reports = _passing_review_reports(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff)
     families = {review: lineage[review].get("family") for review in reports}
     error = _high_risk_review_error(events, scheduler, reports, families, node=node, repo=repo, base=base,
                                     tip=tip, diff=diff, writer_family=writer_family)
     if error:
-        return {}, error
+        return [], error
     if diff_err := _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff):
-        return {}, diff_err
-    proof = {}
-    for review, verdict in reports.items():
+        return [], diff_err
+    proof = []
+    for review in sorted(reports, key=lambda node: (families[node], node)):
         state = lineage[review]
-        proof[families[review]] = _RemoteReview(review, verdict, state["submit"], state["receipt"], state.get("route_model"))
+        evidence = _RemoteReview(review, reports[review], state["submit"], state["receipt"], state.get("route_model"))
+        proof.append((families[review], evidence))
     return proof, None
 
 
@@ -138,8 +139,7 @@ def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff
     proof, error = _proving_remote_reviews(ledger, events, node=node, repo=repo, base=base, tip=tip, diff=diff)
     if not proof:
         return {}, error
-    families = sorted(proof)
-    return {"review_nodes": [proof[family].node for family in families], "review_families": families}, None
+    return {"review_nodes": [review.node for _, review in proof], "review_families": [family for family, _ in proof]}, None
 
 @dataclass(frozen=True)
 

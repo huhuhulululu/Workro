@@ -259,8 +259,8 @@ def coverage(repo, task, diff):
                     "review_proof_mismatch")
             reviewer_families[node] = family
             if family != writer:
-                lines[family] = (f"family={family} range={task.base_sha}..{task.head} "
-                                 f"diff={diff} verdict={path} model={model}")
+                lines[node] = (f"family={family} range={task.base_sha}..{task.head} "
+                               f"diff={diff} verdict={path} model={model}")
         if task.risk == "high":
             require(len(task.verdicts) == len(accept_policy.HIGH_RISK_REVIEW_ROLES), "insufficient_families")
             error = accept_policy._accepted_review_error(

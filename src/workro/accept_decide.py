@@ -719,14 +719,14 @@ def _normal_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
 
     scheduler, error = _remote_review_scheduler(ledger, events)
     if error or not scheduler:
-        return {}, None, error
+        return [], None, error
     risk = scheduler.nodes.get(node, {}).get("risk", "normal")
     if risk not in ("small", "normal"):
-        return {}, None, None
+        return [], None, None
     lineage = replay_lineage(events, scheduler.review_upstreams)
     writer = lineage.get(node, {})
     if not writer.get("family") or not writer.get("receipt") or writer["submit"].get("repo") != repo:
-        return {}, risk, None
+        return [], risk, None
     reviews = {}
     for review, upstreams in scheduler.review_upstreams.items():
         if node not in upstreams:
@@ -741,14 +741,14 @@ def _normal_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
             continue
         if verdict["verdict"].lower() in PASSING_VERDICTS:
             reviews.setdefault(family, _RemoteReview(review, verdict, state["submit"], receipt, state.get("route_model")))
-    return reviews, risk, None
+    return sorted(reviews.items()), risk, None
 
 
 def _remote_review_evidence_sources(reviews):
     from .delivery import _first_canonical_str
 
     sources = []
-    for family, review in sorted(reviews.items()):
+    for family, review in reviews:
         session = _first_canonical_str(review.submit.get("sample_ref"), review.receipt.get("sample_ref"))
         if not session:
             _report_remote_review_evidence_skip(review.node, "no_session")
