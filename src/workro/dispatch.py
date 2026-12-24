@@ -436,10 +436,8 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
 # "lane_paused:vm_plane_breaker_open" is a VM plane breaker refusal made before any VM was acquired.
 # "pool_cap_reached" is a full host reservation pool, refused before submit; the driver waits for a slot.
 _NOT_LANE_FAILURE_REASONS = frozenset({
-    "stale_fence_at_submit", "workro_inflight_cap", "lane_paused:vm_plane_breaker_open",
-    "pool_cap_reached", "before_submit_point:pool_cap_reached",
-    *host_busy.BACKPRESSURE_REASONS,
-    *(f"before_submit_point:{reason}" for reason in host_busy.BACKPRESSURE_REASONS),
+    *host_busy.UNSUBMITTED_CAPACITY_REASONS,
+    *(f"before_submit_point:{reason}" for reason in host_busy.UNSUBMITTED_CAPACITY_REASONS),
 })
 
 

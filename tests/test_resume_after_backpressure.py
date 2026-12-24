@@ -1,6 +1,7 @@
 """Receipt classification for safely resuming a refused local dispatch."""
 from unittest import TestCase
 
+from workro import dispatch, host_busy
 from workro.accept_policy import is_unsubmitted_backpressure
 
 
@@ -13,6 +14,7 @@ class UnsubmittedBackpressureTests(TestCase):
             "fence": 1,
             "state": "before_submit_point",
             "status": "backpressure",
+            "reason": "external_procs_saturated",
         }
 
     def test_receipt_without_submit_evidence_is_retryable(self):
@@ -40,3 +42,76 @@ class UnsubmittedBackpressureTests(TestCase):
         self.assertFalse(is_unsubmitted_backpressure(
             [invalid], invalid, node="fixture-node", attempt=1, fence=1,
         ))
+
+    def test_only_capacity_reasons_are_retryable(self):
+        for reason in (
+            "ledger_submitted_saturated",
+            "attempt_token_conflict",
+            "stale_fence_at_submit",
+            "reservation_lock_invalid",
+            "invalid_reservation_input",
+            "ledger_unreadable",
+            "unknown_reason",
+        ):
+            receipt = {**self.receipt, "reason": reason}
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    is_unsubmitted_backpressure(
+                        [receipt], receipt, node="fixture-node", attempt=1, fence=1,
+                    ),
+                    reason == "ledger_submitted_saturated",
+                )
+
+    def test_ledger_saturation_is_not_a_generic_pause_reason(self):
+        self.assertNotIn("ledger_submitted_saturated", host_busy.BACKPRESSURE_REASONS)
+        self.assertEqual(
+            host_busy.unsubmitted_capacity_reason("before_submit_point:ledger_submitted_saturated"),
+            "ledger_submitted_saturated",
+        )
+        self.assertEqual(
+            host_busy.pause_seconds(False, {
+                "dispatched": False,
+                "status": "backpressure",
+                "submitted": False,
+                "reason": "ledger_submitted_saturated",
+                "receipt": {"kind": "before_submit_point", "submitted": False,
+                            "reached_submit_point": False, "reason": "ledger_submitted_saturated"},
+            }),
+            0.0,
+        )
+
+    def test_submit_evidence_from_another_attempt_or_fence_does_not_block_retry(self):
+        older = {"type": "submit", "node": "fixture-node", "attempt": 0, "fence": 1}
+        other_fence = {"type": "submit", "node": "fixture-node", "attempt": 1, "fence": 2}
+        self.assertTrue(is_unsubmitted_backpressure(
+            [self.receipt, older, other_fence], self.receipt,
+            node="fixture-node", attempt=1, fence=1,
+        ))
+
+    def test_submit_evidence_in_present_attempt_blocks_retry(self):
+        submit = {"type": "submit", "node": "fixture-node", "attempt": 1, "fence": 1}
+        self.assertFalse(is_unsubmitted_backpressure(
+            [self.receipt, submit], self.receipt,
+            node="fixture-node", attempt=1, fence=1,
+        ))
+
+    def test_ledger_saturation_receipt_does_not_burn_its_lane(self):
+        for reason in ("ledger_submitted_saturated", "before_submit_point:ledger_submitted_saturated"):
+            receipt = {
+                **self.receipt,
+                "node_type": "implement",
+                "lane": "local_orca_worker",
+                "placement": "local_orca_worker",
+                "reason": reason,
+            }
+            events = [
+                {"type": "claim", "node": "fixture-node", "attempt": 1, "fence": 1},
+                {"type": "route", "node": "fixture-node", "attempt": 1, "fence": 1,
+                 "lane": "local_orca_worker", "placement": "local"},
+                receipt,
+            ]
+            with self.subTest(reason=reason):
+                self.assertNotIn(
+                    "local_orca_worker",
+                    dispatch.failed_lanes(events, "fixture-node", 1, fence=1),
+                )
