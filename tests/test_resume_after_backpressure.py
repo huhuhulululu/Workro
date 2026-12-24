@@ -22,6 +22,12 @@ class UnsubmittedBackpressureTests(TestCase):
             [self.receipt], self.receipt, node="fixture-node", attempt=1, fence=1,
         ))
 
+    def test_every_before_submit_receipt_in_attempt_must_prove_capacity(self):
+        earlier = {**self.receipt, "reason": "before_submit_point:attempt_token_conflict"}
+        self.assertFalse(is_unsubmitted_backpressure(
+            [earlier, self.receipt], self.receipt, node="fixture-node", attempt=1, fence=1,
+        ))
+
     def test_receipt_with_submit_or_ambiguous_evidence_is_not_retryable(self):
         evidence = (
             {"type": "submit"},
@@ -115,3 +121,18 @@ class UnsubmittedBackpressureTests(TestCase):
                     "local_orca_worker",
                     dispatch.failed_lanes(events, "fixture-node", 1, fence=1),
                 )
+
+    def test_stale_fence_receipt_burns_no_lane_but_is_not_retryable(self):
+        receipt = {**self.receipt, "reason": "stale_fence_at_submit", "status": "submit_not_started",
+                   "node_type": "vm_accept", "lane": "fixture-vm-lane", "placement": "vm_pro"}
+        events = [
+            {"type": "claim", "node": "fixture-node", "attempt": 1, "fence": 1},
+            {"type": "route", "node": "fixture-node", "attempt": 1, "fence": 1, "lane": "fixture-vm-lane"},
+            receipt,
+        ]
+        self.assertNotIn("fixture-vm-lane", dispatch.failed_lanes(events, "fixture-node", 1, fence=2))
+        self.assertFalse(is_unsubmitted_backpressure(events, receipt, node="fixture-node", attempt=1, fence=2))
+        capacity_shaped = {**receipt, "status": "backpressure"}
+        self.assertFalse(is_unsubmitted_backpressure(
+            [capacity_shaped], capacity_shaped, node="fixture-node", attempt=1, fence=1,
+        ))

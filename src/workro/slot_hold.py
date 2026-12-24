@@ -434,6 +434,11 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             evs, prefailed_event, node=nid, attempt=int(evs[ci].get("attempt") or 1),
             fence=int(evs[ci].get("fence") or 0),
         )) if ci >= 0 else False
+        if retryable_backpressure:
+            claim = evs[ci]
+            cloud_task_id = claim.get("graph") or claim.get("feature") or nid
+            if cursor_cloud.has_inflight_claim(history.state_dir, cloud_task_id, nid):
+                fail(f"{nid} has an in-flight cloud claim", fmt_cmd(st_cmd, cfg_dir))
         if prefailed is not None and not sub_ev and not a.retry_failed:
             # Only a replacement in the middle of its normal pre-submit reroute may continue on plain resume.
             if not retryable_backpressure and not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1

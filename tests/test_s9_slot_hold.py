@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests._helpers_cli_run import git_identity_env, policy_docs
-from workro import accept, accept_policy, cli, exec_local, ledger, orca_probe, remote_dispatch, slot_hold, slots
+from workro import accept, accept_policy, cli, cursor_cloud, exec_local, ledger, orca_probe, remote_dispatch, slot_hold, slots
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = "fixture-impl"
@@ -412,6 +412,42 @@ class SlotHoldTests(TestCase):
         )
         self.assertEqual(sum(ev.get("node") == NODE and ev.get("type") == "submit"
                              for ev in self.history.read_events()), 1)
+
+    def test_resume_ignores_capacity_receipt_from_another_attempt(self):
+        self._prepare_backpressure_exit()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "attempt": claim["attempt"] + 1,
+                             "fence": claim["fence"], "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:external_procs_saturated", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+
+    def test_resume_ignores_capacity_receipt_from_another_fence(self):
+        self._prepare_backpressure_exit()
+        claim = self._claim(NODE)
+        self.history.append({"type": "receipt", "node": NODE, "attempt": claim["attempt"],
+                             "fence": claim["fence"] + 1, "state": "before_submit_point", "status": "backpressure",
+                             "reason": "before_submit_point:external_procs_saturated", "timestamp": time.time()})
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "report fixture-impl failed")
+        self.assertEqual(self._dispatch_count(), 2)
+
+    def test_cloud_claim_file_blocks_capacity_resume_before_rerouting(self):
+        self._prepare_backpressure_exit()
+        claim = self._claim(NODE)
+        task_id = claim.get("graph") or claim.get("feature") or NODE
+        self.history.append({"type": "route", "node": NODE, "attempt": claim["attempt"], "fence": claim["fence"],
+                             "lane": REMOTE, "placement": "claude_cloud", "timestamp": time.time()})
+        claim_file = (Path(self.fixture.state) / "cursor_claims" / exec_local._safe_segment(task_id)
+                      / exec_local._safe_segment(NODE) / "in-flight.json")
+        claim_file.parent.mkdir(parents=True, exist_ok=True)
+        claim_file.write_text("{}")
+        self.assertTrue(cursor_cloud.has_inflight_claim(self.fixture.state, task_id, NODE))
+        route_count, dispatch_count = self._route_count(), self._dispatch_count()
+        with self._start_resume_driver(timeout=3) as (proc, err):
+            self._result(proc, err, "in-flight cloud claim")
+        self.assertEqual((self._route_count(), self._dispatch_count()), (route_count, dispatch_count))
 
     def test_resume_retries_ledger_submitted_saturation_on_the_only_lane(self):
         self._prepare_claim()

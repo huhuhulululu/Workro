@@ -545,7 +545,9 @@ def is_unsubmitted_backpressure(events: Sequence[Mapping[str, Any]], receipt: Ma
            for event in attempt_events):
         return False
     return all(event.get("status") == "backpressure" and event.get("submitted") is not True
-               and not event.get("sample_ref") for event in attempt_events
+               and not event.get("sample_ref")
+               and host_busy.unsubmitted_capacity_reason(event.get("reason")) is not None
+               for event in attempt_events
                if event.get("type") == "receipt" and event.get("state") == "before_submit_point"
                and event.get("fence") in (None, fence))
 
