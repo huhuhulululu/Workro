@@ -562,7 +562,7 @@ def record_worker_report(
         release_status = "released"
         release_reason: Optional[str] = None
     else:
-        stop_argv = [orca_cmd, "orchestration", "worker-stop", "--dispatch", execution.dispatch_id]
+        stop_argv = [orca_cmd, "orchestration", "worker-stop", "--environment", "local", "--dispatch", execution.dispatch_id]
         stop_rc, stop_err = _invoke_cleanup_cmd(active_runner, stop_argv)
         if stop_err is None:
             retry_rc, retry_err = _invoke_cleanup_cmd(active_runner, release_argv)
