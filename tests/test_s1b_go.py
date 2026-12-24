@@ -259,6 +259,7 @@ class GoEndToEndTests(unittest.TestCase):
                   mock.patch.object(split_worker, "worker_reply_source", side_effect=lambda *a, **kw: orig_src(*a, timeout_s=15.0, poll_s=0.05, **kw)),
                   mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0.0),
                   mock.patch.object(entry_ship, "SIGNATURE_POLL_SECONDS", 0.01),
+                  mock.patch.object(cli, "_scan_soon"),
                   mock.patch.object(cli.subprocess, "run", side_effect=b_sub)):
             p.start(); self.addCleanup(p.stop)
 
@@ -439,7 +440,8 @@ class GoEndToEndTests(unittest.TestCase):
 
     def test_goal_write_failure_returns_go_result(self):
         script = ("import resource, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
-                  "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); from workro.cli import main; sys.exit(main())")
+                  "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); from workro import cli; "
+                  "cli._scan_soon = lambda env: None; sys.exit(cli.main())")
         proc = subprocess.run([sys.executable, "-B", "-c", script, "go", "a" * 6144, "--repo", REPO],
                               capture_output=True, text=True, timeout=10)
         doc = json.loads(proc.stdout.splitlines()[-1])
@@ -457,6 +459,7 @@ class GoEndToEndTests(unittest.TestCase):
         class _Kill(BaseException): pass
         script = """import os, sys
 from workro import cli, intake_split
+cli._scan_soon = lambda env: None
 split = intake_split.split_goal
 def stop_after_split(*args, **kwargs):
     split(*args, **kwargs)
@@ -645,6 +648,8 @@ sys.exit(cli.main())
         copy_tree = self.root / "copy-tree"
         for sub in ("bin", "catalog", "config", "scripts", "skills", "src"):
             shutil.copytree(ROOT_TREE / sub, copy_tree / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        with (copy_tree / "src" / "workro" / "cli.py").open("a", encoding="utf-8") as stream:
+            stream.write("\n_scan_soon = lambda env: None\n")
         self._set_orca({"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"], prompt="Inline `beta_only` into alpha."), verify=["python3 scripts/leak_scan.py"])]})
         p_sp, d_sp = self._run_bin(copy_tree / "bin" / "workro", ["go", "Split check.", "--repo", REPO], outside, sess_env, timeout=30)
         self.assertEqual((p_sp.returncode, d_sp["phase"], d_sp["reason"], len(self._orca_starts())), (1, "split", "scope", 2), p_sp.stderr)
@@ -684,6 +689,7 @@ sys.exit(cli.main())
         deploy_cmds = []
         kill_between_waves = """import os, sys
 from workro import cli, entry, ship
+cli._scan_soon = lambda env: None
 orig_parse = ship.parse_args
 def b_ship(argv):
     a = orig_parse(argv); a.timeout, a.poll_interval = min(a.timeout, 5.0), min(a.poll_interval, 0.05); return a
@@ -1232,6 +1238,7 @@ sys.exit(cli.main())
         runner_script = f"""import fcntl, json, sys
 from pathlib import Path
 from workro import cli, entry_ship
+cli._scan_soon = lambda env: None
 entry_ship.SIGNATURE_WAIT_SECONDS = 0
 orig = cli.subprocess.run
 log = Path({str(log_path)!r})
@@ -1327,6 +1334,7 @@ sys.exit(cli.main())
         script = """import os, signal, sys
 from pathlib import Path
 from workro import cli
+cli._scan_soon = lambda env: None
 drive = cli._GoDeps.drive
 def record_drive(self, *args):
     with Path('drive-calls').open('a') as stream:

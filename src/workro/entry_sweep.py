@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from . import deploy_hosts, dispatch, entry, entry_wait, host_reservations, orca_probe, ship, split_worker
+from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_wait, host_reservations, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
 from .accept_policy import ReviewRejected, load_review_state
 from .policy import resolve_config_dir
@@ -32,6 +32,7 @@ _HUMAN = (deploy_hosts.REASONS | deploy_hosts.RETRY_REASONS | {
 _DELAYS = (60, 300, 1500)
 _HORIZON = 24 * 3600
 _SUPPLY_TRIES = 50
+_NOTICE_PAUSE = 300
 _READ_ERRORS = entry_wait._READ_ERRORS + (AttributeError, ship.Refused, split_worker.SplitRefused)
 
 
@@ -55,6 +56,13 @@ def _supply_resume(journal):
     reason = journal["reason"]
     return reason == "base_sha_unavailable" or journal["phase"] == "drive" and (
         "no_legal_candidate" in reason or "two_reviewer_families_unavailable" in reason)
+
+
+def _busy_resume(journal):
+    """A busy computer can cause these two for half an hour, so they get the long budget."""
+    reason = journal["reason"]
+    return (journal["phase"] == "drive" and "all_lanes_failed" in reason
+            or journal["phase"] == "split" and reason == "no_decompose_route")
 
 
 def _engine_resume(journal, directory):
@@ -286,14 +294,19 @@ def _decision(directory, journal, repo, *, in_pause=None):
         return "unreadable_journal", None
     now = time.time()
     first, total = _resumes_meta(last, now)
+    long_budget = by_engine and _busy_resume(journal)
     # New rows reset the count, and each try renews the journal. Only these two values end a long fault.
-    if by_engine and (total >= _SUPPLY_TRIES or now - first > _HORIZON):
+    if long_budget:
+        # Its pauses alone take most of a day, so only the number of tries ends it.
+        if total >= _SUPPLY_TRIES:
+            return (None, None) if now - last["last_resume"] < _DELAYS[-1] else ("stuck", None)
+    elif by_engine and (total >= _SUPPLY_TRIES or now - first > _HORIZON):
         return "stuck", None
     progressed = bool(last and last["progress"] != mark)
     count = last["count"] if last and not progressed and journal["status"] != "waiting" else 0
     delay = _DELAYS[min(count, len(_DELAYS)) - 1] if count else 0
     paused = bool(count) and now - last["last_resume"] < delay
-    if count >= (_SUPPLY_TRIES if by_engine and _supply_resume(journal) else len(_DELAYS)):
+    if count >= (_SUPPLY_TRIES if long_budget or by_engine and _supply_resume(journal) else len(_DELAYS)):
         return (None, None) if paused else ("stuck", None)
     if paused:
         return in_pause, None
@@ -309,12 +322,22 @@ def will_retry(directory, journal, repo):
         return False
 
 
-def _notice(directory, journal, deps, reason):
+def _notice_due(directory, reason):
+    """Return the marker of this warning if the warning is to be sent now."""
     marker = directory / ("stuck" if reason == "stuck" else "sweep-notified")
+    if marker.exists():
+        return None
+    if _notify_failed(directory) and time.time() - (directory / "notify.json").stat().st_mtime < _NOTICE_PAUSE:
+        return None
+    return marker
+
+
+def _notice(directory, journal, deps, reason):
     try:
         # Another sweep can arrive before notify records the in-flight report.
         with ship.file_lock(directory / "sweep-notice.lock", readonly=False):
-            if marker.exists():
+            marker = _notice_due(directory, reason)
+            if marker is None:
                 return
             fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
                           next_step=f"Inspect run {directory.name}")
@@ -398,84 +421,140 @@ def resume_locked(directory, journal, deps, repo):
     return result
 
 
-def _failed_report(directory, repo):
+def _failed_report(directory):
     """Return the time of the last try and the journal if a failed report of this run is due again."""
     journal = entry_wait._read_regular_json(directory / "journal.json")
-    if (journal.get("auto_resume") is not True or journal.get("repo") != repo or (directory / "stop").exists()
+    if (journal.get("auto_resume") is not True or (directory / "stop").exists()
             or not _journal_fresh(directory / "journal.json") or not _notify_failed(directory)):
         return None
     tried = (directory / "notify.json").stat().st_mtime
-    return (tried, journal) if time.time() - tried > 300 else None
+    return (tried, journal) if time.time() - tried > _NOTICE_PAUSE else None
 
 
-def _resend_failed_reports(repo, deps, directories):
+def _due_reports(directories):
     due = []
     for directory in directories:
         try:
-            if entry_wait._probe_run_lock(directory) == "not_held" and (found := _failed_report(directory, repo)):
+            if entry_wait._probe_run_lock(directory) == "not_held" and (found := _failed_report(directory)):
                 due.append((found[0], directory))
         except Exception:
             continue
-    for _, directory in sorted(due)[:2]:
+    return [directory for _, directory in sorted(due)[:2]]
+
+
+def _resend_failed_reports(deps, directories):
+    for directory in _due_reports(directories):
         try:
             # A resume writes its report under this lock. Read again what it could have changed.
             with deps.lock(directory) as lock:
-                if lock.refusal is None and (found := _failed_report(directory, repo)):
+                if lock.refusal is None and (found := _failed_report(directory)):
                     journal = found[1]
                     entry._send(deps, directory, entry._report_fields(journal, journal), journal.get("origin"))
         except Exception:
             continue
 
 
-def sweep(repo, deps, executable, session_error):
-    roots = {p.parent for p in map(Path, deps.peer_state_dirs(timeout=0.25))
-             if p.parent.parent.name == "entry" and _ENGINE.fullmatch(p.name)}
-    env = {k: v for k, v in deps.env.items() if not k.startswith("WORKRO_")}
-    env["WORKRO_CONFIG_DIR"] = str(resolve_config_dir().resolve())
-    pending, results = {}, {}
-    for directory in sorted(roots):
+def _run_folders(state_dirs, default_entry):
+    """All run folders of the registered and the default entry folders, the newest journal first."""
+    folders = {p.parent for p in map(Path, state_dirs) if p.parent.parent.name == "entry" and _ENGINE.fullmatch(p.name)}
+    # A run that was killed before its registration has only its folder.
+    for parent in {folder.parent for folder in folders} | {default_entry}:
         try:
-            if (directory / "stop").exists() or not directory.is_dir():
-                continue
-            try:
-                journal = entry_wait._read_regular_json(directory / "journal.json")
-            except _READ_ERRORS:
-                # The immutable destination can authorize a warning only.
-                journal = entry_wait._read_regular_json(directory / "origin.json")
-            if _eligible(journal, repo) and _idle(directory):
-                pending[directory] = journal
-        except FileNotFoundError:
-            if not (directory / "journal.json").exists():
-                continue
-            results[directory.name] = "unreadable_journal"
+            folders.update(p for p in parent.iterdir() if p.is_dir() and not p.is_symlink())
+        except OSError:
+            continue
+
+    def age(folder):
+        try:
+            return -(folder / "journal.json").stat().st_mtime
+        except OSError:
+            return 0
+
+    return sorted(folders, key=lambda folder: (age(folder), folder))
+
+
+def _look(directory):
+    """Look twice at one run. Return its journal and what to do, or None for each that does not exist."""
+    if (directory / "stop").exists() or not directory.is_dir():
+        return None, None
+    try:
+        try:
+            journal = entry_wait._read_regular_json(directory / "journal.json")
         except _READ_ERRORS:
-            results[directory.name] = "unreadable_journal"
-    if pending:
-        time.sleep(0.05)
-    for directory, journal in pending.items():
-        run = directory.name
+            # The immutable destination can authorize a warning only.
+            journal = entry_wait._read_regular_json(directory / "origin.json")
+        repo = journal.get("repo")
+        if not _eligible(journal, repo) or not _idle(directory):
+            return None, None
+        if not isinstance(repo, str) or not repo:
+            raise ValueError("invalid repo")
+    except FileNotFoundError:
+        return None, "unreadable_journal" if (directory / "journal.json").exists() else None
+    except _READ_ERRORS:
+        return None, "unreadable_journal"
+    time.sleep(0.05)
+    if not _idle(directory):
+        return None, None
+    try:
+        return journal, _decision(directory, journal, repo)[0]
+    except _READ_ERRORS as exc:
+        return journal, getattr(exc, "code", None) or (str(exc) if isinstance(exc, ship.Refused) else "unreadable_journal")
+
+
+def _launch(directory, journal, executable, env, session_error):
+    if (journal["phase"] in ("split", "drive") or journal.get("deferred")) and session_error(env["WORKRO_CONFIG_DIR"], env):
+        return "orca_session_env_missing"
+    cmd = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", directory.name,
+           "--auto-resume", journal["repo"]]
+    with (directory / "resume.log").open("ab") as output:
+        subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+    return "resume"
+
+
+def check(deps):
+    """Return what a sweep would do now. Start, send and write nothing."""
+    due, handled = {}, set()
+    folders = _run_folders(deps.read_state_dirs(), deps.default_entry_dir())
+    for directory in folders:
         try:
-            if not _idle(directory):
-                continue
-            try:
-                action, _ = _decision(directory, journal, repo)
-            except _READ_ERRORS as exc:
-                action = getattr(exc, "code", None) or (str(exc) if isinstance(exc, ship.Refused) else "unreadable_journal")
+            journal, action = _look(directory)
             if not action:
                 continue
-            if action != "resume":
+            handled.add(directory)
+            if journal is None:
+                continue  # Nobody can be told about this run.
+            if (entry_bot_repo.decide(journal["repo"])[1] is None if action == "resume"
+                    else _notice_due(directory, action) is not None):
+                due[directory.name] = action
+        except Exception:
+            continue
+    for directory in _due_reports(folder for folder in folders if folder not in handled):
+        due[directory.name] = "resend_report"
+    return due
+
+
+def sweep(_repo, deps, executable, session_error):
+    """Resume or report the stopped runs of all repos. The repo of the caller does not narrow the scan."""
+    env = {k: v for k, v in deps.env.items() if not k.startswith("WORKRO_")}
+    env["WORKRO_CONFIG_DIR"] = str(resolve_config_dir().resolve())
+    results, handled = {}, set()
+    folders = _run_folders(deps.peer_state_dirs(timeout=0.25), deps.default_entry_dir())
+    for directory in folders:
+        try:
+            journal, action = _look(directory)
+            if not action:
+                continue
+            if action == "resume":
+                _, refusal = entry_bot_repo.decide(journal["repo"])
+                action = refusal or _launch(directory, journal, executable, env, session_error)
+            elif journal is not None:
                 _notice(directory, journal, deps, action)
-            elif (journal["phase"] in ("split", "drive") or journal.get("deferred")) and session_error(env["WORKRO_CONFIG_DIR"], env):
-                action = "orca_session_env_missing"
-            else:
-                cmd = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", run, "--auto-resume", repo]
-                with (directory / "resume.log").open("ab") as output:
-                    subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=output,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
         except Exception as exc:
             action = f"sweep failed ({type(exc).__name__})"
-        results[run] = action
-    _resend_failed_reports(repo, deps, [directory for directory in sorted(roots) if directory.name not in results])
-    for run, action in results.items():
-        print(f"workro go: {run} {action}", file=sys.stderr)
+        handled.add(directory)
+        results[directory.name] = action
+        # A scan can be cut short, so show each action at once.
+        print(f"workro go: {directory.name} {action}", file=sys.stderr, flush=True)
+    _resend_failed_reports(deps, [folder for folder in folders if folder not in handled])
     return results
