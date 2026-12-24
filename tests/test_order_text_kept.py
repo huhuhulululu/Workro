@@ -1,4 +1,4 @@
-"""A complete order that the model leaves in one task reaches the writer word for word."""
+"""The writer gets a complete order word for word, or the words of the model with the whole goal below."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 from unittest import mock
 
 from tests.test_s9_intake_split import IntakeSplitTests, _task
-from workro import intake_split
+from workro import intake_split, scopecheck
 
 
 class OrderTextKeptTests(IntakeSplitTests):
@@ -16,6 +16,12 @@ class OrderTextKeptTests(IntakeSplitTests):
     # Two source files and more than 100 lines: only the model decides whether to cut this order.
     # The carriage return and the missing last line feed must survive.
     ORDER = ("Title: Order title", TIER, FILES, *VERIFY, "Size: about 140 lines", "", "Wait 45 seconds.\r", "\u6761\u76ee")
+
+    NOTE = (
+        "The whole goal follows, for comparison: do only the task above, with its own allowed files and verify commands. "
+        "Where the task above leaves out or changes a number, a name, a condition or a rule of the goal that concerns it, "
+        "the goal counts."
+    )
 
     def _run(self, *lines, tasks=None, risk="normal"):
         self.calls.clear()
@@ -32,12 +38,18 @@ class OrderTextKeptTests(IntakeSplitTests):
     def _spec(self, task_id="alpha"):
         return json.loads((self.out / f"{task_id}.json").read_text(encoding="utf-8"))
 
-    def _assert_model_words(self, task=None):
+    def _assert_model_words_and_goal(self, task=None, fence="```"):
         task = task or self._model_task()
         spec = self._spec(task["id"])
         for field in ("title", "allowed_files", "verify", "risk"):
             self.assertEqual(spec[field], task[field])
-        self.assertEqual((self.out / f"{task['id']}.md").read_text(encoding="utf-8"), task["task_prompt"] + "\n")
+        text = (self.out / f"{task['id']}.md").read_bytes().decode("utf-8")
+        goal = self.goal.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        indented = "".join(f"  {line}\n" for line in goal.splitlines())
+        self.assertEqual(text, f"{task['task_prompt']}\n\n{self.NOTE}\n\n{fence}\n{indented}{fence}\n")
+        for line in text.splitlines():
+            self.assertFalse(line.startswith(("Tier:", "Allowed files:", "Verify:", "Size:")), line)
+        self.assertIsNone(scopecheck.check_intake_scope(text, task["allowed_files"], self.repo, base_sha=self.base))
 
     def test_one_task_gets_the_order(self):
         self.assertIsNone(intake_split.parse_order("\n".join(self.ORDER).encode(), repo_id="example/repo", risk="normal"))
@@ -58,21 +70,27 @@ class OrderTextKeptTests(IntakeSplitTests):
                 self._run(*lines, tasks=[self._model_task(risk=model)], risk=order)
                 self.assertEqual(self._spec()["risk"], expected)
 
-    def test_two_tasks_keep_the_words_of_the_model(self):
+    def test_two_tasks_get_the_goal_below_the_words_of_the_model(self):
         tasks = [self._model_task(), _task("beta", ["src/pkg/beta.py"])]
         self._run(*self.ORDER, tasks=tasks)
         for task in tasks:
-            self._assert_model_words(task)
+            self._assert_model_words_and_goal(task)
 
-    def test_an_incomplete_order_keeps_the_words_of_the_model(self):
+    def test_the_fence_hides_names_and_fences_of_the_goal(self):
+        tasks = [self._model_task(), _task("beta", ["src/pkg/beta.py"])]
+        self._run(*self.ORDER, "Keep `shared_helper`.", "````", "sample", "````", "Not `shared_helper`.", tasks=tasks)
+        for task in tasks:
+            self._assert_model_words_and_goal(task, fence="`" * 5)
+
+    def test_an_incomplete_order_goes_below_the_words_of_the_model(self):
         for missing in (self.TIER, self.FILES):
             with self.subTest(missing=missing):
                 self._run(*(line for line in self.ORDER if line != missing))
-                self._assert_model_words()
+                self._assert_model_words_and_goal()
 
     def test_a_refused_order_keeps_the_plan_of_the_model(self):
         err = self._run(*self.ORDER, "Change `shared_helper`.")
-        self._assert_model_words()
+        self._assert_model_words_and_goal()
         reason, = (line for line in err.splitlines() if line.startswith("order text not kept"))
         self.assertIn("(scope)", reason)
         self.assertIn("src/pkg/shared.py", reason)
