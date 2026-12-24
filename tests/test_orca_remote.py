@@ -682,6 +682,82 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
         )
         self.assertEqual((still_waiting.status, still_waiting.reason), ("unknown", "succeeded_waiting_on_human"))
 
+    def test_worker_show_string_true_false_match_boolean_waiting_on_human(self) -> None:
+        """Exact lowercase texts true/false parse like booleans; other strings stay as today."""
+        did = "ctx_bool01"
+
+        def show(state: str, waiting) -> orca_remote.WorkerPollResult:
+            body = {"dispatchId": did, "state": state, "waitingOnHuman": waiting}
+            bool_body = {"dispatchId": did, "state": state}
+            if isinstance(waiting, bool):
+                bool_body["waitingOnHuman"] = waiting
+            elif waiting is not None:
+                bool_body["waitingOnHuman"] = waiting
+            str_res = orca_remote.parse_worker_show_response(
+                json.dumps({"ok": True, "result": {**body}}),
+                expected_dispatch_id=did,
+            )
+            if waiting == "true":
+                ref = orca_remote.parse_worker_show_response(
+                    json.dumps({"ok": True, "result": {**bool_body, "waitingOnHuman": True}}),
+                    expected_dispatch_id=did,
+                )
+            elif waiting == "false":
+                ref = orca_remote.parse_worker_show_response(
+                    json.dumps({"ok": True, "result": {**bool_body, "waitingOnHuman": False}}),
+                    expected_dispatch_id=did,
+                )
+            else:
+                ref = None
+            return str_res, ref
+
+        for state in ("running", "succeeded", "failed"):
+            for text in ("true", "false"):
+                with self.subTest(state=state, text=text):
+                    str_res, ref = show(state, text)
+                    self.assertIsNotNone(ref)
+                    self.assertEqual(
+                        (str_res.status, str_res.raw_state, str_res.waiting_on_human, str_res.reason),
+                        (ref.status, ref.raw_state, ref.waiting_on_human, ref.reason),
+                    )
+
+        unchanged = [
+            ("succeeded", "unknown", "waiting_on_human_unknown"),
+            ("succeeded", "yes", "invalid_waiting_on_human"),
+            ("running", "True", "invalid_waiting_on_human"),
+            ("failed", "FALSE", "invalid_waiting_on_human"),
+            ("running", " true ", "invalid_waiting_on_human"),
+        ]
+        for state, text, reason in unchanged:
+            with self.subTest(state=state, text=text):
+                res = orca_remote.parse_worker_show_response(
+                    json.dumps({"ok": True, "result": {"dispatchId": did, "state": state, "waitingOnHuman": text}}),
+                    expected_dispatch_id=did,
+                )
+                self.assertEqual((res.status, res.reason), ("unknown", reason))
+                self.assertTrue(orca_remote.is_non_terminal_unknown_poll(res))
+
+        settled = {
+            "dispatchId": did,
+            "state": "succeeded",
+            "stage": "settled",
+            "liveness": "exited",
+            "terminalState": "released",
+        }
+        settled_false = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": {**settled, "waitingOnHuman": "false"}}),
+            expected_dispatch_id=did,
+        )
+        self.assertEqual(
+            (settled_false.status, settled_false.waiting_on_human, settled_false.reason),
+            ("done", False, None),
+        )
+        settled_yes = orca_remote.parse_worker_show_response(
+            json.dumps({"ok": True, "result": dict(settled, waitingOnHuman="yes")}),
+            expected_dispatch_id=did,
+        )
+        self.assertEqual((settled_yes.status, settled_yes.reason), ("unknown", "invalid_waiting_on_human"))
+
     def test_environment_binding_format_and_parse(self) -> None:
         self.assertEqual(
             orca_remote.format_environment_binding("remote-a-env", attempt_id=1),
