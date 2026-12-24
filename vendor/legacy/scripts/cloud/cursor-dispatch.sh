@@ -19,7 +19,8 @@
 #   7  返回缺代理 id（或 id 字符集不合格，或任一成功字段含本机密钥原文 / 其 Basic 编码）
 #   8  限流（HTTP 429，稍后重试）
 #   9  网络错误（连接失败、中断、状态行异常等一切 HTTP 层异常）
-#   10 供应方明确拒绝，未启动代理（HTTP 400-499 非 408/409/425/429，完整 JSON 对象且不含代理 id；
+#   10 未启动代理：发请求前 git ls-remote 共三次仍失败（stdout 空；stderr 仅一行说明无法读取引用、未发请求、未启动代理，
+#      不含远端地址与 git 输出），或供应方明确拒绝（HTTP 400-499 非 408/409/425/429，完整 JSON 对象且不含代理 id；
 #      stderr 保留原有分类行：额度 / 认证 / 其他、HTTP 状态码与错误码）
 #   64 用法或参数校验错（模型不在允许名单、值含空白或控制字符、任务书为空 / 过大 / 含控制字符或行分隔符 /
 #      方向控制符、缺真实样本声明或声明不合法、共用结尾文件缺失或为空或不是 UTF-8、--no-tail 未给足理由）
@@ -812,8 +813,24 @@ REMOTE="${C_REMOTE_PREFIX}${REPO}.git"
 case "${REMOTE}" in -*) die 2 "远端地址不得以连字符开头" ;; esac
 mkdir -p "${REFS_DIR}" 2>/dev/null || die 2 "无法创建引用快照目录"
 read -r SNAPNAME < "${TMP}/snapname"
-if ! "${C_GIT}" ls-remote --symref -- "${REMOTE}" > "${TMP}/refs.txt" 2>/dev/null; then
-  die 2 "git ls-remote 失败，无法写发起前引用快照（失败关闭）"
+_REFS_TRY=0
+_REFS_OK=0
+while [ "${_REFS_TRY}" -lt 3 ]; do
+  _REFS_TRY=$((_REFS_TRY + 1))
+  if "${C_GIT}" ls-remote --symref -- "${REMOTE}" > "${TMP}/refs.txt" 2>/dev/null; then
+    _REFS_OK=1
+    break
+  fi
+  if [ "${_REFS_TRY}" -ge 3 ]; then
+    break
+  fi
+  case "${_REFS_TRY}" in
+    1) sleep 2 || exit $? ;;
+    2) sleep 5 || exit $? ;;
+  esac
+done
+if [ "${_REFS_OK}" != 1 ]; then
+  die 10 "无法读取远端引用，未发送请求，未启动代理"
 fi
 cp "${TMP}/refs.txt" "${REFS_DIR}/${SNAPNAME}" || die 2 "无法写引用快照"
 
