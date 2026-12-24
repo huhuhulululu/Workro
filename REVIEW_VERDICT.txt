@@ -1,0 +1,33 @@
+VERDICT: REJECT
+NONCE: a74ee136bc16d2d9e0662d7b
+SHA: 4071892839ab11f7e89149db479fd32f04ba567d
+Task text and original goal were compared: no difference found.
+The three Verify commands pass (17, 12 and 41 tests). Findings 1 and 2 were reproduced with scratch scripts; nothing was changed in the repository.
+
+1. BLOCK src/workro/entry_ship.py, confirm(): the limit of three starts again for the same pull request.
+   Invariant: "each reason is called again at most three times in a row for one pull request, then the run ends with that reason".
+   confirm() has its own limited_streak = 0 and ignores the count of run().
+   Reproducer: ship always answers "workro-ship: status_write_failed".
+   - Pull request open, then read as merged after the first call: 5 calls of ship, that is 4 repeats in a row.
+   - Read as merged after the fourth call: 8 calls, that is 7 repeats in a row.
+   This is a real path: ship writes the success status after the merge, so this reason can come back on both sides of the merge.
+   Fix: share the count and its reason between run() and confirm(), and reset them only for the next pull request (or another reason).
+
+2. BLOCK tests/test_entry_ship_retry.py, test_confirm_retries_transient_but_not_merge_tree_mismatch: it never enters confirm().
+   Invariant: "confirm() treats the same faults in the same way; merge_tree_mismatch there still ends the run at once", with tests for the repeated faults.
+   First half: setUp sets pull.side_effect, so pull.return_value = pull(MERGE) is ignored, the pull request reads as open, and both calls of ship come from run().
+   Second half: merges already holds MERGE for pull request 7, so ship is not called at all and the run is done without any retry.
+   Reproducer: change confirm() to return the refusal unless mode == "busy". All three Verify modules still pass.
+   Fix: let the pull request read as merged after a failed ship, then answer confirm() with a read kind, a limited reason and merge_tree_mismatch, and assert the number of calls and the pauses.
+
+3. MINOR commit messages of 3d85e157 and 40718928: both end with a Co-authored-by trailer.
+   Invariant: "no Co-Authored-By, Claude-Session or other trailers", and the Cursor-Task line must be the very last line.
+   The trailer may have been added by the tool that made the commit; it must not reach the final commit message.
+
+4. MINOR src/workro/entry_ship.py, run(), branch "elif rc and not may_retry": the end of refusals outside the tables changed.
+   Invariant: "a reason or detail that is not in the tables ends the run as today".
+   Reproducer: ship answers gate_failed and the next read of the pull request fails. BASE ends with pr_unverified, this commit ends with "ship_refused: workro-ship: gate_failed". Only the used up limited reasons need the new end.
+
+NOTE run(): after ship_busy the inner loop now reads the pull request, then checks the later ones, and calls ship. BASE read the current pull request again after that check. ship verifies the head itself, so the effect is a less exact reason.
+NOTE _SHIP_READ_REASONS lists reasons that ship never prints with a kind (for example pr_head_mismatch, pr_not_open, pr_mismatch, ancestry_unverified). They are about head or closed pull requests, which the task says are never repeated. They have no effect now and should be removed.
+NOTE the change is about 526 added lines including tests, against about 170 in the task.
