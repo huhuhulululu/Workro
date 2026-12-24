@@ -319,7 +319,7 @@ class SweepTests(unittest.TestCase):
     def test_consent_repo_age_and_closed_reasons(self):
         for changes in (dict(repo='other/project'), dict(auto_resume=1), dict(status='waiting', reason='checks_timeout'),
                         dict(status='refused', reason='ship_refused: workro-ship: ship_busy extra'),
-                        dict(status='refused', reason='checks_failed'), dict(status='done')):
+                        dict(phase='ship', status='refused', reason='checks_failed'), dict(status='done')):
             self.save(**changes)
             self.assertIsNone(self.sweep(), changes)
         self.doc.pop('auto_resume')
@@ -609,7 +609,7 @@ class SweepTests(unittest.TestCase):
             clock.return_value += 300
             with mock.patch.object(entry, '_run', return_value=entry._refused('ship', 'host_busy')):
                 self.resume()
-            self.assertEqual(self.record.read_bytes(), previous)
+            self.assertEqual(json.loads(self.record.read_text()), dict(json.loads(previous), total=2))
             receipt = self.directory / ('deploy-' + 'a' * 40 + '.json')
             receipt.touch()
             self.assertEqual(self.crash(), 1)
@@ -620,11 +620,12 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(json.loads(self.record.read_text())['count'], 1)
 
     def test_busy_spends_nothing(self):
-        for busy in ('host_busy', 'ship_refused: workro-ship: ship_busy'):
+        for total, busy in enumerate(('host_busy', 'ship_refused: workro-ship: ship_busy'), 1):
             self.save(status='refused', reason=busy)
             with mock.patch.object(entry, '_run', return_value=entry._refused('ship', busy)):
                 self.assertEqual(self.resume()[1]['reason'], busy)
-                self.assertFalse(self.record.exists())
+                record = json.loads(self.record.read_text())
+                self.assertEqual((record['count'], record['total']), (0, total))
 
     @contextlib.contextmanager
     def dispatch_fixture(self, case):

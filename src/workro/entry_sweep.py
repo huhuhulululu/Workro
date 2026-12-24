@@ -10,6 +10,7 @@ import time
 
 from . import deploy_hosts, dispatch, entry, entry_wait, host_reservations, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
+from .accept_policy import ReviewRejected, load_review_state
 from .policy import resolve_config_dir
 
 _ENGINE = re.compile(r"engine(?:-w[1-9][0-9]*)?")
@@ -29,6 +30,8 @@ _HUMAN = (deploy_hosts.REASONS | deploy_hosts.RETRY_REASONS | {
     "unknown_submitted", "writer_unconfirmed", "dispatch_unconfirmed", "dispatch_unknown",
 }) - {"ok", "host_busy"}
 _DELAYS = (60, 300, 1500)
+_HORIZON = 24 * 3600
+_SUPPLY_TRIES = 50
 _READ_ERRORS = entry_wait._READ_ERRORS + (AttributeError, ship.Refused, split_worker.SplitRefused)
 
 
@@ -39,6 +42,51 @@ def _engines(directory):
 def _eligible(journal, repo):
     return (journal.get("repo") == repo and journal.get("auto_resume") is True
             and journal.get("status") != "done")
+
+
+def _journal_fresh(path):
+    try:
+        return path.stat().st_mtime >= time.time() - _HORIZON
+    except OSError:
+        return False
+
+
+def _supply_resume(journal):
+    reason = journal["reason"]
+    return reason == "base_sha_unavailable" or journal["phase"] == "drive" and (
+        "no_legal_candidate" in reason or "two_reviewer_families_unavailable" in reason)
+
+
+def _engine_resume(journal, directory):
+    """The engine recorded its own resume, or nothing, as the next step of a recent refusal."""
+    command = journal.get("next_command") or ""
+    return (journal["status"] == "refused" and journal["phase"] in ("handoff", "split", "drive")
+            and (not command or "--resume" in command) and _journal_fresh(directory / "journal.json"))
+
+
+def _resumes_meta(last, now):
+    """Time of the first automatic resume and number of all of them. An older file has neither."""
+    first, total = (last or {}).get("first", now), (last or {}).get("total", 0)
+    if type(total) is not int or total < 0 or type(first) not in (int, float) or not math.isfinite(first):
+        raise ValueError("invalid resume record")
+    return first, total
+
+
+def _person_stop(directory):
+    """Name a stop for a person that the journal does not show, in any task of the run."""
+    for engine in _engines(directory):
+        # The driver refuses a released node whatever reason the operator gave.
+        if any(event.get("type") == "release" and event.get("status") == "released"
+               for event in host_reservations._read_ledger_events_readonly(str(engine))):
+            return "operator_stopped"
+        for path in (engine / "runs").glob("*/review-state.json"):
+            try:
+                state = load_review_state(path)
+            except ReviewRejected:
+                return "needs_human"
+            if state.get("status") == state.get("escalation") == "needs_human":
+                return "needs_human"
+    return None
 
 
 def _idle(directory, *, locked=False):
@@ -127,9 +175,8 @@ def _collect_limit_resume(journal, directory):
 def _progress_row(event):
     if event.get("type") == "supervisor_message":
         return False
-    if _open_collect_timeout_receipt(event):
-        return False
-    return True
+    return not (event.get("type") == "receipt" and event.get("state") == "retryable_failed"
+                and event.get("status") == "backpressure")
 
 
 def _ledger(engine):
@@ -215,7 +262,7 @@ def _evidence(directory, journal, mark):
         mark["deploy"][receipt.name] = _canonical_sha256(answers)
 
 
-def _decision(directory, journal, repo):
+def _decision(directory, journal, repo, *, in_pause=None):
     if not _eligible(journal, repo):
         return None, None
     engines = _engines(directory)
@@ -226,21 +273,40 @@ def _decision(directory, journal, repo):
     mark = dict(phase=journal["phase"], rows=0, ship={}, merges=journal["merges"], deploy={})
     if problem := _evidence(directory, journal, mark):
         return problem, None
-    if journal["reason"] not in _RETRY.get(journal["status"], ()) and not _collect_limit_resume(journal, directory):
+    by_engine = _engine_resume(journal, directory)
+    if (not by_engine and journal["reason"] not in _RETRY.get(journal["status"], ())
+            and not _collect_limit_resume(journal, directory)):
         return None, None
+    # A ship phase and a waiting run keep their own rules.
+    if journal["phase"] != "ship" and journal["status"] != "waiting" and (problem := _person_stop(directory)):
+        return problem, None
     path = directory / "resumes.json"
     last = entry_wait._read_regular_json(path) if path.exists() else None
     if last is not None and (type(last["count"]) is not int or last["count"] < 0 or not math.isfinite(last["last_resume"])):
         return "unreadable_journal", None
+    now = time.time()
+    first, total = _resumes_meta(last, now)
+    # New rows reset the count, and each try renews the journal. Only these two values end a long fault.
+    if by_engine and (total >= _SUPPLY_TRIES or now - first > _HORIZON):
+        return "stuck", None
     progressed = bool(last and last["progress"] != mark)
     count = last["count"] if last and not progressed and journal["status"] != "waiting" else 0
-    now = time.time()
-    if count >= len(_DELAYS):
-        return ("stuck", None) if now - last["last_resume"] >= _DELAYS[-1] else (None, None)
-    delay = _DELAYS[count - 1] if count else 0
-    if last and not progressed and now - last["last_resume"] < delay:
-        return None, None
-    return "resume", dict(count=count + 1, last_resume=now, progress=mark)
+    delay = _DELAYS[min(count, len(_DELAYS)) - 1] if count else 0
+    paused = bool(count) and now - last["last_resume"] < delay
+    if count >= (_SUPPLY_TRIES if by_engine and _supply_resume(journal) else len(_DELAYS)):
+        return (None, None) if paused else ("stuck", None)
+    if paused:
+        return in_pause, None
+    return "resume", dict(count=count + 1, last_resume=now, progress=mark, first=first, total=total + 1)
+
+
+def will_retry(directory, journal, repo):
+    """True if the sweep takes this run up now or after a pause that is not over. Writes nothing."""
+    try:
+        return (not (directory / "stop").exists()
+                and _decision(directory, journal, repo, in_pause="resume")[0] == "resume")
+    except _READ_ERRORS:
+        return False
 
 
 def _notice(directory, journal, deps, reason):
@@ -257,6 +323,11 @@ def _notice(directory, journal, deps, reason):
                 marker.touch(mode=0o600, exist_ok=False)
     except Exception:
         pass  # A busy lock or notification failure leaves the sweep decision intact.
+
+
+def _notify_failed(directory):
+    record = entry._read_notify_record(directory / "notify.json")
+    return record is not None and record.get("outcome") == "failed"
 
 
 def resume_locked(directory, journal, deps, repo):
@@ -308,10 +379,9 @@ def resume_locked(directory, journal, deps, repo):
     finally:
         deps.on_wait = deps.before_phase = None
     if result["reason"] in _BUSY:
-        if previous:
-            entry._write_json(path, previous)
-        else:
-            path.unlink()
+        # A busy host spends no try, but the run was resumed: keep first and total.
+        spared = previous or dict(count=0, last_resume=record["last_resume"], progress=record["progress"])
+        entry._write_json(path, dict(spared, first=record["first"], total=record["total"]))
     elif result["reason"] in _WAIT and result["reason"] != deps.notified_wait:
         record_wait(result["reason"])
     if result["reason"] not in _BUSY | _WAIT and result["status"] != "done":
@@ -320,12 +390,41 @@ def resume_locked(directory, journal, deps, repo):
             action, _ = _decision(directory, current, repo)
             if action == "stuck":
                 _notice(directory, current, deps, "stuck")
-            elif action not in (None, "resume"):
+            elif action not in (None, "resume") and not _notify_failed(directory):
                 # _run already sent the phase outcome to the starter.
                 (directory / "sweep-notified").touch(mode=0o600)
         except _READ_ERRORS:
             pass
     return result
+
+
+def _failed_report(directory, repo):
+    """Return the time of the last try and the journal if a failed report of this run is due again."""
+    journal = entry_wait._read_regular_json(directory / "journal.json")
+    if (journal.get("auto_resume") is not True or journal.get("repo") != repo or (directory / "stop").exists()
+            or not _journal_fresh(directory / "journal.json") or not _notify_failed(directory)):
+        return None
+    tried = (directory / "notify.json").stat().st_mtime
+    return (tried, journal) if time.time() - tried > 300 else None
+
+
+def _resend_failed_reports(repo, deps, directories):
+    due = []
+    for directory in directories:
+        try:
+            if entry_wait._probe_run_lock(directory) == "not_held" and (found := _failed_report(directory, repo)):
+                due.append((found[0], directory))
+        except Exception:
+            continue
+    for _, directory in sorted(due)[:2]:
+        try:
+            # A resume writes its report under this lock. Read again what it could have changed.
+            with deps.lock(directory) as lock:
+                if lock.refusal is None and (found := _failed_report(directory, repo)):
+                    journal = found[1]
+                    entry._send(deps, directory, entry._report_fields(journal, journal), journal.get("origin"))
+        except Exception:
+            continue
 
 
 def sweep(repo, deps, executable, session_error):
@@ -376,6 +475,7 @@ def sweep(repo, deps, executable, session_error):
         except Exception as exc:
             action = f"sweep failed ({type(exc).__name__})"
         results[run] = action
+    _resend_failed_reports(repo, deps, [directory for directory in sorted(roots) if directory.name not in results])
     for run, action in results.items():
         print(f"workro go: {run} {action}", file=sys.stderr)
     return results
