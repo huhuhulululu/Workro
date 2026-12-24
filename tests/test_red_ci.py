@@ -155,6 +155,59 @@ class RedCiTests(unittest.TestCase):
         self.assertEqual((self.hosted.reruns, self.sleeps, self.reads), (1, [30, 30, 30], []))
         self.assertEqual(self.stderr.getvalue().count("requesting one rerun"), 1)
 
+    def _first_red(self, logs, *contexts):
+        """Set up a first red: both required jobs, whose logs name no test, next to the given part jobs."""
+        self.hosted = FakeHosted()
+        self.hosted.contexts = [required_run(), check_run(102, required=True, name="test (ubuntu-latest, py3.12)"),
+                                *contexts]
+        self.logs = {101: "a part job failed\n", 102: "a part job failed\n", **logs}
+        self.sleeps, self.reads, self.now = [], [], 0.0
+
+    def test_first_red_with_one_test_in_two_versions_ends_at_once(self):
+        lines = ["FAILED tests/test_mod.py::test_both - AssertionError: old",
+                 "FAILED tests/test_mod.py::test_both - AssertionError: new",
+                 "FAILED tests/test_mod.py::test_other - KeyError"]
+        self._first_red({201: lines[0] + "\n", 202: "\n".join(lines[1:]) + "\n"},
+                        check_run(201), check_run(202, name="part (py3.12, 1)"))
+        self.hosted.run["status"] = "in_progress"
+        res = self._settle()
+        self.assertEqual((res.reason, res.accepted), ("verify_failed", False))
+        self.assertEqual(res.decision["verify_failure_summary"]["lines"], lines)
+        self.assertEqual(self.reads, [(job_id, FLAG) for job_id in (101, 102, 201, 202)])
+        self._assert_ended_at_once()
+        self.hosted.job["run_attempt"] = 2
+        self.assertEqual(self._settle().decision, res.decision)
+
+    def test_first_red_without_agreement_reads_once_and_reruns_when_completed(self):
+        same, new = pytest_log("test_same"), "part (py3.12, 1)"
+        once = [(201, FLAG), (202, FLAG)]
+        for case, log, name, reads in (
+            ("different tests", pytest_log("test_different"), new, once),
+            ("one version", same, "part (py3.9, 2)", once),
+            ("unreadable log", UNREAD, new, [*once, (202, ()), (202, FLAG)]),
+            ("macOS job", same, "test (macos-latest, py3.12)", once[:1]),
+            ("no version", same, "part (1)", once),
+        ):
+            for status, reruns, sleeps in (("in_progress", 0, [30, 30]), ("completed", 1, [30])):
+                with self.subTest(case=case, status=status):
+                    self._first_red({201: same, 202: log}, check_run(201), check_run(202, name=name))
+                    self.hosted.run["status"] = status
+                    self.hosted.answers = [RED, RED, GREEN]
+                    self.assertIs(self._settle(), self.result)
+                    self.assertEqual((self.hosted.reruns, self.sleeps, self.hosted.asked), (reruns, sleeps, 3))
+                    self.assertEqual(self.reads, [(101, FLAG), (102, FLAG), *reads])
+
+    def test_first_red_log_arriving_at_limit_requests_no_rerun(self):
+        def slow_log(*args, **kwargs):
+            self.now += 30
+            return self._read_command(*args, **kwargs)
+
+        self._first_red({})
+        self.hosted.answers = [None] * 89 + [RED]
+        with mock.patch.object(ship, "read_command", slow_log):
+            self.assertIs(self._settle(), self.result)
+        self.assertEqual((self.now, self.hosted.reruns, self.reads), (2700, 0, [(101, FLAG)]))
+
     def test_request_gets_a_new_limit(self):
         self.hosted.answers = [None] * 80 + [RED] + [None] * 80 + [GREEN]
         self.assertIs(self._settle(), self.result)

@@ -1,4 +1,8 @@
-"""Wait for the full GitHub CI of a pull request head: rerun once on the first red, name the tests on the second."""
+"""Wait for the full GitHub CI of a pull request head.
+
+A first red in which two Python versions fail the same test names the tests at once.
+Any other first red gets one rerun, and a second red names the tests.
+"""
 from __future__ import annotations
 
 import re
@@ -17,6 +21,7 @@ _NO_ANSWER = (ship.Refused, LookupError, TypeError, AttributeError, ValueError)
 _LOG_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
 _FAILURES_LINE = re.compile(r"^=+ FAILURES =+$")
 _NAMED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+tests/[^:\s]+\.py(?=::|\s|$)")
+_PY_VERSION = re.compile(r"\bpy\d+\.\d+")  # As in "part (py3.9, 1)".
 
 
 def _now_before(deadline):
@@ -28,10 +33,15 @@ def _now_before(deadline):
 
 
 def settle(hosted, number, result):
-    """Return the result to record: the given one, or verify_failed when a second red names a test."""
+    """Return the result to record: the given one, or verify_failed when a red names a test.
+
+    A second red needs one named test. A first red needs the same named test in two Python
+    versions; without that agreement it gets one rerun. Its logs are read once per call.
+    """
     tip = result.decision["tip_sha"]
     task = SimpleNamespace(pr=number, head=tip)
     requested_at = None
+    first_red_read = False
     deadline = time.monotonic() + _LIMIT_S
     while time.monotonic() < deadline:
         try:
@@ -47,10 +57,17 @@ def settle(hosted, number, result):
             _now_before(deadline)
             job = _red_job(hosted, checks, tip) if checks else None
             if job and job["run_attempt"] >= 2:
-                decision = _second_red(result, _failure_output(hosted, checks, deadline))
+                decision = _red_decision(result, _failure_output(hosted, checks, deadline))
                 _now_before(deadline)
                 return decision
             if job and requested_at is None:
+                if not first_red_read and len({version for version, _ in _failed_jobs(checks)} - {None}) >= 2:
+                    first_red_read = True
+                    parts = _failure_parts(hosted, checks, deadline)
+                    if _versions_agree(parts):
+                        decision = _red_decision(result, [line for _, part in parts for line in part])
+                        _now_before(deadline)
+                        return decision
                 _now_before(deadline)
                 requested_at = _request_rerun(hosted, job["run_id"], deadline)
                 if requested_at is not None:
@@ -145,7 +162,7 @@ def _verify_fields(index, lines):
     }
 
 
-def _second_red(result, output):
+def _red_decision(result, output):
     if not output:
         return result
     fields = {key: value for key, value in result.decision.items() if key not in ("accepted", "reason")}
@@ -153,15 +170,36 @@ def _second_red(result, output):
     return accept_remote._remote_decision("verify_failed", failed_command=_CI_COMMAND, **fields)
 
 
-def _failure_output(hosted, checks, deadline=float("inf")):
-    """Join the failure parts of the logs of all failed jobs, except macOS jobs."""
-    lines = []
+def _failed_jobs(checks):
+    """List the Python version (or None) and the id of each failed job, except macOS jobs."""
+    jobs = []
     for check in checks:
         name, job_id = check.get("name"), check.get("databaseId")
         if (check.get("conclusion") == "FAILURE" and _positive_int(job_id)
                 and isinstance(name, str) and "macos" not in name.lower()):
-            lines.extend(_failure_part(_read_log(hosted, job_id, deadline)))
-    return lines
+            version = _PY_VERSION.search(name)
+            jobs.append((version and version.group(), job_id))
+    return jobs
+
+
+def _failure_parts(hosted, checks, deadline):
+    """Read the log of each failed job once. Pair its version with its failure part."""
+    return [(version, _failure_part(_read_log(hosted, job_id, deadline))) for version, job_id in _failed_jobs(checks)]
+
+
+def _failure_output(hosted, checks, deadline=float("inf")):
+    """Join the failure parts of the logs of all failed jobs."""
+    return [line for _, part in _failure_parts(hosted, checks, deadline) for line in part]
+
+
+def _versions_agree(parts):
+    """Tell whether one named test failed in two Python versions. The messages may differ."""
+    versions = {}
+    for version, part in parts:
+        for line in part:
+            if version and _NAMED_LINE.match(line):
+                versions.setdefault(line.split(" - ", 1)[0], set()).add(version)
+    return any(len(found) >= 2 for found in versions.values())
 
 
 def _read_log(hosted, job_id, deadline):
