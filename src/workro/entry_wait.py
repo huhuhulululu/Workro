@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 
-from . import host_reservations, intake_split, plan_check
+from . import cursor_cloud, dispatch, host_reservations, intake_split, plan_check
 
 DEFAULT_WAIT_DEADLINE_S = 12 * 60 * 60
 DEFAULT_POLL_INTERVAL_S = 5
@@ -89,22 +89,51 @@ def _collect_run_files(journal):
         return None
 
 
-def _writer_activity(events, prefix=""):
+def _cloud_claim_nodes(state_dir):
+    try:
+        tasks = list((state_dir / "cursor_claims").iterdir())
+    except FileNotFoundError:
+        return set()
+    return {
+        node.name
+        for task in tasks if task.is_dir()
+        for node in task.iterdir()
+        if cursor_cloud.has_inflight_claim(state_dir, task.name, node.name)
+    }
+
+
+def _writer_activity(state_dir, prefix=""):
+    # Cloud lanes append the submit before removing the file. Reading the
+    # ledger first could miss both sides of that handoff.
+    cloud_claims = _cloud_claim_nodes(state_dir)
+    events = host_reservations._read_ledger_events_readonly(str(state_dir))
+    types = {e.get("node"): e["node_type"] for e in events if e.get("node_type")}
+
+    def is_writer(node):
+        if not isinstance(node, str) or not node.startswith(prefix):
+            return False
+        return types[node] == "implement" if node in types else node.endswith("-impl")
+
     # A released worker can confirm a failed receipt. An operator override
     # alone frees a seat without confirming the writer's terminal state.
-    types = {e.get("node"): e["node_type"] for e in events if e.get("node_type")}
     writers = []
+    by_node = {}
     sent = False
     for _, event in host_reservations.replay_activity(events):
-        node = event.get("node", "")
-        if not isinstance(node, str) or not node.startswith(prefix):
+        node = event.get("node")
+        if not is_writer(node):
             continue
-        writer = types.get(node) == "implement" if node in types else node.endswith("-impl")
-        if not writer or (event["type"] == "worker_release" and event.get("status") == "operator_override"):
+        if event["type"] == "worker_release" and event.get("status") == "operator_override":
             continue
         sent |= host_reservations._activity_state(event) is not None
         writers.append(event)
-    return sent, bool(host_reservations._extract_unsettled_ledger_attempts(writers))
+        by_node.setdefault(node, []).append(event)
+
+    unknown_launches = {node for node in cloud_claims if is_writer(node)}
+    unknown_launches.update(node for node, rows in by_node.items() if dispatch.unresolved_write_ahead(rows, node))
+    started = sent or bool(unknown_launches)
+    active = bool(unknown_launches or host_reservations._extract_unsettled_ledger_attempts(writers))
+    return events, started, active, unknown_launches
 
 
 def _self_writer_started(run_dir, journal):
@@ -115,27 +144,27 @@ def _self_writer_started(run_dir, journal):
     prefix = ""
     if journal["wave"] > 1 and state_dir == run_dir / "engine":
         prefix = f"{journal['run']}-w{journal['wave']}-"
-    events = host_reservations._read_ledger_events_readonly(str(state_dir))
-    return _writer_activity(events, prefix)[0]
+    _, started, _, _ = _writer_activity(state_dir, prefix)
+    return started
 
 
 def _inspect_peer_ledgers(journal, engine_dirs):
     dirs = set(engine_dirs)
     dirs.add(Path(journal["state_dir"]))
     dirs.update(Path(c["engine_state_dir"]) for c in journal["children"] if c.get("engine_state_dir"))
-    sent = in_flight = False
-    prs, unreadable = set(), []
+    started = in_flight = False
+    prs, unreadable, unknown_launches = set(), [], set()
     for directory in sorted(dirs):
         try:
-            events = host_reservations._read_ledger_events_readonly(str(directory))
+            events, writer_started, active, launches = _writer_activity(directory)
         except host_reservations.HostReservationError:
             unreadable.append(str(directory / "ledger.jsonl"))
             continue
-        submitted, active = _writer_activity(events)
-        sent |= submitted
+        unknown_launches.update(launches)
+        started |= writer_started
         in_flight |= active
         prs.update(e[k] for e in events for k in ("pr_number", "pr") if type(e.get(k)) is int and e[k] > 0)
-    return sent, in_flight, prs, unreadable
+    return started, in_flight, prs, unreadable, tuple(sorted(unknown_launches))
 
 
 def _journal_pr_sets(journal, ledger_prs):
@@ -203,17 +232,18 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 shared = tuple(sorted({path for pair in conflicts for path in pair}))
                 if not shared:
                     continue
-            sent, active, ledger_prs, unreadable = _inspect_peer_ledgers(doc, dirs)
+            started, active, ledger_prs, unreadable, unknown_launches = _inspect_peer_ledgers(doc, dirs)
             named, open_prs = _journal_pr_sets(doc, ledger_prs)
             open_prs = {pr for pr in sorted(open_prs) if _pull_state(deps, repo, pr, cache, clock) != "settled"}
             if not (open_prs or active or unreadable or lock == "unknown"):
-                if doc["status"] == "refused" and not sent:
+                if doc["status"] == "refused" and not started:
                     continue
                 if lock == "not_held":
                     continue
                 if not doc["deferred"] and (named or (doc["phase"], doc["status"]) == ("ship", "done")):
                     continue
             details = [f"phase={doc['phase']}", f"status={doc['status']}", "shared_files=" + (", ".join(shared) or "unknown")]
+            details.extend(f"node={node} launch result unknown" for node in unknown_launches)
             details.extend(f"#{pr}" for pr in sorted(open_prs or (named if lock == "not_held" else ())))
             details.extend(f"unreadable ledger={p}" for p in unreadable)
             if lock == "unknown":
@@ -225,7 +255,7 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                     command = shlex.join(["workro", "--state-dir", str(peer.parent.parent), "go", "--resume", run])
                 details.append(f"resume={command}")
             label = "dead run" if lock == "not_held" else "run"
-            blockers[run] = (shared, f"waiting for {label} {run} ({', '.join(details)})")
+            blockers[run] = ((shared, unknown_launches), f"waiting for {label} {run} ({', '.join(details)})")
         except _READ_ERRORS:
             blockers[str(path)] = ((), f"waiting on unreadable journal {path}")
     return blockers
@@ -292,7 +322,7 @@ def before_phase(run_dir, journal, *, deps, save):
             # killed sleep, a fetch failure and a refused check without a new key.
             journal.update(base_sha="", status="waiting", reason="awaiting_files", next_command=waiting["next_command"])
             save(path, journal)
-        signature = {run: shared for run, (shared, _) in blockers.items()}
+        signature = {run: key for run, (key, _) in blockers.items()}
         if signature != previous:
             for run in sorted(blockers):
                 print(f"entry_wait: {blockers[run][1]}", file=sys.stderr)

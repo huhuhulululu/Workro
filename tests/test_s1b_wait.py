@@ -13,9 +13,11 @@ import unittest
 from unittest import mock
 
 from tests._helpers_cli_run import git_identity_env
+from tests.test_claim_hold import write_cloud_claim
 from tests.test_s1b_entry import pause_after_drive
 from tests.test_split_one_failure import _failing_git
-from workro import cli, entry, entry_wait, host_reservations, intake_split
+from workro import cli, cursor_cloud, entry, entry_wait, host_reservations, intake_split
+from workro.ledger import Ledger
 
 REPO = entry.GO_REPOS[0]
 GOAL = "Deliver one focused change."
@@ -319,6 +321,127 @@ class EntryWaitTests(unittest.TestCase):
 
     def _resume(self, run, deps):
         return self._run_with_stderr(lambda: entry.resume(run, state_root=self.state, deps=deps))
+
+    def _claimed_run(self, deps, run="earlier", *, cloud=False, node_type="implement", **options):
+        peer = self._make_peer_run(run, plan_specs=deps._specs, **options)
+        engine = peer / "engine"
+        node = f"{run}-1-impl"
+        basis = dict(node=node, graph=node, node_type=node_type, attempt=1, fence=1,
+                     placement="cursor_cloud" if cloud else "local")
+        if cloud:
+            write_cloud_claim(engine, node, node)
+        else:
+            Ledger(str(engine)).append(dict(basis, type="claim", state="write_ahead", status="write_ahead"))
+        return engine, basis
+
+    def _assert_held(self, *, cloud=False, status="running"):
+        deps = self._wait_deps()
+        engine, basis = self._claimed_run(deps, cloud=cloud, status=status)
+        result, err = self._start(deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertFalse(deps.drive_journals)
+        self.assertIn("dead run earlier", err)
+        self.assertIn(basis["node"], err)
+        self.assertIn("launch result unknown", err)
+        if cloud:
+            self.assertFalse((engine / "ledger.jsonl").exists())
+
+    def test_dead_peer_write_ahead_holds_files(self):
+        self._assert_held()
+
+    def test_dead_peer_cloud_claim_alone_holds_files(self):
+        self._assert_held(cloud=True)
+
+    def test_refused_peer_write_ahead_holds_files(self):
+        self._assert_held(status="refused")
+
+    def test_refused_peer_cloud_claim_alone_holds_files(self):
+        self._assert_held(cloud=True, status="refused")
+
+    def test_launch_becoming_unknown_during_wait_is_reported_once(self):
+        node = "earlier-1-impl"
+
+        def start_launch(poll, seconds):
+            if poll == 1:
+                write_cloud_claim(peer / "engine", node, node)
+
+        deps = self._wait_deps(deadline=9, poll_interval=3, on_sleep=start_launch)
+        peer = self._make_peer_run("earlier", plan_specs=deps._specs)
+        with self._hold_run_lock(peer):
+            result, err = self._start(deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertEqual(err.count(f"node={node} launch result unknown"), 1)
+
+    def test_submit_not_started_clears_write_ahead(self):
+        deps = self._wait_deps()
+        engine, basis = self._claimed_run(deps)
+        Ledger(str(engine)).append(dict(basis, type="receipt", state="before_submit_point", status="submit_not_started"))
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_completed_and_released_submit_clears_write_ahead(self):
+        deps = self._wait_deps()
+        engine, basis = self._claimed_run(deps)
+        ledger = Ledger(str(engine))
+        basis["sample_ref"] = "ctx_fixture"
+        ledger.append(dict(basis, type="submit", status="submitted"))
+        result, err = self._start(deps)
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertNotIn("launch result unknown", err)
+        ledger.append_terminal_receipt(
+            dict(basis, type="receipt", state="completed", status="completed", exit_code=0, commit="a" * 40),
+            release_reason="completed",
+        )
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_non_writer_claims_do_not_hold_files(self):
+        deps = self._wait_deps()
+        for kind in ("review", "vm_accept"):
+            engine, _ = self._claimed_run(deps, run=kind, node_type=kind)
+            write_cloud_claim(engine, kind, f"{kind}-1-{kind}")
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_claim_on_disjoint_files_does_not_block(self):
+        self._claimed_run(self._wait_deps())
+        deps = self._wait_deps(specs=[dict(id="beta", allowed_files=["src/pkg/beta.py"])])
+        self.assertEqual(self._start(deps)[0]["reason"], "awaiting_ship")
+
+    def test_submit_replaces_cloud_claim_between_observations(self):
+        deps = self._wait_deps()
+        engine = self._make_peer_run("earlier", plan_specs=deps._specs) / "engine"
+        node = "earlier-1-impl"
+        claim = write_cloud_claim(engine, node, node)
+        ledger = Ledger(str(engine))
+
+        def publish_after_first_read(read):
+            def snapshot(state_dir, *args):
+                value = read(state_dir, *args)
+                if Path(state_dir) == engine and claim.exists():
+                    ledger.append(dict(type="submit", node=node, graph=node, node_type="implement",
+                                       placement="cursor_cloud", status="submitted", attempt=1, fence=1))
+                    claim.unlink()
+                return value
+            return snapshot
+
+        read_ledger = publish_after_first_read(host_reservations._read_ledger_events_readonly)
+        read_claim = publish_after_first_read(cursor_cloud.has_inflight_claim)
+        with (mock.patch.object(host_reservations, "_read_ledger_events_readonly", read_ledger),
+              mock.patch.object(cursor_cloud, "has_inflight_claim", read_claim)):
+            result, _ = self._start(deps)
+        self.assertFalse(claim.exists())
+        self.assertEqual(result["reason"], "awaiting_files")
+        self.assertFalse(deps.drive_journals)
+
+    def test_own_possible_launch_skips_wait_and_keeps_base(self):
+        earlier = self._make_peer_run("earlier", plan_specs=self._wait_deps()._specs)
+        with self._hold_run_lock(earlier):
+            for run, cloud in (("local", False), ("cloud", True)):
+                with self.subTest(run=run):
+                    deps = self._wait_deps(base_sha_fn=lambda: "b" * 40)
+                    self._claimed_run(deps, run, cloud=cloud, started_at=deps.clock(), reason="awaiting_files")
+                    result, err = self._resume(run, deps)
+                    self.assertEqual(result["reason"], "awaiting_ship")
+                    self.assertEqual(err, "")
+                    self.assertEqual(deps.calls, [("drive", run, self.sha1)])
 
     def test_a_wait_on_earlier_drive_then_continue_with_new_main(self) -> None:
         run1_dir = self._make_peer_run(

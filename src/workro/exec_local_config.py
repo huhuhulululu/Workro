@@ -463,6 +463,8 @@ def _pop_matching_claim(pending_claims: List[Dict[str, Any]], matched: Mapping[s
 
 def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> Optional[str]:
     """Fail closed if ledger is unreadable or task has pending write-ahead claim / submit / unknown_submitted."""
+    from workro import cursor_cloud
+
     try:
         events = ledger.read_events()
     except (LedgerError, OSError):
@@ -520,7 +522,7 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
 
     if pending_submits:
         return "prior_attempt_pending_submit"
-    if pending_claims:
+    if pending_claims or cursor_cloud.has_inflight_claim(ledger.state_dir, dispatch.task_id, dispatch.node_id):
         return "prior_attempt_pending_claim"
     return None
 
