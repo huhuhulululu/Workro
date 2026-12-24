@@ -319,7 +319,7 @@ class SweepTests(unittest.TestCase):
     def test_consent_repo_age_and_closed_reasons(self):
         for changes in (dict(repo='other/project'), dict(auto_resume=1), dict(status='waiting', reason='checks_timeout'),
                         dict(status='refused', reason='ship_refused: workro-ship: ship_busy extra'),
-                        dict(status='refused', reason='checks_failed'), dict(status='done')):
+                        dict(phase='ship', status='refused', reason='checks_failed'), dict(status='done')):
             self.save(**changes)
             self.assertIsNone(self.sweep(), changes)
         self.doc.pop('auto_resume')
