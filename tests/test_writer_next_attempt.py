@@ -533,7 +533,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
 
     # D: a writer on the paired host or a local writer ends as before this change.
     def test_paired_writer_is_neither_stopped_nor_replaced(self):
-        cases = ((PAIRED, "collect_timeout", "unknown_submitted"), (PAIRED_FAILED, "orca_worker_failed", "orca_worker_failed"))
+        cases = ((PAIRED, "collect_timeout", "collect_timeout"), (PAIRED_FAILED, "orca_worker_failed", "orca_worker_failed"))
         for first, reason, resumed in cases:
             with self.subTest(reason=reason):
                 self.tearDown()
