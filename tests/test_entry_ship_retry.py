@@ -23,6 +23,8 @@ GATE_TIMEOUT = "workro-ship: gate_timeout\n"
 DISPATCH = "workro-ship: dispatch_unconfirmed no_answer\n"
 DENY = "workro-ship: denylist_hit docs/timeout\n"
 FINAL = "workro-ship: pr_unverified not_found\n"
+LIMITED_REASONS = ("merge_failed", "merge_precheck_unverified", "status_write_failed", "gate_record_missing",
+                   "comment_unconfirmed", "gate_timeout")
 
 
 def pull(merge=None, *, head=HEAD, closed=False):
@@ -141,6 +143,15 @@ class EntryShipRetryTests(unittest.TestCase):
         self.assertEqual((result["status"], result["updates"]["merges"]), ("done", {"7": MERGE}))
         self.assertEqual(self.deps.ship.call_count, 2)
 
+    def test_merge_seen_after_an_unreadable_pr_still_requires_confirmation(self):
+        self.record()
+        self.deps.pull.side_effect = [pull(), entry.PhaseRefused("pr_unverified"), pull(MERGE)]
+        mismatch = "workro-ship: merge_tree_mismatch\n"
+        self.assertEqual(self.refuse(WRITE_LINE, mismatch), (f"ship_refused: {mismatch.strip()}", 2))
+        self.assertEqual(self.pauses, [10.0])
+        self.deps.request_signature.assert_called_once_with(REPO, 7, HEAD, "normal")
+        self.deps.deploy.assert_not_called()
+
     def test_detail_that_looks_like_a_kind_is_ignored(self):
         self.deps.ship.side_effect = [(1, DENY)]
         result = self.run_phase()
@@ -217,14 +228,28 @@ class EntryShipRetryTests(unittest.TestCase):
         self.assertEqual((result["reason"], result["next_command"], self.pauses, self.deps.ship.call_count),
                          (f"ship_refused: {MERGE_LIMIT.strip()}", "workro resume --run r1", [25.0], 1))
 
+    def test_status_write_and_following_pr_read_hit_the_same_quota_limit(self):
+        self.deps.ship.side_effect = [(1, "workro-ship: status_write_failed\n"), (0, "")]
+        self.deps.pull.side_effect = [pull(), entry.PhaseRefused("pr_unverified"), pull(), pull(MERGE)]
+        self.quota.side_effect = [self.quota_answer((0, 1010), (125, 1080))]
+        with patch.object(entry_ship.time, "time", return_value=1000.0):
+            result = self.run_phase()
+        self.assertEqual((result["status"], result["updates"]["merges"]), ("done", {"7": MERGE}))
+        self.quota.assert_called_once_with("rate_limit")
+        self.assertEqual(self.pauses, [15.0])
+        self.assertEqual((self.deps.request_signature.call_count, self.deps.ship.call_count), (2, 2))
+
     def test_quota_without_a_usable_reset_uses_the_ordinary_pause(self):
         for answer in (ship.ReadFailed("api_failed", "no_answer"), [], None, {}, {"resources": []},
                        self.quota_answer((5, 1040), (5, 1040)), self.quota_answer((0, 900), (5, 1040)),
                        self.quota_answer((0, "soon"), (5, 1040)), self.quota_answer((0, None), (0, 1010)),
+                       self.quota_answer((0, 1040), (None, 1080)), self.quota_answer((False, 1080), (0, 1040)),
+                       self.quota_answer((0, 1040), (5, None)), self.quota_answer((2, "soon"), (0, 1040)),
                        self.quota_answer((False, 1010), (5, 1040)), self.quota_answer((0, 10 ** 400), (5, 1040))):
             with self.subTest(answer=str(answer)[:80]):
                 result = self.quota_run(answer)
                 self.assertEqual((result["status"], self.pauses), ("done", [10.0]))
+                self.quota.assert_called_once_with("rate_limit")
 
     def test_quota_is_not_read_for_other_waits(self):
         for line in (BUSY, READ_LINE, TIMEOUT_READ):
@@ -253,8 +278,7 @@ class EntryShipRetryTests(unittest.TestCase):
                 with self.subTest(reason=reason, kind=kind):
                     line = f"workro-ship: {reason} {kind}"
                     self.assertEqual(self.refuse(line + "\n"), (f"ship_refused: {line}", 1))
-        for reason in ("merge_failed", "merge_precheck_unverified", "status_write_failed", "gate_record_missing",
-                       "comment_unconfirmed", "gate_timeout"):
+        for reason in LIMITED_REASONS:
             with self.subTest(reason=reason):
                 line = f"workro-ship: {reason}"
                 self.assertEqual(self.refuse(*[line + "\n"] * 9, wait_seconds=600), (f"ship_refused: {line}", 4))
@@ -288,8 +312,19 @@ class EntryShipRetryTests(unittest.TestCase):
     def test_unreadable_pull_request_after_a_passing_fault_is_read_again(self):
         self.deps.pull.side_effect = self.unreadable_after_ship
         self.assertEqual(self.refuse(*[READ_LINE] * 9), (f"ship_refused: {READ_LINE.strip()}", 3))
-        # Without a kind the end is the same as before.
+        # Without the merge record, ship cannot confirm a merge discovered on a later read.
         self.assertEqual(self.refuse(WRITE_LINE), ("pr_unverified", 1))
+
+    def test_unreadable_pr_after_a_limited_reason_still_counts_each_call(self):
+        self.record()
+        self.deps.pull.side_effect = self.unreadable_after_ship
+        for reason in LIMITED_REASONS:
+            with self.subTest(reason=reason):
+                self.quota.reset_mock()
+                line = f"workro-ship: {reason}"
+                self.assertEqual(self.refuse(*[line + "\n"] * 4, wait_seconds=60), (f"ship_refused: {line}", 4))
+                self.assertEqual(self.pauses, [10.0] * 3)
+                self.assertEqual(self.quota.call_count, 3)
 
     def test_any_other_reason_starts_the_count_again(self):
         for other in (BUSY, "workro-ship: main_moved\n", READ_LINE, GATE_TIMEOUT):
@@ -320,10 +355,13 @@ class EntryShipRetryTests(unittest.TestCase):
                 self.assertEqual(result["status"], "refused")
                 self.assertEqual(self.deps.ship.call_count, 1)
 
-    def test_confirm_still_retries_only_ship_busy(self):
+    def record(self):
         record_dir = self.root / "home" / ".local/state/workro-ship" / accept_core._canonical_sha256(REPO.lower())
         record_dir.mkdir(parents=True, exist_ok=True)
         (record_dir / f"ship-{HEAD}.json").write_text("{}", encoding="utf-8")
+
+    def test_confirm_still_retries_only_ship_busy(self):
+        self.record()
         self.journal["merges"] = {}
         self.deps.pull.side_effect = lambda *_: pull(MERGE)
         mismatch = "workro-ship: merge_tree_mismatch\n"

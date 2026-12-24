@@ -65,9 +65,15 @@ def _quota_pause(repo):
     """Return the seconds until every used up quota is reset, or None for the ordinary pause."""
     try:
         resources = ship.Hosted(repo).api_endpoint("rate_limit")["resources"]
-        used_up = [resources[name]["reset"] for name in ("core", "graphql")
-                   if type(resources[name]["remaining"]) is int and resources[name]["remaining"] <= 0]
-        if not used_up or any(type(reset) is not int for reset in used_up):
+        used_up = []
+        for name in ("core", "graphql"):
+            quota = resources[name]
+            remaining, reset = quota["remaining"], quota["reset"]
+            if type(remaining) is not int or type(reset) is not int:
+                return None
+            if remaining <= 0:
+                used_up.append(reset)
+        if not used_up:
             return None
         seconds = max(used_up) + _QUOTA_MARGIN_SECONDS - time.time()
     except (ship.Refused, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
@@ -346,8 +352,11 @@ def run(
             try:
                 info = read_after_ship(child, not rc)
             except entry.PhaseRefused as exc:
-                # A limited reason may hide a real refusal, so it is not repeated without this read.
-                if mode in (None, "limited") or exc.reason != "pr_unverified":
+                if mode is None or exc.reason != "pr_unverified":
+                    return finish("refused", exc.reason, exc.next_command)
+                # Ship records the merge before invoking it. Without that record a later
+                # read of a merged PR would skip confirmation of its parent and tree.
+                if lines[-1] == _SHIP_TAG + "merge_failed" and not _ship_record_exists(repo, child):
                     return finish("refused", exc.reason, exc.next_command)
                 info = None  # The next try reads the pull request again.
             outcome = _pr_outcome(info, head) if info is not None else None
