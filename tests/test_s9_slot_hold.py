@@ -69,6 +69,9 @@ def _workro_main() -> int:
         with (root / "route-count").open("a", encoding="utf-8") as count:
             count.write(node + "\n")
         _write_observation(root, f"before-route-{node}")
+        if mode == "pool-backpressure":
+            # Let the test inspect the released slot and reopen the pool before routing.
+            _wait_for_file(root / "finish-worker")
     if args[2] == "dispatch":
         with (root / "dispatch-count").open("a", encoding="utf-8") as count:
             count.write(node + "\n")
@@ -180,15 +183,14 @@ def _driver_main() -> None:
 
     namespace["fail"] = observed_fail
     namespace["preflight"] = preflight
-    driver_now = [0.0]
-    if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
-        namespace["time"] = SimpleNamespace(
-            monotonic=lambda: driver_now[0],
-            sleep=lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds),
-        )
     with ExitStack() as patches:
         patches.enter_context(patch.object(slots, "take", side_effect=observe_refusal))
-        if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated"):
+        if mode in ("external-saturated", "kill-after-backpressure", "ledger-saturated", "pool-backpressure"):
+            driver_now = [0.0]
+            namespace["time"] = SimpleNamespace(
+                monotonic=lambda: driver_now[0],
+                sleep=lambda seconds: driver_now.__setitem__(0, driver_now[0] + seconds),
+            )
             # Only accept_policy gets the fake clock. Popen.wait() pauses through the shared time module.
             patches.enter_context(patch.object(accept_policy, "time", SimpleNamespace(**vars(namespace["time"]), time=time.time)))
         if mode == "kill-after-backpressure":
