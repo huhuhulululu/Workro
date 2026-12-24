@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -381,6 +382,9 @@ def _run(run_dir, journal, deps):
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
         phase_deps = _HeldNotify(deps) if name == "ship" else deps
         try:
+            before_phase = getattr(deps, "before_phase", None)
+            if callable(before_phase):
+                before_phase()
             if name == "drive":
                 _check_drive_policy(journal, deps)
             result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
@@ -392,6 +396,8 @@ def _run(run_dir, journal, deps):
                 _write_json(path, journal)
             work_journal = deepcopy(journal)
             if result is None:
+                if callable(before_phase):
+                    before_phase()
                 if name == "drive":
                     _check_drive_policy(work_journal, deps)
                 if not callable(phase):
@@ -407,7 +413,7 @@ def _run(run_dir, journal, deps):
             checkpoint("after_result", phase=name, result=result, journal=dict(journal))
         if not (isinstance(result, dict) and result.keys() == RESULT_KEYS and result["phase"] == name
                 and result["status"] in ("done", "waiting", "refused") and isinstance(result["updates"], dict)
-                and result["updates"].keys() <= journal.keys()):
+                and result["updates"].keys() <= journal.keys() - {"auto_resume"}):
             return _tell(run_dir, journal, _refused(name, "invalid_phase_result"), deps)
         phase_result = result
         journal.update(result["updates"])
@@ -427,9 +433,8 @@ def _run(run_dir, journal, deps):
                 advance = True
         elif advance:
             journal["phase"] = PHASE_ORDER[PHASE_ORDER.index(name) + 1]
-            if name == "drive":
-                # Ship uses a done journal to replay the final receipt on resume.
-                journal["status"] = "running"
+            # The next phase has yet to finish, even if its driver dies before its first write.
+            journal["status"] = "running"
         # A refused next wave replaces the ship result. Sending both would repeat both on every resume.
         told = name == "ship" and phase_deps.message is not None and result is phase_result
         if told and not advance:
@@ -480,20 +485,22 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         goal.write_text(requirement, encoding="utf-8")
         goal.chmod(0o600)
         journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
-                       phase="handoff", status="running", reason="", next_command="",
+                       phase="handoff", status="running", reason="", next_command="", auto_resume=True,
                        state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
                        deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
                        split_via="")
         try:
             # No started_at yet: _run sets it after the state directory is announced.
             _write_json(run_dir / "journal.json", journal)
+            # Keep a destination for a warning even if the journal later becomes unreadable.
+            _write_json(run_dir / "origin.json", dict(repo=repo, origin=origin, auto_resume=True))
         except OSError:
             return _tell(run_dir, journal, _refused("handoff", "entry_state_unavailable"), deps)
         _announce_run(deps, run)
         return _run(run_dir, journal, deps)
 
 
-def resume(run, *, state_root, deps) -> dict:
+def resume(run, *, state_root, deps, auto_repo=None) -> dict:
     if not run or Path(run).name != run or run == "..":
         return _refused("handoff", "invalid_run")
     run_dir = Path(state_root).resolve() / "entry" / run
@@ -505,7 +512,12 @@ def resume(run, *, state_root, deps) -> dict:
         _announce_run(deps, run)
         if hasattr(deps, "_bind"):
             deps._bind(journal)
+        if auto_repo is None and (run_dir / "stop").exists():
+            print(f"workro go: {run} has a stop file. Automatic resumes are disabled.", file=sys.stderr)
         _, refusal = entry_bot_repo.decide(journal["repo"])
         if refusal:
             return dict(_refused(journal["phase"], refusal), next_command=deps.manual_command("resume", journal))
+        if auto_repo is not None:
+            from . import entry_sweep
+            return entry_sweep.resume_locked(run_dir, journal, deps, auto_repo)
         return _run(run_dir, journal, deps)
