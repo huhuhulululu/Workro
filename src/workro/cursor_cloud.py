@@ -398,6 +398,14 @@ CLAUDE_ASK_PARAGRAPH = (
     f"{CLOUD_ASK_FILE} is the one file allowed outside the listed files, and only for a question. "
     "The acceptance-before-push rule applies only to a completed task."
 )
+CLAUDE_BASE_FAILURE_PARAGRAPH = (
+    "If an acceptance command fails, run the same command on the base commit without any change for this task "
+    "(for a revision, the commit before the first commit of this task). If it fails there in the same way, "
+    "the changes for this task cannot be the cause, and the task does not ask you to make it pass, push the "
+    "finished work, and name the command and its failure in the body of your last commit message, in a paragraph "
+    "above the trailer. Never change a test or a file outside the listed files because of such a failure. "
+    "Such a failure is not a reason to stop with a question; a question is only for a task that cannot be finished."
+)
 def _claude_ask_pointer(branch: str, commit_sha: str) -> Tuple[List[str], bool]:
     """Fixed pointer ask_lines for an ask-only branch; (lines, adopted). Branch and SHA come from git, never writer text.
 
@@ -412,7 +420,13 @@ def _claude_ask_pointer(branch: str, commit_sha: str) -> Tuple[List[str], bool]:
     return [line], True
 def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, branch: str, prompt: str, *, attempt_uuid: Optional[str] = None, acceptance: Sequence[str] = (), write_files: Optional[Sequence[str]] = None, ask_route: bool = False) -> str:
     sample = DEFAULT_SAMPLE_LINE.split("：", 1)[-1]
-    goal = prompt + ("\n\nAcceptance commands (run each from the repository root before pushing; all must pass):\n" + "\n".join(f"- {c}" for c in acceptance) if acceptance else "")
+    goal = prompt + (
+        "\n\nAcceptance commands (run each from the repository root before pushing; all must pass, with the one exception below the list):\n"
+        + "\n".join(f"- {c}" for c in acceptance)
+        + f"\n\n{CLAUDE_BASE_FAILURE_PARAGRAPH}"
+        if acceptance
+        else ""
+    )
     goal = f"{goal}\n\n{CLAUDE_ASK_PARAGRAPH}" if (ask_route and dispatch.node_type == "implement") else goal
     goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
     doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files if write_files is None else write_files), "agent": "claude"}
