@@ -570,7 +570,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 holds.settle(nid, attempt)
 
         with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind):
-            reroute_review = review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect_local)
+            reroute_review = review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect_local, sh=sh)
             if not reroute_review:
                 if reworking:
                     task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
