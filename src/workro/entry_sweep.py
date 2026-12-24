@@ -245,13 +245,19 @@ def _decision(directory, journal, repo):
 
 def _notice(directory, journal, deps, reason):
     marker = directory / ("stuck" if reason == "stuck" else "sweep-notified")
-    try:
-        marker.touch(mode=0o600, exist_ok=False)
-    except FileExistsError:
+    if marker.exists():
         return
     fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
                   next_step=f"Inspect run {directory.name}")
     entry._send(deps, directory, fields, journal.get("origin"))
+    record = entry._read_notify_record(directory / "notify.json")
+    outcome = record.get("outcome") if record else None
+    if outcome == "failed" or not isinstance(outcome, str):
+        return
+    try:
+        marker.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        pass
 
 
 def resume_locked(directory, journal, deps, repo):
