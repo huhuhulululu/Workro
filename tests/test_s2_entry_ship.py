@@ -970,6 +970,17 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual(looks, [[], [], [7, 7], [7, 7, 8]])
 
 
+def landing_deps(run_dir, hub):
+    deps = cli._GoDeps(SimpleNamespace(resume=None, repo=REPO), run_dir, None, None, None, None)
+    deps._checkout, deps._run = str(hub.engine), "r1"
+    deps.request_signature = Mock(return_value={"state": "signed"})
+    deps.deploy = Mock(return_value="ok")
+    deps.notify = Mock()
+    deps.base_sha = Mock()
+    deps.base_contains = lambda repo, base, commits: commits[0] in hub.git("rev-list", base).split()
+    return deps
+
+
 class LandingTests(unittest.TestCase):
     """The real adapter of go and the real ship against a real chain. Signature and deployment are stubs."""
 
@@ -979,13 +990,7 @@ class LandingTests(unittest.TestCase):
         self.head = self.hub.member("a")
         self.hub.pull(7, self.head)
         self.child.update(head=self.head, base_sha=self.hub.start)
-        self.deps = cli._GoDeps(SimpleNamespace(resume=None, repo=REPO), self.run_dir, None, None, None, None)
-        self.deps._checkout, self.deps._run = str(self.hub.engine), "r1"
-        self.deps.request_signature = Mock(return_value={"state": "signed"})
-        self.deps.deploy = Mock(return_value="ok")
-        self.deps.notify = Mock()
-        self.deps.base_sha = Mock()
-        self.deps.base_contains = lambda repo, base, commits: commits[0] in self.hub.git("rev-list", base).split()
+        self.deps = landing_deps(self.run_dir, self.hub)
         self.real_ship, self.deps.ship = self.deps.ship, Mock(side_effect=AssertionError("ship"))
         self.now, self.pauses, self.on_pause = 0.0, [], lambda: None
 

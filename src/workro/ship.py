@@ -843,17 +843,12 @@ class Landing:
     commit: str
 
 
-def has_batch_head(repo, pr):
+def is_batch(repo, pr):
     head = pr["head"]
     # GitHub names no repository for the head of a deleted fork.
     return (head["repo"] is not None and head["repo"]["full_name"].lower() == repo.lower()
-            and head["ref"].startswith(BATCH_PREFIX) and head["ref"] != BATCH_PREFIX)
-
-
-def is_batch(repo, pr):
-    base = pr["base"]
-    return (base["ref"] == "main" and base["repo"]["full_name"].lower() == repo.lower()
-            and has_batch_head(repo, pr))
+            and head["ref"].startswith(BATCH_PREFIX) and SHA.fullmatch(head["ref"][len(BATCH_PREFIX):]) is not None
+            and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"].lower() == repo.lower())
 
 
 def find_landing(hosted, engine, head):

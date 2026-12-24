@@ -29,6 +29,8 @@ class Hub(BatchWorld):
         super().__init__(case)
         self.count = dict.fromkeys(("push", "pull", "gate", "merge"), 0)
         self.signatures, self.checks, self.runs = {}, {}, {}
+        self.threads = {}
+        self.thread_reads = []
         self.sign_batch, self.conclusion, self.gate_tree, self.push_error = True, "success", None, None
         self.gate_status, self.closed_filler, self.after, self.kill = "completed", 0, {}, None
 
@@ -116,6 +118,11 @@ class Hub(BatchWorld):
             values = body["variables"]
             number = values.get("pr") or int(values["prId"][5:])
             head = self.prs[number]["head"]["sha"]
+            if "reviewThreads" in body["query"]:
+                self.thread_reads.append(number)
+                threads = self.threads.get(number, dict(totalCount=0, nodes=[]))
+                return dict(data=dict(repository=dict(pullRequest=dict(
+                    headRefOid=head, isDraft=self.prs[number].get("draft", False), reviewThreads=threads))))
             if "pr" in values:
                 return dict(data=dict(repository=dict(pullRequest=dict(
                     id=f"node-{number}", headRefOid=head, isInMergeQueue=False, isMergeQueueEnabled=False,
@@ -290,6 +297,36 @@ class ShipBatchTests(unittest.TestCase):
         self.member(9, "a", files={"a": "other\n"})
         self.refused("batch_conflict #9", numbers=(7, 8, 9))
 
+    def check_review_refusal(self, reason, *, draft=False, total=0, resolved=True):
+        def change():
+            self.hub.prs[8]["draft"] = draft
+            self.hub.threads[8] = dict(totalCount=total, nodes=[dict(isResolved=resolved)] * min(total, 100))
+
+        change()
+        before = len(self.hub.thread_reads)
+        self.refused(f"{reason} #8")
+        self.hub.prs[8]["draft"] = False
+        self.hub.threads[8] = dict(totalCount=100, nodes=[dict(isResolved=True)] * 100)
+        self.hub.after["gate"] = change
+        self.closed(f"{reason} #8")
+        self.assertEqual(self.hub.thread_reads[before:].count(8), 3)
+
+    def test_draft_member(self):
+        self.check_review_refusal("pr_draft", draft=True)
+
+    def test_unresolved_thread(self):
+        self.check_review_refusal("unresolved_threads", total=1, resolved=False)
+
+    def test_more_than_one_hundred_threads(self):
+        self.check_review_refusal("too_many_threads", total=101)
+
+    def test_unreadable_review_threads(self):
+        for threads in (None, dict(totalCount=False, nodes=[]), dict(totalCount=1, nodes=[]),
+                        dict(totalCount=1, nodes=[dict(isResolved=1)])):
+            with self.subTest(threads=threads):
+                self.hub.threads[7] = threads
+                self.refused("threads_unverified #7 unreadable")
+
     def test_member_that_has_landed(self):
         self.hub.land(self.hub.chain(self.tasks[8]["head"]))
         self.refused("head_landed #8")
@@ -297,7 +334,7 @@ class ShipBatchTests(unittest.TestCase):
     def test_closed_batch_on_the_second_page(self):
         self.hub.closed_filler = 100
         tip = self.hub.chain(self.tasks[8]["head"])
-        self.hub.pull(90, tip, ref="workro/batch-1", state="closed")
+        self.hub.pull(90, tip, ref=f"workro/batch-{tip}", state="closed")
         self.refused("in_closed_batch #8 batch #90")
         # A commit on top hides the members, but the batch still holds the head.
         self.hub.move(90, self.hub.commit({"extra": "x\n"}, tip))
@@ -305,7 +342,8 @@ class ShipBatchTests(unittest.TestCase):
         self.hub.faults = [("GET pulls.state=closed.*page=2", b"{}")]
         self.refused("pr_unverified unreadable")
         # Text and names prove nothing: another chain, a merged batch and an ordinary branch do not count.
-        self.hub.pull(90, self.hub.chain(self.hub.member("x")), ref="workro/batch-1", state="closed")
+        other = self.hub.chain(self.hub.member("x"))
+        self.hub.pull(90, other, ref=f"workro/batch-{other}", state="closed")
         self.hub.pull(89, tip, ref="topic", state="closed")
         self.assertEqual(self.land(), 0, self.lines)
 
@@ -339,7 +377,8 @@ class ShipBatchTests(unittest.TestCase):
         self.assertEqual(self.counts(), (1, 1, 1, 1))
 
     def test_check_only_changes_nothing(self):
-        self.hub.pull(90, self.hub.chain(self.hub.member("x")), ref="workro/batch-1")
+        tip = self.hub.chain(self.hub.member("x"))
+        self.hub.pull(90, tip, ref=f"workro/batch-{tip}")
         refs = self.hub.git("for-each-ref")
         self.assertEqual((self.land(check_only=True), self.stdout), (0, "would_merge\n"))
         self.assertEqual((self.counts(), self.hub.prs[90]["state"], self.hub.git("for-each-ref")), ((0, 0, 0, 0), "open", refs))
@@ -489,8 +528,11 @@ class ShipBatchTests(unittest.TestCase):
 
     def test_single_call_finds_an_open_batch(self):
         tip = self.hub.chain(self.tasks[8]["head"])
-        self.hub.pull(90, tip, ref="workro/batch-1")
-        self.hub.pull(91, tip, ref="workro/batch-1", repo="other/project")
+        self.hub.pull(90, tip, ref=f"workro/batch-{tip}")
+        self.hub.pull(91, tip, ref=f"workro/batch-{tip}", repo="other/project")
+        self.hub.pull(92, tip, ref="workro/batch-proof-impl")
+        self.hub.pull(93, tip, ref=f"workro/batch-{tip}")
+        self.hub.prs[93]["base"]["ref"] = "other"
         for fault, line in ((("PATCH pulls/90", None), "server_error"), (("PATCH pulls/90", b"{}"), "unreadable"),
                             (("GET pulls/90", None), "server_error")):
             self.hub.faults = [fault] * 5
@@ -499,10 +541,13 @@ class ShipBatchTests(unittest.TestCase):
         self.assertEqual((self.counts(), self.hub.prs[90]["state"]), ((0, 0, 0, 0), "open"))
         self.assertEqual(self.alone(7), 0, self.lines)
         self.assertEqual((self.hub.prs[90]["state"], self.hub.prs[91]["state"]), ("closed", "open"))
+        self.assertEqual([self.hub.prs[n]["state"] for n in (92, 93)], ["open", "open"])
+        self.assertEqual([line for line in self.lines if "batch_closed" in line], ["workro-ship: batch_closed #90"])
         self.assertEqual(self.counts(), (0, 0, 1, 1))
 
     def test_refused_close_can_be_waited_for(self):
-        self.hub.pull(90, self.hub.chain(self.tasks[8]["head"]), ref="workro/batch-1")
+        tip = self.hub.chain(self.tasks[8]["head"])
+        self.hub.pull(90, tip, ref=f"workro/batch-{tip}")
         run = self.hub.run
 
         def no_right(argv, **kwargs):

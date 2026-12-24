@@ -78,7 +78,7 @@ class BotRepoTests(unittest.TestCase):
                       mock.patch.object(ship, "command", side_effect=self.pull_command),
                       mock.patch.object(ship, "read_command", side_effect=self.check_command),
                       mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg), "WORKRO_STATE_DIR": str(self.state),
-                                                   "ORCA_AGENT_SESSION_ID": ""})):
+                                                   "ORCA_AGENT_SESSION_ID": "", "HOME": str(root / "home")})):
             patch.start()
             self.addCleanup(patch.stop)
 

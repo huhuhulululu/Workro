@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import entry, entry_bot_repo, ship
+from . import entry, entry_bot_repo, ship, ship_queue
 from .accept_core import _canonical_sha256, _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
@@ -214,6 +214,14 @@ def run(
 ) -> dict:
     if journal["repo"] not in entry.GO_REPOS:
         return entry_bot_repo.run(run_dir, journal, deps=deps)
+    queue = ship_queue.Queue(journal, deps)
+    try:
+        return _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, sleep)
+    finally:
+        queue.clear()
+
+
+def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, sleep):
     repo, state_dir = journal["repo"], journal["state_dir"]
     children = [dict(child) for child in journal["children"]]
     merges = dict(journal["merges"])
@@ -293,7 +301,7 @@ def run(
         pause(min(max(0.0, float(interval)) if seconds is None else seconds, remaining))
         return now() < deadline
 
-    def ship_args(child):
+    def ship_args(child, *, publish=False):
         """Return the arguments of ship and no reason, or no arguments and the reason."""
         risk, child_state_dir = child["risk"], child.get("engine_state_dir") or state_dir
         try:
@@ -309,6 +317,9 @@ def run(
             return None, "invalid_engine_ledger"
         if len(paths) < (len(HIGH_RISK_REVIEW_ROLES) if risk == "high" else 1):
             return None, "missing_verdict_file"
+        if publish:
+            queue.publish(dict(pr=child["pr"], head=child["head"], base_sha=child["base_sha"], risk=risk,
+                               engine_state_dir=os.path.abspath(child_state_dir), allowed_files=allowed, verdicts=paths))
         argv = ["--repo", repo, "--pr", str(child["pr"]), "--head", child["head"], "--base-sha", child["base_sha"],
                 "--risk", risk, "--engine-state-dir", child_state_dir]
         for name in allowed:
@@ -317,15 +328,22 @@ def run(
             argv.extend(["--verdict", path])
         return argv, None
 
-    def call_ship(child, argv):
+    def call_ship(child, argv, batch=None):
         """Call ship once and, unless the lock was taken, look for a landing. A failed look repeats here."""
         nonlocal turn, deadline, wait_status, wait_reason
+        if batch:
+            argv = ["--repo", repo]
+            for path in batch.values():
+                argv.extend(["--batch", str(path)])
         rc, output = deps.ship(argv)
         turn += 1
         if output.rstrip().splitlines()[-1:] == [SHIP_BUSY]:
             return rc, output, None
-        while (landing := look(child, again=True)) is _UNREAD:
-            if not rc:
+        while True:
+            landing = look(child, again=True)
+            if landing is not _UNREAD and (landing is not None or not batch or (rc and landing is None)):
+                break
+            if not rc and not batch:
                 return rc, output, None  # Ship looked under the lock and then confirmed a merge of its own.
             wait_status, wait_reason = "waiting", ship.LANDING_UNVERIFIED
             if deadline is None:
@@ -363,6 +381,7 @@ def run(
 
     def advance(child, merged):
         nonlocal commit, index, last_refusal, calls, waited, wait_status, wait_reason
+        queue.withdraw(child["head"])
         merges[str(child["pr"])] = fields["merge_commit"] = commit = merged
         index += 1
         last_refusal, calls = None, 0
@@ -440,7 +459,7 @@ def run(
             land(child, look(child))
             continue
         if signature == "signed":
-            argv, refusal = ship_args(child)
+            argv, refusal = ship_args(child, publish=True)
             if refusal:
                 return finish("refused", refusal)
             # Refreshing the wave and its evidence can exhaust the remaining wait.
@@ -448,11 +467,22 @@ def run(
                 return finish_wait()
             waited_for_lock = False
             while True:
+                batch = queue.batch(child)
                 try:
-                    rc, output, landing = call_ship(child, argv)
+                    rc, output, landing = call_ship(child, argv, batch)
                 except _WaitExpired:
                     return finish_wait()
                 lines = output.rstrip().splitlines()
+                if batch and not landing and lines[-1:] != [SHIP_BUSY]:
+                    reason = lines[-1] if lines else "ship_refused"
+                    queue.fallback(child, batch, reason if rc else "landing_missing")
+                    if rc and reason == "workro-ship: merge_unknown":
+                        wait_status, wait_reason = "refused", f"ship_refused: {reason}"
+                        if deadline is None:
+                            deadline = started + max(0.0, float(limit))
+                        if not wait():
+                            return finish("refused", wait_reason)
+                    continue
                 calls = calls + 1 if lines[-1:] == last_refusal else 1
                 last_refusal = lines[-1:]
                 if not rc or landing or not lines or lines[-1] not in _WAIT_FOR_SHIP:

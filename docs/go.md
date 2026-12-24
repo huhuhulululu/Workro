@@ -35,6 +35,9 @@ cat "$state/entry/$run/journal.json"
 
 `journal.json` 里 `phase` 依次为 `handoff`、`split`、`drive`、`ship`，`status`/`reason`/`next_command` 说明进展，末阶段 `done` 即完成。
 
+在自动合并的工作流仓库中，每次运行只把下一个已签名的 PR 放入本机队列。上线前和等锁重试时，若同仓库还有其他可用的 PR，就按入队顺序合成一批（共 2 到 4 个），否则立即单独上线。
+合批的头提交仍需同时取得 `88/review` 和 `88/blind` 签名。若查明本次 PR 未随批次合并，运行会输出原因并改为单独上线。
+
 ## `repo-policy.json` 里单个仓库条目
 
 下面只列 `repos` 下每个 `owner/name` 对象可写的键（不含文件顶层的 `version`、`sha256` 等）。生效策略是 `repo-policy.json` 与同目录 legacy 策略文件按最严并集合并后的结果。
