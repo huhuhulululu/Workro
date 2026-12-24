@@ -21,8 +21,8 @@ from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_L
                      validate_routing_catalog)
 from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
-from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_placement_exec_hosts,
-                       parse_remote_load_limits, restrict_lane_accounts)
+from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_local_load_limits,
+                       parse_placement_exec_hosts, parse_remote_load_limits, restrict_lane_accounts)
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
@@ -93,6 +93,7 @@ def _parse_plane_caps(limits):
     return dict(values), None
 
 REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
+LOCAL_HOST_LOAD_EXCLUSION = "local_host_load"
 LOCAL_DISK_LOW_REASON = local_disk.LOCAL_DISK_LOW_REASON
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
 OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free", "vm_pro"})
@@ -1303,7 +1304,8 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
                 return {"reason": plane_error}
             if not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
                 return {"reason": "invalid threshold in limits.json"}
-            if not parse_remote_load_limits(limits)[1] or not parse_placement_exec_hosts(limits)[1]:
+            if (not parse_remote_load_limits(limits)[1] or not parse_local_load_limits(limits)[1]
+                    or not parse_placement_exec_hosts(limits)[1]):
                 return {"reason": "invalid threshold in limits.json"}
     local_dir = resolve_config_dir(config_dir, env)
     try:
@@ -1934,11 +1936,19 @@ def _local_busy(snapshot, config, fresh):
         return False
     return workers >= worker_cap or procs >= proc_cap
 
-def _local_exclusion(snapshot, config, fresh, node_type):
-    """Reason local lanes are excluded, or None. Only a writer waits out a busy machine by name."""
+def _local_exclusion(snapshot, config, fresh, node_type, load_limits=None):
+    """Return the first local exclusion in disk, load, then worker capacity order."""
     disk_reason = local_disk.local_disk_exclusion()
     if disk_reason is not None:
         return disk_reason
+    if load_limits is not None:
+        try:
+            load = os.getloadavg()[0]
+        except (AttributeError, OSError, IndexError, TypeError):
+            return LOCAL_HOST_LOAD_EXCLUSION
+        threshold = load_limits["review" if node_type == "review" else "writer"]
+        if not _is_nonneg_finite_number(load) or load >= threshold:
+            return LOCAL_HOST_LOAD_EXCLUSION
     if _local_capacity_ok(snapshot, config, fresh):
         return None
     return "local_busy" if node_type == "implement" and _local_busy(snapshot, config, fresh) else "local_capacity"
@@ -2568,13 +2578,15 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     freshness = _limit_number(config, "freshness_s")
     fresh = bool( now_dt is not None and taken_dt is not None and freshness is not None
         and 0 <= (now_dt - taken_dt).total_seconds() <= freshness )
-    local_reason = _local_exclusion(snapshot, config, fresh, node_type)
+    local_load_max, local_load_ok = parse_local_load_limits(limits)
     remote_host_blocked, error = remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type)
     placement_hosts, valid = parse_placement_exec_hosts(limits)
-    if error or not valid:
+    if error or not valid or not local_load_ok:
         return stop(error or "invalid threshold in limits.json")
     if static_preflight:
         remote_host_blocked = False
+        local_load_max = None
+    local_reason = _local_exclusion(snapshot, config, fresh, node_type, local_load_max)
 
     lane_list = lanes_cfg.get("lanes") if isinstance(lanes_cfg.get("lanes"), list) else []
     if isinstance(inflight_by_plane, Mapping):
