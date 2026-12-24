@@ -27,6 +27,7 @@ class TellsOriginTests(unittest.TestCase):
         self.sent, self.send, self.specs = [], "ok", ONE
         self.now, self.contains, self.deployed = 1000.0, True, "ok"
         self.split_error = self.drive_error = None
+        self.wave2_drive_error = None
         self.pull = {"state": "closed", "merged": True, "head": {"sha": HEAD}, "merge_commit_sha": MERGED,
                      "html_url": "https://example.invalid/pull/7"}
         done = dict(phase="handoff", status="done", reason="", next_command="", updates={})
@@ -35,7 +36,7 @@ class TellsOriginTests(unittest.TestCase):
             prepare_engine=lambda deps, *a, **kw: ("", False), engine_commit=lambda deps, journal: "",
             base_sha=lambda deps, repo: "1" * 40, base_contains=lambda deps, *a: self.contains,
             split=self.split, drive=self.drive, pull=lambda deps, repo, pr: dict(self.pull),
-            deploy=lambda deps, *a: self.deployed, deploy_command=lambda deps, commit: "deploy by hand",
+            deploy=self.deploy, deploy_command=lambda deps, commit: "deploy by hand",
             request_signature=mock.Mock(side_effect=AssertionError("signature")),
             ship=mock.Mock(side_effect=AssertionError("ship")),
             announce_state_dir=lambda deps, path: None, peer_state_dirs=lambda deps: [],
@@ -56,7 +57,21 @@ class TellsOriginTests(unittest.TestCase):
     def drive(self, run, specs, journal):
         if self.drive_error:
             raise self.drive_error
-        return [dict(task="a", child_run=f"{run}-1", spec=specs[0], pr=7, head=HEAD, base_sha="1" * 40, risk="normal")]
+        if journal.get("wave", 1) > 1:
+            report = (self.run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("- reason: wave_merged", report)
+            if self.wave2_drive_error:
+                raise self.wave2_drive_error
+        rows = []
+        for index, spec in enumerate(specs, 1):
+            task = Path(spec).stem.removesuffix(".spec")
+            rows.append(dict(task=task, child_run=f"{run}-{index}", spec=spec, pr=6 + index, head=HEAD,
+                             base_sha=journal["base_sha"], risk="normal"))
+        return rows
+
+    def deploy(self, repo, commit, record):
+        record("test-target", dict(commit=commit, drift=0, release_sha256="c" * 64))
+        return self.deployed
 
     def sleep(self, seconds):
         self.now += seconds
@@ -66,7 +81,7 @@ class TellsOriginTests(unittest.TestCase):
         self.assertEqual(argv[1:3], ["orchestration", "send"])
         body = Path(value("--body-file")).read_text(encoding="utf-8")
         fields = dict(line[2:].split(": ", 1) for line in body.splitlines() if line.startswith("- ") and ": " in line)
-        self.sent.append(dict(fields, to=value("--to"), type=value("--type")))
+        self.sent.append(dict(fields, to=value("--to"), type=value("--type"), report=body))
         if self.send == "timeout":
             raise subprocess.TimeoutExpired(argv, 30)
         return SimpleNamespace(returncode=int(self.send == "failed"), stdout=b'{"ok": true}')
@@ -151,11 +166,120 @@ class TellsOriginTests(unittest.TestCase):
             self.resume()
         self.assert_told("ship", "refused", "engine_deploy_root_unset")
 
-    def test_started_wave_is_told_before_the_run_goes_on(self):
+    def test_two_waves_notify_starter_once_at_true_end(self):
+        self.specs = CHAIN
+        report_reasons = []
+        real_write = notify.write_report
+
+        def record_write(directory, fields):
+            report_reasons.append(fields.get("reason"))
+            return real_write(directory, fields)
+
+        self.begin()
+        with mock.patch.object(notify, "write_report", side_effect=record_write):
+            expected = self.resume()
+        self.assertIn("wave_merged", report_reasons)
+        self.assertEqual(len(self.sent), 1)
+        self.assert_told("ship", "succeeded", "ok", "")
+        self.assertEqual(self.resume()[:4], expected[:4])
+
+    def test_two_waves_drive_refusal_tells_once(self):
         self.specs = CHAIN
         self.begin()
-        self.resume()
-        self.assertEqual([(m["state"], m["reason"]) for m in self.sent], [("succeeded", "wave_merged"), ("succeeded", "ok")])
+        self.wave2_drive_error = self.refuse("writer_failed")
+        self.assertEqual(self.resume()[:4], (1, "drive", "refused", "writer_failed"))
+        self.assertEqual(len(self.sent), 1)
+        self.assert_told("drive", "refused", "writer_failed")
+
+    def test_two_waves_prepare_refusal_tells_once(self):
+        self.specs = CHAIN
+        self.contains = False
+        self.begin()
+        self.assertEqual(self.resume()[:4], (1, "ship", "refused", "base_missing_merge"))
+        self.assertEqual(len(self.sent), 1)
+        self.assert_told("ship", "refused", "base_missing_merge")
+
+    def test_failed_final_notify_retried_once_per_resume(self):
+        def finish_once():
+            self.send = "failed"
+            self.begin()
+            return self.resume()
+
+        expected = finish_once()
+        self.assertEqual((expected[:4], len(self.sent)), ((0, "ship", "done", "ok"), 1))
+        record = json.loads((self.run_dir / "notify.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["outcome"], "failed")
+        first_message = self.sent[0]
+        self.send = "ok"
+        self.assertEqual(self.resume(caller="worker-2")[:4], expected[:4])
+        self.assertEqual(len(self.sent), 2)
+        retried_message = self.sent[1]
+        for field in ("phase", "state", "reason", "repo", "pr", "head", "merge_commit"):
+            self.assertEqual(retried_message.get(field), first_message.get(field), field)
+        first_hosts = [line for line in first_message["report"].splitlines() if line.startswith("- test-target:")]
+        retried_hosts = [line for line in retried_message["report"].splitlines() if line.startswith("- test-target:")]
+        self.assertTrue(first_hosts)
+        self.assertEqual(retried_hosts, first_hosts)
+        self.assertEqual(retried_message["report"], first_message["report"])
+        self.assertEqual(json.loads((self.run_dir / "notify.json").read_text(encoding="utf-8"))["outcome"], "sent")
+        calls = list(self.sent)
+        self.sent.clear()
+        self.assertEqual(self.resume(caller="worker-3")[:4], expected[:4])
+        self.assertEqual(self.sent, [])
+        self.sent = calls
+        for send in ("timeout",):
+            with self.subTest(outcome="unknown", send=send):
+                self.send = send
+                self.assertEqual(finish_once()[:4], expected[:4])
+                self.run_dir.joinpath("notify.json").write_text(
+                    json.dumps({**record, "outcome": "unknown"}, sort_keys=True) + "\n", encoding="utf-8")
+                self.sent.clear()
+                self.assertEqual(self.resume(caller="worker-4")[:4], expected[:4])
+                self.assertEqual(self.sent, [])
+
+    def test_failed_retry_tries_again_on_next_resume(self):
+        self.send = "failed"
+        self.begin()
+        expected = self.resume()[:4]
+        self.assertEqual(len(self.sent), 1)
+        self.resume(caller="worker-2")
+        self.assertEqual(len(self.sent), 2)
+        self.send = "failed"
+        self.sent.clear()
+        self.assertEqual(self.resume(caller="worker-3")[:4], expected)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_finished_run_resume_by_starter_sends_nothing(self):
+        self.send = "failed"
+        self.begin()
+        expected = self.resume()[:4]
+        record_path = self.run_dir / "notify.json"
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["outcome"], "failed")
+        self.sent.clear()
+        self.assertEqual(self.resume(caller="starter-1")[:4], expected)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["outcome"], "failed")
+        self.send = "ok"
+        self.assertEqual(self.resume(caller="worker-2")[:4], expected)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_missing_or_bad_notify_record_sends_nothing(self):
+        self.begin()
+        expected = self.resume()[:4]
+        for mutate in (lambda: (self.run_dir / "notify.json").unlink(),
+                       lambda: self.run_dir.joinpath("notify.json").write_text("not-json", encoding="utf-8")):
+            with self.subTest(mutate=mutate.__name__ if hasattr(mutate, "__name__") else "mut"):
+                mutate()
+                self.sent.clear()
+                self.assertEqual(self.resume(caller="worker-9")[:4], expected)
+                self.assertEqual(self.sent, [])
+
+    def test_single_wave_still_tells_once(self):
+        self.begin()
+        expected = self.resume()
+        self.assert_told("ship", "succeeded", "ok", "")
+        self.assertEqual(self.resume()[:4], expected[:4])
+        self.assertEqual(len(self.sent), 1)
 
     def test_resume_with_another_result_tells_again(self):
         self.begin()
