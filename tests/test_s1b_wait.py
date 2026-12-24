@@ -565,6 +565,9 @@ class EntryWaitTests(unittest.TestCase):
 
         with self._hold_run_lock(later):
             deps = self._wait_deps()
+            jlater = json.loads((later / "journal.json").read_text(encoding="utf-8"))
+            jlater.update(status="waiting", reason="awaiting_files")
+            (later / "journal.json").write_text(json.dumps(jlater), encoding="utf-8")
             result, err = self._resume(legacy.name, deps)
         self.assertEqual(result["reason"], "awaiting_ship", err)
         self.assertEqual(len(deps.drive_journals), 1)
@@ -1112,7 +1115,8 @@ class EntryWaitTests(unittest.TestCase):
             "run-h3",
             started_at=1_700_000_200.0,
             phase="drive",
-            status="running",
+            status="waiting",
+            reason="awaiting_files",
             plan_specs=[{"id": "alpha", "allowed_files": ["src/pkg/alpha.py"]}],
         )
         # Resume at a much later wall-clock time while run-h1 and run-h3 are both active.
