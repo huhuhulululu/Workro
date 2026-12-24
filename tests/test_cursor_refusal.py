@@ -29,18 +29,29 @@ class _LoopbackServer:
 
     def __init__(self, responder: Callable[[bytes, int], Tuple[int, Dict[str, str], bytes]]) -> None:
         self.bodies: List[bytes] = []
+        self.finished_agent_id: Optional[str] = None
         self._responder = responder
         owner = self
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def do_GET(self) -> None:
+                agent_id = owner.finished_agent_id
+                if agent_id is None or self.path != f"/v0/agents/{agent_id}":
+                    self.send_error(404)
+                    return
+                body = json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8")
+                self._reply(200, {"Content-Type": "application/json"}, body)
+
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length) if length else b""
                 idx = len(owner.bodies)
                 owner.bodies.append(raw)
-                status, headers, body = owner._responder(raw, idx)
+                self._reply(*owner._responder(raw, idx))
+
+            def _reply(self, status: int, headers: Dict[str, str], body: bytes) -> None:
                 self.send_response(status)
                 for k, v in headers.items():
                     self.send_header(k, v)
@@ -666,6 +677,7 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
                     ["git", "-C", str(work1), "push", "-q", "-f", bare.as_uri(), f"{tip1}:refs/heads/workro/r-impl"],
                     env=env_git, check=True,
                 )
+                srv.finished_agent_id = "bc-d1"
                 return 200, {"Content-Type": "application/json"}, json.dumps(
                     {"id": "bc-d1", "target": {"url": "https://cursor.example/agents/bc-d1"}}
                 ).encode("utf-8")

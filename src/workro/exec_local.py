@@ -573,7 +573,7 @@ def _compute_review_diff_sha256(
     env = _scratch_review_git_env(scratch_root)
     if env is None:
         return None, None, "diff_compute_failed"
-    argv = [git_cmd, "-C", repo_path, "-c", f"core.hooksPath={os.devnull}", "-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{norm_base}..{norm_tip}"]
+    argv = [git_cmd, "-C", repo_path, "-c", f"core.hooksPath={os.devnull}", *diff_digest_args(norm_base, norm_tip)]
     try:
         res = _invoke_runner(runner, argv, cwd=os.path.join(scratch_root, "home"), env=env, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired, ExecLocalError):

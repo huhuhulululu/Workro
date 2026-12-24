@@ -100,7 +100,11 @@ class VMAcceptLedgerLockTests(VMAcceptFixtureMixin, unittest.TestCase):
         self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "release"])
         # The confirmed-released stale dispatch must not block the newer claim.
         self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "verify-1"))
-        self.assertEqual(workro_dispatch.failed_lanes(events, "verify-1", claim["attempt"], fence=claim["fence"] + 1), set())
+        stale_receipt = next(ev for ev in receipts if ev.get("reason") == "stale_fence_at_submit")
+        self.assertEqual(stale_receipt.get("state"), "before_submit_point")
+        self.assertEqual(workro_dispatch.failed_lanes(
+            [*events, stale_receipt], "verify-1", claim["attempt"], fence=claim["fence"] + 1,
+        ), set())
         self.ledger.append(dict(type="route", node="verify-1", attempt=claim["attempt"], fence=claim["fence"] + 1,
                                 lane="instabox-vm", placement="vm_pro", agent="vm"))
         code, doc = self._dispatch_accept()

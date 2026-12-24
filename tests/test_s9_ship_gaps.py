@@ -72,6 +72,9 @@ class ShipGaps(unittest.TestCase):
                 return 0, "", ""
             if "rev-parse" in argv:
                 return 0, HEAD, ""
+            if "diff-tree" in argv:
+                self.assertEqual(argv[-2:], [BASE, HEAD])
+                return 0, DIFF.decode(), ""
             self.assertIn("diff", argv)
             self.assertEqual(argv[-1], f"{BASE}..{HEAD}")
             return 0, DIFF.decode(), ""

@@ -14,7 +14,7 @@ from . import slots
 from .accept_policy import parse_driver_response
 from .host_reservations import unknown_submitted_nodes
 from .ledger import LedgerError
-from .scheduler_graph import is_needs_human_receipt
+from .scheduler_graph import GraphError, is_needs_human_receipt
 from .slots import slot_key as slot_key
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
@@ -26,6 +26,42 @@ WRITER_DELIVERY_UNPROVEN = "writer_no_delivery_unproven"
 
 class _WriterUndelivered(Exception):
     """The writer attempt ended without a delivery and the order may start another."""
+
+
+_REFUSED_WRITER_REASONS = {
+    "cursor_head_not_descendant": "the head was not a descendant of the base commit",
+    "cursor_empty_change": "it changed nothing",
+    "cursor_out_of_scope": "it changed files outside the allowed files",
+}
+
+
+def _released_refused_writer_reason(events, node):
+    """Return a refused collect reason only when its receipt and both releases are bound."""
+    submit_index = next((i for i in range(len(events) - 1, -1, -1)
+                         if events[i].get("node") == node and events[i].get("type") == "submit"
+                         and events[i].get("status") == "submitted"), None)
+    if submit_index is None:
+        return None
+    submit = events[submit_index]
+    attempt = submit.get("attempt")
+    if type(attempt) is not int:
+        return None
+    binding = (node, attempt, submit.get("fence"), submit.get("sample_ref"))
+    related = [ev for ev in events[submit_index + 1:] if
+               (ev.get("node"), ev.get("attempt"), ev.get("fence"), ev.get("sample_ref")) == binding]
+    receipt = next((ev for ev in reversed(related) if ev.get("type") == "receipt"), None)
+    if (receipt is None or receipt.get("placement") not in ("cursor_cloud", "claude_cloud")
+            or receipt.get("placement") != submit.get("placement")
+            or receipt.get("state") != "failed" or receipt.get("status") != "failed"
+            or receipt.get("reason") not in _REFUSED_WRITER_REASONS):
+        return None
+    reason = receipt["reason"]
+    releases = related[related.index(receipt) + 1:]
+    worker_released = any(ev.get("type") == "worker_release" and ev.get("status") == "released"
+                          and ev.get("reason") == reason for ev in releases)
+    attempt_released = any(ev.get("type") == "release" and ev.get("status") == "attempt_failed"
+                           and ev.get("reason") == reason for ev in releases)
+    return reason if worker_released and attempt_released else None
 
 
 @dataclass(frozen=True)
@@ -416,7 +452,10 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         if is_review and isinstance(recorded_reason, str) and recorded_reason in MALFORMED_VERDICT:
             accept.check_remote_review_binding(history, nid, recorded_reason, cfg_dir, review_time_left)
             raise MalformedVerdict(f"{nid}: {recorded_reason}")
-        renewed = bool(rec_ev) and not dispatch.remote_writer_ok(rec_ev, False) and renewable(nid)
+        refused_reason = _released_refused_writer_reason(evs, nid) if nid == impl_id else None
+        renewed = bool(rec_ev) and not dispatch.remote_writer_ok(rec_ev, False) and (
+            renewable(nid) or refused_reason is not None
+        )
         if rec_ev and not a.retry_failed and not renewed and not dispatch.remote_writer_ok(rec_ev, False) and not (is_review and str(rec_ev.get("reason") or "") in dispatch._REVIEW_DEAD_REASONS):
             fail(f"{nid} stopped (exit_code={rec_ev.get('exit_code')}): {rec_ev.get('reason') or rec_ev.get('status')}", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
         active_claim = ci >= 0 and not rec_ev and not any(e.get("type") in ("release", "reject") or (e.get("type") == "receipt" and not dispatch.is_before_submit_receipt(e)) for e in post_claim)
@@ -424,12 +463,30 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             evs = history.read_events()  # The eligibility check may have recorded the Gemini branch decision.
         undelivered = undelivered_attempts(evs, nid) if nid == impl_id else {}
         last_sub = dispatch.latest_node(evs, nid)[0]
-        last_reason = undelivered.get(last_sub.get("attempt"))
+        last_reason = refused_reason or undelivered.get(last_sub.get("attempt"))
         prefailed = next((i for i in reversed(range(len(post_claim))) if post_claim[i].get("type") == "receipt"
-                          and post_claim[i].get("state") == "before_submit_point"), None)
+                          and post_claim[i].get("state") == "before_submit_point"
+                          and post_claim[i].get("attempt") == evs[ci].get("attempt")
+                          and post_claim[i].get("fence") in (None, evs[ci].get("fence"))), None) if ci >= 0 else None
+        prefailed_event = post_claim[prefailed] if prefailed is not None else None
+        retryable_backpressure = (prefailed is not None and accept.is_unsubmitted_backpressure(
+            evs, prefailed_event, node=nid, attempt=int(evs[ci].get("attempt") or 1),
+            fence=int(evs[ci].get("fence") or 0),
+        )) if ci >= 0 else False
+        if retryable_backpressure:
+            claim = evs[ci]
+            try:
+                _, node_record, _ = cli._find_node_context(evs, history, nid)
+                cloud_task_id = dispatch.node_task_id(node_record) if node_record else None
+            except (OSError, ValueError, KeyError, TypeError, GraphError):
+                cloud_task_id = None
+            if not cloud_task_id:
+                fail(f"{nid} task identity unreadable", fmt_cmd(st_cmd, cfg_dir))
+            if cursor_cloud.has_inflight_claim(history.state_dir, cloud_task_id, nid):
+                fail(f"{nid} has an in-flight cloud claim", fmt_cmd(st_cmd, cfg_dir))
         if prefailed is not None and not sub_ev and not a.retry_failed:
             # Only a replacement in the middle of its normal pre-submit reroute may continue on plain resume.
-            if not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
+            if not retryable_backpressure and not (active_claim and last_reason and evs[ci].get("attempt") == last_sub["attempt"] + 1
                     and any(e.get("type") == "dispatch_failed" and e.get("status") == "pre_submit_failure"
                             and e.get("fence") == evs[ci].get("fence") for e in post_claim[prefailed + 1:])):
                 fail(f"{nid} failed before submit", fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir))
@@ -446,7 +503,11 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 attempt = int(claim.get("attempt") or 1)
             else:
                 if nid == impl_id:
-                    accept.check_writer_budget(evs, impl_id, rewrite)
+                    try:
+                        accept.check_writer_budget(evs, impl_id, rewrite)
+                    except ReviewNeedsHuman as exc:
+                        if last_reason: exc.args = (f"{exc} (last attempt: {last_reason})",)
+                        raise
                 nxt = run_json([*base, "next"], dict(env, WORKRO_NEXT_NODE=nid), cfg_dir, f"next {nid}", st_cmd)
                 if not nxt.get("claimable") or nxt.get("node") != nid:
                     fail(f"next did not claim {nid}: {nxt}", fmt_cmd(st_cmd, cfg_dir))
@@ -455,6 +516,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 attempt = int(claim.get("attempt") or 1)
             failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
+            if retryable_backpressure:
+                decision = {}
             overrides = [*(["--base-sha", base_sha] if reworking else []), *(["--placement", impl_pl] if impl_pl is not None else [])]
             used_branches = {e["branch"] for e in evs if e.get("node") == nid and e.get("branch")
                              and (e.get("type") == "submit" or e.get("type") == "receipt" and e.get("commit"))}
@@ -481,7 +544,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     if not isinstance(placement, str) or not placement.strip():
                         fail(f"route {nid} missing placement", fmt_cmd(st_cmd, cfg_dir))
                     branch = dispatch.default_branch_for_node(f"{nid}-attempt-{attempt}")
-                    if undelivered:
+                    if undelivered or refused_reason:
                         if placement != "local":
                             number = attempt
                             if placement in cursor_cloud._CLOUD_ROWS:
@@ -511,15 +574,17 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                         return sh(cmd, dispatch_env)
 
                     spec = spec_fn(attempt, placement)
-                    if reworking:
+                    if reworking and nid == impl_id:
                         if not spec.endswith("\n"):
                             spec += "\n"
                         spec += (f"Add new commits on top of {base_sha}. Never amend, rebase, squash, reset or force push: "
                                  "that commit must stay an ancestor of the branch head.\n")
+                    if refused_reason and nid == impl_id and not is_review:
+                        spec += f"\nPrevious attempt was not accepted because {_REFUSED_WRITER_REASONS[refused_reason]}.\n"
                     exec_local._atomic_write_bytes(str(sf), spec.encode("utf-8"))
                     disp = run_json(
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
-                         *(["--branch", branch] if reworking or undelivered else []),
+                         *(["--branch", branch] if reworking or undelivered or refused_reason else []),
                          *(["--agent", decision["agent"], "--model", decision["model"]] if rewrite else [])],
                         pinned_env() if reworking else env, cfg_dir, f"dispatch {nid}", st_cmd,
                         capacity_wait=capacity_left(), allow_reroute=True, reroute_on_cap=reroute_on_cap,
@@ -549,6 +614,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
             col = parse_json(p.stdout)
             if (p.returncode == 0 and col.get("status") == "completed") or (not is_review and col.get("reason") == "already_collected" and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))): return placement
+            if nid == impl_id and _released_refused_writer_reason(history.read_events(), nid) is not None:
+                raise _WriterUndelivered
             collected_reason = col.get("reason")
             if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
                 accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)

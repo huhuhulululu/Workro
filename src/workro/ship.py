@@ -1190,29 +1190,47 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
 
 
 @contextmanager
-def ship_lock(directory, main, *, readonly):
+def file_lock(path, *, readonly):
+    """Hold one lock file. Yield its descriptor, or nothing if a read-only call finds no file."""
+    flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if not readonly:
+            raise
+        fd = None
+    if fd is None:
+        yield ()
+        return
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("ship_busy") from None
+        yield (fd,)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def repo_lock(directory, *, readonly):
+    """The repo lock needs no hosted read. It also covers transitions to a new main and run ID ownership."""
     if not readonly:
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    # The repo lock also covers transitions to a new main and run ID ownership.
-    fds = []
-    try:
-        for name in ("repo.lock", f"main-{main}.lock"):
-            flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
-            try:
-                fd = os.open(directory / name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            except FileNotFoundError:
-                if readonly:
-                    continue
-                raise
-            fds.append(fd)
-            require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_ship_state")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield tuple(fds)
-    except BlockingIOError:
-        raise Refused("ship_busy") from None
-    finally:
-        for fd in fds:
-            os.close(fd)
+    with file_lock(directory / "repo.lock", readonly=readonly) as fds:
+        yield fds
+
+
+def main_lock(directory, main, *, readonly):
+    return file_lock(directory / f"main-{main}.lock", readonly=readonly)
+
+
+@contextmanager
+def ship_lock(directory, main, *, readonly):
+    """Hold both locks for a main commit that is known already."""
+    with repo_lock(directory, readonly=readonly) as repo_fds, main_lock(directory, main, readonly=readonly) as main_fds:
+        yield repo_fds + main_fds
 
 
 def parse_args(argv):
@@ -1260,35 +1278,32 @@ def main(argv=None):
         require(len({task.head for task in tasks}) == len({task.pr for task in tasks}) == len(tasks), "duplicate_queued_head")
         hosted = Hosted(args.repo)
         hosted.interval = args.poll_interval
-        main_sha = hosted.main_sha()
         directory = state / accept_core._canonical_sha256(args.repo.lower())
         require(not directory.is_symlink(), "invalid_ship_state")
-        journal = Journal(directory, target, hosted)
-        if journal.record is None:
-            with tempfile.TemporaryDirectory() as scratch:
-                prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks)
-        with ship_lock(directory, main_sha, readonly=args.check_only) as lock_fds:
-            # Reopen state under lock to observe dispatches made during preflight.
-            journal = Journal(directory, target, hosted)
-            try:
-                deadline = time.monotonic() + args.timeout
-                with tempfile.TemporaryDirectory() as scratch:
-                    snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
-                                                       retry=not args.check_only)
-                    if args.check_only:
-                        mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
-                    else:
-                        mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
-                                       args.poll_interval, lock_fds)
-            except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
-                reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
-                if (not args.check_only and journal.record is not None
-                        and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH)):
-                    try:
-                        hosted.status(target.head, "failure", reason)
-                    except (Refused, KeyError, TypeError, AttributeError):
-                        print("workro-ship: failure_status_unconfirmed", file=sys.stderr)
-                raise
+        # A taken lock must cost no hosted read, so main is read under the repo lock.
+        with repo_lock(directory, readonly=args.check_only) as repo_fds:
+            main_sha = hosted.main_sha()
+            with main_lock(directory, main_sha, readonly=args.check_only) as main_fds:
+                journal = Journal(directory, target, hosted)
+                try:
+                    deadline = time.monotonic() + args.timeout
+                    with tempfile.TemporaryDirectory() as scratch:
+                        snapshot, binding, lines = prepare(hosted, journal, engine, os.path.realpath(scratch), main_sha, tasks,
+                                                           retry=not args.check_only)
+                        if args.check_only:
+                            mail = check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
+                        else:
+                            mail = operate(journal, binding, hosted, snapshot, tasks, lines, deadline,
+                                           args.poll_interval, repo_fds + main_fds)
+                except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
+                    reason = str(exc) if isinstance(exc, Refused) else "ship_interrupted" if isinstance(exc, KeyboardInterrupt) else "ship_unverified"
+                    if (not args.check_only and journal.record is not None
+                            and reason not in (BASE_NOT_IN_MAIN, MERGE_BASE_MISMATCH)):
+                        try:
+                            hosted.status(target.head, "failure", reason)
+                        except (Refused, KeyError, TypeError, AttributeError):
+                            print("workro-ship: failure_status_unconfirmed", file=sys.stderr)
+                    raise
         print(mail, end="")
         return 0
     except Refused as exc:

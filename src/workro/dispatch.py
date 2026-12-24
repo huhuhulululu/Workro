@@ -436,10 +436,10 @@ def replay_ledger_nodes(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[s
 # "lane_paused:vm_plane_breaker_open" is a VM plane breaker refusal made before any VM was acquired.
 # "pool_cap_reached" is a full host reservation pool, refused before submit; the driver waits for a slot.
 _NOT_LANE_FAILURE_REASONS = frozenset({
-    "stale_fence_at_submit", "workro_inflight_cap", "lane_paused:vm_plane_breaker_open",
-    "pool_cap_reached", "before_submit_point:pool_cap_reached",
-    *host_busy.BACKPRESSURE_REASONS,
-    *(f"before_submit_point:{reason}" for reason in host_busy.BACKPRESSURE_REASONS),
+    "stale_fence_at_submit",
+    "before_submit_point:stale_fence_at_submit",
+    *host_busy.UNSUBMITTED_CAPACITY_REASONS,
+    *(f"before_submit_point:{reason}" for reason in host_busy.UNSUBMITTED_CAPACITY_REASONS),
 })
 
 
@@ -1392,6 +1392,25 @@ def _resolve_claude_cloud_review_target(
     return tip, writer_branch, None
 
 
+def _drop_unlaunched_files(ledger: Ledger, record: exec_local.DispatchRecord) -> None:
+    """Remove the prompt that a stop before the launch record left for this rework attempt and lane.
+
+    The caller holds the ledger lock. Any trace of a launch keeps the files, so the lane still refuses."""
+    if exec_local._check_ledger_dispatch_allowed(ledger, record) is not None or any(
+        ev.get("type") == "submit" and ev.get("node") == record.node_id and ev.get("attempt") == record.attempt_id
+        for ev in ledger.read_events()
+    ):
+        return
+    try:
+        path = lambda kind, leaf: exec_local._attempt_subpath(ledger.state_dir, kind, record, leaf)
+        if os.path.lexists(path("cursor_claims", "in-flight.json")):
+            return
+        for leftover in (path("specs", exec_local._spec_leaf(record)), path("vm_tarballs", f"attempt-{record.attempt_id}.tar.gz")):
+            Path(leftover).unlink(missing_ok=True)
+    except (exec_local.ExecLocalError, OSError):
+        return  # The lane reports the file it cannot replace.
+
+
 def dispatch_node(
     *, ledger: Ledger, node_id: str, spec_file: str,
     find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
@@ -1636,6 +1655,8 @@ def dispatch_node(
                     if val is not None:
                         extra[key] = val
         elif target_placement != "local":
+            if is_rework:
+                _drop_unlaunched_files(ledger, validated)
             result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
         if result.status in ("before_submit_point", "unknown_submitted"):
             diagnostic: Dict[str, Any] = {
@@ -1943,12 +1964,66 @@ def review_feedback(state_dir, review_id, decision):
     return raw.decode("utf-8")
 
 
+VERIFY_REWORK_REF = accept.VERIFY_REWORK_REF
+
+
 def last_rework(events, writer):
     return next((e for e in reversed(events) if e.get("node") == writer and
                  e["type"] == "reject" and e.get("reason") == "review_rework"), None)
 
 
-def resume_rework(state_dir, rejection):
+def pending_verify_rework(events, writer):
+    """Return (submit, receipt, reject) for an unhandled remote_accept_verify_failed on writer's latest submit."""
+    si = _rfind(events, lambda ev: ev.get("node") == writer and _is_open_submit(ev))
+    if si < 0:
+        return None
+    sub = events[si]
+    rt = next((e for e in reversed(events[:si]) if e.get("node") == writer and e.get("type") == "route"
+               and (sub.get("fence") is None or e.get("fence") in (None, sub.get("fence")))), {})
+    pl = rt.get("placement") or sub.get("placement")
+    if not isinstance(pl, str) or not pl.strip() or pl.strip() == "local" or pl.strip() in exec_local.LOCAL_LANES:
+        return None
+    after = [e for e in events[si + 1:] if e.get("node") == writer]
+    for ev in after:
+        kind = ev.get("type")
+        if kind in ("accept", "unknown_submitted", "dispatch_unknown"):
+            return None
+        if kind == "release" and ev.get("status") == "released":
+            return None
+        if kind == "claim" and ev.get("status") not in ("heartbeat", "write_ahead") and ev.get("state") != "write_ahead":
+            return None
+        if kind == "reject" and ev.get("reason") == "review_rework":
+            return None
+    rej_pos = _rfind(after, lambda ev: ev.get("type") == "reject")
+    if rej_pos < 0 or after[rej_pos].get("reason") != VERIFY_REWORK_REF:
+        return None
+    rej = after[rej_pos]
+    if sub.get("fence") is not None and rej.get("fence") is not None and rej.get("fence") != sub.get("fence"):
+        return None
+    if sub.get("attempt") is not None and rej.get("attempt") is not None and rej.get("attempt") != sub.get("attempt"):
+        return None
+    rec = next((e for e in reversed(after[:rej_pos]) if e.get("type") == "receipt" and not is_before_submit_receipt(e)), {})
+    if not remote_writer_ok(rec, False):
+        return None
+    return sub, rec, rej
+
+
+def resume_rework(state_dir, rejection, *, verify_commands=None):
+    if rejection.get("sample_ref") == VERIFY_REWORK_REF:
+        relative_path = rejection.get("report_path")
+        if (not isinstance(relative_path, str) or len(relative_path.split("/")) < 2
+                or os.path.isabs(relative_path) or relative_path.startswith("~")):
+            raise ValueError(f"invalid saved rejection path: {relative_path!r}")
+        doc = accept.read_verify_guard_decision(
+            state_dir, os.path.join(os.path.abspath(state_dir), relative_path), rejection.get("commit"),
+        )
+        if doc is None:
+            raise ValueError(f"invalid saved verify rejection {relative_path!r}")
+        feedback, _ = accept.format_verify_failure_feedback(
+            doc, verify_commands=verify_commands, failed_command=rejection.get("command"),
+        )
+        return rejection["commit"], feedback
+
     def load_rejection(relative_path):
         if (not isinstance(relative_path, str) or len(relative_path.split("/")) < 2
                 or os.path.isabs(relative_path) or relative_path.startswith("~")):
@@ -1965,17 +2040,47 @@ def resume_rework(state_dir, rejection):
     return rejection["commit"], f"\nReview findings:\n{findings}"
 
 
-def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=(), now: Optional[float] = None):
+def reject_for_rework(history, writer, submit, tip, path, review, *, other_reviews=(), now: Optional[float] = None, command: Optional[str] = None):
     with history.exclusive_lock():
         events = history.read_events()
-        state = replay_ledger_nodes(events)[writer]
-        if state["completed_fence"] != submit["fence"]: raise ValueError(f"{writer} changed during review")
+        if review == VERIFY_REWORK_REF:
+            if any(ev.get("node") == writer and ev.get("type") == "reject" and ev.get("reason") == "review_rework"
+                   and ev.get("attempt") == submit["attempt"] and ev.get("fence") == submit["fence"] for ev in events):
+                return
+            guard_idx = _rfind(
+                events,
+                lambda ev: ev.get("node") == writer and ev.get("type") == "reject"
+                and ev.get("reason") == VERIFY_REWORK_REF and ev.get("fence") == submit["fence"]
+                and (ev.get("attempt") is None or ev.get("attempt") == submit["attempt"]),
+            )
+            if guard_idx < 0:
+                raise ValueError(f"{writer} missing {VERIFY_REWORK_REF} rejection")
+            state = replay_ledger_nodes(events[:guard_idx]).get(writer, {})
+            after_guard = [ev for ev in events[guard_idx + 1:] if ev.get("node") == writer]
+            if state.get("completed_fence") != submit["fence"] or any(
+                ev.get("type") != "reject" or ev.get("reason") != VERIFY_REWORK_REF for ev in after_guard
+            ):
+                raise ValueError(f"{writer} changed during accept")
+        else:
+            state = replay_ledger_nodes(events)[writer]
+            if state["completed_fence"] != submit["fence"]:
+                raise ValueError(f"{writer} changed during review")
         ts = exec_local._resolve_now(now)
+        rel_path = os.path.relpath(os.path.realpath(str(path)), history.state_dir)
+        if rel_path == ".." or rel_path.startswith(".." + os.sep) or os.path.isabs(rel_path):
+            raise ValueError(f"rejection path escapes state_dir: {path!r}")
+        extra = {}
+        if other_reviews:
+            extra["review_rework_paths"] = [
+                os.path.relpath(os.path.realpath(str(other_path)), history.state_dir)
+                for _, other_path, _ in other_reviews
+            ]
+        if isinstance(command, str) and command.strip():
+            extra["command"] = accept._ledger_command_display(command.strip())
         history.append({"type": "reject", "node": writer, "attempt": submit["attempt"],
                         "fence": submit["fence"], "reason": "review_rework", "commit": tip,
-                        "timestamp": ts,
-                        "report_path": os.path.relpath(path, history.state_dir), "sample_ref": review,
-                        **({"review_rework_paths": [os.path.relpath(other_path, history.state_dir) for _, other_path, _ in other_reviews]} if other_reviews else {})})
+                        "timestamp": ts, "report_path": rel_path, "sample_ref": review,
+                        **extra})
 
 
 def remote_writer_ok(rec: dict, bad: bool) -> bool:

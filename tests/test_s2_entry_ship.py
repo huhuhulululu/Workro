@@ -429,12 +429,36 @@ class EntryShipTests(unittest.TestCase):
         w.clock = dict(wait_seconds=25, poll_seconds=10, monotonic=lambda: w.now, sleep=pause)
         return w
 
+    def check_under_lock(self, w):
+        """Let the ship of ``w`` refuse a changed pull request as the real one does once it has the lock."""
+        merge = self.deps.ship.side_effect
+
+        def ship(argv):
+            pr = int(argv[argv.index("--pr") + 1])
+            info, reason = w.prs[pr], None
+            if info["state"] != "open":
+                reason = "pr_not_open"
+            elif info["head"]["sha"] != argv[argv.index("--head") + 1]:
+                reason = "pr_head_mismatch"
+            elif w.signed[pr] != "signed":
+                reason = "review_not_success"
+            if w.busy or reason is None:
+                return merge(argv)
+            w.shipped.append(pr)
+            return 1, f"workro-ship: {reason}\n"
+
+        self.deps.ship.side_effect = ship
+
     def test_resume_polls_first_request_after_signature_disappears(self):
         # A journal refused with ship_busy before the phase waited for the lock has no other trace of it.
         self.review()
         self.journal.update(phase="ship", status="refused", reason=BUSY_REASON, next_command="workro resume --run r1")
-        w = self.world(busy=1, on_pause=lambda w: w.signed.update(
-            {7: "awaiting_signature" if len(w.pauses) == 1 else "signed"}))
+        gone = lambda w: w.signed.update({7: "awaiting_signature" if len(w.pauses) == 1 else "signed"})
+        w = self.world(busy=1, on_pause=gone)
+        self.check_under_lock(w)
+        self.phase("refused", "ship_refused: workro-ship: review_not_success", **w.clock)
+        self.assertEqual((w.pauses, w.shipped, w.merged), ([10.0], [7, 7], []))
+        w = self.world(busy=1, output=MOVED, on_pause=gone)
         result = self.phase("done", "ok", **w.clock)
         self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped, w.merged),
                          ({"7": MERGE}, [10.0, 10.0], [7, 7], [7]))
@@ -448,6 +472,23 @@ class EntryShipTests(unittest.TestCase):
                          ({"7": MERGE}, [10.0, 10.0], [7, 7, 7], [7]))
         self.deps.deploy.assert_called_once()
 
+    def test_busy_lock_reads_nothing_between_two_tries(self):
+        self.wave()
+        w = self.world(busy=3)
+        merge, reads = self.deps.ship.side_effect, []
+
+        def ship(argv):
+            reads.append((self.deps.pull.call_count, self.deps.request_signature.call_count))
+            return merge(argv)
+
+        self.deps.ship.side_effect = ship
+        self.phase("done", "ok", **dict(w.clock, wait_seconds=35))
+        self.assertEqual((w.shipped, w.pauses, w.merged), ([7, 7, 7, 7, 8], [10.0] * 3, [7, 8]))
+        # 7, 8 and 7 again are read before the first try, and nothing until ship has the lock.
+        self.assertEqual(reads[:4], [(3, 3)] * 4)
+        first, *others = [args for args, _ in self.deps.ship.call_args_list[:4]]
+        self.assertEqual(others, [first] * 3)
+
     def test_busy_lock_stops_at_the_limit_shared_with_the_signature(self):
         self.review()
         for unsigned, pauses, calls in ((0, [10.0, 10.0, 5.0], 3), (2, [10.0, 10.0, 5.0], 1)):
@@ -459,16 +500,18 @@ class EntryShipTests(unittest.TestCase):
                 self.assertEqual((result["next_command"], result["updates"]["merges"], w.pauses, len(w.shipped)),
                                  ("workro resume --run r1", {}, pauses, calls))
         # The other order: the signature is gone after the first pause and stays away.
-        w = self.world(busy=99, on_pause=lambda w: w.signed.update({7: "awaiting_signature"}))
-        self.phase("waiting", "awaiting_signature", **w.clock)
-        self.assertEqual((w.pauses, w.shipped), ([10.0, 10.0, 5.0], [7]))
+        for output, status, reason, calls in ((BUSY, "refused", BUSY_REASON, 3),
+                                              (MOVED, "waiting", "awaiting_signature", 1)):
+            w = self.world(busy=99, output=output, on_pause=lambda w: w.signed.update({7: "awaiting_signature"}))
+            self.phase(status, reason, **w.clock)
+            self.assertEqual((w.pauses, w.shipped), ([10.0, 10.0, 5.0], [7] * calls))
         self.deps.deploy.assert_not_called()
 
     def test_busy_retry_expires_while_reading_the_later_signature(self):
         self.wave()
-        for elapsed in (15, 16):
-            with self.subTest(elapsed=elapsed):
-                w = self.world(busy=99)
+        for output, reason, elapsed in ((BUSY, BUSY_REASON, 15), (MOVED, MOVED_REASON, 15), (MOVED, MOVED_REASON, 16)):
+            with self.subTest(reason=reason, elapsed=elapsed):
+                w = self.world(busy=99, output=output)
 
                 def signature(repo, pr, head, risk):
                     if pr == 8 and w.pauses:
@@ -477,9 +520,11 @@ class EntryShipTests(unittest.TestCase):
                     return {"state": "signed"}
 
                 self.deps.request_signature.side_effect = signature
-                result = self.phase("refused", BUSY_REASON, **w.clock)
+                result = self.phase("refused", reason, **w.clock)
                 self.assertEqual(result["next_command"], "workro resume --run r1")
-                self.assertEqual((w.now, w.pauses, w.shipped), (10 + elapsed, [10], [7]))
+                # The wait for the lock does not read the later signature.
+                self.assertEqual((w.now, w.pauses, w.shipped),
+                                 (25, [10, 10, 5], [7] * 3) if output == BUSY else (10 + elapsed, [10], [7]))
                 self.assertEqual((w.merged, result["updates"]["merges"]), ([], {}))
                 self.deps.deploy.assert_not_called()
 
@@ -518,34 +563,71 @@ class EntryShipTests(unittest.TestCase):
 
     def test_changes_during_the_lock_wait(self):
         self.wave()
-        for change, reason in ((lambda w: w.prs.update({7: pull(head=LAST)}), "head_moved"),
-                               (lambda w: w.prs.update({7: pull(closed=True)}), "pr_not_open"),
-                               (lambda w: w.signed.update({7: "rejected"}), "rejected"),
-                               (lambda w: w.signed.update({8: "rejected"}), "rejected"),
-                               (lambda w: w.prs.update({8: pull(closed=True)}), "pr_not_open")):
+        # Ship finds a change of 7 under the lock. A change of 8 is read after 7 is merged.
+        for change, reason, merged in (
+                (lambda w: w.prs.update({7: pull(head=LAST)}), "head_moved", []),
+                (lambda w: w.prs.update({7: pull(closed=True)}), "pr_not_open", []),
+                (lambda w: w.signed.update({7: "rejected"}), "ship_refused: workro-ship: review_not_success", []),
+                (lambda w: w.signed.update({8: "rejected"}), "rejected", [7]),
+                (lambda w: w.prs.update({8: pull(closed=True)}), "pr_not_open", [7])):
             w = self.world(busy=1, on_pause=change)
+            self.check_under_lock(w)
             result = self.phase("refused", reason, **w.clock)
-            self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped), ({}, [10.0], [7]))
+            self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped, w.merged),
+                             ({"7": MERGE} if merged else {}, [10.0], [7, 7], merged))
         self.deps.deploy.assert_not_called()
+        for pr, commit, shipped, merged in ((7, MERGE, [7, 7, 7, 8], [8]), (8, LAST, [7, 7, 7], [7])):
+            self.deps.deploy.reset_mock()
+            (self.run_dir / f"deploy-{LAST}.json").unlink(missing_ok=True)
+            w = self.world(busy=2, on_pause=lambda w: w.prs.update({pr: pull(commit)}))
+            self.check_under_lock(w)
+            result = self.phase("done", "ok", **w.clock)
+            self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped, w.merged),
+                             ({"7": MERGE, "8": LAST}, [10.0, 10.0], shipped, merged))
+            self.deps.deploy.assert_called_once()
+
+    def test_recorded_merge_during_the_lock_wait_needs_the_confirmation_of_ship(self):
+        self.review()
         w = self.world(busy=1, on_pause=lambda w: w.prs.update({7: pull(MERGE)}))
-        result = self.phase("done", "ok", **w.clock)
-        self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped, w.merged),
-                         ({"7": MERGE, "8": LAST}, [10.0], [7, 8], [8]))
+        self.check_under_lock(w)
+        with patch.object(entry_ship, "_ship_record_exists", return_value=True):
+            result = self.phase("refused", "ship_refused: workro-ship: pr_not_open", **w.clock)
+        self.assertEqual((result["updates"]["merges"], w.shipped, w.merged), ({}, [7, 7, 7], []))
+        self.deps.deploy.assert_not_called()
+
+    def test_pr_changes_during_lock_wait_when_ship_cannot_read_main(self):
+        self.review()
+        self.deps.deploy.return_value = "stops_at_merge"
+        for changed, failure, status, reason in (
+                (pull(MERGE), "api_failed server_error", "waiting", "deploy_by_hand"),
+                (pull(closed=True), "invalid_main", "refused", "pr_not_open"),
+                (pull(head=LAST), "invalid_main", "refused", "head_moved")):
+            with self.subTest(reason=reason):
+                self.deps.reset_mock()
+                w = self.world(on_pause=lambda w: w.prs.update({7: changed}))
+                self.deps.ship.side_effect = [(1, BUSY), (1, f"workro-ship: {failure}\n")]
+                result = self.phase(status, reason, **w.clock)
+                self.assertEqual((w.pauses, self.deps.ship.call_count, self.deps.pull.call_count), ([10.0], 2, 2))
+                self.assertEqual(result["updates"]["merges"], {"7": MERGE} if changed["merged"] else {})
+                self.assertEqual([args[:2] for args, _ in self.deps.deploy.call_args_list],
+                                 [(REPO, MERGE)] if changed["merged"] else [])
 
     def test_unreadable_pull_request_after_busy_is_read_again(self):
         self.review()
-        w = self.world(busy=1)
-        reads = iter([pull(), entry.PhaseRefused("pr_unverified", "resume")])
+        # After a busy answer the first read follows the merge, so its failure adds a pause.
+        for output, pauses in ((BUSY, [10.0, 10.0]), (MOVED, [10.0])):
+            w = self.world(busy=1, output=output)
+            reads = iter([pull(), entry.PhaseRefused("pr_unverified", "resume")])
 
-        def read(repo, pr):
-            answer = next(reads, None) or w.prs[pr]
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
+            def read(repo, pr):
+                answer = next(reads, None) or w.prs[pr]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
 
-        self.deps.pull.side_effect = read
-        self.phase("done", "ok", **w.clock)
-        self.assertEqual((w.pauses, w.merged), ([10.0], [7]))
+            self.deps.pull.side_effect = read
+            self.phase("done", "ok", **w.clock)
+            self.assertEqual((w.pauses, w.merged), (pauses, [7]))
 
     def test_wrong_pr_in_the_post_ship_read_ends_the_retry_immediately(self):
         self.review()
@@ -553,11 +635,14 @@ class EntryShipTests(unittest.TestCase):
             for changed, reason in ((pull(head=LAST), "head_moved"), (pull(MERGE, head=LAST), "head_moved"),
                                     (pull(closed=True), "pr_not_open")):
                 with self.subTest(output=output, changed=changed):
-                    w = self.world(busy=1, output=output)
+                    w = self.world(busy=1, output=output, on_pause=lambda w: w.prs.update({7: changed}))
+                    self.check_under_lock(w)
                     # The bound head would look open again if the phase slept.
                     self.deps.pull.side_effect = lambda repo, pr: changed if w.shipped and not w.pauses else w.prs[pr]
                     result = self.phase("refused", reason, **w.clock)
-                    self.assertEqual((w.pauses, w.shipped, result["updates"]["merges"]), ([], [7], {}))
+                    # After a busy answer the change is found by the try that gets the lock.
+                    self.assertEqual((w.pauses, w.shipped, result["updates"]["merges"]),
+                                     ([10.0], [7, 7], {}) if output == BUSY else ([], [7], {}))
         self.deps.deploy.assert_not_called()
 
     def test_other_refusals_do_not_wait(self):
@@ -625,7 +710,7 @@ class EntryShipTests(unittest.TestCase):
 
     def test_ship_wait_ends_at_exactly_the_limit(self):
         self.review()
-        for output, reason in ((BUSY, BUSY_REASON), (MOVED, MOVED_REASON)):
+        for output, reason, reads in ((BUSY, BUSY_REASON, (1, 1)), (MOVED, MOVED_REASON, (3, 6))):
             with self.subTest(reason=reason):
                 w = self.world(busy=99, output=output)
                 self.deps.request_signature.reset_mock()
@@ -635,7 +720,7 @@ class EntryShipTests(unittest.TestCase):
                                  ("workro resume --run r1", {}, 25.0, [10.0, 10.0, 5.0]))
                 # The wait that is over starts no further read or call.
                 self.assertEqual((w.shipped, self.deps.request_signature.call_count, self.deps.pull.call_count),
-                                 ([7] * 3, 3, 6))
+                                 ([7] * 3, *reads))
         # The limit is reached exactly while the evidence is read for the next call.
         w = self.world(busy=1, output=MOVED)
 
@@ -766,11 +851,14 @@ class EntryShipTests(unittest.TestCase):
         self.deps.deploy.assert_called_once()
 
     def test_next_try_reads_the_verdicts_again(self):
-        old = self.review()
-        w = self.world(busy=1, on_pause=lambda w: self.review(attempt=2))
-        self.phase("done", "ok", **w.clock)
-        verdicts = [args[0][args[0].index("--verdict") + 1] for args, _ in self.deps.ship.call_args_list]
-        self.assertEqual((verdicts, w.merged), ([old, "c1-rev-2.json"], [7]))
+        # A try after a busy answer has the same arguments. A try after a moved main reads them again.
+        for output, second in ((BUSY, "c1-rev-1.json"), (MOVED, "c1-rev-2.json")):
+            old = self.review()
+            self.deps.ship.reset_mock()
+            w = self.world(busy=1, output=output, on_pause=lambda w: self.review(attempt=2))
+            self.phase("done", "ok", **w.clock)
+            verdicts = [args[0][args[0].index("--verdict") + 1] for args, _ in self.deps.ship.call_args_list]
+            self.assertEqual((verdicts, w.merged), ([old, second], [7]))
 
     def test_killed_lock_holder_frees_the_next_try(self):
         # The holder starts a child that inherits the lock, as ship does for its merge script.

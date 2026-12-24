@@ -812,7 +812,7 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
 
         def slow_diff_runner(argv, *, cwd=None, env=None, timeout=None):
             r = default_runner(argv, cwd=cwd, env=env, timeout=timeout)
-            if "diff" in argv and f"{info['base']}..{info['tip']}" in argv:
+            if "diff-tree" in argv and argv[-2:] == [info["base"], info["tip"]]:
                 delay = (t_guard + guard_budget_s + 0.15) - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
