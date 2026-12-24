@@ -1392,6 +1392,76 @@ def _resolve_claude_cloud_review_target(
     return tip, writer_branch, None
 
 
+class _ReworkLedger:
+    """Journal the two single-row writes bracketing a remote launch under the dispatch lock.
+
+    A staged claim proves append has not returned to the launcher yet. A staged submit
+    already has the remote id. In between, the ordinary pending-claim guard applies.
+    """
+
+    def __init__(self, ledger, record):
+        self.ledger = ledger
+        self.path = Path(exec_local._attempt_subpath(
+            ledger.state_dir, "rework", record, f"attempt-{record.attempt_id}-{record.fence}.json"))
+        self.prepared = None
+
+    def __getattr__(self, name):
+        return getattr(self.ledger, name)
+
+    def recover(self, events, record):
+        if not os.path.lexists(self.path):
+            return None
+        claim = next((ev for ev in reversed(events) if ev.get("node") == record.node_id
+                      and ev.get("type") in ("claim", "receipt", "submit", "reject", "release")
+                      and ev.get("status") != "heartbeat"), {})
+        if not (exec_local._is_write_ahead_claim(claim)
+                and _bound_ids(claim, record.node_id, record.attempt_id, record.fence)
+                and claim.get("lane") == record.lane and claim.get("sha") == record.base_sha):
+            return None
+        raw, err = accept._read_regular_bytes_nofollow(self.path, anchor_dir=Path(self.state_dir), max_bytes=1048576)
+        if err or raw is None:
+            return None
+        try:
+            event, err = accept._loads_json_strict(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            return None
+        if err or event is None:
+            return None
+        if event == claim:
+            self.prepared = claim
+            return None
+        if (_is_open_submit(event) and exec_local._is_valid_dispatch_id(event.get("sample_ref"))
+                and all(event.get(k) == claim.get(k) for k in (*_CLAIM_SUBMIT_KEYS, "lane", "rules_digest"))):
+            result, _, error = remote_dispatch.load_submitted_remote_execution([*events, event], record.node_id)
+            if not error:
+                self.ledger.append(event)
+                self.path.unlink()
+                return result
+        return None
+
+    def read_events(self):
+        events = self.ledger.read_events()
+        if self.prepared is not None:
+            # Run the usual preflight again, then reuse this exact claim at the launch point.
+            events.remove(self.prepared)
+        return events
+
+    def append(self, event):
+        # The VM submit precedes execution and belongs to its lease, so only stage its claim.
+        remote_id = _is_open_submit(event) and event.get("placement") != remote_dispatch.VM_FREE_PLACEMENT
+        if not (exec_local._is_write_ahead_claim(event) or remote_id):
+            return self.ledger.append(event)
+        if self.prepared is not None:
+            if any(event.get(k) != v for k, v in self.prepared.items() if k not in ("timestamp", "dispatched_at")):
+                raise _ledger.LedgerError("rework launch binding changed")
+            self.prepared = None
+        else:
+            _ledger.validate_event(event)
+            accept.write_json(self.path, event)
+            self.ledger.append(event)
+        self.path.unlink()
+
+
 def _drop_unlaunched_files(ledger: Ledger, record: exec_local.DispatchRecord) -> None:
     """Remove the prompt that a stop before the launch record left for this rework attempt and lane.
 
@@ -1655,9 +1725,14 @@ def dispatch_node(
                     if val is not None:
                         extra[key] = val
         elif target_placement != "local":
-            if is_rework:
-                _drop_unlaunched_files(ledger, validated)
-            result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
+            launch_ledger, result = ledger, None
+            if is_rework and not cloud_placement:
+                launch_ledger = _ReworkLedger(ledger, validated)
+                result = launch_ledger.recover(locked_events, validated)
+            if result is None:
+                if is_rework:
+                    _drop_unlaunched_files(launch_ledger, validated)
+                result = exec_fn(validated, placement=target_placement, ledger=launch_ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
         if result.status in ("before_submit_point", "unknown_submitted"):
             diagnostic: Dict[str, Any] = {
                 "node": node_id, "lane": exec_lane, "attempt": initial_attempt, "fence": initial_fence,

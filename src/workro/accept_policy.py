@@ -403,6 +403,17 @@ def review_diff_sha256(
     return None
 
 
+def first_writer_base(state_dir, writer):
+    """Use the same submitted base as the remote guard, even if checkout HEAD moved."""
+    try:
+        events = Ledger(state_dir).read_events()
+    except (LedgerError, OSError) as exc:
+        raise ReviewRejected(f"cannot read writer base for {writer}: {exc}") from exc
+    first = next((e for e in events if e.get("node") == writer and e.get("type") == "submit"
+                  and e.get("status") == "submitted"), {})
+    return _normalize_git_sha(first.get("sha"))
+
+
 def current_review_binding(
     history, impl_id: str, *, remote_writer: bool, repo: str, base_branch: str, risk: str,
     original_base: str, feedback: str, repo_path: Optional[str], resolve_tip,
@@ -1558,7 +1569,7 @@ def _tail_utf8(text: str, max_bytes: int) -> str:
     return sliced
 
 
-_NAMED_FAILURE_RE = re.compile(r"^(?:---\s+)?(?:FAIL|ERROR|FAILED)\b:?\s+(?!\()\S")
+_NAMED_FAILURE_RE = re.compile(r"^(?:---\s+)?(?:FAIL|ERROR|FAILED)\b:?\s+(?!\()\S+(?:\s+\([^)]*\))?")
 
 
 def _failed_test_lines(decision: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
@@ -1577,16 +1588,22 @@ def _failed_test_lines(decision: Mapping[str, Any]) -> Tuple[List[str], List[str
     return named, [line for line in lines if line not in named]
 
 
+def _failure_names(lines: Sequence[str]) -> List[str]:
+    """Keep one entry per test, including the unittest class but dropping subtest parameters."""
+    return list(dict.fromkeys(match.group() if (match := _NAMED_FAILURE_RE.match(line)) else line for line in lines))
+
+
 def _fit_failed_tests(named: Sequence[str], other: Sequence[str], max_bytes: int) -> str:
-    """Join failure lines within max_bytes: shorten lines first, then leave out the oldest ones."""
+    """Keep distinct test names ahead of repeated parameter values and summary counts."""
     from . import accept_remote
 
-    text = ""
-    for width in (240, 160, 120):
-        text = "\n".join(accept_remote._truncate_utf8(line, width) for line in (*named, *other))
+    names = _failure_names(named)
+    methods = list(dict.fromkeys(name.partition(" (")[0] for name in names))
+    for lines in ((*named, *other), (*names, *other), names or other, methods or other):
+        text = "\n".join(lines)
         if len(text.encode("utf-8")) <= max_bytes:
             return text
-    kept = [accept_remote._truncate_utf8(line, 120) for line in (named or other)]
+    kept = list(dict.fromkeys(accept_remote._truncate_utf8(line, 120) for line in (names or other)))
     total = len(kept)
     while kept:
         note = [f"({total - len(kept)} more)"] if len(kept) < total else []
@@ -1660,18 +1677,24 @@ def format_verify_failure_feedback(
             cmd_text = shlex.join(raw_cmd)
     if not cmd_text and isinstance(failed_command, str) and failed_command.strip():
         cmd_text = failed_command.strip()
-    if not cmd_text:
-        cmd_text = f"verify command #{cmd_idx}" if _is_strict_int(cmd_idx) and cmd_idx >= 1 else "(unknown)"
-    cmd_text = accept_remote._truncate_utf8(accept_remote._scrub_verify_failure_line(cmd_text), 512)
-
+    index = f"verify command #{cmd_idx}" if _is_strict_int(cmd_idx) and cmd_idx >= 1 else "(unknown)"
+    cmd_text = accept_remote._scrub_verify_failure_line(cmd_text or index)
     named, other = _failed_test_lines(decision)
     tail = (decision.get("verify_output_tail") or "").strip("\n")
-    text = f"\nLocal accept verification failed (exit code {decision['verify_exit_code']}):\nFailed command: {cmd_text}"
+    text = f"\nLocal accept verification failed (exit code {decision['verify_exit_code']}):\nFailed command: "
     tests_heading, tail_heading = "\nFailed tests:\n", "\nOutput tail:\n"
-    budget = VERIFY_FEEDBACK_MAX_BYTES - len(text.encode("utf-8"))
+    budget = VERIFY_FEEDBACK_MAX_BYTES - len(text) - len(tests_heading) - len(tail_heading)
+    tail_reserve = min(512, len(tail.encode("utf-8")))
+    names_size = len("\n".join(_failure_names(named) or other).encode("utf-8"))
+    command_budget = max(512, budget - tail_reserve - names_size)
+    if len(cmd_text.encode("utf-8")) > command_budget:
+        # Long environment prefixes can be identical for several commands.
+        prefix = f"{index}: " + accept_remote._truncate_utf8(cmd_text, 128) + " ... "
+        cmd_text = prefix + _tail_utf8(cmd_text, command_budget - len(prefix.encode("utf-8")))
+    text += cmd_text
+    budget -= len(cmd_text.encode("utf-8"))
     if named or other:
-        reserved = min(len((tail_heading + tail).encode("utf-8")), budget // 2) if tail else 0
-        text += tests_heading + _fit_failed_tests(named, other, budget - reserved - len(tests_heading))
+        text += tests_heading + _fit_failed_tests(named, other, max(budget // 2, budget - tail_reserve))
     if tail:
         text += tail_heading + _tail_utf8(tail, VERIFY_FEEDBACK_MAX_BYTES - len((text + tail_heading).encode("utf-8")))
     return text, named or other

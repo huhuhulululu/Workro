@@ -257,7 +257,7 @@ def _run_task(a, raw_argv, batch):
     orca_cmd, git_cmd, repo_path, push_url, verify, push_cred, _ = preflight(cfg_dir, a.repo, a.verify, env, retry_failed=bool(a.run_id and a.retry_failed), placement=a.implement_placement, data_level=effective_data_level, risk=a.risk, estimate=a.est_lines, owned_files=a.allowed_file, repo_policy=merged_repo_policy)
     if getattr(a, "checkout", None) is not None and Path(repo_path) != a.checkout:
         fail("preflight: checkout differs from the validated batch checkout")
-    base_sha = (a.base_sha or run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", "HEAD^{commit}"], env, "git rev-parse HEAD", shlex.join([git_cmd, "-C", repo_path, "rev-parse", "HEAD"]))).strip()
+    base_sha = (a.base_sha or (resuming and accept.first_writer_base(sd, impl_id)) or run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", "HEAD^{commit}"], env, "git rev-parse HEAD", shlex.join([git_cmd, "-C", repo_path, "rev-parse", "HEAD"]))).strip()
     resume_cmd = build_resume_cmd(raw_argv, rid, sd)
     if (upstream_tip := getattr(a, "upstream_tip", None)) is not None:
         plan_check.import_dependency_base(git_cmd, repo_path, push_url, push_cred, upstream_tip, fmt_cmd(resume_cmd, cfg_dir), run_ok=run_ok, sh=sh, fail=fail)

@@ -31,6 +31,16 @@ if mode == "signal":
 if mode == "noise":
     print(("y" * 99 + "\\n") * 2700, end="")
     sys.exit(0)
+if mode == "subtests":
+    import unittest
+    class NoteCase(unittest.TestCase):
+        def test_first(self):
+            self.fail()
+        def test_parameters(self):
+            for i in range(18):
+                with self.subTest(value="x" * 80, i=i):
+                    self.fail()
+    unittest.main(argv=sys.argv[:1])
 if mode in ("red-once", "red-if"):
     marker = pathlib.Path(sys.argv[2])
     red = marker.exists() == (mode == "red-if")
@@ -78,6 +88,15 @@ class RedVerifyReworkUnitTests(unittest.TestCase):
         self.assertGreater(len(lines), 0)
         for forbidden in ("Review findings:", "NO-GO", "reviewer"):
             self.assertNotIn(forbidden, feedback)
+
+        prefix = "PYTHONPATH=" + "组件/" * 900 + " "
+        feedback, _ = accept.format_verify_failure_feedback(decision, verify_commands=[prefix + cmd for cmd in verify_cmds])
+        self.assertLessEqual(len(feedback.encode("utf-8")), 4096)
+        self.assertIn("verify command #2", feedback)
+        self.assertIn(verify_cmds[1], feedback)
+        self.assertIn("test_case_01", feedback)
+        self.assertIn("test_case_17", feedback)
+        self.assertTrue(feedback.endswith("final_diagnostic_marker_end"))
 
     def test_feedback_keeps_the_test_name_before_a_long_subtest_parameter(self) -> None:
         name = "FAIL: test_order (tests.Case)"
@@ -199,6 +218,10 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         calls = [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()] if self.gh_log.exists() else []
         return [call for call in calls if call["argv"][:2] == ["pr", "create"]]
 
+    def _advance_checkout(self) -> None:
+        subprocess.run(["git", "-C", str(self.repo_dir), "commit", "--allow-empty", "-qm", "advance checkout"],
+                       env=git_identity_env(self.home_dir), check=True)
+
     def _rework_rows(self) -> list[dict]:
         return [ev for ev in ledger.Ledger(str(self.state_dir)).read_events() if ev.get("reason") == "review_rework"]
 
@@ -247,8 +270,9 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
 
     def test_red_then_green_opens_one_pr_of_second_commit_after_two_reviews(self) -> None:
         tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve", "approve"])
-        verify_cmd = _verify_note_cmd("green-2", "test_note_green", extra_tail="expected_green2_tail")
-        proc = self._run_with_verify("r", tips[1], verify_cmd)
+        prefix = "PYTHONPATH=" + os.pathsep.join(f"components/module_{i:02d}/src" for i in range(21)) + " "
+        verify_cmd = prefix + _verify_note_cmd("green-2", "test_note_green", extra_tail="expected_green2_tail")
+        proc = self._run_with_verify("r", tips[1], [prefix + _verify_note_cmd("-", "test_note_green"), verify_cmd])
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
         calls = self._writer_dispatches()
@@ -258,7 +282,8 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         self.assertIn(f"Base: {tips[1]}", rework_prompt)
         self.assertIn("test_note_green", rework_prompt)
         self.assertIn("expected_green2_tail", rework_prompt)
-        self.assertIn(verify_cmd, rework_prompt)
+        feedback = rework_prompt.split("Local accept verification failed", 1)[1]
+        self.assertIn(verify_cmd, feedback)
         self.assertNotIn("Review findings:", rework_prompt)
         self.assertNotIn("NO-GO", rework_prompt)
 
@@ -322,6 +347,20 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         reworks = [ev for ev in events if ev.get("type") == "reject" and ev.get("reason") == "review_rework"]
         self.assertEqual(len(reworks), 2)
 
+    def test_many_subtests_keep_both_method_names_in_each_round(self) -> None:
+        tips = self._setup_attempts(["red-1\n", "red-2\n", "red-3\n"], ["approve"] * 3)
+        proc = self._run_with_verify("r", tips[1], "python3 -I -B check_note.py subtests")
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        calls = self._writer_dispatches()
+        self.assertEqual(len(calls), 3)
+        for call in calls[1:]:
+            prompt = Path(call[call.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+            tests = prompt.split("Failed tests:\n")[1].split("\nOutput tail:")[0]
+            self.assertIn("test_first", tests)
+            self.assertIn("test_parameters", tests)
+        self.assertIn("test_first", proc.stderr)
+        self.assertIn("test_parameters", proc.stderr)
+
     def test_timeout_non_1_to_125_exit_and_no_rework_end_as_today(self) -> None:
         # 1. Timeout ends immediately without rework.
         tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve", "approve"], run_id="to")
@@ -378,7 +417,8 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
             f"raise SystemExit(subprocess.call([{str(saved_workro)!r}, *args]))\n",
         )
 
-        stopped = self._run_with_verify("r", tips[1], verify_cmd)
+        args = ("--risk", "normal")
+        stopped = self._run_with_verify("r", tips[1], verify_cmd, args)
         self.assertNotEqual(stopped.returncode, 0)
         self.assertTrue(stop_flag.exists())
         self.assertEqual(len(self._writer_dispatches()), 1)
@@ -386,7 +426,8 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         self.assertEqual(sum(ev.get("type") == "reject" and ev.get("reason") == "review_rework" for ev in events_mid), 1)
 
         # Plain resume finishes attempt 2 with the same findings, no second round count, no second writer.
-        resumed = self._run_with_verify("r", tips[1], verify_cmd)
+        self._advance_checkout()
+        resumed = self._run_with_verify("r", tips[1], verify_cmd, args)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         calls = self._writer_dispatches()
         self.assertEqual(len(calls), 2)
@@ -423,7 +464,6 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         self.assertEqual(len(self._pr_creates()), 1)
 
     def test_stop_after_the_launch_record_never_starts_a_second_writer(self) -> None:
-        # The record says that a writer may be running, so a resume must not replace it.
         tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve", "approve"])
         verify_cmd = _verify_note_cmd("green-2", "test_stop_claim")
         flag = self._stop_dispatch_of_attempt_2(
@@ -435,11 +475,35 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         )
         self.assertNotEqual(self._run_with_verify("r", tips[1], verify_cmd).returncode, 0)
         self.assertTrue(flag.exists())
-        resumed = self._run_with_verify("r", tips[1], verify_cmd)
-        self.assertNotEqual(resumed.returncode, 0)
-        self.assertIn("prior_attempt_pending_claim", resumed.stderr)
         self.assertEqual(len(self._writer_dispatches()), 1)
+        resumed = self._run_with_verify("r", tips[1], verify_cmd)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        calls = self._writer_dispatches()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index("--base") + 1], tips[1])
+        self.assertIn("test_stop_claim", Path(calls[1][calls[1].index("--prompt-file") + 1]).read_text())
+        self.assertEqual(len(self._rework_rows()), 1)
+        self.assertEqual(len(self._pr_creates()), 1)
         self.assertEqual(len(list((self.state_dir / "specs").rglob("attempt-2-*.spec.txt"))), 1)
+
+    def test_stop_after_launch_before_submit_recovers_the_same_writer(self) -> None:
+        tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve", "approve"])
+        verify_cmd = _verify_note_cmd("green-2", "test_stop_submit")
+        flag = self._stop_dispatch_of_attempt_2(
+            "append = ledger.Ledger.append\n"
+            "def record(self, event):\n"
+            "    if event.get('type') == 'submit': stop()\n"
+            "    append(self, event)\n"
+            "ledger.Ledger.append = record"
+        )
+        self.assertNotEqual(self._run_with_verify("r", tips[1], verify_cmd).returncode, 0)
+        self.assertTrue(flag.exists())
+        self.assertEqual(len(self._writer_dispatches()), 2)
+        resumed = self._run_with_verify("r", tips[1], verify_cmd)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(self._writer_dispatches()), 2)
+        self.assertEqual(len(self._rework_rows()), 1)
+        self.assertEqual(len(self._pr_creates()), 1)
 
     def test_red_commit_delivered_again_is_never_opened_even_when_the_check_turns_green(self) -> None:
         tips = self._setup_attempts(["red-1\n"], ["approve", "approve"])
@@ -504,6 +568,7 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
 
         # 2. Restore the matching decision file: plain resume continues into attempt 2 and opens 1 PR.
         guard_path.write_bytes(saved_guard)
+        self._advance_checkout()
         resumed = self._run_with_verify("r", tips[1], verify_cmd)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         calls = self._writer_dispatches()
