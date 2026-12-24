@@ -99,7 +99,7 @@ def _check_state(hosted, head, node_id, red, missing, proven):
             if not pending:
                 workflow = _workflow_name(check)
                 if check["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-                    if workflow is not None:
+                    if check["conclusion"] == "SUCCESS" and workflow is not None:
                         green.add((check["name"], workflow))
                 elif check["conclusion"] == "CANCELLED" and _no_machine(hosted, head, check, proven):
                     cancelled.append((check["name"], workflow))

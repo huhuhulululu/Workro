@@ -568,6 +568,16 @@ class BotRepoTests(unittest.TestCase):
         self.resume("ship", "done", "prs_open")
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_skipped_or_neutral_does_not_replace_no_machine_check(self):
+        self.begin()
+        cancelled = check("macos-build", "CANCELLED", database_id=1, workflow="ci")
+        self.jobs[1] = job_answer(self.pulls[7]["head"]["sha"])
+        for conclusion in ("SKIPPED", "NEUTRAL"):
+            with self.subTest(conclusion=conclusion):
+                self.checks[7] = [cancelled, check("macos-build", conclusion, database_id=2, workflow="ci")]
+                self.resume("ship", "waiting", "checks_no_machine:macos-build")
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_cancelled_with_machine_or_bad_job_answer_refuses(self):
         self.begin()
         head = self.pulls[7]["head"]["sha"]
