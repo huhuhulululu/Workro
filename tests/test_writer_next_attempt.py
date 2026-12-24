@@ -619,6 +619,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             "ambiguous branch": cloud("claude_cloud_ambiguous_branch", state="writer_unconfirmed", released=False),
             "question": cloud("needs_human", state="writer_unconfirmed", status="needs_human", released=False, exit_code=20),
             "session still open": cloud("claude_cloud_collect_timeout", state="retryable_failed", status="backpressure", released=False, exit_code=124),
+            "cursor status never finished": cloud("cursor_cloud_collect_timeout", placement="cursor_cloud", state="retryable_failed", status="backpressure", released=False, exit_code=124),
             "no release rows": cloud(released=False),
             "refused goal": dict(placement="claude_cloud", refused="claude_cloud_goal_refused"),
             "secret": dict(placement="claude_cloud", refused="remote_dispatch_secret_shape"),

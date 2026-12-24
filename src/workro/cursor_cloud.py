@@ -1148,6 +1148,7 @@ def _poll_cursor_branch(
     prev_sha: Optional[str] = None
     stale_set = set(stale_shas)
     pending_shas: Dict[str, Optional[str]] = {}
+    completed_shas = set()
     def read_head(until: float) -> Tuple[Optional[str], Optional[str]]:
         return remote_dispatch.read_past_missing(
             lambda: _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, until - mono())), repo_roots, push_credential=push_credential),
@@ -1166,7 +1167,7 @@ def _poll_cursor_branch(
             # Publishing the base can be the first step of a new dispatch.
             if sha in stale_set and sha != base_sha:
                 return "failed", sha, "cursor_stale_head"
-            if sha not in pending_shas:
+            if sha not in pending_shas and sha not in completed_shas:
                 verdict, fail_reason, trailing_marker = _inspect_cursor_branch(
                     git_cmd, url, br, sha, base_sha, expected_task, owned_files,
                     state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
@@ -1177,21 +1178,29 @@ def _poll_cursor_branch(
                     sha = None
                 elif verdict == "pending":
                     pending_shas[sha] = trailing_marker
+                elif verdict == "pushed" and status_fn is not None and require_changes:
+                    completed_shas.add(sha)
                 else:
                     if sha in stale_set and verdict != "refused":
                         return "failed", sha, "cursor_stale_head"
                     return verdict, sha, fail_reason
-            if sha is not None and sha in pending_shas and status_fn is not None:
-                trailing_marker = pending_shas[sha]
-                if finished_deadline is None or trailing_marker is not None:
-                    agent_status = status_fn()
+            if sha is not None and (sha in pending_shas or sha in completed_shas) and status_fn is not None:
+                trailing_marker = pending_shas.get(sha)
+                if finished_deadline is None or trailing_marker is not None or sha in completed_shas:
+                    try:
+                        agent_status = status_fn()
+                    except Exception:
+                        agent_status = "error"
                     if agent_status == "FINISHED":
-                        if trailing_marker is not None:
-                            fresh_sha, fresh_err = read_head(cur_deadline)
-                            if fresh_err == remote_dispatch.COLLECT_READ_EXPIRED: return timed_out()
-                            if fresh_err:
-                                return "refused", None, fresh_err
-                            if fresh_sha == sha:
+                        fresh_sha, fresh_err = read_head(cur_deadline)
+                        if fresh_err == remote_dispatch.COLLECT_READ_EXPIRED: return timed_out()
+                        if fresh_err:
+                            return "refused", None, fresh_err
+                        head_matches = fresh_sha == sha
+                        if head_matches:
+                            if sha in completed_shas:
+                                return "pushed", sha, None
+                            if trailing_marker is not None:
                                 verdict, fail_reason, _ = _inspect_cursor_branch(
                                     git_cmd, url, br, sha, base_sha, expected_task, owned_files,
                                     state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
@@ -1204,10 +1213,12 @@ def _poll_cursor_branch(
                                     if sha in stale_set and verdict != "refused":
                                         return "failed", sha, "cursor_stale_head"
                                     return verdict, sha, fail_reason
-                            else:
-                                # Head moved after FINISHED: discard this answer and keep polling.
-                                sha = fresh_sha
-                        elif finished_deadline is None:
+                        else:
+                            # The writer may have amended or replaced the candidate before stopping.
+                            completed_shas.discard(sha)
+                            pending_shas.pop(sha, None)
+                            sha = fresh_sha
+                        if trailing_marker is None and head_matches and finished_deadline is None:
                             finished_deadline = mono() + _CURSOR_FINISHED_GRACE_S
         cur_deadline = finished_deadline if finished_deadline is not None else orig_deadline
         if (rem := cur_deadline - mono()) <= 0:
@@ -1975,21 +1986,22 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     )
     if (execution.node_type == "implement" and eff_pl == PLACEMENT and verdict in ("failed", "refused", "timeout")
             and status_fn is not None):
-        if last_agent_status:
+        if fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
+            try:
+                terminal_status = status_fn()
+            except Exception:
+                terminal_status = "error"
+        elif last_agent_status:
             terminal_status = last_agent_status[-1]
         else:
             try:
                 terminal_status = status_fn()
             except Exception:
                 terminal_status = "error"
-        if terminal_status == "FINISHED" and fail_reason != _CURSOR_FINISHED_WITHOUT_MARKER_REASON:
-            terminal = fail_reason or "cursor_cloud_collect_timeout"
-            settled = True
-            if terminal in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
-                head, head_err = _poll_ls_remote(lcfg.git_cmd, url, br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots, strict=True, push_credential=lcfg.push_credential)
-                settled = not head_err and head == commit_sha
-            if settled:
-                verdict, fail_reason = "failed", terminal
+        if terminal_status == "FINISHED" and fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
+            head, head_err = _poll_ls_remote(lcfg.git_cmd, url, br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots, strict=True, push_credential=lcfg.push_credential)
+            if not head_err and head == commit_sha:
+                terminal = fail_reason
                 rec_ts = ts if now is not None else time.time()
                 ev_kw = dict(state="failed", status="failed", reason=terminal, exit_code=1)
                 if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=terminal)):
