@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -130,6 +131,8 @@ class SweepKillTests(go.GoEndToEndTests):
             self.addCleanup(cleanup, child)
             return child
 
+        os.environ['ORCA_AGENT_SESSION_ID'] = 'sweeper-2'
+        os.environ['ORCA_AGENT_SESSION_SPAWN_TOKEN'] = 'tok-sweep'
         with mock.patch.object(subprocess, 'Popen', capture):
             rc, doc, _, err = self._go('--sweep', '--repo', REPO)
         self.assertEqual((rc, doc), (0, {directory.name: 'resume'}), err)
@@ -182,7 +185,9 @@ class SweepTests(unittest.TestCase):
         self.save()
         self.patch(mock.patch.dict(os.environ, self.env, clear=True))
         host_reservations.register_state_dir(self.engine)
-        self.send = self.patch(mock.patch.object(notify, '_send_cli', return_value='sent'))
+        self.send = mock.Mock(return_value=subprocess.CompletedProcess([], 0, b'{"ok":true}'))
+        orca = SimpleNamespace(run=self.send, TimeoutExpired=subprocess.TimeoutExpired)
+        self.patch(mock.patch.object(notify, 'subprocess', orca))
         self.popen = subprocess.Popen
         self.launch = self.patch(mock.patch.object(subprocess, 'Popen'))
         self.patch(mock.patch.object(cli._GoDeps, 'landing', return_value=None))
@@ -227,9 +232,9 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(self.record.exists())
         self.save(phase='ship')
         self.assertEqual(self.resume()[0], 0)
-        argv, _, env = self.send.call_args.args
+        argv, = self.send.call_args.args
         self.assertIn('orca_session_id:starter', argv)
-        self.assertTrue(set(cli.ORCA_SESSION_ENV).isdisjoint(env))
+        self.assertEqual(self.send.call_args.kwargs['env'], kw['env'])
 
     def start_with_sweep(self):
         run = subprocess.run
@@ -251,6 +256,18 @@ class SweepTests(unittest.TestCase):
         self.assertIn('example head_moved', self.start_with_sweep())
         self.assertTrue((self.directory / 'sweep-notified').exists())
 
+    def test_same_session_sweep_prints_report_on_stderr(self):
+        self.save(reason='head_moved', status='refused', origin='caller')
+        rc, results, err = self.command('go', '--sweep', '--repo', REPO)
+        self.assertEqual(rc, 0)
+        self.assertEqual(results.get(self.directory.name), 'head_moved')
+        self.send.assert_not_called()
+        report = (self.directory / 'report.md').read_text(encoding='utf-8')
+        self.assertTrue(err.startswith(report), err)
+        self.assertIn('workro go: example head_moved', err)
+        record = json.loads((self.directory / 'notify.json').read_text(encoding='utf-8'))
+        self.assertEqual(record['outcome'], 'same_session')
+
     def test_same_session_and_wait_once(self):
         with mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
             for reason in ('awaiting_files', 'awaiting_signature'):
@@ -260,8 +277,10 @@ class SweepTests(unittest.TestCase):
                         self.assertEqual(self.resume()[0], 20)
                         self.assertIn(reason, (self.directory / 'report.md').read_text())
                         clock.return_value += 60
-        self.assertEqual(self.send.call_count, 2)
-        self.assertIn('orca_session_id:caller', self.send.call_args.args[0])
+        self.assertEqual(self.send.call_count, 0)
+        record = json.loads((self.directory / 'notify.json').read_text())
+        self.assertEqual(record['outcome'], 'failed')
+        self.assertIn('origin_is_caller', record['error'])
         self.assertEqual(json.loads(self.record.read_text())['count'], 0)
 
     def test_signature_poll_reports_wait_before_timeout(self):

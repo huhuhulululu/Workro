@@ -59,7 +59,10 @@ class TellsOriginTests(unittest.TestCase):
             announce_state_dir=lambda deps, path: None, peer_state_dirs=lambda deps: [],
             clock=lambda deps: self.now, sleep=self.sleep)
         orca = SimpleNamespace(run=self.orca, TimeoutExpired=subprocess.TimeoutExpired)
+        self.bot_list = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"result":{"bots":[]}}'))
+        lookup = SimpleNamespace(run=self.bot_list, TimeoutExpired=subprocess.TimeoutExpired)
         for patch in (mock.patch.multiple(cli._GoDeps, **stubs), mock.patch.object(notify, "subprocess", orca),
+                      mock.patch.object(cli, "subprocess", lookup),
                       mock.patch.object(cli.ship, "Hosted", return_value=mock.Mock(host="example.invalid")),
                       mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.root / "cfg"), "ORCA_CLI_COMMAND": "orca",
                                                    "WORKRO_STATE_DIR": str(self.root / "state")})):
@@ -101,7 +104,7 @@ class TellsOriginTests(unittest.TestCase):
         self.sent.append(dict(fields, to=value("--to"), type=value("--type"), report=body))
         if self.send == "timeout":
             raise subprocess.TimeoutExpired(argv, 30)
-        return SimpleNamespace(returncode=int(self.send == "failed"), stdout=b'{"ok": true}')
+        return SimpleNamespace(returncode=int(self.send == "failed"), stdout=b'{"ok": true}', stderr=b"")
 
     def go(self, *argv, caller):
         out = io.StringIO()
@@ -226,6 +229,7 @@ class TellsOriginTests(unittest.TestCase):
         self.assertEqual((expected[:4], len(self.sent)), ((0, "ship", "done", "ok"), 1))
         record = json.loads((self.run_dir / "notify.json").read_text(encoding="utf-8"))
         self.assertEqual(record["outcome"], "failed")
+        self.assertIn("error", record)
         first_message = self.sent[0]
         self.send = "ok"
         self.assertEqual(self.resume(caller="worker-2")[:4], expected[:4])
@@ -320,6 +324,17 @@ class TellsOriginTests(unittest.TestCase):
         self.assert_told("ship", "succeeded", "ok", "")
         self.assertEqual(self.resume()[:4], expected[:4])
         self.assertEqual(len(self.sent), 1)
+
+    def test_unavailable_bot_list_does_not_interrupt_start(self):
+        for reply in (b'{"result":[{}]}', b'{"result":{"bots":[]}}', b'\xff',
+                      b'{"result":{"bots":[{"self":false,"id":"other"}]}}',
+                      subprocess.TimeoutExpired("orca", 5), OSError()):
+            with self.subTest(reply=reply):
+                self.bot_list.side_effect = [SimpleNamespace(returncode=0, stdout=reply) if isinstance(reply, bytes) else reply]
+                self.begin()
+                self.assertFalse((self.run_dir / notify.SESSION_BOT_FILENAME).exists())
+                self.assertEqual(self.resume()[:4], (0, "ship", "done", "ok"))
+                self.assert_told("ship", "succeeded", "ok", "")
 
     def test_resume_with_another_result_tells_again(self):
         self.begin()

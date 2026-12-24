@@ -1,12 +1,17 @@
 """Retry incomplete sweep warnings and deliver each report once."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import subprocess
 from unittest import mock
 import unittest
 
 from tests import test_entry_sweep as sweep
 from workro import entry, entry_sweep, host_reservations, notify
+
+FAILED = subprocess.CompletedProcess([], 1, b"", b"connection refused")
+SENT = subprocess.CompletedProcess([], 0, b'{"ok":true}')
 
 
 class SweepNoticeTests(unittest.TestCase):
@@ -22,10 +27,14 @@ class SweepNoticeTests(unittest.TestCase):
         self.send = self.case.send
 
     def test_failed_then_sent_one_message_and_marker(self):
-        self.send.side_effect = ["failed", "sent"]
+        self.send.side_effect = [FAILED, SENT]
         self.assertEqual(self.sweep(), "head_moved")
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.kwargs["env"], self.case.env)
+        self.assertEqual(self.send.call_args.kwargs["timeout"], 1)
+        record = json.loads((self.case.directory / "notify.json").read_text())
+        self.assertEqual(record["error"], "connection refused")
         self.assertEqual(self.sweep(), "head_moved")
         self.assertTrue(self.marker.exists())
         self.assertEqual(self.send.call_count, 2)
@@ -47,10 +56,10 @@ class SweepNoticeTests(unittest.TestCase):
     def test_overlapping_sweeps_send_once(self):
         during_send = []
 
-        def overlap(*args):
+        def overlap(*args, **kwargs):
             self.send.side_effect = None
             during_send.append((self.sweep(), self.marker.exists()))
-            return "sent"
+            return SENT
 
         self.send.side_effect = overlap
         self.assertEqual(self.sweep(), "head_moved")
@@ -59,7 +68,7 @@ class SweepNoticeTests(unittest.TestCase):
         self.assertTrue(self.marker.exists())
 
     def test_unknown_writes_marker_no_second_try(self):
-        self.send.return_value = "unknown"
+        self.send.return_value = subprocess.CompletedProcess([], 0, b"invalid")
         self.assertEqual(self.sweep(), "head_moved")
         self.assertTrue(self.marker.exists())
         self.send.assert_called_once()
@@ -104,7 +113,7 @@ class SweepNoticeTests(unittest.TestCase):
         journal = other / "journal.json"
         entry._write_json(journal, dict(self.case.doc, run="other", state_dir=str(engine)))
         sweep.age(journal)
-        self.send.side_effect = ["failed", "sent"]
+        self.send.side_effect = [FAILED, SENT]
         results_rc, results, _ = self.case.command("go", "--sweep", "--repo", sweep.REPO)
         self.assertEqual(results_rc, 0)
         self.assertEqual((results.get(self.case.directory.name), results.get("other")), ("head_moved", "head_moved"))
@@ -113,7 +122,7 @@ class SweepNoticeTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.send.reset_mock()
         self.send.side_effect = None
-        self.send.return_value = "sent"
+        self.send.return_value = SENT
         self.sweep()
         self.send.assert_called_once()
         self.assertTrue(self.marker.exists())
