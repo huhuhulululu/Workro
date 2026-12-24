@@ -22,8 +22,6 @@ _SIGNATURE_PENDING = _READ_FAILED | {"awaiting_signature", "statuses_unverified"
 SHIP_BUSY = "workro-ship: ship_busy"
 _MAIN_MOVED = "workro-ship: main_moved"
 _SHIP_TAG = "workro-ship: "
-# The last lines of ship for a pull request that is merged, closed or moved.
-_PR_CHANGED = tuple([_SHIP_TAG + reason] for reason in ("pr_not_open", "pr_head_mismatch", "merge_unverified"))
 # Ship is called again only for what these tables name. Everything else ends the run.
 # Reasons that ship prints with the kind of a failed read. The detail of any other reason is free text.
 _KIND_REASONS = frozenset({
@@ -346,7 +344,7 @@ def run(
             # Refreshing the wave and its evidence can exhaust the remaining wait.
             if waited and now() >= deadline:
                 return finish_wait()
-            busy = False
+            waited_for_lock = False
             while True:
                 rc, output = deps.ship(argv)
                 lines = output.rstrip().splitlines()
@@ -355,15 +353,13 @@ def run(
                 if not rc or last_refusal != [SHIP_BUSY]:
                     break
                 # Another run holds the lock. Ask ship again without a read: it checks everything under the lock.
-                busy = True
+                waited_for_lock = True
                 wait_status, wait_reason = "refused", f"ship_refused: {SHIP_BUSY}"
                 if deadline is None:
                     deadline = started + max(0.0, float(limit))
                 if not wait():
                     return finish("refused", wait_reason)
             mode = _repeat_mode(output) if rc else None
-            # The pull request can change during the wait for the lock. Then the read below gives the outcome.
-            changed = busy and bool(rc) and last_refusal in _PR_CHANGED
             try:
                 info = read_after_ship(child, not rc)
             except entry.PhaseRefused as exc:
@@ -374,9 +370,10 @@ def run(
                 if lines[-1] == _SHIP_TAG + "merge_failed" and not _ship_record_exists(repo, child):
                     return finish("refused", exc.reason, exc.next_command)
                 info = None  # The next try reads the pull request again.
+            # After a lock wait, ship can fail reading main before it sees that the PR changed.
             outcome = _pr_outcome(info, head) if info is not None else None
             if outcome != "merged":
-                if outcome and (mode or changed):
+                if outcome and rc and (mode or waited_for_lock):
                     return finish("refused", outcome)
                 if mode:
                     wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
@@ -388,8 +385,8 @@ def run(
                 if rc:
                     return finish("refused", f"ship_refused: {lines[-1]}" if lines else "ship_refused")
                 return finish("refused", "missing_merge")
-            # Without a record ship did not merge it, so there is no merge of ship to confirm.
-            unconfirmed = bool(rc) and (not changed or _ship_record_exists(repo, child))
+            # Ship records its intent before merging. A merge seen after a lock wait without a record was external.
+            unconfirmed = bool(rc) and (not waited_for_lock or _ship_record_exists(repo, child))
         commit = _normalize_git_sha(info.get("merge_commit_sha"))
         if not commit:
             return finish("refused", "missing_merge")

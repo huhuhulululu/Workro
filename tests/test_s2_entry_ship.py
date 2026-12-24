@@ -595,6 +595,23 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual((result["updates"]["merges"], w.shipped, w.merged), ({}, [7, 7, 7], []))
         self.deps.deploy.assert_not_called()
 
+    def test_pr_changes_during_lock_wait_when_ship_cannot_read_main(self):
+        self.review()
+        self.deps.deploy.return_value = "stops_at_merge"
+        for changed, failure, status, reason in (
+                (pull(MERGE), "api_failed server_error", "waiting", "deploy_by_hand"),
+                (pull(closed=True), "invalid_main", "refused", "pr_not_open"),
+                (pull(head=LAST), "invalid_main", "refused", "head_moved")):
+            with self.subTest(reason=reason):
+                self.deps.reset_mock()
+                w = self.world(on_pause=lambda w: w.prs.update({7: changed}))
+                self.deps.ship.side_effect = [(1, BUSY), (1, f"workro-ship: {failure}\n")]
+                result = self.phase(status, reason, **w.clock)
+                self.assertEqual((w.pauses, self.deps.ship.call_count, self.deps.pull.call_count), ([10.0], 2, 2))
+                self.assertEqual(result["updates"]["merges"], {"7": MERGE} if changed["merged"] else {})
+                self.assertEqual([args[:2] for args, _ in self.deps.deploy.call_args_list],
+                                 [(REPO, MERGE)] if changed["merged"] else [])
+
     def test_unreadable_pull_request_after_busy_is_read_again(self):
         self.review()
         # After a busy answer the first read follows the merge, so its failure adds a pause.
