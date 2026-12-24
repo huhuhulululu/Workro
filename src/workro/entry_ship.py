@@ -20,6 +20,7 @@ _READ_FAILED = {"changed_files_incomplete", "api_failed", "signature_request_unv
 _SIGNATURE_PENDING = _READ_FAILED | {"awaiting_signature", "statuses_unverified", "comments_unverified",
                                      "pr_unverified", "merger_missing", "statuses_snapshot_unstable"}
 SHIP_BUSY = "workro-ship: ship_busy"
+_WAIT_FOR_SHIP = (SHIP_BUSY, "workro-ship: merge_unknown")
 _MAIN_MOVED = "workro-ship: main_moved"
 _SHIP_TAG = "workro-ship: "
 # Ship is called again only for what these tables name. Everything else ends the run.
@@ -49,7 +50,8 @@ class _WaitExpired(Exception):
 def _repeat_mode(output):
     """Name how a refusal of ship is repeated: "wait", "quota" (read the quota first), "limited" or None."""
     raw = output.splitlines()[-1:]
-    if output.rstrip().splitlines()[-1:] == [SHIP_BUSY] or raw == [_MAIN_MOVED]:
+    lines = output.rstrip().splitlines()
+    if (lines and lines[-1] in _WAIT_FOR_SHIP) or raw == [_MAIN_MOVED]:
         return "wait"
     if not raw or not raw[0].startswith(_SHIP_TAG):
         return None
@@ -278,7 +280,7 @@ def run(
                 return None
             lines = output.rstrip().splitlines()
             reason = f"ship_refused: {lines[-1]}" if lines else "ship_refused"
-            if not lines or lines[-1] != SHIP_BUSY:
+            if not lines or lines[-1] not in _WAIT_FOR_SHIP:
                 return reason
             if deadline is None:
                 deadline = started + max(0.0, float(limit))
@@ -350,11 +352,11 @@ def run(
                 lines = output.rstrip().splitlines()
                 calls = calls + 1 if lines[-1:] == last_refusal else 1
                 last_refusal = lines[-1:]
-                if not rc or last_refusal != [SHIP_BUSY]:
+                if not rc or not lines or lines[-1] not in _WAIT_FOR_SHIP:
                     break
-                # Another run holds the lock. Ask ship again without a read: it checks everything under the lock.
+                # Ship resolves pending merges and checks everything under the lock on retry.
                 waited_for_lock = True
-                wait_status, wait_reason = "refused", f"ship_refused: {SHIP_BUSY}"
+                wait_status, wait_reason = "refused", f"ship_refused: {lines[-1]}"
                 if deadline is None:
                     deadline = started + max(0.0, float(limit))
                 if not wait():
