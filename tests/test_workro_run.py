@@ -2523,7 +2523,9 @@ class _WorkroRunRealEndToEndBase:
             cap_script=self.cap_script, cap_body=cap_body,
         )
 
-    def _setup_real_stack(self, *, branch: str, dispatch_script: Path = FAKE_AGY_DISPATCH, wait_timeout_s: float = 5400) -> tuple[str, str]:
+    def _setup_real_stack(self, *, branch: str, dispatch_script: Path = FAKE_AGY_DISPATCH, wait_timeout_s: float = 5400,
+                          rework_peer: bool | None = None) -> tuple[str, str]:
+        """A run with its own dispatch script serves later attempts too, so it gets a second writer family by default."""
         tip_sha, diff_sha, bare = self._init_remote_commit(branch)
         routing = {
             "ratings": [
@@ -2547,6 +2549,8 @@ class _WorkroRunRealEndToEndBase:
                 "poll_dir": str(self.poll_dir), "verdict": "approve",
             },
         )
+        if rework_peer if rework_peer is not None else dispatch_script != FAKE_AGY_DISPATCH:
+            self._enable_rework_peer_writers()
         return tip_sha, diff_sha
 
     def _e2e_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -2696,7 +2700,7 @@ class _WorkroRunRealEndToEndBase:
         return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
 
     def _enable_rework_peer_writers(self, first_writer="openai") -> None:
-        """Add a google writer beside codex, so a refused round has another legal family to go to."""
+        """Add a google writer, ranked last unless it writes first, so a refused round has another legal family to go to."""
         routing_path = self.cfg_dir / "routing.json"
         lanes_path = self.cfg_dir / "lanes.json"
         routing = json.loads(routing_path.read_text())
@@ -2705,13 +2709,13 @@ class _WorkroRunRealEndToEndBase:
         cloud_lane = lanes["lanes"][0]
         routing["ratings"].append(dict(
             impl, id="impl-agy", agent="agy", family="google", group="Gemini Models", model="gemini-4-neon",
-            source="catalog/model-info.json#gemini-4-neon/high", effort="high", priority=1,
+            source="catalog/model-info.json#gemini-4-neon/high", effort="high", priority=3,
         ))
         if first_writer == "google":
-            impl["priority"] = 2
+            impl["priority"] = 4
         routing["groups"]["Gemini Models"] = ["google"]
         routing["group_members"]["Gemini Models"] = ["acct-g1"]
-        lanes["lanes"].append(dict(cloud_lane, id="agy-rework-google", agent="agy", orca_agent="antigravity", account_lane="agy", priority=1))
+        lanes["lanes"].append(dict(cloud_lane, id="agy-rework-google", agent="agy", orca_agent="antigravity", account_lane="agy", priority=3))
         routing_path.write_text(json.dumps(routing))
         lanes_path.write_text(json.dumps(lanes))
         with self.cap_script.open("a") as capacity:
@@ -2722,7 +2726,7 @@ class _WorkroRunRealEndToEndBase:
     def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None, first_writer="openai"):
         # Each script invocation reports the tip for its own attempt-numbered branch (real pushed commits).
         wrapper = self.tmp / "dispatch.sh"
-        tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
+        tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper, rework_peer=False)
         self._enable_rework_peer_writers(first_writer)
         self.attempt_tips = {2: self._push_child(tip, "workro/r-impl-attempt-2")}
         self.attempt_tips[3] = self._push_child(self.attempt_tips[2], "workro/r-impl-attempt-3")
@@ -2744,7 +2748,8 @@ class _WorkroRunRealEndToEndBase:
         return proc
 
     def _setup_high_risk_stack(self, branch, dispatch_script=FAKE_AGY_DISPATCH, *, third_reviewer=True):
-        tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script)
+        # The google family holds a review seat here, so it does not write as well.
+        tip, _ = self._setup_real_stack(branch=branch, dispatch_script=dispatch_script, rework_peer=False)
         routing_path = self.cfg_dir / "routing.json"
         routing = json.loads(routing_path.read_text())
         review = routing["ratings"][1]
