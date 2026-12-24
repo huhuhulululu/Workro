@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -341,6 +342,27 @@ def _send(deps, run_dir, fields, origin, message_type="handoff"):
         pass
 
 
+def _emit_run_id(run_id, deps):
+    try:
+        stream = getattr(deps, "run_id_stream", sys.stderr)
+        print(f"workro go: run {run_id}", file=stream, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _pending_started_at(journal):
+    if "started_at" in journal:
+        return False
+    return journal.get("phase") in ("handoff", "split") and journal.get("status") != "refused"
+
+
+def _publish_started_at(run_dir, journal, deps):
+    def publish():
+        journal["started_at"] = getattr(deps, "clock", time.time)()
+        _write_json(run_dir / "journal.json", journal)
+    return publish
+
+
 def _tell(run_dir, journal, result, deps):
     # After a handoff the run goes on in another session, so that is not an end.
     if (result["phase"], result["status"]) != ("handoff", "waiting"):
@@ -377,6 +399,9 @@ def _run(run_dir, journal, deps, publish_start=None):
             try:
                 if name == "drive":
                     _check_drive_policy(journal, deps)
+                checkpoint = getattr(deps, "checkpoint", None)
+                if checkpoint and publish_start is not None:
+                    checkpoint("before_announce", phase=name, journal=dict(journal))
                 result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
             finally:
                 if publish_start is not None:
@@ -476,12 +501,14 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
                        state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
                        deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
                        split_via="")
-        def publish_start():
-            # Assign the order after the engine is discoverable. Peers that see
-            # the directory before this write wait for the journal to appear.
-            journal["started_at"] = getattr(deps, "clock", time.time)()
+        try:
             _write_json(run_dir / "journal.json", journal)
-
+        except OSError:
+            return dict(_refused("handoff", "entry_state_unavailable"), next_command="")
+        if checkpoint := getattr(deps, "checkpoint", None):
+            checkpoint("initial_journal", phase=journal["phase"], journal=dict(journal))
+        _emit_run_id(run, deps)
+        publish_start = _publish_started_at(run_dir, journal, deps)
         return _run(run_dir, journal, deps, publish_start)
 
 
@@ -499,4 +526,6 @@ def resume(run, *, state_root, deps) -> dict:
         _, refusal = entry_bot_repo.decide(journal["repo"])
         if refusal:
             return dict(_refused(journal["phase"], refusal), next_command=deps.manual_command("resume", journal))
-        return _run(run_dir, journal, deps)
+        _emit_run_id(journal["run"], deps)
+        publish_start = _publish_started_at(run_dir, journal, deps) if _pending_started_at(journal) else None
+        return _run(run_dir, journal, deps, publish_start)
