@@ -614,14 +614,30 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
         text = workro_bin.read_text(encoding="utf-8")
         needle = 'runpy.run_module("workro", run_name="__main__", alter_sys=True)'
         self.assertIn(needle, text)
-        # Import subprocess and threading first so they bind the real monotonic clock for child waits.
+        # Keep real sleep and monotonic time for child waits before virtualizing Workro's clock.
         patch_code = (
-            "import subprocess, threading, time as _t; _v = [0.0]; _t.monotonic = lambda: _v[0]; "
+            "import subprocess, threading, time as _t, types; "
+            "subprocess.time = types.SimpleNamespace(sleep=_t.sleep, monotonic=_t.monotonic); "
+            "_v = [0.0]; _t.monotonic = lambda: _v[0]; "
             "_t.sleep = lambda dt: _v.__setitem__(0, _v[0] + max(0.0, float(dt))); "
         )
         workro_bin.write_text(text.replace(needle, patch_code + needle, 1), encoding="utf-8")
 
     def test_d_driver_recovers_from_400_refused_rework_on_other_lane_and_opens_pr(self) -> None:
+        self._assert_driver_recovers_from_refused_rework()
+
+    def test_d_driver_recovers_with_lingering_ls_remote(self) -> None:
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        _write_exec(
+            self.stub_bin / "git",
+            f'#!/bin/sh\n{shlex.quote(real_git)} "$@"\nstatus=$?\n'
+            'for arg do\n  if [ "$arg" = ls-remote ]; then exec 1>&- 2>&-; sleep 0.3; break; fi\ndone\n'
+            'exit "$status"\n',
+        )
+        self._assert_driver_recovers_from_refused_rework()
+
+    def _assert_driver_recovers_from_refused_rework(self) -> None:
         wrapper = self.tmp / "agy-standin.sh"
         # Seed main + attempt 1 commit on workro/r-impl with Cursor-Task done marker.
         self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
