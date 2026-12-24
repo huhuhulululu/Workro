@@ -2090,6 +2090,14 @@ def _with_env(updates, *, remove=()):
             else: os.environ[k] = prev
 
 
+_GO_BASE_FETCH_TRIES = 3
+_GO_BASE_FETCH_PAUSES_S = (2.0, 5.0)
+
+
+class _GoBaseShaTryFailed(Exception):
+    """One attempt to read remote main for go base_sha failed; the outer loop may retry."""
+
+
 class _GoDeps:
     wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
     sweeping = False
@@ -2289,11 +2297,36 @@ class _GoDeps:
     def go_command(self, repo, risk): return shlex.join([*self._prefix(), "go", "<requirement>", "--repo", repo, "--risk", risk])
     def manual_command(self, phase, journal): return self.go_command(journal["repo"], journal["risk"]) if phase == "go" else self.resume_command(journal)
 
+    def _base_sha_try(self, cfg, repo_path, remote, push_url, resume):
+        git, local_env = [cfg.git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"], delivery.accept._clean_git_env()
+        run_g = lambda args, *, cwd=None, env=local_env, t=60: subprocess.run([*git, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=t)
+        with tempfile.TemporaryDirectory(prefix="workro-go-base-") as tmp:
+            scratch = os.path.realpath(tmp)
+            cred_args, fetch_env, cred_err = workro_plan_check.git_remote_opts(push_url, cfg.push_credential, {}, scratch, (repo_path, scratch)) if push_url else ([], local_env, None)
+            if cred_err:
+                raise entry.PhaseRefused("base_sha_unavailable", resume)
+            r = run_g(["init", "-q", "--bare"], cwd=scratch, t=15)
+            if r.returncode != 0:
+                raise _GoBaseShaTryFailed()
+            r = run_g([*cred_args, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--", remote, "+refs/heads/main:refs/heads/main"], cwd=scratch, env=fetch_env)
+            if r.returncode != 0:
+                raise _GoBaseShaTryFailed()
+            r = run_g(["-C", scratch, "rev-parse", "--verify", "refs/heads/main^{commit}"], t=15)
+            sha = r.stdout.strip().lower() if r.returncode == 0 else ""
+            if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+                raise _GoBaseShaTryFailed()
+            imp = run_g(["-C", repo_path, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--", scratch, "refs/heads/main"])
+            if imp.returncode != 0 or run_g(["-C", repo_path, "cat-file", "-e", f"{sha}^{{commit}}"], t=15).returncode != 0:
+                raise _GoBaseShaTryFailed()
+        return sha
+
     def base_sha(self, repo):
+        resume = self.resume_command()
         try:
             cfg = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir())
             repo_path = self._checkout or cfg.repos.get(repo)
-            if not repo_path or not os.path.isdir(repo_path): raise entry.PhaseRefused("missing_repo_checkout", self.resume_command())
+            if not repo_path or not os.path.isdir(repo_path):
+                raise entry.PhaseRefused("missing_repo_checkout", resume)
             git, local_env = [cfg.git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"], delivery.accept._clean_git_env()
             run_g = lambda args, *, cwd=None, env=local_env, t=60: subprocess.run([*git, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=t)
             push_url = cfg.repo_push_urls.get(repo)
@@ -2301,22 +2334,30 @@ class _GoDeps:
             if not remote:
                 got = run_g(["-C", repo_path, "remote", "get-url", "origin"], t=15)
                 remote = got.stdout.strip() if got.returncode == 0 else ""
-                if remote and not os.path.isabs(remote) and os.path.exists(os.path.join(repo_path, remote)): remote = os.path.realpath(os.path.join(repo_path, remote))
-            if not remote: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command())
-            with tempfile.TemporaryDirectory(prefix="workro-go-base-") as tmp:
-                scratch = os.path.realpath(tmp)
-                cred_args, fetch_env, cred_err = workro_plan_check.git_remote_opts(push_url, cfg.push_credential, {}, scratch, (repo_path, scratch)) if push_url else ([], local_env, None)
-                if cred_err: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command())
-                r = run_g(["init", "-q", "--bare"], cwd=scratch, t=15)
-                if r.returncode == 0: r = run_g([*cred_args, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--", remote, "+refs/heads/main:refs/heads/main"], cwd=scratch, env=fetch_env)
-                if r.returncode == 0: r = run_g(["-C", scratch, "rev-parse", "--verify", "refs/heads/main^{commit}"], t=15)
-                sha = r.stdout.strip().lower() if r.returncode == 0 else ""
-                if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha): raise entry.PhaseRefused("base_sha_unavailable", self.resume_command())
-                imp = run_g(["-C", repo_path, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--", scratch, "refs/heads/main"])
-                if imp.returncode != 0 or run_g(["-C", repo_path, "cat-file", "-e", f"{sha}^{{commit}}"], t=15).returncode != 0: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command())
-        except workro_dispatch.exec_local.ExecLocalError as exc: raise entry.PhaseRefused(exc.code, self.resume_command()) from exc
-        except (OSError, subprocess.TimeoutExpired) as exc: raise entry.PhaseRefused("base_sha_unavailable", self.resume_command()) from exc
-        return sha
+                if remote and not os.path.isabs(remote) and os.path.exists(os.path.join(repo_path, remote)):
+                    remote = os.path.realpath(os.path.join(repo_path, remote))
+            if not remote:
+                raise entry.PhaseRefused("base_sha_unavailable", resume)
+            if push_url:
+                with tempfile.TemporaryDirectory(prefix="workro-go-base-cred-") as cred_tmp:
+                    cred_scratch = os.path.realpath(cred_tmp)
+                    _, _, cred_err = workro_plan_check.git_remote_opts(push_url, cfg.push_credential, {}, cred_scratch, (repo_path, cred_scratch))
+                    if cred_err:
+                        raise entry.PhaseRefused("base_sha_unavailable", resume)
+            last_exc = None
+            for attempt in range(1, _GO_BASE_FETCH_TRIES + 1):
+                try:
+                    return self._base_sha_try(cfg, repo_path, remote, push_url, resume)
+                except entry.PhaseRefused:
+                    raise
+                except (_GoBaseShaTryFailed, subprocess.TimeoutExpired, OSError) as exc:
+                    last_exc = exc
+                if attempt < _GO_BASE_FETCH_TRIES:
+                    print(f"workro go: base_sha fetch try {attempt} failed", file=sys.stderr)
+                    self.sleep(_GO_BASE_FETCH_PAUSES_S[attempt - 1])
+            raise entry.PhaseRefused("base_sha_unavailable", resume) from last_exc
+        except workro_dispatch.exec_local.ExecLocalError as exc:
+            raise entry.PhaseRefused(exc.code, resume) from exc
 
     def base_contains(self, repo, base_sha, commits):
         valid = lambda sha: isinstance(sha, str) and len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
