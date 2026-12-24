@@ -1,7 +1,9 @@
 """Ship reviewed child PRs in journal order, then deploy the last merge."""
 
+import contextlib
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -16,19 +18,22 @@ SIGNATURE_WAIT_SECONDS = 12 * 60 * 60
 SIGNATURE_POLL_SECONDS = 60.0
 MERGED_READ_FAILURES = 5  # Failed reads in a row after ship has confirmed the merge.
 # A failed read is a missing observation. The wait reports it when the limit is reached.
-_READ_FAILED = {"changed_files_incomplete", "api_failed", "signature_request_unverified"}
+_READ_FAILED = {"changed_files_incomplete", "api_failed", "signature_request_unverified", ship.LANDING_UNVERIFIED}
 _SIGNATURE_PENDING = _READ_FAILED | {"awaiting_signature", "statuses_unverified", "comments_unverified",
                                      "pr_unverified", "merger_missing", "statuses_snapshot_unstable"}
 SHIP_BUSY = "workro-ship: ship_busy"
 _WAIT_FOR_SHIP = (SHIP_BUSY, "workro-ship: merge_unknown")
 _MAIN_MOVED = "workro-ship: main_moved"
+# Without a proof of the landing here, another look at it can still find one.
+_HEAD_LANDED = f"workro-ship: {ship.HEAD_LANDED}"
+_LANDING_MISMATCH = f"workro-ship: {ship.LANDING_UNVERIFIED} {ship.SQUASH_UNPROVEN}"
 _SHIP_TAG = "workro-ship: "
 # Ship is called again only for what these tables name. Everything else ends the run.
 # Reasons that ship prints with the kind of a failed read. The detail of any other reason is free text.
 _KIND_REASONS = frozenset({
     "api_failed", "pr_unverified", "queued_head_not_open", "merger_missing", "statuses_unverified",
     "changed_files_incomplete", "git_fetch_failed", "run_binding_mismatch", "checks_unverified",
-    "comment_unconfirmed", "merge_failed",
+    "comment_unconfirmed", "merge_failed", ship.LANDING_UNVERIFIED,
 })
 # Kinds that another read can change, so not those of ship.FINAL_KINDS.
 _RETRY_KINDS = frozenset({"rate_limit", "server_error", "timeout", "network", "no_answer", "unreadable"})
@@ -41,6 +46,7 @@ _LIMITED_REPEATS = 3
 _QUOTA_MARGIN_SECONDS = 5
 _monotonic = time.monotonic
 _sleep = time.sleep
+_UNREAD = object()  # The landing of a head whose lookup has failed.
 
 
 class _WaitExpired(Exception):
@@ -51,7 +57,7 @@ def _repeat_mode(output):
     """Name how a refusal of ship is repeated: "wait", "quota" (read the quota first), "limited" or None."""
     raw = output.splitlines()[-1:]
     lines = output.rstrip().splitlines()
-    if (lines and lines[-1] in _WAIT_FOR_SHIP) or raw == [_MAIN_MOVED]:
+    if (lines and lines[-1] in _WAIT_FOR_SHIP) or raw in ([_MAIN_MOVED], [_HEAD_LANDED], [_LANDING_MISMATCH]):
         return "wait"
     if not raw or not raw[0].startswith(_SHIP_TAG):
         return None
@@ -107,6 +113,23 @@ def _signature_check(deps, repo, child, check_deadline):
     check_deadline()
     response = deps.request_signature(repo, pr, head, child["risk"])
     return info, (response.get("state") if isinstance(response, dict) else None) or "signature_request_unverified"
+
+
+def close_landed(hosted, pr, head, batch):
+    """Link the batch in the pull request of a landed head and close it. Raise ship.Refused if a step is unclear."""
+    if hosted.pull_info(pr)["state"] != "open":
+        return
+    marker, endpoint = f"<!-- workro-landed {head} -->", f"issues/{pr}/comments"
+    if not any(str(row.get("body")).startswith(marker) for row in hosted.pages(endpoint, "comments_unverified")):
+        body = f"{marker}\nHead {head} landed on main with #{batch}."
+        answer = hosted.api(endpoint, {"body": body}, reason="comment_unconfirmed")
+        ship.require(isinstance(answer, dict) and answer.get("body") == body, "comment_unconfirmed")
+    # The head can have moved since the first read, and closing would then hide work that has not landed.
+    info = hosted.pull_info(pr)
+    ship.require(info["head"]["sha"] == head, "head_moved")
+    if info["state"] == "open":
+        answer = hosted.api(f"pulls/{pr}", {"state": "closed"}, reason="close_unconfirmed", method="PATCH")
+        ship.require(isinstance(answer, dict) and answer.get("state") == "closed", "close_unconfirmed")
 
 
 def _verdicts(state_dir, repo, child):
@@ -215,8 +238,8 @@ def run(
 
     def check_later(children):
         for child in children:
-            _, state = _signature_check(deps, repo, child, check_deadline)
-            if state not in _SIGNATURE_PENDING and state not in ("signed", "merged"):
+            _, state = inspect(child)
+            if state not in _SIGNATURE_PENDING and state not in ("signed", "merged", "landed"):
                 fields.update(pr=child["pr"], head=child["head"])
                 return state
         return None
@@ -226,9 +249,32 @@ def run(
         if waited and now() >= deadline:
             raise _WaitExpired
 
+    def look(child, *, again=False):
+        """Return the landing of a head, None or _UNREAD. Between two looks the phase has waited or called ship."""
+        seen, landing = landings.get(child["pr"], (None, _UNREAD))
+        if seen != turn and (again or landing is _UNREAD):
+            try:
+                landing = deps.landing(repo, child["head"])
+            except entry.PhaseRefused:
+                landing = _UNREAD
+            landings[child["pr"]] = turn, landing
+        return landing
+
+    def inspect(child):
+        """Read the pull request and the signature of a head that has not landed."""
+        check_deadline()
+        info, state, landing = None, None, look(child)
+        if landing is None:
+            info, state = _signature_check(deps, repo, child, check_deadline)
+            if state not in _SIGNATURE_PENDING and state not in ("signed", "merged"):
+                landing = look(child, again=True)  # The head may have landed during a wait. Then this is no refusal.
+        if landing is _UNREAD:
+            return None, ship.LANDING_UNVERIFIED
+        return (info, state) if landing is None else (None, "landed")
+
     def read_current(child):
         nonlocal wait_status, wait_reason
-        info, state = _signature_check(deps, repo, child, check_deadline)
+        info, state = inspect(child)
         if state in _SIGNATURE_PENDING:
             wait_status = "waiting"
             wait_reason = state if state in _READ_FAILED else "awaiting_signature"
@@ -239,8 +285,8 @@ def run(
 
     def wait(seconds=None):
         """Pause once. Return False when the limit shared by all waits of this phase is reached."""
-        nonlocal waited
-        waited = True
+        nonlocal waited, turn
+        waited, turn = True, turn + 1
         remaining = deadline - now()
         if remaining <= 0:
             return False
@@ -271,21 +317,38 @@ def run(
             argv.extend(["--verdict", path])
         return argv, None
 
-    def confirm(argv):
-        """Let ship check parent and tree of a merge that was read. Return the reason if it does not confirm."""
-        nonlocal deadline
-        while True:
-            rc, output = deps.ship(argv)
+    def call_ship(child, argv):
+        """Call ship once and, unless the lock was taken, look for a landing. A failed look repeats here."""
+        nonlocal turn, deadline, wait_status, wait_reason
+        rc, output = deps.ship(argv)
+        turn += 1
+        if output.rstrip().splitlines()[-1:] == [SHIP_BUSY]:
+            return rc, output, None
+        while (landing := look(child, again=True)) is _UNREAD:
             if not rc:
-                return None
-            lines = output.rstrip().splitlines()
-            reason = f"ship_refused: {lines[-1]}" if lines else "ship_refused"
-            if not lines or lines[-1] not in _WAIT_FOR_SHIP:
-                return reason
+                return rc, output, None  # Ship looked under the lock and then confirmed a merge of its own.
+            wait_status, wait_reason = "waiting", ship.LANDING_UNVERIFIED
             if deadline is None:
                 deadline = started + max(0.0, float(limit))
             if not wait():
-                return reason
+                raise _WaitExpired
+        return rc, output, landing
+
+    def confirm(child, argv):
+        """Let ship check parent and tree of a merge that was read. Return the reason of a refusal and a landing."""
+        nonlocal deadline
+        while True:
+            rc, output, landing = call_ship(child, argv)
+            if not rc or landing:
+                return None, landing
+            lines = output.rstrip().splitlines()
+            reason = f"ship_refused: {lines[-1]}" if lines else "ship_refused"
+            if not lines or lines[-1] not in _WAIT_FOR_SHIP:
+                return reason, None
+            if deadline is None:
+                deadline = started + max(0.0, float(limit))
+            if not wait():
+                return reason, None
 
     def read_after_ship(child, shipped):
         failures = 0
@@ -298,6 +361,38 @@ def run(
                     raise
             pause(max(0.0, float(interval)))  # The count bounds this, not the deadline: the merge is done.
 
+    def advance(child, merged):
+        nonlocal commit, index, last_refusal, calls, waited, wait_status, wait_reason
+        merges[str(child["pr"])] = fields["merge_commit"] = commit = merged
+        index += 1
+        last_refusal, calls = None, 0
+        waited = False
+        wait_status, wait_reason = "waiting", "awaiting_signature"
+
+    def land(child, landing):
+        """Record the merge of the batch, then close the pull request of the run as far as that works."""
+        nonlocal batched
+        batched = True
+        advance(child, landing.commit)
+        try:
+            deps.close_landed(repo, child["pr"], child["head"], landing.batch)
+        except Exception as exc:  # The head is on main. What stays open is a matter for a person.
+            problem = str(exc) if isinstance(exc, ship.Refused) else type(exc).__name__
+            with contextlib.suppress(OSError, ValueError):
+                print(f"workro go: pull request #{child['pr']} landed with #{landing.batch}, but its comment "
+                      f"or its closing is not confirmed: {problem}", file=sys.stderr)
+
+    def newest(commit):
+        """A batch can land before the merge of an earlier child. The deployment needs the last merge."""
+        deps.base_sha(repo)  # This brings main into the checkout.
+        for child in children:
+            other = merges[str(child["pr"])]
+            if other != commit and deps.base_contains(repo, other, [commit]):
+                commit = other
+        return commit
+
+    landings, turn = {}, 0  # The last look at each pull request, and the number of waits and calls of ship so far.
+    batched = False
     commit = None
     deadline = None
     waited = False  # Whether the current pull request has waited in this phase.
@@ -307,6 +402,8 @@ def run(
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
     interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
     index = 0
+    for child in children:
+        look(child)
     last_refusal, calls = None, 0  # The last line of ship and how many calls in a row ended with it.
     while index < len(children):  # A passing fault of ship repeats the same child from here.
         child = children[index]
@@ -336,9 +433,12 @@ def run(
             return finish_wait()
         except entry.PhaseRefused as exc:
             return finish("refused", exc.reason, exc.next_command)
-        if signature not in ("signed", "merged"):
+        if signature not in ("signed", "merged", "landed"):
             return finish("refused", signature)
         unconfirmed = False
+        if signature == "landed":
+            land(child, look(child))
+            continue
         if signature == "signed":
             argv, refusal = ship_args(child)
             if refusal:
@@ -348,11 +448,14 @@ def run(
                 return finish_wait()
             waited_for_lock = False
             while True:
-                rc, output = deps.ship(argv)
+                try:
+                    rc, output, landing = call_ship(child, argv)
+                except _WaitExpired:
+                    return finish_wait()
                 lines = output.rstrip().splitlines()
                 calls = calls + 1 if lines[-1:] == last_refusal else 1
                 last_refusal = lines[-1:]
-                if not rc or not lines or lines[-1] not in _WAIT_FOR_SHIP:
+                if not rc or landing or not lines or lines[-1] not in _WAIT_FOR_SHIP:
                     break
                 # Ship resolves pending merges and checks everything under the lock on retry.
                 waited_for_lock = True
@@ -361,6 +464,9 @@ def run(
                     deadline = started + max(0.0, float(limit))
                 if not wait():
                     return finish("refused", wait_reason)
+            if landing:
+                land(child, landing)
+                continue
             mode = _repeat_mode(output) if rc else None
             try:
                 info = read_after_ship(child, not rc)
@@ -389,11 +495,11 @@ def run(
                 return finish("refused", "missing_merge")
             # Ship records its intent before merging. A merge seen after a lock wait without a record was external.
             unconfirmed = bool(rc) and (not waited_for_lock or _ship_record_exists(repo, child))
-        commit = _normalize_git_sha(info.get("merge_commit_sha"))
-        if not commit:
+        merged = _normalize_git_sha(info.get("merge_commit_sha"))
+        if not merged:
             return finish("refused", "missing_merge")
-        fields["merge_commit"] = commit
-        if signature == "merged" and merges.get(str(pr)) != commit and _ship_record_exists(repo, child):
+        fields["merge_commit"] = merged
+        if signature == "merged" and merges.get(str(pr)) != merged and _ship_record_exists(repo, child):
             argv, refusal = ship_args(child)
             if refusal:
                 return finish("refused", refusal)
@@ -401,18 +507,27 @@ def run(
         # A busy retry shares the phase deadline with any PR and evidence reads.
         if unconfirmed and waited and now() >= deadline:
             return finish_wait()
-        if unconfirmed and (refusal := confirm(argv)):
-            return finish("refused", refusal)
-        merges[str(pr)] = commit
-        index += 1
-        last_refusal, calls = None, 0
-        waited = False
-        wait_status, wait_reason = "waiting", "awaiting_signature"
+        if unconfirmed:
+            try:
+                refusal, landing = confirm(child, argv)
+            except _WaitExpired:
+                return finish_wait()
+            if refusal:
+                return finish("refused", refusal)
+            if landing:
+                land(child, landing)
+                continue
+        advance(child, merged)
 
     if journal.get("deferred"):
         return finish("done", "wave_merged")
     if commit is None:
         return finish("done", "ok")
+    if batched and len(children) > 1:
+        try:
+            commit = newest(commit)
+        except entry.PhaseRefused as exc:
+            return finish("refused", exc.reason, exc.next_command)
     reason = _deploy(run_dir, repo, commit, deps, hosts)
     if reason == "stops_at_merge":
         return finish("waiting", "deploy_by_hand", deps.deploy_command(commit))

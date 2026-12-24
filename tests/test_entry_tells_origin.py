@@ -52,6 +52,7 @@ class TellsOriginTests(unittest.TestCase):
             prepare_engine=lambda deps, *a, **kw: ("", False), engine_commit=lambda deps, journal: "",
             base_sha=lambda deps, repo: "1" * 40, base_contains=lambda deps, *a: self.contains,
             split=self.split, drive=self.drive, pull=lambda deps, repo, pr: dict(self.pull),
+            landing=lambda deps, repo, head: None,
             deploy=self.deploy, deploy_command=lambda deps, commit: "deploy by hand",
             request_signature=mock.Mock(side_effect=AssertionError("signature")),
             ship=mock.Mock(side_effect=AssertionError("ship")),

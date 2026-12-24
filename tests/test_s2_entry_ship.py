@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -8,7 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from workro import entry, entry_ship, notify, ship
+from tests.test_batch_proof import BATCH, BatchWorld
+from workro import cli, entry, entry_ship, entry_wait, notify, ship
 from workro.accept_policy import HIGH_RISK_REVIEW_ROLES
 from workro.deploy_hosts import checked_answer
 from workro.ledger import Ledger
@@ -43,6 +46,7 @@ class EntryShipTests(unittest.TestCase):
                             merges={}, hosts=[], origin=None)
         self.deps = Mock()
         self.deps.pull.return_value = pull()
+        self.deps.landing.return_value = None
         self.deps.request_signature.return_value = {"state": "signed"}
         self.deps.ship.return_value = (0, "")
         self.deps.deploy.return_value = "ok"
@@ -953,3 +957,247 @@ class EntryShipTests(unittest.TestCase):
         self.assertEqual(result["updates"]["merges"], {})
         self.assertEqual([args[1] for args, _ in self.deps.request_signature.call_args_list], [7, 8, 8])
         self.deps.ship.assert_not_called()
+
+    def test_waits_do_not_repeat_the_look_for_a_landing(self):
+        self.wave()
+        w = self.world(busy=1, on_pause=lambda w: len(w.pauses) == 2 and w.signed.update({7: "signed"}))
+        w.signed[7] = "awaiting_signature"
+        looks = []
+        self.deps.landing.side_effect = lambda repo, head: looks.append(list(w.shipped))
+        self.phase("done", "ok", **dict(w.clock, wait_seconds=60))
+        self.assertEqual((w.pauses, w.shipped), ([10.0] * 3, [7, 7, 8]))
+        # Both heads at the start, and then one look after each answer other than ship_busy.
+        self.assertEqual(looks, [[], [], [7, 7], [7, 7, 8]])
+
+
+class LandingTests(unittest.TestCase):
+    """The real adapter of go and the real ship against a real chain. Signature and deployment are stubs."""
+
+    def setUp(self):
+        EntryShipTests.setUp(self)
+        self.hub = BatchWorld(self)
+        self.head = self.hub.member("a")
+        self.hub.pull(7, self.head)
+        self.child.update(head=self.head, base_sha=self.hub.start)
+        self.deps = cli._GoDeps(SimpleNamespace(resume=None, repo=REPO), self.run_dir, None, None, None, None)
+        self.deps._checkout, self.deps._run = str(self.hub.engine), "r1"
+        self.deps.request_signature = Mock(return_value={"state": "signed"})
+        self.deps.deploy = Mock(return_value="ok")
+        self.deps.notify = Mock()
+        self.deps.base_sha = Mock()
+        self.deps.base_contains = lambda repo, base, commits: commits[0] in self.hub.git("rev-list", base).split()
+        self.real_ship, self.deps.ship = self.deps.ship, Mock(side_effect=AssertionError("ship"))
+        self.now, self.pauses, self.on_pause = 0.0, [], lambda: None
+
+    def review(self, head, node="c1-rev"):
+        EntryShipTests.review(self, node, head=head)
+        self.ledger.append(dict(self.ledger.read_events()[-1], commit=self.hub.start))
+
+    def land(self, **options):
+        self.merge = self.hub.land(self.hub.chain(self.head), **options)
+
+    def pause(self, seconds):
+        self.pauses.append(seconds)
+        self.now += seconds
+        self.on_pause()
+
+    def run_phase(self):
+        self.err = io.StringIO()
+        with contextlib.redirect_stderr(self.err):
+            return entry_ship.run(self.run_dir, self.journal, deps=self.deps, wait_seconds=25, poll_seconds=10,
+                                  monotonic=lambda: self.now, sleep=self.pause)
+
+    def finish(self, *, state="closed", comments=1):
+        """The run ends as after a merge of its own, whatever became of its pull request."""
+        result = self.run_phase()
+        self.assertEqual((result["status"], result["reason"], result["updates"]["merges"]),
+                         ("done", "ok", {"7": self.merge}))
+        self.assertEqual(self.deps.deploy.call_args.args[:2], (REPO, self.merge))
+        self.assertEqual(self.deps.notify.call_args.args[1]["merge_commit"], self.merge)
+        self.assertEqual((self.hub.prs[7]["state"], len(self.hub.comments.get(7, []))), (state, comments))
+        self.assertFalse(self.hub.prs[7]["merged"])
+
+    def refused(self, reason, status="refused"):
+        result = self.run_phase()
+        self.assertEqual((result["status"], result["reason"], result["updates"]["merges"]), (status, reason, {}))
+        self.deps.deploy.assert_not_called()
+        self.assertEqual(self.hub.writes, [])
+
+    def test_from_head_landed_to_the_deployment(self):
+        self.review(self.head)
+        answers = []
+
+        def ship_after_the_batch(argv):
+            self.land()
+            answers.append(self.real_ship(argv))
+            return answers[-1]
+
+        self.deps.ship = ship_after_the_batch
+        self.finish()
+        self.assertEqual(answers, [(1, "workro-ship: head_landed\n")])
+        self.assertEqual(self.hub.writes, [("POST", "issues/7/comments"), ("PATCH", "pulls/7")])
+        self.assertRegex(self.hub.comments[7][0]["body"], rf"^<!-- workro-landed {self.head} -->\n.*#{BATCH}\.$")
+        self.assertEqual((self.err.getvalue(), self.pauses), ("", []))
+
+    def test_kill_after_the_merge_of_the_batch(self):
+        self.review(self.head)
+
+        def killed(argv):
+            self.land()
+            raise KeyboardInterrupt
+
+        self.deps.ship = killed
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_phase()
+        self.assertEqual(self.hub.writes, [])
+        # Then a kill between the comment and the closing, and one during the deployment.
+        api = ship.Hosted.api
+
+        def killed_at_the_close(*args, **options):
+            if options.get("method") == "PATCH":
+                raise KeyboardInterrupt
+            return api(*args, **options)
+
+        with patch.object(ship.Hosted, "api", killed_at_the_close), self.assertRaises(KeyboardInterrupt):
+            self.run_phase()
+        self.assertEqual((self.hub.prs[7]["state"], len(self.hub.comments[7])), ("open", 1))
+        self.deps.deploy.side_effect = [KeyboardInterrupt, "ok"]
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_phase()
+        self.finish()
+
+    def test_failed_or_unclear_comment_and_close(self):
+        self.land()
+        for pattern, output, problem, comments in (
+                ("POST issues/7", None, "comment_unconfirmed", 0), ("POST issues/7", b"{}", "comment_unconfirmed", 0),
+                ("GET issues/7", None, "comments_unverified", 0), ("GET pulls/7", b"[]", "TypeError", 0),
+                ("PATCH pulls/7", None, "close_unconfirmed", 1), ("PATCH pulls/7", b"{}", "close_unconfirmed", 1)):
+            with self.subTest(pattern=pattern, output=output):
+                (self.run_dir / f"deploy-{self.merge}.json").unlink(missing_ok=True)
+                self.hub.faults = [(pattern, output)]
+                self.finish(state="open", comments=comments)
+                self.assertRegex(self.err.getvalue(), rf"^workro go: pull request #7 .*#{BATCH}.*: {problem}\n$")
+        self.finish()
+
+    def test_head_moves_between_the_landing_and_the_close(self):
+        self.land()
+        self.hub.pull(7, self.hub.member("more", self.head))
+        self.finish(state="open")
+        self.assertIn("head_moved", self.err.getvalue())
+
+    def test_pull_request_closed_by_a_person_or_moved(self):
+        self.hub.pull(7, self.head, state="closed")
+        self.refused("pr_not_open")
+        self.hub.pull(7, self.hub.member("more", self.head))
+        self.refused("head_moved")
+        self.hub.pull(7, self.head, state="closed")
+        self.land()
+        self.finish(comments=0)
+
+    def test_landing_found_before_a_refusal_after_a_wait(self):
+        self.deps.request_signature.return_value = {"state": "awaiting_signature"}
+
+        def land():
+            self.land()
+            self.hub.pull(7, self.head, state="closed")
+
+        self.on_pause = land
+        self.finish(comments=0)
+        self.assertEqual(self.pauses, [10.0])
+
+    def test_withdrawn_signature_and_unreadable_evidence(self):
+        self.deps.request_signature.return_value = {"state": "rejected"}
+        self.refused("rejected")
+        self.deps.request_signature.return_value = {"state": "signed"}
+        Path(self.child["spec"]).unlink()
+        self.refused("invalid_spec")
+        self.deps.request_signature.reset_mock()
+        self.land()
+        self.finish()
+        self.deps.request_signature.assert_not_called()
+
+    def test_failed_lookup_is_never_an_answer(self):
+        self.land()
+        lookup = "GET commits/"
+        for output in (None, b"{}", b"<html>", b'[{"number": 90}]'):
+            with self.subTest(output=output):
+                self.pauses.clear()
+                self.now = 0.0
+                (self.run_dir / f"deploy-{self.merge}.json").unlink(missing_ok=True)
+                self.hub.faults = [(lookup, output)] * 2
+                self.finish()
+                self.assertEqual(self.pauses, [10.0, 10.0])
+        self.deps.request_signature.assert_not_called()
+
+    def test_failed_lookup_until_the_limit(self):
+        self.hub.faults = [("GET commits/", None)] * 9
+        self.refused("landing_unverified", status="waiting")
+        self.assertEqual((self.pauses, len(self.hub.faults)), ([10.0, 10.0, 5.0], 6))
+        self.deps.request_signature.assert_not_called()
+
+    def test_failed_lookup_after_ship_is_repeated_without_another_call(self):
+        self.review(self.head)
+
+        def ship_once(argv):
+            self.hub.faults = [("GET commits/", None)] * 2
+            return 1, "workro-ship: gate_failed\n"
+
+        self.deps.ship = Mock(side_effect=ship_once)
+        self.refused("ship_refused: workro-ship: gate_failed")
+        self.assertEqual((self.pauses, self.deps.ship.call_count), ([10.0, 10.0], 1))
+
+    def test_squash_that_does_not_match_is_waited_for(self):
+        self.land(tree=f"{self.hub.start}^{{tree}}")
+        self.refused("landing_unverified", status="waiting")
+        for line in ("head_landed", "landing_unverified squash_mismatch", "landing_unverified server_error"):
+            self.assertEqual(entry_ship._repeat_mode(f"workro-ship: {line}\n"), "wait")
+
+    def test_lookup_over_two_pages(self):
+        self.land()
+        self.hub.filler = 100
+        self.hub.faults = [("GET commits/.*&page=2", None)]
+        self.finish()
+        self.assertEqual(self.pauses, [10.0])
+        self.assertEqual([path[-7:] for path in self.hub.reads if path.startswith("commits/")], ["&page=1", "&page=2"] * 2)
+
+    def test_two_children(self):
+        other = self.hub.member("b")
+        self.hub.pull(8, other)
+        self.journal["children"].append(dict(self.child, child_run="c2", pr=8, head=other))
+        self.review(other, "c2-rev")
+        self.land()
+
+        def merge_second(argv):
+            self.assertEqual(argv[3], "8")
+            self.second = self.hub.join(self.hub.git("merge-tree", "--write-tree", "main", other), "main")
+            self.hub.main(self.second)
+            self.hub.pull(8, other, merge=self.second)
+            return 0, ""
+
+        self.deps.ship = Mock(side_effect=merge_second)
+        result = self.run_phase()
+        self.assertEqual((result["status"], result["updates"]["merges"]), ("done", {"7": self.merge, "8": self.second}))
+        self.assertEqual(self.deps.deploy.call_args.args[:2], (REPO, self.second))
+        self.deps.ship.assert_called_once()
+        # In the other order the last child landed first. The deployment still gets the last merge.
+        self.journal["children"].reverse()
+        self.assertEqual(self.run_phase()["updates"]["merges"], {"7": self.merge, "8": self.second})
+        self.assertEqual(self.deps.deploy.call_args.args[:2], (REPO, self.second))
+
+    def test_open_pull_request_after_a_landing_holds_no_files(self):
+        self.land()
+        self.hub.faults = [("PATCH pulls/7", None)]
+        merges = self.run_phase()["updates"]["merges"]
+        self.assertEqual(self.hub.prs[7]["state"], "open")
+        peer = self.run_dir / "entry" / "r0"
+        (peer / "engine").mkdir(parents=True)
+        (peer / "engine" / "ledger.jsonl").touch()
+        doc = dict(run="r0", repo=REPO, started_at=1, phase="ship", status="done", reason="ok", specs=[], wave_specs=[],
+                   children=self.journal["children"], deferred=[], state_dir=str(peer / "engine"), wave=1)
+        deps = SimpleNamespace(peer_state_dirs=lambda: [str(peer / "engine")], pull=self.deps.pull,
+                               manual_command=lambda *_: "resume")
+        for recorded, blocked in (({}, ["r0"]), (merges, [])):
+            (peer / "journal.json").write_text(json.dumps(dict(doc, merges=recorded)), encoding="utf-8")
+            blockers = entry_wait._find_blockers(peer.parent / "r1", dict(run="r1", repo=REPO), (2, "r1"), None, deps,
+                                                 {}, lambda: 0.0)
+            self.assertEqual(list(blockers), blocked)
