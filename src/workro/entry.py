@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import secrets
-import sys
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -342,25 +341,11 @@ def _send(deps, run_dir, fields, origin, message_type="handoff"):
         pass
 
 
-def _emit_run_id(run_id, deps):
-    try:
-        stream = getattr(deps, "run_id_stream", sys.stderr)
-        print(f"workro go: run {run_id}", file=stream, flush=True)
-    except (OSError, ValueError):
-        pass
-
-
-def _pending_started_at(journal):
-    if "started_at" in journal:
-        return False
-    return journal.get("phase") in ("handoff", "split") and journal.get("status") != "refused"
-
-
-def _publish_started_at(run_dir, journal, deps):
-    def publish():
-        journal["started_at"] = getattr(deps, "clock", time.time)()
-        _write_json(run_dir / "journal.json", journal)
-    return publish
+def _announce_run(deps, run):
+    """Tell the caller the run id as soon as the run can be resumed."""
+    announce = getattr(deps, "announce_run", None)
+    if callable(announce):
+        announce(run)
 
 
 def _tell(run_dir, journal, result, deps):
@@ -372,7 +357,7 @@ def _tell(run_dir, journal, result, deps):
     return result
 
 
-def _run(run_dir, journal, deps, publish_start=None):
+def _run(run_dir, journal, deps):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
     if journal["phase"] == "ship" and journal["status"] == "done":
@@ -396,17 +381,15 @@ def _run(run_dir, journal, deps, publish_start=None):
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
         phase_deps = _HeldNotify(deps) if name == "ship" else deps
         try:
-            try:
-                if name == "drive":
-                    _check_drive_policy(journal, deps)
-                checkpoint = getattr(deps, "checkpoint", None)
-                if checkpoint and publish_start is not None:
-                    checkpoint("before_announce", phase=name, journal=dict(journal))
-                result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
-            finally:
-                if publish_start is not None:
-                    publish_start()
-                    publish_start = None
+            if name == "drive":
+                _check_drive_policy(journal, deps)
+            result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
+            if name == "handoff" and "started_at" not in journal:
+                # Assign the order only once peers can find the engine. A run that
+                # died earlier gets a new time here on resume. A later phase without
+                # the key is an old journal and keeps the time of its goal file.
+                journal["started_at"] = getattr(deps, "clock", time.time)()
+                _write_json(path, journal)
             work_journal = deepcopy(journal)
             if result is None:
                 if name == "drive":
@@ -502,14 +485,12 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
                        deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
                        split_via="")
         try:
+            # No started_at yet: _run sets it after the state directory is announced.
             _write_json(run_dir / "journal.json", journal)
         except OSError:
-            return dict(_refused("handoff", "entry_state_unavailable"), next_command="")
-        if checkpoint := getattr(deps, "checkpoint", None):
-            checkpoint("initial_journal", phase=journal["phase"], journal=dict(journal))
-        _emit_run_id(run, deps)
-        publish_start = _publish_started_at(run_dir, journal, deps)
-        return _run(run_dir, journal, deps, publish_start)
+            return _tell(run_dir, journal, _refused("handoff", "entry_state_unavailable"), deps)
+        _announce_run(deps, run)
+        return _run(run_dir, journal, deps)
 
 
 def resume(run, *, state_root, deps) -> dict:
@@ -521,11 +502,10 @@ def resume(run, *, state_root, deps) -> dict:
         return lock.refusal
     with lock:
         journal = json.loads((run_dir / "journal.json").read_text())
+        _announce_run(deps, run)
         if hasattr(deps, "_bind"):
             deps._bind(journal)
         _, refusal = entry_bot_repo.decide(journal["repo"])
         if refusal:
             return dict(_refused(journal["phase"], refusal), next_command=deps.manual_command("resume", journal))
-        _emit_run_id(journal["run"], deps)
-        publish_start = _publish_started_at(run_dir, journal, deps) if _pending_started_at(journal) else None
-        return _run(run_dir, journal, deps, publish_start)
+        return _run(run_dir, journal, deps)
