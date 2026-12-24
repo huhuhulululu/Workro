@@ -678,7 +678,221 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 )
                 cres_g, _, _ = self._collect(ledger_g, ex_g, g_git)
                 self.assertEqual((cres_g.outcome, cres_g.reason, cres_g.commit), ("failed", exp_reason, None))
-                self.assertEqual(len(reqs), 1)
+                self.assertEqual(len(reqs), 2 if exp_reason in ("cursor_head_not_descendant", "cursor_out_of_scope") else 1)
+                rows = [ev for ev in ledger_g.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+                if exp_reason in ("cursor_head_not_descendant", "cursor_out_of_scope"):
+                    self.assertEqual([ev["type"] for ev in rows], ["receipt", "worker_release", "release"])
+                    self.assertEqual(rows[0]["state"], "failed")
+                    self.assertTrue(all(ev["reason"] == exp_reason for ev in rows))
+                else:
+                    self.assertEqual([ev["type"] for ev in rows], ["receipt"])
+
+    def test_cursor_finished_refusal_releases_and_other_states_hold(self) -> None:
+        agent_id = "ag_refused_state"
+        for label, status, reason, rows, descends, heads in (
+            ("off_base", "FINISHED", "cursor_head_not_descendant", (_SRC_MOD,), False, (_SHA_A,)),
+            ("empty", "FINISHED", "cursor_empty_change", (), True, (_SHA_A,)),
+            ("out_of_scope", "FINISHED", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
+            ("running", "RUNNING", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
+            ("error", "error", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
+        ):
+            with self.subTest(case=label):
+                port, requests = self._start_status_standin(
+                    lambda path, auth, idx, state=status: (200, {"Content-Type": "application/json"},
+                                                           json.dumps({"id": agent_id, "status": state}).encode())
+                )
+                ledger, ex, _ = self._configure_status_dispatch(
+                    f"refused-{label}", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=1.0, poll_s=0.1,
+                )
+                heads_left = list(heads)
+                def ls_remote(*args, **kwargs):
+                    head = heads_left.pop(0) if heads_left else heads[-1]
+                    return exec_local.CommandResult(0, f"{head}\trefs/heads/{ex.branch}\n", "")
+                fake_git = self._make_fake_git(
+                    ls_remote,
+                    commits={_SHA_A: (f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", rows, descends)},
+                )
+                cres, _, _ = self._collect(ledger, ex, fake_git)
+                events = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+                self.assertEqual(cres.reason, reason)
+                expected = ["receipt"] if status != "FINISHED" or label == "moved" else ["receipt", "worker_release", "release"]
+                self.assertEqual([ev["type"] for ev in events], expected)
+                self.assertEqual(events[0]["state"], "failed" if len(expected) == 3 else "writer_unconfirmed")
+                self.assertEqual(len(requests), 1)
+
+    def test_cursor_refusal_without_status_function_stays_unconfirmed(self) -> None:
+        ledger, ex = self._dispatch_cursor("refused-no-status")
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: (f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", (_SRC_MOD,), False)},
+        )
+        cres, _, _ = self._collect(ledger, ex, fake_git)
+        events = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+        self.assertEqual(cres.reason, "cursor_head_not_descendant")
+        self.assertEqual([ev["type"] for ev in events], ["receipt"])
+        self.assertEqual(events[0]["state"], "writer_unconfirmed")
+
+    def test_failed_cursor_collect_without_a_refusal_head_stays_unconfirmed(self) -> None:
+        agent_id = "ag_failed_collect"
+        for status in ("FINISHED", "RUNNING", "error"):
+            with self.subTest(status=status):
+                port, requests = self._start_status_standin(
+                    lambda path, auth, idx, value=status: (200, {"Content-Type": "application/json"},
+                                                          json.dumps({"id": agent_id, "status": value}).encode())
+                )
+                ledger, ex, _ = self._configure_status_dispatch(
+                    f"failed-collect-{status}", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+                    wait_timeout_s=0.2, poll_s=0.1,
+                )
+                fake_git = self._make_fake_git(
+                    lambda *a, **kw: exec_local.CommandResult(0, "", ""), commits={},
+                )
+                cres, _, _ = self._collect(ledger, ex, fake_git)
+                self.assertEqual(cres.outcome, "timeout")
+                self.assertEqual(len(requests), 1)
+                rows = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+                self.assertEqual([ev["type"] for ev in rows], ["receipt"])
+                self.assertEqual(rows[0]["state"], "retryable_failed")
+
+    def test_cursor_failed_head_read_after_finished_does_not_release(self) -> None:
+        agent_id = "ag_head_read_failure"
+        port, requests = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"},
+                                    json.dumps({"id": agent_id, "status": "FINISHED"}).encode())
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "head-read-failure", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+            wait_timeout_s=2.0, poll_s=0.1,
+        )
+        reads = [_SHA_A, _SHA_A]
+
+        def ls_remote(*args, **kwargs):
+            if reads:
+                head = reads.pop(0)
+                return exec_local.CommandResult(0, f"{head}\trefs/heads/{ex.branch}\n", "")
+            return exec_local.CommandResult(128, "", "read failed")
+
+        fake_git = self._make_fake_git(
+            ls_remote,
+            commits={_SHA_A: (f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n",
+                              (("100644", "100644", "M", "README.md"),), True)},
+        )
+        cres, _, _ = self._collect(ledger, ex, fake_git)
+        rows = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+        self.assertEqual((cres.outcome, cres.reason), ("failed", "cursor_out_of_scope"))
+        self.assertEqual([ev["type"] for ev in rows], ["receipt"])
+        self.assertEqual(rows[0]["state"], "writer_unconfirmed")
+        self.assertEqual(len(requests), 1)
+
+    def test_real_bare_amended_tip_after_running_is_rework_base(self) -> None:
+        agent_id = "ag_real_amended"
+        callbacks = {}
+
+        def responder(path, auth, index):
+            if index == 1:
+                callbacks["push_amendment"]()
+            status = ("RUNNING", "RUNNING", "FINISHED")[min(index, 2)]
+            return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": status}).encode()
+
+        port, requests = self._start_status_standin(responder)
+        task = "real-amended"
+        (self.repo_dir / "src/app.py").write_text("base change\n", encoding="utf-8")
+        self.git(self.repo_dir, "add", "src/app.py")
+        self.git(self.repo_dir, "commit", "-qm", "base change")
+        base = self.git(self.repo_dir, "rev-parse", "HEAD").strip()
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
+        self.base_sha = base
+        ledger, ex, _ = self._configure_status_dispatch(
+            task, api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=20.0, poll_s=1.0,
+        )
+        clone = self.root / "real_amended_writer"
+        self.git(self.repo_dir, "clone", "-q", str(self.bare_remote), str(clone))
+        self.git(clone, "checkout", "-q", "--detach", base)
+        (clone / "src/app.py").write_text("candidate A\n", encoding="utf-8")
+        self.git(clone, "add", "src/app.py")
+        self.git(clone, "commit", "-qm", f"candidate A\n\nCursor-Task: {task} done")
+        first = self.git(clone, "rev-parse", "HEAD").strip()
+        self.git(clone, "push", "-q", str(self.bare_remote), f"HEAD:refs/heads/{ex.branch}")
+        self.git(clone, "reset", "--hard", base)
+        (clone / "src/app.py").write_text("amended B\n", encoding="utf-8")
+        self.git(clone, "add", "src/app.py")
+        self.git(clone, "commit", "-qm", f"candidate B\n\nCursor-Task: {task} done")
+        second = self.git(clone, "rev-parse", "HEAD").strip()
+        self.assertEqual(self.git(clone, "rev-parse", "HEAD^").strip(), base)
+        self.assertNotEqual(self.git(clone, "rev-parse", "HEAD^").strip(), first)
+        callbacks["push_amendment"] = lambda: self.git(
+            clone, "push", "--force", "-q", str(self.bare_remote), f"{second}:refs/heads/{ex.branch}")
+        cres = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=self.config_dir, timeout_s=20.0, poll_s=1.0,
+            now=1700000030.0, sleep_fn=lambda _: None, monotonic_fn=lambda: 100.0,
+        )
+        receipts = [ev for ev in ledger.read_events() if ev.get("type") == "receipt"]
+        self.assertEqual((cres.outcome, cres.commit), ("pushed", second))
+        self.assertEqual(receipts[-1]["commit"], second)
+        self.assertNotEqual(receipts[-1]["commit"], first)
+        rework = self._make_record(
+            node_id=task, task_id=task, attempt_id=2, base_sha=second,
+            fence=2, branch=f"workro/{task}-attempt-2",
+        )
+        is_rework, prior_branch, rework_base, error = cursor_cloud._resolve_rework_base_spec(
+            rework, ledger.read_events(), rework.branch,
+        )
+        self.assertEqual((is_rework, prior_branch, rework_base, error), (True, ex.branch, second, None))
+        self.assertEqual(len(requests), 3)
+
+    def test_cursor_refusal_with_moved_head_after_finished_stays_unconfirmed(self) -> None:
+        agent_id = "ag_refused_moved"
+        port, _ = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"},
+                                    json.dumps({"id": agent_id, "status": "FINISHED"}).encode())
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "refused-moved", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=1.0, poll_s=0.1,
+        )
+        heads = [_SHA_A, _SHA_A, _SHA_B]
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{heads.pop(0) if heads else _SHA_B}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: (f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", (_SRC_MOD,), False)},
+        )
+        cres, _, _ = self._collect(ledger, ex, fake_git)
+        events = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+        self.assertEqual(cres.reason, "cursor_head_not_descendant")
+        self.assertEqual([ev["type"] for ev in events], ["receipt"])
+        self.assertEqual(events[0]["state"], "writer_unconfirmed")
+        self.assertEqual(heads, [])
+
+    def test_finished_off_base_push_with_real_bare_repo_is_released(self) -> None:
+        agent_id = "ag_real_bare"
+        port, requests = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"},
+                                    json.dumps({"id": agent_id, "status": "FINISHED"}).encode())
+        )
+        parent = self.base_sha
+        (self.repo_dir / "src/app.py").write_text("BASE_ADVANCE = True\n", encoding="utf-8")
+        self.git(self.repo_dir, "add", "src/app.py")
+        self.git(self.repo_dir, "commit", "-qm", "advance base")
+        self.base_sha = self.git(self.repo_dir, "rev-parse", "HEAD").strip()
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
+        ledger, ex, _ = self._configure_status_dispatch(
+            "real-off-base", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=5.0, poll_s=0.1,
+        )
+        self.git(self.repo_dir, "checkout", "-q", "--detach", parent)
+        (self.repo_dir / "src/app.py").write_text("REFUSED_CHANGE = True\n", encoding="utf-8")
+        self.git(self.repo_dir, "add", "src/app.py")
+        self.git(self.repo_dir, "commit", "-qm", f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done")
+        bad_head = self.git(self.repo_dir, "rev-parse", "HEAD").strip()
+        self.assertEqual(self.git(self.repo_dir, "rev-parse", "HEAD^").strip(), parent)
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), f"HEAD:refs/heads/{ex.branch}")
+        cres = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=self.config_dir, now=1700000010.0, timeout_s=2.0, poll_s=0.1,
+            sleep_fn=lambda _: None, monotonic_fn=lambda: 100.0,
+        )
+        rows = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
+        self.assertEqual((cres.outcome, cres.reason), ("failed", "cursor_head_not_descendant"))
+        self.assertEqual([ev["type"] for ev in rows], ["receipt", "worker_release", "release"])
+        self.assertEqual(rows[0]["reason"], "cursor_head_not_descendant")
+        self.assertEqual(self.git(self.repo_dir, "--git-dir", str(self.bare_remote), "rev-parse", f"refs/heads/{ex.branch}"), bad_head)
+        self.assertEqual(len(requests), 1)
 
     # Acceptance B: RUNNING leaves pending; later FINISHED on same unchanged head collects; status asked again.
     def test_b_running_then_finished_asks_again_on_unchanged_head(self) -> None:
@@ -880,7 +1094,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         self.assertEqual((cres_arr.outcome, cres_arr.reason), ("pushed", "pushed"))
         self.assertEqual(delivered, [cres_arr.commit])
         self.assertEqual(mono(), 75.0)
-        self.assertEqual(len(reqs), 1)
+        self.assertEqual(len(reqs), 2)
 
         # 3. A trailing-Co-authored-by marker arriving within the 60s window requires a fresh FINISHED + head read.
         reqs.clear()
@@ -1136,10 +1350,10 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
             )
         )
-        for label, suffix, exp_outcome, remove_key in (
-            ("done_last_line", "done", "pushed", False),
-            ("ask_last_line", "ask", "needs_human", False),
-            ("done_missing_key", "done", "pushed", True),
+        for label, suffix, exp_outcome, remove_key, expected_requests in (
+            ("done_last_line", "done", "pushed", False, 1),
+            ("ask_last_line", "ask", "needs_human", False, 0),
+            ("done_missing_key", "done", "timeout", True, 0),
         ):
             with self.subTest(case=label):
                 reqs.clear()
@@ -1154,7 +1368,130 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 )
                 cres, _, _ = self._collect(ledger, ex, fake_git)
                 self.assertEqual(cres.outcome, exp_outcome)
-                self.assertEqual(reqs, [])
+                self.assertEqual(len(reqs), expected_requests)
+                if exp_outcome == "timeout":
+                    receipt = next(ev for ev in ledger.read_events() if ev.get("type") == "receipt")
+                    self.assertEqual(receipt["status"], "backpressure")
+
+    def test_cursor_completed_candidate_waits_for_finished(self) -> None:
+        agent_id = "ag_candidate_running"
+        port, requests = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"},
+                                    json.dumps({"id": agent_id, "status": "RUNNING"}).encode())
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "candidate-running", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+            wait_timeout_s=3.0, poll_s=1.0,
+        )
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: (f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", (_SRC_MOD,), True)},
+        )
+        cres, receipts, _ = self._collect(ledger, ex, fake_git)
+        self.assertEqual((cres.outcome, cres.reason), ("timeout", "cursor_cloud_collect_timeout"))
+        self.assertEqual([receipt["status"] for receipt in receipts], ["backpressure"])
+        self.assertNotIn("commit", receipts[-1])
+        self.assertGreaterEqual(len(requests), 2)
+
+    def test_cursor_error_then_finished_collects_completed_commit(self) -> None:
+        agent_id = "ag_error_finished"
+        statuses = ("error", "FINISHED")
+        port, requests = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"},
+                                    json.dumps({"id": agent_id, "status": statuses[min(idx, 1)]}).encode())
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "error-finished", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+            wait_timeout_s=8.0, poll_s=1.0,
+        )
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: (f"work\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", (_SRC_MOD,), True)},
+        )
+        cres, receipts, _ = self._collect(ledger, ex, fake_git)
+        self.assertEqual((cres.outcome, cres.commit), ("pushed", _SHA_A))
+        self.assertEqual(receipts[-1]["status"], "completed")
+        self.assertEqual(len(requests), 2)
+
+    def test_cursor_head_moves_between_finished_and_fresh_read(self) -> None:
+        agent_id = "ag_head_moves_after_finished"
+        port, requests = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"},
+                                    json.dumps({"id": agent_id, "status": "FINISHED"}).encode())
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "head-moves-after-finished", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id,
+            wait_timeout_s=12.0, poll_s=1.0,
+        )
+        heads = iter((_SHA_A, _SHA_A, _SHA_B, _SHA_B, _SHA_B))
+        fake_git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{next(heads, _SHA_B)}\trefs/heads/{ex.branch}\n", ""),
+            commits={
+                _SHA_A: (f"first\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", (_SRC_MOD,), True),
+                _SHA_B: (f"amended\n\nCursor-Task: {ex.branch.split('/')[-1]} done\n", (_SRC_MOD,), True),
+            },
+        )
+        cres, receipts, _ = self._collect(ledger, ex, fake_git)
+        self.assertEqual((cres.outcome, cres.commit), ("pushed", _SHA_B))
+        self.assertEqual(receipts[-1]["commit"], _SHA_B)
+        self.assertNotEqual(receipts[-1]["commit"], _SHA_A)
+        self.assertEqual(len(requests), 2)
+
+    def test_real_bare_amended_tip_after_running_is_rework_base(self) -> None:
+        agent_id = "ag_real_amended"
+        callbacks = {}
+
+        def responder(path, auth, index):
+            if index == 1:
+                callbacks["push_amendment"]()
+            status = ("RUNNING", "RUNNING", "FINISHED")[min(index, 2)]
+            return 200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": status}).encode()
+
+        port, requests = self._start_status_standin(responder)
+        task = "real-amended"
+        (self.repo_dir / "src/app.py").write_text("base change\n", encoding="utf-8")
+        self.git(self.repo_dir, "add", "src/app.py")
+        self.git(self.repo_dir, "commit", "-qm", "base change")
+        base = self.git(self.repo_dir, "rev-parse", "HEAD").strip()
+        self.git(self.repo_dir, "push", "-q", str(self.bare_remote), "HEAD:refs/heads/main")
+        self.base_sha = base
+        ledger, ex, _ = self._configure_status_dispatch(
+            task, api_base=f"http://127.0.0.1:{port}", agent_id=agent_id, wait_timeout_s=12.0, poll_s=1.0,
+        )
+        clone = self.root / "real_amended_writer"
+        self.git(self.repo_dir, "clone", "-q", str(self.bare_remote), str(clone))
+        self.git(clone, "checkout", "-q", "--detach", base)
+        (clone / "src/app.py").write_text("candidate A\n", encoding="utf-8")
+        self.git(clone, "add", "src/app.py")
+        self.git(clone, "commit", "-qm", f"candidate A\n\nCursor-Task: {task} done")
+        first = self.git(clone, "rev-parse", "HEAD").strip()
+        self.git(clone, "push", "-q", str(self.bare_remote), f"HEAD:refs/heads/{ex.branch}")
+        self.git(clone, "reset", "--hard", base)
+        (clone / "src/app.py").write_text("amended B\n", encoding="utf-8")
+        self.git(clone, "add", "src/app.py")
+        self.git(clone, "commit", "-qm", f"candidate B\n\nCursor-Task: {task} done")
+        second = self.git(clone, "rev-parse", "HEAD").strip()
+        self.assertEqual(self.git(clone, "rev-parse", "HEAD^").strip(), base)
+        self.assertNotEqual(self.git(clone, "rev-parse", "HEAD^").strip(), first)
+        callbacks["push_amendment"] = lambda: self.git(
+            clone, "push", "--force", "-q", str(self.bare_remote), f"{second}:refs/heads/{ex.branch}")
+        cres = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=self.config_dir, timeout_s=12.0, poll_s=1.0,
+            now=1700000030.0, sleep_fn=lambda _: None, monotonic_fn=lambda: 100.0,
+        )
+        receipts = [ev for ev in ledger.read_events() if ev.get("type") == "receipt"]
+        self.assertEqual((cres.outcome, cres.commit), ("pushed", second))
+        self.assertEqual(receipts[-1]["commit"], second)
+        self.assertNotEqual(receipts[-1]["commit"], first)
+        rework = self._make_record(
+            node_id=task, task_id=task, attempt_id=2, base_sha=second,
+            fence=2, branch=f"workro/{task}-attempt-2",
+        )
+        is_rework, prior_branch, rework_base, error = cursor_cloud._resolve_rework_base_spec(
+            rework, ledger.read_events(), rework.branch,
+        )
+        self.assertEqual((is_rework, prior_branch, rework_base, error), (True, ex.branch, second, None))
+        self.assertEqual(len(requests), 3)
 
     def test_writer_collect_docstring_documents_no_followup_invariant(self) -> None:
         doc = cursor_cloud.collect_cursor_cloud.__doc__ or ""
