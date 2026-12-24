@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import ContextVar
 import dataclasses
 import math
 import signal
@@ -10,6 +11,7 @@ from threading import Event, local
 import unicodedata
 
 from .accept_core import *
+from .worker_reminder import remind_unreported
 from .accept_paths import *
 from .scheduler import HIGH_RISK_REVIEW_ROLES, replay_lineage
 
@@ -714,6 +716,7 @@ def wait_remote_orca_review_leg(
             return error, False
         return release_remote_worker("review_leg_timeout")
 
+    next_inbox = float("-inf")
     polls = 0
     while True:
         if gate_error():
@@ -764,6 +767,11 @@ def wait_remote_orca_review_leg(
         non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
         if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown:
             return None, False
+        next_inbox = remind_unreported(
+            eff_cfg.command, eff_did, parse_driver_response(proc.stdout)["result"], history, sub_ev,
+            call=lambda argv, limit: sh(argv, env, timeout=limit), clock=clock,
+            deadline=min(run_deadline, leg_deadline), next_check=next_inbox,
+        )
         review_left = review_time_left()
         rl = run_left()
         if rl <= 0.0:
@@ -778,6 +786,8 @@ def wait_remote_orca_review_leg(
 
 
 _LEG_EXPIRED = object()
+# Carry the submit through the driver's worker-show retry wrapper, scoped to this collection.
+_local_reminder = ContextVar("local_reminder", default=None)
 
 
 def collect_local_review_aware(
@@ -789,6 +799,8 @@ def collect_local_review_aware(
     from . import dispatch, exec_local
     from .accept_fs import _has_symlink_component
 
+    reminder = _local_reminder.get()
+    next_inbox = float("-inf")
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
     show_cmd = [orca_cmd, "orchestration", "worker-show", "--environment", "local", "--dispatch", did, "--json"]
@@ -859,6 +871,12 @@ def collect_local_review_aware(
         )
         if terminal:
             break
+        if reminder is not None:
+            history, submit, sh = reminder
+            next_inbox = remind_unreported(
+                orca_cmd, did, res, history, submit, call=lambda argv, limit: sh(argv, env, timeout=limit),
+                clock=clock, deadline=deadline if leg_deadline is None else min(deadline, leg_deadline), next_check=next_inbox,
+            )
         # The review callback may itself take time, so sample the overall budget after it.
         review_left = review_time_left()
         rl = run_left()
@@ -1007,11 +1025,15 @@ class ReviewLegCollection:
             return False
         return self._record_failure(reason, self._submit.get("sample_ref"), worker_released=released)
 
-    def collect_local(self, orca_cmd: str, did: str, rfile: Path, poll_s: float, env: dict[str, str], *, collect) -> bool:
+    def collect_local(self, orca_cmd: str, did: str, rfile: Path, poll_s: float, env: dict[str, str], *, collect, sh) -> bool:
         """Collect locally and return whether a failed review leg should be rerouted."""
         verdict_ref = (self._history.state_dir, self._nid, self._attempt) if self._is_review else None
         deadline_args = {"leg_deadline_s": self._leg_deadline_s} if self._leg_deadline_s is not None else {}
-        reason = collect(orca_cmd, did, rfile, poll_s, self._collect_timeout_s, env, verdict_ref, **deadline_args)
+        token = _local_reminder.set((self._history, self._submit, sh))
+        try:
+            reason = collect(orca_cmd, did, rfile, poll_s, self._collect_timeout_s, env, verdict_ref, **deadline_args)
+        finally:
+            _local_reminder.reset(token)
         return self._record_failure(reason, did)
 
 

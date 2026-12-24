@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, remote_adapter, rule_bundle, vm_adapter
+from .worker_reminder import remind_unreported
 from .host_reservations import unknown_submitted_nodes
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
@@ -2919,6 +2920,12 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
 
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, did)
     poll, poll_rc, poll_err, timed_out, early_commit_err = None, None, None, False, None
+    def reminder_call(argv, limit):
+        rc, out, _, error = _spawn_orca_subprocess(argv, runner=runner, timeout_s=min(limit, eff_cfg.timeouts.poll_s),
+                                                   deadline=deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
+        return subprocess.CompletedProcess(argv, 1 if error else rc, out)
+
+    next_inbox = float("-inf")
     poll_deadline = deadline
     while True:
         rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=poll_deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
@@ -2970,6 +2977,10 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
         if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown:
             break
+        next_inbox = remind_unreported(
+            eff_cfg.command, did, accept.parse_driver_response(stdout)["result"], ledger, sub_ev,
+            call=reminder_call, clock=mono, deadline=deadline, next_check=next_inbox,
+        )
         remaining = deadline - mono()
         if remaining <= 0:
             timed_out = True
