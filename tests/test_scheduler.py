@@ -19,6 +19,7 @@ from workro.scheduler import (
     is_needs_human_receipt,
     paths_overlap,
     resolve_review_exclusion,
+    review_exclusion_order,
     validate_graph,
 )
 from workro.scheduler_graph import (
@@ -1330,6 +1331,7 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             detail = scheduler.review_exclusion("sec")
             self.assertEqual(detail["excluded"], {"openai", "anthropic", "google"})
             self.assertEqual(detail["eligible"], {"xai", "cursor"})
+            self.assertEqual(list(review_exclusion_order(detail)), [detail["excluded"], {"openai"}])
             self.assertEqual((detail["blocked"], detail["reason"], detail["required_reviewer_families"]), (False, None, 1))
             self.assertEqual((detail["live_sibling"], detail["sibling_last_resort"], detail["sibling_accounts"]),
                              (True, False, frozenset()))
@@ -1390,6 +1392,7 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             pending = scheduler.review_exclusion("sec")
             self.assertFalse(pending["live_sibling"])
             self.assertEqual(pending["excluded"], {"openai", "anthropic", "google"})
+            self.assertEqual(list(review_exclusion_order(pending)), [pending["excluded"]])
 
     def test_security_seat_forgets_blind_reviews_of_a_reworked_writer(self):
         with tempfile.TemporaryDirectory() as state:
@@ -1402,13 +1405,13 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             detail = scheduler.review_exclusion("sec")
             self.assertEqual((detail["blocked"], detail["excluded"]), (False, {"xai"}))
 
-    def test_security_seat_has_no_family_left_in_a_three_family_pool(self):
+    def test_security_seat_can_share_a_blind_family_in_a_three_family_pool(self):
         with tempfile.TemporaryDirectory() as state:
-            _, scheduler = self.reviewed_writer(state, candidate_families={"openai", "anthropic", "google"})
+            _, scheduler = self.reviewed_writer(os.path.realpath(state), candidate_families={"openai", "anthropic", "google"})
             detail = scheduler.review_exclusion("sec")
-            self.assertEqual((detail["blocked"], detail["reason"]), (True, "no_eligible_reviewer_family"))
-            self.assertEqual(detail["excluded"], {"openai", "anthropic", "google"})
-            self.assertNotIn("sec", {node["id"] for node in scheduler.ready(now=200)})
+            self.assertEqual((detail["blocked"], detail["reason"]), (False, None))
+            self.assertEqual((detail["excluded"], detail["eligible"]), ({"openai"}, {"anthropic", "google"}))
+            self.assertIn("sec", {node["id"] for node in scheduler.ready(now=200)})
 
     def test_security_seat_blocks_on_a_blind_review_of_unverifiable_family(self):
         with tempfile.TemporaryDirectory() as state:
@@ -1648,6 +1651,21 @@ class EarlierWriterFamilyTests(unittest.TestCase):
             self.assertLessEqual({"google", "openai"}, excluded)
         self.assertEqual(self.routes(), {"p": ("anthropic", None), "s": ("xai", None), "sec": ("cursor", None)})
 
+    def test_security_shares_only_after_existing_routes_and_never_with_a_writer(self):
+        self.write("google", "anthropic", "openai", risk="high")
+        for seat in ("p", "s"):
+            self.assertEqual(self.route(seat, ["google", "xai"])[0], 0)
+            self.return_review(seat)
+        self.assertEqual(self.routes(), {"p": ("xai", None), "s": ("google", ["google"])})
+        self.calls.clear()
+        self.assertEqual(self.route("sec", ["openai", "google", "xai"])[0], 0)
+        self.assertEqual(self.calls, [
+            ("sec", {"openai", "google", "anthropic", "xai"}),
+            ("sec", {"openai", "google", "xai"}),
+            ("sec", {"openai", "google", "anthropic"}),
+        ])
+        self.assertEqual(self.routes()["sec"], ("xai", None))
+
     def test_c_attempts_without_a_delivered_commit_do_not_count(self):
         cases = {
             "no done receipt": {"receipt": False},
@@ -1723,6 +1741,10 @@ class EarlierWriterFamilyTests(unittest.TestCase):
             self.assertEqual(self.route(seat, ["google", "anthropic"])[0], 0)
         self.assertEqual(self.routes(), {"p": ("google", ["google"]), "s": ("anthropic", ["anthropic"])})
         self.assert_latest_always_excluded("openai")
+        for seat in ("p", "s"):
+            self.return_review(seat)
+        with self.pool("google", "anthropic", "openai"):
+            self.assertEqual(self.detail("sec")["reason"], "no_eligible_reviewer_family")
 
     def test_fallback_after_a_failed_lane_and_not_after_backpressure(self):
         self.write("google", "openai")

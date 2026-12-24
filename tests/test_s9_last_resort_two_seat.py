@@ -1085,6 +1085,16 @@ class LastResortTwoSeatTests(unittest.TestCase):
         )
         return state_dir, config_dir
 
+    def _assert_shared_security_route(self, code, rows, *, family="google"):
+        self.assertEqual((code, rows[0]["routed"]), (0, True), rows)
+        decision = rows[0]["decision"]
+        self.assertEqual(decision["family"], family)
+        self.assertNotIn("last_resort", decision)
+
+    def _assert_same_route(self, lr_code, lr_rows, r0_code, r0_rows):
+        self.assertEqual((lr_code, [self._normalize_cli_row(row) for row in lr_rows]),
+                         (r0_code, [self._normalize_cli_row(row) for row in r0_rows]))
+
     def test_security_seat_last_resort_routes_and_passes_acceptance(self) -> None:
         """A & F: security seat takes last_resort once both blind receipts are in, and trio passes acceptance."""
         routing, lanes, snapshot = self._background_bundle()
@@ -1092,7 +1102,7 @@ class LastResortTwoSeatTests(unittest.TestCase):
             routing=_strip_last_resort_routing(routing), lanes=lanes,
         )
         r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
-        self.assertEqual((r0_code, r0_rows[0]["routed"], r0_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+        self._assert_shared_security_route(r0_code, r0_rows)
 
         state_dir, config_dir = self._setup_security_seat_state(routing=routing, lanes=lanes)
         code, rows, err = self._route_cli(state_dir, config_dir, "task-1-rev-security", snapshot)
@@ -1103,7 +1113,11 @@ class LastResortTwoSeatTests(unittest.TestCase):
             ("claude-local", "anthropic", "claude-sonnet-4-6", "acct-claude-1"),
         )
         self.assertIs(decision.get("last_resort"), True)
-        self.assertEqual(decision["excluded"], r0_rows[0]["excluded"])
+        self.assertEqual(decision["excluded"], [
+            {"cand": "agy-local/gemini-2.5-pro", "reason": "writer_family"},
+            *r0_rows[0]["decision"]["excluded"],
+            {"cand": "cursor-local/grok-4.7", "reason": "writer_family"},
+        ])
         ledger = Ledger(state_dir)
         events = ledger.read_events()
         route_ev = next(
@@ -1175,11 +1189,14 @@ class LastResortTwoSeatTests(unittest.TestCase):
                 )
                 r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
                 lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
-                self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
-                self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+                if label == "blind_used_last_resort":
+                    self._assert_shared_security_route(lr_code, lr_rows)
+                else:
+                    self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+                self._assert_same_route(lr_code, lr_rows, r0_code, r0_rows)
 
     def test_security_seat_last_resort_enforces_family_and_blind_account_exclusions(self) -> None:
-        """E & G: writer family, returned blind family, and returned blind account cannot be reused."""
+        """E & G: prefer a new family, excluding the writer and blind accounts on last resort."""
         # 1. Writer family is anthropic (same exhaustion picture as A).
         with self.subTest("writer_family_anthropic"):
             routing, lanes, snapshot = self._background_bundle()
@@ -1195,10 +1212,10 @@ class LastResortTwoSeatTests(unittest.TestCase):
             )
             r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
             lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
-            self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
-            self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+            self._assert_shared_security_route(lr_code, lr_rows)
+            self._assert_same_route(lr_code, lr_rows, r0_code, r0_rows)
 
-        # 2. Anthropic returned on a blind seat (with no ordinary seat legal, and with ordinary xai live).
+        # 2. Prefer unused xai, then ordinary google, then a distinct last-resort account.
         for cursor_state in ("exhausted", "enough"):
             with self.subTest(blind_family_anthropic=cursor_state):
                 routing, lanes, snapshot = self._background_bundle(cursor_state=cursor_state)
@@ -1217,13 +1234,19 @@ class LastResortTwoSeatTests(unittest.TestCase):
                 r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
                 lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
                 if cursor_state == "exhausted":
-                    self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
+                    self._assert_shared_security_route(lr_code, lr_rows)
+                    for account in snapshot["accounts"]:
+                        if account["family"] == "google":
+                            account.update(state="exhausted", windows={"5h": 0, "7d": 0})
+                    code, rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
+                    self.assertEqual((code, rows[0]["routed"]), (0, True))
+                    decision = rows[0]["decision"]
+                    self.assertEqual((decision["family"], decision["last_resort"]), ("anthropic", True))
+                    self.assertNotIn(decision["account"], {seat["account"] for seat in blind})
                 else:
                     self.assertEqual((lr_code, lr_rows[0]["routed"]), (0, True))
-                self.assertEqual(
-                    (lr_code, [self._normalize_cli_row(r) for r in lr_rows]),
-                    (r0_code, [self._normalize_cli_row(r) for r in r0_rows]),
-                )
+                    self.assertEqual(lr_rows[0]["decision"]["family"], "xai")
+                self._assert_same_route(lr_code, lr_rows, r0_code, r0_rows)
 
         # 3. Last-resort seat reuses an account from a returned blind review (with distinct-account control).
         with self.subTest("blind_account_excluded"):
@@ -1247,8 +1270,8 @@ class LastResortTwoSeatTests(unittest.TestCase):
             state_lr, cfg_lr = self._setup_security_seat_state(routing=routing, lanes=lanes)
             r0_code, r0_rows, _ = self._route_cli(state_r0, cfg_r0, "task-1-rev-security", snapshot)
             lr_code, lr_rows, _ = self._route_cli(state_lr, cfg_lr, "task-1-rev-security", snapshot)
-            self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, "no_legal_candidate"))
-            self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+            self._assert_shared_security_route(lr_code, lr_rows)
+            self._assert_same_route(lr_code, lr_rows, r0_code, r0_rows)
 
             routing_ok = copy.deepcopy(routing)
             routing_ok["group_members"]["Claude and GPT models"].append("acct-agy-2")
@@ -1701,10 +1724,16 @@ class LastResortTwoSeatTests(unittest.TestCase):
                     )
                     r0_code, r0_rows, _ = self._route_cli(sd_r0, cfg_r0, target, snapshot)
                     lr_code, lr_rows, _ = self._route_cli(sd_lr, cfg_lr, target, snapshot)
-                    expected_reason = "two_reviewer_families_unavailable" if seat == "pair" else "no_legal_candidate"
-                    self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, expected_reason))
-                    self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
-                    self.assertTrue(any(row.get("reason") == cap_reason for row in lr_rows[0]["excluded"]))
+                    if seat == "security":
+                        self._assert_shared_security_route(lr_code, lr_rows, family="xai" if cap_kind == "lane" else "google")
+                        self._assert_same_route(lr_code, lr_rows, r0_code, r0_rows)
+                        excluded = lr_rows[0]["decision"]["excluded"]
+                    else:
+                        expected_reason = "two_reviewer_families_unavailable" if seat == "pair" else "no_legal_candidate"
+                        self.assertEqual((lr_code, lr_rows[0]["routed"], lr_rows[0]["reason"]), (1, False, expected_reason))
+                        self.assertEqual((lr_code, lr_rows), (r0_code, r0_rows))
+                        excluded = lr_rows[0]["excluded"]
+                    self.assertTrue(any(row.get("reason") == cap_reason for row in excluded))
 
                     # F: once the cap is no longer reached, the ordinary seat is taken.
                     Ledger(sd_lr).append({

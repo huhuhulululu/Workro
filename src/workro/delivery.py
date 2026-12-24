@@ -146,13 +146,21 @@ def build_pr_body(
     nodes = scheduler.nodes if scheduler else {}
     order = accept.HIGH_RISK_REVIEW_ROLES
     rows = []
+    families = {}
     for review_id, review_attempt, verdict, diff_sha256 in reviews:
         role = _first_canonical_str(nodes.get(review_id, {}).get("review_role")) or _UNRECORDED
-        rows.append((role, f"审查：{role} {_recorded_identity(events, review_id, review_attempt)} {verdict} {diff_sha256}"))
+        identity = _recorded_identity(events, review_id, review_attempt)
+        families[role] = identity.partition("/")[0]
+        rows.append((role, f"审查：{role} {identity} {verdict} {diff_sha256}"))
     rows.sort(key=lambda row: order.index(row[0]) if row[0] in order else len(order))
+    lines = [line for _, line in rows]
+    blind = {families.get(role, _UNRECORDED) for role in ("blind_primary", "blind_secondary")}
+    security = families.get("security")
+    if len(blind) == 2 and _UNRECORDED not in blind and security in blind:
+        lines.append(f"因无其他可用家族，安全审查与一位盲审共用 {security} 家族，两位盲审来自不同家族。")
     return "\n".join((
         f"变更：{title}", f"仓库：{repo}", f"基线：{base_branch} {base_sha}", f"分支：{branch}", f"提交：{tip_sha}",
-        f"作者：{_recorded_identity(events, node_id, attempt)}", *(line for _, line in rows),
+        f"作者：{_recorded_identity(events, node_id, attempt)}", *lines,
     ))
 
 

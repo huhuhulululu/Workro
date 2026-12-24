@@ -258,11 +258,18 @@ def _passing_review_reports(ledger, scheduler, lineage, *, node, repo, base, tip
     return reports
 
 
+def _duplicate_reviewer_family(scheduler, families):
+    # Only the recorded security seat can share another reviewer's family.
+    nodes = scheduler.nodes if scheduler else {}
+    blind = [family for review, family in families.items() if nodes.get(review, {}).get("review_role") != "security"]
+    return len(set(blind)) != len(blind)
+
+
 def _high_risk_review_error(events, scheduler, reports, families, *, node, repo, base, tip, diff, writer_family):
     # A caller can supply only the evidence it verified. Other passing nodes still veto the decision.
     if None in families.values():
         return "insufficient_high_risk_reviews"
-    if writer_family in families.values() or len(set(families.values())) != len(families):
+    if writer_family in families.values() or _duplicate_reviewer_family(scheduler, families):
         return "duplicate_reviewer_family"
     if len(families) != len(HIGH_RISK_REVIEW_ROLES) or reports.keys() - families.keys():
         return "insufficient_high_risk_reviews"
@@ -1532,7 +1539,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(pool.map(review_one, slots[:2]))
         stale = binding_moved(outcomes)
-        # The security seat routes only after both blind reviews passed this revision, so it can exclude their families.
+        # Wait for both blind reviews to pass before trying a third family for security.
         if not stale and all(verdict and not error and verdict["verdict"].lower() in PASSING_VERDICTS
                              for verdict, _, error, _ in outcomes):
             outcomes.append(review_one(slots[2]))

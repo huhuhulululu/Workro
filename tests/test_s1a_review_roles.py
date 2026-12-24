@@ -158,10 +158,28 @@ class ReviewRoleTests(_ReviewedWriterCase):
             self.add_review(role)
         self.check_gates(allowed=False)
 
-    def test_security_cannot_reuse_a_blind_family(self):
+    def test_security_can_reuse_a_blind_family(self):
         self.add_review("blind_primary")
         self.add_review("blind_secondary")
         self.add_review("security", reviewer=_ANTHROPIC)
+        self.check_gates(allowed=True)
+
+    def test_security_can_share_with_secondary_regardless_of_review_order(self):
+        self.add_review("security", reviewer=_GOOGLE)
+        self.add_review("blind_primary", reviewer=_ANTHROPIC)
+        self.add_review("blind_secondary", reviewer=_GOOGLE)
+        self.check_gates(allowed=True)
+
+    def test_blind_reviews_must_still_differ(self):
+        self.add_review("blind_primary")
+        self.add_review("blind_secondary", reviewer=_ANTHROPIC)
+        self.add_review("security")
+        self.check_gates(allowed=False, reason="duplicate_reviewer_family")
+
+    def test_missing_security_role_cannot_authorize_sharing(self):
+        self.add_review("blind_primary")
+        self.add_review("blind_secondary")
+        self.add_review(None, reviewer=_ANTHROPIC)
         self.check_gates(allowed=False, reason="duplicate_reviewer_family")
 
     def test_security_must_review_this_writer(self):
@@ -247,7 +265,7 @@ class NormalTierTests(_ReviewedWriterCase):
 
 
 class SecurityLegRoutingTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
-    def test_f5_security_leg_stops_at_routing_without_a_third_family(self):
+    def test_f5_security_leg_opens_pr_without_a_third_family(self):
         branch = "workro/high-impl"
         tip = self._setup_high_risk_stack(branch, third_reviewer=False)
         orca = json.loads(self.orca_state.read_text())
@@ -256,21 +274,24 @@ class SecurityLegRoutingTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         for attempt in ("first run", "resume"):
             with self.subTest(attempt=attempt):
                 process = self._run_real_driver(*args)
-                self.assertEqual(process.returncode, 1, process.stderr)
-                self.assertIn("route high-rev-security failed (rc=1): no_legal_candidate", process.stderr)
+                if attempt == "first run":
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                else:
+                    self.assertEqual(process.returncode, 1, process.stderr)
+                    self.assertIn("remote accept guard refused high-impl: already_accepted", process.stderr)
                 events = Ledger(str(self.state_dir)).read_events()
                 reviews = [e for e in events if e.get("node", "").startswith("high-rev")]
-                # Both blind reviews ran exactly once; the security seat never got past its claim.
-                self.assertEqual({e["node"]: e["family"] for e in reviews if e["type"] == "submit"},
-                                 {"high-rev-blind_primary": "anthropic", "high-rev-blind_secondary": "xai"})
-                self.assertEqual(sum(e["type"] == "submit" for e in reviews), 2)
-                self.assertEqual(sum(e["type"] == "receipt" and e.get("status") == "completed" for e in reviews), 2)
-                self.assertFalse(any(e["node"] == "high-rev-security" and e["type"] in ("route", "submit", "receipt")
-                                     for e in reviews))
+                submitted = {e["node"]: e["family"] for e in reviews if e["type"] == "submit"}
+                self.assertEqual(submitted, {"high-rev-blind_primary": "anthropic", "high-rev-blind_secondary": "xai",
+                                             "high-rev-security": "anthropic"})
+                self.assertEqual(sum(e["type"] == "submit" for e in reviews), 3)
+                self.assertEqual(sum(e["type"] == "receipt" and e.get("status") == "completed" for e in reviews), 3)
                 starts = [json.loads(line) for line in self.orca_log.read_text().splitlines()]
                 starts = [call for call in starts if call[:2] == ["orchestration", "worker-start"] and "--help" not in call]
-                self.assertEqual(len(starts), 2)
-                self.assertFalse(any(e["type"] in ("accept", "reject", "pr_opened") and e.get("node") == "high-impl"
-                                     for e in events))
-                self.assertFalse(self.gh_log.exists() and any(
-                    json.loads(line)["argv"][:2] == ["pr", "create"] for line in self.gh_log.read_text().splitlines()))
+                self.assertEqual(len(starts), 3)
+                writer = [e for e in events if e.get("node") == "high-impl" and e["type"] in ("accept", "reject", "pr_opened")]
+                self.assertEqual([e["type"] for e in writer], ["accept", "pr_opened"])
+                self.assertEqual(dict(zip(writer[0]["review_nodes"], writer[0]["review_families"])), submitted)
+                created = [call for call in map(json.loads, self.gh_log.read_text().splitlines()) if call["argv"][:2] == ["pr", "create"]]
+                self.assertEqual(len(created), 1)
+                self.assertIn("因无其他可用家族，安全审查与一位盲审共用 anthropic 家族，两位盲审来自不同家族。", created[0]["body"].splitlines())

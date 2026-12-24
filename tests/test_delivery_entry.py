@@ -162,6 +162,22 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         ])
         self.assertEqual(len(delivery._counted_local_reviews(ledger, events, scheduler, accept_ev, high_risk=False)), 1)
 
+    def test_shared_family_note_uses_recorded_roles_and_receipts(self):
+        nodes = {"a": {"review_role": "security"}, "b": {"review_role": "blind_primary"},
+                 "c": {"review_role": "blind_secondary"}}
+        events = [{"type": "receipt", "status": "completed", "node": node, "family": family, "model": model}
+                  for node, family, model in (("a", "google", "gemini-3"), ("b", "xai", "grok-4"), ("c", "google", "gemini-2.5-pro"))]
+        with patch.object(workro_accept, "_review_scheduler", return_value=(SimpleNamespace(nodes=nodes), None)):
+            body = delivery.build_pr_body(
+                Ledger(self.state), events, node_id="writer", attempt=1, title="t", repo=self.REPO, base_branch="main",
+                base_sha="a" * 40, branch="b", tip_sha="b" * 40, reviews=[(node, None, "approve", "d" * 64) for node in nodes])
+        self.assertEqual(body.splitlines()[6:], [
+            f"审查：blind_primary xai/grok-4 approve {'d' * 64}",
+            f"审查：blind_secondary google/gemini-2.5-pro approve {'d' * 64}",
+            f"审查：security google/gemini-3 approve {'d' * 64}",
+            "因无其他可用家族，安全审查与一位盲审共用 google 家族，两位盲审来自不同家族。",
+        ])
+
     def test_worker_artifact_bound_to_sha_accept_then_open_pr_with_ready_notice(self) -> None:
         _wt, tip_sha, runner, calls = self.run_to_accept(pr_number=101)
         code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)

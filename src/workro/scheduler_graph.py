@@ -902,6 +902,7 @@ def _latest_writer_exclusion(
         if req_fam is not None:
             writer_excluded.add(req_fam)
     excluded, live_sibling = set(writer_excluded), False
+    reusable_blind = frozenset()
     sibling_last_resort, sibling_accounts = False, set()
     if high_writers and review_node.get("review_role") in BLIND_REVIEW_ROLES:
         for nid, other_writers in upstreams.items():
@@ -945,8 +946,8 @@ def _latest_writer_exclusion(
                     if acct is not None:
                         sibling_accounts.add(acct)
     elif high_writers and lineage is not None and review_node.get("review_role") == "security":
-        # The security seat routes after the blind seats and never reuses a family whose blind review returned.
-        returned_blind, pending_blind = 0, False
+        # Keep blind families out of the first pass, including its last-resort ratings.
+        returned_blind, pending_blind = set(), False
         for nid, other_writers in upstreams.items():
             shared = high_writers & other_writers
             if (not shared
@@ -962,25 +963,30 @@ def _latest_writer_exclusion(
             if evidence.get("family") is None or nid in err_map:
                 return _exclusion_result(True, "unverifiable_sibling_family", excluded)
             excluded.add(evidence["family"])
-            returned_blind += 1
+            returned_blind.add(nodes_by_id[nid].get("review_role"))
             if evidence.get("last_resort") is True:
                 sibling_last_resort = True
             acct = _stripped(evidence.get("account"))
             if acct is not None:
                 sibling_accounts.add(acct)
-        live_sibling = returned_blind >= 2 and not pending_blind
+        live_sibling = {"blind_primary", "blind_secondary"} <= returned_blind and not pending_blind
+        if live_sibling:
+            reusable_blind = (pool & excluded) - writer_excluded
     eligible = pool - excluded
-    if not eligible:
+    if not eligible and not reusable_blind:
         return _exclusion_result(True, "no_eligible_reviewer_family", excluded)
     needs_two = bool(high_writers and not live_sibling and review_node.get("review_role") in BLIND_REVIEW_ROLES)
     if needs_two and len(eligible) < 2:
         return _exclusion_result(True, "two_reviewer_families_unavailable", excluded, eligible)
-    return _exclusion_result(
+    result = _exclusion_result(
         False, None, excluded, eligible, 2 if needs_two else 1,
         live_sibling=live_sibling,
         sibling_last_resort=sibling_last_resort,
         sibling_accounts=sibling_accounts,
     )
+    if reusable_blind:
+        result["reusable_blind"] = reusable_blind
+    return result
 
 def _earlier_writer_families(events, writer_ids, nodes_by_id):
     """Return (families, error) of the superseded writer attempts that delivered a commit."""
@@ -1023,11 +1029,19 @@ def resolve_review_exclusion(
         review_node, nodes_by_id, ancestors=ancestors, upstreams=upstreams, **state,
     )
     writer_ids = upstreams[review_node["id"]]
-    if latest["blocked"] or not events or not writer_ids:
+    if latest["blocked"] or not writer_ids:
         return latest
-    earlier, err = _earlier_writer_families(events, writer_ids, nodes_by_id)
+    earlier, err = _earlier_writer_families(events, writer_ids, nodes_by_id) if events else (set(), None)
     if err is not None:
         return _exclusion_result(True, err, latest["excluded"])
+    # A blind seat may itself have used an earlier writer. Never reopen it for security.
+    reusable = latest.pop("reusable_blind", frozenset()) - earlier
+    if not latest["eligible"]:
+        if not reusable:
+            return _exclusion_result(True, "no_eligible_reviewer_family", latest["excluded"])
+        return {**latest, "excluded": (latest["excluded"] | earlier) - reusable, "eligible": reusable}
+    if reusable:
+        latest["security_fallback"] = (latest["excluded"] | earlier) - reusable
     earlier = frozenset(earlier - latest["excluded"])
     if not earlier:
         return latest
@@ -1040,6 +1054,12 @@ def resolve_review_exclusion(
     }
 
 def review_exclusion_order(detail):
+    """Try all existing routes before sharing a blind family with security."""
+    yield from _writer_exclusion_order(detail)
+    if "security_fallback" in detail:
+        yield detail["security_fallback"]
+
+def _writer_exclusion_order(detail):
     """Yield the excluded sets to route a review seat with, giving up the fewest earlier writer families first.
 
     The last set is the exclusion without earlier writer attempts, so a seat fails only if that one fails.
