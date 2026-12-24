@@ -1,9 +1,13 @@
 """Find interrupted go drivers. Only the winning resume spends an attempt."""
 from __future__ import annotations
 
+import fcntl
 import math
+import os
 from pathlib import Path
 import re
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -97,8 +101,51 @@ def _person_stop(directory):
     return None
 
 
-def _idle(directory, *, locked=False):
-    if (directory / "stop").exists() or (not locked and entry_wait._probe_run_lock(directory) != "not_held"):
+def _observe_run_lock(directory):
+    """Check for a conflicting flock without briefly locking out a driver."""
+    try:
+        fd = os.open(directory / "run.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "not_held"
+    except OSError:
+        return "unknown"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "unknown"
+        if sys.platform == "darwin":
+            # Darwin shares the lock table. struct flock has start, length, pid, type and whence.
+            query = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+            reply = fcntl.fcntl(fd, fcntl.F_GETLK, query)
+            return "not_held" if struct.unpack("qqihh", reply)[3] == fcntl.F_UNLCK else "held"
+        if sys.platform == "linux":
+            # Linux F_GETLK cannot see flock locks. /proc/locks names files by device and inode.
+            key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+            with open("/proc/locks", encoding="ascii") as locks:
+                return "held" if any(key in row.split() for row in locks) else "not_held"
+        return "unknown"
+    except OSError:
+        return "unknown"
+    finally:
+        os.close(fd)
+
+
+def _locks_free(directory, *, check=False, locked=False):
+    probe = _observe_run_lock if check else entry_wait._probe_run_lock
+    if not locked and probe(directory) != "not_held":
+        return False
+    for engine in _engines(directory):
+        for parent in (engine / "batch-locks", engine / "runs"):
+            try:
+                if any(probe(child) != "not_held" for child in parent.iterdir()):
+                    return False
+            except FileNotFoundError:
+                pass
+    return True
+
+
+def _idle(directory, *, check=False, locked=False):
+    if (directory / "stop").exists() or not _locks_free(directory, check=check, locked=locked):
         return False
     cutoff = time.time() - 120
     journal = directory / "journal.json"
@@ -110,12 +157,6 @@ def _idle(directory, *, locked=False):
                 return False
         except FileNotFoundError:
             pass
-        for parent in (engine / "batch-locks", engine / "runs"):
-            try:
-                if any(entry_wait._probe_run_lock(child) != "not_held" for child in parent.iterdir()):
-                    return False
-            except FileNotFoundError:
-                pass
     return True
 
 
@@ -270,7 +311,7 @@ def _evidence(directory, journal, mark):
         mark["deploy"][receipt.name] = _canonical_sha256(answers)
 
 
-def _decision(directory, journal, repo, *, in_pause=None):
+def _decision(directory, journal, repo, *, in_pause="paused"):
     if not _eligible(journal, repo):
         return None, None
     engines = _engines(directory)
@@ -295,19 +336,19 @@ def _decision(directory, journal, repo, *, in_pause=None):
     now = time.time()
     first, total = _resumes_meta(last, now)
     long_budget = by_engine and _busy_resume(journal)
-    # New rows reset the count, and each try renews the journal. Only these two values end a long fault.
-    if long_budget:
-        # Its pauses alone take most of a day, so only the number of tries ends it.
-        if total >= _SUPPLY_TRIES:
-            return (None, None) if now - last["last_resume"] < _DELAYS[-1] else ("stuck", None)
-    elif by_engine and (total >= _SUPPLY_TRIES or now - first > _HORIZON):
+    # Progress resets the consecutive count, but never extends the overall time or attempt limits.
+    if by_engine and now - first > _HORIZON:
+        return "stuck", None
+    if by_engine and total >= _SUPPLY_TRIES:
+        if long_budget and now - last["last_resume"] < _DELAYS[-1]:
+            return "paused", None
         return "stuck", None
     progressed = bool(last and last["progress"] != mark)
     count = last["count"] if last and not progressed and journal["status"] != "waiting" else 0
     delay = _DELAYS[min(count, len(_DELAYS)) - 1] if count else 0
     paused = bool(count) and now - last["last_resume"] < delay
     if count >= (_SUPPLY_TRIES if long_budget or by_engine and _supply_resume(journal) else len(_DELAYS)):
-        return (None, None) if paused else ("stuck", None)
+        return ("paused", None) if paused else ("stuck", None)
     if paused:
         return in_pause, None
     return "resume", dict(count=count + 1, last_resume=now, progress=mark, first=first, total=total + 1)
@@ -413,7 +454,7 @@ def resume_locked(directory, journal, deps, repo):
             action, _ = _decision(directory, current, repo)
             if action == "stuck":
                 _notice(directory, current, deps, "stuck")
-            elif action not in (None, "resume") and not _notify_failed(directory):
+            elif action not in (None, "resume", "paused") and not _notify_failed(directory):
                 # _run already sent the phase outcome to the starter.
                 (directory / "sweep-notified").touch(mode=0o600)
         except _READ_ERRORS:
@@ -421,37 +462,58 @@ def resume_locked(directory, journal, deps, repo):
     return result
 
 
-def _failed_report(directory):
-    """Return the time of the last try and the journal if a failed report of this run is due again."""
-    journal = entry_wait._read_regular_json(directory / "journal.json")
-    if (journal.get("auto_resume") is not True or (directory / "stop").exists()
-            or not _journal_fresh(directory / "journal.json") or not _notify_failed(directory)):
+def _failed_report(directory, journal):
+    """Only a report that can be built from the journal can spend a retry slot."""
+    try:
+        if (journal.get("auto_resume") is not True or (directory / "stop").exists()
+                or not isinstance(journal.get("repo"), str) or not journal["repo"].strip()
+                or not _notify_failed(directory) or not _journal_fresh(directory / "journal.json")
+                or time.time() - (directory / "notify.json").stat().st_mtime <= _NOTICE_PAUSE):
+            return None
+        return entry._report_fields(journal, journal)
+    except Exception:
         return None
-    tried = (directory / "notify.json").stat().st_mtime
-    return (tried, journal) if time.time() - tried > _NOTICE_PAUSE else None
 
 
-def _due_reports(directories):
-    due = []
-    for directory in directories:
+def _resend_report(deps, directory, journal):
+    # A resume writes its journal and report under this lock. Leave a changed run to the next scan.
+    with deps.lock(directory) as lock:
+        if (lock.refusal is not None or not _locks_free(directory, locked=True)
+                or journal != entry_wait._read_regular_json(directory / "journal.json")):
+            return False
+        fields = _failed_report(directory, journal)
+        if fields is None:
+            return False
+        entry._send(deps, directory, fields, journal.get("origin"))
+        return True
+
+
+def _due_reports(folders, *, deps=None):
+    """List the two longest-waiting retries and send them only for a real sweep."""
+    pending = []
+    for directory in folders:
         try:
-            if entry_wait._probe_run_lock(directory) == "not_held" and (found := _failed_report(directory)):
-                due.append((found[0], directory))
+            tried = (directory / "notify.json").stat().st_mtime
+            if time.time() - tried > _NOTICE_PAUSE and _notify_failed(directory):
+                pending.append((tried, directory))
+        except OSError:
+            continue
+    due = {}
+    for _, directory in sorted(pending):
+        try:
+            journal, action = _look(directory, check=deps is None)
+            if action != "resend_report":
+                continue
+            if deps is not None:
+                if not _resend_report(deps, directory, journal):
+                    continue
+                print(f"workro go: {directory.name} {action}", file=sys.stderr, flush=True)
+            due[directory.name] = action
+            if len(due) == 2:
+                break
         except Exception:
             continue
-    return [directory for _, directory in sorted(due)[:2]]
-
-
-def _resend_failed_reports(deps, directories):
-    for directory in _due_reports(directories):
-        try:
-            # A resume writes its report under this lock. Read again what it could have changed.
-            with deps.lock(directory) as lock:
-                if lock.refusal is None and (found := _failed_report(directory)):
-                    journal = found[1]
-                    entry._send(deps, directory, entry._report_fields(journal, journal), journal.get("origin"))
-        except Exception:
-            continue
+    return due
 
 
 def _run_folders(state_dirs, default_entry):
@@ -473,7 +535,7 @@ def _run_folders(state_dirs, default_entry):
     return sorted(folders, key=lambda folder: (age(folder), folder))
 
 
-def _look(directory):
+def _look(directory, *, check=False):
     """Look twice at one run. Return its journal and what to do, or None for each that does not exist."""
     if (directory / "stop").exists() or not directory.is_dir():
         return None, None
@@ -484,7 +546,11 @@ def _look(directory):
             # The immutable destination can authorize a warning only.
             journal = entry_wait._read_regular_json(directory / "origin.json")
         repo = journal.get("repo")
-        if not _eligible(journal, repo) or not _idle(directory):
+        if journal.get("status") == "done":
+            if _failed_report(directory, journal) and _locks_free(directory, check=check):
+                return journal, "resend_report"
+            return None, None
+        if not _eligible(journal, repo) or not _idle(directory, check=check):
             return None, None
         if not isinstance(repo, str) or not repo:
             raise ValueError("invalid repo")
@@ -493,10 +559,15 @@ def _look(directory):
     except _READ_ERRORS:
         return None, "unreadable_journal"
     time.sleep(0.05)
-    if not _idle(directory):
+    if not _idle(directory, check=check):
         return None, None
     try:
-        return journal, _decision(directory, journal, repo)[0]
+        action, _ = _decision(directory, journal, repo)
+        if action == "paused":
+            return None, None
+        if action is None and _failed_report(directory, journal):
+            return journal, "resend_report"
+        return journal, action
     except _READ_ERRORS as exc:
         return journal, getattr(exc, "code", None) or (str(exc) if isinstance(exc, ship.Refused) else "unreadable_journal")
 
@@ -514,23 +585,26 @@ def _launch(directory, journal, executable, env, session_error):
 
 def check(deps):
     """Return what a sweep would do now. Start, send and write nothing."""
-    due, handled = {}, set()
+    due, checked_reports = {}, False
     folders = _run_folders(deps.read_state_dirs(), deps.default_entry_dir())
     for directory in folders:
         try:
-            journal, action = _look(directory)
-            if not action:
+            journal, action = _look(directory, check=True)
+            if not action or journal is None:
                 continue
-            handled.add(directory)
-            if journal is None:
-                continue  # Nobody can be told about this run.
-            if (entry_bot_repo.decide(journal["repo"])[1] is None if action == "resume"
-                    else _notice_due(directory, action) is not None):
-                due[directory.name] = action
+            if action == "resend_report":
+                if not checked_reports:
+                    checked_reports = True
+                    due.update(_due_reports(folders))
+                continue
+            if action == "resume":
+                if entry_bot_repo.decide(journal["repo"])[1] is not None:
+                    continue
+            elif _notice_due(directory, action) is None:
+                continue
+            due[directory.name] = action
         except Exception:
             continue
-    for directory in _due_reports(folder for folder in folders if folder not in handled):
-        due[directory.name] = "resend_report"
     return due
 
 
@@ -538,12 +612,18 @@ def sweep(_repo, deps, executable, session_error):
     """Resume or report the stopped runs of all repos. The repo of the caller does not narrow the scan."""
     env = {k: v for k, v in deps.env.items() if not k.startswith("WORKRO_")}
     env["WORKRO_CONFIG_DIR"] = str(resolve_config_dir().resolve())
-    results, handled = {}, set()
+    results, checked_reports = {}, False
     folders = _run_folders(deps.peer_state_dirs(timeout=0.25), deps.default_entry_dir())
     for directory in folders:
         try:
             journal, action = _look(directory)
             if not action:
+                continue
+            if action == "resend_report":
+                # Retry as soon as the newest due journal is reached, before older idle probes.
+                if not checked_reports:
+                    checked_reports = True
+                    _due_reports(folders, deps=deps)
                 continue
             if action == "resume":
                 _, refusal = entry_bot_repo.decide(journal["repo"])
@@ -552,9 +632,7 @@ def sweep(_repo, deps, executable, session_error):
                 _notice(directory, journal, deps, action)
         except Exception as exc:
             action = f"sweep failed ({type(exc).__name__})"
-        handled.add(directory)
         results[directory.name] = action
         # A scan can be cut short, so show each action at once.
         print(f"workro go: {directory.name} {action}", file=sys.stderr, flush=True)
-    _resend_failed_reports(deps, [folder for folder in folders if folder not in handled])
     return results

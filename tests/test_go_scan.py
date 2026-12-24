@@ -68,6 +68,11 @@ class ScanFixture(unittest.TestCase):
         """Map each resumed run to its state root and repo."""
         return {cmd[5]: (cmd[2], cmd[7]) for cmd in (call.args[0] for call in self.launch.call_args_list)}
 
+    def failed_report(self, directory, seconds=400):
+        path = directory / "notify.json"
+        entry._write_json(path, dict(outcome="failed"))
+        os.utime(path, (time.time() - seconds,) * 2)
+
     def files(self):
         rows = {}
         for path in [self.case.root, *self.case.root.rglob("*")]:
@@ -157,6 +162,19 @@ class OneScanTests(ScanFixture):
                 holder.kill()
         self.assertEqual(self.scan(), {"example": "resume"})
 
+    def test_newest_report_sent_and_printed_before_older_run_times_out(self):
+        newest = self.add("newest", age=time.time(), status="done", reason="ok")
+        self.failed_report(newest)
+        self.case.save(status="waiting", reason="checks_timeout")
+        err = io.StringIO()
+        # Only the older run needs to wait between idle probes.
+        with mock.patch.object(entry_sweep.time, "sleep", side_effect=lambda _: signal.raise_signal(signal.SIGALRM)), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            cli.main(["go", "--sweep"])
+        self.send.assert_called_once()
+        self.assertEqual(json.loads((newest / "notify.json").read_text())["outcome"], "sent")
+        self.assertEqual(err.getvalue(), "workro go: newest resend_report\n")
+
     def test_lock_file_must_be_regular(self):
         target = self.case.root / "target"
         target.write_text("")
@@ -220,6 +238,13 @@ class ScanSoonTests(ScanFixture):
                 self.assertEqual(states, expected)
                 self.case.record.unlink()
 
+    def test_automatic_ship_refused_after_head_moved_starts_no_scan(self):
+        self.case.save(phase="ship", children=[dict(pr=7, head="a" * 40, risk="normal")])
+        with mock.patch.object(cli._GoDeps, "pull", return_value=dict(state="open", head=dict(sha="b" * 40))):
+            result = self.case.resume()[1]
+        self.assertEqual((result["status"], result["reason"]), ("refused", "head_moved"))
+        self.scan_soon.assert_not_called()
+
     def test_the_detached_command(self):
         env = dict(os.environ)
         SCAN_SOON(env)
@@ -277,7 +302,9 @@ class CheckTests(ScanFixture):
             fcntl.flock(scan, fcntl.LOCK_EX | fcntl.LOCK_NB)
             for name in cli.ORCA_SESSION_ENV:
                 del os.environ[name]
-            self.assertEqual(self.command("go", "--sweep", "--check"), (code, due, ""))
+            with mock.patch.object(fcntl, "flock", wraps=fcntl.flock) as flock:
+                self.assertEqual(self.command("go", "--sweep", "--check"), (code, due, ""))
+                flock.assert_not_called()
         self.assertEqual(self.files(), before)
         self.launch.assert_not_called()
         self.send.assert_not_called()
@@ -294,15 +321,53 @@ class CheckTests(ScanFixture):
     def test_interrupted_run(self):
         lane = dict(id="test", status="live", placement="local", entry="orca orchestration worker-start")
         entry._write_json(self.cfg / "lanes.json", dict(lanes=[lane]))
+        (self.directory / "run.lock").touch()
         self.check(0, {"example": "resume"})
 
     def test_failed_report(self):
         self.case.save(status="done", reason="ok")
         os.utime(self.case.journal)
         for age, code, due in ((400, 0, {"example": "resend_report"}), (200, 3, {})):
-            entry._write_json(self.directory / "notify.json", dict(outcome="failed"))
-            os.utime(self.directory / "notify.json", (time.time() - age,) * 2)
+            self.failed_report(self.directory, age)
             self.check(code, due)
+
+    def test_failed_report_cannot_bypass_a_pause_or_a_held_lock(self):
+        self.case.save(phase="split", status="refused", reason="no_decompose_route", next_command="go --resume example")
+        os.utime(self.case.journal, (time.time() - 400,) * 2)
+        self.failed_report(self.directory)
+        entry._write_json(self.case.record, dict(count=3, total=3, last_resume=time.time() - 400,
+                                                 progress=dict(phase="split", rows=0, ship={}, merges={}, deploy={})))
+        self.check(3, {})
+        self.assertEqual(self.scan(), {})
+        self.case.record.unlink()
+        for path in ("", "engine/runs/child", "engine-w2/batch-locks/child"):
+            with self.subTest(path=path), cli._GoRunLock(self.directory / path, create=True):
+                self.check(3, {})
+                self.assertEqual(self.scan(), {})
+        self.check(0, {"example": "resume"})
+        self.case.save(status="done", reason="ok")
+        os.utime(self.case.journal)
+        with cli._GoRunLock(self.directory / "engine/runs/child", create=True):
+            self.check(3, {})
+            self.assertEqual(self.scan(), {})
+        self.check(0, {"example": "resend_report"})
+
+    def test_incomplete_journals_leave_slots_for_deliverable_reports(self):
+        self.case.save(status="done", reason="ok")
+        os.utime(self.case.journal, (time.time() - 500,) * 2)
+        self.failed_report(self.directory)
+        for seconds, field in ((600, "repo"), (500, "repo"), (450, "next_command")):
+            broken = self.add(f"broken-{seconds}", register=True, status="done", reason="ok")
+            path = broken / "journal.json"
+            doc = json.loads(path.read_text())
+            del doc[field]
+            entry._write_json(path, doc)
+            self.failed_report(broken, seconds)
+        self.check(0, {"example": "resend_report"})
+        self.assertEqual(self.command("go", "--sweep")[2], "workro go: example resend_report\n")
+        self.send.assert_called_once()
+        self.send.reset_mock()
+        self.check(3, {})
 
     def test_stuck_run(self):
         self.tries(3, 1501)
@@ -332,8 +397,8 @@ class LongBudgetTests(OutageFixture):
                 self.fresh()
                 self.put(phase=phase, reason=reason)
                 for count in range(1, 51):
-                    # A slow try must not use up the budget by the clock.
-                    self.clock.return_value += 600
+                    # Include time spent in the driver while staying within the 24-hour horizon.
+                    self.clock.return_value += 200
                     self.stamp()
                     self.assertEqual(self.attempt(reason=reason)["count"], count)
                     self.clock.return_value += (60, 300, 1500)[min(count, 3) - 1] - 1
@@ -341,6 +406,19 @@ class LongBudgetTests(OutageFixture):
                     self.assertEqual(self.will_retry(), count < 50)
                     self.clock.return_value += 1
                     self.stamp()
+                self.assert_left("stuck")
+
+    def test_first_attempt_horizon_applies_even_with_a_fresh_journal(self):
+        for phase, reason in self.CASES:
+            with self.subTest(reason=reason):
+                self.fresh()
+                self.put(phase=phase, reason=reason)
+                self.stamp(1600)
+                entry._write_json(self.record, dict(count=2, total=2, first=self.start - 87000,
+                                                    last_resume=self.start - 1600,
+                                                    progress=dict(phase=phase, rows=0, ship={}, merges={}, deploy={})))
+                self.assertFalse(self.will_retry())
+                self.assertEqual(self.command("go", "--sweep", "--check")[:2], (0, {"example": "stuck"}))
                 self.assert_left("stuck")
 
     def test_progress_resets_the_count_but_not_the_number_of_all_tries(self):

@@ -2320,7 +2320,8 @@ class _GoDeps:
         self._check_launch_config()
         return entry_handoff.run(run_dir, journal, deps=deps)
     def _ship(self, run_dir, journal, *, deps):
-        _scan_soon(self.session_env())
+        if not self._auto:
+            _scan_soon(self.session_env())
         self._bind(journal)
         return entry_ship.run(run_dir, journal, deps=deps)
     def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
