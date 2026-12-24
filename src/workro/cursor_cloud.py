@@ -9,9 +9,8 @@ MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：",
 MAX_TASK_LEN = 48
 CLAUDE_ATTEMPT_TRAILER_KEY, CLAUDE_CLOUD_CLEANUP_SIGNAL, _SIGTERM_GRACE_S = "Workro-Attempt-UUID", "SIGTERM", 1.5
 _CLAUDE_PRE_SUBMIT_CODES = frozenset({16})
-# Pauses between the at most three tries of one git read before the submit.
-_PRE_SUBMIT_READ_PAUSES_S, _LS_NO_ANSWER = (2.0, 5.0), "cursor_precheck_ls_remote_failed"
-_FETCH_NO_ANSWER = object()
+# Pauses between the at most three tries of one git read before the submit or of a delivered branch.
+_PRE_SUBMIT_READ_PAUSES_S, _LS_NO_ANSWER, _FETCH_NO_ANSWER = (2.0, 5.0), "cursor_precheck_ls_remote_failed", "cursor_fetch_failed"
 # Exit code for a Claude CLI that was launched but gave no unique session id: the submit may have happened.
 CLAUDE_AMBIGUOUS_SUBMIT_CODE = 17
 # reconcile_claude_cloud status for an ambiguous attempt whose lease holds the slot until its UUID branch is collected.
@@ -537,6 +536,26 @@ def _reread_before(deadline: float, mono: Callable[[], float], slp: Callable[[fl
     return reread
 
 
+class _DeliveryUnanswered(Exception):
+    """No try of a read of the delivered branch had an answer, so nothing is known about the delivery."""
+
+
+def _reread_delivery(deadline: float, mono: Callable[[], float], slp: Callable[[float], None]):
+    """Repeat like _reread_before, but raise when the last try has no answer either.
+
+    An exception cannot be taken for a reason or be remembered as a decision about a head.
+    """
+    reread = _reread_before(deadline, mono, slp)
+
+    def answered(read, no_answer: str, timeout: float):
+        result = reread(read, no_answer, timeout)
+        if result[-1] == no_answer:
+            raise _DeliveryUnanswered(no_answer)
+        return result
+
+    return answered
+
+
 @contextlib.contextmanager
 def _fetch_scratch_bare(
     git_cmd: str, url: str, fetch_args: Sequence[str], parent: str, prefix: str,
@@ -583,12 +602,7 @@ def _fetch_scratch_bare(
 
     got, err = reread(attempt, _FETCH_NO_ANSWER, timeout)
     if err or got is None:
-        if err is _FETCH_NO_ANSWER:
-            yield None, None, None, None, _FETCH_NO_ANSWER
-        elif err is init_failed or err is None:
-            yield None, None, None, None, "cursor_fetch_failed"
-        else:
-            yield None, None, None, None, err
+        yield None, None, None, None, ("cursor_fetch_failed" if (err is init_failed or err is None) else err)
         return
     tmp, bare, home, scratch = got
     try:
@@ -616,7 +630,7 @@ def _fetched_bare(git_cmd: str, url: str, branch: str, commit_sha: str, state_di
     fetch_args = ("--no-tags", *extra_fetch_args, "--", url, f"+refs/heads/{branch}:refs/heads/fetched")
     with _fetch_scratch_bare(git_cmd, url, fetch_args, parent, "bare-", repo_roots, fn, timeout, push_credential=push_credential, reread=reread) as (bare, home, scratch, run, ferr):
         if ferr or not bare or not run:
-            yield None, None, None, None, (ferr if ferr else "cursor_fetch_failed"); return
+            yield None, None, None, None, (ferr or "cursor_fetch_failed"); return
         ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
         if not ok(rev := run("-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}")):
             yield None, None, None, None, "cursor_head_not_descendant"; return
@@ -670,10 +684,7 @@ def _ls_remote_claude_branches(git_cmd: str, url: str, git_runner, timeout: floa
 def _inspect_claude_branch_trailer(git_cmd: str, url: str, branch: str, commit_sha: str, expected_uuid: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, reread=_read_once) -> Tuple[bool, Optional[str]]:
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--depth=1", "--filter=blob:none"), reread=reread) as (bare, _, _, run, ferr):
-        if ferr is _FETCH_NO_ANSWER:
-            return False, _FETCH_NO_ANSWER
-        if ferr:
-            return False, ferr
+        if ferr: return False, ferr
         if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)): return False, "cursor_fetch_failed"
         raw = cat[0].stdout
         if "\n\n" not in raw: return False, None
@@ -681,10 +692,7 @@ def _inspect_claude_branch_trailer(git_cmd: str, url: str, branch: str, commit_s
 def _verify_branch(git_cmd: str, url: str, branch: str, commit_sha: str, base_sha: str, owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, require_changes: bool = True, expected_attempt_uuid: Optional[str] = None, reread=_read_once) -> Optional[str]:
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--filter=blob:none",), reread=reread) as (bare, _, _, run, ferr):
-        if ferr is _FETCH_NO_ANSWER:
-            return "cursor_fetch_failed"
-        if ferr:
-            return ferr
+        if ferr: return ferr
         if expected_attempt_uuid is not None:
             if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)): return "claude_cloud_trailer_mismatch"
             msg = cat[0].stdout.split("\n\n", 1)[1] if "\n\n" in cat[0].stdout else ""
@@ -1020,8 +1028,6 @@ def _inspect_cursor_branch(
         git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout,
         push_credential=push_credential, extra_fetch_args=("--filter=blob:none",), reread=reread,
     ) as (bare, _, _, run, ferr):
-        if ferr is _FETCH_NO_ANSWER:
-            return "missing", None, None
         if ferr:
             return ("refused" if ferr in _CRED_REFUSE_ERRORS else "failed"), ferr, None
         if not ok(cat := run("-C", bare, "cat-file", "-p", commit_sha)):
@@ -1169,6 +1175,16 @@ def _poll_cursor_branch(
             lambda: _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, until - mono())), repo_roots, push_credential=push_credential),
             pause_s=poll_s, deadline=until, mono=mono, slp=slp,
         )
+    def inspect(head: str, until: float, **kw) -> Tuple[str, Optional[str], Optional[str]]:
+        try:
+            return _inspect_cursor_branch(
+                git_cmd, url, br, head, base_sha, expected_task, owned_files,
+                state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S,
+                push_credential=push_credential, require_changes=require_changes,
+                reread=_reread_delivery(until, mono, slp), **kw,
+            )
+        except _DeliveryUnanswered:
+            return "refused", _FETCH_NO_ANSWER, None
     def timed_out() -> Tuple[str, Optional[str], Optional[str]]:
         return "timeout", None, (_CURSOR_FINISHED_WITHOUT_MARKER_REASON if finished_deadline is not None else None)
     while True:
@@ -1183,16 +1199,7 @@ def _poll_cursor_branch(
             if sha in stale_set and sha != base_sha:
                 return "failed", sha, "cursor_stale_head"
             if sha not in pending_shas and sha not in completed_shas:
-                read_budget = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, cur_deadline - mono()))
-                inspect_reread = _reread_before(mono() + read_budget, mono, slp)
-                verdict, fail_reason, trailing_marker = _inspect_cursor_branch(
-                    git_cmd, url, br, sha, base_sha, expected_task, owned_files,
-                    state_dir, repo_roots, git_runner, read_budget,
-                    push_credential=push_credential, require_changes=require_changes,
-                    reread=inspect_reread,
-                )
-                if verdict == "missing":
-                    return "refused", None, "cursor_fetch_failed"
+                verdict, fail_reason, trailing_marker = inspect(sha, cur_deadline)
                 if fail_reason == "cursor_stale_head":
                     # The fetch observed a different tip, so stability must be established anew.
                     sha = None
@@ -1221,16 +1228,7 @@ def _poll_cursor_branch(
                             if sha in completed_shas:
                                 return "pushed", sha, None
                             if trailing_marker is not None:
-                                read_budget = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, cur_deadline - mono()))
-                                inspect_reread = _reread_before(mono() + read_budget, mono, slp)
-                                verdict, fail_reason, _ = _inspect_cursor_branch(
-                                    git_cmd, url, br, sha, base_sha, expected_task, owned_files,
-                                    state_dir, repo_roots, git_runner, read_budget,
-                                    push_credential=push_credential, require_changes=require_changes,
-                                    allow_trailing_coauthor=True, reread=inspect_reread,
-                                )
-                                if verdict == "missing":
-                                    return "refused", None, "cursor_fetch_failed"
+                                verdict, fail_reason, _ = inspect(sha, cur_deadline, allow_trailing_coauthor=True)
                                 if fail_reason == "cursor_stale_head":
                                     sha = None
                                 elif verdict != "pending":
@@ -1290,6 +1288,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
     no_delivery at the end of the polling budget.
     No receipt keeps the two consecutive observations.
     A failed read is a missing observation: the round is repeated after the interval with prev_matched kept.
+    A trailer fetch without an answer ends the poll, unless another candidate of the round matches.
     """
     deadline, prev_matched = mono() + timeout_s, None
     stale_set = set(stale_shas)
@@ -1326,19 +1325,19 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                 continue
             candidates.append((cand_br, cand_sha))
         matched: List[Tuple[str, str]] = []
-        pending_inspection = False
+        pending_inspection = unanswered = False
         for cand_br, cand_sha in candidates:
             key = (cand_br, cand_sha)
             if key not in trailer_cache:
-                inspect_reread = _reread_before(mono() + cmd_t, mono, slp)
-                is_match, insp_err = _inspect_claude_branch_trailer(
-                    git_cmd, url, cand_br, cand_sha, expected_uuid, state_dir, repo_roots, git_runner, cmd_t,
-                    push_credential=push_credential, reread=inspect_reread,
-                )
-                if insp_err in _CRED_REFUSE_ERRORS: return None, None, insp_err
-                if insp_err is _FETCH_NO_ANSWER:
-                    pending_inspection = True
+                try:
+                    is_match, insp_err = _inspect_claude_branch_trailer(
+                        git_cmd, url, cand_br, cand_sha, expected_uuid, state_dir, repo_roots, git_runner, cmd_t,
+                        push_credential=push_credential, reread=_reread_delivery(deadline, mono, slp),
+                    )
+                except _DeliveryUnanswered:
+                    unanswered = True
                     continue
+                if insp_err in _CRED_REFUSE_ERRORS: return None, None, insp_err
                 if insp_err is None:
                     trailer_cache[key] = is_match
                 else:
@@ -1346,6 +1345,8 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                     continue
             if trailer_cache.get(key):
                 matched.append(key)
+        if unanswered and not matched:
+            return None, None, _FETCH_NO_ANSWER
         if len(matched) > 1:
             return None, None, "claude_cloud_ambiguous_branch"
         if len(matched) == 1 and phase != "running":
@@ -1908,40 +1909,35 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         asked = False
         if commit_sha is not None:
             adopted_br = matched_br or br
+            reread = _reread_delivery(start_m + eff_timeout, mono, slp)
             if commit_sha in stale_shas:
                 fail_reason = "cursor_stale_head"
             else:
                 verify_runner, seen_diffs = _diff_capturing_runner(git_runner, base_sha, commit_sha)
-                verify_budget = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, (start_m + eff_timeout) - mono()))
-                verify_reread = _reread_before(mono() + verify_budget, mono, slp)
-                fail_reason = _verify_branch(
-                    lcfg.git_cmd, url, adopted_br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, verify_runner,
-                    verify_budget, push_credential=lcfg.push_credential,
-                    require_changes=(execution.node_type != "review"), expected_attempt_uuid=attempt_rec.attempt_token,
-                    reread=verify_reread,
-                )
-                if fail_reason == "cursor_fetch_failed":
-                    return refuse("cursor_fetch_failed")
+                try:
+                    fail_reason = _verify_branch(
+                        lcfg.git_cmd, url, adopted_br, commit_sha, base_sha, eff_owned, state_dir, repo_roots, verify_runner,
+                        accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
+                        require_changes=(execution.node_type != "review"), expected_attempt_uuid=attempt_rec.attempt_token,
+                        reread=reread,
+                    )
+                except _DeliveryUnanswered:
+                    return refuse(_FETCH_NO_ANSWER)
                 # _verify_branch reaches its diff only after the trailer and ancestry checks pass, so a captured
                 # ask-only diff means a matching-trailer descendant whose sole change adds CLOUD_ASK.md.
                 asked = execution.node_type == "implement" and fail_reason in (None, "cursor_out_of_scope") and _ask_only_diff(seen_diffs)
                 if asked: fail_reason = None
             if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
             if fail_reason is None and not asked:
-                deliv_budget = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, (start_m + eff_timeout) - mono()))
-                deliv_reread = _reread_before(mono() + deliv_budget, mono, slp)
-                deliv_sha, deliv_err = deliv_reread(
-                    lambda t: _poll_ls_remote(
-                        lcfg.git_cmd, url, adopted_br, git_runner, t, repo_roots,
-                        strict=True, push_credential=lcfg.push_credential,
-                    ),
-                    _LS_NO_ANSWER,
-                    deliv_budget,
-                )
-                if deliv_err in _CRED_REFUSE_ERRORS:
-                    return refuse(deliv_err)
-                if deliv_err in (_LS_NO_ANSWER, "ls_remote_failed") or (deliv_err is None and deliv_sha is None):
-                    return refuse("cursor_fetch_failed")
+                try:
+                    # An empty answer is an answer: the branch is gone, so the delivery is unverified.
+                    deliv_sha, deliv_err = reread(
+                        lambda t: _poll_ls_remote(lcfg.git_cmd, url, adopted_br, git_runner, t, repo_roots, strict=True, push_credential=lcfg.push_credential),
+                        _LS_NO_ANSWER, accept.DEFAULT_CMD_TIMEOUT_S,
+                    )
+                except _DeliveryUnanswered:
+                    return refuse(remote_dispatch.MISSING_READ_REASON)
+                if deliv_err in _CRED_REFUSE_ERRORS: return refuse(deliv_err)
                 if deliv_err or deliv_sha != commit_sha:
                     fail_reason = "claude_cloud_delivery_unverified"
         rec_ts = (ts + max(0.0, mono() - start_m)) if now is not None else time.time()
@@ -2248,10 +2244,7 @@ def _verify_and_read_review_verdict(git_cmd: str, url: str, branch: str, commit_
 
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--depth=2", "--filter=blob:none")) as (bare, home, scratch, run, ferr):
         if ferr in _CRED_REFUSE_ERRORS: return None, None, ferr
-        if ferr is _FETCH_NO_ANSWER or ferr == "cursor_fetch_failed":
-            return None, "fetch_failed", None
-        if ferr:
-            return None, "stale_or_wrong_tip", None
+        if ferr: return None, ("fetch_failed" if ferr == "cursor_fetch_failed" else "stale_or_wrong_tip"), None
         if commit_sha == receipt_sha: return None, "stale_or_wrong_tip", None
         if not ok(cat_c := run("-C", bare, "cat-file", "-p", commit_sha)): return None, "invalid_commit_parent", None
         parents = [ln[7:].strip() for ln in cat_c[0].stdout.split("\n\n", 1)[0].splitlines() if ln.startswith("parent ")]
@@ -2270,10 +2263,7 @@ def _verify_and_read_review_verdict(git_cmd: str, url: str, branch: str, commit_
 
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--depth=1", f"--filter=blob:limit={REVIEW_VERDICT_MAX_BYTES + 1}")) as (bare2, home2, scratch2, run2, ferr2):
         if ferr2 in _CRED_REFUSE_ERRORS: return None, None, ferr2
-        if ferr2 is _FETCH_NO_ANSWER or ferr2 == "cursor_fetch_failed":
-            return None, "fetch_failed", None
-        if ferr2:
-            return None, "stale_or_wrong_tip", None
+        if ferr2: return None, ("fetch_failed" if ferr2 == "cursor_fetch_failed" else "stale_or_wrong_tip"), None
         if not ok(run2("-C", bare2, "cat-file", "-e", obj_spec)): return None, "oversize", None
         return _read_checked(bare2, home2, scratch2, run2)
 
