@@ -118,6 +118,14 @@ class WorkerReminderTests(unittest.TestCase):
                 self.assertEqual((reads, mails), ([0], [SEND]))
                 self.assertEqual(sum(r.get("status") == "worker_reminded" for r in ledger.read_events()), 1)
 
+    def test_dead_paired_writer_collects_its_branch_without_a_reminder(self):
+        # Two dead observations five seconds apart fit the budget. Reading the inbox between them would exhaust it.
+        reads, mails, ledger = self.wait("paired writer", [ESC], show={"state": "dead", "liveness": "dead"},
+                                         finish=5, limit=6, inbox_cost=5)
+        self.assertEqual((reads, mails), ([], []))
+        receipt, = [row for row in ledger.read_events() if row["type"] == "receipt"]
+        self.assertEqual((receipt["reason"], receipt["commit"]), ("pushed", "a" * 40))
+
     def test_only_matching_finished_escalation_without_report(self):
         for path in PATHS:
             for messages, options in (([], {}), ([ESC], {"inbox_rc": 2}), ([ESC], {"ok": False}),
