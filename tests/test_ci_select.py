@@ -102,8 +102,8 @@ class TestPRSelection(unittest.TestCase):
         macos = jobs["test-macos"]
         # The job condition is the only one: no step is conditional.
         self.assertEqual(
-            re.findall(r"(?m)^ +if: (.*)$", macos),
-            ["github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"],
+            [(indent, line) for indent, line in _prepare_yaml_lines(macos) if line.startswith("if:")],
+            [(4, "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'")],
         )
         for text in ("needs:", "pull_request", "RUNNER_OS", "docs_only"):
             self.assertNotIn(text, macos)
@@ -505,8 +505,12 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 "if [[ \"$1\" == diff && \"$2\" == --name-only ]]; then\n"
                 "  cat \"$TEST_DIFF_NAME_ONLY\"\n"
-                "elif [[ \"$*\" == 'diff --name-status -z -M fixture-base...HEAD --' ]]; then\n"
+                "elif [[ $# -eq 6 && $1 == diff && $2 == --name-status && $3 == -z &&\n"
+                "        $4 == -M && $5 == fixture-base...HEAD && $6 == -- ]]; then\n"
                 "  cat \"$TEST_DIFF_NAME_STATUS\"\n"
+                "elif [[ $1 == diff ]]; then\n"
+                "  echo 'Unexpected git diff arguments' >&2\n"
+                "  exit 1\n"
                 "else\n"
                 "  exec \"$REAL_GIT\" \"$@\"\n"
                 "fi\n",
