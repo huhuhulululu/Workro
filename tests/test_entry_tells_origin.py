@@ -3,7 +3,9 @@ import contextlib
 import io
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -17,6 +19,17 @@ REPO = entry.GO_REPOS[0]
 ONE = [{"id": "a"}]
 CHAIN = [{"id": "a"}, {"id": "b", "depends_on": ["a"]}]
 MERGED, HEAD = "a" * 40, "b" * 40
+_UTC_WRITTEN_LINE = re.compile(r"^Written at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(UTC\)$")
+
+
+def _assert_reports_equal_except_utc(case, left, right):
+    for label, report in (("left", left), ("right", right)):
+        utc_lines = [ln for ln in report.splitlines() if _UTC_WRITTEN_LINE.fullmatch(ln)]
+        case.assertEqual(len(utc_lines), 1, f"{label} report must contain one UTC written line")
+    norm = lambda text: "\n".join(
+        "Written at <time> (UTC)" if _UTC_WRITTEN_LINE.fullmatch(ln) else ln for ln in text.splitlines()
+    ) + ("\n" if text.endswith("\n") else "")
+    case.assertEqual(norm(left), norm(right))
 
 
 class TellsOriginTests(unittest.TestCase):
@@ -220,7 +233,25 @@ class TellsOriginTests(unittest.TestCase):
         retried_hosts = [line for line in retried_message["report"].splitlines() if line.startswith("- test-target:")]
         self.assertTrue(first_hosts)
         self.assertEqual(retried_hosts, first_hosts)
-        self.assertEqual(retried_message["report"], first_message["report"])
+        _assert_reports_equal_except_utc(self, retried_message["report"], first_message["report"])
+        journal = json.loads((self.run_dir / "journal.json").read_text(encoding="utf-8"))
+        fields = entry._report_fields(journal, dict(phase="ship", status="done", reason="ok", next_command=""))
+        t_early = datetime(2024, 3, 1, 12, 0, 0, tzinfo=timezone.utc)
+        t_late = datetime(2025, 9, 9, 21, 30, 45, tzinfo=timezone.utc)
+        for label, times in (("different_seconds", (t_early, t_late)), ("same_second", (t_early, t_early))):
+            with self.subTest(utc_clock=label):
+                stamp = iter(times)
+                a_dir, b_dir = self.run_dir / f"utc-{label}-a", self.run_dir / f"utc-{label}-b"
+                a_dir.mkdir()
+                b_dir.mkdir()
+                with mock.patch("workro.notify._utc_now", side_effect=lambda: next(stamp)):
+                    notify.write_report(a_dir, fields)
+                    notify.write_report(b_dir, fields)
+                report_a = (a_dir / "report.md").read_text(encoding="utf-8")
+                report_b = (b_dir / "report.md").read_text(encoding="utf-8")
+                if label == "different_seconds":
+                    self.assertNotEqual(report_a, report_b)
+                _assert_reports_equal_except_utc(self, report_a, report_b)
         self.assertEqual(json.loads((self.run_dir / "notify.json").read_text(encoding="utf-8"))["outcome"], "sent")
         calls = list(self.sent)
         self.sent.clear()
