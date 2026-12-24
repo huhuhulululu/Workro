@@ -9,10 +9,11 @@ from unittest.mock import patch
 
 from tests._helpers_route import config_dir, plant_json, real_config_root
 from tests.test_local_disk import _ROOT, _route_env
-from workro import dispatch, local_disk, readings, route
+from workro import dispatch, local_disk, readings, rework_writer, route
 
 _KEY = "local_host_load_max"
 _LIMITS = {"writer": 2.5, "review": 6}
+_REAL_MEMORY_PRESSURE = route._local_memory_pressure
 
 
 def _env(node_type="implement", *, remote=False):
@@ -29,6 +30,9 @@ class LocalLoadTests(unittest.TestCase):
         sample = patch.object(os, "getloadavg", return_value=(10, 0, 0), create=True)
         self.sample = sample.start()
         self.addCleanup(sample.stop)
+        memory = patch.object(route, "_local_memory_pressure", return_value=False)
+        self.memory = memory.start()
+        self.addCleanup(memory.stop)
 
     def test_absent_key_skips_sampling(self):
         node, cfg, snap, now = _env()
@@ -67,6 +71,59 @@ class LocalLoadTests(unittest.TestCase):
         self.assertIn("local_host_load", [row["reason"] for row in results[0]["excluded"]])
         sleep.assert_called_once_with(5.0)
         self.assertEqual(routed["placement"], "local")
+
+    def test_memory_pressure_holds_writer_and_review_only(self):
+        self.sample.return_value = (1, 0, 0)
+        self.memory.return_value = True
+        for kind in ("implement", "review"):
+            with self.subTest(kind=kind):
+                result = route.route(*_env(kind, remote=True))
+                self.assertEqual(result["lane_id"], "codex-remote", result)
+                self.assertEqual([row["reason"] for row in result["excluded"]], ["local_host_memory"])
+                self.assertTrue(rework_writer.capacity_exclusion_can_clear(result["excluded"], "unused"))
+        self.memory.reset_mock()
+        self.assertEqual(route.route(*_env("diagnose"))["placement"], "local")
+        route.route(*_env(), static_preflight=True)
+        node, cfg, snap, now = _env()
+        del cfg["limits"][_KEY]
+        self.assertEqual(route.route(node, cfg, snap, now)["placement"], "local")
+        self.memory.assert_not_called()
+
+    def test_disk_and_load_win_over_memory(self):
+        self.memory.return_value = True
+        self.assertEqual(route.route(*_env())["excluded"][0]["reason"], "local_host_load")
+        self.sample.return_value = (1, 0, 0)
+        self.disk.return_value = "local_disk_low"
+        self.assertEqual(route.route(*_env())["excluded"][0]["reason"], "local_disk_low")
+        self.memory.assert_not_called()
+
+    def test_memory_hold_after_remote_failure_is_not_all_lanes_failed(self):
+        args = _env(remote=True)
+        events = [{"node": args[0]["id"], "type": "dispatch_failed", "status": "pre_submit_failure",
+                   "lane": "codex-remote", "attempt": 1, "fence": 1}]
+        self.sample.return_value = (1, 0, 0)
+        self.memory.return_value = True
+        with patch.object(dispatch.slots, "load_caps", return_value=None):
+            result = dispatch.route_after_dispatch_failures(route.route, *args, events=events, fence=1, attempt=1)
+        self.assertEqual(result["reason"], "no_legal_candidate")
+        self.assertIn("local_host_memory", [row["reason"] for row in result["excluded"]])
+
+    def test_memory_pressure_reading(self):
+        cmd = ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]
+        with patch.object(route.sys, "platform", "darwin"), patch.object(route.subprocess, "run") as run:
+            for output, expected in ((b"1\n", False), (b"2\n", False), (b"4\n", True), (b"", False), (b"high\n", False)):
+                with self.subTest(output=output):
+                    run.return_value = subprocess.CompletedProcess(cmd, 0, output, b"")
+                    self.assertIs(_REAL_MEMORY_PRESSURE(), expected)
+            run.assert_called_with(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
+            for error in (OSError(), subprocess.TimeoutExpired(cmd, 5), subprocess.CalledProcessError(1, cmd)):
+                with self.subTest(error=error):
+                    run.side_effect = error
+                    self.assertIs(_REAL_MEMORY_PRESSURE(), False)
+            run.reset_mock()
+            with patch.object(route.sys, "platform", "linux"):
+                self.assertIs(_REAL_MEMORY_PRESSURE(), False)
+            run.assert_not_called()
 
     def test_unreadable_or_invalid_load_blocks_local(self):
         for reading in (OSError(), (float("nan"), 0, 0), (-1, 0, 0)):
