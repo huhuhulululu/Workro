@@ -274,12 +274,13 @@ class ShipReadRetry(unittest.TestCase):
                     result = fake_run(argv, **kwargs)
                     if "--tier" in argv:  # The merge landed although its call reports a failure.
                         result.returncode = 9
+                        result.stdout = b"merge-pr: cannot verify resulting squash for PR 7; inspect main and PR merge status\n"
                     return result
 
                 self.fake_run = unclear
+                self.cli.merge_window = 120
                 result = self.ship("merged_pull", [ERROR] * count)
-                self.assert_stopped(result, "merge_failed server_error" if count == 5 else "merge_failed",
-                                    pauses=min(count, 4))
+                self.assert_merged(result, pauses=count)
                 self.assert_merged(self.ship(), pauses=0)
 
     def test_good_reads_set_the_count_back(self):

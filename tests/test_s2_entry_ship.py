@@ -15,6 +15,7 @@ from workro.ledger import Ledger
 
 REPO, BASE, HEAD, MERGE, LAST = entry.GO_REPOS[0], "b" * 40, "c" * 40, "d" * 40, "e" * 40
 BUSY, BUSY_REASON = "workro-ship: ship_busy\n", "ship_refused: workro-ship: ship_busy"
+UNKNOWN = "workro-ship: merge_unknown\n"
 MOVED, MOVED_REASON = "workro-ship: main_moved\n", "ship_refused: workro-ship: main_moved"
 READ_FAILED = ("changed_files_incomplete", "api_failed", "signature_request_unverified")
 
@@ -470,6 +471,20 @@ class EntryShipTests(unittest.TestCase):
         result = self.phase("done", "ok", **w.clock)
         self.assertEqual((result["updates"]["merges"], w.pauses, w.shipped, w.merged),
                          ({"7": MERGE}, [10.0, 10.0], [7, 7, 7], [7]))
+        self.deps.deploy.assert_called_once()
+
+    def test_unknown_merge_waits_for_the_same_phase_limit(self):
+        self.review()
+        for output in (UNKNOWN, "workro-ship: failure_status_unconfirmed\n" + UNKNOWN):
+            with self.subTest(output=output):
+                w = self.world(busy=99, output=output)
+                result = self.phase("refused", f"ship_refused: {UNKNOWN.strip()}", **w.clock)
+                self.assertEqual((w.pauses, w.shipped, w.merged), ([10.0, 10.0, 5.0], [7] * 3, []))
+                self.assertEqual(result["next_command"], "workro resume --run r1")
+        self.deps.deploy.assert_not_called()
+        w = self.world(busy=2, output=UNKNOWN)
+        self.phase("done", "ok", **w.clock)
+        self.assertEqual((w.pauses, w.shipped, w.merged), ([10.0, 10.0], [7] * 3, [7]))
         self.deps.deploy.assert_called_once()
 
     def test_busy_lock_reads_nothing_between_two_tries(self):

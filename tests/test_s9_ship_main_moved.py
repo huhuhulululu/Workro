@@ -87,6 +87,8 @@ class ShipMainMoved(unittest.TestCase):
 
     def merge_refused_after_main_moved(self, main):
         self.cli.merge_result = "open"
+        old_main = self.cli.main
+        self.cli.merge_output = f"merge-pr: main moved before merge ({old_main} -> {main}), refusing\n".encode()
         self.fix.merge_exit = 9
         self.fix.after_merge = lambda: self.move_main(main)
         self.cli.refuse("merge_failed")
@@ -127,18 +129,20 @@ class ShipMainMoved(unittest.TestCase):
         self.assert_completed(NEXT_MAIN, RUN + 2, mail)
 
     def test_m3_merging_keeps_recorded_main(self):
-        # The squash landed although the script failed: recovery verifies it on the recorded main.
+        # The squash landed although gh returned an error: ship confirms it before releasing the lock.
         self.fix.merge_exit = 9
-        self.cli.refuse("merge_failed")
-        self.assertEqual(self.fix.phase(), "merging")
-        self.assertEqual(self.cli.main, SQUASH)
+        self.cli.merge_output = b"merge-pr: cannot verify resulting squash for PR 7; inspect main and PR merge status\n"
         mail = self.cli.success()
+        self.assertEqual(self.fix.phase(), "complete")
+        self.assertEqual(self.cli.main, SQUASH)
+        self.assertEqual(self.cli.success(), mail)
         self.assertEqual((len(self.cli.dispatches), len(self.cli.merges)), (1, 1))
         self.assert_completed(MAIN, RUN, mail)
 
     def test_m3_merging_with_open_pr_rechecks_signatures_before_rebind(self):
         self.cli.merge_result = "open"
         self.fix.merge_exit = 9
+        self.cli.merge_output = b"merge-pr: squash merge outcome unknown for PR 7; inspect main and PR merge status\n"
         gh = self.cli.gh
 
         def failed_read(args, payload):
@@ -147,15 +151,19 @@ class ShipMainMoved(unittest.TestCase):
             return gh(args, payload)
 
         self.cli.gh = failed_read
-        self.cli.refuse("merge_failed")
+        self.cli.refuse("merge_unknown")
         self.assertEqual(self.fix.phase(), "merging")
         self.cli.gh = gh
         self.move_main(OTHER)
         before = self.record()
+        self.cli.refuse("merge_unknown")
+        self.assertEqual(self.record(), before)
+        self.move_main(MAIN)
         self.cli.blind = "failure"
         self.cli.refuse("blind_not_success")
         self.assertEqual(self.record(), dict(before, phase="commented"))
         self.assertEqual((len(self.cli.dispatches), len(self.cli.comments), len(self.cli.merges)), (1, 1, 1))
+        self.move_main(OTHER)
         self.cli.blind, self.cli.merge_result, self.fix.merge_exit = "success", "merged", 0
         self.assert_completed(OTHER, RUN + 1, self.cli.success())
         self.assertEqual([item["base_sha"] for item in self.cli.dispatches], [MAIN, OTHER])

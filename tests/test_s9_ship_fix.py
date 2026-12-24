@@ -100,6 +100,7 @@ esac
     def test_s2_open_head_retries_from_commented(self):
         self.install_stubs()
         self.cli.merge_result = "open"
+        self.cli.merge_output = b"merge-pr: cannot read review threads\n"
         self.merge_exit = 9
         self.cli.refuse("merge_failed")
         self.assertEqual(self.phase(), "commented")
@@ -176,8 +177,9 @@ esac
     def test_s5_error_after_squash_verifies_existing_merge(self):
         self.install_stubs()
         self.merge_exit = 9
-        self.cli.refuse("merge_failed")
-        self.assertEqual(self.phase(), "merging")
+        self.cli.merge_output = b"merge-pr: cannot verify resulting squash for PR 7; inspect main and PR merge status\n"
+        self.cli.success()
+        self.assertEqual(self.phase(), "complete")
         self.assertEqual(self.cli.success(check_only=True), "already_merged\n")
         self.cli.success()
         self.assertEqual(self.phase(), "complete")
@@ -190,6 +192,7 @@ esac
                 self.cli.state = self.cli.root / case
                 self.cli.prs[7] = HEAD
                 self.cli.merge_result = "open"
+                self.cli.merge_output = b"merge-pr: squash merge outcome unknown for PR 7; inspect main and PR merge status\n"
                 self.merge_exit = 9
                 self.install_stubs()
                 original_gh = self.cli.gh
@@ -209,10 +212,10 @@ esac
                 self.cli.gh = gh
                 try:
                     start = len(self.cli.calls)
-                    self.cli.refuse("merge_failed")
+                    self.cli.refuse("merge_unknown" if case == "read_failed" else "merge_failed")
                     self.assertEqual(self.phase(), "merging")
                     if case == "read_failed":
-                        self.cli.refuse("pr_unverified")
+                        self.cli.refuse("merge_unknown")
                         self.assertEqual(self.phase(), "merging")
                         self.assertFalse(self.cli.merged)
                         phases = {f"repos/{REPO}/commits/{HEAD}/statuses": set(),

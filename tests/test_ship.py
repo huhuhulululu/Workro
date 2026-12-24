@@ -82,6 +82,9 @@ class ShipTest(unittest.TestCase):
         self.parent = MAIN
         self.merged = False
         self.merge_result = "merged"
+        self.merge_output = b""
+        self.merge_exit = 0
+        self.merge_window = 0
         self.stop_at = None
         self.on_comment = None
         self.automatic_merge = False
@@ -121,11 +124,11 @@ class ShipTest(unittest.TestCase):
         return dict(pr=pr, head=head, base_sha=base, risk=risk, allowed_files=[CHANGE],
                     engine_state_dir=str(directory), verdicts=verdicts)
 
-    def invoke(self, *, queue=False, task_file=False, check_only=False):
+    def invoke(self, *, queue=False, task_file=False, check_only=False, poll_interval=0):
         task = self.task
         args = [str(COMMAND), "--repo", REPO, "--engine", str(self.engine), "--state-dir", str(self.state),
                 "--pr", str(task["pr"]), "--head", task["head"], "--risk", task["risk"],
-                "--engine-state-dir", task["engine_state_dir"], "--poll-interval", "0", "--timeout", "1"]
+                "--engine-state-dir", task["engine_state_dir"], "--poll-interval", str(poll_interval), "--timeout", "1"]
         if check_only:
             args.append("--check-only")
         if task_file:
@@ -157,6 +160,7 @@ class ShipTest(unittest.TestCase):
                 else:
                     env[key] = val
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args), \
+                patch.object(ship, "MERGE_OUTCOME_SECONDS", self.merge_window), \
                 patch.object(sys, "path", list(sys.path)), \
                 patch.object(subprocess, "run", self.fake_run), redirect_stdout(stdout), redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as result:
@@ -193,7 +197,10 @@ class ShipTest(unittest.TestCase):
             if self.merged:
                 self.main = SQUASH
             self.interrupt("after_merge")
-            return subprocess.CompletedProcess(argv, int(self.merge_result == "failed"), b"", b"")
+            if self.merge_exit is None:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            code = self.merge_exit or int(self.merge_result == "failed")
+            return subprocess.CompletedProcess(argv, code, self.merge_output, b"")
         if not isinstance(data, bytes):
             data = json.dumps(data).encode()
         return subprocess.CompletedProcess(argv, 0, data, b"")
@@ -691,6 +698,110 @@ class ShipTest(unittest.TestCase):
     def test_s6_failed_merge(self):
         self.merge_result = "failed"
         self.refuse("merge_failed")
+
+    def lost_answer(self):
+        from tests.test_ship_read_retry import Clock
+
+        self.merge_result, self.merge_exit = "open", 9
+        self.merge_window = ship.MERGE_OUTCOME_SECONDS
+        clock = Clock()
+        timer = patch.object(ship, "time", clock)
+        timer.start()
+        self.addCleanup(timer.stop)
+        return clock
+
+    def other_pr(self):
+        self.task = self.evidence(8, OTHER, "normal")
+        self.prs[8] = OTHER
+
+    def test_s6_late_merge_holds_lock_until_verified(self):
+        clock = self.lost_answer()
+        self.merge_output = b"merge-pr: squash merge outcome unknown for PR 7; inspect main and PR merge status\n"
+        gh = self.gh
+
+        def late_merge(args, payload):
+            if self.merges and args[1] == f"repos/{REPO}/pulls/7" and clock.now == 14 and not self.merged:
+                self.assertIn("ship_busy", self.invoke().stderr)
+                self.merged, self.main = True, SQUASH
+            return gh(args, payload)
+
+        self.gh = late_merge
+        self.assertIn(f"merge_commit={SQUASH}", self.success(poll_interval=7))
+        self.assertEqual((clock.pauses, len(self.merges), self.calls.count("tree")), ([7, 7], 1, 1))
+
+    def test_s6_only_known_refusal_skips_wait(self):
+        clock = self.lost_answer()
+        for code, output, wait in (
+            (9, b"merge-pr: cannot read review threads\n", 0),
+            (1, b"gh failed", 120), (9, b"", 120), (None, b"", 120),
+            (9, b"merge-pr: PR #7 tier=high reason=caller\n", 120),
+            (9, b"merge-pr: unknown reason\n", 120),
+            (9, b"merge-pr: cannot verify resulting squash for PR 7; inspect main and PR merge status\n", 120),
+            (9, f"merge-pr: PR 7 was merged, but squash {SQUASH} does not match the gated parent/tree; inspect main\n".encode(), 120),
+        ):
+            with self.subTest(code=code, output=output):
+                self.merge_exit, self.merge_output = code, output
+                start = clock.now
+                self.refuse("merge_failed", poll_interval=7)
+                record, = self.state.rglob(f"ship-{HEAD}.json")
+                self.assertEqual((clock.now - start, json.loads(record.read_bytes())["phase"]), (wait, "commented"))
+        self.assertEqual((len(self.merges), len(self.dispatches)), (8, 1))
+
+    def test_s6_failed_last_read_blocks_until_other_pr_finds_squash(self):
+        clock = self.lost_answer()
+        original = self.task
+        gh = self.gh
+
+        def failed_read(args, payload):
+            if clock.now >= 120 and args[1] == f"repos/{REPO}/pulls/7":
+                return b""
+            return gh(args, payload)
+
+        with patch.object(self, "gh", failed_read):
+            self.refuse("merge_unknown", poll_interval=7)
+            marker, = self.state.rglob(ship.MERGE_UNKNOWN_FILE)
+            pending = json.loads(marker.read_bytes())
+            self.assertEqual((pending["pr"], pending["head"], pending["main"]), (7, HEAD, MAIN))
+            self.assertGreater(pending["time"], 0)
+            self.other_pr()
+            self.assertIn("merge_unknown", self.invoke(poll_interval=7).stderr)
+            self.assertEqual((clock.now, len(self.dispatches), len(self.merges)), (240, 1, 1))
+
+        self.merged, self.main = True, SQUASH
+        self.ancestry.add((BASE, SQUASH))
+        self.merge_bases[SQUASH, OTHER] = BASE
+        before = {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()}
+        with patch.object(self, "task", original):
+            self.assertEqual(self.success(check_only=True), "already_merged\n")
+        self.assertEqual(before, {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()})
+        start = len(self.calls)
+        self.interrupt_at("dispatch")
+        self.assertFalse(marker.exists())
+        self.assertLess(self.calls.index("tree", start), self.calls.index("dispatch", start))
+        self.assertEqual((self.dispatches[-1]["base_sha"], len(self.merges)), (SQUASH, 1))
+
+    def test_s6_interrupted_merge_blocks_other_pr_on_moved_main(self):
+        self.interrupt_at("merge")
+        self.other_pr()
+        self.main = SQUASH
+        self.assertIn("merge_unknown", self.invoke().stderr)
+        marker, = self.state.rglob(ship.MERGE_UNKNOWN_FILE)
+        self.merged, self.parent = True, OTHER
+        self.assertIn("merge_parent_mismatch", self.invoke().stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual((len(self.dispatches), len(self.merges)), (1, 1))
+
+    def test_s6_unreadable_pending_merge_stops_before_hosted_reads(self):
+        self.interrupt_at("merge")
+        self.other_pr()
+        record, = self.state.rglob(f"ship-{HEAD}.json")
+        marker = record.parent / ship.MERGE_UNKNOWN_FILE
+        for content in (b"{", b"{}", b'{"head":"invalid","pr":7,"time":1}'):
+            marker.write_bytes(content)
+            reads = len(self.gh_requests)
+            self.assertIn(f"merge_unknown {marker.name}", self.invoke().stderr)
+            self.assertEqual((marker.read_bytes(), len(self.gh_requests)), (content, reads))
+        self.assertEqual((len(self.dispatches), len(self.merges)), (1, 1))
 
     def test_s6_open_after_merge(self):
         self.merge_result = "open"

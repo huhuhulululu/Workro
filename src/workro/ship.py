@@ -40,6 +40,8 @@ MERGE_SCRIPT = ROOT / "scripts/ops/merge-pr.sh"
 DEPLOY_GATE_SCRIPT = ROOT / "scripts/lib/deploy_gate.py"
 WORKFLOW = ".github/workflows/merge-gate.yml"
 CONTEXT = "workro/ship"
+MERGE_OUTCOME_SECONDS = 120
+MERGE_UNKNOWN_FILE = "merge-unknown.json"
 _DEPLOY_GATE_MODULE = None
 
 
@@ -544,7 +546,7 @@ class Hosted:
         with self.read_deadline(deadline):
             return wait_for(probe, deadline, interval, reason)
 
-    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", missing_head=None):
+    def api_endpoint(self, full_endpoint, body=None, *, reason="api_failed", missing_head=None, timeout=None):
         args = ["gh", "api", full_endpoint, "--hostname", self.host]
         data = None
         if body is not None:
@@ -573,6 +575,8 @@ class Hosted:
             return doc
 
         # A request with a body writes, except for a query. A write is sent once.
+        if timeout is not None:
+            return read(timeout)
         if self.interval is not None and (body is None or full_endpoint == "graphql"):
             return self.repeat(read)
         raw = command(args, reason, env=self.env, data=data)
@@ -581,24 +585,28 @@ class Hosted:
         except (ValueError, RecursionError):
             raise Refused(reason) from None
 
-    def api(self, endpoint, body=None, *, reason="api_failed", missing_head=None):
+    def api(self, endpoint, body=None, **options):
         url = endpoint if endpoint == "graphql" else f"repos/{self.repo}/{endpoint}"
-        return self.api_endpoint(url, body, reason=reason, missing_head=missing_head)
+        return self.api_endpoint(url, body, **options)
 
     def graphql(self, query, **variables):
         response = self.api("graphql", {"query": query, "variables": variables}, reason="checks_unverified")
         require(not response.get("errors"), "checks_unverified")
         return response["data"]
 
-    def main_sha(self):
-        ref = self.api("git/ref/heads/main")
+    def main_sha(self, *, timeout=None):
+        ref = self.api("git/ref/heads/main", timeout=timeout)
         require(ref["ref"] == "refs/heads/main" and ref["object"]["type"] == "commit", "invalid_main")
         return sha(ref["object"]["sha"], "invalid_main")
 
-    def pull(self, task, *, queued=False, merged=False, allow_open=False):
-        pr = self.api(f"pulls/{task.pr}", reason="queued_head_not_open" if queued else "pr_unverified")
-        require(pr["number"] == task.pr and pr["base"]["ref"] == "main"
+    def pull_info(self, number, *, reason="pr_unverified", timeout=None):
+        pr = self.api(f"pulls/{number}", reason=reason, timeout=timeout)
+        require(type(pr["number"]) is int and pr["number"] == number and pr["base"]["ref"] == "main"
                 and pr["base"]["repo"]["full_name"].lower() == self.repo.lower(), "pr_mismatch")
+        return pr
+
+    def pull(self, task, *, queued=False, merged=False, allow_open=False):
+        pr = self.pull_info(task.pr, reason="queued_head_not_open" if queued else "pr_unverified")
         if allow_open and pr["state"] == "open" and pr["merged"] is False and pr["head"]["sha"] == task.head:
             return pr
         expected_state = "closed" if merged else "open"
@@ -795,9 +803,11 @@ class Hosted:
             seen.add(cursor)
 
     def verify_merge(self, task, main, tree):
-        pr = self.pull(task, merged=True)
+        return self.verify_squash(self.pull(task, merged=True), main, tree)
+
+    def verify_squash(self, pr, main, tree, *, timeout=None):
         commit = sha(pr["merge_commit_sha"], "merge_unverified")
-        squash = self.api(f"git/commits/{commit}")
+        squash = self.api(f"git/commits/{commit}", timeout=timeout)
         require(squash["sha"] == commit, "merge_unverified")
         require(len(squash["parents"]) == 1 and squash["parents"][0]["sha"] == main, "merge_parent_mismatch")
         require(squash["tree"]["sha"] == tree, "merge_tree_mismatch")
@@ -1041,13 +1051,16 @@ def prepare(hosted, journal, engine, scratch, main, tasks, *, retry=True):
     the read-only preflight keeps checking the recorded attempt as it stands."""
     phase = journal.phase()
     previous = GateBinding.parse(journal.record) if journal.record is not None else None
-    if retry and phase == "merging":
+    if retry and phase == "merging" and journal.record.get("merge_outcome") != "merged":
         # A live merge child still holds the lock. Only the same open head can retry.
         require((previous.repo, previous.pr) == (hosted.repo.lower(), tasks[-1].pr), "pr_mismatch")
         require(previous.heads == [task.head for task in tasks], "heads_mismatch")
         if not hosted.pull(tasks[-1], merged=True, allow_open=True)["merged"]:
-            journal.save(phase="commented")
-            phase = "commented"
+            outcome = settle_merge(journal.directory, hosted, previous)
+            require(outcome in ("open", "merged"), "merge_unverified")
+            if outcome == "open":
+                journal.save(phase="commented")
+                phase = "commented"
     recovering = phase in ("merging", "complete")
     basis = previous.main if recovering else main
     stale = False
@@ -1101,6 +1114,131 @@ def merge_precheck(hosted, snapshot, binding, task):
             if reason == "denylist_hit" and (not paths or paths.isprintable()):
                 raise Refused(reason, detail=paths) from None
         raise
+
+
+# A silent gh exit can leave a successful tier summary as the final stdout line.
+# Only recognize refusals printed before merge-pr.sh issues the request.
+MERGE_PRE_REQUEST = re.compile(
+    r"merge-pr: (?:gate record missing"
+    r"|invalid (?:tier|PR number|head SHA|run id|batch head SHA)(?:: .+)?"
+    r"|duplicate head SHA: .+|(?:batch )?fetch failed(?: for .+)?(?: \(batch: .+\))?"
+    r"|(?:batch )?merge-tree conflict(?: for .+)?(?: \(batch: .+\))?"
+    r"|batch commit-tree failed(?: \(batch: .+\))?|cannot check ancestry for .+|head already in origin/main: .+"
+    r"|gh not found|cannot read workflow run [0-9]+|workflow run [0-9]+ refused: .+"
+    r"|artifact merge-gate-record .+|cannot verify GitHub main SHA"
+    r"|fetched origin/main [a-f0-9]{40} != GitHub main [a-f0-9]{40}, refusing"
+    r"|gate record refused: .+|hosted gate record refused: .+|cannot read PR [0-9]+(?: title)?"
+    r"|head is .*, expected [a-f0-9]{40}|PR [0-9]+ base or state invalid|cannot read review threads"
+    r"|more than 100 threads, refusing|incomplete review threads, refusing"
+    r"|[0-9]+ unresolved review thread\(s\) on PR [0-9]+, refusing|cannot read head commit message"
+    r"|denylist unavailable|denylist refused: .+|cannot scan merge tree for denylist|cannot read PR commits for denylist"
+    r"|(?:deploy_config_invalid|deploy_tilde_unsupported|deploy_root_unavailable|deploy_root_unset"
+    r"|deploy_home_invalid|trusted_actors_invalid|trusted_signers_invalid|high_tier_paths_invalid"
+    r"|merger_missing|merger_invalid|merger_untrusted|invalid_head|invalid_tier|invalid_caller"
+    r"|api_failed|changed_files_incomplete|statuses_unverified|statuses_snapshot_unstable"
+    r"|review_not_success|blind_not_success|signature_not_success|signature_failed|signature_untrusted"
+    r"|signer_matches_merger): .+|main moved before merge \([a-f0-9]{40} -> [a-f0-9]{40}\), refusing)"
+)
+
+
+def merge_refused_before_request(exc):
+    if not isinstance(exc, CommandFailed) or exc.result.returncode != 9:
+        return False
+    lines = exc.result.stdout.decode("utf-8", errors="replace").splitlines()
+    return bool(lines and MERGE_PRE_REQUEST.fullmatch(lines[-1]))
+
+
+SQUASH_MISMATCH = ("merge_parent_mismatch", "merge_tree_mismatch")
+
+
+def settle_merge(directory, hosted, binding, *, recovering=False):
+    """Wait under repo.lock, even if the earlier gate consumed the ship timeout."""
+    head = binding.heads[-1]
+    deadline = time.monotonic() + MERGE_OUTCOME_SECONDS
+    while True:
+        final = time.monotonic() >= deadline
+        # Start a fresh observation at the deadline. This loop owns retries so a
+        # failed final observation cannot borrow an earlier open result.
+        read_until = time.monotonic() + READ_TIMEOUT if final else deadline
+
+        def timeout():
+            left = read_until - time.monotonic()
+            require(left > 0, "merge_unknown")
+            return min(READ_TIMEOUT, left)
+
+        try:
+            pr = hosted.pull_info(binding.pr, timeout=timeout())
+            if pr["state"] == "closed" and pr["merged"] is False:
+                return "closed"
+            if sha(pr["head"]["sha"], "pr_unverified") != head:
+                return "changed"
+            if pr["state"] == "closed" and pr["merged"] is True:
+                if recovering:
+                    hosted.verify_squash(pr, binding.main, binding.squash_tree, timeout=timeout())
+                return "merged"
+            require(pr["state"] == "open" and pr["merged"] is False, "pr_unverified")
+            if hosted.main_sha(timeout=timeout()) == binding.main and final:
+                return "open"
+        except (Refused, KeyError, TypeError, AttributeError, IndexError) as exc:
+            if isinstance(exc, Refused) and str(exc) in SQUASH_MISMATCH:
+                return str(exc)
+        if final:
+            break
+        time.sleep(min(hosted.interval, max(0, deadline - time.monotonic())))
+
+    marker = directory / MERGE_UNKNOWN_FILE
+    if not os.path.lexists(marker):
+        data = dict(pr=binding.pr, head=head, main=binding.main, time=datetime.now().timestamp())
+        try:
+            save_file(marker, accept_core._canonical_json_bytes(data))
+        except OSError:
+            # The durable merging record still guards the next call.
+            print(f"workro-ship: cannot write {marker.name}", file=sys.stderr)
+    raise Refused("merge_unknown")
+
+
+def recover_merges(directory, hosted, target):
+    """Resolve the marker first, then any other merges interrupted before writing one."""
+    marker = directory / MERGE_UNKNOWN_FILE
+    marked = None
+    if os.path.lexists(marker):
+        try:
+            data = read_json(marker, "merge_unknown")
+            require(type(data.get("pr")) is int and data["pr"] > 0 and type(data.get("time")) in (int, float)
+                    and 0 < data["time"] < math.inf, "merge_unknown")
+            marked = directory / f"ship-{sha(data.get('head'), 'merge_unknown')}.json"
+        except Refused:
+            raise Refused("merge_unknown", detail=marker.name) from None
+
+    paths = [marked] if marked else []
+    paths.extend(p for p in directory.iterdir() if p != marked and re.fullmatch(r"ship-[a-f0-9]{40}\.json", p.name))
+    for path in paths:
+        try:
+            record = read_json(path, "merge_unknown")
+            settled = record.get("merge_outcome") in ("closed", "changed", "merged")
+            if path != marked and (record.get("phase") != "merging" or settled):
+                continue
+            binding = GateBinding.parse(record)
+            head = binding.heads[-1]
+            require(binding.repo == hosted.repo.lower() and path.name == f"ship-{head}.json", "merge_unknown")
+            if path == marked:
+                require((data["pr"], data["head"], data.get("main")) == (binding.pr, head, binding.main), "merge_unknown")
+            elif (binding.pr, head) == (target.pr, target.head):
+                continue  # prepare resumes this journal under both locks.
+        except Refused:
+            raise Refused("merge_unknown", detail=marker.name if path == marked else path.name) from None
+
+        outcome = settle_merge(directory, hosted, binding, recovering=True)
+        if outcome == "open":
+            record.update(phase="commented")
+        else:
+            # Only the original task has the evidence needed to finish its mail and status.
+            record.update(merge_outcome="merged" if outcome in SQUASH_MISMATCH else outcome)
+        save_file(path, accept_core._canonical_json_bytes(record))
+        if path == marked:
+            marker.unlink()
+        if outcome in SQUASH_MISMATCH:
+            raise Refused(outcome)
 
 
 def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, interval):
@@ -1168,24 +1306,23 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     require(durations, "required_checks_changed")
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
-    journal.save(phase="merging", durations=durations)
+    journal.save(phase="merging", durations=durations, merge_outcome=None)
     env = dict(hosted.env, WORKRO_OPS_ENGINE=snapshot.engine, WORKRO_OPS_REPO=hosted.repo)
     tier_arg = "high" if task.risk == "high" else "normal"
     try:
         command([str(MERGE_SCRIPT), "--tier", tier_arg, str(task.pr), task.head, "--run", str(run_id), *binding.heads[:-1]],
                 "merge_failed", env=env, timeout=600, pass_fds=lock_fds)
-    except CommandFailed as exc:
-        # A signal can leave a merge child running. Retry only after a normal exit.
-        if exc.result.returncode < 0:
-            raise
-        try:
-            hosted.pull(task)
-        except (Refused, KeyError, TypeError, AttributeError) as failed:
-            if isinstance(failed, ReadFailed):
-                exc.detail = failed.detail
-        else:
+    except Refused as exc:
+        if merge_refused_before_request(exc):
             journal.save(phase="commented")
-        raise
+            raise
+        outcome = settle_merge(journal.directory, hosted, binding)
+        if outcome == "open":
+            journal.save(phase="commented")
+            raise
+        if outcome != "merged":
+            journal.save(merge_outcome=outcome)
+            raise
     return journal.complete(binding, run_id, decision, durations)
 
 
@@ -1282,6 +1419,8 @@ def main(argv=None):
         require(not directory.is_symlink(), "invalid_ship_state")
         # A taken lock must cost no hosted read, so main is read under the repo lock.
         with repo_lock(directory, readonly=args.check_only) as repo_fds:
+            if not args.check_only:
+                recover_merges(directory, hosted, target)
             main_sha = hosted.main_sha()
             with main_lock(directory, main_sha, readonly=args.check_only) as main_fds:
                 journal = Journal(directory, target, hosted)
