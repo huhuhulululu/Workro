@@ -2140,6 +2140,16 @@ class _GoDeps:
                 break
         raise entry.PhaseRefused("awaiting_files", self.resume_command())
 
+    def announce_run(self, run_id):
+        try:
+            if sys.stderr is None:
+                raise OSError("standard error is closed")
+            print(f"workro go: run {run_id}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            # print() would send later messages to standard output, or fail again
+            # and change the outcome or the exit code of the run.
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
     def announce_state_dir(self, state_dir):
         def register(timeout):
             host_reservations.register_state_dir(state_dir, config_dir=resolve_config_dir(), lock_timeout_s=timeout)
