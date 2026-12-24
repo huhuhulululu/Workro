@@ -42,14 +42,16 @@ class ShipFix(unittest.TestCase):
                 self.after_merge()
         return result
 
-    def install_stubs(self, *, resolved=True, content="synthetic text", git_path=CHANGE):
+    def install_stubs(self, *, resolved=True, content="synthetic text", git_path=CHANGE, batch=None):
         root = self.cli.root
         pr = self.cli.gh(["api", f"repos/{REPO}/pulls/7"], None)
         threads = dict(totalCount=1, nodes=[dict(isResolved=resolved)])
         response = dict(data=dict(repository=dict(pullRequest=dict(reviewThreads=threads))))
         (root / "pr.json").write_text(json.dumps(pr), encoding="utf-8")
         (root / "threads.json").write_text(json.dumps(response), encoding="utf-8")
-        (root / "blob").write_text(content, encoding="utf-8")
+        if batch is None:
+            batch = f"{BASE} blob {len(content.encode('utf-8'))}\n{content}\n"
+        (root / "batch").write_text(batch, encoding="utf-8")
         (root / "denylist.txt").write_text("synthetic-marker\n", encoding="utf-8")
         gh = root / "gh"
         gh.write_text(f"""#!/bin/sh
@@ -69,7 +71,7 @@ case "$*" in
     *"rev-list --reverse {MAIN}..{HEAD}") echo {HEAD} ;;
     *"log -1 --format=%B {HEAD}") echo sample ;;
     *"ls-tree -r -z {TREE}") printf '100644 blob {BASE}\\t%s\\0' {shlex.quote(git_path)} ;;
-    *"cat-file -p {BASE}") cat "$WORKRO_CONFIG_DIR/blob" ;;
+    *"cat-file --batch") [ "$(cat)" = "{BASE}" ] || exit 1; cat "$WORKRO_CONFIG_DIR/batch" ;;
     *) exit 1 ;;
 esac
 """, encoding="utf-8")
@@ -157,6 +159,28 @@ esac
         self.assertNotIn("synthetic-marker", result.stderr)
         precheck = self.prechecks[-1]
         self.assertEqual((precheck.returncode, precheck.stdout, precheck.stderr), (9, b"denylist_hit\n", b""))
+
+    def test_s4_malformed_batch_answer_refuses(self):
+        content = "synthetic text"
+        size = len(content)
+        complete = f"{BASE} blob {size}\n{content}\n"
+        answers = dict(
+            missing=f"{BASE} missing\n",
+            short_content=f"{BASE} blob {size + 2}\n{content}\n",
+            no_line_feed=f"{BASE} blob {size}\n{content}",
+            other_id=f"{OTHER} blob {size}\n{content}\n",
+            type_tree=f"{BASE} tree {size}\n{content}\n",
+            second_answer=complete + complete,
+        )
+        for case, batch in answers.items():
+            with self.subTest(case=case):
+                self.install_stubs(batch=batch)
+                result = self.cli.invoke(check_only=True)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                precheck = self.prechecks[-1]
+                self.assertEqual((precheck.returncode, precheck.stdout, precheck.stderr),
+                                 (9, b"merge-pr: cannot scan merge tree for denylist\n", b""))
+        self.assertEqual(len(self.prechecks), len(answers))
 
     def test_s4_precheck_reads_snapshot_without_writing_engine_objects(self):
         base = self.cli.init_real_git()

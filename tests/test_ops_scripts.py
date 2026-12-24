@@ -2412,6 +2412,31 @@ sys.exit(1)
         calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls), calls)
 
+    def test_d5_merge_pr_denylist_missing_tree_object_refuses(self) -> None:
+        env, _, head_sha, _ = self._merge_fixture()
+        cfg = self._workro_config_dir(denylist_body=SYNTH_DENY_MARKER + "\n", name="workro-config-d5")
+        engine = Path(env["WORKRO_OPS_ENGINE"])
+        base_sha = _git(engine, "rev-parse", "origin/main", home=self.home)
+        blob_sha = _git(engine, "rev-parse", f"{head_sha}:feature.txt", home=self.home)
+
+        def pre_check():
+            return subprocess.run(
+                ["bash", str(MERGE_PR), "42", head_sha, "--pre-check-only", base_sha],
+                env=dict(env, WORKRO_CONFIG_DIR=str(cfg)),
+                capture_output=True,
+                text=True,
+            )
+
+        res_ok = pre_check()
+        self.assertEqual((res_ok.returncode, res_ok.stdout), (0, ""), res_ok.stderr)
+        (engine / ".git" / "objects" / blob_sha[:2] / blob_sha[2:]).unlink()
+        res = pre_check()
+        self.assertEqual(
+            (res.returncode, res.stdout),
+            (9, "merge-pr: cannot scan merge tree for denylist\n"),
+            res.stderr,
+        )
+
     def test_d1_merge_pr_denylist_missing_or_unreadable_refuses(self) -> None:
         env, calls_log, head_sha, merge_tree = self._merge_fixture()
         gate = self._write_gate_record(self.root / "d1-missing.gate", merge_tree)
