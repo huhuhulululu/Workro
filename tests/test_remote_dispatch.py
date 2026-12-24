@@ -7197,6 +7197,11 @@ class RunWaitProcessGroupTests(unittest.TestCase):
         # Check the grandchild by pid too: it must be gone whichever group it ended up in.
         self.assertTrue(self._is_alive(os.getpid()))
         self.assertIn(os.getpid(), self._live_members(os.getpgid(0)))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not self._is_alive(grandchild) and self._live_members(pgid) == []:
+                return
+            time.sleep(0.01)
         self.assertFalse(self._is_alive(grandchild), f"grandchild {grandchild} still running")
         self.assertEqual(self._live_members(pgid), [])
 
