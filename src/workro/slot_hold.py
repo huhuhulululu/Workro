@@ -510,7 +510,13 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                                 noted_branches.add(target)
                         return sh(cmd, dispatch_env)
 
-                    exec_local._atomic_write_bytes(str(sf), spec_fn(attempt, placement).encode("utf-8"))
+                    spec = spec_fn(attempt, placement)
+                    if reworking:
+                        if not spec.endswith("\n"):
+                            spec += "\n"
+                        spec += (f"Add new commits on top of {base_sha}. Never amend, rebase, squash, reset or force push: "
+                                 "that commit must stay an ancestor of the branch head.\n")
+                    exec_local._atomic_write_bytes(str(sf), spec.encode("utf-8"))
                     disp = run_json(
                         [*base, "dispatch", nid, "--spec-file", str(sf), *overrides,
                          *(["--branch", branch] if reworking or undelivered else []),

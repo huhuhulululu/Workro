@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE = "order-impl"
 TIP = "c" * 40
 NONE = "claude_cloud_no_delivery:session=ended:branch_sha=absent"
+REWORK_RULE = ("Add new commits on top of {}. Never amend, rebase, squash, reset or force push: "
+               "that commit must stay an ancestor of the branch head.")
 
 
 class Killed(BaseException):
@@ -595,6 +597,23 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.rows(dict(type="reject", reason="review_rework", commit=tip, status="rejected"))
         self.revision = (tip, " Feedback: keep whitespace.")
 
+    def test_rework_spec_names_its_base_for_every_writer_placement(self):
+        for placement in ("local", "remote-a", "agy_cloud", "cursor_cloud", "claude_cloud"):
+            with self.subTest(placement=placement):
+                self.tearDown()
+                self.setUp()
+                self.assertIsNotNone(self.drive(DELIVERS), self.stderr)
+                self.assertEqual(self.specs, ["Fixture task.\n"])
+                self._reject()
+                self.kill = ("dispatch", 1)
+                second_round = dict(DELIVERS, lane_placements={lane: placement for lane in self.lanes})
+                with self.assertRaises(Killed):
+                    self.drive(DELIVERS, second_round)
+                cmd = self.calls[-1]
+                self.assertEqual(cmd[cmd.index("--base-sha") + 1], TIP)
+                spec = Path(cmd[cmd.index("--spec-file") + 1]).read_text()
+                self.assertEqual(spec.splitlines().count(REWORK_RULE.format(TIP)), 1)
+
     def test_attempts_without_a_delivery_are_not_rounds(self):
         script = (cloud(), cloud(), DELIVERS, DELIVERS, DELIVERS, DELIVERS)
         for _round in range(3):
@@ -619,7 +638,10 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 self.assertIsNotNone(self.drive(), self.stderr)
                 for call in [call for call in self.calls if call[0] == "dispatch"][1:]:
                     self.assertEqual(call[call.index("--base-sha") + 1], TIP)
-                self.assertEqual(self.specs[1:], ["Fixture task. Feedback: keep whitespace.\n"] * 2)
+                self.assertEqual(self.specs[0], "Fixture task.\n")
+                self.assertEqual(self.specs[1:], [
+                    f"Fixture task. Feedback: keep whitespace.\n{REWORK_RULE.format(TIP)}\n"
+                ] * 2)
                 self.assertAlmostEqual(self.review_state["spent"], 80.0, delta=5.0)
                 self.assertEqual(self.review_state["writer_expiry_attempt"], 3)
 
@@ -672,6 +694,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
         self.assertEqual(self.events("worker_release")[-1]["attempt"], 3)
         self.assertIsNotNone(self.drive(), self.stderr)
         self.assertEqual(self.attempts(), [1, 2, 3, 4])
+        self.assertEqual(self.specs[-1].splitlines().count(REWORK_RULE.format(self.base)), 1)
 
     def test_kill_and_resume_make_the_same_attempts(self):
         for first in (cloud(), stall()):

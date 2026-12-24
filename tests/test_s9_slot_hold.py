@@ -555,6 +555,7 @@ class SlotHoldTests(TestCase):
 
     def test_review_is_routed_again_when_its_seat_is_taken_before_submit(self):
         placement, launched, routes = self._drive_after_seat_loss("review")
+        self.assertEqual((self.root / "run" / "fixture-review-spec.md").read_bytes(), b"Fixture task.\n")
         self.assertEqual((placement, routes), ("local", ["local_audit", "audit_b"]))
         self.assertEqual(launched, [{"local_audit": 1, "audit_b": 1}])
 
