@@ -423,7 +423,7 @@ class RemoteLoadRouteTests(unittest.TestCase):
                 self.fail(err.getvalue())
         self.assertTrue(result["routed"])
         self.assertEqual(shell.call_count, 2)
-        sleep.assert_called_once_with(0.25)
+        sleep.assert_called_once_with(3)
 
     def test_b6_huge_json_integer_is_an_invalid_threshold(self):
         raw = json.loads(json.dumps({readings.REMOTE_LOAD_LIMIT_KEY: {"value": {"writer": 10**400, "review": 4}}}))

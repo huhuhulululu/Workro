@@ -1013,7 +1013,7 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
 
         with patch.dict(run_json.__globals__, sh=sh):
             result = run_json([*base, "route", node], {}, str(self.config_dir), f"route {node}", [*base, "status"],
-                              capacity_wait=5)
+                              capacity_wait=15)
         self.assertEqual([self._rows(doc).get(lane) for doc in refusals], ["lane_inflight_cap"] * 2)
         (line,) = self._waits()
         self.assertEqual((line["node"], line["status"], line["reason"]), (node, "waiting", "lane_inflight_cap"))

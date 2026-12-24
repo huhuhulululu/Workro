@@ -53,12 +53,12 @@ class WaitSubmitProofTests(unittest.TestCase):
     def test_a_busy_route_is_repeated_until_routed(self) -> None:
         routed = {"routed": True, "decision": {"placement": "local"}}
         calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), (0, routed))
-        self.assertEqual((calls, pauses, answer), (2, [0.25], routed), err)
+        self.assertEqual((calls, pauses, answer), (2, [5.0], routed), err)
 
     def test_a_busy_route_stops_at_the_deadline(self) -> None:
         calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=0.6)
-        self.assertEqual((calls, answer), (3, None))
-        self.assertEqual(pauses[:2], [0.25, 0.25])
+        self.assertEqual((calls, answer), (1, None))
+        self.assertEqual(pauses, [0.6])
         self.assertAlmostEqual(sum(pauses), 0.6)
         self.assertIn("backpressure", err)
 
@@ -85,7 +85,7 @@ class WaitSubmitProofTests(unittest.TestCase):
         for extra in ({}, {"receipt": RECEIPT}):
             with self.subTest(extra=extra):
                 calls, pauses, answer, err = self.drive(DISPATCH, (1, {**BUSY_DISPATCH, **extra}), (0, STARTED))
-                self.assertEqual((calls, pauses, answer), (2, [0.25], STARTED), err)
+                self.assertEqual((calls, pauses, answer), (2, [5.0], STARTED), err)
 
     def test_c_other_waits_keep_their_pause_with_or_without_the_list(self) -> None:
         def held(reason):
@@ -94,13 +94,22 @@ class WaitSubmitProofTests(unittest.TestCase):
 
         for doc, pause in (
             (held("local_saturated"), host_busy.PAUSE_S),
-            (held("pool_cap_reached"), 0.25),
-            ({"dispatched": False, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}, 0.25),
+            (held("pool_cap_reached"), 5.0),
+            ({"dispatched": False, "dispatch_outcome": "refused", "reason": "workro_inflight_cap"}, 5.0),
         ):
             for extra in ({}, {"excluded": EXCLUDED}):
                 with self.subTest(reason=doc["reason"], extra=extra):
                     calls, pauses, answer, err = self.drive(DISPATCH, (1, {**doc, **extra}), (0, STARTED))
                     self.assertEqual((calls, pauses, answer), (2, [pause], STARTED), err)
+
+    def test_waitable_sixty_second_cap_asks_thirteen_times_then_waits_for_a_free_seat(self) -> None:
+        routed = {"routed": True, "decision": {"placement": "local"}}
+        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), wait=60.0)
+        self.assertIsNone(answer)
+        self.assertLessEqual(calls, 13)
+        self.assertAlmostEqual(sum(pauses), 60.0)
+        calls, pauses, answer, err = self.drive(ROUTE, (1, BUSY_ROUTE), (0, routed), wait=60.0)
+        self.assertEqual((calls, pauses, answer), (2, [5.0], routed), err)
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ class LocalLoadTests(unittest.TestCase):
             routed = run_json(["route", args[0]["id"]], {}, "cfg", "route", ["status"], capacity_wait=3, invoke=invoke)
         self.assertEqual(results[0]["reason"], "no_legal_candidate")
         self.assertIn("local_host_load", [row["reason"] for row in results[0]["excluded"]])
-        sleep.assert_called_once_with(0.25)
+        sleep.assert_called_once_with(3)
         self.assertEqual(routed["placement"], "local")
 
     def test_unreadable_or_invalid_load_blocks_local(self):

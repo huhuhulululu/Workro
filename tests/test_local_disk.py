@@ -463,7 +463,7 @@ class LocalDiskWaitAndDispatchTests(unittest.TestCase):
                 self.fail(err.getvalue())
         self.assertTrue(result["routed"])
         self.assertEqual(shell.call_count, 2)
-        sleep.assert_called_once_with(0.25)
+        sleep.assert_called_once_with(3)
 
     def test_dispatch_rename_guard_recognizes_local_disk_low(self):
         node, cfg, snap = _route_env(node_type="implement", include_remote=True)

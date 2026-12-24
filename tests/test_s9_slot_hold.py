@@ -492,7 +492,7 @@ class SlotHoldTests(TestCase):
         self._seed_unsettled_local_submit()
         self._set_limits(local_workers={"value": [1, 2], "source": "fixture"},
                          plane_caps={"value": {"local": 2, "cloud": 3, "remote": 3, "vm": 3}})
-        with self._start_driver("ledger-saturated", timeout=0.5) as (proc, err):
+        with self._start_driver("ledger-saturated", timeout=6.0) as (proc, err):
             stderr = self._result(proc, err, "ledger_submitted_saturated")
         self.assertGreaterEqual(self._dispatch_count(), 2)
         self.assertEqual(self._dispatch_count(), len(self._receipts()))
@@ -899,7 +899,7 @@ class SlotHoldTests(TestCase):
         self.assertEqual((rc, result["status"], result["route"]["lane"]), (0, "submitted", LOCAL_A), result)
         self.assertEqual(self._snapshot(), set())
         (self.root / "finish-worker").touch()
-        with self._start_driver(specs=(self._batch_spec("src/app.py"),), timeout=4) as (proc, err):
+        with self._start_driver(specs=(self._batch_spec("src/app.py"),), timeout=14) as (proc, err):
             self._result(proc, err, f"report {node} failed")
         key = self._claim_key(node)
         self.assertEqual(self._keys(f"dispatch-{node}-{LOCAL_A}"), {key})

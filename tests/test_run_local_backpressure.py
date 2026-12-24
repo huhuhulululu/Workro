@@ -408,7 +408,7 @@ class RunJsonLocalBackpressureTests(unittest.TestCase):
         self.assertIsNone(code, err)
         self.assertEqual(doc, ok)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(sleeps, [0.25])
+        self.assertEqual(sleeps, [5.0])
 
     def test_zero_exit_code_does_not_call_pause_seconds(self) -> None:
         ok = {"routed": True, "decision": {"placement": "local"}}
