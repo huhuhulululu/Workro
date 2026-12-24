@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 67986ab4391fb5e1bb1a6a00
+SHA: 25b3fd4b46a0ca7ac30d8af2dd2d48d58f31293c
+No blocking findings.
+Goal comparison: the task text omits every journal whose status is "done", while the goal asks for runs that have not finished ("进程已经不在、却还没有结束的运行"). entry._run writes status=done with phase=split or phase=drive after handoff or split completes, so a run killed there is unfinished but the literal task text would hide it. src/workro/interrupted.py:42 treats only phase=ship with status=done as finished, so the diff follows the goal. No code change needed.
+NOTE src/workro/interrupted.py:61: stopped_for_s uses the newer of the journal and ledger mtimes, not the journal mtime alone as the task text says. This is closer to the goal ("停了多久"), because the journal is not rewritten while drive runs.
+NOTE src/workro/interrupted.py:53: _ledger_mtime catches only OSError. A journal whose state_dir contains a NUL character raises ValueError and aborts the whole scan with exit 2. A lone surrogate in reason also makes the output step fail with exit 2. Both were reproduced with hand-made journals; no normal writer path producing them was found. Skipping only the bad row would be safer.
+NOTE src/workro/interrupted.py:105: run is taken from the journal but resume_command uses the directory name. They are equal for runs created by go, and differ only for a hand-edited journal.
+NOTE src/workro/interrupted.py:24: _workro_bin, the state root default and the resume argv are copies of the helpers in cli.py, because this module must not import cli. They match today and need to be kept in step.
+Checks: tests/test_interrupted.py 13 of 13 pass. The command was also run through cli.main with --state-dir, with WORKRO_STATE_DIR, with an empty entry directory and with a missing root; no files were created.
+Full suite, run per module: 12 modules have failing tests, and the same tests fail on base 0bba0b2c in this container (rsync is missing and tests run as root). 12 tests in tests/test_s1b_go.py exceed a 25 s limit on both head and base, so they give no result here.
