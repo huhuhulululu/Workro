@@ -435,7 +435,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         return path
 
-    def _session_git(self, *, branch: str, trailer: str, current: Dict[str, str], clock: Optional[Dict[str, float]] = None, step: float = 0.0, descends: bool = True):
+    def _session_git(self, *, branch: str, trailer: str, current: Dict[str, str], clock: Optional[Dict[str, float]] = None, step: float = 0.0, descends: bool = True, diff_rows=None):
         def runner(cmd, cwd=None, env=None, timeout=None):
             if clock is not None and step:
                 clock["now"] += step
@@ -461,8 +461,9 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             if "merge-base" in argv:
                 return exec_local.CommandResult(0 if descends else 1, "", "")
             if "diff" in argv:
-                row = f":100644 100644 {'a' * 40} {'b' * 40} M\x00src/app.py\x00"
-                return exec_local.CommandResult(0, row, "")
+                rows = diff_rows if diff_rows is not None else (("100644", "100644", "M", "src/app.py"),)
+                raw = "".join(f":{om} {nm} {'a' * 40} {'b' * 40} {status}\x00{path}\x00" for om, nm, status, path in rows)
+                return exec_local.CommandResult(0, raw, "")
             return exec_local.CommandResult(1, "", "unexpected git")
 
         return runner
@@ -493,7 +494,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(res.status, "submitted", res.reason)
         self.assertEqual(captured[0]["base"], moved)
 
-    def _collect_off_base(self, name: str, session: Optional[str]):
+    def _collect_off_base(self, name: str, session: Optional[str], *, descends: bool = False, diff_rows=None):
         captured: List[Dict[str, Any]] = []
         ledger = Ledger(str(self.root / f"state_{name}"))
         res = cursor_cloud.execute_cursor_cloud(
@@ -509,7 +510,8 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
             res, ledger=ledger, placement="claude_cloud", config_dir=self.config_dir,
             timeout_s=30.0, poll_s=1.0,
             git_runner=self._session_git(
-                branch=captured[0]["branch_out"], trailer=captured[0]["attempt_uuid"], current={"sha": _SHA_A}, descends=False,
+                branch=captured[0]["branch_out"], trailer=captured[0]["attempt_uuid"], current={"sha": _SHA_A},
+                descends=descends, diff_rows=diff_rows,
             ),
             now=1700000010.0, sleep_fn=slp, monotonic_fn=mono,
         )
@@ -531,6 +533,28 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 for ev in after:
                     self.assertEqual((ev["attempt"], ev["fence"], ev["sample_ref"]), (sub["attempt"], sub["fence"], sub["sample_ref"]))
                 self.assertFalse(scheduler.is_unconfirmed_writer_receipt(rec, sub, following_events=after))
+
+    def test_all_three_refusal_reasons_settle_only_for_ended_claude_session(self) -> None:
+        rows = {
+            "cursor_head_not_descendant": ((_SRC_MOD := ("100644", "100644", "M", "src/app.py")),),
+            "cursor_empty_change": (),
+            "cursor_out_of_scope": (("100644", "100644", "M", "README.md"),),
+        }
+        for reason, diff_rows in rows.items():
+            for phase in ("ended", "running", None):
+                with self.subTest(reason=reason, phase=phase):
+                    cres, sub, after = self._collect_off_base(
+                        f"reason-{reason}-{phase}", phase,
+                        descends=(reason != "cursor_head_not_descendant"), diff_rows=diff_rows,
+                    )
+                    if phase == "running":
+                        self.assertEqual((cres.outcome, cres.reason), ("timeout", "claude_cloud_collect_timeout"))
+                        self.assertFalse(any(ev["type"] in ("worker_release", "release") for ev in after))
+                        continue
+                    self.assertEqual((cres.outcome, cres.reason), ("failed", reason))
+                    expected = ["receipt", "worker_release", "release"] if phase == "ended" else ["receipt"]
+                    self.assertEqual([ev["type"] for ev in after], expected)
+                    self.assertEqual(after[0]["state"], "failed" if phase == "ended" else "writer_unconfirmed")
 
     def test_off_base_push_without_terminal_session_stays_unconfirmed(self) -> None:
         from workro import scheduler
