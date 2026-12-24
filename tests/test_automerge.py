@@ -695,7 +695,7 @@ elif cmd == "dispatch":
     orca_cfg["tasks"][did] = f"task_{{nid}}_{{att}}"
     if is_rev:
         vp = exec_local.verdict_path_for(sd, nid, nid, att); Path(vp).parent.mkdir(parents=True, exist_ok=True)
-        tip, dec = ({tip1!r}, "reject: fix formatting") if nid.endswith("-rev") else ({tip2!r}, "approve")
+        tip, dec = ({tip1!r}, "reject:") if nid.endswith("-rev") else ({tip2!r}, "approve")
         Path(vp).write_text(json.dumps({{"repo": ho["repo"], "base": ho["base_sha"], "tip": tip, "diff_sha256": "c" * 64, "verdict": dec}}), encoding="utf-8")
         orca_cfg["inbox_payloads"][did] = {{"taskId": f"task_{{nid}}_{{att}}", "dispatchId": did, "outcome": "succeeded", "reportPath": vp}}
     else:

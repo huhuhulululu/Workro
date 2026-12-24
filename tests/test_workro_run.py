@@ -316,6 +316,8 @@ elif cmd == "route":
         time.sleep(float(cfg["route_delay_s"]))
     placement = cfg.get("impl_placement", "local") if not is_rev else cfg.get("review_placement", "local")
     family = {{"blind_secondary": "google", "security": "xai"}}.get(ho.get("review_role"), "anthropic") if ho["risk_tier"] == "high" and is_rev else (cfg.get("review_family", "fam-b") if is_rev else cfg.get("impl_family", "fam-a"))
+    if not is_rev and "impl_rework_family" in cfg and db.get("attempts", {{}}).get(nid, 1) >= 2:
+        family = cfg["impl_rework_family"]
     if is_rev and ho["writer_node"]["actual_family"] == family:
         print(json.dumps({{"routed": False, "reason": "no_legal_candidate"}}))
         raise SystemExit(1)
@@ -363,6 +365,8 @@ elif cmd == "dispatch":
         did += "_retry"
     wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
     binding = {{}} if is_rev else {{"attempt": cur_att, "fence": cur_att, "branch": "workro/" + nid}}
+    if not is_rev and rt["family"] in cfg.get("impl_models", {{}}):
+        binding.update(model=cfg["impl_models"][rt["family"]], effort="high")
     append_ledger({{"type": "submit", "node": nid, **binding, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": rt["family"], "risk": ho["risk_tier"], "sample_ref": did}})
     if is_rev:
         vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
@@ -1069,6 +1073,8 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         self._write_stubs(workro_overrides={
             "track_attempts": True,
             "impl_family": "openai",
+            "impl_rework_family": "google",
+            "impl_models": {"openai": "gpt-6.2-astra", "google": "gemini-4-neon"},
             "review_family": "anthropic",
             "review_verdict": "reject: fix note.txt",
             "impl_report_fail_attempt": 2,
@@ -2689,10 +2695,35 @@ class _WorkroRunRealEndToEndBase:
         subprocess.run(["git", "-C", str(work), "push", "-q", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
         return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
 
-    def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None):
+    def _enable_rework_peer_writers(self, first_writer="openai") -> None:
+        """Add a google writer beside codex, so a refused round has another legal family to go to."""
+        routing_path = self.cfg_dir / "routing.json"
+        lanes_path = self.cfg_dir / "lanes.json"
+        routing = json.loads(routing_path.read_text())
+        lanes = json.loads(lanes_path.read_text())
+        impl = next(rating for rating in routing["ratings"] if rating.get("task_type") == "implement")
+        cloud_lane = lanes["lanes"][0]
+        routing["ratings"].append(dict(
+            impl, id="impl-agy", agent="agy", family="google", group="Gemini Models", model="gemini-4-neon",
+            source="catalog/model-info.json#gemini-4-neon/high", effort="high", priority=1,
+        ))
+        if first_writer == "google":
+            impl["priority"] = 2
+        routing["groups"]["Gemini Models"] = ["google"]
+        routing["group_members"]["Gemini Models"] = ["acct-g1"]
+        lanes["lanes"].append(dict(cloud_lane, id="agy-rework-google", agent="agy", orca_agent="antigravity", account_lane="agy", priority=1))
+        routing_path.write_text(json.dumps(routing))
+        lanes_path.write_text(json.dumps(lanes))
+        with self.cap_script.open("a") as capacity:
+            capacity.write(
+                "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n"
+            )
+
+    def _rework_run(self, decisions, *, rework_wait="", extra_args=(), review_budget=None, first_writer="openai"):
         # Each script invocation reports the tip for its own attempt-numbered branch (real pushed commits).
         wrapper = self.tmp / "dispatch.sh"
         tip, _ = self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
+        self._enable_rework_peer_writers(first_writer)
         self.attempt_tips = {2: self._push_child(tip, "workro/r-impl-attempt-2")}
         self.attempt_tips[3] = self._push_child(self.attempt_tips[2], "workro/r-impl-attempt-3")
         # rework_wait runs only in the attempt-2 `wait`, i.e. after the rework writer was confirmed submitted.
@@ -3016,12 +3047,20 @@ raise SystemExit(cli.main(args))
         self.assertFalse(self.gh_log.exists())
 
     def test_second_valid_block_on_codex_stops_before_third_writer(self):
+        """Google is refused in prose, codex in JSON; the google quota is spent by then, so no writer is left."""
         block = json.dumps({"findings": [{"location": "note.txt:1", "invariant": "keep whitespace", "reproducer": "compare indent"}]})
-        proc = self._rework_run(["reject: first finding", block])
+        spend_google = f"sed -i.bak 's/weekly 85%%/weekly 0%%/' {shlex.quote(str(self.cap_script))}"
+        proc = self._rework_run(["reject: first finding", block], first_writer="google", rework_wait=spend_google)
         self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("round 3 rewrite excluding writer family openai", proc.stderr)
         state = json.loads((self.state_dir / "runs/r/review-state.json").read_text())
         self.assertEqual(state["escalation"], "needs_human")
         self.assertFalse(self.gh_log.exists())
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertEqual([e["family"] for e in events if e["node"] == "r-impl" and e["type"] == "submit"], ["google", "openai"])
+        rejects = [e for e in events if e["node"] == "r-impl" and e.get("reason") == "review_rework"]
+        verdicts = [json.loads((self.state_dir / e["report_path"]).read_text())["verdict"] for e in rejects]
+        self.assertEqual(verdicts, ["reject: first finding", block])
 
     def test_second_block_escalates_writer_and_rebinds_review(self):
         """Two evidence-backed blocks escalate a non-openai writer to codex and rebind review.

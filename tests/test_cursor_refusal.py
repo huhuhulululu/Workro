@@ -740,7 +740,7 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
             f"#!/bin/sh\nexport FAKE_WAIT_COMMIT={tip2}\nexec {shlex.quote(str(FAKE_AGY_DISPATCH))} \"$@\"\n",
         )
         orca_cfg = json.loads(self.orca_state.read_text(encoding="utf-8"))
-        self.orca_state.write_text(json.dumps(dict(orca_cfg, decisions=["reject: fix edge case", "approve"])), encoding="utf-8")
+        self.orca_state.write_text(json.dumps(dict(orca_cfg, decisions=["reject:", "approve"])), encoding="utf-8")
         self._patch_throwaway_workro_virtual_sleep()
 
         sleep_log = self.tmp / "driver-sleeps.jsonl"
