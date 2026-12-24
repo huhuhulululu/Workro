@@ -1,0 +1,20 @@
+VERDICT: REJECT
+NONCE: cfbbeeae85df8dcd39e982ed
+SHA: 77b4867bc0d7731215e9006293afb91c6edb5c24
+Task text versus original goal: compared, no difference found.
+
+BLOCK 1 - behaviour outside the order is changed (interrupt handling)
+Location: src/workro/exec_local_report.py:622-647 and 693-694 (three "except BaseException" blocks, cleanup_interrupt, the late re-raise); pinned by tests/test_local_release_state.py test_stop_interruption_persists_unknown_submission_before_propagating.
+Invariant (goal): "Keep the change small: no refactoring, no change of behaviour outside this order."
+The order covers how an exit-0 answer of worker-release is read. It does not mention an interrupted release or stop command. Before this change a KeyboardInterrupt/SystemExit left record_worker_report at once. Now it is caught, release_failed and unknown_submitted are written, and it is raised again. This applies to every Orca, also when no state was ever read.
+Reproducer (run on base and head through the CLI flow of tests/test_dispatch_entry.py): dispatch impl-1; run "report" with exit_code 1 and a runner that raises KeyboardInterrupt on the first worker-release; then run the same "report" again with a runner that answers exit 0 "released".
+ - Base: after the interrupt the last row is still the submit. The second report gives status failed, release_status released, and "next" offers impl-1 attempt 2.
+ - Head: the interrupt writes receipt failed, worker_release release_failed, unknown_submitted. The second report is refused with reason unknown_submitted, and "next" says nothing claimable.
+So one Ctrl-C during cleanup, which a repeated report used to settle, now needs an operator release.
+Fix: remove the BaseException handling and its test. If holding the seat on an interrupt is wanted, it needs its own order.
+
+NOTE 1 - size: the diff is 416 added lines against "about 150 lines including tests". The interrupt handling is part of the excess.
+NOTE 2 - _safe_release_state_token replaces "-" by "_", so the reason does not name an unknown hyphenated state literally. retained and release_pending are not affected.
+
+Checked without a finding: acceptance A-F; --json is added only in exec_local_report.py; worker-stop arguments unchanged; only the three named tests changed in tests/test_exec_local.py; only allowed files touched.
+Tests run, all pass: test_local_release_state (9), test_exec_local (64), test_s9_release_settled (7), test_m1_local_empty_diff, test_dispatch_entry, test_orca_probe, test_writer_next_attempt, test_s9_session_boundary, test_s9_gateway_usage, test_workro_run_datalevel. The full suite was not run, as ordered.
