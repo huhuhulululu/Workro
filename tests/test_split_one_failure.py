@@ -1,6 +1,7 @@
 """One failed start, read, git command or lock in the split does not end the run for good."""
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 import unittest
@@ -106,6 +107,17 @@ class SplitOneFailureTests(unittest.TestCase):
     def test_failed_fork_is_a_start_that_was_not_made(self) -> None:
         self._assert_used(self._run(step="worker-start", answers=[BlockingIOError(11, "no process")]))
         self.assertEqual(self.launches, 2)
+
+    def test_emfile_enfile_on_worker_start_retries_in_one_run(self) -> None:
+        for label, err_no in (("EMFILE", errno.EMFILE), ("ENFILE", errno.ENFILE)):
+            with self.subTest(label):
+                self.goal, self.out = self.fx._case(label.lower())
+                self.launches = 0
+                (self.fx.root / "orca-log.jsonl").unlink(missing_ok=True)
+                err = OSError(err_no, "too many open files", "/dev/null")
+                result = self._run(step="worker-start", answers=[err])
+                self._assert_used(result)
+                self.assertEqual((self.launches, len(self.fx._starts())), (2, 1))
 
     # B
     def test_three_readable_refusals_end_the_run_and_a_resume_starts_one_worker(self) -> None:

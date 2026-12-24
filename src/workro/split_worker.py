@@ -1,6 +1,7 @@
 """Read-only local Orca worker ReplySource for ``workro split``."""
 from __future__ import annotations
 
+import errno
 import fcntl
 from functools import partial
 import hashlib
@@ -45,7 +46,9 @@ def _pause(poll_s: float, remaining: float) -> float:
 
 def _never_ran(exc: Exception, argv) -> bool:
     """Only a failed exec names the command in ``filename``. With blocking pipes, EAGAIN is a failed fork."""
-    return isinstance(exc, BlockingIOError) or (isinstance(exc, OSError) and exc.filename == argv[0])
+    return isinstance(exc, BlockingIOError) or (
+        isinstance(exc, OSError) and (exc.filename == argv[0] or exc.errno in (errno.EMFILE, errno.ENFILE))
+    )
 
 
 def _has_request_id(obj: Any) -> bool:
@@ -263,7 +266,6 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                 if reserved:
                     state = {"attempt": attempt, "status": "starting", "attempt_token": token, "fence": attempt,
                              "launch_id": launch_id, "reply_path": str(reply_path), "spec_path": str(spec_path)}
-                    _save_state(work_dir, state)
                     if on_stage is not None:
                         on_stage("intent", work_dir)
                     start = launch_runner or partial(exec_local.default_runner, pass_fds=(launch_fd,))
@@ -275,6 +277,7 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         state.update(status="closed", closed_reason=exc.kind)
                         _save_state(work_dir, state)
                         raise
+                    _save_state(work_dir, state)
                     started = True
                     result = refused = None
                     try:

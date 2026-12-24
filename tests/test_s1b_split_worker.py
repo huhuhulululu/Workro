@@ -7,7 +7,7 @@ from unittest import mock
 
 from tests.cli_harness import write_synthetic_repo_policy
 from tests.test_s9_intake_split import _FIXTURE_FILES, _git_env, _task
-from workro import cli, host_reservations, split_worker
+from workro import cli, exec_local, host_reservations, split_worker
 
 _DECISION = {"placement": "local", "lane_id": "local-split", "agent": "agy", "model": "synth-model", "effort": "high"}
 _FAKE_ORCA = """#!/usr/bin/env python3
@@ -135,19 +135,34 @@ class SplitWorkerTests(unittest.TestCase):
                 code, _, err = self._run(g, out_d); self.assertEqual((code, len(self._starts()), self._seats()), (0, before + 1, {}), err)
                 argv = self._starts()[-1]["argv"]; self.assertEqual(argv[argv.index("--worktree") + 1], "new-top-level")
 
-    def test_kill_at_three_points_makes_zero_further_starts(self) -> None:
+    def test_kill_at_three_points_never_makes_a_second_start(self) -> None:
         for stage in ("intent", "dispatched", "reply"):
             with self.subTest(stage=stage):
                 g, out_d, seen = *self._case(stage), []
                 with self.assertRaises(_SimulatedKill): self._run(g, out_d, reply_source=split_worker.worker_reply_source(self.state, on_stage=lambda s, wd, t=stage: (seen.append(wd), (_ for _ in ()).throw(_SimulatedKill(s))) if s == t else None))
                 if stage == "dispatched": self.assertEqual(self._seats(), {"local": {"local": 1}})
-                before, log_before = len(self._starts()), len(self._log()); code, out, err = self._run(g, out_d); self.assertEqual(len(self._starts()), before)
+                before, log_before = len(self._starts()), len(self._log()); code, out, err = self._run(g, out_d); self.assertEqual(len(self._starts()), before if stage != "intent" else before + 1)
                 if stage == "intent":
-                    self.assertEqual((code, self._kind(out)), (1, "split_start_unknown")); self.assertIn(str(seen[0]), err)
-                    code2, out2, _ = self._run(g, out_d); self.assertEqual((code2, self._kind(out2), len(self._starts())), (1, "split_start_unknown", before))
+                    self.assertEqual((code, sorted(p.name for p in out_d.iterdir()), self._seats()), (0, ["alpha.json", "alpha.md", "beta.json", "beta.md"], {}), err)
                 else:
                     self.assertEqual((code, sorted(p.name for p in out_d.iterdir()), self._seats()), (0, ["alpha.json", "alpha.md", "beta.json", "beta.md"], {}), err)
                     if stage == "reply": self.assertEqual(len(self._log()), log_before)
+
+    def test_runner_kill_on_worker_start_leaves_unknown_without_a_worker(self) -> None:
+        g, out_d = self._case("runner-kill")
+
+        def killing_runner(argv, **kwargs):
+            if len(argv) >= 3 and argv[2] == "worker-start":
+                raise _SimulatedKill("worker-start")
+            return exec_local.default_runner(argv, **kwargs)
+
+        source = split_worker.worker_reply_source(self.state, runner=killing_runner)
+        with self.assertRaises(_SimulatedKill):
+            self._run(g, out_d, reply_source=source)
+        self.assertEqual(self._starts(), [])
+        for _ in range(2):
+            code, out, _ = self._run(g, out_d)
+            self.assertEqual((code, self._kind(out), len(self._starts())), (1, "split_start_unknown", 0))
 
     def test_policy_phi_after_routing_and_non_local_placement_zero_starts(self) -> None:
         g, out_d = self._case("nolocal"); code, out, _ = self._run(g, out_d, route_fn=lambda _n: {**_DECISION, "placement": "remote-a"})
