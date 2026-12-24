@@ -89,6 +89,41 @@ def _collect_run_files(journal):
         return None
 
 
+def declared_files(run_dir, journal):
+    if journal["phase"] in ("handoff", "split") and journal["status"] != "refused":
+        try:
+            text = _read_regular_text(Path(run_dir) / journal["goal_file"])
+        except _READ_ERRORS:
+            return None
+        prefixes = [line[len("Allowed files: "):] for line in text.splitlines() if line.startswith("Allowed files: ")]
+        if len(prefixes) != 1:
+            return None
+        parts = prefixes[0].split(", ")
+        if not parts or any(not part or any(ch.isspace() for ch in part) for part in parts):
+            return None
+        return set(parts)
+    return _collect_run_files(journal)
+
+
+def _sleeping_peer(doc):
+    return (doc["phase"], doc["status"], doc["reason"]) == ("drive", "waiting", "awaiting_files")
+
+
+def _save_waiting_journal(path, journal, save, next_command):
+    updates = dict(status="waiting", reason="awaiting_files", base_sha="", next_command=next_command)
+    if any(journal.get(k) != v for k, v in updates.items()):
+        journal.update(updates)
+        save(path, journal)
+
+
+def _later_peer_blocks(doc, lock, active, open_prs):
+    if doc["phase"] in ("handoff", "split") or _sleeping_peer(doc):
+        return False
+    if active or open_prs:
+        return True
+    return lock == "held" and doc["phase"] == "drive"
+
+
 def _cloud_claims(state_dir):
     claims = set()
     try:
@@ -237,9 +272,15 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                     continue
                 raise
             run, repo = doc["run"], doc["repo"]
-            if run == journal["run"] or repo != journal["repo"] or (_journal_order_time(doc, path), run) >= my_order:
+            if run == journal["run"] or repo != journal["repo"]:
                 continue
-            files = _collect_run_files(doc)
+            peer_order = (_journal_order_time(doc, path), run)
+            later = peer_order > my_order
+            if later and doc["phase"] in ("handoff", "split"):
+                continue
+            if later and _sleeping_peer(doc):
+                continue
+            files = declared_files(peer, doc)
             shared = ()
             if my_files is not None and files is not None:
                 conflicts = ((a, b) for a in my_files for b in files if plan_check.paths_conflict(a, b))
@@ -249,7 +290,12 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
             started, active, ledger_prs, unreadable, unknown = _inspect_peer_ledgers(doc, dirs)
             named, open_prs = _journal_pr_sets(doc, ledger_prs)
             open_prs = {pr for pr in sorted(open_prs) if _pull_state(deps, repo, pr, cache, clock) != "settled"}
-            if not (open_prs or active or unreadable or lock == "unknown"):
+            if later:
+                if not _later_peer_blocks(doc, lock, active, open_prs):
+                    continue
+            elif peer_order >= my_order:
+                continue
+            elif not (open_prs or active or unreadable or lock == "unknown"):
                 if doc["status"] == "refused" and not started:
                     continue
                 if lock == "not_held":
@@ -258,9 +304,10 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                     continue
             details = [f"phase={doc['phase']}", f"status={doc['status']}", "shared_files=" + (", ".join(shared) or "unknown")]
             details.extend(f"node={node} launch result unknown" for node in unknown)
-            details.extend(f"#{pr}" for pr in sorted(open_prs or (named if lock == "not_held" else ())))
-            details.extend(f"unreadable ledger={p}" for p in unreadable)
-            if lock == "unknown":
+            details.extend(f"#{pr}" for pr in sorted(open_prs or (named if lock == "not_held" and not later else ())))
+            if not later:
+                details.extend(f"unreadable ledger={p}" for p in unreadable)
+            if lock == "unknown" and not later:
                 details.append("run.lock=unknown")
             if lock == "not_held":
                 if peer.parent == run_dir.parent:
@@ -331,11 +378,7 @@ def before_phase(run_dir, journal, *, deps, save):
             if previous is not None and remaining <= 0:
                 return waiting
             break
-        if journal["base_sha"]:
-            # An empty drive base means validation is pending. It survives a
-            # killed sleep, a fetch failure and a refused check without a new key.
-            journal.update(base_sha="", status="waiting", reason="awaiting_files", next_command=waiting["next_command"])
-            save(path, journal)
+        _save_waiting_journal(path, journal, save, waiting["next_command"])
         signature = {run: key for run, (key, _) in blockers.items()}
         if signature != previous:
             for run in sorted(blockers):
@@ -349,10 +392,9 @@ def before_phase(run_dir, journal, *, deps, save):
 
     if journal["base_sha"] and journal["reason"] != "awaiting_files":
         return None
-    # Older awaiting_files journals still have their split base. Invalidate it
-    # before the fetch so even a failed refresh will be retried on resume.
-    if journal["base_sha"]:
-        journal["base_sha"] = ""
+    ready = dict(status="running", reason="", next_command="", base_sha="")
+    if any(journal.get(k) != v for k, v in ready.items()):
+        journal.update(ready)
         save(path, journal)
     base = deps.base_sha(journal["repo"])
     refusal = _recheck_after_wait(run_dir, journal, base, deps)
