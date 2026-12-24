@@ -547,5 +547,134 @@ class RemoteCollectTests(FixtureCase):
                 self.assertEqual((result.outcome, len(calls), s.sleeps), ("failed", 1, []))
 
 
+class LocalGitReadInCollectTests(FixtureCase):
+    """Post-fetch git reads that fail without an answer retry within the collect window."""
+
+    LOST = Result(128, "", "synthetic failure")
+    NO_ANSWER = ("refused", "cursor_fetch_failed", [])
+    DELIVERED = ("pushed", "pushed", [("receipt", "pushed")])
+    VERBS = ("rev-parse", "cat-file", "merge-base", "diff")
+
+    @staticmethod
+    def _git_verb(argv):
+        if "rev-parse" in argv:
+            return "rev-parse"
+        if "cat-file" in argv:
+            return "cat-file"
+        if "merge-base" in argv:
+            return "merge-base"
+        if "diff" in argv and "--raw" in argv:
+            return "diff"
+        return None
+
+    @staticmethod
+    def _no_git_answer():
+        raise OSError("synthetic local git read failure")
+
+    def _collect_with_verb_script(self, site, verb, script, *, limit=60.0, skip_calls=0):
+        case = DeliveredBranchReadTests()
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        case.start(site)
+        pending = list(script)
+        seen = 0
+        base = case.git
+
+        def runner(argv, **kwargs):
+            nonlocal seen
+            if LocalGitReadInCollectTests._git_verb(argv) == verb:
+                seen += 1
+            hit = LocalGitReadInCollectTests._git_verb(argv) == verb and pending and seen > skip_calls
+            if hit:
+                step = pending.pop(0)
+                if step == "X":
+                    case.reads.append((case.now, kwargs.get("timeout", 0)))
+                    LocalGitReadInCollectTests._no_git_answer()
+            return base(argv, **kwargs)
+
+        case.git = runner
+        outcome = case.collect(limit=limit)
+        return outcome, case.reads, pending
+
+    def test_failure_then_answer_collects_for_each_verb(self):
+        for site in ("cursor", "verify"):
+            for verb in self.VERBS:
+                skip = 1 if site == "verify" and verb == "cat-file" else 0
+                with self.subTest(site=site, verb=verb):
+                    out, reads, left = self._collect_with_verb_script(site, verb, "X", skip_calls=skip)
+                    self.assertEqual(out, self.DELIVERED)
+                    self.assertGreaterEqual(len(reads), 1)
+                    self.assertEqual(left, [])
+
+    def test_unanswered_git_read_refuses_without_receipt(self):
+        for site in ("cursor", "verify"):
+            for verb in self.VERBS:
+                skip = 1 if site == "verify" and verb == "cat-file" else 0
+                with self.subTest(site=site, verb=verb):
+                    out, reads, left = self._collect_with_verb_script(site, verb, "XXX", limit=12.0, skip_calls=skip)
+                    self.assertEqual(out, self.NO_ANSWER)
+                    self.assertGreaterEqual(len(reads), 3)
+                    self.assertEqual(left, [])
+
+    def test_answered_merge_base_nonzero_still_means_not_descendant(self):
+        fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+        ledger = Ledger(str(fx.root / "state-anc-answered"))
+        ex = cursor_cloud.execute_cursor_cloud(
+            fx._make_record(), placement="cursor_cloud", ledger=ledger, config_dir=fx.config_dir,
+            handover={"node": "impl-1", "data_level": "normal"}, now=1700000000.0,
+        )
+        good = lambda argv, **kw: Result(0, f"{SHA['A']}\t{argv[-1]}\n", "")
+        git = fx._fake_verify_git_runner(good, commit_sha=SHA["A"], is_ancestor=False)
+        before = len(ledger.read_events())
+        result = cursor_cloud.collect_cursor_cloud(
+            ex, ledger=ledger, config_dir=fx.config_dir, git_runner=git, timeout_s=30.0, poll_s=1.0,
+            now=1700000005.0, sleep_fn=lambda _: None, monotonic_fn=lambda: 0.0,
+        )
+        rows = ledger.read_events()[before:]
+        self.assertEqual((result.outcome, result.reason), ("failed", "cursor_head_not_descendant"))
+        self.assertEqual([r["type"] for r in rows], ["receipt"])
+
+    def test_ask_only_diff_after_retried_diff_read(self):
+        fx = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+        ledger, ex, spec = fx._dispatch("ask-retry")
+        git = fx._session_git(branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": SHA["A"]})
+        pending = ["X"]
+        ask_raw = f":000000 100644 {'0' * 40} {'c' * 40} A\x00{cursor_cloud.CLOUD_ASK_FILE}\x00"
+
+        def flaky(argv, **kwargs):
+            if LocalGitReadInCollectTests._git_verb(argv) == "diff" and pending:
+                pending.pop(0)
+                LocalGitReadInCollectTests._no_git_answer()
+            if "diff" in argv and "--raw" in argv:
+                return Result(0, ask_raw, "")
+            return git(argv, **kwargs)
+
+        result, _, rows = fx._collect(ledger, ex, flaky, timeout_s=60.0, poll_s=1.0)
+        self.assertEqual(result.outcome, "needs_human")
+        self.assertTrue(any(r.get("type") == "receipt" and r.get("status") == "needs_human" for r in rows))
+        self.assertEqual(pending, [])
+
+    def test_read_once_on_inspect_raises_fetch_failed(self):
+        fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+        good = lambda argv, **kw: Result(0, f"{SHA['A']}\trefs/heads/workro/impl-1\n", "")
+        git = fx._fake_verify_git_runner(good, commit_sha=SHA["A"])
+        lost = 0
+
+        def flaky(argv, **kwargs):
+            nonlocal lost
+            if "cat-file" in argv:
+                lost += 1
+                self._no_git_answer()
+            return git(argv, **kwargs)
+
+        with self.assertRaises(cursor_cloud._DeliveryUnanswered):
+            cursor_cloud._inspect_cursor_branch(
+                "git", "url", "workro/impl-1", SHA["A"], fx.base_sha, "impl-1", ("src/app.py",),
+                str(fx.root / "state"), (), flaky, 5.0,
+                reread=cursor_cloud._read_once,
+            )
+        self.assertEqual(lost, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
