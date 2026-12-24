@@ -6510,15 +6510,15 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
             self.assertFalse(any(ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))
 
-        with self.subTest(case="writer-unchanged"):
+        with self.subTest(case="writer-stopped-twice"):
             ledger = Ledger(str(self.root / "state-writer-stop"))
             sub = submit_ok(self._make_record(node_id="n-wrstop", task_id="t-wrstop"), ledger, self.config_dir, "ctx_wrstop01", now=now)
             result, shows = collect(sub, ledger, "ctx_wrstop01", "stopped")
-            self.assertEqual((result.outcome, result.reason), ("needs_human", "collect_timeout"), result)
-            self.assertGreaterEqual(sum("worker-show" in argv for argv in shows), 2)
-            self.assertFalse(any("worker-release" in argv for argv in shows))
-            self.assertFalse(any(ev.get("reason") == "orca_worker_stopped" for ev in ledger.read_events()))
-            self.assertTrue(any(ev.get("type") == "unknown_submitted" and ev.get("reason") == "collect_timeout" for ev in ledger.read_events()))
+            self.assertEqual((result.outcome, result.reason, result.exit_code), ("failed", "orca_worker_stopped", 1), result)
+            self.assertEqual([argv[2] for argv in shows], ["worker-show", "worker-show", "worker-release"])
+            receipts = [ev for ev in ledger.read_events() if ev.get("type") == "receipt"]
+            self.assertEqual([(ev.get("status"), ev.get("reason")) for ev in receipts], [("failed", "orca_worker_stopped")])
+            self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in ledger.read_events()))
 
 
 class AgyCloudPrefetchAndZeroOrphansTests(CliFlowMixin, unittest.TestCase):

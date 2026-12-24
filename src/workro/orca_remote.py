@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
-from . import exec_local, orca_probe, policy, remote_adapter
+from . import exec_local, exec_local_support, orca_probe, policy, remote_adapter
 
 PLACEMENT = "remote-a"
 SUPPORTED_AGENTS: FrozenSet[str] = frozenset({"codex", "grok"})
@@ -102,6 +102,7 @@ class WorkerPollResult:
     dispatch_id: Optional[str] = None
     task_title: Optional[str] = None
     reason: Optional[str] = None
+    liveness_allows_death: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,11 +159,28 @@ def _worker_is_settled(result: Mapping[str, Any]) -> bool:
     )
 
 
+def _liveness_allows_death(result: Mapping[str, Any]) -> bool:
+    """Require every reported liveness value to be canonical, dead and consistent."""
+    seen = None
+    for record in (result, result.get("worker")):
+        if not isinstance(record, Mapping) or record.get("liveness") is None:
+            continue
+        raw = record["liveness"]
+        if not exec_local._is_canonical_str(raw):
+            return False
+        value = raw.lower()
+        if value not in exec_local_support._DEAD_WORKER_LIVENESS or (seen is not None and value != seen):
+            return False
+        seen = value
+    return True
+
+
 def _poll_row(status: str, *, raw_state: Optional[str] = None, waiting: bool = False,
               dispatch_id: Optional[str] = None, task_title: Optional[str] = None,
-              reason: Optional[str] = None) -> WorkerPollResult:
+              reason: Optional[str] = None, liveness_allows_death: bool = False) -> WorkerPollResult:
     return WorkerPollResult(status=status, raw_state=raw_state, waiting_on_human=waiting,
-                            dispatch_id=dispatch_id, task_title=task_title, reason=reason)
+                            dispatch_id=dispatch_id, task_title=task_title, reason=reason,
+                            liveness_allows_death=liveness_allows_death)
 
 
 def is_valid_dispatch_id(raw: Any) -> bool:
@@ -917,7 +935,8 @@ def parse_worker_show_response(
             raw_waiting = False
         else:
             wait_reason = "waiting_on_human_unknown" if is_unknown else "invalid_waiting_on_human"
-            return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason=wait_reason)
+            return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title,
+                             reason=wait_reason, liveness_allows_death=_liveness_allows_death(result))
     waiting = raw_waiting is True
     if norm_state is None:
         return _poll_row("unknown", dispatch_id=valid_did, reason="missing_worker_state")
@@ -928,4 +947,5 @@ def parse_worker_show_response(
         return _poll_row("needs_human", raw_state=norm_state, waiting=True, dispatch_id=valid_did, task_title=title, reason="waiting_on_human")
     status = "failed" if norm_state in _FAILED_STATES else "done" if norm_state == "succeeded" else "running"
     reason = f"orca_worker_{norm_state}" if status == "failed" else None
-    return _poll_row(status, raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason=reason)
+    return _poll_row(status, raw_state=norm_state, dispatch_id=valid_did, task_title=title,
+                     reason=reason, liveness_allows_death=_liveness_allows_death(result))

@@ -2790,6 +2790,11 @@ _NO_DISPATCH_TEXT_RE = re.compile(
 )
 
 
+_DEAD_REVIEW_STATES = frozenset({"errored", "dead", "stopped"})
+_DEAD_WRITER_STATES = _DEAD_REVIEW_STATES | {"exited"}
+_WRITER_DEAD_POLLS = 2  # A writer session that is just being restarted is not dead: one such answer does not count.
+
+
 def _is_missing_poll(rc: Optional[int], run_err: Optional[str], stdout: str, poll: orca_remote.WorkerPollResult) -> bool:
     """True when a worker-show call told nothing about the dispatch; another dispatch or "no such dispatch" is an answer."""
     if run_err is not None or rc is None:
@@ -2918,8 +2923,9 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         return "orca_environment_changed" if cur_orca.environment != recorded_env else None
 
     show_argv = orca_remote.build_worker_show_argv(eff_cfg, did)
-    poll, poll_rc, poll_err, timed_out, early_commit_err = None, None, None, False, None
-    poll_deadline = deadline
+    poll, poll_rc, poll_err, timed_out, early_commit_err, early_commit_sha = None, None, None, False, None, None
+    poll_deadline, dead_polls, dead_state = deadline, 0, None
+    dead_states = _DEAD_REVIEW_STATES if is_review else _DEAD_WRITER_STATES
     while True:
         rc, stdout, _, run_err = _spawn_orca_subprocess(show_argv, runner=runner, timeout_s=float(eff_cfg.timeouts.poll_s), deadline=poll_deadline, monotonic=mono, pre_spawn_gate=_collect_gate)
         if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
@@ -2943,6 +2949,8 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         elif rc != 0:
             poll_err = f"orca_poll_exit_{rc}"
         if missing:
+            dead_polls = 0
+            dead_state = None
             poll_deadline = min(poll_deadline, seen_at + MAX_MISSING_POLL_S)
             if seen_at >= poll_deadline:
                 break
@@ -2951,24 +2959,35 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
         if poll_err is not None:
             break
         poll_deadline = deadline
-        # Review workers that are already dead must not wait out collect_timeout. A verdict branch still collects; a missing one reuses the failed-receipt lane path.
-        # waitingOnHuman "unknown" hides errored/dead/stopped as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
+        # Workers that are already dead must not wait out collect_timeout. A pushed branch still collects; a missing one reuses the failed-receipt path.
+        # waitingOnHuman "unknown" hides a dead state as a non-terminal poll; treat that the same way. Live running/working stays on the re-poll path.
         dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
-        if is_review and poll.raw_state in ("errored", "dead", "stopped") and (poll.status == "running" or dead_unknown):
+        dead = poll.raw_state in dead_states and (poll.status == "running" or dead_unknown)
+        if is_review:
+            dead_polls = dead_polls + 1 if dead else 0
+        elif dead and poll.liveness_allows_death:
+            dead_polls = dead_polls + 1 if poll.raw_state == dead_state else 1
+            dead_state = poll.raw_state
+        else:
+            dead_polls, dead_state = 0, None
+        if dead_polls >= (1 if is_review else _WRITER_DEAD_POLLS):
             sha, sha_err = _ls_remote_commit_at_collect(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, deadline=deadline, mono=mono, slp=slp, pause_s=float(eff_cfg.poll_interval_s))
             if sha_err == "deadline_exceeded" or mono() > deadline:
                 timed_out = True
                 break
-            if sha_err in ("ls_remote_failed", "ls_remote_malformed"):
+            unreadable = sha_err is not None and sha_err != "remote_commit_not_found"
+            if sha_err in ("ls_remote_failed", "ls_remote_malformed") or (unreadable and not is_review):
                 early_commit_err = sha_err
                 poll = orca_remote.WorkerPollResult(status="done", raw_state=poll.raw_state, dispatch_id=poll.dispatch_id, task_title=poll.task_title)
                 break
             if sha or sha_err == "remote_commit_not_found":
+                if not is_review:
+                    early_commit_sha = sha
                 poll = orca_remote.WorkerPollResult(status="done" if sha else "failed", raw_state=poll.raw_state, dispatch_id=poll.dispatch_id, task_title=poll.task_title, reason=None if sha else f"orca_worker_{poll.raw_state}")
                 break
         contradictory_waiting = poll.status == "needs_human" and poll.raw_state in orca_remote._FAILED_STATES
         non_terminal_unknown = orca_remote.is_non_terminal_unknown_poll(poll)
-        if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown:
+        if poll.status != "running" and not contradictory_waiting and not non_terminal_unknown and not (not is_review and dead):
             break
         remaining = deadline - mono()
         if remaining <= 0:
@@ -2980,7 +2999,10 @@ def _collect_orca_remote(execution: exec_local.ExecutionResult, *, ledger: _ledg
     usage = exec_local._build_usage(None, duration_s=exec_local._compute_duration_s(submit_ts, rec_ts), default_source="remote_script")
     commit_sha, commit_err, verdict_raw = None, early_commit_err, None
     if not timed_out and poll_err is None and poll is not None and poll.status == "done" and commit_err is None:
-        commit_sha, commit_err = _ls_remote_commit_at_collect(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, deadline=deadline, mono=mono, slp=slp)
+        if early_commit_sha is not None:
+            commit_sha = early_commit_sha
+        else:
+            commit_sha, commit_err = _ls_remote_commit_at_collect(execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner, deadline=deadline, mono=mono, slp=slp)
         if is_review and commit_sha and commit_err is None:
             writer_err = _verify_writer_ref_at_collect(
                 all_events, ledger.state_dir, sub_ev, config_dir=config_dir, git_runner=git_runner, deadline=deadline, mono=mono, slp=slp,
