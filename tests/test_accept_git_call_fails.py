@@ -289,7 +289,7 @@ class RemoteAcceptTests(_Case):
 
     def test_one_failure_is_repeated(self):
         cases = [("fetch", way, 0) for way in WAYS] + [("diff", way, 0) for way in WAYS] + [
-            ("diff", "code", 1), ("init", "code", 0), ("count-objects", "code", 0), ("rev-parse", "code", 0),
+            ("diff-tree", "code", 0), ("init", "code", 0), ("count-objects", "code", 0), ("rev-parse", "code", 0),
             ("rev-parse", "code", 1), ("ls-tree", "code", 0), ("checkout", "code", 0), ("merge-base", "code", 0)]
         for verb, way, skip in cases:
             with self.subTest(verb=verb, way=way, skip=skip):

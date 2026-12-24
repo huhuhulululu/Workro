@@ -633,6 +633,22 @@ def _load_and_validate_verdict_file(
 
     return clean_v, _canonical_sha256(clean_v), None, None
 
+def _review_diff_outputs(
+    repo_path: Union[str, Path], base: str, tip: str, runner: Optional[RunnerFn],
+) -> Optional[Tuple[str, str]]:
+    """Return the stable listing for the binding and the patch for read evidence and patch-id."""
+    git = ["git", "-C", str(repo_path)]
+    listing, err = _invoke_runner(runner, [*git, *diff_digest_args(base, tip)], env=_clean_git_env())
+    if err is not None or listing is None or listing.returncode != 0:
+        return None
+    patch, err = _invoke_runner(
+        runner, [*git, "-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{tip}"],
+        env=_clean_git_env(),
+    )
+    if err is not None or patch is None or patch.returncode != 0:
+        return None
+    return listing.stdout, patch.stdout
+
 def compute_diff_sha256(
     repo_path: Union[str, Path],
     base_sha: str,
@@ -644,23 +660,10 @@ def compute_diff_sha256(
     norm_tip = _normalize_git_sha(tip_sha)
     if norm_base is None or norm_tip is None:
         return None, None, "invalid_sha"
-    res, err = _invoke_runner(
-        runner,
-        [
-            "git",
-            "-C",
-            str(repo_path),
-            "-c",
-            "core.quotepath=off",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            f"{norm_base}..{norm_tip}",
-        ],
-        env=_clean_git_env(),
-    )
-    if err is not None or res is None or res.returncode != 0:
+    outputs = _review_diff_outputs(repo_path, norm_base, norm_tip, runner)
+    if outputs is None:
         return None, None, "diff_compute_failed"
-    return hashlib.sha256(res.stdout.encode("utf-8")).hexdigest(), res.stdout, None
+    listing, patch = outputs
+    return hashlib.sha256(listing.encode("utf-8")).hexdigest(), patch, None
 
 __all__ = [name for name in globals() if not name.startswith("__")]

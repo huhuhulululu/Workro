@@ -96,7 +96,7 @@ def review_verdict_template(repo: str, base: str, tip: str, *, compare_go_goal: 
     )
     return (
         f"Copy this exact five-key JSON template, preserving repo, base and tip: {template}\n"
-        f"Hash the output of `git -c core.quotepath=off diff --no-color --no-ext-diff {base}..{tip}` with SHA-256.\n"
+        f"Hash the output of `{shlex.join(['git', *diff_digest_args(base, tip)])}` with SHA-256.\n"
         "Keep verdict a plain JSON string. Use approve when there are no findings. To report findings, encode "
         f"a JSON object as the verdict string, with one key, findings. Example verdict string: {example}.\n"
         f"{block_rule}. In each BLOCK include "

@@ -278,6 +278,11 @@ def _canonical_json_bytes(obj: Any) -> bytes:
 def _canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(_canonical_json_bytes(obj)).hexdigest()
 
+def diff_digest_args(base: str, tip: str) -> List[str]:
+    """List modes, full object IDs and ASCII-quoted paths independently of patch formatting."""
+    return ["-c", "core.fsmonitor=false", "-c", "core.quotepath=true",
+            "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", base, tip]
+
 def _check_exact_keys(obj: Any, expected_keys: frozenset, label: str) -> Optional[str]:
     if not isinstance(obj, Mapping):
         return f"{label} must be a mapping"
@@ -432,7 +437,7 @@ class _AcceptGit:
         if self.budget_s is not None:
             limit = min(limit, self.budget_s)
         prefix, verb, args = _split_git_argv(argv)
-        kind = verb.replace("-", "_")
+        kind = "diff" if verb == "diff-tree" else verb.replace("-", "_")
         kind = kind if kind in _GIT_CALL_KINDS else "call"
         if limit <= 0:
             raise _GitNoAnswer(kind, "time limit reached")

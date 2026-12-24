@@ -323,7 +323,7 @@ def guard_remote_snapshot(
         if _git("merge-base", "--is-ancestor", base, tip).returncode != 0:
             return _remote_decision("base_not_ancestor", **fields)
         names = _git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, tip)
-        diff = _git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{tip}")
+        diff = _git(*diff_digest_args(base, tip))
     except _GitNoAnswer as exc:
         return _remote_decision(exc.reason, **fields)
     paths = [p for p in names.stdout.split("\x00") if p]

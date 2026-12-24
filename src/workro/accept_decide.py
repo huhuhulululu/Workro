@@ -700,8 +700,11 @@ def _remote_audit_matches(audit, verdict, session, requested, receipt_model):
     identity = audit["model_identity"]
     if (identity["requested"], identity["served"], identity["swapped"]) != (requested, receipt_model, requested != receipt_model):
         return False
+    if len(audit["commands"]) != 2:
+        return False
     command = audit["commands"][0]
-    return (command["command"] == f"git diff {verdict['base']}..{verdict['tip']}" and command["exit_code"] == 0
+    expected = shlex.join(["git", *diff_digest_args(verdict["base"], verdict["tip"])])
+    return (command["command"] == expected and command["exit_code"] == 0
             and hashlib.sha256(command["stdout"].encode("utf-8", "surrogatepass")).hexdigest() == verdict["diff_sha256"])
 
 

@@ -214,6 +214,9 @@ class ShipTest(unittest.TestCase):
             return b""
         if args[:2] == ["merge-base", "--all"]:
             return (self.merge_bases[tuple(args[2:])] + "\n").encode()
+        if args[0] == "diff-tree":
+            self.assertIn(args[-2:], [[task["base_sha"], task["head"]] for task in (self.task, self.queued)])
+            return DIFF
         if args[0] == "diff":
             self.assertIn(args[-1], [f"{task['base_sha']}..{task['head']}" for task in (self.task, self.queued)])
             if "--name-only" in args:
@@ -420,12 +423,12 @@ class ShipTest(unittest.TestCase):
     def set_real_binding(self, base, main, head, *, queued=None):
         self.main = self.parent = self.run["head_sha"] = main
         self.prs[7] = head
-        diff = self.git_command("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{head}")
+        diff = self.git_command(*accept_core.diff_digest_args(base, head))
         self.task = self.evidence(7, head, "high", base=base, diff=hashlib.sha256(diff).hexdigest())
         self.gate_tree = self.merged_tree = self.git_merge(main, head)
         if queued is not None:
             self.prs[6] = queued
-            diff = self.git_command("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", f"{base}..{queued}")
+            diff = self.git_command(*accept_core.diff_digest_args(base, queued))
             self.queued = self.evidence(6, queued, "normal", base=base, diff=hashlib.sha256(diff).hexdigest())
             first = self.git_merge_commit(self.merged_tree, main, head)
             self.gate_tree = self.git_merge(first, queued)

@@ -560,7 +560,7 @@ class OpenRemotePRTests(unittest.TestCase):
             digest = accept._canonical_sha256(verdict)
             audit, audit_sha, error, _ = accept._load_trusted_audit_record(self.ledger, node)
             self.assertIsNone(error)
-            self.assertEqual(audit["commands"][0]["stdout"], accept.compute_diff_sha256(
+            self.assertEqual(audit["commands"][1]["stdout"], accept.compute_diff_sha256(
                 self.root / "seed", task.base_sha, task.head)[1])
             record, error, _ = accept._load_accepted_review_record(self.ledger, node)
             self.assertIsNone(error)
@@ -901,8 +901,8 @@ class GuardSnapshotUnitTests(unittest.TestCase):
 
                 def git_wrap(argv, *, cwd=None, env=None, timeout=None):  # type: ignore[no-untyped-def]
                     result = accept.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
-                    # The content diff is the last Git command before verify.
-                    if name == "total_no_retry" and "diff" in argv and "--name-only" not in argv:
+                    # The digest listing is the last Git command before verify.
+                    if name == "total_no_retry" and "diff-tree" in argv:
                         clock.monotonic.return_value = total - 1.0
                     return result
 
