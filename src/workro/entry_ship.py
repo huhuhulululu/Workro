@@ -40,7 +40,8 @@ _SHIP_READ_REASONS = frozenset({
     "api_failed", "pr_unverified", "merger_missing", "statuses_unverified", "checks_unverified",
     "run_binding_mismatch", "git_fetch_failed", "queued_head_not_open", "merge_unverified", "pr_head_mismatch",
     "pr_mismatch", "pr_not_open", "main_unconfirmed", "invalid_main", "ancestry_unverified", "diff_compute_failed",
-    "checks_page_unverified", "squash_unverified", "merge_unconfirmed", "run_not_found",
+    "checks_page_unverified", "squash_unverified", "merge_unconfirmed", "run_not_found", "changed_files_incomplete",
+    "comment_unconfirmed", "merge_failed",
 })
 _monotonic = time.monotonic
 _sleep = time.sleep
@@ -60,10 +61,8 @@ def _parse_ship_refusal(line):
     parts = body.split(None, 1)
     reason = parts[0]
     kind = None
-    if len(parts) > 1 and reason in _SHIP_READ_REASONS:
-        token = parts[1].split(None, 1)[0]
-        if token in _KIND_WORDS:
-            kind = token
+    if len(parts) > 1 and reason in _SHIP_READ_REASONS and parts[1] in _KIND_WORDS:
+        kind = parts[1]
     return reason, kind
 
 
@@ -95,7 +94,7 @@ def _ship_retry_policy(output, last_line, *, limited_streak):
     return False, None
 
 
-def _github_quota_pause(repo, *, deadline, now, pause):
+def _github_quota_pause(repo, *, deadline, now, pause, mark_waited=None):
     """Pause for an exhausted GitHub quota, bounded by the phase deadline. None means use the ordinary pause."""
     try:
         doc = ship.Hosted(repo).api_endpoint("rate_limit", reason="api_failed")
@@ -122,16 +121,27 @@ def _github_quota_pause(repo, *, deadline, now, pause):
     remaining = deadline - now()
     if remaining <= 0:
         return None
+    if mark_waited is not None:
+        mark_waited()
     pause(min(wait_seconds, remaining))
     return now() < deadline
 
 
-def _pause_before_ship_retry(repo, reason, kind, *, deadline, now, pause, interval, wait):
+def _pause_before_ship_retry(repo, reason, kind, *, deadline, now, pause, interval, wait, mark_waited=None):
     if kind == "rate_limit" or (kind is None and reason in _RETRY_REASONS_NO_KIND):
-        quota = _github_quota_pause(repo, deadline=deadline, now=now, pause=pause)
+        quota = _github_quota_pause(repo, deadline=deadline, now=now, pause=pause, mark_waited=mark_waited)
         if quota is not None:
             return quota
     return wait()
+
+
+def _limited_streak_before_policy(reason, kind, limited_streak, last_limited_reason):
+    """Return the streak to use when checking the no-kind retry limit for this refusal."""
+    if kind is not None or reason not in _RETRY_REASONS_NO_KIND:
+        return limited_streak, last_limited_reason
+    if reason != last_limited_reason:
+        return 0, reason
+    return limited_streak, last_limited_reason
 
 
 def _pr_outcome(info, head):
@@ -288,10 +298,13 @@ def run(
     def finish_wait():
         return finish(wait_status, wait_reason, deps.resume_command())
 
-    def wait():
-        """Pause once. Return False when the limit shared by all waits of this phase is reached."""
+    def _set_waited_true():
         nonlocal waited
         waited = True
+
+    def wait():
+        """Pause once. Return False when the limit shared by all waits of this phase is reached."""
+        _set_waited_true()
         remaining = deadline - now()
         if remaining <= 0:
             return False
@@ -326,6 +339,7 @@ def run(
         """Let ship check parent and tree of a merge that was read. Return the reason if it does not confirm."""
         nonlocal deadline
         limited_streak, last_limited_reason = 0, None
+        mark_waited = lambda: _set_waited_true()
         while True:
             rc, output = deps.ship(argv)
             if not rc:
@@ -333,20 +347,22 @@ def run(
             lines = output.rstrip().splitlines()
             last_line = lines[-1] if lines else ""
             refused = f"ship_refused: {last_line}" if lines else "ship_refused"
-            may_retry, mode = _ship_retry_policy(output, last_line, limited_streak=limited_streak)
+            reason, kind = _parse_ship_refusal(last_line)
+            streak, last_limited_reason = _limited_streak_before_policy(
+                reason, kind, limited_streak, last_limited_reason)
+            may_retry, mode = _ship_retry_policy(output, last_line, limited_streak=streak)
             if not may_retry:
                 return refused
-            reason, kind = _parse_ship_refusal(last_line)
             if mode == "limited":
-                if reason != last_limited_reason:
-                    limited_streak, last_limited_reason = 0, reason
-                limited_streak += 1
-            else:
+                limited_streak = streak + 1
+                if limited_streak >= _LIMITED_REASON_ATTEMPTS:
+                    return refused
+            elif mode != "busy":
                 limited_streak, last_limited_reason = 0, None
             if deadline is None:
                 deadline = started + max(0.0, float(limit))
             if not _pause_before_ship_retry(repo, reason, kind, deadline=deadline, now=now, pause=pause,
-                                            interval=interval, wait=wait):
+                                            interval=interval, wait=wait, mark_waited=mark_waited):
                 return refused
 
     def read_after_ship(child, shipped):
@@ -369,6 +385,7 @@ def run(
     limit = SIGNATURE_WAIT_SECONDS if wait_seconds is None else wait_seconds
     interval = SIGNATURE_POLL_SECONDS if poll_seconds is None else poll_seconds
     index = 0
+    limited_streak, last_limited_reason = 0, None
     while index < len(children):  # A busy merge lock or a moved main repeats the same child from here.
         child = children[index]
         pr, head = child["pr"], child["head"]
@@ -400,7 +417,6 @@ def run(
         if signature not in ("signed", "merged"):
             return finish("refused", signature)
         unconfirmed = False
-        limited_streak, last_limited_reason = 0, None
         if signature == "signed":
             argv, refusal = ship_args(child)
             if refusal:
@@ -414,7 +430,11 @@ def run(
                 rc, output = deps.ship(argv)
                 lines = output.rstrip().splitlines()
                 last_line = lines[-1] if lines else ""
-                may_retry, mode = _ship_retry_policy(output, last_line, limited_streak=limited_streak) if rc else (False, None)
+                reason, kind = _parse_ship_refusal(last_line)
+                streak, last_limited_reason = _limited_streak_before_policy(
+                    reason, kind, limited_streak, last_limited_reason)
+                may_retry, mode = (_ship_retry_policy(output, last_line, limited_streak=streak)
+                                   if rc else (False, None))
                 try:
                     info = read_after_ship(child, not rc)
                 except entry.PhaseRefused as exc:
@@ -431,17 +451,17 @@ def run(
                 if outcome:
                     return finish("refused", outcome)
                 wait_status, wait_reason = "refused", f"ship_refused: {last_line}"
-                reason, kind = _parse_ship_refusal(last_line)
                 if mode == "limited":
-                    if reason != last_limited_reason:
-                        limited_streak, last_limited_reason = 0, reason
-                    limited_streak += 1
+                    limited_streak = streak + 1
+                    if limited_streak >= _LIMITED_REASON_ATTEMPTS:
+                        return finish("refused", f"ship_refused: {last_line}" if lines else "ship_refused",
+                                      deps.resume_command())
                 elif mode != "busy":
                     limited_streak, last_limited_reason = 0, None
                 if deadline is None:
                     deadline = started + max(0.0, float(limit))
                 if not _pause_before_ship_retry(repo, reason, kind, deadline=deadline, now=now, pause=pause,
-                                                interval=interval, wait=wait):
+                                                interval=interval, wait=wait, mark_waited=_set_waited_true):
                     wait_status, wait_reason = "refused", f"ship_refused: {last_line}"
                     return finish_wait() if waited and now() >= deadline else finish("refused", wait_reason,
                                                                                      deps.resume_command())
@@ -488,6 +508,7 @@ def run(
             return finish("refused", refusal)
         merges[str(pr)] = commit
         index += 1
+        limited_streak, last_limited_reason = 0, None
         waited = False
         wait_status, wait_reason = "waiting", "awaiting_signature"
 

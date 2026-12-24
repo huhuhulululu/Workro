@@ -169,8 +169,9 @@ class EntryShipConfirmTests(unittest.TestCase):
         # merge_failed is retried; a still-unverified pull request read ends the run after those attempts.
         with patch.object(entry_ship, "_github_quota_pause", return_value=None):
             self.phase("refused", "ship_refused: workro-ship: merge_failed",
-                       pulls=[pull()] * 12, ships=[FAILED] * 3, merges={}, pull_count=6)
-        self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
+                       pulls=[pull(), UNREAD, pull(), UNREAD, pull(), UNREAD, pull()],
+                       ships=[FAILED] * 3, merges={}, pull_count=6)
+        self.assertEqual(self.pauses, [10.0, 10.0])
 
     def test_g_unconfirmed_second_merge_stops_the_wave(self):
         self.add_child("c2", 8, HEAD2)
