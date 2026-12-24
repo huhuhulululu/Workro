@@ -311,17 +311,17 @@ class ClaudeCloudReviewRoutingTests(unittest.TestCase):
     def test_r3_finding_2_backup_excluded_keeps_base_plane_load_order(self) -> None:
         # Round 2 finding 2: with claude-cloud excluded, routing among the existing review
         # placements follows the base order, where plane load ranks ahead of priority.
-        # grok-remote sits on vm_free, the remote plane carries 1 inflight, both lanes eligible:
-        # base selects Grok on vm_free even though Codex has the better rating priority.
+        # grok-remote sits on agy_cloud, the remote plane carries 1 inflight, both lanes eligible:
+        # base selects Grok on agy_cloud even though Codex has the better rating priority.
         node, cfg, snap = _backup_review_env()
         for ln in cfg["lanes"]["lanes"]:
             if ln["id"] == "grok-remote":
-                ln["placement"] = "vm_free"
+                ln["placement"] = "agy_cloud"
         res = workro_route.route(
             node, cfg, snap, _NOW_ISO,
             excluded_lanes=("claude-cloud",), inflight_by_plane={"remote": 1},
         )
-        self.assertEqual((res["lane_id"], res["placement"], res["agent"]), ("grok-remote", "vm_free", "grok"), res)
+        self.assertEqual((res["lane_id"], res["placement"], res["agent"]), ("grok-remote", "agy_cloud", "grok"), res)
         excl = {row["cand"].split("/", 1)[0] for row in res["excluded"]}
         self.assertNotIn("codex-remote", excl, res)
         self.assertNotIn("grok-remote", excl, res)
@@ -330,18 +330,18 @@ class ClaudeCloudReviewRoutingTests(unittest.TestCase):
         node2, cfg2, snap2 = _backup_review_env()
         for ln in cfg2["lanes"]["lanes"]:
             if ln["id"] == "grok-remote":
-                ln["placement"] = "vm_free"
+                ln["placement"] = "agy_cloud"
         res2 = workro_route.route(node2, cfg2, snap2, _NOW_ISO, excluded_lanes=("claude-cloud",))
         self.assertEqual((res2["lane_id"], res2["placement"]), ("codex-remote", "remote-a"), res2)
 
         # The backup rank applies to claude_cloud only: with it eligible again it still ranks last
-        # and the Grok-on-vm_free choice under remote load is unchanged.
+        # and the Grok-on-agy_cloud choice under remote load is unchanged.
         node3, cfg3, snap3 = _backup_review_env()
         for ln in cfg3["lanes"]["lanes"]:
             if ln["id"] == "grok-remote":
-                ln["placement"] = "vm_free"
+                ln["placement"] = "agy_cloud"
         res3 = workro_route.route(node3, cfg3, snap3, _NOW_ISO, inflight_by_plane={"remote": 1})
-        self.assertEqual((res3["lane_id"], res3["placement"]), ("grok-remote", "vm_free"), res3)
+        self.assertEqual((res3["lane_id"], res3["placement"]), ("grok-remote", "agy_cloud"), res3)
 
         # Round 4 item 3: one paid mix with claude-cloud excluded. Codex's subscription is
         # exhausted and a paid Codex account is enough; Grok's subscription is healthy. Base order
@@ -565,13 +565,13 @@ class ClaudeCloudReviewRoutingTests(unittest.TestCase):
     def test_6_unchanged_other_review_placements_deliverable_and_cursor_cloud_excluded(self) -> None:
         self.assertEqual(
             workro_route.DELIVERABLE_REVIEW_PLACEMENTS,
-            frozenset({"local", "remote-a", "agy_cloud", "vm_free", "claude_cloud"}),
+            frozenset({"local", "remote-a", "agy_cloud", "claude_cloud"}),
         )
         self.assertNotIn("cursor_cloud", workro_route.DELIVERABLE_REVIEW_PLACEMENTS)
         for placement, expected in (
             ("local", True),
             ("agy_cloud", True),
-            ("vm_free", True),
+            ("vm_free", False),
             ("claude_cloud", True),
             ("cursor_cloud", False),
             ("vm_pro", False),
