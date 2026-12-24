@@ -184,87 +184,127 @@ class CloudCollectTests(FixtureCase):
         late = "claude_cloud_collect_timeout"
         self.check(collect, pushed=("pushed", "pushed", [("receipt", "pushed")]), timeout=("timeout", late, [("receipt", late)]))
 
-    def _verify_fetch_fault(self, inner, *, fail_fetch):
-        """Inject verify-level fetch failures (--depth=1 trailer probes stay on `inner`)."""
-        if fail_fetch is None:
+    def delivered(self, cloud, tag):
+        """A submitted writer whose branch is delivered. Returns the git fake, the ledger and collect(git, limit)."""
+        if cloud == "cursor":
+            fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests)
+            ledger = Ledger(str(fx.root / f"state-{tag}"))
+            ex = cursor_cloud.execute_cursor_cloud(fx._make_record(), placement="cursor_cloud", ledger=ledger, config_dir=fx.config_dir,
+                                                   handover={"node": "impl-1", "data_level": "normal"}, now=1700000000.0)
+            git = fx._fake_verify_git_runner(lambda argv, **kw: Result(0, f"{SHA['A']}\t{argv[-1]}\n", ""), commit_sha=SHA["A"])
+        else:
+            fx = self.fixture(test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
+            ledger, ex, spec = fx._dispatch(tag)
+            git = fx._session_git(branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": SHA["A"]})
 
-            def runner(argv, **kwargs):
-                if "fetch" in argv and "init" not in argv and "--depth=1" not in argv:
-                    return Result(128, "", "synthetic fetch failure")
-                return inner(argv, **kwargs)
+        def collect(runner, limit=60.0):
+            s, before = Script("", "G", runner), len(ledger.read_events())
+            result = cursor_cloud.collect_cursor_cloud(ex, ledger=ledger, placement=f"{cloud}_cloud", config_dir=fx.config_dir, git_runner=s.runner,
+                                                       timeout_s=limit, poll_s=1.0, now=1700000010.0, sleep_fn=s.sleep, monotonic_fn=s.mono)
+            return (result.outcome, result.reason), [(r["type"], r["reason"]) for r in ledger.read_events()[before:]], s
 
-            return runner
-        state = {"fetch_fails": fail_fetch}
+        return git, collect
+
+    @staticmethod
+    def failing(git, site, times):
+        """Fail the first `times` commands that `site` names; the list keeps every command it named."""
+        seen = []
 
         def runner(argv, **kwargs):
-            if (
-                state["fetch_fails"]
-                and "fetch" in argv
-                and "init" not in argv
-                and "--depth=1" not in argv
-            ):
-                state["fetch_fails"] -= 1
-                return Result(128, "", "synthetic fetch failure")
-            return inner(argv, **kwargs)
+            if site(argv):
+                seen.append(argv)
+                if len(seen) <= times:
+                    return Result(128, "", "synthetic failure")
+            return git(argv, **kwargs)
 
-        return runner
+        return runner, seen
 
-    def test_f_one_or_two_fetch_failures_then_good_collects(self):
-        for collect_name, collect_fn in (
-            ("cursor", self.test_cursor_writer),
-            ("claude", self.test_claude_writer),
+    # The trailer probe of Claude cloud is the only fetch of a writer collection with --depth=1.
+    FETCHES = (("cursor", lambda argv: "fetch" in argv), ("claude", lambda argv: "fetch" in argv and "--depth=1" in argv),
+               ("claude", lambda argv: "fetch" in argv and "--depth=1" not in argv))
+    DELIVERED = (("pushed", "pushed"), [("receipt", "pushed")])
+
+    def test_f_one_or_two_failed_fetches_then_a_good_one_deliver(self):
+        for number, (cloud, site) in enumerate(self.FETCHES):
+            for times in (1, 2):
+                with self.subTest(cloud=cloud, fetch=number, times=times):
+                    git, collect = self.delivered(cloud, f"good-{number}-{times}")
+                    runner, seen = self.failing(git, site, times)
+                    result, rows, s = collect(runner)
+                    self.assertEqual((result, rows, len(seen)), (*self.DELIVERED, times + 1))
+                    self.assertEqual([p for p in s.sleeps if p != 1.0], [2.0, 5.0][:times])
+
+    def test_g_three_failed_fetches_leave_no_row_and_a_later_collect_delivers(self):
+        for number, (cloud, site) in enumerate(self.FETCHES):
+            with self.subTest(cloud=cloud, fetch=number):
+                git, collect = self.delivered(cloud, f"none-{number}")
+                runner, seen = self.failing(git, site, 99)
+                result, rows, _ = collect(runner)
+                self.assertEqual((result, rows, len(seen)), (("refused", "cursor_fetch_failed"), [], 3))
+                self.assertEqual(collect(git)[:2], self.DELIVERED)
+
+    def test_h_the_deadline_of_the_collection_bounds_the_tries(self):
+        for number, (cloud, site) in enumerate(self.FETCHES):
+            with self.subTest(cloud=cloud, fetch=number):
+                git, collect = self.delivered(cloud, f"late-{number}")
+                runner, seen = self.failing(git, site, 99)
+                result, rows, s = collect(runner, 5.0)
+                self.assertEqual((result, rows, len(seen)), (("refused", "cursor_fetch_failed"), [], 2))
+                self.assertLessEqual(s.now, 5.0)
+
+    def test_i_last_head_read_of_a_claude_delivery(self):
+        unverified = "claude_cloud_delivery_unverified"
+        missing = Result(128, "", "synthetic failure")
+        for name, answers, expected, reads in (
+            ("two-failed", [missing] * 2, self.DELIVERED, 3),
+            ("three-failed", [missing] * 3, (("refused", FAILED), []), 3),
+            ("empty", [Result(0, "", "")], (("failed", unverified), [("receipt", unverified)]), 1),
+            ("moved", [Result(0, SHA["B"], "")], (("failed", unverified), [("receipt", unverified)]), 1),
         ):
-            fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests if collect_name == "cursor"
-                              else test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
-            for fails in (1, 2):
-                with self.subTest(cloud=collect_name, fails=fails):
-                    ledger = Ledger(str(fx.root / f"state-fetch-{collect_name}-{fails}"))
-                    if collect_name == "cursor":
-                        ex = cursor_cloud.execute_cursor_cloud(fx._make_record(), placement="cursor_cloud", ledger=ledger,
-                                                               config_dir=fx.config_dir, handover={"node": "impl-1", "data_level": "normal"},
-                                                               now=1700000000.0)
-                        good_ls = lambda argv, **kw: Result(0, f"{SHA['A']}\t{argv[-1]}\n", "")
-                        inner = fx._fake_verify_git_runner(good_ls, commit_sha=SHA["A"])
-                        git = self._verify_fetch_fault(inner, fail_fetch=fails)
-                        before = len(ledger.read_events())
-                        s = Script("A", "A", git)
-                        result = cursor_cloud.collect_cursor_cloud(ex, ledger=ledger, config_dir=fx.config_dir, git_runner=s.runner,
-                                                                   timeout_s=60.0, poll_s=1.0, now=1700000005.0, sleep_fn=s.sleep, monotonic_fn=s.mono)
-                        rows = ledger.read_events()[before:]
-                    else:
-                        ledger, ex, spec = fx._dispatch(f"fetch-{fails}")
-                        good = fx._session_git(branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": SHA["A"]})
-                        git = self._verify_fetch_fault(good, fail_fetch=fails)
-                        result, _, rows = fx._collect(ledger, ex, git, timeout_s=60.0, poll_s=1.0)
-                    self.assertEqual((result.outcome, [(r["type"], r.get("reason")) for r in rows]),
-                                     ("pushed", [("receipt", "pushed")]))
+            with self.subTest(name):
+                git, collect = self.delivered("claude", f"head-{name}")
+                state = {"verified": False, "reads": 0}
 
-    def test_g_three_fetch_failures_refuse_without_receipt(self):
-        for collect_name in ("cursor", "claude"):
-            with self.subTest(cloud=collect_name):
-                fx = self.fixture(test_cursor_cloud.CursorCloudAdapterTests if collect_name == "cursor"
-                                  else test_s9_cloud_clean_stop.S9CloudCleanStopAdapterTests)
-                ledger = Ledger(str(fx.root / f"state-fetch-refuse-{collect_name}"))
-                if collect_name == "cursor":
-                    ex = cursor_cloud.execute_cursor_cloud(fx._make_record(), placement="cursor_cloud", ledger=ledger,
-                                                           config_dir=fx.config_dir, handover={"node": "impl-1", "data_level": "normal"},
-                                                           now=1700000000.0)
-                    good_ls = lambda argv, **kw: Result(0, f"{SHA['A']}\t{argv[-1]}\n", "")
-                    inner = fx._fake_verify_git_runner(good_ls, commit_sha=SHA["A"])
-                    git = self._verify_fetch_fault(inner, fail_fetch=None)
-                    before = len(ledger.read_events())
-                    s = Script("AA", "A", git)
-                    result = cursor_cloud.collect_cursor_cloud(ex, ledger=ledger, config_dir=fx.config_dir, git_runner=s.runner,
-                                                               timeout_s=3.0, poll_s=1.0, now=1700000005.0, sleep_fn=s.sleep, monotonic_fn=s.mono)
-                    rows = ledger.read_events()[before:]
-                    self.assertEqual((result.outcome, result.reason), ("timeout", "cursor_cloud_collect_timeout"))
-                    self.assertEqual(len(rows), 1)
-                else:
-                    ledger, ex, spec = fx._dispatch("fetch-refuse")
-                    good = fx._session_git(branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": SHA["A"]})
-                    git = self._verify_fetch_fault(good, fail_fetch=3)
-                    result, _, rows = fx._collect(ledger, ex, git, timeout_s=60.0, poll_s=1.0)
-                    self.assertEqual((result.outcome, result.reason, rows), ("refused", "cursor_fetch_failed", []))
+                def runner(argv, **kwargs):
+                    state["verified"] = state["verified"] or "diff" in argv
+                    if state["verified"] and "ls-remote" in argv:
+                        state["reads"] += 1
+                        if state["reads"] <= len(answers):
+                            answer = answers[state["reads"] - 1]
+                            return Result(0, f"{answer.stdout}\t{argv[-1]}\n", "") if answer.stdout else answer
+                    return git(argv, **kwargs)
+
+                self.assertEqual((collect(runner)[:2], state["reads"]), (expected, reads))
+                if name == "three-failed":
+                    self.assertEqual(collect(git)[:2], self.DELIVERED)
+
+    def test_j_an_unanswered_foreign_branch_that_vanishes_does_not_end_the_collection(self):
+        git, collect = self.delivered("claude", "foreign")
+        fetched = []
+
+        def runner(argv, **kwargs):
+            if argv[-1].endswith("claude/*"):
+                return Result(0, "" if fetched else f"{SHA['B']}\trefs/heads/claude/other\n", "")
+            if "ls-remote" in argv and not fetched:
+                return Result(0, "", "")  # The writer has not pushed yet.
+            if "fetch" in argv and "claude/other" in argv[-1]:
+                fetched.append(argv)
+                return Result(128, "", "synthetic failure")
+            return git(argv, **kwargs)
+
+        self.assertEqual((collect(runner)[:2], len(fetched)), (self.DELIVERED, 3))
+
+    def test_k_an_unanswered_fetch_of_a_review_keeps_its_reason(self):
+        fx = self.fixture(test_cloud_review_delivery.CloudReviewIOTests)
+        ledger = Ledger(str(fx.root / "state-review-fetch"))
+        sent = fx._dispatch_review(ledger, node_id="rev-fetch", wait_timeout_s=120.0)
+        fx._push_commit(sent.review_branch, parent_ref=fx.receipt_sha, tag="rev-fetch",
+                        files={sent.verdict_file: fx._verdict_bytes("APPROVE", sent.nonce, fx.receipt_sha)})
+        runner, seen = self.failing(fx._real_time_git, lambda argv: "fetch" in argv, 99)
+        s = Script("", "G", runner)
+        result = cursor_cloud.collect_cursor_cloud_review(sent, ledger=ledger, config_dir=fx.config_dir, git_runner=s.runner, timeout_s=60.0,
+                                                          poll_s=1.0, now=1700000010.0, sleep_fn=s.sleep, monotonic_fn=s.mono)
+        self.assertEqual((result.outcome, result.detail, len(seen)), ("unparseable", "fetch_failed", 1))
 
     def test_cloud_review(self):
         fx = self.fixture(test_cloud_review_delivery.CloudReviewIOTests)

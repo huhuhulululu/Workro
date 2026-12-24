@@ -606,38 +606,47 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         if placement != "local":
             if disp.get("status") != "submitted":
                 fail(f"non-local placement {placement!r} did not complete during dispatch", fmt_cmd(st_cmd, cfg_dir))
-            collect_deadline = accept.review_leg_run_deadline(a.timeout, _run_deadline, clock=clock)
+            # One limit for all tries. A repeat reads it and never sets it again.
+            collect_deadline = review_leg.retry_deadline
+            leg_deadline = None if review_leg._leg_deadline_s is None else clock() + review_leg._leg_deadline_s
+            collect_cmd, col = [*base, "collect", nid], {}
+
+            def collect_again(p, col):
+                """True when another collect can succeed and no branch below decides this answer."""
+                if col.get("retryable") is not True or col.get("status") == "needs_human":
+                    return False
+                if p.returncode == 0 and col.get("status") == "completed":
+                    return False
+                reason, events = col.get("reason"), history.read_events()
+                if is_review:
+                    return not (col.get("status") == "failed" and isinstance(reason, str)
+                                and (reason in dispatch._REVIEW_DEAD_REASONS or reason in MALFORMED_VERDICT))
+                if reason == "already_collected" and cli.reusable_collected_receipt(events, nid, disp.get("dispatch_id")):
+                    return False
+                return not (nid == impl_id and _released_refused_writer_reason(events, nid) is not None) and not renewable(nid)
+
+            wait_leg = lambda leg: leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left)
             with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind, placement=placement):
-                retry_leg = review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left)
-                p = None
-                col = {}
+                retry_leg = wait_leg(review_leg)
                 if not retry_leg:
-                    while True:
-                        review_time_left()
-                        if clock() >= collect_deadline:
-                            if p is not None:
-                                break
-                            fail(f"collect {nid} did not complete before deadline", fmt_cmd(resume_cmd, cfg_dir), 1)
-                        p = sh([*base, "collect", nid], env)
-                        col = parse_json(p.stdout)
-                        if (p.returncode == 0 and col.get("status") == "completed") or (
-                            not is_review and col.get("reason") == "already_collected"
-                            and cli.reusable_collected_receipt(history.read_events(), nid, disp.get("dispatch_id"))
-                        ):
+                    p = sh(collect_cmd, env)
+                    col = parse_json(p.stdout)
+                    while collect_again(p, col):
+                        limit = collect_deadline if leg_deadline is None else min(collect_deadline, leg_deadline)
+                        left, review_left = limit - clock(), review_time_left()
+                        pause = min(a.poll_interval, left, left if review_left is None else review_left)
+                        if pause > 0: time.sleep(pause)
+                        if (left := limit - clock()) <= 0:
+                            if clock() < collect_deadline:
+                                # Only the review leg is over: stop and reroute a worker that still runs, as on a resume.
+                                retry_leg = wait_leg(accept.ReviewLegCollection(
+                                    history, nid, attempt, cfg_dir=cfg_dir, placement=placement, did=did, is_review=is_review,
+                                    pending_submit=sub_ev if pending_sub else None, timeout_s=a.timeout, run_deadline=collect_deadline, clock=clock))
                             break
-                        collected_reason = col.get("reason")
-                        if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
-                            break
-                        if renewable(nid):
-                            break
-                        if col.get("status") == "needs_human":
-                            break
-                        if col.get("retryable") is not True:
-                            break
-                        rem = collect_deadline - clock()
-                        if rem <= 0:
-                            break
-                        time.sleep(min(a.poll_interval, rem))
+                        repeated = sh(collect_cmd, env, timeout=left)
+                        answer = parse_json(repeated.stdout)
+                        # A repeat that the limit cut short has no answer; the last reason stays.
+                        if answer or clock() < limit: p, col = repeated, answer
             holds.settle(nid, attempt)
             if retry_leg:
                 return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
