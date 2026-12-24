@@ -1,0 +1,35 @@
+VERDICT: REJECT
+NONCE: 778a78ea60064c51706522f6
+SHA: 0d609a203c42e6bb233a67626eec59c2fa76d9e0
+Task text and original goal are identical; no departure found.
+All reproducers below were run through accept_core._redact_error_text at the reviewed SHA.
+
+BLOCK 1 - secret leaks when the whole curl user argument is quoted
+Location: src/workro/accept_core.py, _CURL_U_BASIC_AUTH_RE
+Invariant: "In all three forms the secret part is replaced and the rest (option name, variable name, user name, surrounding words) stays readable."
+Reproducer: curl -u 'bob:my hunter2' https://x.test/a
+Result: curl -u 'bob:[REDACTED] hunter2' https://x.test/a
+The opening quote is taken as part of the user name, so the value stops at the first space. Double quotes behave the same.
+
+BLOCK 2 - secret leaks when an earlier curl argument contains ; & or |, or the command is continued on a new line
+Location: src/workro/accept_core.py, _CURL_CMD_SEGMENT_RE
+Invariant: same sentence as BLOCK 1.
+Reproducer: curl 'https://x.test/a?b=1&c=2' -u bob:hunter2
+Result: unchanged, hunter2 stays readable. The segment ends at the quoted & before -u is reached.
+Also unchanged: curl -d 'a;b' -u bob:hunter2 https://x.test and curl with backslash-newline before -u.
+
+BLOCK 3 - a closing quote around the command makes the rest of the error disappear
+Location: src/workro/accept_core.py, _CRED_SECRET_VALUE_RE (unclosed-quote branch ending in $)
+Invariant: same sentence as BLOCK 1 (surrounding words stay readable).
+Reproducer: fatal: command 'tool --password hunter2' failed with code 1
+Result: fatal: command 'tool --password [REDACTED]
+The closing quote is read as a new opening quote and everything up to the next quote or end of text, newlines included, is removed. The same happens for:
+error: 'SOME_API_KEY=hunter2' rejected by host example -> error: 'SOME_API_KEY=[REDACTED]
+curl -u 'bob:hunter2' https://x.test/a failed -> curl -u 'bob:[REDACTED]
+
+NOTE - the tests cover none of these cases; add them with full expected output rather than only assertNotIn.
+NOTE - attached or combined options (curl -ubob:pw, curl -su bob:pw) are not redacted; outside the literal "curl -u name:X" form.
+NOTE - _CRED_ERROR_PATTERNS is also read by _ledger_command_display, so a recorded reject command containing --password X now becomes [REDACTED] as a whole. Safe direction, but not covered by a test.
+
+Checked without findings: push credential loader keeps the previous patterns; remote_dispatch.py and cursor_cloud.py are unchanged; only allowed files changed.
+Verify: tests.test_push_credential 12 tests OK; tests.test_accept_policy 31 tests OK.
