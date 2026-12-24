@@ -234,7 +234,7 @@ class PathTierTests(unittest.TestCase):
                 self.outcome(gate.verify(), reason)
 
     def test_m14_absent(self):
-        for place, requests in zip(PLACES, (27, 5, 3, 4)):
+        for place, requests in zip(PLACES, (23, 5, 3, 4)):
             with self.subTest(place=place):
                 result, calls = self.run_at(place, [file("protected/new")], entries=None)
                 self.outcome(result)
