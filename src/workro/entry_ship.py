@@ -339,7 +339,10 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
         turn += 1
         if output.rstrip().splitlines()[-1:] == [SHIP_BUSY]:
             return rc, output, None
-        while (landing := look(child, again=True)) is _UNREAD:
+        while True:
+            landing = look(child, again=True)
+            if landing is not _UNREAD and (landing is not None or not batch or (rc and landing is None)):
+                break
             if not rc and not batch:
                 return rc, output, None  # Ship looked under the lock and then confirmed a merge of its own.
             wait_status, wait_reason = "waiting", ship.LANDING_UNVERIFIED
@@ -473,6 +476,12 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
                 if batch and not landing and lines[-1:] != [SHIP_BUSY]:
                     reason = lines[-1] if lines else "ship_refused"
                     queue.fallback(child, batch, reason if rc else "landing_missing")
+                    if rc and reason == "workro-ship: merge_unknown":
+                        wait_status, wait_reason = "refused", f"ship_refused: {reason}"
+                        if deadline is None:
+                            deadline = started + max(0.0, float(limit))
+                        if not wait():
+                            return finish("refused", wait_reason)
                     continue
                 calls = calls + 1 if lines[-1:] == last_refusal else 1
                 last_refusal = lines[-1:]

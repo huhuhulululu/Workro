@@ -30,6 +30,7 @@ class Hub(BatchWorld):
         self.count = dict.fromkeys(("push", "pull", "gate", "merge"), 0)
         self.signatures, self.checks, self.runs = {}, {}, {}
         self.threads = {}
+        self.thread_reads = []
         self.sign_batch, self.conclusion, self.gate_tree, self.push_error = True, "success", None, None
         self.gate_status, self.closed_filler, self.after, self.kill = "completed", 0, {}, None
 
@@ -118,6 +119,7 @@ class Hub(BatchWorld):
             number = values.get("pr") or int(values["prId"][5:])
             head = self.prs[number]["head"]["sha"]
             if "reviewThreads" in body["query"]:
+                self.thread_reads.append(number)
                 threads = self.threads.get(number, dict(totalCount=0, nodes=[]))
                 return dict(data=dict(repository=dict(pullRequest=dict(
                     headRefOid=head, isDraft=self.prs[number].get("draft", False), reviewThreads=threads))))
@@ -301,11 +303,13 @@ class ShipBatchTests(unittest.TestCase):
             self.hub.threads[8] = dict(totalCount=total, nodes=[dict(isResolved=resolved)] * min(total, 100))
 
         change()
+        before = len(self.hub.thread_reads)
         self.refused(f"{reason} #8")
         self.hub.prs[8]["draft"] = False
         self.hub.threads[8] = dict(totalCount=100, nodes=[dict(isResolved=True)] * 100)
         self.hub.after["gate"] = change
         self.closed(f"{reason} #8")
+        self.assertEqual(self.hub.thread_reads[before:].count(8), 3)
 
     def test_draft_member(self):
         self.check_review_refusal("pr_draft", draft=True)

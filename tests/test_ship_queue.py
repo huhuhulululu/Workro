@@ -214,6 +214,25 @@ class ShipQueueTests(unittest.TestCase):
         self.finish(7)
         self.assertEqual(self.counts(), (1, 1, 1, 1))
 
+    def test_empty_look_after_batch_merge_retries_without_shipping_alone(self):
+        self.enqueue(8)
+        real = self.deps[7].landing._mock_wraps
+        answers = iter([None, None])
+        def delayed(repo, head):
+            try:
+                return next(answers)
+            except StopIteration:
+                return real(repo, head)
+        self.deps[7].landing.side_effect = delayed
+        self.finish(7)
+        self.assertEqual((self.deps[7].ship.call_count, self.counts()), (1, (1, 1, 1, 1)))
+
+    def test_empty_look_after_batch_merge_waits_until_limit_without_second_merge(self):
+        self.enqueue(8)
+        self.deps[7].landing.return_value = None
+        result = self.phase(7)
+        self.assertEqual((result["status"], result["reason"], self.counts()), ("waiting", "landing_unverified", (1, 1, 1, 1)))
+
     def test_kill_during_batch_and_resume(self):
         self.enqueue(8)
         self.hub.kill = "merge"
@@ -222,6 +241,15 @@ class ShipQueueTests(unittest.TestCase):
         self.assertEqual(list(self.queue.iterdir()), [self.path(8)])
         self.assertEqual(self.finish(7), self.finish(8))
         self.assertEqual((self.counts(), list(self.queue.iterdir())), ((1, 1, 1, 1), []))
+
+    def test_kill_before_batch_merge_and_resume(self):
+        self.enqueue(8)
+        self.hub.kill = "before_merge"
+        with self.assertRaises(test_ship_batch.Killed):
+            self.phase(7)
+        self.finish(7)
+        self.finish(8)
+        self.assertEqual(self.counts(), (1, 1, 3, 3))
 
     def test_queue_unavailable(self):
         self.directory.mkdir(parents=True)
