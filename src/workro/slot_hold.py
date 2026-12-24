@@ -430,13 +430,23 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 deadline = min(deadline, clock() + leg_left)
         p = sh([*base, "collect", nid], env)
         while collect_again(p, parse_json(p.stdout), nid, did, is_review) and (left := deadline - clock()) > 0:
-            budget = review_time_left()
-            (sleep or time.sleep)(min(a.poll_interval, left) if budget is None else min(a.poll_interval, left, budget))
-            if (left := deadline - clock()) <= 0:
+            try:
+                budget = review_time_left()
+                (sleep or time.sleep)(min(a.poll_interval, left) if budget is None else min(a.poll_interval, left, budget))
+                if (left := deadline - clock()) <= 0:
+                    break
+                repeated = sh([*base, "collect", nid], env, timeout=left)
+            except ReviewNeedsHuman as exc:
+                # The persisted writer timer can stop a repeat just before the collect deadline.
+                if str(exc) != accept.REWORK_WRITER_EXPIRED:
+                    raise
                 break
-            repeated = sh([*base, "collect", nid], env, timeout=left)
-            if clock() >= deadline:
-                break  # Stopped at the deadline or too late. What it recorded is read by a resume.
+            finished = clock()
+            if finished >= deadline:
+                # Keep the last answer on timeout, but always surface a returned question.
+                answer = parse_json(repeated.stdout)
+                if not answer or (finished > deadline and answer.get("status") != "needs_human"):
+                    break
             p = repeated
         return p
 
@@ -646,7 +656,6 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind, placement=placement):
                 retry_leg = review_leg.wait_remote(a.poll_interval, env, run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left)
                 p = None if retry_leg else collect_within_deadline(nid, disp.get("dispatch_id"), is_review, placement, _run_deadline)
-            holds.settle(nid, attempt)
             if retry_leg:
                 return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
             col = parse_json(p.stdout)

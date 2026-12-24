@@ -221,6 +221,7 @@ class DeliveredBranchReadTests(FixtureCase):
         if self.placement == "claude_cloud":
             self.ledger, self.ex, spec = fx._dispatch(f"delivered-{self.count}")
             self.git = fx._session_git(branch=spec["branch_out"], trailer=spec["attempt_uuid"], current={"sha": SHA["A"]})
+            return spec
         else:
             self.ledger = Ledger(str(fx.root / f"state-delivered-{self.count}"))
             self.ex = cursor_cloud.execute_cursor_cloud(fx._make_record(), placement="cursor_cloud", ledger=self.ledger, config_dir=fx.config_dir,
@@ -306,6 +307,36 @@ class DeliveredBranchReadTests(FixtureCase):
         self.assertEqual(self.collect([self.LOST], limit=5.0, delays={"listing": 4.0}), self.NO_FETCH)
         self.assertEqual(self.reads, [(4.0, 5.0)])
 
+    def test_repeat_fetch_budget_includes_its_own_init(self):
+        for site, first in (("cursor", 1.0), ("verify", 1.0), ("probe", 0.0)):
+            for init_time in (0.75, 1.0):
+                with self.subTest(site=site, init_time=init_time):
+                    self.start(site)
+                    git = self.git
+
+                    def slow_init(argv, **kwargs):
+                        if "init" in argv and self.reads:
+                            self.now += init_time
+                        return git(argv, **kwargs)
+
+                    self.git = slow_init
+                    limit = first + 3.0
+                    self.assertEqual(self.collect([self.LOST] * 2, limit=limit), self.NO_FETCH)
+                    self.assertEqual(self.reads[1:], [(limit - 0.25, 0.25)] if init_time < 1.0 else [])
+
+    def test_last_ls_remote_stops_when_retry_setup_uses_the_remaining_time(self):
+        self.start("final")
+        options = cursor_cloud._remote_git_opts
+
+        def slow_setup(*args):
+            if self.reads:
+                self.now += 1.0
+            return options(*args)
+
+        with patch.object(cursor_cloud, "_remote_git_opts", slow_setup):
+            self.assertEqual(self.collect([self.LOST], limit=4.0), self.NO_READ)
+        self.assertEqual(self.reads, [(1.0, 120.0)])
+
     def test_a_slow_first_try_does_not_shorten_the_deadline(self):
         for site, limit, takes in (("cursor", 300.0, 119.0), ("probe", 60.0, 30.0), ("verify", 60.0, 30.0), ("final", 60.0, 30.0)):
             with self.subTest(site=site):
@@ -337,7 +368,7 @@ class DeliveredBranchReadTests(FixtureCase):
         self.assertEqual(self.collect(), ("failed", "cursor_fetch_failed", [("receipt", "cursor_fetch_failed")]))
         self.assertEqual((len(inits), self.reads), (2, []))
 
-    def test_an_unanswered_foreign_branch_does_not_hide_the_delivery(self):
+    def test_an_unanswered_foreign_branch_prevents_verifying_uniqueness(self):
         self.start("probe")
         git = self.git
 
@@ -349,7 +380,21 @@ class DeliveredBranchReadTests(FixtureCase):
             return git(argv, **kwargs)
 
         self.git = with_foreign
+        self.assertEqual(self.collect(), self.NO_FETCH)
+        self.assertEqual(len(self.reads), 4)  # One match followed by three unanswered probes.
+        self.git = git
         self.assertEqual(self.collect(), self.DELIVERED)
+
+    def test_an_unanswered_expected_branch_cannot_be_bypassed_by_a_second_match(self):
+        spec = self.start("probe")
+        trailer = f"{cursor_cloud.CLAUDE_ATTEMPT_TRAILER_KEY}: {spec['attempt_uuid']}"
+        self.fx._push_claude_branch(spec["branch_out"], f"Expected delivery\n\n{trailer}")
+        self.fx._push_claude_branch("claude/other", f"Another delivery\n\n{trailer}", content="print('other')\n")
+        self.git = exec_local.default_runner
+        self.assertEqual(self.collect([self.LOST] * 3), self.NO_FETCH)
+        self.assertEqual(len(self.reads), 3)
+        reason = "claude_cloud_ambiguous_branch"
+        self.assertEqual(self.collect(), ("failed", reason, [("receipt", reason)]))
 
     def test_review_reads_keep_their_reason(self):
         case = self.fixture(RemoteCollectTests)

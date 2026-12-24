@@ -521,8 +521,8 @@ def _read_once(read, no_answer: str, timeout: float): return read(timeout)
 
 
 def _reread_before(deadline: float, mono: Callable[[], float], slp: Callable[[float], None]):
-    """Repeat one pre-submit read on no_answer; deadline bounds pauses and repeats only."""
-    def reread(read, no_answer: str, timeout: float):
+    """Repeat a missing read. Only repeats get the extra arguments and a reduced timeout."""
+    def reread(read, no_answer: str, timeout: float, **retry_kwargs):
         result = read(timeout)
         for pause in _PRE_SUBMIT_READ_PAUSES_S:
             if result[-1] != no_answer or mono() + pause >= deadline:
@@ -530,7 +530,7 @@ def _reread_before(deadline: float, mono: Callable[[], float], slp: Callable[[fl
             slp(pause)
             if (left := deadline - mono()) <= 0:
                 break
-            result = read(min(timeout, left))
+            result = read(min(timeout, left), **retry_kwargs)
         return result
 
     return reread
@@ -548,7 +548,14 @@ def _reread_delivery(deadline: float, mono: Callable[[], float], slp: Callable[[
     reread = _reread_before(deadline, mono, slp)
 
     def answered(read, no_answer: str, timeout: float):
-        result = reread(read, no_answer, timeout)
+        def retry_timeout():
+            # Scratch setup and git init also spend the repeat's budget.
+            left = deadline - mono()
+            if left <= 0:
+                raise _DeliveryUnanswered(no_answer)
+            return min(timeout, left)
+
+        result = reread(read, no_answer, timeout, retry_timeout=retry_timeout)
         if result[-1] == no_answer:
             raise _DeliveryUnanswered(no_answer)
         return result
@@ -569,7 +576,7 @@ def _fetch_scratch_bare(
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     init_failed = object()
 
-    def attempt(t: float):
+    def attempt(t: float, *, retry_timeout: Optional[Callable[[], float]] = None):
         tmp = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
         try:
             scratch = os.path.realpath(tmp.name)
@@ -584,14 +591,18 @@ def _fetch_scratch_bare(
                 tmp.cleanup()
                 return None, cred_err
             init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "--bare", "-q", bare]
-            if not ok(accept._invoke_runner(fn, init_argv, cwd=home, env=_git_env(home, scratch), timeout=t)):
+            init = accept._invoke_runner(
+                fn, init_argv, cwd=home, env=_git_env(home, scratch), timeout=retry_timeout() if retry_timeout else t,
+            )
+            fetch_timeout = retry_timeout() if retry_timeout else t
+            if not ok(init):
                 tmp.cleanup()
                 return None, init_failed
             fetch_argv = [
                 git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true",
                 *cred_args, "fetch", *fetch_args,
             ]
-            res, err = accept._invoke_runner(fn, fetch_argv, cwd=home, env=fetch_env, timeout=t)
+            res, err = accept._invoke_runner(fn, fetch_argv, cwd=home, env=fetch_env, timeout=fetch_timeout)
             if err or res is None or res.returncode != 0:
                 tmp.cleanup()
                 return None, _FETCH_NO_ANSWER
@@ -611,7 +622,10 @@ def _fetch_scratch_bare(
     finally:
         tmp.cleanup()
 
-def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: float, repo_roots: Sequence[str] = (), *, strict: bool = False, push_credential=None) -> Tuple[Optional[str], Optional[str]]:
+def _poll_ls_remote(
+    git_cmd: str, url: str, branch: str, git_runner, timeout: float, repo_roots: Sequence[str] = (), *,
+    strict: bool = False, push_credential=None, retry_timeout: Optional[Callable[[], float]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
     if _unsafe_tmpdir(repo_roots): return None, "tmpdir_inside_repo"
     fn, full_ref = _wrap_git_runner(git_runner), f"refs/heads/{branch}"
     with tempfile.TemporaryDirectory(prefix="workro-lsr-") as tmp:
@@ -619,6 +633,8 @@ def _poll_ls_remote(git_cmd: str, url: str, branch: str, git_runner, timeout: fl
         if _in_repo(home, repo_roots) or home == os.path.realpath(os.getcwd()): return None, "tmpdir_inside_repo"
         cred_args, git_env, cred_err = _remote_git_opts(url, push_credential, home, os.path.dirname(home), (*repo_roots, home))
         if cred_err: return None, cred_err
+        if retry_timeout:
+            timeout = retry_timeout()
         res, err = accept._invoke_runner(fn, [git_cmd, "-c", "protocol.ext.allow=never", *cred_args, "ls-remote", "--", url, full_ref], cwd=home, env=git_env, timeout=timeout)
     if err or not res or res.returncode != 0: return None, ("cursor_precheck_ls_remote_failed" if strict else "ls_remote_failed")
     if not (raw_lines := [ln for ln in res.stdout.splitlines() if ln.strip()]): return None, None
@@ -1288,7 +1304,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
     no_delivery at the end of the polling budget.
     No receipt keeps the two consecutive observations.
     A failed read is a missing observation: the round is repeated after the interval with prev_matched kept.
-    A trailer fetch without an answer ends the poll, unless another candidate of the round matches.
+    An unanswered trailer fetch leaves the uniqueness of any match unknown.
     """
     deadline, prev_matched = mono() + timeout_s, None
     stale_set = set(stale_shas)
@@ -1325,7 +1341,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                 continue
             candidates.append((cand_br, cand_sha))
         matched: List[Tuple[str, str]] = []
-        pending_inspection = unanswered = False
+        pending_inspection = False
         for cand_br, cand_sha in candidates:
             key = (cand_br, cand_sha)
             if key not in trailer_cache:
@@ -1335,8 +1351,7 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                         push_credential=push_credential, reread=_reread_delivery(deadline, mono, slp),
                     )
                 except _DeliveryUnanswered:
-                    unanswered = True
-                    continue
+                    return None, None, _FETCH_NO_ANSWER
                 if insp_err in _CRED_REFUSE_ERRORS: return None, None, insp_err
                 if insp_err is None:
                     trailer_cache[key] = is_match
@@ -1345,8 +1360,6 @@ def _poll_claude_branch(git_cmd: str, url: str, br: str, expected_uuid: str, sta
                     continue
             if trailer_cache.get(key):
                 matched.append(key)
-        if unanswered and not matched:
-            return None, None, _FETCH_NO_ANSWER
         if len(matched) > 1:
             return None, None, "claude_cloud_ambiguous_branch"
         if len(matched) == 1 and phase != "running":
@@ -1932,7 +1945,10 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 try:
                     # An empty answer is an answer: the branch is gone, so the delivery is unverified.
                     deliv_sha, deliv_err = reread(
-                        lambda t: _poll_ls_remote(lcfg.git_cmd, url, adopted_br, git_runner, t, repo_roots, strict=True, push_credential=lcfg.push_credential),
+                        lambda t, **kw: _poll_ls_remote(
+                            lcfg.git_cmd, url, adopted_br, git_runner, t, repo_roots,
+                            strict=True, push_credential=lcfg.push_credential, **kw,
+                        ),
                         _LS_NO_ANSWER, accept.DEFAULT_CMD_TIMEOUT_S,
                     )
                 except _DeliveryUnanswered:
