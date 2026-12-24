@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import stat
+from . import local_disk
 from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
                      PLACEMENT_DENIED_BY_POLICY_REASON, _entry_explicitly_allows_egress, _is_phi_token,
@@ -92,6 +93,7 @@ def _parse_plane_caps(limits):
     return dict(values), None
 
 REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
+LOCAL_DISK_LOW_REASON = local_disk.LOCAL_DISK_LOW_REASON
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
 OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "vm_free", "vm_pro"})
 
@@ -1934,6 +1936,9 @@ def _local_busy(snapshot, config, fresh):
 
 def _local_exclusion(snapshot, config, fresh, node_type):
     """Reason local lanes are excluded, or None. Only a writer waits out a busy machine by name."""
+    disk_reason = local_disk.local_disk_exclusion()
+    if disk_reason is not None:
+        return disk_reason
     if _local_capacity_ok(snapshot, config, fresh):
         return None
     return "local_busy" if node_type == "implement" and _local_busy(snapshot, config, fresh) else "local_capacity"
