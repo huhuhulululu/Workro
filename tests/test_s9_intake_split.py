@@ -913,30 +913,16 @@ class ParseOrderTests(unittest.TestCase):
     def test_tier_and_repo_period_optional(self):
         one, _, files, verify_a, verify_b, body = self.LINES
         tail = (body,)
-        tier_forms = (f"Tier: normal. Repo: {self.REPO_ID}.", f"Tier: normal. Repo: {self.REPO_ID}",
-                    f"Tier: normal Repo: {self.REPO_ID}.", f"Tier: normal Repo: {self.REPO_ID}")
-        two_line_pairs = (("Tier: normal.", "Repo: example/repo."), ("Tier: normal.", "Repo: example/repo"),
-                          ("Tier: normal", "Repo: example/repo."), ("Tier: normal", "Repo: example/repo"))
-        for tier_line in tier_forms:
-            with self.subTest(one_line=tier_line):
-                lines = (one, tier_line, files, verify_a, verify_b, *tail)
-                plan = self._parse(*lines)
-                task = plan["tasks"][0]
-                self.assertEqual(task["risk"], "normal")
-                self.assertEqual(task["verify"], ["make a", "make b"])
-                self.assertEqual(task["task_prompt"], "\n".join(lines))
-        for tier_line, repo_line in two_line_pairs:
-            with self.subTest(two_lines=(tier_line, repo_line)):
-                lines = (one, tier_line, repo_line, files, verify_a, verify_b, *tail)
-                plan = self._parse(*lines)
-                task = plan["tasks"][0]
-                self.assertEqual(task["risk"], "normal")
-                self.assertEqual(task["verify"], ["make a", "make b"])
-                self.assertEqual(task["task_prompt"], "\n".join(lines))
-        repo_first = (one, "Repo: example/repo.", "between", "Tier: normal.", files, verify_a, verify_b, *tail)
-        plan = self._parse(*repo_first)
-        self.assertEqual(plan["tasks"][0]["task_prompt"], "\n".join(repo_first))
-        good_repo = "Repo: example/repo."
+        for tier_line in ("Tier: normal.", "Tier: normal"):
+            for repo_line in ("Repo: example/repo.", "Repo: example/repo"):
+                for header in ((f"{tier_line} {repo_line}",), (tier_line, repo_line), (repo_line, "between", tier_line)):
+                    with self.subTest(header=header):
+                        lines = (one, *header, files, verify_a, verify_b, *tail)
+                        task, = self._parse(*lines)["tasks"]
+                        self.assertEqual(task["risk"], "normal")
+                        self.assertEqual(task["verify"], ["make a", "make b"])
+                        self.assertEqual(task["task_prompt"], "\n".join(lines))
+        good_repo = "Repo: example/repo"
         for bad_tier in ("Tier: small", "Tier: high", "Tier: Normal", "Tier: normal ", "Tier: normal..", "Tier: normal work"):
             with self.subTest(bad_tier=bad_tier):
                 self.assertIsNone(self._parse(one, bad_tier, good_repo, files, verify_a, verify_b, *tail))
