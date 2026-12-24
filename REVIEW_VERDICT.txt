@@ -1,0 +1,18 @@
+VERDICT: REJECT
+NONCE: 2713137fdd105bba2e065227
+SHA: 0b08356534b218051fec42a39a300deb0c33154f
+BLOCK 1: src/workro/accept_core.py:89 (_CRED_CURL_BASIC_AUTH_RE).
+Invariant: "In all three forms the secret part is replaced".
+The greedy (?:\S+\s+)* runs to the last -u, across lines and commands, so earlier curl passwords stay readable.
+Reproducer: "curl -u a:FIRSTpw URL && curl -u b:SECONDpw URL" keeps FIRSTpw and hides only SECONDpw.
+BLOCK 2: src/workro/accept_core.py:89, same regex.
+Invariant: "Ordinary text without a secret stays exactly as it is."
+Reproducer: "curl failed; git push -u origin:main" becomes "... -u origin:[REDACTED]".
+Limit the match to one curl command (no newline, ; | &) and redact each -u in it.
+BLOCK 3: src/workro/accept_core.py:81 (_CRED_QUOTED_OR_BARE_VALUE_RE).
+Invariant: "the word after --password is always hidden".
+Reproducer: --password ab'cd leaves 'cd readable; --password 'cutoff (no closing quote) is unchanged.
+The same value pattern leaves the tail of X readable in SOME_API_KEY=ab'cd' and curl -u name:ab'cd.
+NOTE: accept_core.py:759 also reads _CRED_ERROR_PATTERNS, so a ledger command with --password X is now shown as [REDACTED] in full.
+NOTE: tests cover one curl per text and matched quotes only, so they miss all three cases.
+NOTE: task text matches the goal. Push credential checks keep the old rules. Both Verify commands pass (10 and 29 tests).
