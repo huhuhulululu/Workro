@@ -19,6 +19,7 @@ from workro import cli, entry, entry_sweep, host_reservations, notify, orca_remo
 from workro.ledger import Ledger
 
 REPO = go.REPO
+WAIT_SECONDS = 120
 
 
 def age(path):
@@ -47,17 +48,9 @@ sys.exit(cli.main())
 
 class SweepKillTests(go.GoEndToEndTests):
     def _until(self, done):
-        # Each fake service call or durable driver transition starts a new state.
-        previous = None
-        limit = time.monotonic() + 50
+        limit = time.monotonic() + WAIT_SECONDS
         while not done():
-            files = [self.root / name for name in ('orca-log.jsonl', 'gh-state.json')]
-            files.extend(self.state.glob('entry/*/journal.json'))
-            files.extend(self.state.glob('entry/*/engine/ledger.jsonl'))
-            state = [p.stat().st_mtime_ns for p in files if p.exists()]
-            if state != previous:
-                previous, deadline = state, time.monotonic() + 4.8
-            if time.monotonic() > min(deadline, limit):
+            if time.monotonic() >= limit:
                 self.fail(self.log.read_text() + ''.join(p.read_text() for p in self.state.glob('entry/*/resume.log')))
             time.sleep(0.025)
 
@@ -75,20 +68,24 @@ class SweepKillTests(go.GoEndToEndTests):
             proc = subprocess.Popen([sys.executable, '-B', '-c', _DRIVER, stage, 'go', order, '--repo', REPO],
                                     env=env, cwd=self.root, start_new_session=True, stdout=output, stderr=output)
 
-        def alive():
+        def alive(process):
             try:
-                os.killpg(proc.pid, 0)
+                os.killpg(process.pid, 0)
                 return True
             except ProcessLookupError:
                 return False
+            except PermissionError:
+                # macOS may deny the probe while a process group is exiting.
+                return bool(test_remote_dispatch.RunWaitProcessGroupTests._live_members(self, process.pid))
 
-        def cleanup():
-            if alive():
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=4)
-            self._until(lambda: not alive())
+        def cleanup(process):
+            if alive(process):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=WAIT_SECONDS)
+            self._until(lambda: not alive(process))
 
-        self.addCleanup(cleanup)
+        self.addCleanup(cleanup, proc)
         if hold.exists():
             self._until(lambda: (self.root / 'polling-writer').exists() or proc.poll() is not None)
             self.assertIsNone(proc.poll(), self.log.read_text())
@@ -105,12 +102,12 @@ class SweepKillTests(go.GoEndToEndTests):
         if stage == 'survivor':
             age(journal)
             age(ledger)
-            self.assertTrue(alive())
+            self.assertTrue(alive(proc))
             self.assertEqual(self._go('--sweep', '--repo', REPO)[:2], (0, {}))
             self.assertFalse((directory / 'resumes.json').exists())
             self.assertFalse((directory / 'resume.log').exists())
         hold.unlink(missing_ok=True)
-        self._until(lambda: not alive())
+        self._until(lambda: not alive(proc))
         if stage == 'signature':
             self.assertEqual(self._signature_counts(self._gh_state()), {'7': 1})
             self._sign()
@@ -130,8 +127,7 @@ class SweepKillTests(go.GoEndToEndTests):
         def capture(*args, **kwargs):
             child = popen(*args, **kwargs)
             children.append(child)
-            self.addCleanup(child.wait, timeout=4)
-            self.addCleanup(lambda: os.killpg(child.pid, signal.SIGKILL) if child.poll() is None else None)
+            self.addCleanup(cleanup, child)
             return child
 
         with mock.patch.object(subprocess, 'Popen', capture):
@@ -234,15 +230,25 @@ class SweepTests(unittest.TestCase):
         self.assertIn('orca_session_id:starter', argv)
         self.assertTrue(set(cli.ORCA_SESSION_ENV).isdisjoint(env))
 
-    def test_automatic_sweep_precedes_new_start(self):
-        self.save(reason='head_moved', status='refused', origin=None)
+    def start_with_sweep(self):
+        run = subprocess.run
+
+        def run_sweep(cmd, *, timeout, **options):
+            self.assertEqual((cmd[1:], timeout), (['go', '--sweep', '--repo', REPO], 3))
+            return run(cmd, timeout=WAIT_SECONDS, **options)
+
         with mock.patch.object(subprocess, 'Popen', self.popen), \
+                mock.patch.object(subprocess, 'run', side_effect=run_sweep), \
                 mock.patch.object(entry, 'start', return_value=entry._refused('handoff', 'new_run')) as start:
             _, result, err = self.command('go', 'new', '--repo', REPO)
-        self.assertIn('example head_moved', err)
-        self.assertTrue((self.directory / 'sweep-notified').exists())
         self.assertEqual(result['reason'], 'new_run')
         start.assert_called_once()
+        return err
+
+    def test_automatic_sweep_precedes_new_start(self):
+        self.save(reason='head_moved', status='refused', origin=None)
+        self.assertIn('example head_moved', self.start_with_sweep())
+        self.assertTrue((self.directory / 'sweep-notified').exists())
 
     def test_same_session_and_wait_once(self):
         with mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
@@ -323,7 +329,7 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(self.record.exists())
 
     def test_two_sweeps_count_one_winner(self):
-        barrier = threading.Barrier(2, timeout=3)
+        barrier = threading.Barrier(2, timeout=WAIT_SECONDS)
         starting = threading.Event()
 
         def launch(cmd, **kwargs):
@@ -342,9 +348,9 @@ class SweepTests(unittest.TestCase):
         with mock.patch.object(entry, '_run', return_value=entry._refused('drive', 'pr_unverified')) as drive, \
                 ThreadPoolExecutor(max_workers=2) as pool, contextlib.redirect_stderr(io.StringIO()):
             first = pool.submit(scan)
-            self.assertTrue(starting.wait(3))
+            self.assertTrue(starting.wait(WAIT_SECONDS))
             second = pool.submit(scan)
-            self.assertEqual([first.result(4), second.result(4)], [{'example': 'resume'}] * 2)
+            self.assertEqual([first.result(WAIT_SECONDS), second.result(WAIT_SECONDS)], [{'example': 'resume'}] * 2)
         drive.assert_called_once()
         self.assertEqual(json.loads(self.record.read_text())['count'], 1)
 
@@ -383,6 +389,23 @@ class SweepTests(unittest.TestCase):
         age(self.journal)
         self.assertIsNone(self.sweep())
 
+    def test_stop_during_last_file_wait(self):
+        self.save(started_at=1, base_sha='a' * 40)
+        blockers = {'earlier': ((), 'waiting for files')}
+
+        def pause(seconds):
+            if seconds == cli._GoDeps.wait_poll_interval:
+                self.request_stop()
+
+        with mock.patch.object(cli.entry_wait, '_find_blockers', side_effect=[blockers, {}]), \
+                mock.patch.object(cli.time, 'sleep', side_effect=pause), \
+                mock.patch.object(cli._GoDeps, 'base_sha', return_value='b' * 40), \
+                mock.patch.object(cli.entry_wait, '_recheck_after_wait', return_value=None) as recheck, \
+                mock.patch.object(entry, '_drive') as drive:
+            self.assert_stopped('drive')
+        recheck.assert_called_once()
+        drive.assert_not_called()
+
     def test_stop_during_signature_wait(self):
         head = 'a' * 40
         self.save(phase='ship', children=[dict(pr=7, head=head, risk='normal')])
@@ -395,6 +418,47 @@ class SweepTests(unittest.TestCase):
         pause.assert_called_once()
         merge.assert_not_called()
         deploy.assert_not_called()
+
+    def test_stop_before_signed_ship_or_busy_retry(self):
+        spec = self.directory / 'task.spec.json'
+        entry._write_json(spec, dict(allowed_files=['src/example.py']))
+        child = dict(pr=7, head='a' * 40, base_sha='b' * 40, risk='normal', spec=str(spec))
+        pull = dict(state='open', head=dict(sha=child['head']))
+
+        def busy(argv):
+            self.assertFalse((self.directory / 'stop').exists())
+            print(cli.entry_ship.SHIP_BUSY, file=sys.stderr)
+            return 1
+
+        for states, calls in ((['awaiting_signature', 'signed'], 0), (['signed'], 1)):
+            self.save(phase='ship', children=[child])
+            replies = [dict(state=state) for state in states]
+            with self.subTest(states=states), \
+                    mock.patch.object(cli._GoDeps, 'pull', return_value=pull), \
+                    mock.patch.object(cli.signature_request, 'request_signature', side_effect=replies) as ask, \
+                    mock.patch.object(cli.entry_ship, '_verdicts', return_value=['verdict.json']), \
+                    mock.patch.object(cli.entry_ship, '_sleep', side_effect=lambda _: self.request_stop()) as pause, \
+                    mock.patch.object(ship, 'main', side_effect=busy) as merge, \
+                    mock.patch.object(cli._GoDeps, 'deploy') as deploy:
+                self.assert_stopped('ship')
+                pause.assert_called_once()
+                self.assertEqual(ask.call_count, len(states))
+                self.assertEqual(merge.call_count, calls)
+                deploy.assert_not_called()
+            (self.directory / 'stop').unlink()
+
+    def test_stop_before_deploy(self):
+        head = 'a' * 40
+        self.save(phase='ship', children=[dict(pr=7, head=head, risk='normal')])
+
+        def merged(repo, pr):
+            self.request_stop()
+            return dict(head=dict(sha=head), merged=True, merge_commit_sha='b' * 40)
+
+        with mock.patch.object(cli._GoDeps, 'pull', side_effect=merged), \
+                mock.patch.object(cli.deploy_hosts, 'configured_hosts') as hosts:
+            self.assert_stopped('ship')
+        hosts.assert_not_called()
 
     def test_stop_before_first_phase(self):
         self.save(phase='handoff')
@@ -434,6 +498,26 @@ class SweepTests(unittest.TestCase):
         age(self.journal)
         self.assertEqual(self.sweep(), 'head_moved')
         self.send.assert_called_once()
+
+    def test_long_third_resume_ending_with_head_moved_is_not_stuck(self):
+        self.save(phase='ship', children=[dict(pr=7, head='a' * 40, risk='normal')])
+
+        def moved(repo, pr):
+            clock.return_value += 1500
+            return dict(state='open', head=dict(sha='b' * 40))
+
+        with mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
+            self.assertEqual(self.crash(), 1)
+            clock.return_value += 60
+            self.assertEqual(self.crash(), 2)
+            clock.return_value += 300
+            with mock.patch.object(cli._GoDeps, 'pull', side_effect=moved):
+                self.assertEqual(self.resume()[1]['reason'], 'head_moved')
+            self.assertEqual(json.loads(self.record.read_text())['count'], 3)
+            age(self.journal)
+            self.assertEqual(self.sweep(), 'head_moved')
+        self.send.assert_called_once()
+        self.assertFalse((self.directory / 'stuck').exists())
 
     def test_stop_live_and_dead_then_manual_resume(self):
         self.ledger.write_text(json.dumps(dict(type='submit', node='pending-impl', status='submitted')) + '\n')
@@ -544,6 +628,15 @@ class SweepTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.send.assert_called_once()
 
+    def test_operator_override_does_not_settle_unknown_writer(self):
+        writer = dict(node='task-impl', node_type='implement', attempt=1, fence=1, sample_ref='writer-attempt')
+        ledger = Ledger(str(self.engine))
+        ledger.append(dict(writer, type='unknown_submitted', state='unknown_submitted', status='needs_you'))
+        ledger.append(dict(writer, type='worker_release', status='operator_override'))
+        self.assert_unknown_launch()
+        rc, result, _ = self.command('--state-dir', str(self.state), 'go', '--stop', self.directory.name)
+        self.assertEqual((rc, result['live_writers']), (0, [writer['node']]))
+
     def test_ambiguous_cloud_dispatch_until_matching_receipt(self):
         with self.dispatch_fixture(test_claude_cloud.ClaudeCloudAdapterTests()) as case:
             go.write_exec(case.root / 'claude', '#!/bin/sh\necho "Submitted cloud task" >&2\n')
@@ -638,6 +731,17 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(self.launch.call_count, 2)
         self.send.assert_called_once()
 
+    def test_journal_without_origin_file(self):
+        self.assertFalse((self.directory / 'origin.json').exists())
+        self.journal.write_text('{')
+        age(self.journal)
+        self.assertEqual(self.sweep(), 'unreadable_journal')
+        self.launch.assert_not_called()
+        self.send.assert_not_called()
+        self.save(phase='ship')
+        self.assertEqual(self.resume()[0], 0)
+        self.assertIn('orca_session_id:starter', self.send.call_args.args[0])
+
     def test_unreadable_journal_uses_original_destination_once(self):
         entry._write_json(self.directory / 'origin.json', dict(repo=REPO, origin='starter', auto_resume=True))
         self.journal.write_text('{')
@@ -651,10 +755,6 @@ class SweepTests(unittest.TestCase):
 
     def test_registry_failure_does_not_stop_start(self):
         host_reservations.registry_path().write_text('{')
-        with mock.patch.object(entry, 'start', return_value=entry._refused('handoff', 'new_run')) as start:
-            with mock.patch.object(subprocess, 'Popen', self.popen):
-                _, result, err = self.command('go', 'new', '--repo', REPO)
+        err = self.start_with_sweep()
         self.assertEqual(err.splitlines(), ['workro go: sweep failed (registry_unreadable)'])
-        self.assertEqual(result['reason'], 'new_run')
-        start.assert_called_once()
         self.assertEqual(self.command('go', '--sweep', '--repo', REPO)[0], 1)

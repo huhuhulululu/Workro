@@ -60,6 +60,12 @@ def _idle(directory, *, locked=False):
     return True
 
 
+def _unsettled_attempts(events):
+    # An operator override frees a seat without confirming the worker stopped.
+    active = [e for e in events if not (e["type"] == "worker_release" and e.get("status") == "operator_override")]
+    return host_reservations._extract_unsettled_ledger_attempts(active)
+
+
 def stop(root, run):
     if not run or Path(run).name != run or run == "..":
         return 1, dict(reason="invalid_run")
@@ -73,9 +79,7 @@ def stop(root, run):
         try:
             events, _, _, unknown = entry_wait._writer_activity(engine)
             live.update(unknown)
-            # An operator override frees a seat without confirming the worker stopped.
-            active = [e for e in events if not (e["type"] == "worker_release" and e.get("status") == "operator_override")]
-            for attempt in host_reservations._extract_unsettled_ledger_attempts(active):
+            for attempt in _unsettled_attempts(events):
                 event = attempt["event"]
                 node = event["node"]
                 if event.get("node_type") == "implement" or node.endswith("-impl"):
@@ -117,7 +121,7 @@ def _ledger(engine):
     if (any((None, node, attempt) not in submitted for _, node, attempt in claims - submitted)
             or any(dispatch.unresolved_write_ahead(rows, node) for node in pending)):
         return len(rows), "prior_attempt_pending_claim"
-    if any(attempt["state"] == "unknown" for attempt in host_reservations._extract_unsettled_ledger_attempts(activity)):
+    if any(attempt["state"] == "unknown" for attempt in _unsettled_attempts(activity)):
         return len(rows), "unknown_submitted"
     return len(rows), None
 
@@ -265,7 +269,7 @@ def resume_locked(directory, journal, deps, repo):
         try:
             current = entry_wait._read_regular_json(directory / "journal.json")
             action, _ = _decision(directory, current, repo)
-            if record["count"] == len(_DELAYS) and time.time() - record["last_resume"] >= _DELAYS[-1]:
+            if action == "stuck":
                 _notice(directory, current, deps, "stuck")
             elif action not in (None, "resume"):
                 # _run already sent the phase outcome to the starter.

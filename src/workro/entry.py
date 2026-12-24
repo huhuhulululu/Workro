@@ -396,6 +396,8 @@ def _run(run_dir, journal, deps):
                 _write_json(path, journal)
             work_journal = deepcopy(journal)
             if result is None:
+                if callable(before_phase):
+                    before_phase()
                 if name == "drive":
                     _check_drive_policy(work_journal, deps)
                 if not callable(phase):
@@ -488,10 +490,10 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
                        deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
                        split_via="")
         try:
-            # Keep a destination for a warning even if the journal later becomes unreadable.
-            _write_json(run_dir / "origin.json", dict(repo=repo, origin=origin, auto_resume=True))
             # No started_at yet: _run sets it after the state directory is announced.
             _write_json(run_dir / "journal.json", journal)
+            # Keep a destination for a warning even if the journal later becomes unreadable.
+            _write_json(run_dir / "origin.json", dict(repo=repo, origin=origin, auto_resume=True))
         except OSError:
             return _tell(run_dir, journal, _refused("handoff", "entry_state_unavailable"), deps)
         _announce_run(deps, run)

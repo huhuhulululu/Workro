@@ -2095,6 +2095,7 @@ class _GoDeps:
     sweeping = False
     notified_wait = None
     on_wait = None
+    before_phase = None
 
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)
@@ -2462,6 +2463,7 @@ class _GoDeps:
             self.on_wait("awaiting_signature", pr)
         return reply
     def ship(self, argv):
+        if self.before_phase: self.before_phase()
         buf, extra = io.StringIO(), []
         if "--engine" not in argv and self._checkout: extra.extend(["--engine", self._checkout])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(buf):
@@ -2469,6 +2471,7 @@ class _GoDeps:
             except SystemExit as exc: rc = exc.code if isinstance(exc.code, int) else 1
         return rc, buf.getvalue()
     def deploy(self, repo, commit, record):
+        if self.before_phase: self.before_phase()
         try: hosts = deploy_hosts.configured_hosts()
         except (OSError, ValueError, RecursionError): return "invalid_hosts"
         answer = deploy_hosts.deploy_hosts(repo, commit, hosts, deploy_hosts._run_bounded, record)
