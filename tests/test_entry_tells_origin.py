@@ -19,17 +19,20 @@ REPO = entry.GO_REPOS[0]
 ONE = [{"id": "a"}]
 CHAIN = [{"id": "a"}, {"id": "b", "depends_on": ["a"]}]
 MERGED, HEAD = "a" * 40, "b" * 40
-_UTC_WRITTEN_LINE = re.compile(r"^Written at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(UTC\)$")
+_UTC_WRITTEN_LINE = re.compile(
+    r"(?<![^\n])Written at ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) \(UTC\)\n\Z")
 
 
 def _assert_reports_equal_except_utc(case, left, right):
+    """Compare every character of two reports except the time in their last line."""
+    masked = []
     for label, report in (("left", left), ("right", right)):
-        utc_lines = [ln for ln in report.splitlines() if _UTC_WRITTEN_LINE.fullmatch(ln)]
-        case.assertEqual(len(utc_lines), 1, f"{label} report must contain one UTC written line")
-    norm = lambda text: "\n".join(
-        "Written at <time> (UTC)" if _UTC_WRITTEN_LINE.fullmatch(ln) else ln for ln in text.splitlines()
-    ) + ("\n" if text.endswith("\n") else "")
-    case.assertEqual(norm(left), norm(right))
+        case.assertEqual(report.count("Written at"), 1, f"{label} report must contain one written line")
+        case.assertRegex(report, _UTC_WRITTEN_LINE, f"{label} report must end with a UTC written line")
+        start, end = _UTC_WRITTEN_LINE.search(report).span(1)
+        datetime.strptime(report[start:end], "%Y-%m-%dT%H:%M:%SZ")  # Refuses a time that does not exist.
+        masked.append(report[:start] + "<time>" + report[end:])
+    case.assertEqual(*masked)
 
 
 class TellsOriginTests(unittest.TestCase):
@@ -92,7 +95,7 @@ class TellsOriginTests(unittest.TestCase):
     def orca(self, argv, **kwargs):
         value = lambda flag: argv[argv.index(flag) + 1]
         self.assertEqual(argv[1:3], ["orchestration", "send"])
-        body = Path(value("--body-file")).read_text(encoding="utf-8")
+        body = Path(value("--body-file")).read_bytes().decode("utf-8")  # Text mode would hide a CR.
         fields = dict(line[2:].split(": ", 1) for line in body.splitlines() if line.startswith("- ") and ": " in line)
         self.sent.append(dict(fields, to=value("--to"), type=value("--type"), report=body))
         if self.send == "timeout":
@@ -247,11 +250,16 @@ class TellsOriginTests(unittest.TestCase):
                 with mock.patch("workro.notify._utc_now", side_effect=lambda: next(stamp)):
                     notify.write_report(a_dir, fields)
                     notify.write_report(b_dir, fields)
-                report_a = (a_dir / "report.md").read_text(encoding="utf-8")
-                report_b = (b_dir / "report.md").read_text(encoding="utf-8")
+                report_a = (a_dir / "report.md").read_bytes().decode("utf-8")
+                report_b = (b_dir / "report.md").read_bytes().decode("utf-8")
                 if label == "different_seconds":
                     self.assertNotEqual(report_a, report_b)
                 _assert_reports_equal_except_utc(self, report_a, report_b)
+        footer = "Written at 2025-01-01T00:00:00Z (UTC)"
+        for bad in (report_b.replace("\n", "\f", 1), report_b.replace("\n", "\r\n", 1), report_b + footer + " \n",
+                    report_b + footer + "\n", report_b.replace("Z (UTC)", " (UTC)"), report_b[:-1]):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                _assert_reports_equal_except_utc(self, report_a, bad)
         self.assertEqual(json.loads((self.run_dir / "notify.json").read_text(encoding="utf-8"))["outcome"], "sent")
         calls = list(self.sent)
         self.sent.clear()
