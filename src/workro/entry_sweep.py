@@ -266,6 +266,11 @@ def _ledger(engine):
         if event["type"] == "receipt" and (event.get("reason") or "").partition(":")[0] == "orca_submit_unknown":
             event = dict(event, state="unknown")
         activity.append(event)
+        # A released node was explicitly stopped by an operator.  The
+        # release frees capacity, but does not make this run safe to relaunch.
+        if (event.get("type") == "release" and event.get("status") == "released"
+                and event.get("reason") in {"operator_stop", "operator_stopped"}):
+            return progress_rows, "operator_stopped"
         for key in ("type", "state", "status", "reason"):
             reason = event.get(key)
             if reason in ("dispatch_unknown", "unknown_submitted") and host_reservations._activity_state(event) == "unknown":
@@ -377,8 +382,6 @@ def _decision(directory, journal, repo, *, treat_pause_as_resume=False):
         delay = _delay_for(count, extended)
         if now - (last or {}).get("last_resume", 0) >= delay:
             return "stuck", None
-        if treat_pause_as_resume:
-            return "resume", None
         return None, None
     delay = _delay_for(count, extended)
     if last and not progressed and now - last["last_resume"] < delay:
@@ -395,10 +398,11 @@ def will_retry(directory, journal, repo):
     """True when a sweep would resume this run now or after the current pause."""
     if (directory / "stop").exists() or journal.get("status") == "done":
         return False
-    action, _ = _decision(directory, journal, repo, treat_pause_as_resume=True)
-    if action in (None, "resume"):
-        return action == "resume"
-    return False
+    try:
+        action, _ = _decision(directory, journal, repo, treat_pause_as_resume=True)
+    except _READ_ERRORS:
+        return False
+    return action == "resume"
 
 
 def _notice(directory, journal, deps, reason):
@@ -449,11 +453,8 @@ def resume_locked(directory, journal, deps, repo):
         wave = journal.get("wave", 1)
         if reason not in _WAIT or (deps.notified_wait == reason and record.get("wave") == wave):
             return
-        update = dict(record, count=0, waiting=reason, wave=wave)
-        for key in ("first", "total"):
-            if key in record:
-                update[key] = record[key]
-        entry._write_json(path, update)
+        record.update(count=0, waiting=reason, wave=wave)
+        entry._write_json(path, record)
         deps.notified_wait = None
         if previous.get("waiting") != reason or previous.get("wave") != wave:
             need = "a signature" if reason == "awaiting_signature" else "files"
@@ -523,33 +524,34 @@ def _try_hold_run_lock(directory):
 def _resend_failed_reports(repo, deps, results):
     now = time.time()
     candidates = []
-    for directory in sorted(_state_roots(deps)):
-        run = directory.name
-        if results.get(run) is not None:
-            continue
-        if (directory / "stop").exists() or not directory.is_dir():
-            continue
-        if entry_wait._probe_run_lock(directory) != "not_held":
-            continue
+    try:
+        state_roots = sorted(_state_roots(deps))
+    except Exception:
+        return
+    for directory in state_roots:
         try:
+            run = directory.name
+            if results.get(run) is not None:
+                continue
+            if (directory / "stop").exists() or not directory.is_dir():
+                continue
+            if entry_wait._probe_run_lock(directory) != "not_held":
+                continue
             journal = entry_wait._read_regular_json(directory / "journal.json")
-        except _READ_ERRORS:
+            if journal.get("auto_resume") is not True or journal.get("repo") != repo:
+                continue
+            if not _journal_fresh(directory / "journal.json"):
+                continue
+            notify_path = directory / "notify.json"
+            record = entry._read_notify_record(notify_path)
+            if not record or record.get("outcome") != "failed":
+                continue
+            notify_mtime = notify_path.stat().st_mtime
+            if now - notify_mtime < 300:
+                continue
+            candidates.append((notify_mtime, directory, journal))
+        except Exception:
             continue
-        if journal.get("auto_resume") is not True or journal.get("repo") != repo:
-            continue
-        if not _journal_fresh(directory / "journal.json"):
-            continue
-        notify_path = directory / "notify.json"
-        record = entry._read_notify_record(notify_path)
-        if not record or record.get("outcome") != "failed":
-            continue
-        try:
-            notify_age = now - notify_path.stat().st_mtime
-        except OSError:
-            continue
-        if notify_age < 300:
-            continue
-        candidates.append((notify_path.stat().st_mtime, directory, journal))
     candidates.sort(key=lambda row: row[0])
     for _, directory, journal in candidates[:2]:
         fd = _try_hold_run_lock(directory)
@@ -559,11 +561,15 @@ def _resend_failed_reports(repo, deps, results):
             try:
                 current = entry_wait._read_regular_json(directory / "journal.json")
                 record = entry._read_notify_record(directory / "notify.json")
-            except _READ_ERRORS:
+                if not record or record.get("outcome") != "failed":
+                    continue
+                fields = entry._report_fields(current, current)
+            except Exception:
                 continue
-            if not record or record.get("outcome") != "failed":
-                continue
-            entry._send(deps, directory, entry._report_fields(current, current), current.get("origin"))
+            try:
+                entry._send(deps, directory, fields, current.get("origin"))
+            except Exception:
+                pass
         finally:
             os.close(fd)
 
