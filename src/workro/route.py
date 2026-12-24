@@ -1952,7 +1952,7 @@ def _local_exclusion(snapshot, config, fresh, node_type, load_limits=None):
             return LOCAL_HOST_LOAD_EXCLUSION
     if _local_capacity_ok(snapshot, config, fresh):
         return None
-    return "local_busy" if node_type == "implement" and _local_busy(snapshot, config, fresh) else "local_capacity"
+    return "local_busy" if node_type in ("implement", "diagnose") and _local_busy(snapshot, config, fresh) else "local_capacity"
 
 def _is_agy_claude(rating, lane, account):
     return rating.get("agent") == "claude" and ( lane.get("id") == "agy-claude" or lane.get("account_lane") == "agy"
