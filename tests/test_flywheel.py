@@ -25,15 +25,18 @@ REPO = "acme/demo"
 COMMON = "".join(f"Common rule number {i} at the end of every order\n" for i in range(5))
 
 
-def text(name: str) -> str:
-    return "".join(f"{name} has its very own telling line {i}\n" for i in range(4))
+def text(name: str, count: int = 4) -> str:
+    return "".join(f"{name} has its very own telling line {i}\n" for i in range(count))
 
 
 class FlywheelCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.use_state_dir(tmp.name)
+
+    def use_state_dir(self, directory: str) -> None:
+        self.root = Path(os.path.realpath(directory))
         self.entry = self.root / "entry"
         self.entry.mkdir()
 
@@ -101,11 +104,44 @@ class OrderTests(FlywheelCase):
             self.add(f"run{i}", goal=text(f"order {i}") + COMMON, status="refused", started=NOW - (9 - i) * HOUR)
         self.assert_orders("orders=8 delivered=0")
 
+    def test_only_two_orders_share_the_same_rules(self) -> None:
+        self.add("first", goal=text("import") + COMMON, status="waiting", stop=True, started=NOW - 3 * HOUR)
+        self.add("second", goal=text("export") + COMMON)
+        self.assert_orders("orders=2 delivered=1 no_hand=1 open=0 median_min=10.0")
+
+    def test_short_requests_with_a_work_rules_section_stay_separate(self) -> None:
+        rules = ("\nRules for the work:\n- Run each test separately in a temporary directory.\n"
+                 "- Keep the examples free of private data.\n")
+        self.add("first", goal="Add a filter" + rules, status="refused", started=NOW - 3 * HOUR)
+        self.add("second", goal="Fix sorting" + rules)
+        self.assert_orders("orders=2 delivered=1 no_hand=1")
+
+    def test_unheaded_test_and_commit_rules_do_not_join_orders(self) -> None:
+        footer = ("- Run tests under nice -n 15, one command at a time.\n"
+                  "- Commit messages must contain no trailers.\n")
+        self.add("first", goal=text("filter", 1) + footer, status="refused", started=NOW - 3 * HOUR)
+        self.add("second", goal=text("sort", 1) + footer)
+        self.assert_orders("orders=2 delivered=1 no_hand=1")
+
+    def test_shared_requirements_at_the_end_still_count_at_forty_percent(self) -> None:
+        shared = text("shared", 2)
+        self.add("first", goal=text("old", 3) + shared, status="refused", started=NOW - 3 * HOUR)
+        self.add("second", goal=text("new", 3) + shared)
+        self.assert_orders("orders=1 delivered=1 no_hand=0")
+
+    def test_ordinary_lines_count_in_six_orders_but_not_seven(self) -> None:
+        self.add("first", goal=text("same"), status="refused", started=NOW - 3 * HOUR)
+        for i in range(5):
+            self.add(f"run{i}", goal=text("same"))
+        self.assert_orders("orders=5 delivered=5 no_hand=4")
+        self.add("seventh", goal=text("same"))
+        self.assert_orders("orders=7 delivered=6 no_hand=6")
+
     def test_only_a_stopped_run_is_continued_by_text(self) -> None:
         for status, stop, orders in (("running", False, 2), ("waiting", False, 2), ("done", False, 2),
                                      ("done", True, 2), ("waiting", True, 1), ("refused", False, 1)):
             with self.subTest(status=status, stop=stop), tempfile.TemporaryDirectory() as tmp:
-                self.root, self.entry = Path(tmp), Path(tmp) / "entry"
+                self.use_state_dir(tmp)
                 self.add("first", goal=text("x"), status=status, stop=stop, started=NOW - 5 * HOUR)
                 self.add("second", goal=text("x"))
                 self.assert_orders(f"orders={orders} ")
@@ -188,7 +224,7 @@ class CauseTests(FlywheelCase):
                                 ((18, 19), 20, "quiet"), ((1, 15, 16, 17, 18, 19), 20, "quiet"),
                                 ((1, 2, 3, 4, 19), 20, "quiet"), ((2, 3, 4, 5, 6, 10), 14, "quiet")):
             with self.subTest(hits=hits), tempfile.TemporaryDirectory() as tmp:
-                self.root, self.entry = Path(tmp), Path(tmp) / "entry"
+                self.use_state_dir(tmp)
                 self.judged("run", [i in hits for i in range(size)], cause="scope")
                 code, out = self.report()
                 self.assertIn(f"{tag} stop scope hits={len(hits)}/{size}", out)

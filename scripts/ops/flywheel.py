@@ -11,6 +11,7 @@ import re
 import statistics
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 DAY = 86400.0
 JUDGED_ORDERS, NEWEST = 60, 12
 _REPLACES = re.compile(r"^Replaces:\s*([0-9A-Za-z_-]{8,})", re.M)
+_RULES_HEADING = re.compile(r"(?:#+\s*)?(?:rules(?: for the work)?|(?:common|general|shared|standard) rules|"
+                            r"通用规则|共同规则|工作规则|通用要求)\s*[:：]?", re.I)
+_RULE_LINE = re.compile(
+    r"(?:[-*]|\d+[.)])?\s*(?:(?:common|general|shared|standard) rules?\b|通用规则|共同规则|通用要求|"
+    r"run tests under nice\b|commit messages?(?::| must\b)|提交信息[：:])", re.I)
 _LOOP = re.compile(r"^Loop: (?!undo )(.+) in ([\w.-]+), before (\d+) of (\d+)[ \t]*$", re.M)
 _UNDO = re.compile(r"^Loop: undo (.+) in ([\w.-]+)[ \t]*$", re.M)
 _HEX = re.compile(r"(?<![0-9a-z])(?:[0-9a-f]{8,}|(?=[a-f]*\d)[0-9a-f]{7})(?![0-9a-z])", re.I)
@@ -106,12 +112,22 @@ def read(entry: Path) -> Tuple[List[Run], int]:
     return sorted((r for r in runs.values() if not r.parent), key=lambda r: (r.started, r.id)), skipped
 
 
+def _requirements(goal: str) -> set:
+    """Even a small history can have a rules section or individually labelled rules at the end."""
+    lines = []
+    for line in map(str.strip, goal.splitlines()):
+        if _RULES_HEADING.fullmatch(line):
+            break
+        if line:
+            lines.append(line)
+    while lines and _RULE_LINE.match(lines[-1]):
+        lines.pop()
+    return {line for line in lines if len(line) > 25}
+
+
 def _telling_lines(orders: Sequence[Run]) -> Dict[str, set]:
-    lines = {o.id: {s.strip() for s in o.goal.splitlines() if len(s.strip()) > 25} for o in orders}
-    count: Dict[str, int] = {}
-    for own in lines.values():
-        for line in own:
-            count[line] = count.get(line, 0) + 1
+    lines = {o.id: _requirements(o.goal) for o in orders}
+    count = Counter(line for own in lines.values() for line in own)
     return {name: {line for line in own if count[line] <= 6} for name, own in lines.items()}
 
 
