@@ -16,7 +16,9 @@ from . import lane_probe
 from . import orca_remote
 from . import readings
 from . import route
-from .policy import ConfigFileError, default_example_dir, load_json_config, read_config_object, resolve_config_dir
+from .policy import (
+    ConfigFileError, default_example_dir, load_json_config, load_repo_policy, read_config_object, resolve_config_dir,
+)
 from .types import parse_qualified_launch_model, valid_launch_model
 
 _SEVERITY_ORDER = {"error": 0, "warn": 1}
@@ -583,6 +585,47 @@ def _check_paid_config(
     return findings
 
 
+def _check_cloud_table(
+    routing: Mapping[str, Any], lanes_cfg: Mapping[str, Any], *, config_dir: Path,
+) -> List[Dict[str, str]]:
+    """Name each repo that the policy allows on cursor_cloud but the dispatch gate's table does not list."""
+    if not any(
+        lane.get("placement") == "cursor_cloud" and lane.get("status") == "live"
+        and not route._placement_banned(lane.get("agent"), "cursor_cloud", routing)
+        for lane in lanes_cfg.get("lanes", ())
+    ):
+        return []
+    from . import cursor_cloud
+
+    try:
+        policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
+        if policy is None:
+            return []
+        cloud_cfg, _ = cursor_cloud.load_cursor_cloud_config(config_dir, require_script=False)
+    except (OverflowError, UnicodeError):
+        # Out-of-range numbers and unencodable paths can raise during config validation.
+        return []
+    table = cloud_cfg.get("cloud_lane_file") if cloud_cfg else None
+    if table is None:
+        return []
+    try:
+        text = Path(table).read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        text = ""  # The gate treats an unreadable table as listing nothing.
+    # Same rule as repo_slug_listed in policy.sh: awk lines end at "\n" only.
+    listed = {line.split("|")[1].strip(" \t").lower() for line in text.split("\n") if "|" in line}
+    denied = dict(policy.denied_placements)
+    return [
+        _finding(
+            "cloud_table_repo_missing", "warn",
+            f"repo {repo} may run on cursor_cloud but has no row in the table that local-exec.json "
+            "cursor_cloud.cloud_lane_file names; the dispatch gate refuses it",
+        )
+        for repo, local_only in policy.repos
+        if not local_only and "cursor_cloud" not in denied.get(repo, ()) and repo.lower() not in listed
+    ]
+
+
 def start_check_report() -> Dict[str, Any]:
     """Report the unpinned start policy without exposing local paths."""
     try:
@@ -621,6 +664,7 @@ def run_doctor(
     findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
     findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
+    findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
