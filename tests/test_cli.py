@@ -3303,6 +3303,7 @@ class GraphRejectedTimestampTests(CliFlowMixin, unittest.TestCase):
         self.assertIsInstance(ts, (int, float))
         self.assertNotIsInstance(ts, bool)
         self.assertGreater(ts, 0)
+        self.assertLess(ts, float("inf"))
 
 
 class RouteReadingsSnapshotPersistTests(CliFlowMixin, unittest.TestCase):

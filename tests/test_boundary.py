@@ -1767,7 +1767,7 @@ class TestRepoBoundaries(unittest.TestCase):
         shipped = [path for top in ("bin", "scripts", "skills", "src") for path in (REPO_ROOT / top).rglob("*")
                    if path.is_file() and "__pycache__" not in path.parts]
         words = {path: set(re.findall(r"\w+", path.read_text(encoding="utf-8", errors="replace"))) for path in shipped}
-        unused = [module.name for module in (REPO_ROOT / "src/workro").glob("[!_]*.py")
+        unused = [module.relative_to(REPO_ROOT) for module in (REPO_ROOT / "src/workro").rglob("[!_]*.py")
                   if not any(module.stem in names for path, names in words.items() if path != module)]
         self.assertEqual(unused, [], "no shipped file names these modules")
 

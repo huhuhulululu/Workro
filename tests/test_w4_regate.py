@@ -34,6 +34,7 @@ from tests.test_workro_run import (  # noqa: E402
     REPO_KEY,
 )
 from workro import accept, orca_probe  # noqa: E402
+from workro.export import _parse_timestamp  # noqa: E402
 
 PYTHON = sys.executable or "/usr/bin/python3"
 RUN_ID = "w4regate"
@@ -189,7 +190,7 @@ def _git_retry(args: list[str], env: dict[str, str], attempts: int = 6):
 
 
 def _noff_main(bare: str, tip: str) -> str:
-    work = tempfile.mkdtemp(prefix="w4-gh-merge-")
+    work = os.path.realpath(tempfile.mkdtemp(prefix="w4-gh-merge-"))
     env = _git_identity(os.environ)
     try:
         _git_retry(["git", "clone", "-q", "-b", "main", bare, work], env)
@@ -303,7 +304,7 @@ def _implement_commit(state: dict, spec: str) -> tuple[str, str]:
     if not filename or not base:
         raise RuntimeError("implement spec missing Allowed files or Base")
     relative = filename.group(1)
-    work = tempfile.mkdtemp(prefix="w4-writer-", dir=state["clones"])
+    work = os.path.realpath(tempfile.mkdtemp(prefix="w4-writer-", dir=state["clones"]))
     env = _git_identity(os.environ)
     _git_retry(["git", "clone", "-q", state["bare"], work], env)
     _git_retry(["git", "-C", work, "checkout", "-q", "-B", "w4tip", base.group(1)], env)
@@ -634,31 +635,89 @@ class W4RealEntrypointTests(unittest.TestCase):
         _git(repo, "fetch", "-q", bare.as_uri(), "main", env=env)
         _git(repo, "merge", "--ff-only", "FETCH_HEAD", env=env)
         cls.base, cls.t01_tip = base, shas["t01"]
-        cls.main_commits = set(_run(["git", "-C", str(repo), "rev-list", "HEAD"], env=env).stdout.split())
+        history = _run(["git", "-C", str(repo), "rev-list", "--parents", "HEAD"], env=env).stdout
+        cls.main_parents = {sha: parents for sha, *parents in map(str.split, history.splitlines())}
+        cls.state_dir = str(state_dir)
         cls.rows = _events(ledger_path)
         cls.metadata = json.loads((state_dir / "run-metadata.json").read_text(encoding="utf-8"))
+
+    def _event(self, node, kind):
+        matches = [row for row in self.rows if row.get("node") == node and row["type"] == kind]
+        self.assertEqual(len(matches), 1, (node, kind))
+        return matches[0]
+
+    def _completed_worker(self, node, node_type, placement):
+        submit = self._event(node, "submit")
+        receipt = self._event(node, "receipt")
+        for row in (submit, receipt):
+            self.assertEqual((row["node_type"], row["placement"], row["repo"]), (node_type, placement, REPO_KEY))
+        for key in ("attempt", "fence", "sample_ref", "sha"):
+            self.assertEqual(receipt[key], submit[key], key)
+        self.assertEqual((submit["status"], receipt["status"], receipt["exit_code"]), ("submitted", "completed", 0))
+        self.assertLess(submit["timestamp"], receipt["timestamp"])
+        return submit, receipt
 
     def test_every_writer_is_reviewed_tested_and_merged_in_order(self) -> None:
         node_map = {task["id"]: f"{RUN_ID}-{index}-{'vm-accept' if task.get('vm') else 'impl'}"
                     for index, task in enumerate(_TASKS, 1)}
         self.assertEqual(self.metadata["manifest_node_map"], node_map)
-        runs = {run["task_id"]: run for run in self.metadata["runs"]}
+        vm, verified = self._completed_worker(node_map["t10"], "vm_accept", "vm_pro")
+        self.assertEqual(vm["sha"], self.t01_tip)
+        self.assertEqual([result["exit_code"] for result in verified["verification_results"]], [0])
+
+        runs = self.metadata["runs"]
         planes = {task["id"]: task["plane"] for task in _TASKS if not task.get("vm")}
-        self.assertEqual(set(runs), set(planes))
-        self.assertEqual(self.metadata["ci_run_map"], {tid: run["run_id"] for tid, run in runs.items()})
-        self.assertEqual(len({run["run_id"] for run in runs.values()}), len(runs))
-        for tid in sorted(planes):
+        self.assertCountEqual([run["task_id"] for run in runs], planes.keys())
+        self.assertEqual(self.metadata["ci_run_map"], {run["task_id"]: run["run_id"] for run in runs})
+        self.assertEqual(len({run["run_id"] for run in runs}), len(runs))
+        self.assertCountEqual([run["pr_number"] for run in runs], range(1, len(planes) + 1))
+        for run in runs:
+            tid = run["task_id"]
             with self.subTest(task=tid):
-                rows = {row["type"]: row for row in self.rows if row.get("node") == node_map[tid]}
-                opened, merged, run = rows["pr_opened"], rows["merge"], runs[tid]
+                node = node_map[tid]
+                placement = "local_orca_worker" if planes[tid] == "local" else planes[tid]
+                submit, receipt = self._completed_worker(node, "implement", placement)
+                accepted = self._event(node, "accept")
+                base, tip = submit["sha"], receipt["commit"]
+                self.assertEqual(self.main_parents[tip], [base])
+                reviews = [row["node"] for row in self.rows if row["type"] == "graph_accepted"
+                           and row.get("writer_node_id") == node]
+                self.assertEqual(len(reviews), 1)
+                review, report = self._completed_worker(reviews[0], "review", "local_audit")
+                self.assertEqual((review["sha"], review["commit"]), (base, tip))
+                approved = self._event(reviews[0], "accept")
+                verdict, _, error, detail = accept.read_bound_review(
+                    self.state_dir, report["report_path"], (REPO_KEY, base, tip)
+                )
+                self.assertIsNone(error, detail)
+                self.assertEqual(verdict["verdict"], "approve")
+                self.assertEqual(approved["sample_ref"], "verdict:" + accept._canonical_sha256(verdict))
+                for worker, decision in ((submit, accepted), (review, approved)):
+                    self.assertEqual(decision["status"], "accepted")
+                    self.assertEqual((decision["attempt"], decision["fence"]), (worker["attempt"], worker["fence"]))
+                    self.assertEqual((decision["repo"], decision["commit"], decision["sha"]), (REPO_KEY, base, tip))
+                    self.assertEqual(decision["diff_sha256"], verdict["diff_sha256"])
+
+                opened, merged = self._event(node, "pr_opened"), self._event(node, "merge")
                 self.assertEqual((opened["status"], merged["status"], run["status"]), ("opened", "merged", "passed"))
-                self.assertIn(merged["commit"], self.main_commits)
-                for row in (merged, {**run, "sha": run["head_sha"]}):
-                    self.assertEqual([key for key in ("sha", "pr_number", "repo") if row[key] != opened[key]], [])
-                self.assertEqual(rows["submit"]["placement"].replace("local_orca_worker", "local"), planes[tid])
-                times = [*(rows[kind]["timestamp"] for kind in ("submit", "receipt", "accept", "pr_opened")),
+                self.assertTrue(run["run_id"].strip())
+                self.assertEqual(self.main_parents[merged["commit"]][1:], [tip])
+                binding = (accepted["sha"], opened["pr_number"], REPO_KEY)
+                for row, head in ((opened, "sha"), (run, "head_sha"), (merged, "sha")):
+                    self.assertEqual((row[head], row["pr_number"], row["repo"]), binding)
+                intake = _parse_timestamp(self._event(node, "handover")["timestamp"])
+                self.assertLess(intake.timestamp(), submit["timestamp"])
+                # Remote review acceptance and PR opening share a timestamp.
+                self.assertLess(report["timestamp"], approved["timestamp"])
+                if planes[tid] == "local":
+                    self.assertLess(approved["timestamp"], accepted["timestamp"])
+                else:
+                    self.assertLessEqual(approved["timestamp"], opened["timestamp"])
+                self.assertLess(receipt["timestamp"], review["timestamp"])
+                times = [report["timestamp"], accepted["timestamp"], opened["timestamp"],
                          run["started_at"], run["completed_at"], merged["timestamp"]]
-                self.assertEqual(times, sorted(times))
+                for earlier, later in zip(times, times[1:]):
+                    self.assertLess(earlier, later)
 
     def test_batch_fills_its_slots_and_starts_each_task_on_its_recorded_base(self) -> None:
         inflight = peak = 0
@@ -667,12 +726,31 @@ class W4RealEntrypointTests(unittest.TestCase):
                 inflight += 1 if row["type"] == "submit" else -1
                 peak = max(peak, inflight)
         self.assertIn(peak, (4, 5, 6))
-        pins = {row["feature"]: row["sha"] for row in self.rows if row.get("status") == "base_pinned"}
-        on_parent = {task["id"] for task in _TASKS if not task.get("vm") and task.get("edge", ("", "resource"))[1] != "resource"}
-        self.assertEqual(pins, {task["id"]: self.t01_tip if task["id"] in on_parent else self.base
-                                for task in _TASKS if not task.get("vm")})
-        route = next(row for row in self.rows if row["type"] == "route" and row.get("node") == f"{RUN_ID}-1-impl")
-        self.assertIn("capacity_exhausted", {item["reason"] for item in route["excluded"]})
+        self.assertEqual(inflight, 0)
+        pins = [row for row in self.rows if row.get("status") == "base_pinned"]
+        writers = {task["id"]: task for task in _TASKS if not task.get("vm")}
+        self.assertCountEqual([pin["feature"] for pin in pins], writers.keys())
+        nodes = self.metadata["manifest_node_map"]
+        for pin in pins:
+            task = writers[pin["feature"]]
+            submit = self._event(nodes[task["id"]], "submit")
+            self.assertEqual((pin["type"], pin["graph"]), ("supervisor_message", RUN_ID))
+            stacked = "edge" in task and task["edge"][1] != "resource"
+            self.assertEqual(pin["sha"], self.t01_tip if stacked else self.base, task["id"])
+            self.assertEqual(submit["sha"], pin["sha"], task["id"])
+            self.assertLess(pin["timestamp"], submit["timestamp"])
+            if "edge" in task:
+                parent = self._event(nodes[task["edge"][0]], "receipt")
+                self.assertLess(parent["timestamp"], submit["timestamp"])
+        route = self._event(nodes["t01"], "route")
+        submit = self._event(nodes["t01"], "submit")
+        self.assertLessEqual(route["timestamp"], submit["timestamp"])
+        for key in ("attempt", "fence", "lane", "placement"):
+            self.assertEqual(route[key], submit[key], key)
+        exhausted = {item["cand"].split("/", 1)[0] for item in route["excluded"]
+                     if item["reason"] == "capacity_exhausted"}
+        self.assertIn("claude-cloud", exhausted)
+        self.assertNotIn(submit["lane"], exhausted)
 
 
 def _tail(path: Path, limit: int = 2000) -> str:
