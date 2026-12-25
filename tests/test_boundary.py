@@ -1638,7 +1638,7 @@ def _check_merge_gate_ubuntu_pins(repo_root: Path) -> List[str]:
             'share_suite=()',
             '''while IFS= read -r -d '' item; do share_suite+=("$item"); done < "$scratch/share-suite"''',
             '''if [[ "$checkout_mode" == 0 ]] || "$pytest_python" -c 'import xdist' >/dev/null 2>&1; then''',
-            'suite_summary="$(run_pytest suite -n auto --dist loadfile "${share_suite[@]}")" || suite_rc=$?',
+            'suite_summary="$(run_pytest suite -n auto --dist loadfile --no-loadscope-reorder "${share_suite[@]}")" || suite_rc=$?',
             'else',
             'echo "pytest-xdist unavailable; falling back to serial pytest."',
             'suite_summary="$(run_pytest suite "${share_suite[@]}")" || suite_rc=$?',
@@ -2460,7 +2460,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             (
                 "gate_drops_suite_xdist",
                 gate_script.replace(
-                    'run_pytest suite -n auto --dist loadfile "${share_suite[@]}"',
+                    'run_pytest suite -n auto --dist loadfile --no-loadscope-reorder "${share_suite[@]}"',
                     'run_pytest suite "${share_suite[@]}"',
                     1,
                 ),
@@ -2469,8 +2469,8 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             (
                 "gate_adds_deselect",
                 gate_script.replace(
-                    'run_pytest suite -n auto --dist loadfile "${share_suite[@]}"',
-                    'run_pytest suite -n auto --dist loadfile --deselect=tests/test_a.py "${share_suite[@]}"',
+                    'run_pytest suite -n auto --dist loadfile --no-loadscope-reorder "${share_suite[@]}"',
+                    'run_pytest suite -n auto --dist loadfile --no-loadscope-reorder --deselect=tests/test_a.py "${share_suite[@]}"',
                     1,
                 ),
                 "--deselect",
