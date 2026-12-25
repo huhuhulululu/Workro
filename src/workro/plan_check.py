@@ -1839,9 +1839,12 @@ def suggest_targeted_verify(
     return _suggest_targeted_verify_from_index(allowed_files, root, test_imports)
 
 
+_VERIFY_PROG_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+
+
 def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
     """Apply the same trusted verify parser the drive uses at accept preflight."""
-    from workro.accept_scope import _parse_command_sequence
+    from workro.accept_scope import _parse_command_sequence, _parse_policy_command
 
     for pos, cmd in enumerate(verify, start=1):
         _, err = _parse_command_sequence([cmd])
@@ -1850,6 +1853,21 @@ def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
                 f"{task_id}: verify command at position {pos} rejected ({err}); "
                 "a plain command is required without pipes, redirects, shell variables, or command chains"
             )
+        argv, env_ov, _parse_err = _parse_policy_command(cmd)
+        if not argv:
+            continue
+        program = argv[0]
+        if "/" in program or "PATH" in env_ov or _VERIFY_PROG_NAME_RE.fullmatch(program) is None:
+            continue
+        if shutil.which(program) is not None:
+            continue
+        message = (
+            f"{task_id}: verify command at position {pos} names program {program!r} which is not on PATH "
+            "on this machine; install it on PATH here or name another command in the order"
+        )
+        exc: ValueError = ValueError(message)
+        exc.code = f"verify_program_missing:{program}"  # type: ignore[attr-defined]
+        raise exc
 
 
 def emit_task_specs(
