@@ -15,7 +15,7 @@ from unittest import mock
 from tests._helpers_cli_run import git_identity_env
 from tests.test_s1b_entry import pause_after_drive
 from tests.test_split_one_failure import _failing_git
-from workro import cli, entry, entry_sweep, entry_wait, host_reservations, intake_split
+from workro import cli, entry, entry_parts, entry_sweep, entry_wait, host_reservations, intake_split
 
 REPO = entry.GO_REPOS[0]
 GOAL = "Deliver one focused change."
@@ -1533,13 +1533,15 @@ class EntryWaitTests(unittest.TestCase):
         own = self._make_peer_run("own", started_at=1_700_000_005.0, plan_specs=deps._specs)
         with self._hold_run_lock(peer):
             self.assertEqual(self._resume("own", deps)[0]["reason"], "awaiting_files")
-            for holder in (own, peer):
-                with self.subTest(parts=holder.name):
+            end = dict(phase="drive", status="waiting", reason="parts_open", next_command="", updates={})
+            for holder, reason in ((own, "parts_open"), (peer, "awaiting_ship")):
+                with self.subTest(parts=holder.name), \
+                        mock.patch.object(entry_parts, "follow", side_effect=lambda *a, **kw: dict(end)) as follow:
                     self._set_journal(own, phase="drive", status="running", reason="", base_sha=self.sha1, children=[])
-                    self._set_journal(holder, parts=["part-1"])
+                    self._set_journal(holder, parts={"part-1": "0123456789abcdef"})
                     res, msg = self._resume("own", deps)
-                    self.assertEqual((res["reason"], msg), ("awaiting_ship", ""))
-                    self._set_journal(holder, parts=[])
+                    self.assertEqual((res["reason"], msg, follow.call_count), (reason, "", int(holder is own)))
+                    self._set_journal(holder, parts={})
 
     def test_hermetic_deps_without_peer_methods_and_legacy_self_resume(self) -> None:
         # When peer discovery methods are absent on deps, no registry is opened or created even if WORKRO_CONFIG_DIR is set.
