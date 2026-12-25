@@ -393,14 +393,37 @@ def _detached_own_chat(deps, journal_origin):
     return notify._valid_session_id(journal_origin, "origin", None) == session
 
 
-def _notice_due(directory, reason):
-    """Return the marker of this warning if the warning is to be sent now."""
+def _notice_exhausted(record, fields, origin):
+    """Only a recorded third unknown for this warning counts as told."""
+    return (record.get("outcome") == "unknown" and not notify.needs_resend(record)
+            and record.get("origin") == origin and record.get("report_sha256") == notify._report_digest(fields))
+
+
+def _notice_due(directory, journal, reason):
+    """Return the marker to write and the warning to send, omitting work already done."""
     marker = directory / ("stuck" if reason == "stuck" else "sweep-notified")
-    if marker.exists():
-        return None
-    if _notify_failed(directory) and time.time() - (directory / "notify.json").stat().st_mtime < _NOTICE_PAUSE:
-        return None
-    return marker
+    path = directory / "notify.json"
+    record = entry._read_notify_record(path) or {}
+    # Older sweeps marked even the first unanswered report or warning as told.
+    retry = notify.needs_resend(record)
+    if marker.exists() and not (record.get("outcome") == "unknown" and retry):
+        return None, None
+    if retry and time.time() - path.stat().st_mtime < _NOTICE_PAUSE:
+        return None, None
+    fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
+                  next_step=f"Inspect run {directory.name}")
+    # A sweep interrupted after the third write only needs to restore the marker.
+    if _notice_exhausted(record, fields, journal.get("origin")):
+        return marker, None
+    return marker, fields
+
+
+def _send_notice(directory, fields, origin, deps):
+    outcome = deps.notify(directory, fields, origin, "handoff")
+    if outcome == "unknown":
+        record = entry._read_notify_record(directory / "notify.json") or {}
+        return _notice_exhausted(record, fields, origin)
+    return outcome in ("sent", "no_origin", "same_session")
 
 
 def _notice(directory, journal, deps, reason):
@@ -409,15 +432,14 @@ def _notice(directory, journal, deps, reason):
     try:
         # Another sweep can arrive before notify records the in-flight report.
         with ship.file_lock(directory / "sweep-notice.lock", readonly=False):
-            marker = _notice_due(directory, reason)
+            marker, fields = _notice_due(directory, journal, reason)
             if marker is None:
                 return
-            fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
-                          next_step=f"Inspect run {directory.name}")
-            outcome = deps.notify(directory, fields, journal.get("origin"), "handoff")
-            if (outcome in ("sent", "no_origin", "same_session")
-                    or outcome == "unknown" and not _notify_failed(directory)):
-                marker.touch(mode=0o600, exist_ok=False)
+            if fields is not None:
+                marker.unlink(missing_ok=True)  # Discard a legacy marker before replacing its record.
+                if not _send_notice(directory, fields, journal.get("origin"), deps):
+                    return
+            marker.touch(mode=0o600, exist_ok=False)
     except Exception:
         pass  # A busy lock or notification failure leaves the sweep decision intact.
 
@@ -642,7 +664,7 @@ def check(deps):
             if action == "resume":
                 if entry_bot_repo.decide(journal["repo"])[1] is not None:
                     continue
-            elif _notice_due(directory, action) is None:
+            elif _notice_due(directory, journal, action)[1] is None:
                 continue
             due[directory.name] = action
         except Exception:

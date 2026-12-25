@@ -376,6 +376,26 @@ class FailedReportTests(OutageFixture):
             self.assertEqual(self.command("go", "--sweep", "--repo", REPO)[:2], (0, {}))
         self.assertEqual(self.reports(), [])
 
+    def test_legacy_unanswered_report_with_marker_gets_a_warning(self):
+        self.send.return_value = UNANSWERED
+        self.attempt(reason="head_moved")
+        self.assertEqual(self.reports(), ["example"])
+        path = self.directory / "notify.json"
+        record = json.loads(path.read_text())
+        del record["unanswered"]
+        entry._write_json(path, record)
+        marker = self.directory / "sweep-notified"
+        marker.touch()
+        self.stamp(299)
+        self.assertEqual(self.command("go", "--sweep", "--check")[:2], (3, {}))
+        self.stamp(600)
+        self.assertEqual(self.command("go", "--sweep", "--check")[:2], (0, {"example": "head_moved"}))
+        self.assertTrue(marker.exists())
+        self.assert_left("head_moved")
+        self.assertEqual(self.reports(), ["example"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(path.read_text())["unanswered"], 1)
+
     def test_failed_report_of_a_resumed_run_is_followed_by_a_warning(self):
         for reply, warnings in ((FAILED, ["example"]), (UNANSWERED, ["example"]), (SENT, [])):
             with self.subTest(reply=reply):

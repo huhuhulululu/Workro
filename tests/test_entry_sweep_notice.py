@@ -101,6 +101,40 @@ class SweepNoticeTests(unittest.TestCase):
         self.assertEqual(self.sweep(), "head_moved")
         self.send.assert_not_called()
 
+    def test_unrecorded_timeout_leaves_warning_due(self):
+        write = notify._atomic_write
+
+        def fail_record(path, text):
+            if path.name == "notify.json":
+                raise OSError
+            write(path, text)
+
+        self.send.side_effect = [subprocess.TimeoutExpired("orca", 5), SENT]
+        with mock.patch.object(notify, "_atomic_write", fail_record):
+            self.assertEqual(self.sweep(), "head_moved")
+        self.assertFalse((self.case.directory / "notify.json").exists())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.command("--check"), (0, {"example": "head_moved"}))
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(self.send.call_count, 2)
+        self.assertTrue(self.marker.exists())
+
+    def test_kill_after_third_unknown_leaves_only_the_marker_to_write(self):
+        self.send.return_value = subprocess.CompletedProcess([], 0, b"invalid")
+        for _ in range(2):
+            self.sweep()
+            self.age_failure()
+        with mock.patch.object(Path, "touch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.sweep()
+        self.assertEqual(self.command("--check"), (3, {}))
+        self.assertFalse(self.marker.exists())
+        self.case.save(reason="pr_not_open")
+        self.assertEqual(self.command("--check"), (0, {"example": "pr_not_open"}))
+        self.case.save()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(self.send.call_count, 3)
+        self.assertTrue(self.marker.exists())
+
     def test_no_origin_gets_marker(self):
         self.case.save(origin=None)
         self.assertEqual(self.sweep(), "head_moved")
