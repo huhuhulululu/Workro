@@ -859,6 +859,102 @@ class IntakeSplitTests(unittest.TestCase):
                     self.assertEqual(list(plan_dir.iterdir()), [])
         self.assertEqual((self.calls, self.routed), ([], []))
 
+    def _write_high_risk_paths(self, listed) -> None:
+        doc = {"repos": {"example/repo": {"high_risk_paths": listed}}}
+        (self.config_dir / "accept-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def _risk_after_policy(self, allowed, risk="normal"):
+        plan, err = {"tasks": [{**_task("alpha", allowed), "risk": risk}]}, io.StringIO()
+        with contextlib.redirect_stderr(err):
+            intake_split._apply_repo_policy(plan, "example/repo")
+        return plan["tasks"][0]["risk"], err.getvalue()
+
+    def _small_order(self):
+        lines = ("Tier: normal. Repo: example/repo.", "Allowed files: src/pkg/alpha.py", "Verify: make a", "Change alpha.")
+        self.goal.write_text("\n".join(lines), encoding="utf-8")
+        return intake_split.parse_order(self.goal.read_bytes(), repo_id="example/repo", risk="normal")
+
+    def _publish_order(self, order):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            paths = intake_split.publish_order(order, self.repo, self.base, self.out, repo_id="example/repo")
+        return paths, err.getvalue()
+
+    def test_a_listed_path_raises_the_risk(self) -> None:
+        file, folder = "src/pkg/alpha.py", "src/deploy/"
+        self._write_high_risk_paths([file, folder])
+        for allowed, hit in ((file, file), ("src/deploy/a/b.py", folder), ("src/", file), ("src/dep*/x.py", file),
+                             ("src/deploy/*.py", folder)):
+            for risk in ("small", "normal"):
+                with self.subTest(allowed=allowed, risk=risk):
+                    raised, err = self._risk_after_policy(["docs/a.md", allowed], risk)
+                    self.assertEqual(raised, "high")
+                    self.assertEqual(err.splitlines(), [
+                        f"task 'alpha' may touch high-risk path {hit!r}: it gets the reviews of tier high"])
+            self.assertEqual(self._risk_after_policy([allowed], "high"), ("high", ""))
+        for allowed in ("src/deploy_notes/a.py", "src/deploy.py", "src/pkg/alpha.pyi", "src/pkg/beta.py"):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(self._risk_after_policy([allowed]), ("normal", ""))
+        for allowed, risk in ((file, "normal"), ([file, 1], "normal"), ([file], "urgent"), ([file], None), ([file], ["small"])):
+            with self.subTest(malformed=(allowed, risk)):
+                self.assertEqual(self._risk_after_policy(allowed, risk), (risk, ""))
+
+    def test_each_way_into_the_split_raises_the_risk(self) -> None:
+        self._write_high_risk_paths(["src/pkg/alpha.py"])
+        note = "task {!r} may touch high-risk path 'src/pkg/alpha.py'"
+        tasks = [_task("alpha", ["src/pkg/alpha.py"]), _task("beta", ["src/pkg/beta.py"])]
+        code, _, err = self._split({"tasks": tasks}, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        risks = [json.loads((self.out / f"{name}.json").read_text(encoding="utf-8"))["risk"] for name in ("alpha", "beta")]
+        self.assertEqual((risks, err.count(note.format("alpha")), err.count("high-risk")), (["high", "small"], 1, 1))
+
+        # The plan of the model misses the listed path, so only the kept order can raise this task.
+        order = self._small_order()
+        self.out = self.root / "out-kept"
+        code, _, err = self._split({"tasks": [tasks[1]]}, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        spec = json.loads((self.out / "beta.json").read_text(encoding="utf-8"))
+        self.assertEqual((spec["risk"], spec["allowed_files"]), ("high", ["src/pkg/alpha.py"]))
+        self.assertEqual((self.out / "beta.md").read_bytes(), self.goal.read_bytes())
+        self.assertEqual(err.count(note.format("beta")), 1)
+
+        self.out = self.root / "out-order"
+        paths, err = self._publish_order(order)
+        self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["risk"], "high")
+        self.assertEqual(err.count(note.format("order")), 1)
+
+    def test_no_listed_path_changes_nothing(self) -> None:
+        allowed = ["src/pkg/alpha.py"]
+        self.assertEqual(self._risk_after_policy(allowed), ("normal", ""))
+        for doc in ({}, {"repos": {}}, {"repos": {"example/other": {"high_risk_paths": allowed}}},
+                    {"repos": {"example/repo": {}}}, {"repos": {"example/repo": {"high_risk_paths": []}}}):
+            with self.subTest(doc=doc):
+                (self.config_dir / "accept-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+                self.assertEqual(self._risk_after_policy(allowed), ("normal", ""))
+
+    def test_an_untrusted_list_refuses_the_split_at_once(self) -> None:
+        entry_docs = [{"high_risk_paths": value} for value in (None, "marker", {"marker": 1}, ["marker", 1], ["marker", ""], [" "])]
+        docs = ["marker", '["marker"]', *(json.dumps({"repos": repos}) for repos in (
+            None, ["marker"], *({"example/repo": entry_doc} for entry_doc in (None, ["marker"], *entry_docs))))]
+        good, bad = _task("alpha", ["src/pkg/alpha.py"]), "high_risk_paths_invalid"
+        for doc in docs:
+            with self.subTest(doc=doc):
+                (self.config_dir / "accept-policy.json").write_text(doc, encoding="utf-8")
+                self.calls.clear()
+                code, out, err = self._split({"tasks": [good]}, extra=["--repo-id", "example/repo"])
+                self.assertEqual((code, json.loads(out.splitlines()[-1])["kind"], len(self.calls)), (1, bad, 1), err)
+                with self.assertRaises(intake_split.SplitRefused) as caught:
+                    self._publish_order(self._small_order())
+                self.assertEqual(caught.exception.kind, bad)
+                self.assertNotIn("marker", out + err + caught.exception.message)
+                self.assertFalse(self.out.exists())
+        # The list can also break between the check of the plan and the check of the kept order.
+        self._small_order()
+        with mock.patch.object(intake_split, "_high_risk_paths", side_effect=[[], intake_split.SplitRefused(bad, "broken")]):
+            code, out, err = self._split({"tasks": [good]}, extra=["--repo-id", "example/repo"])
+        self.assertEqual((code, json.loads(out.splitlines()[-1])["kind"]), (1, bad), err)
+        self.assertFalse(self.out.exists())
+
 
 class ParseOrderTests(unittest.TestCase):
     REPO_ID = "example/repo"

@@ -43,6 +43,8 @@ _SCOPE_REFUSAL_REMEDIATION = (
 # Tries of the scope check when a local git command fails. The pause is split_worker.DEFAULT_POLL_S.
 _SCOPE_TRIES, _SCOPE_PAUSE_S = 3, 2.0
 _GIT_FAILED = -1
+# No model can repair these, so they are raised at once.
+_RAISED_AT_ONCE = ("scope_unverified", "high_risk_paths_invalid")
 _sleep = time.sleep
 
 _GOAL_NOTE = (
@@ -191,6 +193,39 @@ def _derive_split_data_level(repo: str, *, used_path: bool = False) -> tuple[str
     return str(pdec.policy_level), merged
 
 
+def _is_str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def _high_risk_paths(repo: str) -> List[str]:
+    """Read the listed high-risk paths of this repository; refuse a list that cannot be trusted."""
+    try:
+        doc = policy.read_optional_config_object(policy.resolve_config_dir() / "accept-policy.json")
+    except policy.ConfigFileError as exc:
+        raise SplitRefused("high_risk_paths_invalid", f"high_risk_paths cannot be read: {exc}") from exc
+    repos = doc.get("repos", {})
+    entry = repos.get(repo, {}) if isinstance(repos, dict) else None
+    paths = entry.get("high_risk_paths", []) if isinstance(entry, dict) else None
+    if not _is_str_list(paths):
+        raise SplitRefused(
+            "high_risk_paths_invalid",
+            "accept-policy.json: repos and the repository entry must be objects, "
+            "and high_risk_paths must be a list of non-empty strings",
+        )
+    return paths
+
+
+def _raise_risk(task: Dict[str, Any], listed: Sequence[str]) -> None:
+    """Give a task that may touch a listed path the risk high; plan_check judges a malformed task."""
+    allowed = task.get("allowed_files")
+    if task.get("risk") not in ("small", "normal") or not _is_str_list(allowed):
+        return
+    hit = next((path for path in listed if any(plan_check.paths_conflict(own, path) for own in allowed)), None)
+    if hit is not None:
+        task["risk"] = "high"
+        print(f"task {task['id']!r} may touch high-risk path {hit!r}: it gets the reviews of tier high", file=sys.stderr)
+
+
 def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[str] = None) -> None:
     """Resolve task fields from the same merged policy used for routing."""
     if data_level is None:
@@ -200,6 +235,7 @@ def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[
     placement = None if data_level == "normal" else "host:local"
 
     _, required_placement = route.parse_run_placement_constraint(placement)
+    high_risk_paths = _high_risk_paths(repo)
     for task in plan["tasks"]:
         if not isinstance(task, dict) or not isinstance(task.get("id"), str):
             # Leave task shape and ID validation to plan_check.
@@ -223,6 +259,7 @@ def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[
         task["data_level"] = data_level
         if placement is not None:
             task["placement_constraint"] = placement
+        _raise_risk(task, high_risk_paths)
 
 
 def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
@@ -348,7 +385,7 @@ def split_goal(
             _check_scope(plan, repo_path, base_sha)
             break
         except SplitRefused as exc:
-            if attempt == 2 or exc.kind == "scope_unverified":
+            if attempt == 2 or exc.kind in _RAISED_AT_ONCE:
                 raise
             print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
             brief += (
@@ -395,7 +432,7 @@ def _keep_order_text(
         _check_plan(kept, repo_path)
         _check_scope(kept, repo_path, base_sha)
     except SplitRefused as exc:
-        if exc.kind == "scope_unverified":
+        if exc.kind in _RAISED_AT_ONCE:
             raise
         reason = " ".join(exc.message.split())
         print(f"order text not kept ({exc.kind}): {reason}; using the plan of the model", file=sys.stderr)
@@ -518,8 +555,8 @@ def publish_order(
     """Check a ``parse_order`` plan like a model plan and publish it, with the marker last.
 
     Return None, with nothing written, when a check fails. A policy that cannot be derived
-    raises SplitRefused, as it does before a model is asked. So does a scope check without
-    an answer: a resume can check the same order again."""
+    raises SplitRefused, as it does before a model is asked. So does a list of high-risk paths
+    that cannot be trusted, and a scope check without an answer: a resume can check the same order again."""
     tasks = plan.get("tasks") or []
     if tasks and isinstance(tasks[0], dict):
         prompt = tasks[0].get("task_prompt")
@@ -532,7 +569,7 @@ def publish_order(
         _check_plan(plan, repo_path)
         _check_scope(plan, repo_path, base_sha)
     except SplitRefused as exc:
-        if exc.kind == "scope_unverified":
+        if exc.kind in _RAISED_AT_ONCE:
             raise
         print(f"order not passed through ({exc.kind}): {exc.message}; asking the model", file=sys.stderr)
         return None
