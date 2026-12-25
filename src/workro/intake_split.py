@@ -215,19 +215,25 @@ def _high_risk_paths(repo: str) -> List[str]:
     return paths
 
 
-def _raise_risk(task: Dict[str, Any], listed: Sequence[str]) -> None:
-    """Give a task that may touch a listed path the risk high; plan_check judges a malformed task."""
-    allowed = task.get("allowed_files")
-    if task.get("risk") not in ("small", "normal") or not _is_str_list(allowed):
+def _raise_risk(task: Dict[str, Any], listed: Sequence[str], notices: List[str]) -> None:
+    """Check the whole list first. An invalid path can conflict with every listed path."""
+    if not listed or task.get("risk") not in ("small", "normal"):
         return
+    try:
+        allowed = plan_check._validate_str_list(task.get("allowed_files"), task["id"], "allowed_files", allow_empty=False)
+        plan_check._allowed_batch_paths(allowed, task["id"], None)
+    except ValueError:
+        return  # plan_check reports the malformed task.
     hit = next((path for path in listed if any(plan_check.paths_conflict(own, path) for own in allowed)), None)
     if hit is not None:
         task["risk"] = "high"
-        print(f"task {task['id']!r} may touch high-risk path {hit!r}: it gets the reviews of tier high", file=sys.stderr)
+        notices.append(f"task {task['id']!r} may touch high-risk path {hit!r}: it gets the reviews of tier high\n")
 
 
-def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[str] = None) -> None:
-    """Resolve task fields from the same merged policy used for routing."""
+def _apply_repo_policy(
+    plan: Dict[str, Any], repo: str, *, data_level: Optional[str] = None, announce: bool = True,
+) -> List[str]:
+    """Resolve task fields from repository policy and optionally defer notices until publication."""
     if data_level is None:
         data_level, _ = _derive_split_data_level(repo)
     elif data_level == policy.NO_MODEL_LEVEL:
@@ -236,6 +242,7 @@ def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[
 
     _, required_placement = route.parse_run_placement_constraint(placement)
     high_risk_paths = _high_risk_paths(repo)
+    notices: List[str] = []
     for task in plan["tasks"]:
         if not isinstance(task, dict) or not isinstance(task.get("id"), str):
             # Leave task shape and ID validation to plan_check.
@@ -259,7 +266,10 @@ def _apply_repo_policy(plan: Dict[str, Any], repo: str, *, data_level: Optional[
         task["data_level"] = data_level
         if placement is not None:
             task["placement_constraint"] = placement
-        _raise_risk(task, high_risk_paths)
+        _raise_risk(task, high_risk_paths, notices)
+    if announce:
+        sys.stderr.writelines(notices)
+    return notices
 
 
 def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
@@ -270,6 +280,18 @@ def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
         except ValueError as exc:
             message = f"plan_check: {exc}"
             raise SplitRefused(_finding_kind(message, exc), message) from exc
+
+
+def _check_candidate(
+    plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
+) -> tuple[Dict[str, Any], List[str]]:
+    # Keep the model's declared risk available when the order replaces its allowed files.
+    tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
+    candidate = {**plan, "tasks": tasks}
+    notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
+    _check_plan(candidate, repo_path)
+    _check_scope(candidate, repo_path, base_sha)
+    return candidate, notices
 
 
 def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> None:
@@ -380,9 +402,7 @@ def split_goal(
         # Preserve the model's plan before policy fills in fields. The brief keys the worker cache.
         original = json.dumps(plan, sort_keys=True)
         try:
-            _apply_repo_policy(plan, node["repo"], data_level=data_level)
-            _check_plan(plan, repo_path)
-            _check_scope(plan, repo_path, base_sha)
+            model_plan, notices = _check_candidate(plan, node["repo"], data_level, repo_path, base_sha)
             break
         except SplitRefused as exc:
             if attempt == 2 or exc.kind in _RAISED_AT_ONCE:
@@ -393,14 +413,19 @@ def split_goal(
                 f"Finding ({exc.kind}): {exc.message}\n\nRefused plan:\n{original}\n"
             )
     kept = _keep_order_text(plan, goal, repo_path, base_sha, repo_id=node["repo"], risk=risk, data_level=data_level)
+    if kept is None:
+        plan = _with_goal(model_plan, goal_text)
+    else:
+        plan, notices = kept
     try:
-        paths = plan_check.emit_task_specs(kept or _with_goal(plan, goal_text), out, checkout=repo_path)
+        paths = plan_check.emit_task_specs(plan, out, checkout=repo_path)
     except ValueError as exc:
         message = f"plan_check: {exc}"
         raise SplitRefused(_finding_kind(message, exc), message) from exc
     if kept is not None:
         # The helper ends every prompt with a line feed. The task file keeps the exact goal bytes.
         exec_local._atomic_write_bytes(str(paths[0].with_suffix(".md")), goal)
+    sys.stderr.writelines(notices)
     return paths
 
 
@@ -417,7 +442,7 @@ def _with_goal(plan: Mapping[str, Any], goal_text: str) -> Dict[str, Any]:
 
 def _keep_order_text(
     plan: Mapping[str, Any], goal: bytes, repo_path: str, base_sha: str, *, repo_id: str, risk: str, data_level: str,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[tuple[Dict[str, Any], List[str]]]:
     """Put a complete order into the accepted one-task plan of the model, or return None to keep that plan."""
     order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True) if len(plan["tasks"]) == 1 else None
     if order is None:
@@ -428,16 +453,13 @@ def _keep_order_text(
             "risk": max(model_task["risk"], order_task["risk"], key=_VALID_RISKS.index)}
     kept = {**plan, "tasks": [task]}
     try:
-        _apply_repo_policy(kept, repo_id, data_level=data_level)
-        _check_plan(kept, repo_path)
-        _check_scope(kept, repo_path, base_sha)
+        return _check_candidate(kept, repo_id, data_level, repo_path, base_sha)
     except SplitRefused as exc:
         if exc.kind in _RAISED_AT_ONCE:
             raise
         reason = " ".join(exc.message.split())
         print(f"order text not kept ({exc.kind}): {reason}; using the plan of the model", file=sys.stderr)
         return None
-    return kept
 
 
 def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
@@ -565,9 +587,7 @@ def publish_order(
     repo_path, out = os.path.realpath(os.fspath(repo)), Path(out_dir)
     data_level, _ = _derive_split_data_level(repo_id)
     try:
-        _apply_repo_policy(plan, repo_id, data_level=data_level)
-        _check_plan(plan, repo_path)
-        _check_scope(plan, repo_path, base_sha)
+        plan, notices = _check_candidate(plan, repo_id, data_level, repo_path, base_sha)
     except SplitRefused as exc:
         if exc.kind in _RAISED_AT_ONCE:
             raise
@@ -582,6 +602,7 @@ def publish_order(
     except Exception:
         discard_order_files(out)
         raise
+    sys.stderr.writelines(notices)
     return paths
 
 

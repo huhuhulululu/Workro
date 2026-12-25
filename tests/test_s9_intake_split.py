@@ -923,6 +923,66 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["risk"], "high")
         self.assertEqual(err.count(note.format("order")), 1)
 
+    def test_risk_notice_uses_the_kept_order_paths(self) -> None:
+        self._write_high_risk_paths(["src/pkg/alpha.py", "src/pkg/beta.py"])
+        self.goal.write_text(
+            "Tier: normal. Repo: example/repo.\nAllowed files: src/pkg/alpha.py, src/pkg/shared.py\nVerify: make a",
+            encoding="utf-8",
+        )
+        task = {**_task("alpha", ["src/pkg/beta.py"]), "risk": "normal"}
+        code, _, err = self._split({"tasks": [task]}, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
+        self.assertEqual((spec["risk"], spec["allowed_files"]), ("high", ["src/pkg/alpha.py", "src/pkg/shared.py"]))
+        self.assertEqual(err.splitlines(), [
+            "task 'alpha' may touch high-risk path 'src/pkg/alpha.py': it gets the reviews of tier high"])
+
+    def test_discarded_paths_do_not_raise_the_selected_plan(self) -> None:
+        self._write_high_risk_paths(["src/pkg/beta.py"])
+        self._small_order()
+        task = {**_task("alpha", ["src/pkg/beta.py"]), "risk": "normal"}
+        code, _, err = self._split({"tasks": [task]}, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
+        self.assertEqual((spec["allowed_files"], spec["risk"], err), (["src/pkg/alpha.py"], "normal", ""))
+
+        self.out = self.root / "out-fallback"
+        self.goal.write_bytes(self.goal.read_bytes() + b"\nChange `shared_helper`.")
+        code, _, err = self._split({"tasks": [task]}, extra=["--repo-id", "example/repo"])
+        self.assertEqual(code, 0, err)
+        spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
+        self.assertEqual((spec["allowed_files"], spec["risk"]), (["src/pkg/beta.py"], "high"))
+        self.assertIn("order text not kept (scope)", err)
+        self.assertEqual(err.count("task 'alpha' may touch high-risk path 'src/pkg/beta.py'"), 1)
+
+    def test_only_the_accepted_revision_announces_the_raise(self) -> None:
+        self._write_high_risk_paths(["src/pkg/alpha.py"])
+        alpha = {**_task("alpha", ["src/pkg/alpha.py"]), "risk": "normal"}
+        beta = _task("beta", ["src/pkg/beta.py"])
+        code, _, err = self._split({"tasks": [alpha, {**beta, "verify": []}]},
+                                   revision={"tasks": [alpha, beta]}, extra=["--repo-id", "example/repo"])
+        self.assertEqual((code, len(self.calls)), (0, 2), err)
+        self.assertEqual(json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))["risk"], "high")
+        self.assertEqual(err.splitlines(), [
+            "split plan refused (plan_check), asking for one revision",
+            "task 'alpha' may touch high-risk path 'src/pkg/alpha.py': it gets the reviews of tier high"])
+
+    def test_invalid_allowed_paths_are_left_to_plan_check(self) -> None:
+        self._write_high_risk_paths(["src/pkg/alpha.py"])
+        for bad in ("../docs/intro.md", "/docs/intro.md", "C:/docs/intro.md", ".git/config"):
+            with self.subTest(path=bad):
+                self.assertEqual(self._risk_after_policy(["src/pkg/alpha.py", bad]), ("normal", ""))
+        order = intake_split.parse_order(
+            b"Tier: normal. Repo: example/repo.\nAllowed files: ../docs/intro.md\nVerify: make a",
+            repo_id="example/repo", risk="normal",
+        )
+        paths, err = self._publish_order(order)
+        self.assertIsNone(paths)
+        self.assertIn("invalid allowed_files path", err)
+        self.assertNotIn("high-risk", err)
+        self.assertEqual(order["tasks"][0]["risk"], "normal")
+        self.assertEqual(self._out_entries(), [])
+
     def test_no_listed_path_changes_nothing(self) -> None:
         allowed = ["src/pkg/alpha.py"]
         self.assertEqual(self._risk_after_policy(allowed), ("normal", ""))
