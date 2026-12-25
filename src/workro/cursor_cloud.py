@@ -2052,8 +2052,8 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             # The local CLI can end before the cloud writer's last push, so only a read after that answer proves the end.
             try:
                 writer_stopped = read_delivered() == (commit_sha, None)
-            except _DeliveryUnanswered:
-                pass
+            except (_DeliveryUnanswered, OSError):
+                writer_stopped = False
         if asked:
             # Same receipt shape as the agy ask path; the pointer names the branch and commit, never the file content.
             # Not passed through the free-text scrub: branch and SHA come from git, and the branch already passed the
@@ -2147,10 +2147,17 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             except Exception:
                 terminal_status = "error"
         if terminal_status == "FINISHED" and needs_proof:
-            head, head_err = _poll_ls_remote(lcfg.git_cmd, url, br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots, strict=True, push_credential=lcfg.push_credential)
-            if not head_err and head == commit_sha and asked:
+            try:
+                same_head = _poll_ls_remote(
+                    lcfg.git_cmd, url, br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots,
+                    strict=True, push_credential=lcfg.push_credential,
+                ) == (commit_sha, None)
+            except OSError:
+                # Scratch setup can fail before Git runs. Keep the receipt without confirming a release.
+                same_head = False
+            if same_head and asked:
                 ask_release = "needs_human"
-            elif not head_err and head == commit_sha:
+            elif same_head:
                 terminal = fail_reason
                 rec_ts = ts if now is not None else time.time()
                 ev_kw = dict(state="failed", status="failed", reason=terminal, exit_code=1)

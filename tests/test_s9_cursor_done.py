@@ -13,7 +13,7 @@ import socket
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import test_cursor_cloud as tc
 from workro import accept, cursor_cloud, entry_wait, exec_local, host_reservations, remote_dispatch, scheduler
@@ -784,6 +784,31 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 self.assertEqual(entry_wait._writer_activity(Path(ledger.state_dir))[2], not released)
                 self.assertTrue(scheduler.is_unconfirmed_writer_receipt(after[0], submit, following_events=after[1:]))
                 self.assertEqual(remote_dispatch.latest_ask_lines(events, task), [pointer])
+
+    def test_finished_ask_keeps_receipt_when_final_read_cannot_create_scratch(self) -> None:
+        task = "ask-scratch"
+        ledger, ex, _ = self._configure_status_dispatch(task, api_base="http://127.0.0.1:1")
+        git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: (f"Cursor-Task: {task} ask\n", (_ASK_ADD_100644,), True)},
+        )
+        denied = Mock(side_effect=PermissionError)
+
+        def finished(*args, **kwargs):
+            scratch.TemporaryDirectory = denied
+            return "FINISHED"
+
+        with patch.object(cursor_cloud, "tempfile", wraps=cursor_cloud.tempfile) as scratch:
+            with patch.object(cursor_cloud, "_fetch_cursor_agent_status", finished):
+                cres, _, _ = self._collect(ledger, ex, git)
+        denied.assert_called()
+        self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("needs_human", "needs_human", 20))
+        events = ledger.read_events()
+        self.assertEqual([ev["type"] for ev in events[-2:]], ["submit", "receipt"])
+        self.assertEqual(events[-1]["state"], "writer_unconfirmed")
+        pointer = f"question in {cursor_cloud.CLOUD_ASK_FILE} on branch {ex.branch} at {_SHA_A}"
+        self.assertEqual(remote_dispatch.latest_ask_lines(events, task), [pointer])
+        self.assertTrue(host_reservations._extract_unsettled_ledger_attempts(events))
 
     def test_cursor_refusal_without_status_function_stays_unconfirmed(self) -> None:
         ledger, ex = self._dispatch_cursor("refused-no-status")

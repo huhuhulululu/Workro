@@ -11,7 +11,7 @@ import pathlib
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import test_claude_cloud as cc
 from workro import accept, cursor_cloud, entry_wait, exec_local, host_reservations, remote_dispatch, scheduler
@@ -207,6 +207,27 @@ class ClaudeCloudAskTests(cc.ClaudeCloudAdapterTests):
                 self.assertEqual(entry_wait._writer_activity(pathlib.Path(ledger.state_dir))[2], not released)
                 self.assertTrue(scheduler.is_unconfirmed_writer_receipt(rec, submit, following_events=after[1:]))
                 self.assertEqual(remote_dispatch.latest_ask_lines(rows, name), [self._pointer(spec["branch_out"])])
+
+    def test_ended_ask_keeps_receipt_when_final_read_cannot_create_scratch(self) -> None:
+        ledger, res, spec = self._dispatch("ask-scratch")
+        self._write_session(ledger.state_dir, res.dispatch_id, "ended")
+        git = self._ask_git(spec, diff=_ASK_ROW, calls=[])
+        denied = Mock(side_effect=PermissionError)
+
+        def runner(cmd, **kwargs):
+            result = git(cmd, **kwargs)
+            if "diff" in cmd:
+                scratch.TemporaryDirectory = denied
+            return result
+
+        with patch.object(cursor_cloud, "tempfile", wraps=cursor_cloud.tempfile) as scratch:
+            cres, events, after = self._collect(ledger, res, runner)
+        denied.assert_called()
+        self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("needs_human", "needs_human", 20))
+        self.assertEqual([ev["type"] for ev in after], ["receipt"])
+        self.assertEqual(after[0]["state"], "writer_unconfirmed")
+        self.assertEqual(remote_dispatch.latest_ask_lines(events, res.node_id), [self._pointer(spec["branch_out"])])
+        self.assertTrue(host_reservations._extract_unsettled_ledger_attempts(events))
 
     def _collect_claude_branch(self, name: str, branch: str, *, adopted: bool = True):
         ledger, res, spec = self._dispatch(name)
