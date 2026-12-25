@@ -971,6 +971,22 @@ class ShipTest(unittest.TestCase):
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.calls.count("success"), 1)
 
+    def test_s6_repeats_on_a_merged_pull_request_start_nothing(self):
+        for point in ("dispatch", "gate", "comment"):
+            for main in (MAIN, SQUASH):
+                with self.subTest(point=point, main=main):
+                    self.setUp()  # Each case has its own record.
+                    self.interrupt_at(point)
+                    self.merged, self.main = True, main
+                    self.ancestry.add((BASE, SQUASH))
+                    self.merge_bases[SQUASH, HEAD] = BASE
+                    for _ in range(3):
+                        result = self.invoke()
+                        self.assertEqual(result.returncode, 1, result.stdout)
+                        self.assertRegex(result.stderr.splitlines()[-1],
+                                         "^workro-ship: (pr_not_open|dispatch_unconfirmed)( |$)")
+                    self.assertEqual((len(self.dispatches), self.merges), (1, []))
+
     def test_s7_main_moves(self):
         self.on_comment = lambda: setattr(self, "main", OTHER)
         self.refuse("main_moved")

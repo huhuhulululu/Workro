@@ -357,17 +357,16 @@ class EntryShipRetryTests(unittest.TestCase):
         record_dir.mkdir(parents=True, exist_ok=True)
         (record_dir / f"ship-{HEAD}.json").write_text("{}", encoding="utf-8")
 
-    def test_confirm_still_retries_only_ship_busy(self):
+    def test_confirm_repeats_only_passing_lines(self):
         self.record()
         self.journal["merges"] = {}
         self.deps.pull.side_effect = lambda *_: pull(MERGE)
         mismatch = "workro-ship: merge_tree_mismatch\n"
-        self.deps.ship.side_effect = [(1, READ_LINE)]
-        refused = self.run_phase()
-        self.assertEqual(refused["reason"], f"ship_refused: {READ_LINE.strip()}")
-        self.deps.ship.side_effect = [(1, BUSY), (0, "")]
-        result = self.run_phase()
-        self.assertEqual(result["status"], "done")
+        for lines in ((BUSY,), (BUSY, READ_LINE)):
+            with self.subTest(lines=lines):
+                self.deps.ship.side_effect = [*((1, line) for line in lines), (0, "")]
+                result = self.run_phase()
+                self.assertEqual(result["status"], "done")
         self.deps.ship.side_effect = [(1, mismatch)]
         refused = self.run_phase()
         self.assertEqual(refused["reason"], "ship_refused: workro-ship: merge_tree_mismatch")
