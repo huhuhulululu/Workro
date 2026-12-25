@@ -29,7 +29,7 @@ import tempfile
 import time
 import uuid
 
-from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store, batch_proof, ship_batch
+from . import accept_core, accept_decide, accept_fs, accept_paths, accept_policy, accept_store, batch_proof, entry_wait, ship_batch
 from .ledger import Ledger, resolve_state_dir
 from .model_lineage import infer_family_from_model
 from .remote_dispatch import MISSING_READ_REASON, read_past_missing
@@ -1356,7 +1356,7 @@ def check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, inter
     return "\n".join(["would_merge", *carried_ranges(lines), ""])
 
 
-def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, lock_fds):
+def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval, lock_fds, known_stop):
     task = tasks[-1]
     decision = lines[-1] + carried_ranges(lines[:-1])
     phase = journal.phase()
@@ -1403,6 +1403,8 @@ def operate(journal, binding, hosted, snapshot, tasks, lines, deadline, interval
     refuse_landed(hosted, snapshot.engine, tasks)
     hosted.pull(task)
     require(hosted.main_sha() == binding.main, "main_moved")
+    # A stop file that was there when this call began does not count.
+    require(entry_wait.stop_time(Path(task.engine_state_dir).parent) in (None, known_stop), "stop_requested")
     request_merge(journal, binding, hosted, snapshot, task, run_id, durations, lock_fds)
     return journal.complete(binding, run_id, decision, durations)
 
@@ -1511,7 +1513,7 @@ def parse_args(argv):
     return args
 
 
-def ship_one(hosted, engine, directory, main_sha, tasks, args, lock_fds):
+def ship_one(hosted, engine, directory, main_sha, tasks, args, lock_fds, known_stop):
     target = tasks[-1]
     journal = Journal(directory, target, hosted)
     try:
@@ -1522,7 +1524,8 @@ def ship_one(hosted, engine, directory, main_sha, tasks, args, lock_fds):
                                                retry=not args.check_only)
             if args.check_only:
                 return check_only(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval)
-            return operate(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval, lock_fds)
+            return operate(journal, binding, hosted, snapshot, tasks, lines, deadline, args.poll_interval, lock_fds,
+                           known_stop)
     except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, KeyboardInterrupt) as exc:
         reason = failure_reason(exc)
         if (not args.check_only and journal.record is not None
@@ -1555,6 +1558,7 @@ def main(argv=None):
             dict(pr=args.pr, head=args.head, base_sha=args.base_sha, risk=args.risk,
                  allowed_files=args.allowed_file, task_file=str(args.task_file) if args.task_file else None,
                  engine_state_dir=args.engine_state_dir, verdicts=args.verdict), Path.cwd())
+        known_stop = entry_wait.stop_time(Path(target.engine_state_dir).parent) if target else None
         tasks = [Task.parse(read_json(path, "invalid_queue"), path.parent) for path in files]
         if target is not None:
             tasks.append(target)
@@ -1570,8 +1574,8 @@ def main(argv=None):
                 ship_batch.close_open(hosted)
             main_sha = hosted.main_sha()
             with main_lock(directory, main_sha, readonly=args.check_only) as main_fds:
-                land = ship_batch.land if args.batch else ship_one
-                mail = land(hosted, engine, directory, main_sha, tasks, args, repo_fds + main_fds)
+                call = (hosted, engine, directory, main_sha, tasks, args, repo_fds + main_fds)
+                mail = ship_batch.land(*call) if args.batch else ship_one(*call, known_stop)
         print(mail, end="")
         return 0
     except Refused as exc:

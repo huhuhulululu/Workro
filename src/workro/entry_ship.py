@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import entry, entry_bot_repo, ship, ship_queue
+from . import entry, entry_bot_repo, entry_wait, ship, ship_queue
 from .accept_core import _canonical_sha256, _normalize_git_sha
 from .accept_policy import HIGH_RISK_REVIEW_ROLES, write_json
 from .host_reservations import replay_activity
@@ -100,7 +100,7 @@ def _pr_outcome(info, head):
     return None
 
 
-def _signature_check(deps, repo, child, check_deadline):
+def _signature_check(deps, repo, child, check_deadline, stop_asked):
     pr, head = child["pr"], child["head"]
     check_deadline()
     try:
@@ -111,6 +111,8 @@ def _signature_check(deps, repo, child, check_deadline):
         raise
     if outcome := _pr_outcome(info, head):
         return info, outcome
+    if stop_asked():
+        return info, "stop_requested"
     check_deadline()
     response = deps.request_signature(repo, pr, head, child["risk"])
     return info, (response.get("state") if isinstance(response, dict) else None) or "signature_request_unverified"
@@ -258,6 +260,10 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
         if waited and now() >= deadline:
             raise _WaitExpired
 
+    def stop_asked():
+        # A stop file from before this process took up the run counts only once it is renewed.
+        return entry_wait.stop_time(run_dir) not in (None, getattr(deps, "known_stop", None))
+
     def look(child, *, again=False):
         """Return the landing of a head, None or _UNREAD. Between two looks the phase has waited or called ship."""
         seen, landing = landings.get(child["pr"], (None, _UNREAD))
@@ -274,7 +280,7 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
         check_deadline()
         info, state, landing = None, None, look(child)
         if landing is None:
-            info, state = _signature_check(deps, repo, child, check_deadline)
+            info, state = _signature_check(deps, repo, child, check_deadline, stop_asked)
             if state not in _SIGNATURE_PENDING and state not in ("signed", "merged"):
                 landing = look(child, again=True)  # The head may have landed during a wait. Then this is no refusal.
         if landing is _UNREAD:
@@ -472,9 +478,11 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
             # Refreshing the wave and its evidence can exhaust the remaining wait.
             if waited and now() >= deadline:
                 return finish_wait()
-            waited_for_lock = False
+            waited_for_lock = halted = False
             while True:
                 batch = queue.batch(child)
+                if halted := stop_asked():
+                    break
                 try:
                     rc, output, landing = call_ship(child, argv, batch)
                 except _WaitExpired:
@@ -502,6 +510,9 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
                     deadline = started + max(0.0, float(limit))
                 if not wait():
                     return finish("refused", wait_reason)
+            if halted:
+                waited = False  # The queue lookup can outlast the signature wait; the pull request still needs a fresh read.
+                continue  # The next read tells whether the pull request is merged by now.
             if landing:
                 land(child, landing)
                 continue
@@ -519,6 +530,9 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
             # After a lock wait, ship can fail reading main before it sees that the PR changed.
             outcome = _pr_outcome(info, head) if info is not None else None
             if outcome != "merged":
+                if rc and info is not None and stop_asked():
+                    waited = False  # The time that ship took must not turn the stop into an expired wait.
+                    continue
                 if outcome and rc and (mode or waited_for_lock):
                     return finish("refused", outcome)
                 if mode:

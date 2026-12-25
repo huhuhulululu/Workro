@@ -272,8 +272,8 @@ def _check_drive_policy(journal, deps):
 class _HeldNotify:
     """Pass deps to the ship phase, but keep its message until the outcome of the wave is known."""
 
-    def __init__(self, deps):
-        self._deps, self.message = deps, None
+    def __init__(self, deps, known_stop):
+        self._deps, self.known_stop, self.message = deps, known_stop, None
 
     def __getattr__(self, name):
         return getattr(self._deps, name)
@@ -457,7 +457,7 @@ def _run(run_dir, journal, deps, *, known_stop=None):
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
         if journal.get("parts"):
             phase = {"drive": entry_parts.follow, "ship": entry_parts.finish}.get(name, phase)
-        phase_deps = _HeldNotify(deps) if name == "ship" else deps
+        phase_deps = _HeldNotify(deps, known_stop) if name == "ship" else deps
         try:
             before_phase = getattr(deps, "before_phase", None)
             if callable(before_phase):
