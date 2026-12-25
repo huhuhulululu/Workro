@@ -64,6 +64,8 @@ _OVERLAP_SENTENCES = (
     "Only the files a task lists in allowed_files, and its generated artifacts, count for the overlap of two tasks.",
     "A test that a task merely reaches through an import never counts, also when another task lists that test.",
     "Two unordered tasks that list the same file are refused as file_overlap.",
+    "Under workro go, a task without prerequisites starts at once from main, without the changes of the other tasks.",
+    "A task with prerequisites starts only after each of them is written, reviewed, merged and, where Workro deploys, deployed.",
 )
 _TITLE_SENTENCE = "Each title is one short Chinese line that says what changes, with identifiers in their original form."
 
@@ -343,6 +345,8 @@ class IntakeSplitTests(unittest.TestCase):
             self.assertNotIn("A goal that says it is one task stays one task.", text)
         for sentence in (*_OVERLAP_SENTENCES, _TITLE_SENTENCE):
             self.assertIn(sentence, skill)
+        for stale in ("unlock as soon as", "accepted commit as base"):
+            self.assertNotIn(stale, skill)
         self.assertNotIn("still fails hard", skill)
         self.assertTrue(brief.endswith(f"# Goal\n\n{goal}\n"))
         # The original goal is preserved and a two-task reply is allowed.

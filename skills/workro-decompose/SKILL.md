@@ -39,15 +39,11 @@ Give every task a unique `id` and declare acyclic prerequisites with
   consumer's `reads` or `imports`.
 - `resource`: `ref` uses `shared_resources` (`kind:name`) declared on both tasks.
 
-`workro.plan_check` and `bin/workro-run` schedule dependency batches directly
-with stdlib `graphlib.TopologicalSorter`. Unordered (incomparable) tasks must
-have pairwise disjoint `allowed_files` and `shared_resources`, even when they
-sit in different display waves; only tasks ordered by a transitive `depends_on`
-path may share files or resources. One `bin/workro-run` invocation accepts all
-emitted `--task-spec` files for a batch: ready tasks launch immediately up to
-the worker cap, downstream tasks unlock as soon as their prerequisites finish
-(without a full-wave barrier), and `file`/`interface` consumers inherit their
-producer's accepted commit as base.
+Unordered (incomparable) tasks must have pairwise disjoint `allowed_files` and
+`shared_resources`; only tasks ordered by a transitive `depends_on` path may
+share files or resources.
+Under workro go, a task without prerequisites starts at once from main, without the changes of the other tasks.
+A task with prerequisites starts only after each of them is written, reviewed, merged and, where Workro deploys, deployed.
 
 ## Direct plan-to-task-spec workflow
 
