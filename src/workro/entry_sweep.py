@@ -400,22 +400,23 @@ def _notice_exhausted(record, fields, origin):
 
 
 def _notice_due(directory, journal, reason):
-    """Return the marker to write and the warning to send, omitting work already done."""
+    """Return the marker to write, the warning to send, and whether a legacy marker must be removed."""
     marker = directory / ("stuck" if reason == "stuck" else "sweep-notified")
     path = directory / "notify.json"
     record = entry._read_notify_record(path) or {}
-    # Older sweeps marked even the first unanswered report or warning as told.
-    retry = notify.needs_resend(record)
-    if marker.exists() and not (record.get("outcome") == "unknown" and retry):
-        return None, None
-    if retry and time.time() - path.stat().st_mtime < _NOTICE_PAUSE:
-        return None, None
+    # Older sweeps wrote a marker after the first unanswered report or warning, without a count.
+    has_marker = marker.exists()
+    legacy_unknown = record.get("outcome") == "unknown" and "unanswered" not in record
+    if has_marker and not legacy_unknown:
+        return None, None, False
+    if notify.needs_resend(record) and time.time() - path.stat().st_mtime < _NOTICE_PAUSE:
+        return None, None, False
     fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
                   next_step=f"Inspect run {directory.name}")
     # A sweep interrupted after the third write only needs to restore the marker.
     if _notice_exhausted(record, fields, journal.get("origin")):
-        return marker, None
-    return marker, fields
+        return marker, None, False
+    return marker, fields, has_marker
 
 
 def _send_notice(directory, fields, origin, deps):
@@ -432,11 +433,12 @@ def _notice(directory, journal, deps, reason):
     try:
         # Another sweep can arrive before notify records the in-flight report.
         with ship.file_lock(directory / "sweep-notice.lock", readonly=False):
-            marker, fields = _notice_due(directory, journal, reason)
+            marker, fields, discard_marker = _notice_due(directory, journal, reason)
             if marker is None:
                 return
             if fields is not None:
-                marker.unlink(missing_ok=True)  # Discard a legacy marker before replacing its record.
+                if discard_marker:
+                    marker.unlink(missing_ok=True)  # Discard a legacy marker before replacing its record.
                 if not _send_notice(directory, fields, journal.get("origin"), deps):
                     return
             marker.touch(mode=0o600, exist_ok=False)

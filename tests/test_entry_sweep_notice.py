@@ -135,6 +135,20 @@ class SweepNoticeTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 3)
         self.assertTrue(self.marker.exists())
 
+    def test_marker_after_recorded_unknown_stops_resend(self):
+        self.send.return_value = subprocess.CompletedProcess([], 0, b"invalid")
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(json.loads((self.case.directory / "notify.json").read_text())["unanswered"], 1)
+        self.assertFalse(self.marker.exists())
+        # A split order marks a stopped part told without rewriting its notify record.
+        self.marker.touch(mode=0o600)
+        self.age_failure()
+        self.assertEqual(self.command("--check"), (3, {}))
+        self.send.reset_mock()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
+        self.send.assert_not_called()
+
     def test_no_origin_gets_marker(self):
         self.case.save(origin=None)
         self.assertEqual(self.sweep(), "head_moved")
