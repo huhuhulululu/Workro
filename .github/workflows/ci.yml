@@ -92,21 +92,35 @@ jobs:
               bash scripts/ci/merge_gate.sh
           elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             selection="${RUNNER_TEMP:?missing RUNNER_TEMP}/pr-tests"
-            git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
+            select_pr_linux() {
               python scripts/ci/select_pr_tests.py --runner-os Linux \
                 tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
                 tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
                 tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
                 tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
-                tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$selection"
+                tests/test_readme_paths.py tests/test_docs_cli.py \
+                tests/test_cli.py > "$selection"
+            }
+            git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
+              select_pr_linux
             git diff --name-status -z -M "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
               python scripts/ci/changed_paths.py --runner-os Linux >> "$selection"
             part_count=1
+            has_s1b_go=0
             while IFS= read -r -d '' item; do
               case "$item" in
-                tests/test_s1b_go.py|tests/test_s1b_go.py::*) part_count=5 ;;
+                tests/test_s1b_go.py|tests/test_s1b_go.py::*) has_s1b_go=1 ;;
               esac
             done < "$selection"
+            if [[ "$has_s1b_go" == 1 ]]; then
+              if [[ "$CI_PYTHON_VERSION" == "3.12" ]]; then
+                # The merge gate runs the near-full suite on the tree that lands.
+                printf '' | select_pr_linux
+                part_count=1
+              else
+                part_count=8
+              fi
+            fi
             WORKRO_GATE_SELECTION="$selection" WORKRO_GATE_PART_COUNT="$part_count" \
               bash scripts/ci/merge_gate.sh
           else
