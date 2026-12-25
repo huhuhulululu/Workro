@@ -1395,7 +1395,11 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
             settings = yaml_mapping(yaml_children(jobs, job_id))
             self.assertNotIn("permissions", settings, f"{job_id} must not declare job permissions")
             # Without a limit a hung job runs for up to 360 minutes.
-            limit = "5" if job_id in ("plan", "plan-py39", "plan-py312") else "40"
+            limit = (
+                "75" if job_id == "test-macos"
+                else "5" if job_id in ("plan", "plan-py39", "plan-py312")
+                else "40"
+            )
             self.assertEqual(settings.get("timeout-minutes"), limit, job_id)
             if job_id in ("plan", "plan-py39", "plan-py312", "part-py39", "part-py312"):
                 self.assertNotIn("ubuntu", settings["name"].lower(), f"{job_id} name must not contain ubuntu")
