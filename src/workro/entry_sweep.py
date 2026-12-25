@@ -775,8 +775,19 @@ def _delete_folder(path):
 
 
 def _scratch_kept(path, exc):
+    err = sys.stderr
+    if err is None:
+        return
     try:
-        print(f"workro go: {path} not deleted ({getattr(exc, 'strerror', None) or type(exc).__name__})", file=sys.stderr, flush=True)
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        line = f"workro go: {path} not deleted ({reason})\n"
+        try:
+            fd = err.fileno()
+        except (AttributeError, OSError):  # In-memory stderr.
+            err.write(line)
+        else:
+            # A failed buffered write would be retried at interpreter exit and change the exit code.
+            os.write(fd, line.encode("utf-8", "backslashreplace"))
     except Exception:
         pass  # A closed stderr must not change the end of the scan.
 
@@ -796,15 +807,20 @@ def delete_scratch(deps):
                 continue
             if not present:
                 continue
-            released = {
-                exec_local.scratch_path(state_dir, row.get("graph"), row.get("node"), row.get("attempt"), row.get("placement"))
-                for row in host_reservations._read_ledger_events_readonly(state_dir, ignore_fragment=True)
-                if row["type"] == "worker_release" and row.get("status") in ("released", "stopped_and_released")}
+            events = host_reservations._read_ledger_events_readonly(state_dir, ignore_fragment=True)
         except Exception as exc:
             _scratch_kept(parent, exc)
             continue
-        for path in sorted(present & released):
+        for row in events:
+            if row["type"] != "worker_release" or row.get("status") not in ("released", "stopped_and_released"):
+                continue
+            path = parent
             try:
+                path = exec_local.scratch_path(state_dir, row.get("graph"), row.get("node"),
+                                               row.get("attempt"), row.get("placement"))
+                if path not in present:
+                    continue
+                present.remove(path)
                 if exec_local._lstat_real_scratch_dir(path, parent) is not None:
                     _delete_folder(path)
             except Exception as exc:

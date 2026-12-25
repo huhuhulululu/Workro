@@ -2210,6 +2210,8 @@ def _run_sweep(args, deps):
     _emit(results)
     if args.detached:
         # The scan lock is free and nobody waits for this process, so a slow deletion costs nothing.
+        if sys.stdout is not None:
+            sys.stdout.flush()
         entry_sweep.delete_scratch(deps)
     return 0
 

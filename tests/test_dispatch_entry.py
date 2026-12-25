@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from tests.cli_harness import CliFlowMixin
 from workro import cli
 from workro import dispatch as workro_dispatch
 from workro import exec_local
+from workro import host_reservations
 from workro.ledger import Ledger, validate_event
 
 
@@ -989,6 +991,54 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
             with patch.object(target, name, side_effect=OSError("synthetic")):
                 self.assertEqual(len(sweep("--detached")), 1)
             assert_kept(folder)
+
+    def test_detached_sweep_flushes_before_cleanup_and_continues_after_a_path_error(self) -> None:
+        ledger = Ledger(self.state)
+        host_reservations.register_state_dir(self.state)
+        scratch_path = exec_local.scratch_path
+        folders = []
+        for attempt in (1, 2):
+            ledger.append({"type": "worker_release", "graph": "task", "node": "impl-1", "attempt": attempt,
+                           "placement": "local_orca_worker", "status": "released"})
+            folder = Path(scratch_path(self.state, "task", "impl-1", attempt, "local_orca_worker"))
+            folder.mkdir(parents=True)
+            folders.append(folder)
+        before = self.ledger_bytes()
+        output = self.root / "sweep.json"
+        seen = []
+
+        def fail_first(state, task, node, attempt, lane):
+            if attempt == 1:
+                seen.append(output.read_bytes())
+                raise OSError("synthetic")
+            return scratch_path(state, task, node, attempt, lane)
+
+        err = io.StringIO()
+        with patch.dict(os.environ, {"WORKRO_STATE_DIR": self.state}), patch.object(exec_local, "scratch_path", fail_first):
+            with output.open("w", encoding="utf-8") as out, patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                code = cli.main(["go", "--sweep", "--detached"])
+        self.assertEqual((code, output.read_bytes(), len(err.getvalue().splitlines())), (0, b"{}\n", 1))
+        self.assertTrue(folders[0].is_dir())
+        self.assertFalse(folders[1].exists())
+        self.assertEqual(seen, [b"{}\n"])
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_detached_sweep_cleanup_error_with_unusable_stderr(self) -> None:
+        # A regular file in place of tmp makes listdir fail even as root.
+        Path(self.state).mkdir(exist_ok=True)
+        Path(self.state, "tmp").touch()
+        host_reservations.register_state_dir(self.state)
+        workro = Path(__file__).resolve().parents[1] / "bin" / "workro"
+        command = [str(workro), "go", "--sweep", "--detached"]
+        env = dict(os.environ, WORKRO_STATE_DIR=self.state)
+        for redirect in ("", "2>&-", "2</dev/null"):
+            with self.subTest(redirect=redirect):
+                proc = subprocess.run(["sh", "-c", 'exec "$@" ' + redirect, "sh", *command],
+                                      env=env, capture_output=True, timeout=15)
+                self.assertEqual((proc.returncode, proc.stdout), (0, b"{}\n"), proc.stderr)
+                if not redirect:
+                    self.assertEqual(len(proc.stderr.splitlines()), 1)
+                    self.assertIn(b"not deleted", proc.stderr)
 
     def test_remote_spec_names_no_folder_for_temporary_files(self) -> None:
         self._prepare_routed_node()
