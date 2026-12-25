@@ -201,7 +201,7 @@ raise SystemExit(process.returncode)
         if reviewer_shortage:
             ratings.remove(claude)
         elif high_risk:
-            # The peer round's writer and both blind seats leave this family for the security seat.
+            # The peer round gives its two blind seats to openai and xai, and security shares one of them.
             ratings.append(dict(claude, id="rev-xai", agent="grok", group="xai", family="xai", model="grok-4.7",
                                 source="catalog/model-info.json#grok-4.7/high", priority=2))
             routing["groups"]["xai"], routing["group_members"]["xai"] = ["xai"], ["acct-b1"]
@@ -281,15 +281,13 @@ raise SystemExit(process.returncode)
         self.assertEqual({event["family"] for event in third if event["type"] == "graph_accepted"}, {"google"})
         self.assertEqual({event["node"]: event["family"] for event in third if event["type"] == "submit"},
                          {"r-rev-attempt-2-blind_primary": "openai", "r-rev-attempt-2-blind_secondary": "xai",
-                          "r-rev-attempt-2-security": "anthropic"})
-        self.assertEqual({event["node"]: event["review_families"] for event in third
-                          if event["type"] == "route" and "review_families" in event},
-                         {"r-rev-attempt-2-security": ["anthropic"]})
+                          "r-rev-attempt-2-security": "openai"})
+        self.assertFalse([event for event in third if event["type"] == "route" and "review_families" in event])
         for row in (event for event in third if event["type"] == "route"):
             self.assertTrue(any(item["reason"] == "writer_family" and GEMINI in item["cand"]
                                 for item in row["excluded"]), row["node"])
         accepted = next(event for event in history if event.get("reason") == "remote_accept_ok")
-        self.assertEqual(accepted["review_families"], ["anthropic", "openai", "xai"])
+        self.assertEqual(accepted["review_families"], ["openai", "openai", "xai"])
 
     def test_p7_peer_round_refuses_review_when_writer_family_is_needed(self):
         self.configure_peer(high_risk=True, reviewer_shortage=True)

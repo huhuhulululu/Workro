@@ -1078,16 +1078,20 @@ def resolve_review_exclusion(
     }
 
 def review_exclusion_order(detail):
-    """Try all existing routes before sharing a blind family with security."""
+    """Yield the excluded sets to route with. Security shares a blind family before an earlier writer gets the seat."""
     defer = detail.get("security_family_defer")
     if defer is not None:
         for excluded in _writer_exclusion_order(detail):
             yield excluded | {defer}
         yield from _writer_exclusion_order(detail)
         return
-    yield from _writer_exclusion_order(detail)
-    if "security_fallback" in detail:
-        yield detail["security_fallback"]
+    shared = [detail["security_fallback"]] if "security_fallback" in detail else []
+    order = list(_writer_exclusion_order(detail))
+    strict = [excluded for excluded in order if detail.get("earlier_writer_families", frozenset()) <= excluded]
+    yield from strict + shared
+    if len(strict) < len(order):
+        # The shared set comes last again, so a refusal names the lanes that the driver can wait for.
+        yield from order[len(strict):] + shared
 
 def _writer_exclusion_order(detail):
     """Yield the excluded sets to route a review seat with, giving up the fewest earlier writer families first.

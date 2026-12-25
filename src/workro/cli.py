@@ -2508,6 +2508,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     if _writer_binding_mismatched(events, writer_node_id, binding.get("family")): return _route_excluded("writer_family_mismatch")
                 review_exclusions = [frozenset()]
                 earlier_writer_families = frozenset()
+                security_fallback = None
                 required_reviewer_families = None
                 allow_single_seat_last_resort = False
                 review_excluded_accounts = frozenset()
@@ -2518,6 +2519,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
                     review_exclusions = review_exclusion_order(detail)
                     earlier_writer_families = detail.get("earlier_writer_families", frozenset())
+                    security_fallback = detail.get("security_fallback")
                     required_reviewer_families = detail["required_reviewer_families"]
                     allow_single_seat_last_resort = bool(detail.get("live_sibling") and not detail.get("sibling_last_resort"))
                     review_excluded_accounts = detail.get("sibling_accounts") or frozenset()
@@ -2626,7 +2628,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     for review_excluded_families in review_exclusions:
                         result = route_with(review_excluded_families, required_reviewer_families)
                         given_up = earlier_writer_families - review_excluded_families
-                        if result.get("placement") or (not given_up and result.get("reason") not in _REVIEW_FALLBACK_REASONS):
+                        if result.get("placement") or (not given_up and review_excluded_families != security_fallback
+                                                       and result.get("reason") not in _REVIEW_FALLBACK_REASONS):
                             break
                     if result.get("placement") and required_reviewer_families == 2 and result.get("family") in given_up:
                         # The pair is legal. This seat takes the family free of all writers, if one is, and the sibling the other.
