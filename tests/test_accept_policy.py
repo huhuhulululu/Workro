@@ -164,7 +164,7 @@ class TestRejectReviewTimestamp(unittest.TestCase):
 
     def test_reject_review_writes_numeric_timestamp_from_default_and_injected_clock(self):
         import time
-        from workro import ledger, w4_verify
+        from workro import ledger
 
         sd = self.temp_root()
         history = ledger.Ledger(str(sd))
@@ -182,7 +182,6 @@ class TestRejectReviewTimestamp(unittest.TestCase):
         self.assertNotIsInstance(ts_default, bool)
         self.assertGreaterEqual(ts_default, before - 1.0)
         self.assertLessEqual(ts_default, after + 1.0)
-        self.assertEqual(w4_verify._parse_ts_seconds(ts_default), float(ts_default))
 
         self._seed_review_submit(history, "rev-now", attempt=1, fence=2)
         injected_now = 1700000456.25
@@ -192,7 +191,6 @@ class TestRejectReviewTimestamp(unittest.TestCase):
             if ev.get("node") == "rev-now" and ev.get("type") == "reject"
         ][-1]
         self.assertEqual(rej_now.get("timestamp"), injected_now)
-        self.assertEqual(w4_verify._parse_ts_seconds(rej_now.get("timestamp")), injected_now)
 
         self._seed_review_submit(history, "rev-clock", attempt=1, fence=3)
         injected_clock_ts = 1700000789.5

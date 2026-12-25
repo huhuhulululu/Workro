@@ -1763,6 +1763,14 @@ class TestRepoBoundaries(unittest.TestCase):
             self.assertIn(Path("src/workro/__init__.py"), tracked)
             self.assertEqual([], check_local_denylist(REPO_ROOT, files=tracked))
 
+    def test_every_engine_module_is_named_by_other_shipped_code(self) -> None:
+        shipped = [path for top in ("bin", "scripts", "skills", "src") for path in (REPO_ROOT / top).rglob("*")
+                   if path.is_file() and "__pycache__" not in path.parts]
+        words = {path: set(re.findall(r"\w+", path.read_text(encoding="utf-8", errors="replace"))) for path in shipped}
+        unused = [module.name for module in (REPO_ROOT / "src/workro").glob("[!_]*.py")
+                  if not any(module.stem in names for path, names in words.items() if path != module)]
+        self.assertEqual(unused, [], "no shipped file names these modules")
+
 
 class TestBoundaryRulesNegative(unittest.TestCase):
     """Negative tests: each boundary rule must turn red on violating input."""
