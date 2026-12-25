@@ -14,6 +14,7 @@ from tests.test_entry_sweep import REPO, SweepTests
 from workro import cli, entry, entry_sweep, entry_wait, host_reservations, notify, rework_writer
 
 FAILED = subprocess.CompletedProcess([], 1, b"", b"connection refused")
+UNANSWERED = subprocess.CompletedProcess([], 0, b"invalid")
 SENT = subprocess.CompletedProcess([], 0, b'{"ok":true}')
 RESUME = "workro go --resume example"
 NEW_ORDER = f"workro go '<requirement>' --repo {REPO} --risk normal"
@@ -285,9 +286,9 @@ class WillRetryTests(OutageFixture):
 
 
 class FailedReportTests(OutageFixture):
-    def failed(self, directory=None, *, seconds=400):
+    def failed(self, directory=None, *, seconds=400, outcome="failed", unanswered=None):
         path = (directory or self.directory) / "notify.json"
-        entry._write_json(path, dict(outcome="failed"))
+        entry._write_json(path, dict(dict(outcome=outcome), **({} if unanswered is None else dict(unanswered=unanswered))))
         os.utime(path, (self.clock.return_value - seconds,) * 2)
 
     def reports(self):
@@ -306,6 +307,18 @@ class FailedReportTests(OutageFixture):
         self.assert_left()
         self.assertEqual(self.reports(), [])
 
+    def test_unanswered_report_of_a_done_run_is_sent_again(self):
+        for unanswered in (2, None):
+            with self.subTest(unanswered=unanswered):
+                self.fresh()
+                self.put(status="done", reason="ok", next_command="")
+                self.failed(outcome="unknown", unanswered=unanswered)
+                self.assert_left()
+                self.assertEqual(self.reports(), ["example"])
+                self.clock.return_value += 1000
+                self.assert_left()
+                self.assertEqual(self.reports(), [])
+
     def test_no_report(self):
         cases = {
             "young": lambda: self.failed(seconds=300),
@@ -313,6 +326,7 @@ class FailedReportTests(OutageFixture):
             "stop": lambda: (self.directory / "stop").touch(),
             "no_consent": lambda: (self.put(status="done", auto_resume=False), self.failed()),
             "sent": lambda: entry._write_json(self.directory / "notify.json", dict(outcome="sent")),
+            "unanswered_three_times": lambda: self.failed(outcome="unknown", unanswered=3),
             "no_record": lambda: (self.directory / "notify.json").unlink(),
             "locked": lambda: None,
             "locked_after_first_look": lambda: self.patch(mock.patch.object(entry_wait, "_probe_run_lock", return_value="not_held")),
@@ -362,13 +376,34 @@ class FailedReportTests(OutageFixture):
             self.assertEqual(self.command("go", "--sweep", "--repo", REPO)[:2], (0, {}))
         self.assertEqual(self.reports(), [])
 
+    def test_legacy_unanswered_report_with_marker_gets_a_warning(self):
+        self.send.return_value = UNANSWERED
+        self.attempt(reason="head_moved")
+        self.assertEqual(self.reports(), ["example"])
+        path = self.directory / "notify.json"
+        record = json.loads(path.read_text())
+        del record["unanswered"]
+        entry._write_json(path, record)
+        marker = self.directory / "sweep-notified"
+        marker.touch()
+        self.stamp(299)
+        self.assertEqual(self.command("go", "--sweep", "--check")[:2], (3, {}))
+        self.stamp(600)
+        self.assertEqual(self.command("go", "--sweep", "--check")[:2], (0, {"example": "head_moved"}))
+        self.assertTrue(marker.exists())
+        self.assert_left("head_moved")
+        self.assertEqual(self.reports(), ["example"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(path.read_text())["unanswered"], 1)
+
     def test_failed_report_of_a_resumed_run_is_followed_by_a_warning(self):
-        for reply, warnings in ((FAILED, ["example"]), (SENT, [])):
-            with self.subTest(warnings=warnings):
+        for reply, warnings in ((FAILED, ["example"]), (UNANSWERED, ["example"]), (SENT, [])):
+            with self.subTest(reply=reply):
                 self.fresh()
                 marker = self.directory / "sweep-notified"
                 self.send.return_value = reply
                 self.attempt(reason="head_moved")
+                self.assertEqual(self.send.call_args.kwargs["timeout"], 30)
                 self.assertEqual(self.reports(), ["example"])
                 self.assertEqual(marker.exists(), reply is SENT)
                 self.send.return_value = SENT

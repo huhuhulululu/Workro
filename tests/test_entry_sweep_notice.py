@@ -32,13 +32,16 @@ class SweepNoticeTests(unittest.TestCase):
         old = time.time() - 300
         os.utime(self.case.directory / "notify.json", (old, old))
 
+    def command(self, *options):
+        return self.case.command("go", "--sweep", *options)[:2]
+
     def test_failed_then_sent_one_message_and_marker(self):
         self.send.side_effect = [FAILED, SENT]
         self.assertEqual(self.sweep(), "head_moved")
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.send.call_count, 1)
         self.assertEqual(self.send.call_args.kwargs["env"], self.case.env)
-        self.assertEqual(self.send.call_args.kwargs["timeout"], 1)
+        self.assertEqual(self.send.call_args.kwargs["timeout"], 5)
         record = json.loads((self.case.directory / "notify.json").read_text())
         self.assertEqual(record["error"], "connection refused")
         self.assertEqual(self.sweep(), "head_moved")
@@ -77,14 +80,73 @@ class SweepNoticeTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertTrue(self.marker.exists())
 
-    def test_unknown_writes_marker_no_second_try(self):
+    def test_first_warning_times_out_and_is_sent_again_after_the_pause(self):
+        self.send.side_effect = [subprocess.TimeoutExpired("orca", 5), SENT]
+        for calls, told in ((1, False), (1, False), (2, True), (2, True)):
+            if calls == 2:
+                self.age_failure()
+            self.assertEqual(self.sweep(), "head_moved")
+            self.assertEqual((self.send.call_count, self.marker.exists()), (calls, told))
+
+    def test_unknown_three_times_writes_marker_no_fourth_try(self):
         self.send.return_value = subprocess.CompletedProcess([], 0, b"invalid")
-        self.assertEqual(self.sweep(), "head_moved")
-        self.assertTrue(self.marker.exists())
-        self.send.assert_called_once()
+        for count in (1, 2, 3):
+            self.assertEqual(self.command("--check"), (0, {"example": "head_moved"}))
+            self.assertEqual(self.sweep(), "head_moved")
+            self.assertEqual((self.send.call_count, self.marker.exists()), (count, count == 3))
+            self.age_failure()
+        self.assertEqual(self.command("--check"), (3, {}))
         (self.case.directory / "notify.json").unlink()
         self.send.reset_mock()
         self.assertEqual(self.sweep(), "head_moved")
+        self.send.assert_not_called()
+
+    def test_unrecorded_timeout_leaves_warning_due(self):
+        write = notify._atomic_write
+
+        def fail_record(path, text):
+            if path.name == "notify.json":
+                raise OSError
+            write(path, text)
+
+        self.send.side_effect = [subprocess.TimeoutExpired("orca", 5), SENT]
+        with mock.patch.object(notify, "_atomic_write", fail_record):
+            self.assertEqual(self.sweep(), "head_moved")
+        self.assertFalse((self.case.directory / "notify.json").exists())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.command("--check"), (0, {"example": "head_moved"}))
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(self.send.call_count, 2)
+        self.assertTrue(self.marker.exists())
+
+    def test_kill_after_third_unknown_leaves_only_the_marker_to_write(self):
+        self.send.return_value = subprocess.CompletedProcess([], 0, b"invalid")
+        for _ in range(2):
+            self.sweep()
+            self.age_failure()
+        with mock.patch.object(Path, "touch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.sweep()
+        self.assertEqual(self.command("--check"), (3, {}))
+        self.assertFalse(self.marker.exists())
+        self.case.save(reason="pr_not_open")
+        self.assertEqual(self.command("--check"), (0, {"example": "pr_not_open"}))
+        self.case.save()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(self.send.call_count, 3)
+        self.assertTrue(self.marker.exists())
+
+    def test_marker_after_recorded_unknown_stops_resend(self):
+        self.send.return_value = subprocess.CompletedProcess([], 0, b"invalid")
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertEqual(json.loads((self.case.directory / "notify.json").read_text())["unanswered"], 1)
+        self.assertFalse(self.marker.exists())
+        # A split order marks a stopped part told without rewriting its notify record.
+        self.marker.touch(mode=0o600)
+        self.age_failure()
+        self.assertEqual(self.command("--check"), (3, {}))
+        self.send.reset_mock()
+        self.assertEqual(self.sweep(), "head_moved")
+        self.assertTrue(self.marker.exists())
         self.send.assert_not_called()
 
     def test_no_origin_gets_marker(self):

@@ -158,10 +158,19 @@ class NotifyTests(unittest.TestCase):
 
         run_unk = self.root / "run-unk"
         self.log_path.unlink(missing_ok=True)
-        self._set_mode("rubbish")
-        self.assertEqual(notify.notify(run_unk, fields_a, origin="origin-4", message_type="handoff", env=env), "unknown")
-        self.assertEqual(notify.notify(run_unk, fields_a, origin="origin-4", message_type="handoff", env=env), "unknown")
-        self.assertEqual(len(self._calls()), 1)
+        for fields, mode, expected, calls, unanswered in (
+            (fields_a, "rubbish", "unknown", 1, 1),
+            (fields_a, "error", "failed", 2, 1),
+            (fields_a, "rubbish", "unknown", 3, 2),
+            (fields_a, "rubbish", "unknown", 4, 3),
+            (fields_a, "ok", "unknown", 4, 3),
+            (fields_b, "rubbish", "unknown", 5, 1),
+            (fields_b, "rubbish", "unknown", 6, 2),
+        ):
+            self._set_mode(mode)
+            self.assertEqual(notify.notify(run_unk, fields, origin="origin-4", message_type="handoff", env=env), expected)
+            self.assertEqual(len(self._calls()), calls)
+            self.assertEqual(json.loads((run_unk / "notify.json").read_text())["unanswered"], unanswered)
 
         run_fail = self.root / "run-fail"
         self.log_path.unlink(missing_ok=True)
