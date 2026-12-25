@@ -511,6 +511,7 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
                 if not wait():
                     return finish("refused", wait_reason)
             if halted:
+                waited = False  # The queue lookup can outlast the signature wait; the pull request still needs a fresh read.
                 continue  # The next read tells whether the pull request is merged by now.
             if landing:
                 land(child, landing)

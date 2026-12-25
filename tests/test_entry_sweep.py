@@ -467,7 +467,7 @@ class SweepTests(unittest.TestCase):
                 deploy.assert_not_called()
             (self.directory / 'stop').unlink()
 
-    def by_hand(self, states, ships, pauses=(), commit='b' * 40):
+    def by_hand(self, states, ships, pauses=(), commit='b' * 40, batch=None, monotonic=None):
         """Resume by hand. Return the outcome and the numbers of signature requests, calls of ship and deployments."""
         spec, stop, clock = self.directory / 'task.spec.json', self.directory / 'stop', [0]
         entry._write_json(spec, dict(allowed_files=['src/example.py']))
@@ -490,11 +490,14 @@ class SweepTests(unittest.TestCase):
             print(line, file=sys.stderr)
             return int(bool(line))
 
-        with mock.patch.object(cli._GoDeps, 'pull', side_effect=lambda *_: dict(pull)), \
+        batch_patch = mock.patch.object(cli.entry_ship.ship_queue.Queue, 'batch', side_effect=batch) \
+            if batch is not None else contextlib.nullcontext()
+        with batch_patch, \
+                mock.patch.object(cli._GoDeps, 'pull', side_effect=lambda *_: dict(pull)), \
                 mock.patch.object(cli.signature_request, 'request_signature',
                                   side_effect=[dict(state=state) for state in states]) as ask, \
                 mock.patch.object(cli.entry_ship, '_verdicts', return_value=['verdict.json']), \
-                mock.patch.object(cli.entry_ship, '_monotonic', side_effect=lambda: clock[-1]), \
+                mock.patch.object(cli.entry_ship, '_monotonic', side_effect=monotonic or (lambda: clock[-1])), \
                 mock.patch.object(cli.entry_ship, '_sleep', side_effect=lambda _: play(next(pauses))), \
                 mock.patch.object(ship, 'main', side_effect=answer) as merge, \
                 mock.patch.object(cli._GoDeps, 'deploy', return_value='ok') as deploy:
@@ -518,6 +521,28 @@ class SweepTests(unittest.TestCase):
                                       ('c' * 40, [('', 'workro-ship: merge_unknown')], ['stop merge'])):
             with self.subTest(commit=commit):
                 self.assertEqual(self.by_hand(['signed'], ships, pauses, commit), ('done', 'ok', (1, 1, 1)))
+
+    def test_batch_stop_rechecks_pull_after_wait_deadline(self):
+        batches = iter([{7: self.root / 'batch.json'}, {}])
+        self.assertEqual(
+            self.by_hand(['awaiting_signature', 'signed'],
+                         [('late stop', 'workro-ship: member_stopped #7')], [''],
+                         batch=lambda child: next(batches)),
+            ('refused', 'stop_requested', (2, 1, 0)))
+
+        batch_calls = [0]
+
+        def batch_after_merge(child):
+            batch_calls[0] += 1
+            return {7: self.root / 'batch.json'} if batch_calls[0] == 1 else {}
+
+        def monotonic():
+            return cli.entry_ship.SIGNATURE_WAIT_SECONDS + 1 if batch_calls[0] > 1 else 0
+
+        self.assertEqual(
+            self.by_hand(['signed'], [('', 'workro-ship: merge_unknown')], ['stop merge'],
+                         commit='c' * 40, batch=batch_after_merge, monotonic=monotonic),
+            ('done', 'ok', (1, 1, 1)))
 
     def test_stop_before_deploy(self):
         head = 'a' * 40
