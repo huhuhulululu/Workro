@@ -1723,6 +1723,8 @@ class EarlierWriterFamilyTests(unittest.TestCase):
                 for answers in ({shared: refusal, earlier: dead}, {shared: dead, earlier: refusal}):
                     code, row, _ = self.route_security(answers, [])
                     self.assertEqual((code, row["reason"], row["excluded"]), (1, refusal["reason"], refusal["excluded"]))
+        code, row, _ = self.route_security({shared: full, earlier: {"reason": "backpressure", "excluded": []}}, [])
+        self.assertEqual((code, row["reason"], row["excluded"]), (1, "backpressure", []))
         code, row, asked = self.route_security({shared: {"reason": "seats_unreadable"}}, ["google"])
         self.assertEqual((code, row["reason"], asked[-1]), (1, "seats_unreadable", shared))
 
