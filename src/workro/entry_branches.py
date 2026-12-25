@@ -76,8 +76,9 @@ def _delete(directory, folder, journal):
     if refs:
         lines = git("push", "--porcelain", "--no-verify", *(f"--force-with-lease={ref}:{commit}" for ref, commit in refs.items()),
                     "--", url, *(f":{ref}" for ref in refs)).stdout.splitlines()
-        # Git exits with 1 also when only a lease refused, for a branch that moved or is gone.
-        if "Done" not in lines or any(line.startswith("!") and not line.endswith("[rejected] (stale info)") for line in lines):
+        # Git exits with 1 also when only a lease refused, for a branch that moved or is gone. A push that was cut
+        # over HTTPS prints Done too, but no line for any branch.
+        if sum(line.startswith("-\t") or line.endswith("[rejected] (stale info)") for line in lines) != len(refs):
             raise OSError(errno.EIO, "git push failed")
     return used.intersection(ready)
 
