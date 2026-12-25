@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: f0f9a05e2ff9f8aa04d3dad4
+SHA: 8a3c2e27551d219d52a3663661e2ec964256653b
+No blocking findings. The task text and the original goal agree; no departure found.
+Checked:
+- The Verify command passes: 59 tests OK. scripts/leak_scan.py exits 0.
+- 56021 generated commands, each given to the new check as a Verify line and to ledger.validate_event in a handover graph: no difference in accept or refuse.
+- Three mutations (no call in split_goal, no call in publish_order, raw line instead of json.dumps) each make at least one new test fail.
+- The byte read plus newline replacement in split_goal gives the same text as the earlier read_text on 20000 generated inputs, so the brief is unchanged.
+- cli.py needs no change: the plan_check: prefix leads to the new-run command, and the recorded refusal is repeated on a second call.
+NOTE: the diff is about 170 added lines against the estimate of about 75; most of it is tests. Only the two allowed files change.
