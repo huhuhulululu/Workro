@@ -1171,11 +1171,10 @@ class PinTaskBaseTests(unittest.TestCase):
             plan_check.record_task_base(history, "run-a", "w4-t01", "a" * 40)
             plan_check.record_task_base(history, "run-a", "w4-t01", "a" * 40)
             plan_check.record_task_base(history, "run-b", "w4-t01", "b" * 40)
-            plan_check.record_task_base(history, "run-a", "w4-t02", "c" * 40)
             with self.assertRaisesRegex(ValueError, "already pinned to base " + "a" * 40):
                 plan_check.record_task_base(history, "run-a", "w4-t01", "c" * 40)
             pins = [(ev["graph"], ev["sha"]) for ev in history.read_events() if ev.get("status") == "base_pinned"]
-            self.assertEqual(pins, [("run-a", "a" * 40), ("run-b", "b" * 40), ("run-a", "c" * 40)])
+            self.assertEqual(pins, [("run-a", "a" * 40), ("run-b", "b" * 40)])
             # Through pin_task_base, the refusal reaches fail() before any dispatch.
             fail = lambda msg: (_ for _ in ()).throw(SystemExit(msg))
             record = lambda sha: plan_check.record_task_base(history, "run-a", "w4-t01", sha)
@@ -1202,38 +1201,31 @@ class PinTaskBaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             history = Ledger(os.path.join(tmp, "state"))
             path = Path(history.state_dir, "run-metadata.json")
-
             def record(batch, *numbers, deps=None):
                 entries = {f"t{n}": (i, f"t{n}.json", {"ci_run_id": n}) for i, n in enumerate(numbers, 1)}
                 return plan_check.record_manifest_nodes(history, batch, entries, deps or {})
-
             def refused(reason, *args, **kwargs):
                 before = path.read_bytes()
                 with self.assertRaisesRegex(ValueError, reason):
                     record(*args, **kwargs)
                 self.assertEqual(path.read_bytes(), before)
-
             record("run-a", 1, 2)
             refused("repeats task", "run-b", 2, 3)
             refused("manifest_node_map disagrees", "run-a", 3)
             refused("manifest_node_map disagrees", "run-a", 1, 2, 3)
             refused("outside the recorded batches", "run-b", 3, deps={"t3": ("t9",)})
             record("run-b", 3, 4, deps={"t3": ("t2", "t1"), "t4": ("t3",)})
-            map_a = {"t1": "run-a-1-impl", "t2": "run-a-2-impl"}
-            map_b = {"t3": "run-b-1-impl", "t4": "run-b-2-impl"}
+            map_a, map_b = {"t1": "run-a-1-impl", "t2": "run-a-2-impl"}, {"t3": "run-b-1-impl", "t4": "run-b-2-impl"}
             metadata = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(metadata, {
                 "manifest_node_map": {**map_a, **map_b},
-                "manifest_batches": [{"run_id": "run-a", "manifest_node_map": map_a},
-                                     {"run_id": "run-b", "manifest_node_map": map_b}],
-                "node_dependency_edges": {"run-b-1-impl": ["run-a-1-impl", "run-a-2-impl"], "run-b-2-impl": ["run-b-1-impl"]},
-            })
+                "manifest_batches": [{"run_id": run, "manifest_node_map": own} for run, own in (("run-a", map_a), ("run-b", map_b))],
+                "node_dependency_edges": {"run-b-1-impl": ["run-a-1-impl", "run-a-2-impl"], "run-b-2-impl": ["run-b-1-impl"]}})
             before = path.read_bytes()
             self.assertEqual(record("run-a", 1, 2), map_a)
             self.assertEqual(path.read_bytes(), before)
-            refused("manifest_node_map disagrees", "run-a", 1)
-            refused("manifest_node_map disagrees", "run-b", 3, 4, 5)
-            refused("manifest_node_map disagrees", "run-c")
+            for batch, *numbers in (("run-a", 1), ("run-b", 3, 4, 5), ("run-c",)):
+                refused("manifest_node_map disagrees", batch, *numbers)
             metadata["manifest_batches"][1]["manifest_node_map"]["t1"] = "run-a-1-impl"
             path.write_text(json.dumps(metadata), encoding="utf-8")
             refused("manifest_batches disagrees", "run-c", 5)

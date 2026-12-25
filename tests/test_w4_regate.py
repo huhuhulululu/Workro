@@ -1,6 +1,7 @@
 """Replay bin/workro-run with auto-merge on: ten tasks, real merges and a VM acceptance."""
 from __future__ import annotations
 
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -43,6 +44,7 @@ PARENT_FILE = "docs/t01.md"
 ROOT_SLEEP = 12
 SLOW_SLEEP = 30
 WAVE_SLEEP = 90
+_ROW_STATUS = dict(handover=None, submit="submitted", receipt="completed", accept="accepted", pr_opened="opened", merge="merged")
 
 # id, title, owned doc, expected plane, pin, sleep seconds for the writer collect.
 _TASKS = (
@@ -635,41 +637,49 @@ class W4RealEntrypointTests(unittest.TestCase):
         _git(repo, "merge", "--ff-only", "FETCH_HEAD", env=env)
         cls.base, cls.t01_tip = base, shas["t01"]
         cls.main_commits = set(_run(["git", "-C", str(repo), "rev-list", "HEAD"], env=env).stdout.split())
-        cls.rows = _events(ledger_path)
+        cls.rows, cls.done = _events(ledger_path), time.time()
         cls.metadata = json.loads((state_dir / "run-metadata.json").read_text(encoding="utf-8"))
 
+    def _worker_rows(self, node: str, count: int, after: float = 0) -> dict:
+        rows = [row for row in self.rows if row.get("node") == node and row["type"] in _ROW_STATUS]
+        self.assertEqual([(row["type"], row.get("status")) for row in rows], list(_ROW_STATUS.items())[:count])
+        for row, keys in zip(rows[2:4], ("attempt fence repo placement node_type sample_ref", "attempt fence repo")):
+            self.assertEqual([row[key] for key in keys.split()], [rows[1][key] for key in keys.split()])
+        handed = datetime.fromisoformat(rows[0]["timestamp"].replace("Z", "+00:00")).timestamp()
+        times = [max(handed, after), *(row["timestamp"] for row in rows[1:]), self.done]
+        self.assertEqual(times, sorted(times))
+        return {row["type"]: row for row in rows}
+
     def test_every_writer_is_reviewed_tested_and_merged_in_order(self) -> None:
-        node_map = {task["id"]: f"{RUN_ID}-{index}-{'vm-accept' if task.get('vm') else 'impl'}"
-                    for index, task in enumerate(_TASKS, 1)}
+        node_map = {task["id"]: f"{RUN_ID}-{i}-{'vm-accept' if 'vm' in task else 'impl'}" for i, task in enumerate(_TASKS, 1)}
         self.assertEqual(self.metadata["manifest_node_map"], node_map)
         runs = {run["task_id"]: run for run in self.metadata["runs"]}
-        planes = {task["id"]: task["plane"] for task in _TASKS if not task.get("vm")}
-        self.assertEqual(set(runs), set(planes))
         self.assertEqual(self.metadata["ci_run_map"], {tid: run["run_id"] for tid, run in runs.items()})
-        self.assertEqual(len({run["run_id"] for run in runs.values()}), len(runs))
-        for tid in sorted(planes):
-            with self.subTest(task=tid):
-                rows = {row["type"]: row for row in self.rows if row.get("node") == node_map[tid]}
-                opened, merged, run = rows["pr_opened"], rows["merge"], runs[tid]
-                self.assertEqual((opened["status"], merged["status"], run["status"]), ("opened", "merged", "passed"))
-                self.assertIn(merged["commit"], self.main_commits)
+        self.assertEqual(len({run["run_id"] for run in self.metadata["runs"]}), len(_TASKS) - 1)
+        parent_merged = self._worker_rows(node_map["t01"], 6)["merge"]["timestamp"]
+        self.assertEqual(self._worker_rows(node_map["t10"], 3, after=parent_merged)["receipt"]["exit_code"], 0)
+        for task in _TASKS[:-1]:
+            with self.subTest(task=task["id"]):
+                node, run = node_map[task["id"]], runs[task["id"]]
+                rows = self._worker_rows(node, 6, after=parent_merged if "edge" in task else 0)
+                review = self._worker_rows(node.replace("-impl", "-rev"), 4, after=rows["receipt"]["timestamp"])
+                opened, merged = rows["pr_opened"], rows["merge"]
+                self.assertLessEqual(review["receipt"]["timestamp"], rows["accept"]["timestamp"])
+                self.assertTrue(opened["timestamp"] <= run["started_at"] <= run["completed_at"] <= merged["timestamp"], run)
+                self.assertEqual((run["status"], run.get("conclusion", "success"), merged["commit"] in self.main_commits), ("passed", "success", True))
                 for row in (merged, {**run, "sha": run["head_sha"]}):
                     self.assertEqual([key for key in ("sha", "pr_number", "repo") if row[key] != opened[key]], [])
-                self.assertEqual(rows["submit"]["placement"].replace("local_orca_worker", "local"), planes[tid])
-                times = [*(rows[kind]["timestamp"] for kind in ("submit", "receipt", "accept", "pr_opened")),
-                         run["started_at"], run["completed_at"], merged["timestamp"]]
-                self.assertEqual(times, sorted(times))
+                bound = [opened["repo"], rows["submit"]["sha"], rows["receipt"]["commit"], opened["diff_sha256"]]
+                self.assertEqual([review["submit"][key] for key in ("repo", "sha", "commit")], bound[:3])
+                self.assertEqual([[row[key] for key in ("repo", "commit", "sha", "diff_sha256")]
+                                  for row in (rows["accept"], review["accept"])], [bound, bound])
+                self.assertEqual(rows["submit"]["placement"].replace("local_orca_worker", "local"), task["plane"])
 
     def test_batch_fills_its_slots_and_starts_each_task_on_its_recorded_base(self) -> None:
-        inflight = peak = 0
-        for row in self.rows:
-            if row.get("node_type") == "implement" and row["type"] in ("submit", "receipt"):
-                inflight += 1 if row["type"] == "submit" else -1
-                peak = max(peak, inflight)
-        self.assertIn(peak, (4, 5, 6))
+        steps = [{"submit": 1, "receipt": -1}.get(row["type"], 0) for row in self.rows if row.get("node_type") == "implement"]
+        self.assertIn(max(sum(steps[:end]) for end in range(len(steps))), (4, 5, 6))
         pins = {row["feature"]: row["sha"] for row in self.rows if row.get("status") == "base_pinned"}
-        on_parent = {task["id"] for task in _TASKS if not task.get("vm") and task.get("edge", ("", "resource"))[1] != "resource"}
-        self.assertEqual(pins, {task["id"]: self.t01_tip if task["id"] in on_parent else self.base
+        self.assertEqual(pins, {task["id"]: self.base if task.get("edge", ("", "resource"))[1] == "resource" else self.t01_tip
                                 for task in _TASKS if not task.get("vm")})
         route = next(row for row in self.rows if row["type"] == "route" and row.get("node") == f"{RUN_ID}-1-impl")
         self.assertIn("capacity_exhausted", {item["reason"] for item in route["excluded"]})
