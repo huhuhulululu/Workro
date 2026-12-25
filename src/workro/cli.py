@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 
 from . import delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_parts, entry_ship, entry_wait, host_busy, host_reservations, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
-from . import entry_sweep
+from . import entry_branches, entry_sweep
 from . import doctor as workro_doctor
 from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
@@ -2213,6 +2213,7 @@ def _run_sweep(args, deps):
         if sys.stdout is not None:
             sys.stdout.flush()
         entry_sweep.delete_scratch(deps)
+        entry_branches.delete_branches(deps)
     return 0
 
 

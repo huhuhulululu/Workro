@@ -1,0 +1,123 @@
+"""The detached scan deletes the remote branches of a landed run, and only those that are kept elsewhere."""
+import fcntl
+import os
+import subprocess
+import sys
+from unittest import mock
+
+from tests import test_go_scan
+from workro import cli, entry, ship
+from workro.ledger import Ledger
+
+REPO = test_go_scan.REPO
+
+
+class BranchTests(test_go_scan.ScanFixture):
+    def git(self, *args):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for role in ("AUTHOR", "COMMITTER"):
+            env.update({f"GIT_{role}_NAME": "Example", f"GIT_{role}_EMAIL": "example"})
+        return subprocess.run(["git", "-C", str(self.remote), *args], env=env, check=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    def commit(self, name, *parents):
+        tree = self.git("hash-object", "-w", "-t", "tree", os.devnull)
+        return self.git("commit-tree", tree, "-m", name, *(arg for parent in parents for arg in ("-p", parent)))
+
+    def branches(self):
+        return set(self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split())
+
+    def read_pulls(self, hosted, endpoint, reason):
+        with cli._scan_lock() as scan_lock_free, open(self.case.journal) as journal:
+            try:
+                fcntl.flock(journal, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                run_free = True
+            except BlockingIOError:
+                run_free = False
+        self.reads.append((hosted.repo, endpoint, sys.stdout.getvalue(), scan_lock_free, run_free))
+        return self.pulls
+
+    def check(self, *, reads, lines, deleted=(), **changes):
+        self.case.save(**changes)
+        self.command("go", "--sweep")  # The first scan of all makes its lock file.
+        before, present, self.reads = self.files(), self.branches(), []
+        self.assertEqual(self.command("go", "--sweep"), (0, {}, ""))
+        self.assertEqual(self.files(), before)
+        rc, results, err = self.command("go", "--sweep", "--detached")
+        self.assertEqual((rc, results, len(err.splitlines())), (0, {}, lines), err)
+        self.assertEqual(self.reads, [(REPO, "pulls?state=open", "{}\n", True, False)] * reads)
+        self.assertEqual(present - self.branches(), set(deleted))
+        if reads:
+            self.assertFalse(self.folder.exists())
+        self.assertEqual((self.directory / "branches-deleted").exists(), bool(reads and not lines))
+
+    def test_landed_run_loses_only_branches_that_are_kept_elsewhere(self):
+        self.launch.side_effect = self.case.popen  # Every run here is finished, so only git is started.
+        self.remote, self.folder, self.pulls = self.case.root / "remote.git", self.directory / "branches-git", []
+        self.remote.mkdir()
+        self.git("init", "-q", "--bare")
+        self.git("symbolic-ref", "HEAD", "refs/heads/main")
+        self.git("config", "uploadpack.allowFilter", "true")
+        base = self.commit("base")
+        early = self.commit("early", base)
+        first, second = self.commit("first", early), self.commit("second", base)
+        stray, *verdicts = (self.commit(name, early) for name in ("stray", "rev", "revu", "rv"))
+        for number, head in ((7, first), (8, second)):
+            self.git("update-ref", f"refs/pull/{number}/head", head)
+        self.folder.mkdir()
+        (self.folder / "HEAD").write_text("ref: refs/heads/main\n")
+        entry._write_json(self.cfg / "local-exec.json",
+                          dict(repos={REPO: str(self.case.root)}, repo_push_urls={REPO: self.remote.as_uri()}))
+
+        engines = [Ledger(str(self.case.engine)), Ledger(str(self.directory / "engine-w2"))]
+        for engine, branch, commit, status in (
+                (0, "workro/one", early, "completed"), (0, "claude/one-again", first, "completed"),
+                (1, "workro/two", second, "completed"), (0, "workro/rev-one", verdicts[0], "completed"),
+                (1, "workro/revu-two", verdicts[1], "completed"), (0, "workro/rv-one", verdicts[2], "completed"),
+                (0, "workro/stray", stray, "completed"), (1, "main", base, "completed"),
+                (0, "workro/moved", early, "completed"), (0, "workro/gone", early, "completed"),
+                (1, "workro/failed", early, "failed")):
+            engines[engine].append(dict(type="receipt", node="task", attempt=1, fence=1, status=status, state=status,
+                                        branch=branch, commit=commit))
+            if branch != "workro/gone":
+                self.git("update-ref", f"refs/heads/{branch}", first if branch == "workro/moved" else commit)
+        engines[1].append(dict(type="pr_opened", node="two", status="opened", sha=second, pr_number=8))
+        self.git("update-ref", "refs/heads/workro/two-pr", second)
+        self.git("update-ref", "refs/heads/workro/person", early)
+        kept = {"main", "workro/rv-one", "workro/stray", "workro/moved", "workro/failed", "workro/person"}
+
+        merges = {"7": "a" * 40, "8": "b" * 40}
+        self.case.doc.update(status="done", reason="ok", auto_resume=False, merges=merges, children=[dict(pr=7), dict(pr=8)])
+        for name, changes in (("refused", dict(status="refused")), ("one is not merged", dict(merges={"7": "a" * 40})),
+                              ("no pull request", dict(children=[])), ("product", dict(repo=test_go_scan.OTHER))):
+            with self.subTest(name), mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls):
+                self.check(reads=0, lines=0, **changes)
+                self.assertTrue(self.folder.exists())
+
+        with mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls):
+            with self.subTest("no such pull request head"):
+                self.check(reads=1, lines=1, children=[dict(pr=7), dict(pr=9)], merges=dict(merges, **{"9": "c" * 40}))
+            for value in ("broken", "true"):
+                with self.subTest(denyDeletes=value):
+                    self.git("config", "receive.denyDeletes", value)
+                    self.check(reads=1, lines=1)
+            self.git("config", "--unset", "receive.denyDeletes")
+            with self.subTest("open pull requests"):
+                self.pulls = [dict(head=dict(ref="workro/one"), base=dict(ref="claude/one-again")),
+                              dict(head=dict(ref="workro/stray"), base=dict(ref="main"))]
+                self.check(reads=1, lines=1, deleted={"workro/two", "workro/two-pr", "workro/rev-one", "workro/revu-two"})
+            with self.subTest("success"):
+                # Neither main nor a branch that never landed would go, so their pull request holds nothing up.
+                del self.pulls[0]
+                self.check(reads=1, lines=0, deleted={"workro/one", "claude/one-again"})
+                self.assertEqual(self.branches(), kept)
+            with self.subTest("nothing left to do"):
+                self.reads = []
+                self.assertEqual(self.command("go", "--sweep", "--detached"), (0, {}, ""))
+                self.assertEqual(self.reads, [])
+            with self.subTest("one run for each scan"):
+                for name in ("third", "fourth"):
+                    self.add(name)
+                for count in (2, 3, 3):
+                    self.assertEqual(self.command("go", "--sweep", "--detached"), (0, {}, ""))
+                    self.assertEqual(len(list(self.case.state.glob("entry/*/branches-deleted"))), count)
