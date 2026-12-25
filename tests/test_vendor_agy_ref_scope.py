@@ -123,11 +123,12 @@ exec git "$@"
         wrapper.chmod(0o755)
         return str(wrapper)
 
-    def _check(self, git_cmd="git"):
+    def _check(self, git_cmd="git", remote_prefix=None):
         """返回（退出码，标记文件中的 (仓库, 动作, 引用) 集合；没有标记文件则为 None）。"""
+        prefix = str(self.root) + "/" if remote_prefix is None else remote_prefix
         done = subprocess.run(
             [sys.executable, "-I", "-B", "-", git_cmd, str(self.root / "refs-before.json"), str(self.root), "t1",
-             "term-1", BRANCH, TASK_REPO, OTHER_REPO, str(self.root) + "/", ""],
+             "term-1", BRANCH, TASK_REPO, OTHER_REPO, prefix, ""],
             input=self.program, env=dict(self.env, TMPDIR=str(self.scratch)),
             capture_output=True, text=True, timeout=60,
         )
@@ -148,6 +149,13 @@ exec git "$@"
             self._set(repo, ALLOWED + "-pr", self.work)
             self._server_merge_main(repo)
         self.assertEqual(self._check(), (0, None))
+        # 不支持未通告 OID 请求的 protocol v0/v1 远端上，服务器合并同样放行。
+        for version in ("0", "1"):
+            with self.subTest(protocol_version=version):
+                wrapper = self.root / ("git-proto-v" + version)
+                wrapper.write_text(f'#!/bin/sh\nset -e\nexec git -c protocol.version={version} "$@"\n', encoding="utf-8")
+                wrapper.chmod(0o755)
+                self.assertEqual(self._check(str(wrapper)), (0, None))
 
     def test_default_branch_changed_by_others_is_violation(self):
         def agent_push(repo):
@@ -255,10 +263,38 @@ exec git "$@"
                 (self.root / "ref-scope-violation.json").unlink(missing_ok=True)
                 self.assertEqual(self._check(self._intercept_git("fetch", update)), expected)
 
-    def test_merge_base_errors_during_rollback_are_query_failures(self):
+    def test_reset_pruned_default_branch_is_moved_violation(self):
+        for repo in REPOS:
+            for use_file_url in (False, True):
+                with self.subTest(repo=repo, use_file_url=use_file_url):
+                    self._new_case()
+                    # 让旧默认尖在远端裸仓里彻底不可达并被 gc 清理，模拟强推后已回收的旧提交。
+                    if repo == TASK_REPO:
+                        self._set(TASK_REPO, ALLOWED, self._commit(TASK_REPO, self.old[TASK_REPO], AGENT))
+                    self._set(repo, MAIN, self.old[repo])
+                    self._git(repo, "gc", "--prune=now")
+                    pruned = subprocess.run(
+                        ["git", "--git-dir", str(self._path(repo)), "cat-file", "-e", self.base[repo]],
+                        env=self.env, capture_output=True, timeout=60,
+                    )
+                    self.assertNotEqual(pruned.returncode, 0, "old default tip was not pruned")
+                    prefix = ("file://" + str(self.root) + "/") if use_file_url else None
+                    self.assertEqual(
+                        self._check(remote_prefix=prefix),
+                        (1, {(repo, "moved", MAIN), (repo, "moved", "HEAD")}),
+                    )
+
+    def test_cat_file_and_merge_base_errors_are_query_failures(self):
         self._set(OTHER_REPO, MAIN, self.old[OTHER_REPO])
+        for failure in ("exit 2", "exit 128", "kill -TERM $$", "exit 0"):
+            with self.subTest(cmd="cat-file", failure=failure):
+                code, found = self._check(self._intercept_git("cat-file", failure))
+                self.assertEqual(code, 1)
+                self.assertIn((OTHER_REPO, "query_failed", ""), found)
+                (self.root / "ref-scope-violation.json").unlink()
+        self._server_merge_main(OTHER_REPO)
         for failure in ("exit 2", "exit 128", "kill -TERM $$"):
-            with self.subTest(failure=failure):
+            with self.subTest(cmd="merge-base", failure=failure):
                 code, found = self._check(self._intercept_git("merge-base", failure))
                 self.assertEqual(code, 1)
                 self.assertIn((OTHER_REPO, "query_failed", ""), found)

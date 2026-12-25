@@ -2539,22 +2539,41 @@ def server_merge_tip(remote, ref, old, listed):
     server = b"<" + b"@".join((b"noreply", b"github.com")) + b">"
     try:
         with tempfile.TemporaryDirectory(prefix="agy-refs.") as tmp_git:
-            def git(*args):
-                return subprocess.run([git_cmd, "--git-dir=" + tmp_git] + list(args), capture_output=True)
+            local_env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+
+            def git(*args, **kwargs):
+                return subprocess.run([git_cmd, "--git-dir=" + tmp_git] + list(args), capture_output=True, **kwargs)
 
             object_format = "sha256" if len(old) == 64 else "sha1"
             if git("init", "-q", "--bare", "--object-format=" + object_format).returncode != 0:
                 return None
-            # 同次取回旧提交，让 merge-base 在回退后仍能区分非祖先与查询失败。
-            # 用独立的本地引用指定新尖，避免多条 FETCH_HEAD 的顺序影响校验。
+            # 只拉取默认分支本身，避免向远端请求未通告或已回收的旧提交 OID 导致 fetch 失败。
+            # 用独立的本地引用指定新尖，避免 FETCH_HEAD 的顺序影响校验。
             tip = "refs/agy/tip"
             if git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags",
-                   "--filter=tree:0", "--", remote, ref + ":" + tip, old).returncode != 0:
+                   "--filter=tree:0", "--", remote, ref + ":" + tip).returncode != 0:
                 return None
-            ancestor = git("merge-base", "--is-ancestor", old, tip).returncode
+            # 完整提交历史已拉入临时裸仓；禁用惰性拉取后核查旧提交是否在库内，
+            # 缺失即说明已回退或改写，不与 merge-base 真实错误混淆。
+            exists = git(
+                "cat-file", "--batch-check=%(objecttype)",
+                input=(old + "\n").encode("ascii"), env=local_env,
+            )
+            if exists.returncode != 0:
+                return None
+            if exists.stdout == old.encode("ascii") + b" missing\n":
+                return ""
+            if exists.stdout in (b"blob\n", b"tree\n", b"tag\n"):
+                return ""
+            if exists.stdout != b"commit\n":
+                return None
+            ancestor = git("merge-base", "--is-ancestor", old, tip, env=local_env).returncode
             if ancestor != 0:
                 return "" if ancestor == 1 else None
-            log = git("log", "--first-parent", "--no-show-signature", "--format=%H <%ce>", old + ".." + tip)
+            log = git(
+                "log", "--first-parent", "--no-show-signature",
+                "--format=%H <%ce>", old + ".." + tip, env=local_env,
+            )
             if log.returncode != 0:
                 return None
             # 拉取时可以又有合并，但刚看到的提交必须仍在新增的首父链上，不能已回退或改写。
