@@ -122,6 +122,13 @@ class BenchConcurrencyTests(unittest.TestCase):
             _submit("r-b-impl", 12, "cursor_cloud"), _done("r-a-impl", 13), _done("r-b-impl", 14),
         ]), (2, 0, 2, 0))
 
+    def test_failed_and_needs_human_receipts_close_slots_of_other_clouds(self):
+        self.assertEqual(self._row([
+            _submit("r-a-rev", 2, "claude_cloud"), _done("r-a-rev", 4, status="failed", exit_code=1),
+            _submit("r-b-impl", 4, "agy_cloud"), _done("r-b-impl", 6, status="needs_human"),
+            _submit("r-c-impl", 6, "cursor_cloud"), _done("r-c-impl", 8),
+        ]), (2, 1, 1, 0))
+
     def test_text_render_lines_follow_local_reviewers_in_order(self):
         Ledger(self.state).append_many([
             _submit("r-a-impl", 10, "cursor_cloud"), _submit("r-b-impl", 11, "cursor_cloud"),
