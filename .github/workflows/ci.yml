@@ -92,6 +92,7 @@ jobs:
               bash scripts/ci/merge_gate.sh
           elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             selection="${RUNNER_TEMP:?missing RUNNER_TEMP}/pr-tests"
+            changes="$RUNNER_TEMP/pr-changes" changed_tests="$RUNNER_TEMP/pr-changed-tests"
             select_pr_linux() {
               python scripts/ci/select_pr_tests.py --runner-os Linux \
                 tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
@@ -104,23 +105,67 @@ jobs:
             git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
               select_pr_linux
             git diff --name-status -z -M "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
-              python scripts/ci/changed_paths.py --runner-os Linux >> "$selection"
-            part_count=1
-            has_s1b_go=0
-            while IFS= read -r -d '' item; do
-              case "$item" in
-                tests/test_s1b_go.py|tests/test_s1b_go.py::*) has_s1b_go=1 ;;
-              esac
-            done < "$selection"
-            if [[ "$has_s1b_go" == 1 ]]; then
-              if [[ "$CI_PYTHON_VERSION" == "3.12" ]]; then
-                # The merge gate runs the near-full suite on the tree that lands.
-                printf '' | select_pr_linux
+              tee "$changes" | python scripts/ci/changed_paths.py --runner-os Linux >> "$selection"
+            scope=$(python - "$selection" "$changes" "$changed_tests" <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import sys
+
+          def records(path):
+              data = path.read_bytes()
+              if data and not data.endswith(b"\0"):
+                  sys.exit(f"CI FAIL: unterminated record in {path}")
+              return data.split(b"\0")[:-1]
+
+          def changed_destinations(path):
+              tokens = records(path)
+              paths = set()
+              i = 0
+              while i < len(tokens):
+                  status = tokens[i]
+                  two = re.fullmatch(rb"[RC]([0-9]{1,3})", status)
+                  if two:
+                      if int(two.group(1)) > 100 or i + 2 >= len(tokens) or not tokens[i + 1] or not tokens[i + 2]:
+                          sys.exit(f"CI FAIL: invalid diff record in {path}")
+                      paths.add(tokens[i + 2])
+                      i += 3
+                      continue
+                  one = re.fullmatch(rb"(?:[ADT]|M([0-9]{1,3})?)", status)
+                  if not one or (one.group(1) and int(one.group(1)) > 100) or i + 1 >= len(tokens) or not tokens[i + 1]:
+                      sys.exit(f"CI FAIL: invalid diff record in {path}")
+                  if status != b"D":
+                      paths.add(tokens[i + 1])
+                  i += 2
+              return paths
+
+          selection, changes, changed_tests = map(Path, sys.argv[1:])
+          selected = set(records(selection))
+          s1b_go = b"tests/test_s1b_go.py"
+          if not any(target.partition(b"::")[0] == s1b_go for target in selected):
+              print("single")
+          elif os.environ["CI_PYTHON_VERSION"] != "3.12":
+              print("split")
+          else:
+              touched = selected & changed_destinations(changes)
+              if s1b_go in touched:
+                  print("split")
+              else:
+                  changed_tests.write_bytes(b"".join(path + b"\0" for path in sorted(touched)))
+                  print("changed")
+          PY
+            )
+            case "$scope" in
+              single) part_count=1 ;;
+              split) part_count=8 ;;
+              changed)
+                # Both versions run the tests this pull request changes, so that red_ci.py can
+                # return their first red. The merge gate runs the rest on the tree that lands.
+                select_pr_linux < "$changed_tests"
                 part_count=1
-              else
-                part_count=8
-              fi
-            fi
+                ;;
+              *) echo "CI FAIL: invalid PR test scope" >&2; exit 1 ;;
+            esac
             WORKRO_GATE_SELECTION="$selection" WORKRO_GATE_PART_COUNT="$part_count" \
               bash scripts/ci/merge_gate.sh
           else
