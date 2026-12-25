@@ -1,10 +1,8 @@
 # grok-cli sandbox profiles —— 模板（唯一来源；不要手写展开，ADR-051）
 #
-# 两种用法，都由 grok-home.sh 的 gh_render_profiles 渲染，占位符必须全部展开：
-#   - 审计门 audit.sh / runner.sh / certify.sh：每次运行渲染进私有 GROK_HOME 的 sandbox.toml，
+# 由 grok-home.sh 的 gh_render_profiles 渲染，占位符必须全部展开：
+#   - 审计门 audit.sh / certify.sh：每次运行渲染进私有 GROK_HOME 的 sandbox.toml，
 #     __RUN_TMP__ = 本次运行专属临时目录，__EXTRA_RO__ = 额外只读目录（如 worktree 的 git 公共目录）
-#   - 用户级 ~/.grok/sandbox.toml：bash scripts/grok-cli/install-sandbox.sh（先备份再写，--check 查漂移），
-#     __RUN_TMP__ = ~/.cache/grok-sandbox/tmp，__EXTRA_RO__ 为空
 #
 # 为什么基底是 minimal（1.0.92 实测，假模型探针，见 ADR-051）：
 #   read-only / workspace 基底的读权限是整机，deny 只能逐项补洞（~/.claude/state、

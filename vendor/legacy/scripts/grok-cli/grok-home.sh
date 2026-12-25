@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# grok-home.sh — 审计门（audit.sh）、runner.sh、certify.sh 共用：每次运行一个私有 grok 家目录（ADR-051）
+# grok-home.sh — 审计门（audit.sh）、certify.sh 共用：每次运行一个私有 grok 家目录（ADR-051）
 #
 # 为什么：grok 读 $GROK_HOME 下的 config / sandbox / hooks / skills / 记忆 / 会话，沙箱 minimal 基底也放行整个
 # $GROK_HOME。用真实 ~/.grok 时，被审内容诱导模型读到的是带刷新令牌的凭据、其他项目的会话记录与记忆。
