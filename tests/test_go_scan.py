@@ -516,11 +516,11 @@ class StoppedReviewTests(ScanFixture):
         (self.directory / "stop").unlink(missing_ok=True)
         self.case.save(status="refused", reason=f"{self.NODE} did not complete cleanly in ledger")
         os.utime(self.case.journal, (time.time() - age,) * 2)
+        os.utime(self.case.ledger, (1, 1))
 
     def starts(self, results=None):
         """Scan once. Return the started commands without the executable, and the last environment."""
         self.launch.reset_mock()
-        os.utime(self.case.ledger, (1, 1))
         self.assertEqual(self.scan(), results or {})
         self.send.assert_not_called()
         calls = self.launch.call_args_list
@@ -532,7 +532,9 @@ class StoppedReviewTests(ScanFixture):
 
     def release(self, *replies, reason="the run was stopped", results=None):
         """Run the command of the next scan against the replies of Orca. Return its exit code and the calls."""
-        (cmd,), env = self.starts(results)
+        (child,), env = self.starts(results)
+        self.assertEqual(child[:5], ["-I", "-B", "-c", entry_sweep._RELEASE, str(SRC)])
+        version, cmd = child[5], child[6:]
         self.assertEqual(cmd, ["--state-dir", str(self.engine), "release", self.NODE, "--verify-stopped",
                                "--reason", reason])
         replies, calls = list(replies), []
@@ -544,7 +546,7 @@ class StoppedReviewTests(ScanFixture):
 
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
-            code = cli.main(cmd, runner=orca)
+            code = entry_sweep._release_if_current(version, cmd, runner=orca)
         self.assertEqual(replies, [])
         return code, calls
 
@@ -632,12 +634,52 @@ class StoppedReviewTests(ScanFixture):
                          (0, [self.OWN_SHOW, *clean_stop_calls("orca", self.WORKER, "local", end_task=False)]))
         self.assertEqual((self.seats(), *dispatch.latest_node(self.ledger.read_events(), self.NODE)[1:]), (0, before[-3], False))
         # Another release freed the seat after the first look of this scan.
+        os.utime(self.case.ledger, (1, 1))
         old = json.loads(self.case.journal.read_text()), "unknown_submitted"
         with mock.patch.object(entry_sweep, "_look", wraps=entry_sweep._look, side_effect=[old, mock.DEFAULT]):
             self.assertEqual(self.starts(self.TAKEN)[0], [])
         self.assertEqual(self.scan(), {"example": "resume"})
         self.assertEqual(self.launched(), {"example": (str(self.case.state), REPO)})
         self.send.assert_not_called()
+
+    def test_release_start_failure_rechecks_and_reports_the_still_taken_seat(self):
+        self.finish(fence=self.claim())
+        self.refuse()
+        self.launch.side_effect = FileNotFoundError
+        with mock.patch.object(entry_sweep, "_look", wraps=entry_sweep._look) as look:
+            self.assertEqual(self.scan(), self.TAKEN)
+        self.launch.assert_called_once()
+        self.assertEqual(look.call_count, 2)
+        self.send.assert_called_once()
+        self.assertEqual(self.seats(), 1)
+
+    def test_delayed_release_cannot_override_the_next_writer_start_timeout(self):
+        from tests.test_s9_unknown_seat import UnknownSeatTests
+
+        with mock.patch.object(subprocess, "Popen", self.case.popen):
+            writer = UnknownSeatTests()
+            writer.setUp()
+            self.addCleanup(writer.tearDown)
+            receipt, _, _ = writer._report_with_failed_cleanup()
+            first = writer.history.read_events()
+            self.assertEqual(writer._verify_reported_worker()[0], 0)
+            dispatch.reject_for_rework(writer.history, writer.node, writer.submit, receipt["commit"],
+                                       Path(writer.state) / "review.json", self.NODE)
+            self.assertEqual(writer.invoke("next")[1][0]["attempt"], 2)
+            self.assertEqual(writer.route_node(writer.node)[0], 0)
+            runner, _ = writer.make_runner(worker_start_exc=subprocess.TimeoutExpired(["worker-start"], 5))
+            _, rows, _ = writer.invoke("dispatch", writer.node, "--spec-file", str(writer.spec_file), runner=runner)
+            self.assertEqual(rows[0]["reason"], "worker_start_timeout")
+        self.ledger.append_many(first)
+        self.refuse()
+        with mock.patch.dict(os.environ, WORKRO_CONFIG_DIR=str(self.cfg)):
+            (_,), env = self.starts(self.TAKEN)
+        self.ledger.append_many(writer.history.read_events()[len(first):])
+        before = self.ledger.read_events()
+        self.assertIsNotNone(cli._timed_out_local_worker(before, self.ledger, writer.node, cli._find_release_node_context))
+        with self.case.popen(self.launch.call_args.args[0], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            self.assertEqual(child.communicate(timeout=10), (b"", b""))
+        self.assertEqual((child.returncode, self.ledger.read_events(), self.seats()), (1, before, 1))
 
     def test_only_a_finished_worker_is_released_in_a_run_without_a_stop(self):
         writer, remote = dict(node_type="implement"), dict(placement="remote-a", lane="remote-a")
@@ -662,7 +704,6 @@ class StoppedReviewTests(ScanFixture):
                     self.refuse(age)
                     if stopped:
                         (self.directory / "stop").touch()
-                    os.utime(self.case.ledger, (1, 1))
                     self.launch.reset_mock()
                     self.send.reset_mock()
                     self.assertEqual(self.scan(), {} if stopped else self.TAKEN)

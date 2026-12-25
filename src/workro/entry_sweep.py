@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -686,11 +687,43 @@ def child_env(env):
                                        "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())})
 
 
+_RELEASE = """
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from workro import entry_sweep
+sys.exit(entry_sweep._release_if_current(sys.argv[1], sys.argv[2:]))
+"""
+
+
+def _node_version(rows, node):
+    return _canonical_sha256([row for row in rows if row.get("node") == node])
+
+
+def _release_if_current(version, argv, *, runner=None):
+    """A delayed release by node name must never override a later worker-start timeout."""
+    from . import cli
+
+    engine, node = argv[1], argv[3]
+    ledger = Ledger(engine)
+    with ledger.exclusive_lock():
+        if _node_version(ledger.read_events(), node) != version:
+            return 1
+        # In this dedicated child, the CLI must reenter the same ledger lock through the release.
+        original = cli.Ledger
+        cli.Ledger = lambda path: ledger if path == engine else original(path)
+        try:
+            return cli.main(argv, runner=runner)
+        finally:
+            cli.Ledger = original
+
+
 def _release_seats(directory, executable, env, *, stopped):
     """Ask the strict release for finished local workers and, in a stopped run, open reviews. Only Orca's proof frees a seat."""
     started = False
     if not _locks_free(directory):
         return started  # A driver that still runs collects its review itself.
+    if not shutil.which(executable, path=env.get("PATH", os.defpath)):
+        return False
     for engine in _engines(directory):
         ledger = Ledger(str(engine))
         # A start by hand holds this lock until its submission and its timeout are both written.
@@ -705,10 +738,14 @@ def _release_seats(directory, executable, env, *, stopped):
             wanted = event.get("node") in finished or stopped and event.get("node_type") == "review"
             if attempt["host"] != "local" or not wanted or event["node"] in unknown:
                 continue
-            cmd = [executable, "--state-dir", str(engine), "release", event["node"], "--verify-stopped",
+            cmd = [sys.executable, "-I", "-B", "-c", _RELEASE, str(Path(__file__).resolve().parents[1]),
+                   _node_version(rows, event["node"]), "--state-dir", str(engine), "release", event["node"], "--verify-stopped",
                    "--reason", "the run was stopped" if stopped else "the worker has finished"]
-            subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                continue
             started = True
     return started
 
