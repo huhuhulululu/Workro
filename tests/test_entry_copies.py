@@ -120,6 +120,25 @@ class EntryCopiesTests(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertTrue((clean / "HEAD").is_file())
 
+    def test_resume_rejects_a_link_before_rmtree_can_open_the_target(self):
+        run = self.finish()
+        os.mkfifo(self.outside)
+        link = run / "engine" / "clean-repos"
+        link.symlink_to(self.outside)
+        with mock.patch.object(shutil, "rmtree") as remove:
+            self.assertEqual(self.resume(run), self.line(run, "OSError"))
+        remove.assert_not_called()
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(self.outside.is_fifo())
+
+    def test_resume_keeps_the_receipt_when_rmtree_hits_the_recursion_limit(self):
+        run = self.finish()
+        clean = self.copy(run / "engine")
+        with mock.patch.object(shutil, "rmtree", side_effect=RecursionError):
+            self.assertEqual(self.resume(run), self.line(run, "RecursionError"))
+        self.assertEqual(self.resume(run), "")
+        self.assertFalse(clean.exists())
+
     def test_failed_deletion_writes_one_line_and_the_next_resume_deletes(self):
         refused, tried = refuse_copies()
         with refused, contextlib.redirect_stderr(io.StringIO()) as err:

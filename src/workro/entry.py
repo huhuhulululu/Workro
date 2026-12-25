@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import sys
 import time
 from copy import deepcopy
@@ -392,11 +393,14 @@ def _delete_copies(run_dir):
                 continue
             copies = engine / "clean-repos"
             try:
-                copies.lstat()
+                mode = copies.lstat().st_mode
             except FileNotFoundError:
                 continue
-            shutil.rmtree(copies)  # Refuses a symbolic link and follows none inside.
-    except OSError as exc:
+            # Some versions of rmtree open the target before rejecting a symlink.
+            if not stat.S_ISDIR(mode):
+                raise OSError("clean-repos must be a directory")
+            shutil.rmtree(copies)
+    except (OSError, RecursionError) as exc:  # Deep Git refs can exhaust rmtree's recursion limit.
         try:
             print(f"workro go: could not delete the repository copies of {run_dir.name} ({type(exc).__name__})", file=sys.stderr)
         except (OSError, ValueError):
