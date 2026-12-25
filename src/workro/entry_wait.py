@@ -402,7 +402,8 @@ def before_phase(run_dir, journal, *, deps, save, known_stop=None):
         blockers = {} if journal.get("parts") else _find_blockers(run_dir, journal, my_order, files, deps, cache, clock)
         # A stop file from before this process took up the run counts only once it is renewed.
         if stop_time(run_dir) not in (None, known_stop):
-            return dict(waiting, status="refused", reason="stop_requested", updates=dict(base_sha=""))
+            return dict(waiting, status="refused", reason="stop_requested",
+                        updates=dict(base_sha="", engine_commit="", engine_prepared=False))
         remaining = limit - clock()
         if not blockers:
             if previous is not None and remaining <= 0:
