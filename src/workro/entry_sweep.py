@@ -686,25 +686,31 @@ def child_env(env):
                                        "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())})
 
 
-def _release_reviews(directory, executable, env):
-    """Ask the strict release for each open local review of a stopped run without a driver. Only Orca's proof frees it."""
+def _release_seats(directory, executable, env, *, stopped):
+    """Ask the strict release for finished local workers and, in a stopped run, open reviews. Only Orca's proof frees a seat."""
+    started = False
     if not _locks_free(directory):
-        return  # A driver that still runs collects its review itself.
+        return started  # A driver that still runs collects its review itself.
     for engine in _engines(directory):
         ledger = Ledger(str(engine))
         # A start by hand holds this lock until its submission and its timeout are both written.
         with ledger.exclusive_lock():
             rows = ledger.read_events()
+        cleanups = host_reservations.completed_worker_cleanups(rows)
+        finished = {rows[index]["node"] for index, cleanup in cleanups.items() if not cleanup.released}
         # The release works on the node, and frees one with a timed out start without asking Orca.
-        unknown = host_reservations.unknown_submitted_nodes(rows)
+        unknown = host_reservations.unknown_submitted_nodes([row for index, row in enumerate(rows) if index not in cleanups])
         for attempt in _unsettled_attempts(rows):
             event = attempt["event"]
-            if attempt["host"] != "local" or event.get("node_type") != "review" or event["node"] in unknown:
+            wanted = event.get("node") in finished or stopped and event.get("node_type") == "review"
+            if attempt["host"] != "local" or not wanted or event["node"] in unknown:
                 continue
             cmd = [executable, "--state-dir", str(engine), "release", event["node"], "--verify-stopped",
-                   "--reason", "the run was stopped"]
+                   "--reason", "the run was stopped" if stopped else "the worker has finished"]
             subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
+            started = True
+    return started
 
 
 def sweep(_repo, deps, executable, session_error):
@@ -715,7 +721,7 @@ def sweep(_repo, deps, executable, session_error):
     for directory in folders:
         try:
             if entry_parts.stopped(directory):
-                _release_reviews(directory, executable, env)
+                _release_seats(directory, executable, env, stopped=True)
                 continue
             journal, action = _look(directory)
             if not action:
@@ -730,7 +736,10 @@ def sweep(_repo, deps, executable, session_error):
                 _, refusal = entry_bot_repo.decide(journal["repo"])
                 action = refusal or _launch(directory, journal, executable, env, session_error)
             elif journal is not None:
-                _notice(directory, journal, deps, action)
+                # Another release can free the seat while this scan waits for the lock of the ledger.
+                if not (action == "unknown_submitted" and _journal_fresh(directory / "journal.json")
+                        and (_release_seats(directory, executable, env, stopped=False) or _look(directory)[1] != action)):
+                    _notice(directory, journal, deps, action)
         except Exception as exc:
             action = f"sweep failed ({type(exc).__name__})"
         results[directory.name] = action

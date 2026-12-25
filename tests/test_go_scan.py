@@ -18,7 +18,7 @@ from tests import test_entry_sweep as sweep
 from tests._helpers_cli_run import policy_docs
 from tests.test_entry_sweep_outage import DAY, DELAYS, OutageFixture
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
-from workro import cli, entry, entry_bot_repo, entry_sweep, entry_wait, exec_local, host_reservations
+from workro import cli, dispatch, entry, entry_bot_repo, entry_sweep, entry_wait, exec_local, host_reservations
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -489,6 +489,8 @@ class LongBudgetTests(OutageFixture):
 
 class StoppedReviewTests(ScanFixture):
     NODE, WORKER = "review-1", "ctx_synth_review1"
+    OWN_SHOW = ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", WORKER, "--json"]
+    TAKEN = {"example": "unknown_submitted"}
 
     def setUp(self):
         super().setUp()
@@ -503,10 +505,23 @@ class StoppedReviewTests(ScanFixture):
                    sample_ref=self.WORKER)
         self.ledger.append({**row, **changes})
 
-    def starts(self):
+    def finish(self, **changes):
+        """Write the rows of a worker that delivered its result and kept its seat."""
+        self.row(**changes)
+        self.row("receipt", **{**changes, "status": "completed", "state": "completed", "exit_code": 0})
+        self.row("worker_release", **{**changes, "status": "release_failed", "state": "release_failed"})
+        self.row("unknown_submitted", **changes)
+
+    def refuse(self, age=400):
+        (self.directory / "stop").unlink(missing_ok=True)
+        self.case.save(status="refused", reason=f"{self.NODE} did not complete cleanly in ledger")
+        os.utime(self.case.journal, (time.time() - age,) * 2)
+
+    def starts(self, results=None):
         """Scan once. Return the started commands without the executable, and the last environment."""
         self.launch.reset_mock()
-        self.assertEqual(self.scan(), {})
+        os.utime(self.case.ledger, (1, 1))
+        self.assertEqual(self.scan(), results or {})
         self.send.assert_not_called()
         calls = self.launch.call_args_list
         for call in calls:
@@ -515,11 +530,11 @@ class StoppedReviewTests(ScanFixture):
                                            stderr=subprocess.DEVNULL, start_new_session=True))
         return [call.args[0][1:] for call in calls], calls[-1].kwargs["env"] if calls else None
 
-    def release(self, *replies):
+    def release(self, *replies, reason="the run was stopped", results=None):
         """Run the command of the next scan against the replies of Orca. Return its exit code and the calls."""
-        (cmd,), env = self.starts()
+        (cmd,), env = self.starts(results)
         self.assertEqual(cmd, ["--state-dir", str(self.engine), "release", self.NODE, "--verify-stopped",
-                               "--reason", "the run was stopped"])
+                               "--reason", reason])
         replies, calls = list(replies), []
 
         def orca(argv, **kwargs):
@@ -537,7 +552,11 @@ class StoppedReviewTests(ScanFixture):
         with host_reservations._host_lock(self.cfg, 5):
             return len(list(host_reservations.unsettled_submissions_locked(self.cfg)))
 
-    def test_seat_is_free_once_orca_proves_the_end_of_the_worker(self):
+    def show(self, **state):
+        return 0, dict(ok=True, result=dict(dispatchId=self.WORKER, **state))
+
+    def claim(self):
+        """Claim the review through the CLI. Return its fence."""
         entry._write_json(self.cfg / "local-exec.json", dict(
             repos={OTHER: str(self.case.root)}, repo_push_urls={OTHER: f"https://github.com/{OTHER}.git"},
             repo_selectors={OTHER: "id:proj_synth_0001"}, entries=dict(orca_cmd="orca", git_cmd="git")))
@@ -555,18 +574,16 @@ class StoppedReviewTests(ScanFixture):
             code, row, err = self.command("--state-dir", str(self.engine), *args)
             self.assertEqual(code, 0, (row, err))
         self.assertEqual((row["node"], row["attempt"]), (self.NODE, 1))
-        self.row(fence=row["fence"])
+        return row["fence"]
 
-        def show(**state):
-            return 0, dict(ok=True, result=dict(dispatchId=self.WORKER, **state))
-
-        own_show = ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.WORKER, "--json"]
+    def test_seat_is_free_once_orca_proves_the_end_of_the_worker(self):
+        self.row(fence=self.claim())
         for _ in range(2):
-            self.assertEqual(self.release(show(state="running", liveness="live")), (1, [own_show]))
+            self.assertEqual(self.release(self.show(state="running", liveness="live")), (1, [self.OWN_SHOW]))
             self.assertEqual(self.seats(), 1)
-        ended = show(state="stopped", liveness="exited")
+        ended = self.show(state="stopped", liveness="exited")
         self.assertEqual(self.release(ended, *clean_stop_responses(self.WORKER)),
-                         (0, [own_show, *clean_stop_calls("orca", self.WORKER, "local", end_task=False)]))
+                         (0, [self.OWN_SHOW, *clean_stop_calls("orca", self.WORKER, "local", end_task=False)]))
         self.assertEqual(self.seats(), 0)
         self.assertEqual(self.starts()[0], [])
 
@@ -599,6 +616,57 @@ class StoppedReviewTests(ScanFixture):
 
         with mock.patch.object(Ledger, "exclusive_lock", wait):
             self.assertEqual(self.starts()[0], [])
+
+    def test_run_goes_on_once_orca_proves_the_end_of_its_finished_reviewer(self):
+        self.finish(fence=self.claim())
+        self.refuse()
+        before = self.ledger.read_events()
+        asked = dict(reason="the worker has finished", results=self.TAKEN)
+        # An answer that cannot be read is asked for once more in full.
+        for replies, calls in (([self.show(state="running", liveness="live")], [self.OWN_SHOW]),
+                               ([(0, dict(ok=False))] * 2, [self.OWN_SHOW, [*self.OWN_SHOW, "--full"]])):
+            self.assertEqual(self.release(*replies, **asked), (1, calls))
+            self.assertEqual((self.ledger.read_events(), self.seats()), (before, 1))
+        ended = self.show(state="stopped", liveness="exited")
+        self.assertEqual(self.release(ended, *clean_stop_responses(self.WORKER), **asked),
+                         (0, [self.OWN_SHOW, *clean_stop_calls("orca", self.WORKER, "local", end_task=False)]))
+        self.assertEqual((self.seats(), *dispatch.latest_node(self.ledger.read_events(), self.NODE)[1:]), (0, before[-3], False))
+        # Another release freed the seat after the first look of this scan.
+        old = json.loads(self.case.journal.read_text()), "unknown_submitted"
+        with mock.patch.object(entry_sweep, "_look", wraps=entry_sweep._look, side_effect=[old, mock.DEFAULT]):
+            self.assertEqual(self.starts(self.TAKEN)[0], [])
+        self.assertEqual(self.scan(), {"example": "resume"})
+        self.assertEqual(self.launched(), {"example": (str(self.case.state), REPO)})
+        self.send.assert_not_called()
+
+    def test_only_a_finished_worker_is_released_in_a_run_without_a_stop(self):
+        writer, remote = dict(node_type="implement"), dict(placement="remote-a", lane="remote-a")
+        second, timeout = dict(attempt=2, fence=2, sample_ref="ctx_synth_second"), dict(kind="unknown_submitted")
+        freed = dict(kind="worker_release", status="stopped_and_released", command="proof:orca_worker_show")
+        for name, worker, rows, age, counts in (
+                ("finished review", {}, [], 400, {False: 1, True: 1}),
+                ("finished writer", writer, [], 400, {False: 1, True: 1}),
+                ("journal older than a day", {}, [], DAY + 400, {False: 0, True: 1}),
+                ("remote review", remote, [], 400, {False: 0, True: 0}),
+                ("second start timed out", {}, [dict(timeout, **second)], 400, {False: 0, True: 0}),
+                ("open review beside an unknown node", None, [{}, dict(timeout, node="other-1", **second)], 400, {False: 0, True: 1}),
+                ("next attempt of a released writer", writer, [dict(freed, **writer), dict(writer, **second)], 400, {True: 0})):
+            for stopped, count in counts.items():
+                with self.subTest(name, stopped=stopped):
+                    for path in (self.case.ledger, self.directory / "notify.json", self.directory / "sweep-notified"):
+                        path.unlink(missing_ok=True)
+                    if worker is not None:
+                        self.finish(**worker)
+                    for row in rows:
+                        self.row(**row)
+                    self.refuse(age)
+                    if stopped:
+                        (self.directory / "stop").touch()
+                    os.utime(self.case.ledger, (1, 1))
+                    self.launch.reset_mock()
+                    self.send.reset_mock()
+                    self.assertEqual(self.scan(), {} if stopped else self.TAKEN)
+                    self.assertEqual((self.launch.call_count, self.send.call_count), (count, int(not stopped and not count)))
 
 
 if __name__ == "__main__":
