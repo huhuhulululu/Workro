@@ -758,6 +758,10 @@ def sweep(_repo, deps, executable, session_error):
         results[directory.name] = action
         # A scan can be cut short, so show each action at once.
         print(f"workro go: {directory.name} {action}", file=sys.stderr, flush=True)
+    try:
+        entry_bot_repo.record_merges(folders, deps)
+    except Exception:
+        pass  # Recording bot merges must not change what the sweep returns.
     return results
 
 

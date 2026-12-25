@@ -6,15 +6,17 @@ import os
 import subprocess
 import sys
 import tempfile
+import time as real_time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tests._helpers_cli_run import policy_docs, write_json_docs
 from tests.test_s1b_entry import pause_after_drive, write_plan_specs
-from workro import cli, entry, entry_bot_repo, entry_ship, intake_split, ship
+from workro import cli, entry, entry_bot_repo, entry_ship, entry_sweep, intake_split, ship
 from workro.ledger import Ledger
-from workro.policy import DataLevelDecision, policy_digest
+from workro.policy import DataLevelDecision, policy_digest, resolve_config_dir
+from workro import host_reservations
 
 REAL_DRIVE = cli._GoDeps.drive
 REPO = "org/product"
@@ -62,7 +64,7 @@ class BotRepoTests(unittest.TestCase):
         self.calls, self.pulls, self.specs, self.main, self.reviewed = [], {}, TWO, "1" * 40, True
         self.now, self.pauses, self.checks, self.jobs, self.job_calls = 0, [], {}, {}, []
         self.switch, self.switch_reads = {"enabled": True}, []
-        clock = mock.Mock(monotonic=lambda: self.now, sleep=self.pause)
+        clock = mock.Mock(monotonic=lambda: self.now, sleep=self.pause, time=real_time.time)
         self.api = mock.Mock(side_effect=lambda path, *, reason: self.pulls[int(path.split("/")[1])])
         self.forbidden = {name: mock.Mock(side_effect=AssertionError(name)) for name in ("request_signature", "ship", "deploy")}
         stubs = dict(
@@ -70,12 +72,14 @@ class BotRepoTests(unittest.TestCase):
             checkout=lambda deps, repo: self.calls.append("checkout") or str(root), _handoff=self.handoff,
             prepare_engine=lambda deps, *a, **kw: ("", False), engine_commit=lambda deps, journal: "",
             base_sha=lambda deps, repo: self.main, base_contains=lambda deps, repo, base, commits: base in commits,
-            split=self.split, drive=self.drive, peer_state_dirs=lambda deps: [],
+            split=self.split, drive=self.drive, peer_state_dirs=self.make_peer_state_dirs(),
             landing=lambda deps, repo, head: None, **self.forbidden)
         for patch in (mock.patch.multiple(cli._GoDeps, **stubs),
                       mock.patch.object(entry_ship, "SIGNATURE_WAIT_SECONDS", 0),
                       mock.patch.object(entry_ship, "_sleep", side_effect=AssertionError("sleep")),
                       mock.patch.object(entry_bot_repo, "time", clock), mock.patch.object(ship, "time", clock),
+                      mock.patch.object(entry_sweep, "spawn", mock.Mock(side_effect=AssertionError("spawn"))),
+                      mock.patch.object(cli, "_scan_soon"),
                       mock.patch.dict(ship.accept_decide._validate_pr_url.__kwdefaults__, expected_host="example.invalid"),
                       mock.patch.object(ship, "command", side_effect=self.pull_command),
                       mock.patch.object(ship, "read_command", side_effect=self.check_command),
@@ -87,6 +91,27 @@ class BotRepoTests(unittest.TestCase):
     def pause(self, seconds):
         self.pauses.append(seconds)
         self.now += seconds
+
+    def make_peer_state_dirs(self):
+        state = self.state
+
+        def peer_state_dirs(deps, *, timeout=None):
+            if not getattr(deps, "sweeping", False):
+                return []
+            root = deps._state_root or os.environ.get("WORKRO_STATE_DIR", "")
+            entry_root = Path(root) / "entry"
+            if not entry_root.is_dir():
+                return []
+            return [str(path / "engine") for path in entry_root.iterdir() if (path / "engine").is_dir()]
+
+        return peer_state_dirs
+
+    def sweep(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = cli.main(["go", "--sweep", "--repo", REPO])
+        self.assertEqual(code, 0, err.getvalue())
+        return err.getvalue()
 
     def pull_command(self, argv, reason, **kwargs):
         return json.dumps(self.api("/".join(argv[2].split("/")[-2:]), reason=reason))
@@ -185,7 +210,8 @@ class BotRepoTests(unittest.TestCase):
         for index, spec in enumerate(specs, 1):
             pr, child_run = len(self.pulls) + 7, f"{run}-{index}"
             head, report = f"{pr:040x}", f"{child_run}.json"
-            self.pulls[pr] = dict(node_id=f"node-{pr}", state="open", merged=False, head={"sha": head}, html_url=link(pr))
+            self.pulls[pr] = dict(node_id=f"node-{pr}", state="open", merged=False, head={"sha": head},
+                                  base={"ref": "main"}, html_url=link(pr))
             row = dict(node=f"{child_run}-rev", node_type="review", repo=journal["repo"], attempt=1, fence=1)
             if self.reviewed:
                 Ledger(journal["state_dir"]).append_many([
@@ -222,7 +248,9 @@ class BotRepoTests(unittest.TestCase):
 
     def merge(self, pr, **fields):
         self.main = "a" * 40
-        self.pulls[pr].update(state="closed", merged=True, merge_commit_sha=self.main, **fields)
+        row = dict(state="closed", merged=True, merge_commit_sha=self.main, base={"ref": "main"})
+        row.update(fields)
+        self.pulls[pr].update(row)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_independent_tasks_end_at_open_pull_requests(self):
@@ -698,6 +726,136 @@ class BotRepoTests(unittest.TestCase):
         self.checks[7] = checks
         self.resume("ship", "done", "prs_open")
         self.assertEqual((polls, self.pauses, self.job_calls), (3, [30, 30], [1]))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_records_bot_merges_and_rechecks_without_reads(self):
+        handed_in = "handed in, NOT merged: the bot of this repository must check and merge the open pull requests"
+        merged_line = f"{REPO} merged, not deployed by this run (prs_open); next: {link(7)} {link(8)}."
+        self.begin()
+        doc = self.resume("ship", "done", "prs_open")
+        self.assertEqual(doc["outcome"], handed_in)
+        before_notify = (self.run_dir / "notify.json").read_text(encoding="utf-8")
+        self.merge(7)
+        self.merge(8)
+        pulls_before = len(self.api.call_args_list)
+        self.sweep()
+        pulls_after = len(self.api.call_args_list)
+        self.assertEqual(pulls_after - pulls_before, 2)
+        journal = self.journal()
+        self.assertEqual(journal["merges"], {"7": self.main, "8": self.main})
+        self.assertEqual((self.run_dir / "report.md").read_text(encoding="utf-8").splitlines()[0], merged_line)
+        self.assertEqual((self.run_dir / "notify.json").read_text(encoding="utf-8"), before_notify)
+        entry_sweep.spawn.assert_not_called()
+        journal_bytes = (self.run_dir / "journal.json").read_bytes()
+        report_bytes = (self.run_dir / "report.md").read_bytes()
+        self.api.reset_mock()
+        self.sweep()
+        self.api.assert_not_called()
+        self.assertEqual((self.run_dir / "journal.json").read_bytes(), journal_bytes)
+        self.assertEqual((self.run_dir / "report.md").read_bytes(), report_bytes)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_keeps_journal_when_landing_is_incomplete_or_unreadable(self):
+        self.begin()
+        self.resume("ship", "done", "prs_open")
+        journal_path, report_path = self.run_dir / "journal.json", self.run_dir / "report.md"
+        before_journal, before_report = journal_path.read_bytes(), report_path.read_bytes()
+        head8 = self.journal()["children"][1]["head"]
+
+        def sweep_unchanged():
+            self.sweep()
+            self.assertEqual(journal_path.read_bytes(), before_journal)
+            self.assertEqual(report_path.read_bytes(), before_report)
+
+        self.merge(7)
+        sweep_unchanged()
+        self.pulls[8].update(state="closed", merged=False)
+        sweep_unchanged()
+        self.pulls[8].update(state="closed", merged=True, merge_commit_sha=self.main, head={"sha": "f" * 40},
+                              base={"ref": "main"})
+        sweep_unchanged()
+        self.pulls[8].update(head={"sha": head8}, base={"ref": "dev"})
+        sweep_unchanged()
+        self.merge(7)
+        self.merge(8)
+        get_pull = self.api.side_effect
+
+        def fail_first(path, *, reason):
+            if path == "pulls/7":
+                raise ship.Refused("pr_unverified")
+            return get_pull(path, reason=reason)
+
+        self.api.side_effect = fail_first
+        sweep_unchanged()
+        self.api.side_effect = get_pull
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_updates_split_order_when_parts_record_merges(self):
+        handed_in = "handed in, NOT merged: the bot of this repository must check and merge the open pull requests"
+        order = self.state / "entry" / "order-1"
+        engine = order / "engine"
+        engine.mkdir(parents=True)
+        part_a = self.state / "entry" / "part-a"
+        part_b = self.state / "entry" / "part-b"
+        for folder in (part_a, part_b):
+            (folder / "engine").mkdir(parents=True)
+
+        def part_journal(run, pr, head):
+            return dict(
+                repo=REPO, phase="ship", status="done", reason="prs_open", next_command="", run=run,
+                state_dir=str((self.state / "entry" / run / "engine")), children=[dict(pr=pr, head=head, risk="normal")],
+                merges={str(pr): self.main}, auto_resume=True, deferred=False, parts={}, parts_told={},
+            )
+
+        for run, pr, head in (("part-a", 7, "7" * 40), ("part-b", 8, "8" * 40)):
+            path = self.state / "entry" / run / "journal.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            entry._write_json(path, part_journal(run, pr, head))
+
+        order_doc = dict(
+            repo=REPO, phase="ship", status="done", reason="parts_done", next_command="", run="order-1",
+            state_dir=str(engine), parts={"a": "part-a", "b": "part-b"}, children=[],
+            parts_told={
+                "a": dict(phase="ship", status="done", reason="prs_open", note="pull request not read"),
+                "b": dict(phase="ship", status="done", reason="prs_open", note="pull request not read"),
+            },
+            auto_resume=True, deferred=False, merges={},
+        )
+        entry._write_json(order / "journal.json", order_doc)
+        host_reservations.register_state_dir(engine, config_dir=resolve_config_dir())
+        self.assertEqual(entry.outcome(order_doc, order_doc), handed_in)
+        merged_line = f"{REPO} merged, not deployed by this run (parts_done); next:"
+        self.sweep()
+        journal = json.loads((order / "journal.json").read_text())
+        for name in ("a", "b"):
+            self.assertEqual(journal["parts_told"][name]["note"], "landed")
+        self.assertEqual(entry.outcome(journal, journal), "merged, not deployed by this run")
+        self.assertTrue((order / "report.md").read_text().splitlines()[0].startswith(merged_line))
+        self.api.assert_not_called()
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_skips_stale_stopped_and_locked_bot_runs(self):
+        self.begin()
+        self.resume("ship", "done", "prs_open")
+        self.merge(7)
+        self.merge(8)
+        journal_path = self.run_dir / "journal.json"
+        fresh = journal_path.read_bytes()
+        import time as time_mod
+        old = time_mod.time() - entry_bot_repo._MERGE_SCAN_AGE - 1
+        os.utime(journal_path, (old, old))
+        self.sweep()
+        self.assertEqual(journal_path.read_bytes(), fresh)
+        os.utime(journal_path, (time_mod.time(), time_mod.time()))
+        (self.run_dir / "stop").touch()
+        self.sweep()
+        self.assertEqual(journal_path.read_bytes(), fresh)
+        (self.run_dir / "stop").unlink()
+        with cli._GoRunLock(self.run_dir, create=True):
+            self.sweep()
+            self.assertEqual(journal_path.read_bytes(), fresh)
+        self.sweep()
+        self.assertNotEqual(journal_path.read_bytes(), fresh)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_only_workflow_specs_get_pinned_verify(self):
