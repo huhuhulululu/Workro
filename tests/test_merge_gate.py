@@ -636,9 +636,9 @@ class HostedMergeGateTests(_HostedGateFixture):
         self.assertFalse(self.plan_path.exists())
 
     def test_regate_uses_the_original_file_order_without_split_cases(self):
-        plan = self.plan(self.suite("alpha", "w4_regate"))
+        plan = self.plan(self.suite("s9_vm_writer_e2e", "w4_regate"))
         self.assertEqual([part["files"] for part in plan["parts"]],
-                         [[], [], ["tests/test_alpha.py"], [REGATE_FILE], [], [], [], []])
+                         [[], [], ["tests/test_s9_vm_writer_e2e.py"], [REGATE_FILE], [], [], [], []])
 
     def test_j_a_head_cannot_replace_the_judge(self):
         marker = self.directory / "marker"
@@ -1167,6 +1167,35 @@ class CIFanOutTests(_HostedGateFixture):
                     # The ordinary files never move a long case.
                     cases = [part["cases"] for part in plan["parts"]]
                     self.assertEqual(plans.setdefault(count, cases), cases)
+
+    def test_slow_files_with_few_cases_go_to_different_parts(self):
+        # Each of these files has a measured weight above the 40 cases of an ordinary file.
+        slow = ("s9_vm_writer_e2e", "red_verify_rework", "s9_rework_family", "early_ci", "keyless_entry",
+                "s9_review_leg_deadline", "s9_g1_push", "s9_slot_hold")
+        ordinary = {f"plain_{letter}": 40 for letter in "abcdefghij"}
+        plan = self.plan(self.commit_cases(workro_run=1, **dict.fromkeys(slow, 1), **ordinary))
+        shares = [[name for name in slow if f"tests/test_{name}.py" in part["files"]] for part in plan["parts"]]
+        self.assertEqual([len(share) for share in shares], [1] * PART_COUNT, shares)
+        # The ordinary files fill up the lighter parts, and the part of the heaviest file gets none.
+        sizes = sorted(len(part["files"]) for part in plan["parts"])
+        self.assertEqual((sizes[0], sizes[-1]), (1, 3), sizes)
+
+    def test_the_class_fixture_file_fills_its_part(self):
+        ordinary = {f"plain_{letter}": 40 for letter in "abcdefghijklmnop"}
+        plan = self.plan(self.commit_cases(workro_run=1, s1b_go=2, w4_regate=1, **ordinary))
+        shares = [part["files"] for part in plan["parts"] if REGATE_FILE in part["files"]]
+        self.assertEqual(shares, [[REGATE_FILE]])
+
+    def test_a_part_starts_its_slowest_file_first(self):
+        self.commit_cases(alpha=3, beta=1, gamma=9, s1b_go=2, w4_regate=1, workro_run=1)
+        planned = self.planned(1, None)
+        self.assertEqual(planned["parts"][0]["files"], sorted(planned["parts"][0]["files"]))
+        result = self.ci_call("part", part_count=1, WORKRO_GATE_PART="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = list(dict.fromkeys(case["classname"] for case in self.read(0)["junit"]))
+        # The measured file goes before the file with more cases.
+        self.assertEqual(started, [f"tests.test_{name}" for name in (
+            "s1b_go", "w4_regate", "gamma", "alpha", "beta", "workro_run")])
 
     def test_selecting_fixture_methods_reserves_the_fixture_once(self):
         methods = [f"{REGATE_FILE}::W4RealEntrypointTests::test_{name}" for name in ("first", "second", "third")]

@@ -275,7 +275,7 @@ def _extract_pytest_selection_args(argv: list[str]) -> list[str]:
     i = 2
     while i < len(argv):
         arg = argv[i]
-        if arg in ("-q", "--quiet", "-v", "--verbose", "--disable-warnings"):
+        if arg in ("-q", "--quiet", "-v", "--verbose", "--disable-warnings", "--no-loadscope-reorder"):
             i += 1
         elif arg in ("-n", "--dist", "--junitxml", "--durations", "-p", "--color"):
             if i + 1 >= len(argv):
