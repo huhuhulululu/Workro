@@ -30,11 +30,10 @@ _HTTP_ERR_RES: Mapping[int, re.Pattern] = {
 _HTTP_CODE_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
 _AGENT_ID_RE, _BARE_UNINVOLVED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"), re.compile(r"^不涉及[：:，,。；;、\s-]*$")
 _EXIT_REASONS: Mapping[int, str] = {2: "cursor_cloud_env", 3: "cursor_cloud_quota", 4: "cursor_cloud_auth", 5: "cursor_cloud_http", 6: "cursor_cloud_not_json", 7: "cursor_cloud_missing_id", 8: "cursor_cloud_rate_limit", 9: "cursor_cloud_network", 64: "cursor_cloud_usage", 65: "cursor_cloud_secret_shape", 66: "cursor_cloud_egress_gate"}
-# vendor/legacy/scripts/cloud/cursor-dispatch.sh:68,160-188,356-429,652-662 reject usage with 64.
-# Lines 454, 686-688 and 538 reject secret-shaped input with 65 before opener.open at line 573.
-# Line 206 rejects egress with 66 before the send phase, which only propagates 65 of these codes (736).
-_CURSOR_PRE_SUBMIT_CODES = frozenset({64, 65, 66})
-_CURSOR_REFUSED_CODE = 10
+# cursor-dispatch.sh exits 64 (usage), 65 (secret) and 66 (egress gate) only before it opens the create request.
+# 10 is a failed branch check before that request, or a clear 4xx refusal of it. In all four cases no agent exists.
+_CURSOR_REFUSED_CODE, _CURSOR_SECRET_CODE = 10, 65
+_CURSOR_PRE_SUBMIT_CODES = frozenset({_CURSOR_REFUSED_CODE, 64, _CURSOR_SECRET_CODE, 66})
 _RETRYABLE_CODES, _SYS_SYMLINKS = frozenset({8}), frozenset({"/tmp", "/var", "/etc"})
 # Claude CLI uses USER to locate the subscription login in the macOS Keychain.
 _ENV_ALLOW = frozenset({"PATH", "HOME", "USER", "TMPDIR", "WORKRO_CONFIG_DIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"})
@@ -1783,7 +1782,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         else:
             task = remote_dispatch._cloud_task(dispatch.task_id, dispatch.attempt_id + prior_n); expected_br = f"workro/{task}"
             if len(task) > MAX_TASK_LEN:
-                return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason="cursor_task_id_too_long"), out_info
+                return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=False, slot_kept=False, reason="cursor_task_id_too_long"), out_info
             is_rw, rw_br, rw_sha, rw_err = _resolve_rework_base_spec(dispatch, events, expected_br)
             if is_rw:
                 if rw_err or not rw_br or not rw_sha or state_dir is None:
@@ -1845,26 +1844,17 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         child_env = _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=state_dir) if claude else _cursor_child_env(cfg)
         rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, child_env, sigterm_cleanup=claude)
         # These exits have no stdout in the vendored launch path. Treat conflicting output as ambiguous.
-        if placement == PLACEMENT and run_err is None and rc in _CURSOR_PRE_SUBMIT_CODES and not stdout.strip():
+        if placement == PLACEMENT and run_err is None and rc in _CURSOR_PRE_SUBMIT_CODES and not stdout:
             reason = _failure_reason(rc, stderr, redact_literals=redacts)
             ledger.append(remote_dispatch._event(
                 dispatch, placement, ts, "receipt", state="before_submit_point",
                 status="submit_not_started", reason=f"before_submit_point:{reason}", exit_code=rc,
             ))
             _unlink_quiet(claim_file, spec_file)
+            # A secret is a fault of the order, not of the lane: stop, so no other lane is given the same prompt.
             return exec_local._result_from_dispatch(
-                dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False,
-                submit_point=submit_point, reason=reason, exit_code=rc,
-            ), out_info
-        if placement == PLACEMENT and run_err is None and rc == _CURSOR_REFUSED_CODE and not stdout:
-            reason = _failure_reason(rc, stderr, redact_literals=redacts)
-            ledger.append(remote_dispatch._event(
-                dispatch, placement, ts, "receipt", state="before_submit_point",
-                status="submit_not_started", reason=f"before_submit_point:{reason}", exit_code=rc,
-            ))
-            _unlink_quiet(claim_file, spec_file)
-            return exec_local._result_from_dispatch(
-                dispatch, status="before_submit_point", submitted=False, retryable=False, slot_kept=False,
+                dispatch, status="rejected" if rc == _CURSOR_SECRET_CODE else "before_submit_point",
+                submitted=False, retryable=False, slot_kept=False,
                 dispatch_id=None, submit_point=submit_point, reason=reason, exit_code=rc,
             ), out_info
         is_claude_pre = claude and run_err is None and rc in _CLAUDE_PRE_SUBMIT_CODES and not parse_out(stdout, expected_br)[0]

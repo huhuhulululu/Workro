@@ -862,6 +862,18 @@ class FailoverCapWaitTests(unittest.TestCase):
                 self.assertEqual(result.get("reason"), "no_legal_candidate")
                 self.assertEqual(result.get("excluded"), [backup, burned])
 
+    def test_reopened_lanes_forgive_only_earlier_settings_refusals_of_the_node(self):
+        row = lambda **kw: {"node": "w", "attempt": 1, "fence": 1, **kw}
+        no = lambda lane, reason: row(type="dispatch_failed", status="pre_submit_failure", lane=lane, reason=reason)
+        gate, reopened = no("a", "cursor_cloud_egress_gate: x"), row(type="supervisor_message", status="lanes_reopened")
+        receipt = {**gate, "type": "receipt", "state": "before_submit_point", "status": "submit_not_started", "reason": f"before_submit_point:{gate['reason']}"}
+        for events, failed in (
+            ([no("b", "cursor_cloud_usage"), gate, receipt, reopened], set()), ([gate, reopened, gate, reopened], set()),
+            ([no("a", "cursor_cloud_refused: x"), no("b", "lane_not_ready"), reopened], {"a", "b"}),
+            ([gate, {**reopened, "node": "v"}], {"a"}), ([gate, {**reopened, "status": "waiting"}], {"a"}), ([gate, reopened, gate], {"a"}),
+        ):
+            self.assertEqual(workro_dispatch.failed_lanes(events, "w", 1, fence=1), failed, events)
+
     def test_failed_lanes_only_become_all_lanes_failed(self):
         burned = {"cand": "codex-remote", "reason": "lane_excluded:codex-remote:dispatch_failed"}
         failed = {"cand": "codex-remote/gpt-6.2-sol", "reason": "previous_attempt_failed"}

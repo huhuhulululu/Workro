@@ -368,6 +368,10 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         return result, captured
 
+    def test_writer_name_over_the_limit_is_a_lane_refusal(self) -> None:
+        result, captured = self._capture_spec_dispatch("c" * 49)
+        self.assertEqual((result.status, result.reason, result.slot_kept, captured), ("before_submit_point", "cursor_task_id_too_long", False, []))
+
     def test_writer_spec_carries_handover_acceptance_commands(self) -> None:
         handover = {"data_level": "normal", "acceptance": ["  python -m pytest -q tests/test_app.py  ", "", "python -m compileall -q src"]}
         result, captured = self._capture_spec_dispatch("acc-1", handover=handover)

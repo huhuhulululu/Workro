@@ -443,8 +443,22 @@ _NOT_LANE_FAILURE_REASONS = frozenset({
 })
 
 
+LANES_REOPENED = "lanes_reopened"
+
+
+def is_settings_refusal(event, node_id):
+    """Either row (receipt, dispatch_failed) of a Cursor script refusal that a person can put right: arguments or policy files."""
+    reason = str(event.get("reason")).removeprefix("before_submit_point:")
+    return (event.get("node") == node_id and event.get("type") in ("receipt", "dispatch_failed")
+            and reason.startswith(("cursor_cloud_usage", "cursor_cloud_egress_gate")))
+
+
 def failed_lanes(events, node_id, attempt, *, fence=None):
     routes, submits, failed = {}, {}, set()
+    # --retry-failed offers these lanes again: their earlier settings refusals no longer count.
+    reopened = max((i for i, ev in enumerate(events) if ev.get("node") == node_id
+                    and ev.get("type") == "supervisor_message" and ev.get("status") == LANES_REOPENED), default=-1)
+    events = [ev for i, ev in enumerate(events) if i > reopened or not is_settings_refusal(ev, node_id)]
     for event in events:
         number = event.get("attempt")
         if event.get("node") != node_id or type(number) is not int or number > attempt: continue
