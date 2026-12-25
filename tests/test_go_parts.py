@@ -216,6 +216,19 @@ class PartsTests(unittest.TestCase):
     def auto(self):
         return self.resume("--auto-resume", self.repo)
 
+    @contextlib.contextmanager
+    def registry_timeout(self, name, phase):
+        announce = cli._GoDeps.announce_state_dir
+
+        def busy(deps, path):
+            directory = Path(path).parent
+            if directory == self.parts().get(name) and self.journal(directory)["phase"] == phase:
+                raise entry.PhaseRefused("awaiting_files", deps.resume_command())
+            return announce(deps, path)
+
+        with mock.patch.object(cli._GoDeps, "announce_state_dir", busy):
+            yield
+
     def assert_open(self, doc):
         self.assertEqual((doc["phase"], doc["status"], doc["reason"]), ("drive", "waiting", "parts_open"), self.err.getvalue())
 
@@ -454,6 +467,62 @@ class PartsTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertIn(self.link(7), (self.order / "report.md").read_text())
 
+    def test_last_plan_read_failure_keeps_the_parts_and_links_in_the_report(self):
+        self.product([*CHAIN, {"id": "c", "depends_on": ["a"]}])
+        self.steps = [lambda: self.open("a")]
+        self.assert_open(self.begin())
+        self.merge("a")
+        self.assertEqual(self.sweep(), {self.order.name: "resume"})
+        needs = entry_parts._needs
+
+        def read_plan(journal):
+            if journal["phase"] == "ship":
+                raise OSError("plan unavailable")
+            return needs(journal)
+
+        def finish():
+            for name in "bc":
+                self.pull(name)
+                self.run_part(name)
+
+        self.steps = [finish]
+        with mock.patch.object(entry_parts, "_needs", read_plan):
+            self.assert_done(self.auto())
+        for _ in range(2):
+            self.sweep()
+        (message,) = self.sent
+        for name, directory in self.parts().items():
+            self.assertIn(f"{name} (run {directory.name}): ship done prs_open", message)
+            self.assertIn(self.link(PRS[name]), message)
+            if name in "bc":
+                self.assertEqual(json.loads((directory / "notify.json").read_text())["outcome"], "sent")
+
+    def test_unreadable_part_during_reporting_leaves_held_reports_to_the_scan(self):
+        self.product(TWO)
+        for name in "ab":
+            self.pull(name)
+        summary, read = entry_parts.summary, entry_parts._read_journal
+
+        def report(journal):
+            def unavailable(directory):
+                if directory == self.parts()["b"]:
+                    raise OSError("journal unavailable")
+                return read(directory)
+
+            with mock.patch.object(entry_parts, "_read_journal", unavailable):
+                return summary(journal)
+
+        self.steps = [lambda: (self.run_part("a"), self.run_part("b"))]
+        with mock.patch.object(entry_parts, "summary", report):
+            self.assert_done(self.begin())
+        for directory in self.parts().values():
+            self.assertEqual(json.loads((directory / "notify.json").read_text())["outcome"], "failed")
+        for _ in range(2):
+            self.sweep()
+        self.assertEqual(len(self.sent), 2)
+        for pr in (7, 8):
+            self.assertEqual(sum(self.link(pr) in message for message in self.sent), 1)
+
     def test_part_that_ends_after_the_last_look_is_told_by_the_next_scan(self):
         self.product(TWO)
         self.steps = [lambda: self.open("a")]
@@ -507,6 +576,42 @@ class PartsTests(unittest.TestCase):
 
     def test_part_that_waited_in_vain_for_a_signature_is_told_once(self):
         self.check_wait_in_vain("_ship", "ship", "awaiting_signature")
+
+    def test_registry_timeout_in_a_part_is_news_even_when_refused(self):
+        self.specs = TWO
+        self.steps = [lambda: self.run_part("a")]
+        with self.registry_timeout("a", "drive"):
+            self.assert_open(self.begin())
+        directory = self.parts()["a"]
+        self.assertTrue(entry_sweep.will_retry(directory, self.journal(directory), REPO))
+        self.assertIn("drive refused awaiting_files, still waiting", (self.order / "report.md").read_text())
+        self.assertEqual(json.loads((directory / "notify.json").read_text())["outcome"], "sent")
+
+    def test_another_parts_news_does_not_repeat_or_hide_a_wait(self):
+        self.product([*TWO, {"id": "c"}])
+
+        def timeout(name):
+            self.write(name, phase="drive", status="waiting", reason="awaiting_files")
+
+        def open_b():
+            # Both locks are held. Only A has timed out before.
+            directory = self.parts()["c"]
+            entry._write_json(directory / "journal.json", dict(
+                self.journal(directory), phase="drive", status="waiting", reason="awaiting_files"))
+            self.open("b")
+
+        self.steps = [lambda: timeout("a")]
+        self.assert_open(self.begin())
+        self.steps = [open_b]
+        self.assert_open(self.resume())
+        report = (self.order / "report.md").read_text()
+        self.assertIn(self.link(8), report)
+        self.assertIn("drive waiting awaiting_files, working", report)
+        self.merge("b")
+        self.steps = [lambda: timeout("a"), lambda: timeout("c")]
+        self.assert_open(self.resume())
+        self.assertIn(f"c (run {self.parts()['c'].name}): drive waiting awaiting_files, still waiting",
+                      (self.order / "report.md").read_text())
 
     def test_resume_by_hand_allows_the_same_warning_again(self):
         self.specs = [{"id": "a"}]
@@ -691,6 +796,19 @@ class PartsTests(unittest.TestCase):
         self.steps = [lambda: (self.land("a"), self.land("b"), broken.append(True))]
         with mock.patch.object(cli._GoDeps, "announce_state_dir", register):
             self.assert_done(self.begin())
+
+    def test_scan_continues_the_chain_after_registry_timeout_starting_a_part(self):
+        self.specs = [*CHAIN, {"id": "c", "depends_on": ["b"]}]
+        self.steps = [lambda: self.land("a")]
+        with self.registry_timeout("b", "split"):
+            result = self.begin()
+        self.assertEqual((result["phase"], result["reason"], self.started), ("drive", "awaiting_files", ["a"]))
+        self.assertEqual(self.sweep(), {self.order.name: "resume", self.parts()["b"].name: "resume"})
+        self.assertFalse(self.parts()["c"].exists())
+        self.steps = [lambda: self.land("b"), lambda: self.land("c")]
+        self.assert_done(self.auto())
+        self.assertCountEqual(self.started, ["a", "b", "order", "c"])
+        self.assertEqual(self.started[-1], "c")
 
     def test_killed_order_is_taken_up_and_compares_the_parts(self):
         self.specs = TWO

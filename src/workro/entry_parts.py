@@ -112,7 +112,7 @@ def _look(directory, *, pull=None, alive=False):
     elif held or entry_sweep.will_retry(directory, doc, doc["repo"]):
         # Only a scan goes on with a part whose lock is free. One that waited in vain is news as well.
         row["working"], row["free"] = True, not held
-        row["waits"] = not held and doc["status"] == "waiting" and doc["reason"] in entry_sweep._WAIT
+        row["waits"] = not held and doc["reason"] in entry_sweep._WAIT
         note = "still waiting" if row["waits"] else "working"
     else:
         row["ended"], note = True, "stopped" if stopped(directory) else "ended"
@@ -121,6 +121,19 @@ def _look(directory, *, pull=None, alive=False):
 
 def _is_done(row):
     return row["doc"] is not None and row["doc"]["status"] == "done"
+
+
+def _record_wait(row, previous):
+    """Remember reported timeouts even when another part's news finds this one working again."""
+    waits = previous.get("waits_told", [])
+    if not waits and previous.get("note") == "still waiting":  # Older journals only have the note.
+        waits = [previous["reason"]]
+    new = row["waits"] and row["told"]["reason"] not in waits
+    if new:
+        waits = [*waits, row["told"]["reason"]]
+    if waits:
+        row["told"]["waits_told"] = waits
+    return new
 
 
 def _ready(rows, needs):
@@ -209,6 +222,11 @@ def follow(run_dir, journal, *, deps):
             return landed[name]
         process = processes.get(name)
         row = _look(parts[name], pull=deps.pull, alive=process is not None and process.poll() is None)
+        previous = told.get(name, {})
+        if row["working"]:
+            row["news"] = _record_wait(row, previous)
+        else:
+            row["news"] = row["ended"] and row["told"] != previous
         if row["commits"] is not None:
             landed[name] = row
         if row["unknown"] and name not in unread:
@@ -261,7 +279,7 @@ def follow(run_dir, journal, *, deps):
                 rows[name] = look(name)
         snapshot = {name: row["told"] for name, row in rows.items()}
         done = all(map(_is_done, rows.values()))
-        news = any((row["ended"] or row["waits"]) and row["told"] != told.get(name) for name, row in rows.items())
+        news = any(row["news"] for row in rows.values())
         # A part that could not start in this round is looked at again, and so is an unread pull request.
         pending = (ready and not stopped(run_dir)) or any(row["working"] or row["unknown"] for row in rows.values())
         if done or news or not pending:
@@ -283,25 +301,34 @@ def finish(run_dir, journal, *, deps):
     return dict(phase="ship", status="done", reason="parts_done", next_command="", updates={})
 
 
-def children(journal):
-    """The pull requests of a run. Those of a split order come from the journals of its parts."""
+def children(journal, *, for_report=False):
+    """The command can list whatever it can read. A report must account for every part it acknowledges."""
     rows = [dict(child) for child in journal.get("children") or []]
     try:
-        for name, directory in folders(journal).items():
-            try:
-                doc = _read_journal(directory) or {}
-            except entry_wait._READ_ERRORS:
-                continue
-            rows.extend(dict(child, part=name) for child in doc.get("children") or [])
+        parts = folders(journal)
     except entry_wait._READ_ERRORS:
-        pass
+        if for_report:
+            raise
+        return rows
+    for name, directory in parts.items():
+        try:
+            doc = _read_journal(directory) or {}
+            rows.extend(dict(child, part=name) for child in doc.get("children") or [])
+        except entry_wait._READ_ERRORS:
+            if for_report:
+                raise
+            continue
     return rows
 
 
 def summary(journal):
     """Name each part with its run, its state at the last look, its pull request and the parts that wait for it."""
-    told, needs, lines = journal.get("parts_told") or {}, _needs(journal), []
-    rows = children(journal)
+    told, lines = journal.get("parts_told") or {}, []
+    try:
+        needs = _needs(journal)
+    except entry_wait._READ_ERRORS:
+        needs = {}  # Only the list of parts waiting for each other needs the plan.
+    rows = children(journal, for_report=True)
     for name, run in journal["parts"].items():
         state = told.get(name) or dict(note="not started")
         words = [str(state[key]) for key in ("phase", "status", "reason") if state.get(key)]
@@ -336,8 +363,10 @@ def mark_told(run_dir, journal, fields):
     """The split order has told the states in its journal, so no scan has to send them again.
 
     Without a record of exactly this report nothing was told."""
+    if not fields or not fields.get("next_step"):
+        return  # A report with only the order's own status leaves each part for the next scan.
     record = notify._read_record(run_dir / "notify.json")
-    if not fields or not record or record.get("report_sha256") != notify._report_digest(fields):
+    if not record or record.get("report_sha256") != notify._report_digest(fields):
         return
     for name, directory in folders(journal).items():
         state = (journal.get("parts_told") or {}).get(name) or {}

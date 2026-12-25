@@ -295,6 +295,12 @@ def _report_fields(journal, result):
     fields = dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
                   resume_command=result["next_command"] or None)
     children = journal.get("children") or []
+    if journal.get("parts"):
+        try:
+            children = entry_parts.children(journal, for_report=True)
+        except Exception:
+            # A report that cannot name every part must not mark held reports sent.
+            fields["next_step"] = None
     if children:
         child = children[-1]
         if child.get("pr") is not None:
@@ -312,9 +318,10 @@ def _report_fields(journal, result):
             for host in hosts if isinstance(host, dict)
         ]
     try:
-        entry_bot_repo.add_links(fields, journal["repo"], children)
         if journal.get("parts"):
             fields["next_step"] = entry_parts.summary(journal)
+        else:
+            entry_bot_repo.add_links(fields, journal["repo"], children)
     except Exception:
         pass
     return fields
@@ -406,8 +413,8 @@ def _run(run_dir, journal, deps):
                 before_phase()
             if name == "drive":
                 _check_drive_policy(journal, deps)
-            # Nothing is left to do in the ship phase of a split order, so a busy registry must not refuse it.
-            result = None if name == "ship" and journal.get("parts") else entry_wait.before_phase(
+            # Only the parts have files to wait for. After a registry timeout the order has no wave to recheck.
+            result = None if journal.get("parts") else entry_wait.before_phase(
                 run_dir, journal, deps=deps, save=_write_json)
             if name == "handoff" and "started_at" not in journal:
                 # Assign the order only once peers can find the engine. A run that
