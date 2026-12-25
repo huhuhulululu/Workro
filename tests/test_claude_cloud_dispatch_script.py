@@ -42,6 +42,14 @@ if mode == 'drop-id':
         stream.write('submit\\n')
     print('Submitted cloud task; session link unavailable', file=sys.stderr)
     sys.exit(0)
+if mode == 'folder-question':
+    # The real CLI moves the cursor instead of printing spaces.
+    for line in ('No, exit', 'Yes, I trust this folder', 'Enter to confirm, Esc to cancel'):
+        print(line.replace(' ', '\\x1b[1C'), flush=True)
+    print(os.environ.get('FAKE_AFTER_QUESTION', ''), flush=True)
+    if 'FAKE_SID' not in os.environ:
+        sys.exit(0)
+    time.sleep(0.5)
 if mode in ('hang', 'trailing-csi', 'trailing-csi-text', 'ignore-hup-hang', 'flood'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if mode in ('ignore-hup-hang', 'flood'):
@@ -269,6 +277,44 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         for hidden in ("\x1b", "ant-fixture-stand-in", "fixture-bearer-value",
                        "fixture-environment-user", "fixture-quoted-value"):
             self.assertNotIn(hidden, result.stderr)
+
+    def test_folder_question_is_a_refusal_before_the_submit(self):
+        result = self.dispatch(FAKE_MODE="folder-question")
+        self.assertEqual(result.returncode, 16, result.stderr)
+        self.assertIn(result.returncode, cursor_cloud._CLAUDE_PRE_SUBMIT_CODES)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("folder not trusted yet; a person must open the checkout once with the Claude CLI", result.stderr)
+        self.assertNotIn("recent Claude CLI output", result.stderr)
+        for words in ("No,exit", "Yes,Itrustthisfolder", "Entertoconfirm"):
+            self.assertNotIn(words, "".join(result.stderr.replace("\x1b[1C", "").split()))
+
+    def test_folder_question_words_of_the_order_stay_an_unknown_submit(self):
+        words = "Handle the answers No, exit and Yes, I trust this folder"
+        for goal in (words, words.replace(" ", "\x1b[1C"),
+                     words.replace("Yes, ", "Yes,\u00a0"), words.replace("Yes, ", "Yes,\u3000")):
+            with self.subTest(goal=goal):
+                self.spec["goal"] = goal
+                result = self.dispatch(FAKE_MODE="folder-question")
+                self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_folder_question_counts_non_whitespace_bytes_after_the_last_answer(self):
+        repeated = "Yes,\u00a0I trust this folder\u3000" + "界" * 33  # 99 UTF-8 bytes after the answer
+        for suffix, expected in (("", 16), ("x", 17)):
+            with self.subTest(suffix=suffix):
+                result = self.dispatch(FAKE_MODE="folder-question", FAKE_AFTER_QUESTION=repeated + suffix)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_folder_question_before_other_output_stays_an_unknown_submit(self):
+        result = self.dispatch(FAKE_MODE="folder-question", FAKE_AFTER_QUESTION="x" * 200)
+        self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_folder_question_with_an_id_keeps_the_session(self):
+        result = self.dispatch(FAKE_MODE="folder-question", FAKE_SID="session-after-question")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["dispatch_id"], "session-after-question")
 
     def test_pre_launch_pause_and_post_launch_dropped_id_have_distinct_exit_codes(self):
         submits = self.spec_path.parent / "submits.log"
