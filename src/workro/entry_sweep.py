@@ -1,18 +1,21 @@
 """Find interrupted go drivers. Only the winning resume spends an attempt."""
 from __future__ import annotations
 
+import errno
 import fcntl
+import itertools
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import subprocess
 import sys
 import time
 
-from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, host_reservations, notify, orca_probe, ship, split_worker
+from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, exec_local, host_reservations, notify, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
 from .accept_policy import ReviewRejected, load_review_state
 from .ledger import Ledger
@@ -756,3 +759,69 @@ def sweep(_repo, deps, executable, session_error):
         # A scan can be cut short, so show each action at once.
         print(f"workro go: {directory.name} {action}", file=sys.stderr, flush=True)
     return results
+
+
+def _delete_folder(path):
+    """Delete one folder, also one with read-only folders in it, but nothing below a mount."""
+    # os.walk lists a folder only after the loop body has set its mode.
+    for root, names, _ in itertools.chain([("", [path], [])], os.walk(path)):
+        for folder in (os.path.join(root, name) for name in names):
+            if os.path.islink(folder):
+                continue  # os.walk names a link to a folder too, and chmod would follow it.
+            if os.path.ismount(folder):
+                raise OSError(errno.EBUSY, "something is mounted there")
+            os.chmod(folder, 0o700)
+    shutil.rmtree(path)
+
+
+def _scratch_kept(path, exc):
+    err = sys.stderr
+    if err is None:
+        return
+    try:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        line = f"workro go: {path} not deleted ({reason})\n"
+        try:
+            fd = err.fileno()
+        except (AttributeError, OSError):  # In-memory stderr.
+            err.write(line)
+        else:
+            # A failed buffered write would be retried at interpreter exit and change the exit code.
+            os.write(fd, line.encode("utf-8", "backslashreplace"))
+    except Exception:
+        pass  # A closed stderr must not change the end of the scan.
+
+
+def delete_scratch(deps):
+    """Delete the temporary files of each local attempt whose release the ledger confirms. Never raise."""
+    try:
+        state_dirs = deps.read_state_dirs()
+    except Exception as exc:
+        return _scratch_kept("temporary files", exc)
+    for state_dir in state_dirs:
+        parent = os.path.join(state_dir, "tmp")
+        try:
+            try:
+                present = {os.path.join(parent, name) for name in os.listdir(parent)}
+            except FileNotFoundError:
+                continue
+            if not present:
+                continue
+            events = host_reservations._read_ledger_events_readonly(state_dir, ignore_fragment=True)
+        except Exception as exc:
+            _scratch_kept(parent, exc)
+            continue
+        for row in events:
+            if row["type"] != "worker_release" or row.get("status") not in ("released", "stopped_and_released"):
+                continue
+            path = parent
+            try:
+                path = exec_local.scratch_path(state_dir, row.get("graph"), row.get("node"),
+                                               row.get("attempt"), row.get("placement"))
+                if path not in present:
+                    continue
+                present.remove(path)
+                if exec_local._lstat_real_scratch_dir(path, parent) is not None:
+                    _delete_folder(path)
+            except Exception as exc:
+                _scratch_kept(path, exc)

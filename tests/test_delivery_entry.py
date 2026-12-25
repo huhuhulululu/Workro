@@ -605,6 +605,7 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(ws_cmd[ws_cmd.index("--worktree") + 1], "new-top-level")
         self.assertEqual(ws_cmd[ws_cmd.index("--effort") + 1], "high")
         self.assertNotIn("--json", ws_cmd)
+        self.assertIn(f"{self.state}/tmp/", Path(ws_cmd[ws_cmd.index("--spec-file") + 1]).read_text(encoding="utf-8"))
 
         # Review worker writes verdict JSON inside its recorded worktree (reportPath);
         # record_worker_report copies it into state_dir and stores ONLY state-dir-relative path in ledger.

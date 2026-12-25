@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import signal
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
+from workro import cli
 from workro import dispatch as workro_dispatch
 from workro import exec_local
+from workro import host_reservations
 from workro.ledger import Ledger, validate_event
 
 
@@ -424,6 +432,7 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(captured_diag[0].lane, "synth-diag-lane")
         self.assertEqual(captured_diag[0].node_type, "diagnose")
         self.assertIsNone(captured_diag[0].target_repo_key)
+        self.assertNotIn("Temporary files:", captured_diag[0].spec_text)
         self.assertIsNone(captured_diag[0].base_sha)
 
     def test_g11_dispatch_timeout_s_override_default_and_bounds(self) -> None:
@@ -875,6 +884,179 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(nxt_code, 0)
                 self.assertNotIn("impl-1", [r.get("node") for r in nxt_rows])
                 self.assertEqual(nxt_rows, [{"claimable": False, "message": "nothing claimable"}])
+
+    def _dispatched_with_scratch(self, answers):
+        """Dispatch impl-1 and fill the folder its spec names. Orca gives the answers to release, stop and release."""
+        self._prepare_routed_node()
+        specs, left = [], list(answers)
+        base_runner, _ = self.make_runner(
+            on_worker_start=lambda cmd, _c, _e: specs.append(Path(cmd[cmd.index("--spec-file") + 1]).read_text(encoding="utf-8")))
+
+        def runner(argv, cwd=None, env=None, timeout=None):
+            if list(argv)[:3] in (["orca", "orchestration", "worker-release"], ["orca", "orchestration", "worker-stop"]):
+                return exec_local.CommandResult(left.pop(0), "", "")
+            return base_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        self.assertEqual(code, 0, rows)
+        self._commit_worktree_change(rows[0]["worktree_path"])
+        folder = Path(re.search(r"create it first: (.+)", specs[0]).group(1))
+        self.assertEqual(folder.parent, Path(self.state, "tmp"))
+        self.assertFalse(folder.exists())
+        (folder / "cache").mkdir(parents=True)
+        (folder / "cache" / "module").write_text("kept", encoding="utf-8")
+        (folder / "cache").chmod(0o500)
+        return folder, runner, left
+
+    def test_sweep_deletes_the_temporary_files_of_a_released_worker_only(self) -> None:
+        def sweep(*options, code=0):
+            got, rows, err = self.invoke("go", "--sweep", *options)
+            self.assertEqual((got, rows), (code, [{}]), err)
+            return err.splitlines()
+
+        def assert_kept(folder):
+            self.assertEqual((folder / "cache" / "module").read_text(encoding="utf-8"), "kept")
+            self.assertEqual((folder / "cache").stat().st_mode & 0o777, 0o500)
+
+        for answers, status in (([0], "released"), ([1, 0, 0], "stopped_and_released"), ([1, 1], "release_failed")):
+            with self.subTest(status=status):
+                self.tearDown()
+                self.setUp()
+                with patch.dict(os.environ, {"WORKRO_STATE_DIR": self.state}):
+                    folder, runner, left = self._dispatched_with_scratch(answers)
+                    self.assertEqual(sweep("--detached"), [])
+                    assert_kept(folder)
+                    self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 0}), encoding="utf-8")
+                    _, rows, _ = self.invoke("report", "impl-1", "--file", str(self.report_file), runner=runner)
+                    self.assertEqual((rows[0]["release_status"], left), (status, []))
+                    ledger = Ledger(self.state)
+                    row = next(ev for ev in ledger.read_events() if ev["type"] == "worker_release")
+                    ledger.append({**row, "attempt": 2, "status": "operator_override", "state": "operator_override"})
+                    own = (row["graph"], row["node"], row["attempt"], row["placement"])
+                    self.assertEqual(exec_local.scratch_path(self.state, *own), str(folder))
+                    others = [Path(exec_local.scratch_path(self.state, *own[:i], other, *own[i + 1:]))
+                              for i, other in enumerate(("other", "other", 2, "other"))]
+                    self.assertEqual(len({folder, *others}), 5)
+                    for other in others:
+                        other.mkdir()
+                    before = self.ledger_bytes()
+                    sweep("--check", code=3)
+                    self.assertEqual(sweep(), [])
+                    assert_kept(folder)
+                    if status == "released":
+                        self._assert_scratch_faults_are_harmless(folder, sweep, assert_kept)
+                    self.assertEqual(sweep("--detached"), [])
+                    if status == "release_failed":
+                        assert_kept(folder)
+                        (folder / "cache").chmod(0o700)
+                    else:
+                        self.assertFalse(os.path.lexists(folder))
+                    self.assertTrue(all(other.is_dir() for other in others))
+                    self.assertEqual(self.ledger_bytes(), before)
+
+    def _assert_scratch_faults_are_harmless(self, folder, sweep, assert_kept):
+        tmp, away = folder.parent, self.root / "away"
+        # tmp is a link, then the folder itself is one.
+        for link, target in ((tmp, away / folder.name), (folder, away)):
+            link.rename(away)
+            link.symlink_to(away, target_is_directory=True)
+            self.assertEqual(sweep("--detached"), [])
+            self.assertTrue(link.is_symlink())
+            assert_kept(target)
+            link.unlink()
+            away.rename(link)
+
+        with patch("os.path.ismount", side_effect=lambda path: str(path) == str(folder / "cache")):
+            self.assertEqual(len(sweep("--detached")), 1)
+        assert_kept(folder)
+
+        # A link inside the folder leads to a folder of someone else.
+        away.mkdir()
+        away.chmod(0o500)
+        (folder / "link").symlink_to(away, target_is_directory=True)
+        seen = []
+
+        def refuse(path, *_args, **_kwargs):
+            with cli._scan_lock() as alone:
+                seen.append((str(path), alone, signal.alarm(0), sys.stdout.getvalue(), (folder / "cache").stat().st_mode & 0o777))
+            raise PermissionError(13, "Permission denied")
+
+        with patch.object(shutil, "rmtree", side_effect=refuse):
+            self.assertEqual(len(sweep("--detached")), 1)
+        self.assertEqual(seen, [(str(folder), True, 0, "{}\n", 0o700)])
+        self.assertEqual(away.stat().st_mode & 0o777, 0o500)
+        (folder / "cache").chmod(0o500)
+
+        for target, name in ((cli._GoDeps, "read_state_dirs"), (exec_local, "scratch_path")):
+            with patch.object(target, name, side_effect=OSError("synthetic")):
+                self.assertEqual(len(sweep("--detached")), 1)
+            assert_kept(folder)
+
+    def test_detached_sweep_flushes_before_cleanup_and_continues_after_a_path_error(self) -> None:
+        ledger = Ledger(self.state)
+        host_reservations.register_state_dir(self.state)
+        scratch_path = exec_local.scratch_path
+        folders = []
+        for attempt in (1, 2):
+            ledger.append({"type": "worker_release", "graph": "task", "node": "impl-1", "attempt": attempt,
+                           "placement": "local_orca_worker", "status": "released"})
+            folder = Path(scratch_path(self.state, "task", "impl-1", attempt, "local_orca_worker"))
+            folder.mkdir(parents=True)
+            folders.append(folder)
+        before = self.ledger_bytes()
+        output = self.root / "sweep.json"
+        seen = []
+
+        def fail_first(state, task, node, attempt, lane):
+            if attempt == 1:
+                seen.append(output.read_bytes())
+                raise OSError("synthetic")
+            return scratch_path(state, task, node, attempt, lane)
+
+        err = io.StringIO()
+        with patch.dict(os.environ, {"WORKRO_STATE_DIR": self.state}), patch.object(exec_local, "scratch_path", fail_first):
+            with output.open("w", encoding="utf-8") as out, patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                code = cli.main(["go", "--sweep", "--detached"])
+        self.assertEqual((code, output.read_bytes(), len(err.getvalue().splitlines())), (0, b"{}\n", 1))
+        self.assertTrue(folders[0].is_dir())
+        self.assertFalse(folders[1].exists())
+        self.assertEqual(seen, [b"{}\n"])
+        self.assertEqual(self.ledger_bytes(), before)
+
+    def test_detached_sweep_cleanup_error_with_unusable_stderr(self) -> None:
+        # A regular file in place of tmp makes listdir fail even as root.
+        Path(self.state).mkdir(exist_ok=True)
+        Path(self.state, "tmp").touch()
+        host_reservations.register_state_dir(self.state)
+        workro = Path(__file__).resolve().parents[1] / "bin" / "workro"
+        command = [str(workro), "go", "--sweep", "--detached"]
+        env = dict(os.environ, WORKRO_STATE_DIR=self.state)
+        for redirect in ("", "2>&-", "2</dev/null"):
+            with self.subTest(redirect=redirect):
+                proc = subprocess.run(["sh", "-c", 'exec "$@" ' + redirect, "sh", *command],
+                                      env=env, capture_output=True, timeout=15)
+                self.assertEqual((proc.returncode, proc.stdout), (0, b"{}\n"), proc.stderr)
+                if not redirect:
+                    self.assertEqual(len(proc.stderr.splitlines()), 1)
+                    self.assertIn(b"not deleted", proc.stderr)
+
+    def test_remote_spec_names_no_folder_for_temporary_files(self) -> None:
+        self._prepare_routed_node()
+        Ledger(self.state).append({
+            "type": "route", "node": "impl-1", "fence": 1, "lane": "remote_lane", "placement": "remote_a",
+            "agent": "codex", "model": "gpt-5.4", "effort": "high", "account": "acct-a1", "family": "openai",
+            "single_legal_candidate": True, "reason": "routed",
+        })
+        records = []
+
+        def capture(record, **_kwargs):
+            records.append(record)
+            raise exec_local.ExecLocalError("synthetic stop", code="synthetic_stop")
+
+        with patch("workro.dispatch.exec_local.validate_dispatch", side_effect=capture):
+            code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=self.make_runner()[0])
+        self.assertEqual((code, rows[0]["reason"]), (1, "synthetic_stop"))
+        self.assertNotIn("Temporary files:", records[0].spec_text)
 
 
 if __name__ == "__main__":
