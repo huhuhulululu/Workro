@@ -263,6 +263,12 @@ def _write_spec_file(state_dir: str, dispatch: DispatchRecord, *, readonly_revie
     return spec_path
 
 
+def scratch_path(state_dir: str, task_id: str, node_id: str, attempt_id: int, lane: str) -> str:
+    """Name the only folder for temporary files of one local attempt. Sockets need the short name."""
+    key = json.dumps([task_id, node_id, attempt_id, lane])
+    return os.path.join(state_dir, "tmp", hashlib.sha256(key.encode("utf-8")).hexdigest()[:10])
+
+
 _MAX_OWNED_LIST_BYTES = 16 * 1024 * 1024
 
 
