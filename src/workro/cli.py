@@ -2243,9 +2243,11 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     if deps and run_id and (args.auto_resume is None or result["status"] == "done"):
         _scan_soon(deps.session_env())
     journal = _go_journal(state_root, run_id)
+    outcome = entry.outcome(journal, result)
     _emit({"run": run_id, **{k: result[k] for k in ("phase", "status", "reason", "next_command")},
            "deferred": _go_deferred(state_root, run_id),
-           "prs": entry_bot_repo.pr_links(journal.get("repo"), entry_parts.children(journal))})
+           "prs": entry_bot_repo.pr_links(journal.get("repo"), entry_parts.children(journal)),
+           **({"outcome": outcome} if outcome else {})})
     return entry.exit_code(result)
 
 

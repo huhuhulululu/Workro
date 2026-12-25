@@ -292,6 +292,30 @@ def _read_notify_record(path: Path):
         return None
 
 
+def outcome(journal, result):
+    """Say what a finished run leaves behind, or return None. It reads only what the run recorded."""
+    if (result.get("phase"), result.get("status")) != ("ship", "done"):
+        return None
+    if journal.get("parts"):
+        told = journal.get("parts_told") or {}
+        rows = [told.get(name) or {} for name in journal["parts"]]
+        merged, reasons = [row.get("note") == "landed" for row in rows], [row.get("reason") for row in rows]
+    else:
+        merges = journal.get("merges") or {}
+        merged = [str(child.get("pr")) in merges for child in journal.get("children") or []]
+        reasons = [result.get("reason")]
+    if not merged:
+        return None
+    if not all(merged):
+        return "handed in, NOT merged: the bot of this repository must check and merge the open pull requests"
+    return "live" if all(reason == "ok" for reason in reasons) else "merged, not deployed by this run"
+
+
+def _with_outcome(fields, journal, result):
+    text = outcome(journal, result)
+    return dict(fields, outcome=text) if text else fields
+
+
 def _report_fields(journal, result):
     state = "succeeded" if result["status"] == "done" else result["status"]
     fields = dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
@@ -326,7 +350,7 @@ def _report_fields(journal, result):
             entry_bot_repo.add_links(fields, journal["repo"], children)
     except Exception:
         pass
-    return fields
+    return _with_outcome(fields, journal, result)
 
 
 def _retry_failed_notify(run_dir, journal, result, deps):
@@ -379,8 +403,9 @@ def _tell(run_dir, journal, result, deps):
             pass  # The next scan tells the parts themselves.
     elif (result["phase"], result["status"]) != ("handoff", "waiting"):
         state = "succeeded" if result["status"] == "done" else result["status"]
-        _send(deps, run_dir, dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
-                                  resume_command=result["next_command"] or None), journal.get("origin"))
+        fields = dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
+                      resume_command=result["next_command"] or None)
+        _send(deps, run_dir, _with_outcome(fields, journal, result), journal.get("origin"))
     return result
 
 
@@ -493,7 +518,8 @@ def _run(run_dir, journal, deps, *, known_stop=None):
         told = name == "ship" and phase_deps.message is not None and result is phase_result
         if told and not advance:
             # Before the journal write: a resume of a finished run only replays the receipt.
-            _send(deps, *phase_deps.message)
+            directory, fields, origin, message_type = phase_deps.message
+            _send(deps, directory, _with_outcome(fields, journal, result), origin, message_type)
         elif told and advance:
             try:
                 notify.write_report(run_dir, _report_fields(journal, phase_result))
