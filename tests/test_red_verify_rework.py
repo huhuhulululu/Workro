@@ -604,6 +604,39 @@ class LocalRedVerifyReworkTests(_WorkroRunDriverBase, unittest.TestCase):
         rework = [ev for ev in history.read_events() if ev.get("reason") == "review_rework"]
         self.assertEqual([(ev["commit"], ev["sample_ref"]) for ev in rework], [(TIP_SHA, accept.VERIFY_REWORK_REF)])
 
+    def test_resume_after_infra_red_then_test_red_uses_the_last_failure_once(self) -> None:
+        history = ledger.Ledger(str(self.state_dir))
+        run_dir = self.state_dir / "runs" / "t1"
+        run_dir.mkdir(parents=True)
+        state = {"approved_tip": TIP_SHA}
+
+        def resume():
+            return accept.resume_rework_state(
+                history, "t1-impl", run_dir / "t1-impl-accept-guard.json", False,
+                state=state, state_path=run_dir / "review-state.json",
+            )
+
+        infra = self._red(1, TIP_SHA, 4, reason="infra_red", status="infra_retry")
+        history.append_many([*self._round(1, TIP_SHA), infra])
+        self.assertIsNone(resume())
+        history.append(self._red(1, TIP_SHA, 7))
+        base, text = resume()
+        self.assertEqual(base, TIP_SHA)
+        self.assertIn("exit code 7", text)
+        self.assertIn(f"Failed command: {self.COMMAND}", text)
+        self.assertEqual(resume(), (base, text))
+        self.assertEqual(sum(ev.get("reason") == "review_rework" for ev in history.read_events()), 1)
+
+    def test_local_rework_rechecks_the_last_rejection_under_lock(self) -> None:
+        history = ledger.Ledger(str(self.state_dir))
+        history.append_many([*self._round(1, TIP_SHA), self._red(1, TIP_SHA, 7)])
+        submit, _, _ = dispatch.pending_verify_rework(history.read_events(), "t1-impl")
+        history.append(self._red(1, TIP_SHA, 4, reason="infra_red", status="infra_retry"))
+        with self.assertRaisesRegex(ValueError, "changed during accept"):
+            dispatch.reject_for_rework(history, "t1-impl", submit, TIP_SHA, self.state_dir / "guard.json",
+                                       accept.VERIFY_REWORK_REF)
+        self.assertIsNone(dispatch.last_rework(history.read_events(), "t1-impl"))
+
     def test_third_local_red_stops_for_a_person_and_no_red_commit_is_reviewed_again(self) -> None:
         history, state = ledger.Ledger(str(self.state_dir)), {}
         run_dir = self.state_dir / "runs" / "t1"

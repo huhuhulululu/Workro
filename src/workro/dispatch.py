@@ -2051,17 +2051,24 @@ def reject_for_rework(history, writer, submit, tip, path, review, *, other_revie
             if any(ev.get("node") == writer and ev.get("type") == "reject" and ev.get("reason") == "review_rework"
                    and ev.get("attempt") == submit["attempt"] and ev.get("fence") == submit["fence"] for ev in events):
                 return
-            # The first red row ended the delivery. A repeated acceptance by hand can add more of them.
+            # A manual local retry can turn infra_red into test_red. The first refusal already
+            # cleared completed_fence, but only a final test_red can supersede earlier refusals.
+            latest = next((ev for ev in reversed(events) if ev.get("node") == writer), {})
+            local_red = accept.is_verify_red(latest) and latest["reason"] == "test_red"
+
+            def guard_rejection(ev):
+                return (ev.get("fence") == submit["fence"] and ev.get("attempt") in (None, submit["attempt"])
+                        and (accept.is_verify_red(ev) or (local_red and ev.get("type") == "reject")))
+
             guard_idx = next((
-                i for i, ev in enumerate(events) if ev.get("node") == writer and accept.is_verify_red(ev)
-                and ev.get("fence") == submit["fence"] and ev.get("attempt") in (None, submit["attempt"])
+                i for i, ev in enumerate(events) if ev.get("node") == writer and guard_rejection(ev)
             ), -1)
             if guard_idx < 0:
                 raise ValueError(f"{writer} missing {VERIFY_REWORK_REF} rejection")
             state = replay_ledger_nodes(events[:guard_idx]).get(writer, {})
             after_guard = [ev for ev in events[guard_idx + 1:] if ev.get("node") == writer]
             if state.get("completed_fence") != submit["fence"] or any(
-                not accept.is_verify_red(ev) for ev in after_guard
+                not guard_rejection(ev) for ev in after_guard
             ):
                 raise ValueError(f"{writer} changed during accept")
         else:
