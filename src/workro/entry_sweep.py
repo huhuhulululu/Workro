@@ -26,14 +26,15 @@ _BUSY = {"host_busy", "ship_refused: workro-ship: ship_busy"}
 _RETRY = {
     "running": {"", "session_env_present", "queued_after_merge"},
     "waiting": _WAIT,
-    "refused": _BUSY | {"run_busy", "pr_unverified", "engine start check refused: run_busy: another driver holds run.lock"},
+    "refused": _BUSY | {"run_busy", "pr_unverified", "host_unconfirmed", "main_unconfirmed",
+                         "engine start check refused: run_busy: another driver holds run.lock"},
 }
 _HUMAN = (deploy_hosts.REASONS | deploy_hosts.RETRY_REASONS | {
     "invalid_hosts", "release_mismatch", "deploy_by_hand", "deploy_unconfirmed", "needs_human",
     "head_moved", "pr_not_open", "handoff_start_unknown", "split_start_unknown", "prior_attempt_pending_claim",
     "unknown_submitted", "writer_unconfirmed", "dispatch_unconfirmed", "dispatch_unknown",
-}) - {"ok", "host_busy"}
-_DELAYS = (60, 300, 1500)
+}) - {"ok", "host_busy", "host_unconfirmed", "main_unconfirmed"}
+_DELAYS = (60, 300, 1500, 1800, 1800)
 _HORIZON = 24 * 3600
 _SUPPLY_TRIES = 50
 _NOTICE_PAUSE = 300

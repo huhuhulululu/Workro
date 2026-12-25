@@ -19,7 +19,7 @@ RESUME = "workro go --resume example"
 NEW_ORDER = f"workro go '<requirement>' --repo {REPO} --risk normal"
 FAULT = "plane_inflight_cap"
 DAY = 24 * 3600
-DELAYS = (60, 300, 1500)
+DELAYS = (60, 300, 1500, 1800, 1800)
 PHASES = {"handoff": (cli._GoDeps, "_handoff"), "split": (entry, "_split"), "drive": (entry, "_drive")}
 WRITER = dict(node="task-1-impl", node_type="implement", attempt=1, fence=1, sample_ref="ctx-1")
 WAITS_FOR_ANSWER = dict(WRITER, type="receipt", state="retryable_failed", status="backpressure",
@@ -85,12 +85,12 @@ class OutageFixture(unittest.TestCase):
         self.assertEqual(self.sweep(), result)
         self.launch.assert_not_called()
 
-    def three_tries(self, *rows, **outcome):
+    def five_tries(self, *rows, **outcome):
         for count, delay in enumerate(DELAYS, 1):
             self.assertEqual(self.attempt(*rows, **outcome)["count"], count)
             self.clock.return_value += delay - 1
             self.assert_left()
-            self.assertEqual(self.will_retry(), count < 3)
+            self.assertEqual(self.will_retry(), count < 5)
             self.clock.return_value += 1
             self.stamp()
         self.assert_left("stuck")
@@ -105,7 +105,7 @@ class EngineResumeTests(OutageFixture):
                 with self.subTest(phase=phase, command=command):
                     self.fresh()
                     self.put(phase=phase, next_command=command)
-                    self.three_tries(command=command)
+                    self.five_tries(command=command)
             for reason in (FAULT, "base_sha_unavailable"):
                 with self.subTest(phase=phase, reason=reason):
                     self.fresh()
@@ -139,7 +139,7 @@ class EngineResumeTests(OutageFixture):
         for row in (WAITS_FOR_ANSWER, dict(WAITS_FOR_ANSWER, reason="usage_limit", exit_code=1)):
             with self.subTest(reason=row["reason"]):
                 self.fresh()
-                self.three_tries(row)
+                self.five_tries(row)
 
     def test_record_keys_survive_every_write(self):
         entry._write_json(self.record, dict(count=0, last_resume=1, progress={}))
@@ -162,7 +162,7 @@ class SupplyRetryTests(OutageFixture):
                 for count in range(1, 51):
                     self.assertEqual(self.attempt(reason=reason)["count"], count)
                     if count < 50:
-                        self.clock.return_value += DELAYS[min(count, 3) - 1] - 1
+                        self.clock.return_value += DELAYS[min(count, 5) - 1] - 1
                         self.assert_left()
                         self.assertTrue(self.will_retry())
                         self.clock.return_value += 1
@@ -178,7 +178,7 @@ class SupplyRetryTests(OutageFixture):
                 self.put(phase="ship", reason=reason)
                 self.assert_left()
                 self.put(phase="split", reason=reason)
-                self.three_tries(reason=reason)
+                self.five_tries(reason=reason)
 
 
 class GuardTests(OutageFixture):

@@ -38,30 +38,16 @@ class CollectLimitSweepTests(SweepTests):
         self.launch.assert_not_called()
 
     def test_resume_without_progress_pauses_then_sticks(self):
-        self._settled_ledger(OPEN_TIMEOUT)
-        self.save(status="refused", reason=COLLECT_REASON)
-        delays = entry_sweep._DELAYS
+        rows = [OPEN_TIMEOUT]
         with mock.patch.object(entry_sweep.time, "time", return_value=1000) as clock:
-            self.assertEqual(self.crash(), 1)
-            clock.return_value += delays[0] - 1
-            self.assertIsNone(self.sweep())
-            clock.return_value += 1
-            self._settled_ledger(OPEN_TIMEOUT,
-                                 dict(type="supervisor_message", node=NODE, attempt=1, status="waiting"),
-                                 OPEN_TIMEOUT)
-            self.save(status="refused", reason=COLLECT_REASON)
-            self.assertEqual(self.crash(), 2)
-            clock.return_value += delays[1] - 1
-            self.assertIsNone(self.sweep())
-            clock.return_value += 1
-            self._settled_ledger(OPEN_TIMEOUT,
-                                 dict(type="supervisor_message", node=NODE, attempt=1, status="waiting"),
-                                 OPEN_TIMEOUT,
-                                 dict(type="supervisor_message", node=NODE, attempt=1, status="waiting"),
-                                 OPEN_TIMEOUT)
-            self.save(status="refused", reason=COLLECT_REASON)
-            self.assertEqual(self.crash(), 3)
-            clock.return_value += delays[2]
+            for count, delay in enumerate((60, 300, 1500, 1800, 1800), 1):
+                self._settled_ledger(*rows)
+                self.save(status="refused", reason=COLLECT_REASON)
+                self.assertEqual(self.crash(), count)
+                clock.return_value += delay - 1
+                self.assertIsNone(self.sweep())
+                clock.return_value += 1
+                rows += [dict(type="supervisor_message", node=NODE, attempt=1, status="waiting"), OPEN_TIMEOUT]
             self.assertEqual(self.sweep(), "stuck")
             self.send.assert_called_once()
             self.assertTrue((self.directory / "stuck").exists())
