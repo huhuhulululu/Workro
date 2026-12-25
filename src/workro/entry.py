@@ -407,7 +407,7 @@ def _delete_copies(run_dir):
             pass
 
 
-def _run(run_dir, journal, deps):
+def _run(run_dir, journal, deps, *, known_stop=None):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
     if journal["phase"] == "ship" and journal["status"] == "done":
@@ -441,7 +441,7 @@ def _run(run_dir, journal, deps):
                 _check_drive_policy(journal, deps)
             # Only the parts have files to wait for. After a registry timeout the order has no wave to recheck.
             result = None if journal.get("parts") else entry_wait.before_phase(
-                run_dir, journal, deps=deps, save=_write_json)
+                run_dir, journal, deps=deps, save=_write_json, known_stop=known_stop)
             if name == "handoff" and "started_at" not in journal:
                 # Assign the order only once peers can find the engine. A run that
                 # died earlier gets a new time here on resume. A later phase without
@@ -575,6 +575,7 @@ def resume(run, *, state_root, deps, auto_repo=None, part=False) -> dict:
     if getattr(lock, "refusal", None) is not None:
         return lock.refusal
     with lock:
+        known_stop = entry_wait.stop_time(run_dir)
         journal = json.loads((run_dir / "journal.json").read_text())
         _announce_run(deps, run)
         if hasattr(deps, "_bind"):
@@ -599,4 +600,4 @@ def resume(run, *, state_root, deps, auto_repo=None, part=False) -> dict:
             (run_dir / "notify.json").unlink(missing_ok=True)
         for marker in markers:
             marker.unlink(missing_ok=True)
-        return _run(run_dir, journal, deps)
+        return _run(run_dir, journal, deps, known_stop=known_stop)

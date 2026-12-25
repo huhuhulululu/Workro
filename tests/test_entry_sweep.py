@@ -423,7 +423,7 @@ class SweepTests(unittest.TestCase):
                 mock.patch.object(cli.entry_wait, '_recheck_after_wait', return_value=None) as recheck, \
                 mock.patch.object(entry, '_drive') as drive:
             self.assert_stopped('drive')
-        recheck.assert_called_once()
+        recheck.assert_not_called()
         drive.assert_not_called()
 
     def test_stop_during_signature_wait(self):
