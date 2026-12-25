@@ -362,6 +362,34 @@ class FetchLayerTests(unittest.TestCase):
                 snap_sym_present["sources"]["quota"]["error"], "invalid_gateway_config"
             )
 
+            # A config folder path with a ".." step is rejected even though config.json is there
+            (real_sub / "deep").mkdir()
+            self.assertEqual(
+                gs.load_gateway_snapshot_config(config_dir=f"{real_sub}/deep/.."),
+                (None, "invalid_gateway_config"),
+            )
+
+            # Bad config.json texts are refused with their own error and run no command
+            gw = {"gateway_argv": ["/opt/bin/gw"]}
+            table_dir = Path(tmp) / "table-sub"
+            table_dir.mkdir()
+            for text, error in (
+                ("{not json", "invalid_gateway_config"),
+                ("[]", "invalid_gateway_config"),
+                ("{}", "missing_gateway_cmd"),
+                (json.dumps({"gateway_argv": ["/bin/sh"]}), "invalid_gateway_cmd"),
+                (json.dumps({"gateway_cmd": "relative/gw"}), "invalid_gateway_cmd"),
+                (json.dumps({**gw, "gateway_usage_window": "bogus"}), "invalid_usage_window"),
+                (json.dumps({**gw, "gateway_subscription_providers": "sub-alpha"}),
+                 "invalid_gateway_subscription_providers"),
+            ):
+                with self.subTest(text=text):
+                    (table_dir / "config.json").write_text(text, encoding="utf-8")
+                    self.assertEqual(gs.load_gateway_snapshot_config(config_dir=table_dir), (None, error))
+                    snap = gs.fetch_snapshot(config_dir=table_dir, runner=must_not_run, now=self.now)
+                    self.assertEqual((snap["status"], snap["sources"]["quota"]["error"]), ("unknown", error))
+                    self.assertEqual(called, [])
+
             # Dangling symlink config.json is rejected as invalid_gateway_config (not missing)
             dangling_dir = Path(tmp) / "dangling-sub"
             dangling_dir.mkdir()
@@ -422,12 +450,13 @@ class FetchLayerTests(unittest.TestCase):
         self.assertEqual(called, [])
 
     def test_partial_failure_and_malformed_csv_report_unknown(self) -> None:
-        # Malformed CSV cases: empty, missing required header, NUL byte, unclosed quote
+        # Malformed CSV cases: empty, missing required header, NUL byte, unclosed quote, bad time
         for bad_csv in (
             "",
             "col_a,col_b\n1,2\n",
             "time,provider\n2026-11-23T00:00:00Z,\x00bad\n",
             'time,provider\n2026-11-23T00:00:00Z,"unclosed',
+            "time,provider\nnot-a-time,sub-alpha\n",
         ):
             def runner(argv, timeout_s, max_output_bytes, env, csv_body=bad_csv):
                 if argv[1:] == ["quota", "--json"]:

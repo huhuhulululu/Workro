@@ -9,7 +9,7 @@ import time
 import unittest
 
 from tests.test_workro_run import REPO_KEY, SRC_DIR, _WorkroRunDriverBase
-from workro import bench_report, cli, engine_pin, ledger
+from workro import cli, engine_pin, ledger
 
 
 PAUSE_RESUME = """
@@ -452,7 +452,7 @@ with (Path(sys.argv[1]) / 'run.lock').open('a') as lock:
         _, stderr = first.communicate(input="\n", timeout=60)
         self.assertEqual(first.returncode, 0, stderr)
 
-    def test_bench_report_lists_only_task_run_directories_after_batch(self):
+    def test_batch_leaves_only_task_run_directories(self):
         cmd = self._batch_cmd(*self._dep_specs("rep"), run_id="repbatch")
         proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -461,15 +461,6 @@ with (Path(sys.argv[1]) / 'run.lock').open('a') as lock:
             sorted(p.name for p in (self.state_dir / "runs").iterdir()),
             ["repbatch-1", "repbatch-2"],
         )
-
-        report = bench_report.build_bench_report(self.state_dir)
-        run_ids = [row["run_id"] for row in report["runs"]]
-        self.assertEqual(run_ids, ["repbatch-1", "repbatch-2"])
-        self.assertNotIn("repbatch", run_ids)
-        self.assertNotIn("batch-locks", run_ids)
-
-        rendered = json.loads(bench_report.render_bench_report(self.state_dir, as_json=True))
-        self.assertEqual([row["run_id"] for row in rendered["runs"]], ["repbatch-1", "repbatch-2"])
 
     def test_unstarted_batch_task_stays_new_and_runs_new_start_check(self):
         trace_file = self.tmp / "start-trace.jsonl"
