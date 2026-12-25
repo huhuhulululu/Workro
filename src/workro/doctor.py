@@ -597,10 +597,16 @@ def _check_cloud_table(
         return []
     from . import cursor_cloud
 
-    policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
-    cloud_cfg, _ = cursor_cloud.load_cursor_cloud_config(config_dir, require_script=False)
+    try:
+        policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
+        if policy is None:
+            return []
+        cloud_cfg, _ = cursor_cloud.load_cursor_cloud_config(config_dir, require_script=False)
+    except (OverflowError, UnicodeError):
+        # Out-of-range numbers and unencodable paths can raise during config validation.
+        return []
     table = cloud_cfg.get("cloud_lane_file") if cloud_cfg else None
-    if policy is None or table is None:
+    if table is None:
         return []
     try:
         text = Path(table).read_bytes().decode("utf-8", errors="replace")
