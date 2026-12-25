@@ -83,7 +83,7 @@
 | `pr_url` / `pr_number` | `workro open-pr` 成功载荷 | Workro 开 PR 后返回 |
 | `verdict` | 审查裁决 JSON 五键：`repo`、`base`、`tip`、`diff_sha256`、`verdict` | 通过集：`approve`、`approved`、`pass`、`passed`、`go`、`ok`（`accept.py`） |
 
-**proposed**（便于产品 bot 汇总，非单一 schema 字段）：`handover_status` ← `export` 行的 `status`（`merged` \| `unverified`）；`rework_rounds` ← `export`；`ready_notice` ← `open-pr` 成功时的摘要对象。
+**proposed**（便于产品 bot 汇总，非单一 schema 字段）：`ready_notice` ← `open-pr` 成功时的摘要对象。
 
 ### `workro status` 节点 `state`
 
@@ -111,12 +111,11 @@
 | `dispatch` | `dispatched:false`、`unknown_submitted`、`before_submit_point` | 可重试仅 `failed`/`refused` 且非 `unknown_submitted`；超时/未知保持单派 |
 | `accept` | `accepted:false`、`review_verdict_rejected`、`out_of_scope_change` 等 | 回修实现；审查不通过不 `open-pr` |
 | `open-pr` | `missing_required_check`、`missing_accept` | 先记 `product_check` 通过事件或补依赖合并 |
-| 外部合并 | `export` → `status:unverified` | 产品 bot 自行合并后，靠 `(repo, pr_number)` 合并回执变 `merged` |
 
 ## 命令流（最小闭环）
 
 ```
-intake-handover → plan → (status) → next/route/dispatch → report/accept → open-pr → export
+intake-handover → plan → (status) → next/route/dispatch → report/accept → open-pr
 ```
 
-产品 bot 在 `open-pr` 拿到 `pr_url` 后跑自有检查；**合并由产品 bot 执行**，Workro 仅以账本 `merge` / 外部 `receipt`（`status=merged`）记录合并事实，供 `export` 汇总与外部审计对账。
+产品 bot 在 `open-pr` 拿到 `pr_url` 后跑自有检查；**合并由产品 bot 执行**，Workro 仅以账本 `merge` / 外部 `receipt`（`status=merged`）记录合并事实，供外部审计对账。

@@ -14,7 +14,6 @@ from unittest.mock import patch
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_route import account, digested_policy, lane, limits, orca_remote, rating, review_delivery_env, verified_writer
 from workro import accept_policy, cursor_cloud, dispatch as workro_dispatch, exec_local, route as workro_route
-from workro.export import export_json
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -1137,7 +1136,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual((drv_doc["verdict"], drv_path), ("approve", vpath))
 
-        # 5b) Rejected with findings -> parsed, scrubbed, reaches acceptance, never exported.
+        # 5b) Rejected with findings -> parsed, scrubbed, reaches acceptance, secret never in the ledger.
         self.tearDown(); self.setUp()
         ledger, _, _ = self._setup_claimed_routed_review(item_ref="item-reject")
         code_d, _, sub = self._dispatch_claude_review_via_cli(now=1700000000.0)
@@ -1177,8 +1176,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertTrue(drv_doc["verdict"].startswith("reject:"))
         self.assertIn("missing edge test", drv_doc["verdict"])
-        self.assertNotIn("missing edge test", export_json(self.state))
-        self.assertNotIn(secret_tok, export_json(self.state))
+        self.assertNotIn(secret_tok, (Path(self.state) / "ledger.jsonl").read_text(encoding="utf-8"))
 
         # 5c) Malformed cases -> map to accept_policy.MALFORMED_VERDICT with zero verdict JSON written.
         wrong_nonce, wrong_sha = "9" * 24, "b" * 40

@@ -1549,52 +1549,6 @@ class CliTests(unittest.TestCase):
     def test_status_and_w3_stubs(self):
         self.assertEqual(self.invoke("status")[0], 0)
         self.assertEqual(self.invoke("reconcile")[0], 1)
-        self.assertEqual(self.invoke("export")[0], 0)
-
-    def test_export_end_to_end_stdout_and_output_file(self):
-        Ledger(self.state).append_many([
-            {"type": "handover", "node": "h-1", "repo": "example/repo", "timestamp": "2026-12-09T10:00:00Z"},
-            {"type": "claim", "node": "h-1", "attempt": 1, "fence": 1},
-            {"type": "receipt", "node": "h-1", "attempt": 1, "fence": 1, "status": "failed", "exit_code": 1},
-            {"type": "claim", "node": "h-1", "attempt": 2, "fence": 2},
-            {"type": "pr_opened", "node": "h-1", "repo": "example/repo", "pr_number": 7, "timestamp": "2026-12-09T10:05:00Z"},
-            {"type": "merge", "node": "h-1", "repo": "example/repo", "pr_number": 7, "status": "merged", "exit_code": 0, "timestamp": "2026-12-09T10:20:00Z"},
-        ])
-        lock_path = os.path.join(self.state, "ledger.jsonl.lock")
-        os.unlink(lock_path)
-        code, rows, err = self.invoke("export")
-        self.assertEqual((code, err), (0, ""))
-        self.assertFalse(os.path.exists(lock_path))
-        self.assertEqual(rows, [{
-            "handovers": [{
-                "elapsed_handover_to_merge_s": 1200.0,
-                "handover_id": "h-1",
-                "handover_time": "2026-12-09T10:00:00Z",
-                "merge_time": "2026-12-09T10:20:00Z",
-                "pr_open_time": "2026-12-09T10:05:00Z",
-                "rework_rounds": 1,
-                "status": "merged",
-            }],
-            "summary": {"merged": 1, "total": 1, "unverified": 0},
-        }])
-        out_file = os.path.join(self.tmp.name, "export.json")
-        from io import StringIO
-        out, err_buf = StringIO(), StringIO()
-        with patch("sys.stdout", out), patch("sys.stderr", err_buf):
-            code = cli.main(["export", "--state-dir", self.state, "--output", out_file])
-        self.assertEqual((code, out.getvalue(), err_buf.getvalue()), (0, "", ""))
-        self.assertEqual(json.loads(Path(out_file).read_text(encoding="utf-8")), rows[0])
-
-    def test_export_invalid_state_dir_fails_nonzero(self):
-        bad_state = os.path.join(self.tmp.name, "not-a-dir")
-        Path(bad_state).write_text("x", encoding="utf-8")
-        out_file = os.path.join(self.tmp.name, "never.json")
-        with patch.object(self, "state", bad_state):
-            code, rows, err = self.invoke("export", "-o", out_file)
-        self.assertEqual(code, 2)
-        self.assertIn("directory", err)
-        self.assertIn("directory", rows[0]["error"])
-        self.assertFalse(os.path.exists(out_file))
 
     def test_status_replays_node_state_lease_fence_and_unknown(self):
         ledger = Ledger(self.state)
