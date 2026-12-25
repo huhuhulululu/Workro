@@ -1,542 +1,296 @@
 #!/usr/bin/env python3
-"""Read workro go entry folders and summarize orders, causes, and repairs."""
+"""Report from the run folders of workro go: original orders, causes of trouble, effect of repairs. Read only."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
-_DAY = 86400.0
-_SHA40 = re.compile(r"\b[0-9a-f]{40}\b", re.I)
-_SHA64 = re.compile(r"\b[0-9a-f]{64}\b", re.I)
-_NUM = re.compile(r"\b\d+\b")
-_RUN_ID = re.compile(r"\b[0-9a-f]{8,}\b", re.I)
-
-def _now() -> float:
-    raw = (os.environ.get("WORKRO_FLYWHEEL_NOW") or "").strip()
-    if raw:
-        try:
-            return float(raw)
-        except ValueError:
-            pass
-    return time.time()
-
-
-_NOW: Callable[[], float] = _now
-
-
-def default_state_dir() -> str:
-    raw = (os.environ.get("WORKRO_STATE_DIR") or "").strip()
-    if raw:
-        return os.path.expanduser(raw)
-    cfg = (os.environ.get("WORKRO_CONFIG_DIR") or "").strip()
-    if cfg:
-        return os.path.join(os.path.expanduser(cfg), "state")
-    return os.path.join(os.path.expanduser("~/.config/workro"), "state")
+DAY = 86400.0
+JUDGED_ORDERS, NEWEST = 60, 12
+_REPLACES = re.compile(r"^Replaces:\s*([0-9A-Za-z_-]{8,})", re.M)
+_LOOP = re.compile(r"^Loop: (?!undo )(.+) in ([\w.-]+), before (\d+) of (\d+)[ \t]*$", re.M)
+_UNDO = re.compile(r"^Loop: undo (.+) in ([\w.-]+)[ \t]*$", re.M)
+_HEX = re.compile(r"(?<![0-9a-z])(?:[0-9a-f]{8,}|(?=[a-f]*\d)[0-9a-f]{7})(?![0-9a-z])", re.I)
+_NUMBER = re.compile(r"\d+(?:\.\d+)*")
 
 
 @dataclass
-class RunRec:
-    rid: str
-    path: Path
+class Run:
+    id: str
     repo: str
-    journal: dict
     goal: str
-    started: float
-    ended: float
     status: str
     reason: str
     parent: Optional[str]
-    parts: Dict[str, str]
+    started: float
+    ended: float
     stop: bool
-    events: List[dict] = field(default_factory=list)
+    rows: List[dict]
+    parts: List["Run"] = field(default_factory=list)
+
+    @property
+    def family(self) -> List["Run"]:
+        return [self] + self.parts
 
 
-def _mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
+def default_state_dir() -> str:
+    """The same folder as _state_dir in src/workro/cli.py."""
+    return os.environ.get("WORKRO_STATE_DIR") or os.path.join(os.path.expanduser("~/.config/workro"), "state")
 
 
-def _read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _is_time(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
-def _read_ledger(run_dir: Path) -> List[dict]:
-    rows: List[dict] = []
-    for ledger_path in sorted(run_dir.glob("engine*/ledger.jsonl")):
+def _row_time(row: dict) -> Optional[float]:
+    """The ledger allows a number or a text as the time of a row."""
+    value = row.get("timestamp")
+    if isinstance(value, str):
         try:
-            raw = ledger_path.read_bytes()
-        except OSError:
-            continue
-        if not raw:
-            continue
-        text = raw.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        if text and not text.endswith("\n") and lines:
-            lines = lines[:-1]
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+            value = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    return float(value) if _is_time(value) else None
+
+
+def _read_rows(folder: Path) -> List[dict]:
+    rows = []
+    for path in sorted(folder.glob("engine*/ledger.jsonl")):
+        # What follows the last line feed is a cut line, or nothing.
+        for line in path.read_bytes().split(b"\n")[:-1]:
+            if line.strip():
+                rows.append(json.loads(line.decode("utf-8")))
+    if not all(isinstance(row, dict) for row in rows):
+        raise ValueError("ledger row is not an object")
     return rows
 
 
-def _parse_replaces(goal: str) -> Optional[str]:
-    for line in goal.splitlines():
-        if line.startswith("Replaces:"):
-            tok = line.split(":", 1)[1].strip().split()[0] if ":" in line else ""
-            return tok if len(tok) >= 8 else None
-    return None
+def _read_run(folder: Path) -> Run:
+    path = folder / "journal.json"
+    journal = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(journal, dict) or not isinstance(journal.get("repo"), str) or not journal["repo"]:
+        raise ValueError("invalid journal")
+    ended, started, parent = path.stat().st_mtime, journal.get("started_at"), journal.get("parent")
+    return Run(
+        id=folder.name, repo=journal["repo"], goal=(folder / "goal.md").read_text(encoding="utf-8", errors="replace"),
+        status=str(journal.get("status") or ""), reason=str(journal.get("reason") or ""),
+        parent=parent if isinstance(parent, str) and parent else None,
+        started=float(started) if _is_time(started) else ended, ended=ended,
+        stop=(folder / "stop").exists(), rows=_read_rows(folder))
 
 
-def _hand_events(events: Sequence[dict]) -> bool:
-    for ev in events:
-        if ev.get("status") == "operator_override":
-            return True
-        if ev.get("type") == "operator_stop":
-            return True
-        if ev.get("reason") == "operator_stopped":
-            return True
-    return False
-
-
-def read(entry_root: Path) -> Tuple[List[RunRec], int]:
-    skipped = 0
-    runs: List[RunRec] = []
-    if not entry_root.is_dir():
-        return runs, skipped
-    for child in sorted(entry_root.iterdir()):
-        if not child.is_dir():
+def read(entry: Path) -> Tuple[List[Run], int]:
+    """Return the orders by start time, each with its parts, and the number of unreadable folders."""
+    runs, skipped = {}, 0
+    for folder in sorted(entry.iterdir()) if entry.is_dir() else []:
+        if not folder.is_dir():
             continue
-        journal_path = child / "journal.json"
         try:
-            journal = _read_json(journal_path)
-            goal = (child / "goal.md").read_text(encoding="utf-8", errors="replace")
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            runs[folder.name] = _read_run(folder)
+        except (OSError, ValueError, RecursionError):
             skipped += 1
+    for run in runs.values():
+        if run.parent in runs:
+            runs[run.parent].parts.append(run)
+    return sorted((r for r in runs.values() if not r.parent), key=lambda r: (r.started, r.id)), skipped
+
+
+def _telling_lines(orders: Sequence[Run]) -> Dict[str, set]:
+    lines = {o.id: {s.strip() for s in o.goal.splitlines() if len(s.strip()) > 25} for o in orders}
+    count: Dict[str, int] = {}
+    for own in lines.values():
+        for line in own:
+            count[line] = count.get(line, 0) + 1
+    return {name: {line for line in own if count[line] <= 6} for name, own in lines.items()}
+
+
+def _predecessor(x: Run, earlier: Sequence[Run], telling: Dict[str, set], continued: set) -> Optional[Run]:
+    named = _REPLACES.search(x.goal)
+    if named:
+        return next((y for y in reversed(earlier) if any(r.id.startswith(named.group(1)) for r in y.family)), None)
+    best, best_share = None, 0.4
+    for y in earlier:
+        shorter = min(len(telling[x.id]), len(telling[y.id]))
+        if (not shorter or y.id in continued or y.status == "done" or not (y.status == "refused" or y.stop)
+                or x.started - y.started > 3 * DAY):
             continue
-        repo = journal.get("repo")
-        if not isinstance(repo, str) or "/" not in repo:
-            skipped += 1
-            continue
-        parent = journal.get("parent")
-        if not (isinstance(parent, str) and parent and Path(parent).name == parent and parent != ".."):
-            parent = None
-        parts = journal.get("parts") or {}
-        if not isinstance(parts, dict):
-            parts = {}
-        started = journal.get("started_at")
-        if not isinstance(started, (int, float)):
-            started = _mtime(journal_path)
-        ended = _mtime(journal_path)
-        stop = (child / "stop").exists()
-        events = _read_ledger(child)
-        if parts:
-            for folder in parts.values():
-                if isinstance(folder, str):
-                    part_dir = child.parent / folder
-                    if (part_dir / "stop").exists():
-                        stop = True
-                    events = events + _read_ledger(part_dir)
-        runs.append(
-            RunRec(
-                rid=child.name,
-                path=child,
-                repo=repo,
-                journal=journal,
-                goal=goal,
-                started=float(started),
-                ended=ended,
-                status=str(journal.get("status") or ""),
-                reason=str(journal.get("reason") or ""),
-                parent=parent,
-                parts={k: v for k, v in parts.items() if isinstance(k, str) and isinstance(v, str)},
-                stop=stop,
-                events=events,
-            )
-        )
-    return runs, skipped
+        share = len(telling[x.id] & telling[y.id]) / shorter
+        if share >= best_share:  # Of equal shares the later run wins.
+            best, best_share = y, share
+    return best
 
 
-def _telling_lines(goal: str) -> List[str]:
-    return [ln.strip() for ln in goal.splitlines() if len(ln.strip()) > 25]
+def chain(orders: Sequence[Run]) -> List[List[Run]]:
+    """Join the runs of one original order. Runs that replace the same run stay in one chain, by start time."""
+    telling, continued = _telling_lines(orders), set()
+    chain_of: Dict[str, List[Run]] = {}
+    chains = []
+    for x in orders:
+        earlier = [y for y in orders if y.repo == x.repo and y.started < x.started]
+        y = _predecessor(x, earlier, telling, continued)
+        if y is None:
+            chain_of[x.id] = [x]
+            chains.append(chain_of[x.id])
+        else:
+            continued.add(y.id)
+            chain_of[x.id] = chain_of[y.id]
+            chain_of[x.id].append(x)
+    return chains
 
 
-def _line_pool(runs: Sequence[RunRec]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
-    for run in runs:
-        if run.parent:
-            continue
-        for ln in _telling_lines(run.goal):
-            counts[ln] = counts.get(ln, 0) + 1
-    return counts
+def _hand(run: Run) -> bool:
+    return run.stop or any(row.get("status") == "operator_override" or row.get("type") == "operator_stop"
+                           or row.get("reason") == "operator_stopped" for row in run.rows)
 
 
-def _filtered_lines(goal: str, pool: Dict[str, int]) -> List[str]:
-    return [ln for ln in _telling_lines(goal) if pool.get(ln, 0) <= 6]
+def original_orders(chains: Sequence[List[Run]], now: float, days: int) -> List[str]:
+    out = ["ORIGINAL ORDERS"]
+    for repo in sorted({c[0].repo for c in chains}):
+        for label, low, high in (("recent", now - days * DAY, math.inf), ("prior", now - 2 * days * DAY, now - days * DAY)):
+            chosen = [c for c in chains if c[0].repo == repo and low <= c[0].started < high]
+            delivered = [c for c in chosen if c[-1].status == "done"]
+            alone = [c for c in delivered if len(c) == 1 and not any(map(_hand, c[0].family))]
+            still_open = [c for c in chosen if c[-1].status in ("running", "waiting") and not c[-1].stop]
+            minutes = [(c[-1].ended - c[0].started) / 60 for c in delivered]
+            median = f"{statistics.median(minutes):.1f}" if minutes else "-"
+            out.append(f"{repo} {label}: orders={len(chosen)} delivered={len(delivered)} no_hand={len(alone)} "
+                       f"open={len(still_open)} median_min={median}")
+    return out
 
 
-def _overlap(a: Sequence[str], b: Sequence[str]) -> float:
-    if not a or not b:
+def _judged(order: Run) -> bool:
+    return any(run.status == "refused" or any(
+        row.get("type") == "pr_opened" or row.get("reason") == "review_rework"
+        or row.get("review_verdict") in ("approve", "reject")
+        or (row.get("type") in ("accept", "reject") and row.get("node_type") == "review")
+        for row in run.rows) for run in order.family)
+
+
+def _plain(text: str) -> str:
+    return _NUMBER.sub("#", _HEX.sub("#", " ".join(text.split())))
+
+
+def _rework_minutes(run: Run) -> Optional[float]:
+    """Minutes from the first review_rework to the pull request of the same node, else to the end of the run."""
+    reworks = [row for row in run.rows if row.get("reason") == "review_rework"]
+    if not reworks:
+        return None
+    first = min(reworks, key=lambda row: _row_time(row) or math.inf)
+    start = _row_time(first)
+    if start is None:
         return 0.0
-    sa, sb = set(a), set(b)
-    shorter = a if len(a) <= len(b) else b
-    if not shorter:
-        return 0.0
-    hit = sum(1 for ln in shorter if ln in (sa if shorter is a else sb))
-    return hit / len(shorter)
+    opened = [_row_time(row) for row in run.rows if row.get("type") == "pr_opened"
+              and (not row.get("node") or not first.get("node") or row["node"] == first["node"])]
+    return max(0.0, min((t for t in opened if t is not None and t >= start), default=run.ended) - start) / 60
 
 
-def _continues_to(x: RunRec, y: RunRec, pool: Dict[str, int], continued: Set[str]) -> bool:
-    if x.repo != y.repo or x.rid == y.rid or y.rid in continued:
-        return False
-    rep = _parse_replaces(x.goal)
-    if rep and (y.rid == rep or y.rid.startswith(rep[:8]) or rep.startswith(y.rid[:8])):
-        return True
-    if rep:
-        return False
-    if y.status == "done" and not y.stop:
-        return False
-    if x.started < y.started or x.started - y.started > 3 * _DAY:
-        return False
-    la, lb = _filtered_lines(x.goal, pool), _filtered_lines(y.goal, pool)
-    return _overlap(la, lb) >= 0.4
+def _order_causes(order: Run) -> Dict[str, float]:
+    """Map each cause that hit the order to its minutes. A stop costs the whole time of the refused run."""
+    found: Dict[str, float] = {}
+    for run in order.family:
+        rework = _rework_minutes(run)
+        if rework is not None:
+            found["refused"] = found.get("refused", 0.0) + rework
+        if run.status == "refused" and run.reason and run.reason != "stop_requested":
+            cause = "stop " + _plain(run.reason)
+            found[cause] = found.get(cause, 0.0) + max(0.0, run.ended - run.started) / 60
+    return found
 
 
-def _pick_predecessor(x: RunRec, candidates: Sequence[RunRec], pool: Dict[str, int], continued: Set[str]) -> Optional[str]:
-    best: Optional[Tuple[float, float, str]] = None
-    la = _filtered_lines(x.goal, pool)
-    for y in candidates:
-        if y.rid == x.rid or y.parent:
-            continue
-        rep = _parse_replaces(x.goal)
-        if rep:
-            if y.rid == rep or y.rid.startswith(rep[:8]) or rep.startswith(y.rid[:8]):
-                return y.rid
-            continue
-        if not _continues_to(x, y, pool, continued):
-            continue
-        lb = _filtered_lines(y.goal, pool)
-        share = _overlap(la, lb)
-        key = (share, y.started, y.rid)
-        if best is None or key > best:
-            best = key
-    return best[2] if best else None
+def _is_real(cause: str, hit: Sequence[bool], minutes: float) -> bool:
+    """hit tells for each judged order, newest first, if the cause hit it."""
+    total, half, newest = sum(hit), len(hit) // 2, hit[:NEWEST]
+    return (total >= 5 and sum(hit[:half]) >= 2 and sum(hit[half:]) >= 2
+            and sum(newest) / len(newest) >= total / len(hit) / 2
+            and (minutes >= 10 if cause == "refused" else total * 12 > len(hit)))
 
 
-@dataclass
-class Chain:
-    runs: List[RunRec]
-
-    @property
-    def first(self) -> RunRec:
-        return self.runs[0]
-
-    @property
-    def last(self) -> RunRec:
-        return self.runs[-1]
-
-
-def chain(runs: Sequence[RunRec]) -> List[Chain]:
-    tops = [r for r in runs if not r.parent]
-    by_id = {r.rid: r for r in tops}
-    pool = _line_pool(runs)
-    pred: Dict[str, str] = {}
-    continued: Set[str] = set()
-    for x in sorted(tops, key=lambda r: r.started):
-        pred_id = _pick_predecessor(x, tops, pool, continued)
-        if pred_id:
-            pred[x.rid] = pred_id
-            continued.add(pred_id)
-    children: Dict[str, List[str]] = {}
-    for newer, older in pred.items():
-        children.setdefault(older, []).append(newer)
-    roots = [r for r in tops if r.rid not in pred]
-    chains_out: List[Chain] = []
-    for root in sorted(roots, key=lambda r: r.started):
-        seq = [root]
-        cur = root
-        while children.get(cur.rid):
-            nxt_id = sorted(children[cur.rid], key=lambda i: by_id[i].started)[-1]
-            nxt = by_id[nxt_id]
-            seq.append(nxt)
-            cur = nxt
-        chains_out.append(Chain(seq))
-    return chains_out
-
-
-def _chain_state(ch: Chain) -> str:
-    last = ch.last
-    if last.status == "done":
-        return "delivered"
-    if last.status in ("running", "waiting") and not last.stop:
-        return "open"
-    return "stopped"
-
-
-def _without_hand(ch: Chain) -> bool:
-    if len(ch.runs) != 1:
-        return False
-    if _chain_state(ch) != "delivered":
-        return False
-    r = ch.runs[0]
-    if r.stop or r.parts:
-        return False
-    if _hand_events(r.events):
-        return False
-    return True
-
-
-def orders_block(chains: Sequence[Chain], now: float, days: int) -> List[str]:
-    lines: List[str] = []
-    by_repo: Dict[str, List[Chain]] = {}
-    for ch in chains:
-        by_repo.setdefault(ch.first.repo, []).append(ch)
-    recent_lo, recent_hi = now - days * _DAY, now
-    prior_lo, prior_hi = now - 2 * days * _DAY, now - days * _DAY
-    lines.append("ORIGINAL ORDERS")
-    for repo in sorted(by_repo):
-        for label, lo, hi in (("recent", recent_lo, recent_hi), ("prior", prior_lo, prior_hi)):
-            subset = [c for c in by_repo[repo] if lo <= c.first.started < hi]
-            delivered = [c for c in subset if _chain_state(c) == "delivered"]
-            no_hand = [c for c in delivered if _without_hand(c)]
-            open_n = sum(1 for c in subset if _chain_state(c) == "open")
-            mins: List[float] = []
-            for c in delivered:
-                mins.append(max(0.0, (c.last.ended - c.first.started) / 60.0))
-            med = statistics.median(mins) if mins else None
-            med_s = "-" if med is None else f"{med:.1f}"
-            lines.append(
-                f"{repo} {label}: orders={len(subset)} delivered={len(delivered)} "
-                f"no_hand={len(no_hand)} open={open_n} median_min={med_s}"
-            )
-    return lines
-
-
-def _sanitize_cause(text: str) -> str:
-    text = _SHA64.sub("#", text)
-    text = _SHA40.sub("#", text)
-    text = _RUN_ID.sub("#", text)
-    text = _NUM.sub("#", text)
-    return text
-
-
-def _judged(run: RunRec) -> bool:
-    if run.status == "refused":
-        return True
-    for ev in run.events:
-        if ev.get("type") == "pr_opened":
-            return True
-        if ev.get("type") in ("accept", "reject") and ev.get("node_type") == "review":
-            return True
-    return False
-
-
-def _order_causes(run: RunRec) -> List[Tuple[str, float]]:
-    causes: List[Tuple[str, float]] = []
-    end = run.ended
-    mins = max(0.0, (end - run.started) / 60.0)
-    for ev in run.events:
-        if ev.get("type") == "reject" and ev.get("reason") == "review_rework":
-            t0 = float(ev.get("timestamp") or run.started)
-            pr_t = None
-            for ev2 in run.events:
-                if ev2.get("type") == "pr_opened":
-                    pr_t = float(ev2.get("timestamp") or end)
-            mins = max(0.0, ((pr_t if pr_t is not None else end) - t0) / 60.0)
-            causes.append(("refused", mins))
-            break
-    if run.status == "refused" and run.reason and run.reason != "stop_requested":
-        causes.append((f"stop {run.reason}", mins))
-    return causes
-
-
-def _parse_loops(goal: str, repo: str) -> List[Tuple[str, str, int, int]]:
-    short = repo.split("/", 1)[-1]
-    loops: List[Tuple[str, str, int, int]] = []
-    for line in goal.splitlines():
-        if line.startswith("Loop: undo "):
-            continue
-        if not line.startswith("Loop:"):
-            continue
-        body = line[len("Loop:") :].strip()
-        if " in " not in body or ", before " not in body:
-            continue
-        left, rest = body.split(" in ", 1)
-        repo_bit, tail = rest.split(", before ", 1)
-        if repo_bit.strip() != short:
-            continue
-        if " of " not in tail:
-            continue
-        a_s, b_s = tail.split(" of ", 1)
-        try:
-            loops.append((left.strip(), repo_bit.strip(), int(a_s.strip()), int(b_s.strip())))
-        except ValueError:
-            continue
-    return loops
-
-
-def causes_block(runs: Sequence[RunRec], now: float) -> Tuple[List[str], Dict[str, dict], List[RunRec]]:
-    tops = sorted([r for r in runs if not r.parent], key=lambda r: r.ended, reverse=True)
-    judged = [r for r in tops if _judged(r)][:60]
-    by_repo: Dict[str, List[RunRec]] = {}
-    for r in judged:
-        by_repo.setdefault(r.repo, []).append(r)
-    lines = ["CAUSES"]
-    meta: Dict[str, dict] = {}
-    for repo in sorted(by_repo):
-        lines.append(repo)
-        orders = by_repo[repo]
-        tallies: Dict[str, List[Tuple[RunRec, float]]] = {}
-        for r in orders:
-            for cause, mins in _order_causes(r):
-                key = _sanitize_cause(cause)
-                tallies.setdefault(key, []).append((r, mins))
-        for cause, hits in sorted(tallies.items()):
-            all_n = len(hits)
-            recent = [h for h in hits if h[0] in orders[:12]]
-            recent_n = len(recent)
-            half = max(1, len(orders) // 2)
-            older_half = orders[half:]
-            newer_half = orders[:half]
-            older_hits = [h for h in hits if h[0] in older_half]
-            newer_hits = [h for h in hits if h[0] in newer_half]
-            avg_min = statistics.mean(m for _, m in hits) if hits else 0.0
-            share_all = all_n / len(orders) if orders else 0.0
-            share_12 = recent_n / min(12, len(orders)) if orders else 0.0
-            real = (
-                all_n >= 5
-                and len(older_hits) >= 2
-                and len(newer_hits) >= 2
-                and share_12 >= 0.5 * share_all
-            )
-            if cause == "refused":
-                real = real and avg_min >= 10.0
-            elif cause.startswith("stop "):
-                real = real or recent_n > 1
-            tag = "REAL" if real else "quiet"
-            lines.append(f"{tag} {cause} hits={all_n}/{len(orders)} recent={recent_n} minutes={avg_min:.1f}")
-            meta[f"{repo}\0{cause}"] = {"real": real, "hits": hits, "avg_min": avg_min}
+def causes(orders: Sequence[Run]) -> Tuple[List[str], bool]:
+    """Return the lines of the block, and if a cause is REAL. Minutes are the mean over all judged orders."""
+    out, any_real = ["CAUSES"], False
+    for repo in sorted({o.repo for o in orders}):
+        judged = [o for o in orders if o.repo == repo and _judged(o)]
+        judged = sorted(judged, key=lambda o: (o.ended, o.id), reverse=True)[:JUDGED_ORDERS]
+        found = [_order_causes(o) for o in judged]
+        out.append(f"{repo}: {len(judged)} judged")
+        for cause in sorted({c for f in found for c in f}, key=lambda c: (-sum(c in f for f in found), c)):
+            hit = [cause in f for f in found]
+            minutes = sum(f.get(cause, 0.0) for f in found) / len(judged)
+            real = _is_real(cause, hit, minutes)
+            any_real = any_real or real
+            out.append(f"{'REAL' if real else 'quiet'} {cause} hits={sum(hit)}/{len(hit)} "
+                       f"last{NEWEST}={sum(hit[:NEWEST])} min_per_order={minutes:.1f}")
             if real:
-                for r, _ in sorted(hits, key=lambda t: t[0].ended, reverse=True)[:5]:
-                    lines.append(f"  {r.rid}")
-    return lines, meta, judged
+                out.extend([f"  {o.id}" for o, h in zip(judged, hit) if h][:5])
+    return out, any_real
 
 
-def repairs_block(
-    runs: Sequence[RunRec],
-    cause_meta: Dict[str, dict],
-    judged_by_repo: Dict[str, List[RunRec]],
-    now: float,
-) -> Tuple[List[str], bool, bool, Set[str]]:
-    lines = ["REPAIRS"]
-    any_wait = False
-    any_take_back = False
-    wait_causes: Set[str] = set()
-    undo: Set[Tuple[str, str]] = set()
-    for run in runs:
-        for line in run.goal.splitlines():
-            if not line.startswith("Loop: undo "):
-                continue
-            body = line[len("Loop: undo ") :].strip()
-            if " in " in body:
-                c, repo_bit = body.split(" in ", 1)
-                undo.add((repo_bit.strip(), c.strip()))
-    repairs: List[Tuple[RunRec, str, str, int, int]] = []
-    for run in sorted(runs, key=lambda r: r.ended):
-        if run.parent:
+def _loop_cause(text: str) -> str:
+    cause = _plain(text)
+    return cause if cause == "refused" or cause.startswith("stop ") else "stop " + cause
+
+
+def _verdict(cause: str, hit: Sequence[bool], before: Tuple[int, int], age: float) -> str:
+    """hit tells for each of the next judged orders after the repair, at most the full number, if the cause hit it."""
+    need = 20 if cause == "refused" else 40
+    hits = sum(hit)
+    # Allowed is half of the old share a/b of the full number, so hits / need <= a / b / 2.
+    if hits * 2 * before[1] > need * before[0] if cause == "refused" else hits:
+        return "take back"
+    if len(hit) >= need:
+        return "keep"
+    return "too few orders" if age >= 14 * DAY else "wait"
+
+
+def repairs(orders: Sequence[Run], now: float) -> Tuple[List[str], bool, bool]:
+    """Return the lines of the block, if a repair is in wait, and if one has to be taken back."""
+    out, waits, take_back = ["REPAIRS"], False, False
+    for run in orders:
+        loop = _LOOP.search(run.goal) if run.status == "done" else None
+        if not loop or int(loop.group(4)) == 0:
             continue
-        for cause, _repo_bit, a, b in _parse_loops(run.goal, run.repo):
-            repairs.append((run, run.repo, cause, a, b))
-    for run, repo, cause, a, b in repairs:
-        short = repo.split("/", 1)[-1]
-        key = f"{repo}\0{_sanitize_cause(cause)}"
-        judged = judged_by_repo.get(repo, [])
-        after = [r for r in judged if r.ended > run.ended]
-        need = 20 if cause == "refused" else 40
-        window = after[:need]
-        hit = 0
-        for r in window:
-            for c, _ in _order_causes(r):
-                if _sanitize_cause(c) == _sanitize_cause(cause):
-                    hit += 1
-                    break
-        old_share = 0.0
-        meta = cause_meta.get(key)
-        if meta and judged:
-            old_share = len(meta["hits"]) / len(judged)
-        verdict = "wait"
-        if len(after) >= need:
-            if cause == "refused":
-                new_share = hit / len(window) if window else 0.0
-                verdict = "keep" if new_share <= 0.5 * old_share else "take back"
-            else:
-                verdict = "keep" if hit == 0 else "take back"
-        elif now - run.ended >= 14 * _DAY:
-            verdict = "too few orders"
-        if verdict == "wait":
-            any_wait = True
-            wait_causes.add(key)
-        if verdict == "take back" and (short, cause) not in undo:
-            any_take_back = True
-        lines.append(f"{repo} {_sanitize_cause(cause)} {verdict}")
-    return lines, any_wait, any_take_back, wait_causes
+        cause, name = _loop_cause(loop.group(1)), loop.group(2)
+        # The repair may stand in another repository than the orders that it helps.
+        after = [o for o in orders if o.repo.split("/")[-1] == name and o.started > run.ended and _judged(o)]
+        hit = [cause in _order_causes(o) for o in after][:20 if cause == "refused" else 40]
+        verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - run.ended)
+        undone = any((_loop_cause(c), n) == (cause, name)
+                     for o in orders if o.started > run.ended for c, n in _UNDO.findall(o.goal))
+        waits = waits or verdict == "wait"
+        take_back = take_back or (verdict == "take back" and not undone)
+        repo = ", ".join(sorted({o.repo for o in orders if o.repo.split("/")[-1] == name})) or "unknown repository"
+        out.append(f"{verdict}{' (undone)' if verdict == 'take back' and undone else ''}: {cause} in {repo}, "
+                   f"repair {run.id}, hits={sum(hit)}/{len(hit)}")
+    return out, waits, take_back
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="flywheel.py")
+def main(argv: Optional[Sequence[str]] = None, *, now: Optional[float] = None) -> int:
+    parser = argparse.ArgumentParser(prog="flywheel.py", description=__doc__)
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--days", type=int, default=7)
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit:
-        return 2
-    if args.days < 1:
-        return 2
-    root = Path(args.state_dir or default_state_dir()).expanduser()
-    entry = root / "entry"
-    now = _NOW()
-    runs, skipped = read(entry)
-    chains = chain(runs)
-    out: List[str] = []
-    if skipped:
-        out.append(f"skipped unreadable folders: {skipped}")
-    out.extend(orders_block(chains, now, args.days))
-    cause_lines, cause_meta, judged_list = causes_block(runs, now)
-    out.extend(cause_lines)
-    judged_by_repo: Dict[str, List[RunRec]] = {}
-    for r in judged_list:
-        judged_by_repo.setdefault(r.repo, []).append(r)
-    repair_lines, any_wait, any_take_back, wait_causes = repairs_block(
-        runs, cause_meta, judged_by_repo, now
-    )
-    out.extend(repair_lines)
-    for line in out:
-        print(line)
-    real_any = any(
-        v.get("real") and key not in wait_causes for key, v in cause_meta.items()
-    )
-    if any_wait:
-        return 3
-    if any_take_back:
-        return 0
-    if real_any:
-        return 0
-    return 3
+    args = parser.parse_args(argv)  # A wrong argument ends with 2.
+    if not 1 <= args.days <= 36500:
+        parser.error("--days must be from 1 to 36500")
+    if args.state_dir is not None and not Path(args.state_dir).is_dir():
+        parser.error("--state-dir is not a folder")
+    now = time.time() if now is None else now
+    orders, skipped = read(Path(args.state_dir or default_state_dir()) / "entry")
+    cause_lines, real = causes(orders)
+    repair_lines, waits, take_back = repairs(orders, now)
+    print("\n".join([f"skipped unreadable folders: {skipped}"] + original_orders(chain(orders), now, args.days)
+                    + cause_lines + repair_lines))
+    return 0 if (real or take_back) and not waits else 3
 
 
 if __name__ == "__main__":
