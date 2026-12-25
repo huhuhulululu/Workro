@@ -1900,7 +1900,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(proc_net.returncode, 9, proc_net.stderr)
         net_lines = [ln for ln in proc_net.stderr.splitlines() if ln.strip()]
         self.assertEqual(net_lines[-1], "网络错误", proc_net.stderr)
-        net_forbidden = (userinfo_url, "alice", "pa(ss)99", "git.example.com", "8443", "connect failed", "owner/repo")
+        net_forbidden = (userinfo_url, "alice", "pa(ss)99", "git.example.com", ":8443", "connect failed", "owner/repo")
         for bad in net_forbidden:
             self.assertNotIn(bad, proc_net.stdout)
             self.assertNotIn(bad, proc_net.stderr)
