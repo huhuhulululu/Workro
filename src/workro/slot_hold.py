@@ -566,6 +566,11 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                 claim = nxt
                 rt_ev = {}
                 attempt = int(claim.get("attempt") or 1)
+            if a.retry_failed and any(dispatch.is_settings_refusal(ev, nid) for ev in evs):
+                row = {"type": "supervisor_message", "status": dispatch.LANES_REOPENED, "node": nid,
+                       "attempt": attempt, "fence": claim["fence"], "timestamp": time.time()}
+                history.append(row)
+                evs = [*evs, row]
             failed_set, impl_pl = (cli.failed_lanes_after_submit(evs, nid, attempt, fence=int(evs[ci].get("fence") or 0)) if active_claim else set()), (getattr(a, "implement_placement", None) if nid == impl_id else None)
             decision = rt_ev if (active_claim and not a.retry_failed and impl_pl is None and rt_ev.get("lane") not in failed_set) else {}
             if retryable_backpressure:

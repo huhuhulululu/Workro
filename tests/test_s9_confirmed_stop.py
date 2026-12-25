@@ -362,9 +362,9 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(result.exit_code, code)
         return result, self.ledger.read_events(), Path(calls[0][calls[0].index("--prompt-file") + 1])
 
-    def _assert_rejected(self, code, reason):
+    def _assert_rejected(self, code, reason, status):
         result, events, prompt = self._dispatch(code)
-        self.assertEqual(result.status, "rejected")
+        self.assertEqual(result.status, status)
         self.assertEqual(result.reason, reason)
         self.assertIs(result.submitted, False)
         self.assertFalse(result.retryable)
@@ -380,13 +380,13 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
         self.assertFalse(prompt.exists())
 
     def test_exit_64_rejects_usage_before_submit(self):
-        self._assert_rejected(64, "cursor_cloud_usage")
+        self._assert_rejected(64, "cursor_cloud_usage", "before_submit_point")
 
     def test_exit_65_rejects_secret_scan_before_submit(self):
-        self._assert_rejected(65, "cursor_cloud_secret_shape")
+        self._assert_rejected(65, "cursor_cloud_secret_shape", "rejected")
 
     def test_exit_66_rejects_egress_gate_before_submit(self):
-        self._assert_rejected(66, "cursor_cloud_egress_gate")
+        self._assert_rejected(66, "cursor_cloud_egress_gate", "before_submit_point")
 
     def test_exit_2_keeps_unknown_submit_and_seat(self):
         result, events, _ = self._dispatch(2)
@@ -408,6 +408,14 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
     def test_exit_64_with_agent_output_keeps_seat(self):
         result, events, _ = self._dispatch(64, self._success_output())
         self.assertEqual(result.status, "unknown_submitted")
+        self.assertIsNone(result.submitted)
+        self.assertTrue(result.slot_kept)
+        self.assertEqual(events[-1]["type"], "unknown_submitted")
+        self.assertEqual(dispatch.count_inflight_dispatches(events, "cursor_cloud"), 1)
+
+    def test_exit_66_with_blank_output_keeps_seat(self):
+        result, events, _ = self._dispatch(66, " \n")
+        self.assertEqual((result.status, result.reason), ("unknown_submitted", "cursor_cloud_egress_gate"))
         self.assertIsNone(result.submitted)
         self.assertTrue(result.slot_kept)
         self.assertEqual(events[-1]["type"], "unknown_submitted")

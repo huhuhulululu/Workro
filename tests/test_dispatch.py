@@ -873,6 +873,32 @@ class FailoverCapWaitTests(unittest.TestCase):
         self.assertEqual(with_other.get("reason"), "all_lanes_failed")
         self.assertEqual(with_other.get("excluded"), [other, burned])
 
+    def test_reopened_lanes_forgive_only_earlier_settings_refusals_of_the_node(self):
+        bound = {"node": "writer", "attempt": 1, "fence": 1}
+        failed = lambda reason: dict(bound, type="dispatch_failed", status="pre_submit_failure", lane="lane-a", reason=reason)
+        receipt = lambda reason: dict(bound, type="receipt", state="before_submit_point", status="submit_not_started",
+                                      lane="lane-a", reason=f"before_submit_point:{reason}")
+        row = dict(bound, type="supervisor_message", status="lanes_reopened")
+        usage, gate = "cursor_cloud_usage", "cursor_cloud_egress_gate: refused by policy"
+        cases = (
+            ("usage", [failed(usage), row], False),
+            ("egress gate", [failed(gate), row], False),
+            ("usage receipt", [receipt(usage), row], False),
+            ("egress gate receipt", [receipt(gate), row], False),
+            ("second refusal before a second row", [receipt(gate), failed(gate), row, receipt(usage), failed(usage), row], False),
+            ("no row", [failed(gate)], True),
+            ("vendor refusal", [failed("cursor_cloud_refused"), row], True),
+            ("vendor refusal receipt", [receipt("cursor_cloud_refused"), row], True),
+            ("lane not ready", [failed("lane_not_ready"), row], True),
+            ("row for another node", [failed(gate), dict(row, node="other")], True),
+            ("other supervisor message", [failed(gate), dict(row, status="waiting")], True),
+            ("refusal after the row", [failed(gate), row, failed(gate)], True),
+            ("receipt after the row", [receipt(gate), row, receipt(gate)], True),
+        )
+        for label, events, burned in cases:
+            with self.subTest(case=label):
+                self.assertEqual(workro_dispatch.failed_lanes(events, "writer", 1, fence=1), {"lane-a"} if burned else set())
+
     def test_failed_lane_keeps_busy_local_writer_waiting_until_free(self):
         node = make_node("writer")
         config, snapshot = build_env(

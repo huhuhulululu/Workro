@@ -443,9 +443,23 @@ _NOT_LANE_FAILURE_REASONS = frozenset({
 })
 
 
+# A person can put the cause of these cursor_cloud refusals right. --retry-failed then offers the lane again.
+LANES_REOPENED = "lanes_reopened"
+_SETTINGS_REFUSAL_REASONS = frozenset({"cursor_cloud_usage", "cursor_cloud_egress_gate"})
+
+
+def is_settings_refusal(event, node_id):
+    """Match both rows of such a refusal. A stderr tail can follow the reason code."""
+    if event.get("node") != node_id or not (event.get("type") == "dispatch_failed" or (
+            event.get("type") == "receipt" and event.get("state") == "before_submit_point")): return False
+    return str(event.get("reason")).removeprefix("before_submit_point:").split(":", 1)[0] in _SETTINGS_REFUSAL_REASONS
+
+
 def failed_lanes(events, node_id, attempt, *, fence=None):
-    routes, submits, failed = {}, {}, set()
-    for event in events:
+    routes, submits, failed, events = {}, {}, set(), list(events)
+    reopened = _rfind(events, lambda ev: ev.get("node") == node_id and ev.get("type") == "supervisor_message" and ev.get("status") == LANES_REOPENED)
+    for index, event in enumerate(events):
+        if index < reopened and is_settings_refusal(event, node_id): continue
         number = event.get("attempt")
         if event.get("node") != node_id or type(number) is not int or number > attempt: continue
         if event.get("type") == "dispatch_failed" and event.get("status") == "pre_submit_failure":

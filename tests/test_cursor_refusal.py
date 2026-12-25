@@ -648,7 +648,10 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
         )
         self._assert_driver_recovers_from_refused_rework()
 
-    def _assert_driver_recovers_from_refused_rework(self) -> None:
+    def test_d_driver_goes_on_with_the_next_lane_after_the_egress_gate_refuses(self) -> None:
+        self._assert_driver_recovers_from_refused_rework(gate_refuses=True)
+
+    def _assert_driver_recovers_from_refused_rework(self, *, gate_refuses: bool = False) -> None:
         wrapper = self.tmp / "agy-standin.sh"
         # Seed main + attempt 1 commit on workro/r-impl with Cursor-Task done marker.
         self._setup_real_stack(branch="workro/r-impl", dispatch_script=wrapper)
@@ -678,6 +681,8 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
                     env=env_git, check=True,
                 )
                 srv.finished_agent_id = "bc-d1"
+                if gate_refuses:
+                    policy_file.write_text(json.dumps({REPO_KEY: {"local_only": True}}) + "\n", encoding="utf-8")
                 return 200, {"Content-Type": "application/json"}, json.dumps(
                     {"id": "bc-d1", "target": {"url": "https://cursor.example/agents/bc-d1"}}
                 ).encode("utf-8")
@@ -758,18 +763,25 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
         self.assertIn(f"https://github.com/{REPO_KEY}/pull/99", proc.stdout)
 
         # Loopback server got attempt 1 (base_sha) and attempt 2 (prior branch workro/r-impl), refused attempt 2.
-        self.assertEqual(len(srv.bodies), 2)
+        # The egress gate refuses attempt 2 before the script sends a request.
+        self.assertEqual(len(srv.bodies), 1 if gate_refuses else 2)
         req1 = json.loads(srv.bodies[0].decode("utf-8"))
-        req2 = json.loads(srv.bodies[1].decode("utf-8"))
         self.assertEqual(req1["source"]["ref"], self.base_sha)
-        self.assertEqual(req2["source"]["ref"], "workro/r-impl")
+        if not gate_refuses:
+            req2 = json.loads(srv.bodies[1].decode("utf-8"))
+            self.assertEqual(req2["source"]["ref"], "workro/r-impl")
 
         events = workro_ledger.Ledger(str(self.state_dir)).read_events()
         self.assertFalse(any(ev.get("type") == "unknown_submitted" for ev in events))
         df = [ev for ev in events if ev.get("type") == "dispatch_failed" and ev.get("node") == "r-impl"]
         self.assertEqual(len(df), 1)
-        self.assertEqual((df[0]["lane"], df[0]["attempt"], df[0]["status"], df[0]["reason"]),
-                         ("cursor-cloud", 2, "pre_submit_failure", "cursor_cloud_refused: HTTP 400 invalid_argument"))
+        if gate_refuses:
+            self.assertEqual((df[0]["lane"], df[0]["attempt"], df[0]["status"], df[0]["exit_code"]),
+                             ("cursor-cloud", 2, "pre_submit_failure", 66))
+            self.assertTrue(df[0]["reason"].startswith("cursor_cloud_egress_gate"), df[0]["reason"])
+        else:
+            self.assertEqual((df[0]["lane"], df[0]["attempt"], df[0]["status"], df[0]["reason"]),
+                             ("cursor-cloud", 2, "pre_submit_failure", "cursor_cloud_refused: HTTP 400 invalid_argument"))
         submits = [ev for ev in events if ev.get("type") == "submit" and ev.get("node") == "r-impl"]
         self.assertEqual([(s["attempt"], s["lane"]) for s in submits], [(1, "cursor-cloud"), (2, "agy-cloud-codex")])
         self.assertTrue(any(ev.get("type") == "pr_opened" and ev.get("node") == "r-impl" for ev in events))

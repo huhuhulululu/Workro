@@ -2319,7 +2319,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 )
                 self.assertEqual(
                     (res.status, res.submitted, res.retryable, res.slot_kept, res.reason),
-                    ("rejected", False, False, False, "cursor_task_id_too_long"),
+                    ("before_submit_point", False, False, False, "cursor_task_id_too_long"),
                 )
                 self.assertEqual(len(_parse_call_log(self.fake_log)), calls_before)
                 self.assertEqual(git_ran, [])
@@ -2350,7 +2350,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual(
             (res_bp.status, res_bp.submitted, res_bp.retryable, res_bp.slot_kept, res_bp.reason),
-            ("rejected", False, False, False, "cursor_task_id_too_long"),
+            ("before_submit_point", False, False, False, "cursor_task_id_too_long"),
         )
         self.assertEqual(len(_parse_call_log(self.fake_log)), bp_calls_before)
         self.assertEqual(bp_git_ran, [])

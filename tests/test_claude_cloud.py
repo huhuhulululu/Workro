@@ -199,6 +199,19 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         base.update(overrides)
         return exec_local.DispatchRecord(**base)
 
+    def test_writer_name_over_the_limit_is_a_lane_refusal(self) -> None:
+        name, calls = "a" * (cursor_cloud.MAX_TASK_LEN + 1), []
+        self.assertEqual(len(name), 49)
+        ledger = Ledger(self.state)
+        res = cursor_cloud.execute_cursor_cloud(
+            self._record(node_id=name, task_id=name, branch=f"workro/{name}"),
+            placement="claude_cloud", ledger=ledger, config_dir=self.config_dir, now=1700000000.0,
+            runner=lambda argv, **kwargs: calls.append(argv), git_runner=lambda argv, **kwargs: calls.append(argv),
+        )
+        self.assertEqual((res.status, res.submitted, res.retryable, res.slot_kept, res.reason),
+                         ("before_submit_point", False, False, False, "cursor_task_id_too_long"))
+        self.assertEqual((calls, ledger.read_events()), ([], []))
+
     def _clock(self, start: float = 100.0):
         state = {"now": start}
 

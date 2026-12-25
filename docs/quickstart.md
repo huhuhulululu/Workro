@@ -111,7 +111,7 @@
 | `--state-dir` | 可选（默认 `WORKRO_STATE_DIR` 或 `<config_dir>/state`） | 账本与运行产物目录 |
 | `--risk` | 可选（默认 `small`） | `small`、`normal` 或 `high` |
 | `--run-id` | 可选（默认 `run-<UTC>-<pid>`） | 运行标识；中断续跑或重收远端结果时传原 `--run-id` 与 `--state-dir` |
-| `--retry-failed` | 可选 | 以原 `--run-id` 重试已确认停止的失败节点；避开该节点此前所有失败的通道 |
+| `--retry-failed` | 可选 | 以原 `--run-id` 重试已确认停止的失败节点；避开该节点此前所有失败的通道，但 `cursor_cloud` 以退出码 `64` 或 `66` 拒绝的通道会重新提供 |
 | `--base-branch` | 可选（默认 `main`） | PR 基线分支 |
 | `--base-sha` | 可选（默认目标仓 `HEAD^{commit}`） | 基线提交 SHA |
 | `--plan-file` | 可选（默认 `--task-file`） | 计算 `plan_sha256` 的来源文件 |

@@ -221,7 +221,7 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
             return reply(1, dispatched=False, submitted=False, status="backpressure", reason="external_procs_saturated")
         placement, lane = route["placement"], route["lane"]
         if lane == script.get("unlaunchable"):
-            reason = "remote_dispatch_exec_failed"
+            reason = script.get("refusal", "remote_dispatch_exec_failed")
             pending = [dict(type="claim", status="write_ahead", state="write_ahead", placement=placement, lane=lane),
                        dict(type="receipt", state="before_submit_point", status="submit_not_started",
                             reason=f"before_submit_point:{reason}", placement=placement, lane=lane)]
@@ -892,6 +892,25 @@ class WriterNextAttemptTests(stop_verb.StopVerbTests):
                 self._hold_cloud_claim()
                 self.assertEqual(self.drive(retry_failed=case == "retry failed"), "claude_cloud", self.stderr)
                 self.assertEqual(self._submitted_lanes(), expected)
+
+    def test_retry_failed_offers_a_lane_again_after_its_settings_refusal(self):
+        self.lanes = ["lane-1"]
+        self.assertIsNone(self.drive(dict(DELIVERS, unlaunchable="lane-1", refusal="cursor_cloud_egress_gate")))
+        self._assert_resume_launches_nothing("all_lanes_failed")
+        self.assertEqual(self.drive(DELIVERS, retry_failed=True), "claude_cloud", self.stderr)
+        self.assertEqual(self._submitted_lanes(), [(1, "lane-1")])
+        claims = [(ev["attempt"], ev["fence"]) for ev in self.events("claim") if ev["status"] != "write_ahead"]
+        self.assertEqual([(ev["attempt"], ev["fence"]) for ev in self.events("supervisor_message")
+                          if ev["status"] == "lanes_reopened"], claims)
+        self.assertEqual(len(claims), 1)
+
+    def test_retry_failed_offers_the_refused_lane_again_after_the_next_lane_failed(self):
+        self.kill = ("next", 2)
+        with self.assertRaises(Killed):
+            self.drive(dict(cloud(), unlaunchable="lane-1", refusal="cursor_cloud_usage"), DELIVERS)
+        self.assertEqual(self._submitted_lanes(), [(1, "lane-2")])
+        self.assertEqual(self.drive(retry_failed=True), "claude_cloud", self.stderr)
+        self.assertEqual(self._submitted_lanes(), [(1, "lane-2"), (2, "lane-1")])
 
     def test_rework_writer_after_a_delivery_still_requires_retry_failed(self):
         self.assertEqual(self.drive(DELIVERS), "claude_cloud", self.stderr)
