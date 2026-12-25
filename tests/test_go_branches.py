@@ -6,7 +6,7 @@ import sys
 from unittest import mock
 
 from tests import test_go_scan
-from workro import cli, entry, ship
+from workro import cli, entry, entry_branches, ship
 from workro.ledger import Ledger
 
 REPO = test_go_scan.REPO
@@ -121,6 +121,19 @@ class BranchTests(test_go_scan.ScanFixture):
                     self.git("config", "receive.denyDeletes", value)
                     self.check(reads=1, lines=1)
             self.git("config", "--unset", "receive.denyDeletes")
+            with self.subTest("push cut on the way"):
+                run, pushes = entry_branches.default_runner, []
+
+                def cut_push(command, **options):
+                    if "push" not in command:
+                        return run(command, **options)
+                    pushes.append(command)
+                    return subprocess.CompletedProcess(command, 1, "To remote\nDone\n", "error: RPC failed\n")
+
+                with mock.patch.object(entry_branches, "default_runner", side_effect=cut_push):
+                    for count in (1, 2):  # The second scan asks again.
+                        self.check(reads=1, lines=1)
+                        self.assertEqual(len(pushes), count)
             with self.subTest("open pull requests"):
                 self.pulls = [dict(head=dict(ref="workro/one"), base=dict(ref="claude/one-again")),
                               dict(head=dict(ref="workro/stray"), base=dict(ref="main"))]
