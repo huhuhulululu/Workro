@@ -496,6 +496,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 - 确定没有启动的审查记一行 `dispatch_failed`，换到下一条通道；启动结果不明（`unknown_submitted`）仍停下等人核实。
 - 回收按派发时记录的截止时间等待。到期时审查分支仍指向被审提交，记为裁决缺失（`review_verdict_missing`）。裁决缺失、迟到或不可用（`review_unparseable`）时换下一位审查者。
 - 截止前连续两次看到同一个裁决提交后，引擎将其 SHA 和确认时间保存到 `cursor_meta`。Git 读取失败时，回收以 `cursor_fetch_failed` 拒收且不写账本。即使已过截止时间，重跑 `workro collect <node>` 仍可读取该提交，拉取时会核对远端分支头是否与保存的 SHA 一致。
+- 读取失败（`cursor_fetch_failed`）的回答带 `retryable: true`，驱动会自动再次回收，直到它的时限为止。
 
 ### 9.1 运维配置键与入口约束（`cursor_cloud.load_cursor_cloud_config`、`cursor_cloud._valid_script`）
 

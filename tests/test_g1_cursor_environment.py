@@ -565,6 +565,9 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         self.assertEqual(base_proc.stdout.rstrip("\n").encode("utf-8"), expected_base_raw)
         base_body = json.loads(base_proc.stdout)
         self.assertNotIn("environmentName", base_body["source"])
+        bullets = [ln for ln in base_body["prompt"]["text"].partition("\n\n---\n\n")[0].split("\n") if ln.startswith("- ")]
+        words = ("不 force-push", "不新增依赖", "BSD 工具", "必须全绿才算完成", "Cursor-Task: t1 done", "Cursor-Task: t1 ask", "git ls-remote origin")
+        self.assertEqual([[w for w in words if w in ln] for ln in bullets], [[w] for w in words])
 
         # Dry-run with --environment (no --base) sends environmentName-only source and prepends
         # one fixed default-branch instruction line before the existing preamble.

@@ -2269,10 +2269,15 @@ def compose_cloud_review_prompt(*, repo: str, base: str, branch_to_review: str, 
         f"RECEIPT_SHA: {receipt_sha}", f"NONCE: {nonce}", f"VERDICT_FILE: {verdict_file}", "",
         "Requirements:",
         f"2. Base your review branch directly on commit {receipt_sha} and create exactly ONE commit whose sole parent is {receipt_sha}.",
-        f"3. That commit must add exactly ONE file named {verdict_file} and modify or delete nothing else.",
+        f"3. That commit must add exactly ONE file named {verdict_file} and modify or delete nothing else. "
+        "This is a review: a command that fails is something to report, never something to repair. Push once.",
         "4. The verdict file must be UTF-8 plain text with no control characters (tabs allowed) and these exact first three lines:",
         "VERDICT: APPROVE or VERDICT: REJECT", f"NONCE: {nonce}", f"SHA: {receipt_sha}",
-        "5. Place concise review findings (if any) starting on line 4.",
+        "5. Place concise review findings (if any) starting on line 4. "
+        "A finding is a reason for VERDICT: REJECT only when it demonstrates a violation caused by this revision, "
+        "or a departure from the goal when a goal is given below. "
+        "Preferences, speculation about unsupported inputs, and unrelated baseline defects are notes. "
+        "Write notes from line 4 on as well; with only notes write VERDICT: APPROVE.",
         f"6. {accept_policy.REVIEW_TESTING_INSTRUCTION} The hosted CI runs the full suite.",
     )) + "\n"
 
