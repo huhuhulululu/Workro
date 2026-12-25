@@ -7,16 +7,18 @@ import json
 import os
 import random
 
-from . import dispatch, entry, entry_sweep, exec_local, host_reservations, plan_check, ship
+from . import dispatch, entry, entry_parts, entry_sweep, exec_local, host_reservations, plan_check, ship
 from .accept_core import _normalize_git_sha, default_runner
 
 _GIT_LIMIT_S = 60
 
 
 def _landed(journal):
-    children = journal.get("children")
-    return (journal.get("repo") in entry.GO_REPOS and journal.get("status") == "done" and bool(children)
-            and all(str(child.get("pr")) in journal["merges"] for child in children))
+    children, merges = journal.get("children"), journal.get("merges")
+    return (journal.get("repo") in entry.GO_REPOS and journal.get("status") == "done"
+            and isinstance(children, list) and bool(children) and isinstance(merges, dict)
+            and all(type(child.get("pr")) is int and child["pr"] > 0 and str(child["pr"]) in merges
+                    for child in children))
 
 
 def _tips(directory):
@@ -31,7 +33,8 @@ def _tips(directory):
             else:
                 continue
             # An empty commit in a lease would not mean "at this commit".
-            if isinstance(branch, str) and branch.startswith(("workro/", "claude/")) and _normalize_git_sha(commit):
+            commit = _normalize_git_sha(commit)
+            if commit and isinstance(branch, str) and branch.startswith(("workro/", "claude/")):
                 tips[branch] = commit
     return tips
 
@@ -67,6 +70,9 @@ def _delete(directory, folder, journal):
     ready = {branch: commit for branch, commit in tips.items()
              if branch.startswith(("workro/rev-", "workro/revu-")) or commit in kept}
     refs = {f"refs/heads/{branch}": commit for branch, commit in ready.items() if branch not in used}
+    # A stop can arrive while the scan reads pull requests and fetches their heads.
+    if entry_parts.stopped(directory):
+        raise OSError(errno.ECANCELED, "run stopped")
     if refs:
         lines = git("push", "--porcelain", "--no-verify", *(f"--force-with-lease={ref}:{commit}" for ref, commit in refs.items()),
                     "--", url, *(f":{ref}" for ref in refs)).stdout.splitlines()
@@ -107,7 +113,8 @@ def delete_branches(deps):
                 try:
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     journal = json.load(stream)
-                    if not _landed(journal) or (directory / "branches-deleted").exists():
+                    if (not _landed(journal) or (directory / "branches-deleted").exists()
+                            or entry_parts.stopped(directory)):
                         continue
                 except entry_sweep._READ_ERRORS:
                     continue  # Another scan cleans this run, or the journal is damaged.

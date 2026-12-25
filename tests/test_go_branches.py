@@ -16,7 +16,8 @@ class BranchTests(test_go_scan.ScanFixture):
     def git(self, *args):
         env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         for role in ("AUTHOR", "COMMITTER"):
-            env.update({f"GIT_{role}_NAME": "Example", f"GIT_{role}_EMAIL": "example"})
+            env.update({f"GIT_{role}_NAME": "Example", f"GIT_{role}_EMAIL": "example",
+                        f"GIT_{role}_DATE": "2000-01-01T00:00:00+0000"})
         return subprocess.run(["git", "-C", str(self.remote), *args], env=env, check=True, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, text=True).stdout.strip()
 
@@ -71,7 +72,7 @@ class BranchTests(test_go_scan.ScanFixture):
 
         engines = [Ledger(str(self.case.engine)), Ledger(str(self.directory / "engine-w2"))]
         for engine, branch, commit, status in (
-                (0, "workro/one", early, "completed"), (0, "claude/one-again", first, "completed"),
+                (0, "workro/one", early.upper(), "completed"), (0, "claude/one-again", first, "completed"),
                 (1, "workro/two", second, "completed"), (0, "workro/rev-one", verdicts[0], "completed"),
                 (1, "workro/revu-two", verdicts[1], "completed"), (0, "workro/rv-one", verdicts[2], "completed"),
                 (0, "workro/stray", stray, "completed"), (1, "main", base, "completed"),
@@ -89,14 +90,32 @@ class BranchTests(test_go_scan.ScanFixture):
         merges = {"7": "a" * 40, "8": "b" * 40}
         self.case.doc.update(status="done", reason="ok", auto_resume=False, merges=merges, children=[dict(pr=7), dict(pr=8)])
         for name, changes in (("refused", dict(status="refused")), ("one is not merged", dict(merges={"7": "a" * 40})),
+                              ("merges is a string", dict(merges="178")), ("merges is a list", dict(merges=["7", "8"])),
                               ("no pull request", dict(children=[])), ("product", dict(repo=test_go_scan.OTHER))):
             with self.subTest(name), mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls):
                 self.check(reads=0, lines=0, **changes)
                 self.assertTrue(self.folder.exists())
 
-        with mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls):
+        with mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls) as pages:
+            with self.subTest("stopped split order"):
+                order = self.add("order", status="waiting", parts={"one": self.directory.name}, children=[], merges={})
+                self.case.save(parent=order.name)
+                self.assertEqual(self.command("--state-dir", str(self.case.state), "go", "--stop", order.name)[0], 0)
+                self.check(reads=0, lines=0, parent=order.name)
+                (self.directory / "stop").unlink()  # The order's own stop file still covers this part.
+                self.check(reads=0, lines=0, parent=order.name)
+                self.assertTrue(self.folder.exists())
             with self.subTest("no such pull request head"):
                 self.check(reads=1, lines=1, children=[dict(pr=7), dict(pr=9)], merges=dict(merges, **{"9": "c" * 40}))
+            with self.subTest("stop during cleanup"):
+                def stop_on_read(*args):
+                    (self.directory / "stop").touch()
+                    return self.read_pulls(*args)
+
+                pages.side_effect = stop_on_read
+                self.check(reads=1, lines=1)
+                pages.side_effect = self.read_pulls
+                (self.directory / "stop").unlink()
             for value in ("broken", "true"):
                 with self.subTest(denyDeletes=value):
                     self.git("config", "receive.denyDeletes", value)
