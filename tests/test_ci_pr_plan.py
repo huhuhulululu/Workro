@@ -79,8 +79,7 @@ class PullRequestPlanTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "fixture")
 
-    def plan(self, version):
-        """Return the set of selected targets and the part count for one Python version."""
+    def run_plan(self, version):
         out = Path(tempfile.mkdtemp(dir=self.base))
         env = {
             **self.env,
@@ -94,6 +93,11 @@ class PullRequestPlanTests(unittest.TestCase):
             "WORKRO_GATE_PLAN": str(out / "ci-plan/plan.json"),
         }
         done = subprocess.run(["bash", "-c", self.step], cwd=self.repo, env=env, capture_output=True, text=True)
+        return done, out
+
+    def plan(self, version):
+        """Return the set of selected targets and the part count for one Python version."""
+        done, out = self.run_plan(version)
         self.assertEqual(done.returncode, 0, done.stderr)
         targets = (out / "seen-selection").read_text(encoding="utf-8").split("\0")[:-1]
         return set(targets), (out / "output").read_text(encoding="utf-8")
@@ -120,6 +124,24 @@ class PullRequestPlanTests(unittest.TestCase):
         self.write("src/workro/core.py", "VALUE = 2\n")
         self.commit()
         self.assertEqual(self.plan("3.12"), (set(UBUNTU_PR_ALWAYS_ON_TARGETS), "part_count=1\n"))
+
+    def test_312_stops_before_the_gate_when_the_change_list_cannot_be_read(self):
+        self.write("src/workro/core.py", "VALUE = 2\n")
+        self.write("tests/test_touched.py", "VALUE = 2\n")
+        # Pass the real diff through, but make reading the saved copy fail even as root.
+        tee = self.base / "bin/tee"
+        tee.write_text('#!/bin/sh\nmkdir "$1" && cat\n', encoding="utf-8")
+        tee.chmod(0o755)
+        for changed_s1b in (False, True):
+            with self.subTest(changed_s1b=changed_s1b):
+                if changed_s1b:
+                    self.write(S1B_GO, USES_CORE + "VALUE = 2\n")
+                self.commit()
+                done, out = self.run_plan("3.12")
+                self.assertNotEqual(done.returncode, 0, done.stderr)
+                self.assertIn("pr-changes", done.stderr)
+                self.assertFalse((out / "seen-selection").exists())
+                self.assertFalse((out / "output").exists())
 
     def test_312_plans_like_39_when_s1b_go_itself_changed(self):
         self.write("src/workro/core.py", "VALUE = 2\n")
