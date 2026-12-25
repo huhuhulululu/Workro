@@ -16,6 +16,7 @@ from tests import config_test_dir
 from workro import cli
 from workro import doctor
 from workro import keyallow
+from workro import policy
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1126,6 +1127,53 @@ class DoctorTest(unittest.TestCase):
         self.assertFalse(live["ok"])
         self.assertEqual(live["findings"][0]["severity"], "error")
         self.assertEqual(live["findings"][0]["check"], "grok_vm_prerequisites")
+
+    def _write_cloud_table_base(self, *, status: str) -> Path:
+        self._write_clean_base()
+        lanes = _clean_lanes()
+        lanes["lanes"].append(_lane("cursor-cloud", "cursor", "cursor_cloud", status=status))
+        self._write_json("lanes.json", lanes)
+        repos = {
+            name: {"local_only": False, "source": "operator"}
+            for name in ("example/absent", "example/second", "example/Listed", "example/denied")
+        }
+        repos["example/denied"]["denied_placements"] = ["cursor_cloud"]
+        repos["example/local"] = {"local_only": True, "source": "operator"}
+        repo_policy = {"version": 1, "repos": repos, "legacy_policy_path": "legacy-policy.json"}
+        repo_policy["sha256"] = policy.policy_digest(repo_policy)
+        self._write_json("repo-policy.json", repo_policy)
+        self._write_json("legacy-policy.json", {"repos": repos})
+        table = self.cap_dir / "cloud-table.md"
+        table.write_text("example/absent\n| \tExample/listed | example/second |\n", encoding="utf-8")
+        self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(table)}})
+        return table
+
+    def test_cloud_table_names_each_allowed_repo_without_a_row(self) -> None:
+        table = self._write_cloud_table_base(status="live")
+        code, stdout, stderr = self._invoke()
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout), {"ok": True, "findings": [
+            {
+                "check": "cloud_table_repo_missing",
+                "severity": "warn",
+                "detail": f"repo {repo} may run on cursor_cloud but has no row in the table that local-exec.json "
+                "cursor_cloud.cloud_lane_file names; the dispatch gate refuses it",
+            }
+            for repo in ("example/absent", "example/second")
+        ]})
+        self.assertNotIn(str(table), stdout)
+
+        with table.open("a", encoding="utf-8") as stream:
+            stream.write("| example/absent | row |\n| example/second | row |\n")
+        code, stdout, stderr = self._invoke()
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout), {"ok": True, "findings": []})
+
+    def test_cloud_table_is_not_checked_without_a_live_cursor_cloud_lane(self) -> None:
+        self._write_cloud_table_base(status="entry_present_unprobed")
+        code, stdout, stderr = self._invoke()
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout), {"ok": True, "findings": []})
 
 
 if __name__ == "__main__":
