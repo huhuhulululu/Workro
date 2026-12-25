@@ -1460,6 +1460,66 @@ class EntryWaitTests(unittest.TestCase):
         journal = json.loads(journal_path.read_text())
         self.assertEqual((journal["started_at"], journal["base_sha"], journal["children"][0]["base_sha"]), (started, sha, sha))
 
+    def _assert_stopped_in_wait(self, res, deps, run):
+        self.assertEqual((res["phase"], res["status"], res["reason"]), ("drive", "refused", "stop_requested"))
+        self.assertEqual(res["next_command"], deps.resume_command({"run": run}))
+        self.assertEqual(len(deps._clock.sleeps), 2)
+        self.assertFalse(deps.drive_journals)
+        journal = json.loads((self.state / "entry" / run / "journal.json").read_text())
+        self.assertEqual((journal["reason"], journal["base_sha"]), ("stop_requested", ""))
+
+    def test_stop_during_first_wait_ends_the_run_and_a_resume_goes_on(self):
+        def own():
+            run, = [p.name for p in (self.state / "entry").iterdir() if p != peer]
+            return run
+
+        def stop(poll_no, _secs):
+            if poll_no == 2:
+                self.assertEqual(entry_sweep.stop(self.state, own())[0], 0)
+
+        def merge(poll_no, _secs):
+            if poll_no == 2:
+                self._set_journal(peer, phase="ship", children=[{"pr": 11}], merges={"11": self.current_base})
+
+        deps = self._wait_deps(deadline=30, on_sleep=stop)
+        peer = self._make_peer_run("peer", plan_specs=deps._specs)
+        with self._hold_run_lock(peer):
+            res, _ = self._start(deps)
+            run = own()
+            self._assert_stopped_in_wait(res, deps, run)
+            again = self._wait_deps(deadline=30, on_sleep=merge)
+            res, _ = self._resume(run, again)
+        self.assertEqual((res["reason"], len(again._clock.sleeps)), ("awaiting_ship", 2))
+        self.assertEqual(len(again.drive_journals), 1)
+        self.assertTrue((self.state / "entry" / run / "stop").exists())
+
+        # The first look counts too: a stop during the split with no other run in the way.
+        early = self._wait_deps(specs=[{"id": "beta", "allowed_files": ["src/pkg/beta.py"]}])
+        split = early.split
+
+        def split_then_stop(goal_path, *args):
+            self.assertEqual(entry_sweep.stop(self.state, Path(goal_path).parent.name)[0], 0)
+            return split(goal_path, *args)
+
+        early.split = split_then_stop
+        res, _ = self._start(early)
+        self.assertEqual((res["phase"], res["reason"], early._clock.sleeps), ("drive", "stop_requested", []))
+        self.assertFalse(early.drive_journals)
+
+    def test_second_stop_ends_a_resume_that_began_with_a_stop_file(self):
+        def stop(poll_no, _secs):
+            if poll_no == 2:
+                self.assertEqual(entry_sweep.stop(self.state, "own")[0], 0)
+
+        deps = self._wait_deps(deadline=30, on_sleep=stop)
+        peer = self._make_peer_run("peer", plan_specs=deps._specs)
+        own = self._make_peer_run("own", started_at=1_700_000_005.0, plan_specs=deps._specs)
+        (own / "stop").touch()
+        os.utime(own / "stop", (1_600_000_000, 1_600_000_000))
+        with self._hold_run_lock(peer):
+            res, _ = self._resume("own", deps)
+        self._assert_stopped_in_wait(res, deps, "own")
+
     def _set_journal(self, run_dir, **fields):
         path = run_dir / "journal.json"
         entry._write_json(path, dict(json.loads(path.read_text()), **fields))

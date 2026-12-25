@@ -21,7 +21,6 @@ from unittest.mock import patch
 from tests import synthetic_shapes
 from tests.cli_harness import CliFlowMixin
 from workro import accept_policy, cursor_cloud, dispatch, exec_local, review_entry
-from workro.export import _read_ledger_events, export_json
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -226,16 +225,6 @@ class CloudReviewPureTests(unittest.TestCase):
             f"VERDICT: APPROVE\nSHA: {sha}\nNONCE: {nonce}\n".encode("utf-8"), expected_nonce=nonce, expected_sha=sha
         )
         self.assertEqual((v_ok, f_ok, e_ok), ("approve", None, None))
-
-        # Findings written locally are never present in exports.
-        with tempfile.TemporaryDirectory() as raw_dir:
-            sd = os.path.realpath(raw_dir)
-            ledger = Ledger(sd)
-            ledger.append({"type": "handover", "node": "h-p", "repo": "owner/r", "timestamp": "2026-12-10T10:00:00Z"})
-            ledger.append({"type": "receipt", "node": "h-p", "node_type": "review", "review_verdict": "reject", "review_findings": findings, "timestamp": "2026-12-10T10:01:00Z"})
-            _, exp_evs = _read_ledger_events(sd)
-            self.assertNotIn("L059: finding detail", json.dumps(exp_evs, sort_keys=True))
-            self.assertNotIn("L059: finding detail", export_json(sd))
 
     def test_scrub_finding_shapes_glued_private_ip_root_home_and_single_label_email(self) -> None:
         nonce, sha = "a1b2c3d4e5f6a1b2c3d4e5f6", "a" * 40
@@ -854,9 +843,6 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(list((Path(self.state) / "cursor_scratch").iterdir()), [])
                 rcpt = [ev for ev in ledger.read_events() if ev.get("type") == "receipt"][0]
                 self.assertEqual(rcpt["review_findings"], [f"{sentinel}:\tchecked"])
-                _, exp_evs = _read_ledger_events(self.state)
-                self.assertNotIn(sentinel, json.dumps(exp_evs, sort_keys=True))
-                self.assertNotIn(sentinel, export_json(self.state))
 
     def test_collect_refuses_other_branch_two_commits_wrong_parent_extra_file_and_bad_content(self) -> None:
         # 1) Other branch forged in caller + other branch pushed on remote while recorded branch absent.

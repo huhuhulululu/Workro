@@ -23,7 +23,6 @@ from . import accel_probe, delivery, deploy_hosts, engine_checkout, engine_pin, 
 from . import dispatch as workro_dispatch
 from . import entry_sweep
 from . import doctor as workro_doctor
-from . import export as workro_export
 from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
 from . import route as workro_route
@@ -989,7 +988,6 @@ def _build_parser():
         (("--apply",), {"action": "store_true", "default": False}),
         (("--json",), {"action": "store_true", "default": False}),
     ))
-    _add_args(sub.add_parser("export", parents=[state_again]), ((("-o", "--output"), {"default": None}),))
     _add_args(sub.add_parser("bench-report", parents=[state_again]), ((("--json",), {"action": "store_true"}), "--config-dir"))
     occupancy_cmd = sub.add_parser("occupancy", help="Show per-host occupancy, or hold and release a manual entry.")
     occupancy_sub = occupancy_cmd.add_subparsers(dest="occupancy_action", required=True)
@@ -2795,15 +2793,6 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             else:
                 sys.stdout.write(workro_lane_probe.format_probe_report(report))
             return 0 if report["ok"] else 1
-        if args.command == "export":
-            payload = workro_export.export_json(args.state_dir or _state_dir())
-            if args.output is not None:
-                fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload + "\n")
-            else:
-                print(payload)
-            return 0
         if args.command == "bench-report":
             raw_cfg = args.config_dir or os.environ.get("WORKRO_CONFIG_DIR")
             explicit_cfg = raw_cfg.strip() if isinstance(raw_cfg, str) and raw_cfg.strip() else None
