@@ -104,6 +104,20 @@ class CoverageTests(ScanFixture):
         self.assertEqual(self.launched()["beside"][0], str(self.case.state))
         self.assertEqual(self.launched()["alone"][0], str(default))
 
+    def test_background_runs_outlive_the_chat_that_started_them(self):
+        with mock.patch.dict(os.environ, dict(ORCA_PROVIDER_TREE="chat-tree")):
+            self.launch.reset_mock()
+            self.assertEqual(self.scan(), {"example": "resume"})
+            resume_env = self.launch.call_args.kwargs["env"]
+            self.assertNotIn("ORCA_PROVIDER_TREE", resume_env)
+            self.assertEqual([resume_env[name] for name in cli.ORCA_SESSION_ENV], ["caller", "synthetic"])
+            args = cli._build_parser().parse_args(["go", "--resume", "example"])
+            deps = cli._GoDeps(args, self.case.state, None, None, None, None)
+            deps.start_part(self.directory)
+            part_env = self.launch.call_args.kwargs["env"]
+            self.assertNotIn("ORCA_PROVIDER_TREE", part_env)
+            self.assertEqual([part_env[name] for name in cli.ORCA_SESSION_ENV], ["caller", "synthetic"])
+
     def test_repo_that_is_no_longer_admitted(self):
         self.case.save(repo="example/removed")
         reason = entry_bot_repo.decide("example/removed")[1]
@@ -250,9 +264,10 @@ class ScanSoonTests(ScanFixture):
     def test_the_detached_command(self):
         link = self.case.root / "config-link"
         link.symlink_to(self.cfg)
-        others = {key: value for key, value in os.environ.items() if not key.startswith("WORKRO_")}
+        others = {key: value for key, value in os.environ.items()
+                  if not key.startswith("WORKRO_") and key != "ORCA_PROVIDER_TREE"}
         env = dict(others, WORKRO_CONFIG_DIR=str(link), WORKRO_STATE_DIR=str(self.case.root / "driver"),
-                   WORKRO_DEPLOY_ROOT="other")
+                   WORKRO_DEPLOY_ROOT="other", ORCA_PROVIDER_TREE="chat-tree")
         SCAN_SOON(env)
         (cmd,), options = self.launch.call_args
         self.assertEqual(cmd[1:], ["go", "--sweep", "--detached"])

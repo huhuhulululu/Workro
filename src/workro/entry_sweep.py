@@ -642,11 +642,16 @@ def _launch(directory, journal, executable, env, session_error):
     return "resume"
 
 
+def without_orca_provider_tree(env):
+    """Drop ORCA_PROVIDER_TREE so background work is not stopped when its starter chat ends."""
+    return {k: v for k, v in env.items() if k != "ORCA_PROVIDER_TREE"}
+
+
 def spawn(directory, executable, env, *options):
     """Start a detached resume of one run, with its output in the folder of the run."""
     cmd = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", directory.name, *options]
     with (directory / "resume.log").open("ab") as output:
-        return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+        return subprocess.Popen(cmd, env=without_orca_provider_tree(env), stdin=subprocess.DEVNULL, stdout=output,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
 
@@ -677,8 +682,8 @@ def check(deps):
 
 def child_env(env):
     """Drop the WORKRO_ variables of the caller from env, but keep its configuration folder."""
-    return {**{k: v for k, v in env.items() if not k.startswith("WORKRO_")},
-            "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())}
+    return without_orca_provider_tree({**{k: v for k, v in env.items() if not k.startswith("WORKRO_")},
+                                       "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())})
 
 
 def _release_reviews(directory, executable, env):
