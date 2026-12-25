@@ -867,8 +867,9 @@ run_pytest() {
 
 collect() {
   local rc=0
-  # -rs reports a module that skips itself; it has no node ids, so it would vanish from the plan.
-  "$pytest_python" -m pytest --collect-only -q -rs --disable-warnings -p no:cacheprovider --color=no "$@" \
+  # The s in -rsE reports a module that skips itself; it has no node ids, so it would vanish from the plan.
+  # The E names a file that cannot be loaded, so its error can go back to the writer.
+  "$pytest_python" -m pytest --collect-only -q -rsE --disable-warnings -p no:cacheprovider --color=no "$@" \
     > "$scratch/collect.log" || rc=$?
   # Each requested phase must supply node IDs, even if another phase collected tests.
   if [[ "$rc" -ne 0 ]] || grep -q '^SKIPPED ' "$scratch/collect.log" ||

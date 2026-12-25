@@ -190,6 +190,41 @@ class RedCiTests(unittest.TestCase):
         self.assertEqual(self.reads, [(job_id, FLAG) for job_id in (101, 102, 201, 202)])
         self.assertEqual(res.decision["verify_failure_summary"]["lines"], [serial, common])
 
+    def test_file_that_cannot_be_loaded_goes_back_with_its_import_error(self):
+        log = "\ufeff" + "".join(f"2026-01-01T00:00:01.1234567Z {line}\n" for line in (
+            "tests/test_good.py::test_ok",
+            "",
+            "==================================== ERRORS ====================================",
+            "______________________ ERROR collecting tests/test_bad.py ______________________",
+            "ImportError while importing test module 'tests/test_bad.py'.",
+            "tests/test_bad.py:1: in <module>",
+            "    from workro import gone",
+            "E   ImportError: cannot import name 'gone' from 'workro'",
+            "=========================== short test summary info ============================",
+            "SKIPPED [1] tests/test_skipped.py:2: synthetic",
+            "ERROR tests/test_bad.py",
+            "!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!",
+            "1 test collected, 1 error in 0.07s",
+            "merge-gate: test collection failed, collected no tests or skipped a module (exit=2)"))
+        self._first_red({201: log, 202: log}, check_run(201, name="plan (py3.9)"),
+                        check_run(202, name="plan (py3.12)"))
+        res = self._settle()
+        self.assertEqual((res.reason, res.accepted), ("verify_failed", False))
+        self._assert_ended_at_once()
+        self.assertEqual(res.decision["verify_failure_summary"]["lines"], ["ERROR tests/test_bad.py"])
+        text, _ = accept_policy.format_verify_failure_feedback(res.decision, failed_command=res.failed_command)
+        self.assertIn("ImportError: cannot import name 'gone' from 'workro'", text)
+        self.assertIn("SKIPPED [1] tests/test_skipped.py:2", text)
+        self.assertNotIn("tests/test_good.py", text)
+
+    def test_excerpt_starts_at_the_errors_before_the_failures(self):
+        self.logs = {101: "setup\n=== ERRORS ===\nE   RuntimeError: broken fixture\n"
+                          "=== FAILURES ===\nE   AssertionError: wrong value\n=== short test summary info ===\n"
+                          "FAILED tests/test_mod.py::test_a - AssertionError\nERROR tests/test_mod.py::test_b\n"}
+        text = red_ci.failed_tests_text(self.hosted, PR, TIP)
+        self.assertIn("RuntimeError: broken fixture", text)
+        self.assertIn("AssertionError: wrong value", text)
+
     def test_first_red_without_agreement_reads_once_and_reruns_when_completed(self):
         same, new = pytest_log("test_same"), "part (py3.12, 1)"
         once = [(201, FLAG), (202, FLAG)]

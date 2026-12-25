@@ -177,7 +177,7 @@ if len(argv) >= 2 and argv[0] == "-m" and argv[1] == "pytest" and "--collect-onl
     sys.path.insert(0, os.environ["TEST_REPO_ROOT"])
     sys.path.insert(0, os.path.join(os.environ["TEST_REPO_ROOT"], "src"))
     from tests.test_run_full_suite import _collect_node_ids_via_unittest
-    selection = [a for a in argv if a not in ("--collect-only", "-rs") and not a.startswith("--color") and a != "-p" and a != "no:cacheprovider"]
+    selection = [a for a in argv if a not in ("--collect-only", "-rsE") and not a.startswith("--color") and a != "-p" and a != "no:cacheprovider"]
     for nid in _collect_node_ids_via_unittest([selection]):
         print(nid)
     sys.exit(0)
