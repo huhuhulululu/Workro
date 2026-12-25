@@ -1,0 +1,20 @@
+VERDICT: REJECT
+NONCE: 863f069513a9d90f693a7b75
+SHA: 6f39c58c644927fd0669ebb7a466ce5b09a16654
+Task text and original goal: no difference found.
+
+1. BLOCK - size limit. Location: src/workro/entry_sweep.py:690-719 and tests/test_go_scan.py (second commit).
+   Invariant: "At most 100 added lines."
+   Reproducer: git diff --numstat 8e294196 6f39c58c gives 57 + 125 = 182 added lines. The first commit (47e4e87) adds exactly 100; the second one takes the change over the limit. Source is 57 added lines against the stated 22.
+
+2. BLOCK - the start of the command was replaced. Location: src/workro/entry_sweep.py:690-719, 739-748.
+   Invariant: "The look at _locks_free, the lock of the ledger and the start of the command stay."
+   Reproducer: run one scan over a stopped run with an open local review. BASE starts [executable, "--state-dir", ..., "release", ...]. This commit starts [sys.executable, "-I", "-B", "-c", _RELEASE, src, version, ...], which swaps cli.Ledger at run time so that the CLI re-enters a lock already held. The present stopped-review path changes too, and the helper of the present test had to change its expected command.
+
+Context for the owner (not a further finding): the guard in the second commit answers a real fault. At 47e4e87, a release by node name that runs after attempt 2 of the writer timed out at worker-start returned 0, wrote worker_release operator_override for attempt 2 and made no call to Orca. The order wants such a start to stay with a person. So the guard should not simply be dropped: either fit an equivalent check into the limits, or have the owner raise the limit and allow the changed start.
+
+Checked, no defect found:
+- All three Verify commands pass (35, 73 and 23 tests, Python 3.13; 3.9 was not run).
+- The real child process with a stand-in orca on PATH re-enters the lock without hanging. With a live worker, and with a reply that lacks the task id, it exits 1 and the seat stays taken. The success path in a real child process was not run; the unit test covers it in process.
+- Selection of finished workers, the remaining unknown rows, the second look and the notice rule follow the order.
+- Only the two allowed files changed; no secret or private name seen in the diff or commit messages.
