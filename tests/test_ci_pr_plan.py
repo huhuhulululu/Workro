@@ -143,6 +143,29 @@ class PullRequestPlanTests(unittest.TestCase):
                 self.assertFalse((out / "seen-selection").exists())
                 self.assertFalse((out / "output").exists())
 
+    def test_312_stops_before_the_gate_when_the_change_list_is_malformed(self):
+        self.write("src/workro/core.py", "VALUE = 2\n")
+        self.write("tests/test_touched.py", "VALUE = 2\n")
+        self.commit()
+        tee = self.base / "bin/tee"
+        tee.write_text('#!/bin/sh\ncp -- "$BAD_CHANGES" "$1" && cat\n', encoding="utf-8")
+        tee.chmod(0o755)
+        bad_file = self.base / "bad-changes"
+        for label, payload in (
+            ("unterminated", b"M\0tests/test_touched.py"),
+            ("truncated_rename", b"R100\0tests/test_old_name.py\0"),
+            ("unknown_status", b"X\0tests/test_touched.py\0"),
+            ("score_over_100", b"R101\0tests/test_old_name.py\0tests/test_new_name.py\0"),
+        ):
+            with self.subTest(case=label):
+                bad_file.write_bytes(payload)
+                self.env["BAD_CHANGES"] = str(bad_file)
+                done, out = self.run_plan("3.12")
+                self.assertNotEqual(done.returncode, 0, done.stderr)
+                self.assertIn("pr-changes", done.stderr)
+                self.assertFalse((out / "seen-selection").exists())
+                self.assertFalse((out / "output").exists())
+
     def test_312_plans_like_39_when_s1b_go_itself_changed(self):
         self.write("src/workro/core.py", "VALUE = 2\n")
         self.write(S1B_GO, USES_CORE + "VALUE = 2\n")
