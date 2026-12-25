@@ -490,6 +490,13 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 `cursor_cloud` 是由 `src/workro/cursor_cloud.py` 实现的薄适配落点：`workro dispatch`（`dispatch.py`）在路由到 `placement == "cursor_cloud"` 时调用 `cursor_cloud.execute_cursor_cloud`，`workro collect <node>`（`cli.py`）调用 `cursor_cloud.collect_cursor_cloud`。
 
+审查节点也可以走这个落点，分别调用 `execute_cursor_cloud_review` 和 `collect_cursor_cloud_review`：
+
+- 列在 `cursor_cloud.environments` 里的通道不接审查；`cursor_cloud` 配置读不出或没有派发脚本时，所有 Cursor 通道都不接审查。
+- 确定没有启动的审查记一行 `dispatch_failed`，换到下一条通道；启动结果不明（`unknown_submitted`）仍停下等人核实。
+- 回收按派发时记录的截止时间等待。到期时审查分支仍指向被审提交，记为裁决缺失（`review_verdict_missing`）。裁决缺失、迟到或不可用（`review_unparseable`）时换下一位审查者。
+- 截止前连续两次看到同一个裁决提交后，引擎将其 SHA 和确认时间保存到 `cursor_meta`。Git 读取失败时，回收以 `cursor_fetch_failed` 拒收且不写账本。即使已过截止时间，重跑 `workro collect <node>` 仍可读取该提交，拉取时会核对远端分支头是否与保存的 SHA 一致。
+
 ### 9.1 运维配置键与入口约束（`cursor_cloud.load_cursor_cloud_config`、`cursor_cloud._valid_script`）
 
 `cursor_cloud` 从 `WORKRO_CONFIG_DIR/local-exec.json` 的顶层 `cursor_cloud` 对象读取以下运维键（同时通过 `exec_local.load_local_exec_config` 读取 `repo_push_urls`、`repos` 与 `entries.git_cmd`）：
@@ -497,7 +504,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 | 键 | 是否必填 / 默认值 | 说明与校验规则 |
 |---|---|---|
 | `dispatch_script` | 派发必填（`require_script=True`）；回收可选（`require_script=False`） | 已安装的 Cursor 派发脚本绝对路径（占位示例 `/path/to/cursor-dispatch.sh`）。经 `cursor_cloud._valid_script` 与 `remote_adapter.validate_entry_path` 校验：必须为绝对路径、不含 `..`、不是 shell/解释器启动器、不含密钥形态；路径祖先不得含符号链接（仅放行解析到 `/private/...` 的系统符号链接 `/tmp`、`/var`、`/etc`）；`os.lstat` 必须为常规文件（`S_ISREG`，拒绝符号链接及非普通文件），且 `check_exec=True` 时须具备可执行权限 |
-| `base` | 可选（默认 `None`） | 派发前用于解析起始提交并核验已提交 `AGENTS.md` 摘要的基线分支/引用标识（优先级：`node["base"]` > `cursor_cloud.base` > `dispatch.base_sha`，经 `remote_dispatch._valid_tok` 校验）；实际传给脚本 `--base` 的是已核验的不可变起始提交 SHA（`start_sha`），而非可变分支名 |
+| `base` | 可选（默认 `None`） | 派发前用于解析起始提交并核验已提交 `AGENTS.md` 摘要的基线分支/引用标识（优先级：`node["base"]` > `cursor_cloud.base` > `dispatch.base_sha`，经 `remote_dispatch._valid_tok` 校验）；首次派发传给脚本 `--base` 的是已核验的起始提交 SHA（`start_sha`）；返工传上一轮的分支名，审查传被审分支名，因为云端拒绝不在 `main` 上的提交 |
 | `wait_timeout_s` | 可选（默认 `5400.0`，即 `DEFAULT_WAIT_TIMEOUT_S`） | 回收阶段等待远端分支头稳定的超时秒数，须为 `0 < v <= 86400.0` 的数值（拒绝布尔值） |
 | `poll_s` | 可选（默认 `15.0`，即 `DEFAULT_POLL_S`） | 回收阶段 `git ls-remote` 轮询间隔秒数，须为有限数值且 `0 < v <= 3600.0`（拒绝布尔值） |
 
@@ -542,7 +549,7 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 ### 9.2 无 Shell 直接调用与执行隔离（`cursor_cloud._run_script`、`cursor_cloud.execute_cursor_cloud`）
 
-- **无 Shell 直接执行**：`cursor_cloud._run_script` 直接使用 `subprocess.run(list(argv), ...)`（`shell=False`）调用已安装的 Cursor 派发脚本，不经过任何 shell 解析；参数顺序为 `[dispatch_script, "--repo", repo, "--task", task, "--prompt-file", spec_file, "--model", model, "--base", start_sha, "--purpose", eff_purpose]`，其中 `--base` 始终传入已完成 `AGENTS.md` 摘要核验的不可变起始提交 SHA（`start_sha`）。
+- **无 Shell 直接执行**：`cursor_cloud._run_script` 直接使用 `subprocess.run(list(argv), ...)`（`shell=False`）调用已安装的 Cursor 派发脚本，不经过任何 shell 解析；参数顺序为 `[dispatch_script, "--repo", repo, "--task", task, "--prompt-file", spec_file, "--model", model, "--base", start_sha, "--purpose", eff_purpose]`，其中 `--base` 在首次派发时是已完成 `AGENTS.md` 摘要核验的起始提交 SHA（`start_sha`），返工（通道没有命名环境时）和审查时是分支名。审查另加 `--no-tail --no-tail-reason "review delivers one verdict file"`。
 - **执行前 inode 复核**：`execute_cursor_cloud` 在写入 spec/claim 前以 `os.lstat` 记录脚本 `(st_dev, st_ino)`，`_run_script` 在启动子进程前再次调用 `_valid_script` 并复核 `(st_dev, st_ino)` 一致，防止派发前脚本被替换为符号链接或其他文件。
 - **显式环境变量白名单**：`cursor_cloud._clean_env` 仅透传 `_ENV_ALLOW`（`PATH`、`HOME`、`TMPDIR`、`LANG` 与 `LC_ALL`/`LC_CTYPE`/`LC_COLLATE`/`LC_MESSAGES`/`LC_MONETARY`/`LC_NUMERIC`/`LC_TIME`），不透传宿主凭据变量；argv 亦禁止 NUL 与密钥形态（`secret_in_argv`）。
 - **写前独占声明与派前头探测**：调用脚本前会在 `<state_dir>/cursor_claims/` 独占写入 `in-flight.json`（崩溃残留声明以 `prior_attempt_pending_claim` 拦截重复派发），并先用 `cursor_cloud._poll_ls_remote`（`strict=True`）精确查询 `refs/heads/workro/<task>` 记录 `pre_head`；成功时将 `owned_files`、`base_sha`、`pre_head` 写入 `<state_dir>/cursor_meta/`，并在账本 `submit` 事件的 `reason` 记 `pre_head:<sha>` 或 `pre_head:absent`。返回结果与账本均不写入 `spec_file` 绝对路径。
