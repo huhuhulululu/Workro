@@ -19,7 +19,7 @@ _CI_COMMAND = "full CI on GitHub"
 _NO_ANSWER = (ship.Refused, LookupError, TypeError, AttributeError, ValueError)
 
 _LOG_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
-_FAILURES_LINE = re.compile(r"^=+ FAILURES =+$")
+_REPORT_LINE = re.compile(r"^=+ (?:ERRORS|FAILURES) =+$")
 _NAMED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+tests/[^:\s]+\.py(?=::|\s|$)")
 _PY_VERSION = re.compile(r"\bpy\d+\.\d+")  # As in "part (py3.9, 1)".
 
@@ -222,5 +222,5 @@ def _parse_failures(log):
         return set(), []
     # A suite ERROR can precede the FAILURES header of a later serial pytest run.
     names = {lines[index].split(" - ", 1)[0] for index in named}
-    start = next((index for index, line in enumerate(lines[:named[-1]]) if _FAILURES_LINE.match(line)), named[0])
+    start = next((index for index, line in enumerate(lines[:named[-1]]) if _REPORT_LINE.match(line)), named[0])
     return names, lines[start:named[-1] + 1]

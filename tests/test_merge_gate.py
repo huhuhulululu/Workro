@@ -68,7 +68,7 @@ def node_ids(path):
 
 if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
     phase = "collect"
-    assert {"-q", "--color=no"} < set(args) and "no:cacheprovider" in args
+    assert {"-q", "-rsE", "--color=no"} < set(args) and "no:cacheprovider" in args
     collecting = "serial" if "tests/test_workro_run.py" in args else "suite"
     if os.environ.get("EMPTY_COLLECTION") == collecting:
         print("no tests collected in 0.01s")
@@ -92,6 +92,9 @@ if hosted and args[:2] == ["-m", "pytest"] and "--collect-only" in args:
                 print("\\n".join(node_ids(target)))
     if os.environ.get("SKIP_PHASE") == "collect":
         print("SKIPPED [1] tests/test_gone.py:1: synthetic")
+    if os.environ.get("BROKEN_COLLECTION") == collecting:
+        print("ERROR tests/test_broken.py")
+        sys.exit(2)
     if os.environ.get("COLLECT_WARNING"):
         print('  warnings.warn("old suite::case selector")')
 elif hosted and args[:2] == ["-m", "pytest"]:
@@ -1040,6 +1043,18 @@ class CIFanOutTests(_HostedGateFixture):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("exit=5", result.stderr)
                     self.assertFalse(self.plan_path.exists())
+
+    def test_plan_stays_red_and_names_a_file_that_cannot_be_loaded(self):
+        self.suite("alpha")
+        for options in ({"BROKEN_COLLECTION": "suite"},
+                        {"BROKEN_COLLECTION": "suite", "SKIP_PHASE": "collect"},
+                        {"BROKEN_COLLECTION": "serial"}):
+            with self.subTest(**options):
+                result = self.ci_call("plan", **options)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("ERROR tests/test_broken.py", result.stderr.splitlines())
+                self.assertIn("exit=2", result.stderr)
+                self.assertFalse(self.plan_path.exists())
 
     def test_fixed_node_overlapping_a_module_must_exist_and_run_once(self):
         self.suite("alpha")
