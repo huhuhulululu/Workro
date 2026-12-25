@@ -5,13 +5,36 @@ set -euo pipefail
 # indexes, plan, part, or join. WORKRO_GATE_PART_COUNT overrides the default of 8 parts
 # (1 for single-part CI selections, or >= 3 for fan-out).
 PART_COUNT=8
-# A timed whole file that weighs more than its case count gets a line
-# "# weight <path> <positive-integer>".
+# A line "# weight <path> <seconds>" holds the measured seconds of a whole file of 50 seconds or
+# more. Any other whole file weighs its number of cases.
 # A line "# weight <node-id> <seconds>" holds the measured time of one case of the two files that
 # are planned by case. The lines may be old: a missing case gets a middle weight and an unknown
 # name is ignored.
 # gate-weights: start
-# weight tests/test_s9_vm_writer_e2e.py 65
+# weight tests/test_s9_vm_writer_e2e.py 191
+# weight tests/test_red_verify_rework.py 185
+# weight tests/test_s9_rework_family.py 183
+# weight tests/test_early_ci.py 183
+# weight tests/test_keyless_entry.py 165
+# weight tests/test_w4_regate.py 157
+# weight tests/test_s9_review_leg_deadline.py 147
+# weight tests/test_s9_g1_push.py 118
+# weight tests/test_s9_slot_hold.py 116
+# weight tests/test_ci_macos_scope.py 105
+# weight tests/test_workro_run_intake.py 104
+# weight tests/test_s9_peer_writer.py 100
+# weight tests/test_entry_sweep.py 99
+# weight tests/test_ci_select.py 95
+# weight tests/test_remote_dispatch.py 94
+# weight tests/test_suite_entry_vm.py 83
+# weight tests/test_merge_gate.py 79
+# weight tests/test_s1a_run_lock.py 77
+# weight tests/test_s358_data_level.py 76
+# weight tests/test_suite_entry_vm_real_helper.py 75
+# weight tests/test_automerge.py 67
+# weight tests/test_s9_agy_cloud_ask.py 56
+# weight tests/test_s9_rework_writer_fallback.py 55
+# weight tests/test_cursor_refusal.py 53
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_kill_resume_refusals_and_old_journals 76
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_fanout_fanin 74
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_three_waves_risk_checkout_and_no_deps 66
@@ -625,6 +648,9 @@ def write_share(path, run_id, attempt, tree, index, scratch):
     scratch = Path(scratch)
     suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]
     serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]
+    # pytest starts the files in this order: single cases first, then the slowest whole file.
+    weights = read_weights()
+    suite_items.sort(key=lambda item: (0, 0) if '::' in item else (1, -weights.get(item, plan['files'][item])))
     (scratch / 'share-suite').write_bytes(b''.join(item.encode() + b'\0' for item in suite_items))
     (scratch / 'share-serial').write_bytes(b''.join(item.encode() + b'\0' for item in serial_items))
     if part['leak']:
@@ -917,7 +943,7 @@ if [[ "$mode" == part ]]; then
       share_suite=()
       while IFS= read -r -d '' item; do share_suite+=("$item"); done < "$scratch/share-suite"
       if [[ "$checkout_mode" == 0 ]] || "$pytest_python" -c 'import xdist' >/dev/null 2>&1; then
-        suite_summary="$(run_pytest suite -n auto --dist loadfile "${share_suite[@]}")" || suite_rc=$?
+        suite_summary="$(run_pytest suite -n auto --dist loadfile --no-loadscope-reorder "${share_suite[@]}")" || suite_rc=$?
       else
         echo "pytest-xdist unavailable; falling back to serial pytest."
         suite_summary="$(run_pytest suite "${share_suite[@]}")" || suite_rc=$?
