@@ -1,11 +1,10 @@
 Title: 合并前的全量测试按实测时间分份，并让每份先跑最慢的文件，每个任务少等一分多钟就能上线
 This is one task. Do not split it.
 Tier: high. Repo: huhuhulululu/Workro.
-Allowed files: scripts/ci/merge_gate.sh, tests/test_merge_gate.py, tests/test_boundary.py, tests/test_run_full_suite.py
+Allowed files: scripts/ci/merge_gate.sh, tests/test_merge_gate.py, tests/test_boundary.py
 Verify: PYTHONPATH=src python3 -B -m unittest tests.test_merge_gate.CIFanOutTests tests.test_merge_gate.HostedMergeGateTests.test_regate_uses_the_original_file_order_without_split_cases
 Verify: PYTHONPATH=src python3 -B -m unittest tests.test_boundary.TestBoundaryRulesNegative tests.test_boundary.TestRepoBoundaries
-Verify: PYTHONPATH=src python3 -B -m unittest tests.test_run_full_suite.RunFullSuiteTests
-Size: about 70 lines including tests, of which 32 are source.
+Size: about 70 lines including tests, of which 31 are source.
 
 STATE NOW
 - The gate runs the suite in 8 parts and ends with its slowest part. In 25 real gates the median part job took 237 to 319 seconds, but part 6 took 405.
@@ -16,7 +15,7 @@ STATE NOW
 WANTED
 1. Rule: the parts are balanced by measured seconds, and each part starts its slowest files first.
 2. In the weight table replace the line of `tests/test_s9_vm_writer_e2e.py` with these lines, each as `# weight tests/<name>.py <seconds>`:
-   test_s9_vm_writer_e2e 191, test_red_verify_rework 185, test_s9_rework_family 183, test_early_ci 183, test_keyless_entry 165, test_w4_regate 157, test_s9_review_leg_deadline 147, test_s9_g1_push 118, test_s9_slot_hold 116, test_ci_macos_scope 105, test_workro_run_intake 104, test_s9_peer_writer 100, test_entry_sweep 99, test_ci_select 95, test_remote_dispatch 94, test_suite_entry_vm 83, test_merge_gate 79, test_s1a_run_lock 77, test_s358_data_level 76, test_suite_entry_vm_real_helper 75, test_run_full_suite 68, test_automerge 67, test_s9_agy_cloud_ask 56, test_s9_rework_writer_fallback 55, test_cursor_refusal 53.
+   test_s9_vm_writer_e2e 191, test_red_verify_rework 185, test_s9_rework_family 183, test_early_ci 183, test_keyless_entry 165, test_w4_regate 157, test_s9_review_leg_deadline 147, test_s9_g1_push 118, test_s9_slot_hold 116, test_ci_macos_scope 105, test_workro_run_intake 104, test_s9_peer_writer 100, test_entry_sweep 99, test_ci_select 95, test_remote_dispatch 94, test_suite_entry_vm 83, test_merge_gate 79, test_s1a_run_lock 77, test_s358_data_level 76, test_suite_entry_vm_real_helper 75, test_automerge 67, test_s9_agy_cloud_ask 56, test_s9_rework_writer_fallback 55, test_cursor_refusal 53.
    Change the comment above the table: a path line holds the measured seconds of a whole file of 50 seconds or more; any other whole file weighs its number of cases.
 3. In `write_share()`, directly after the `serial_items = ...` line, sort `suite_items` in place: items with `::` first, then whole files by `read_weights().get(item, plan['files'][item])`, largest first. The sort must be stable, so the cases of one file stay together.
 4. In part mode call `run_pytest suite -n auto --dist loadfile --no-loadscope-reorder "${share_suite[@]}"`.
@@ -30,6 +29,7 @@ DECIDED
 NOT OPEN
 - The number of parts, the serial phase, `pack()`, `check_plan()`, `read_weights()`, the join, `FIXTURE_SECONDS`, the workflow files, and the lines weighted by case.
 - No new option, setting, timer or file.
+- `tests/test_run_full_suite.py` no longer exists on main and gets no weight line.
 
 TESTS
 In `tests/test_merge_gate.py`, class `CIFanOutTests`, each red before the change:
@@ -39,7 +39,6 @@ In `tests/test_merge_gate.py`, class `CIFanOutTests`, each red before the change
 Present tests that change, and why:
 - `test_regate_uses_the_original_file_order_without_split_cases`: w4_regate now outweighs alpha. Use `s9_vm_writer_e2e` in place of `alpha`, on part 2, with regate on part 3 as before. Do not swap the expectation instead: the special rule for the fixture also puts regate on part 2, so the test could no longer tell the two rules apart.
 - `tests/test_boundary.py`: the exact suite line in `_check_merge_gate_ubuntu_pins`, and the search and replacement texts of `gate_drops_suite_xdist` and `gate_adds_deselect`, get the flag.
-- `tests/test_run_full_suite.py`: `_extract_pytest_selection_args` accepts `--no-loadscope-reorder` as a flag without a value. It selects no tests.
 
 Threat model: accidental faults on a trusted local machine. Findings that need a hostile local file system or a patched standard library are notes, not blockers.
 Rules for the work:
