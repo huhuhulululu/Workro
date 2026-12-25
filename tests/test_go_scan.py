@@ -18,7 +18,7 @@ from tests import test_entry_sweep as sweep
 from tests._helpers_cli_run import policy_docs
 from tests.test_entry_sweep_outage import DAY, DELAYS, OutageFixture
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
-from workro import cli, entry, entry_bot_repo, entry_sweep, entry_wait, exec_local, host_reservations
+from workro import cli, dispatch, entry, entry_bot_repo, entry_sweep, entry_wait, exec_local, host_reservations
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -503,10 +503,10 @@ class StoppedReviewTests(ScanFixture):
                    sample_ref=self.WORKER)
         self.ledger.append({**row, **changes})
 
-    def starts(self):
+    def starts(self, **results):
         """Scan once. Return the started commands without the executable, and the last environment."""
         self.launch.reset_mock()
-        self.assertEqual(self.scan(), {})
+        self.assertEqual(self.scan(), results)
         self.send.assert_not_called()
         calls = self.launch.call_args_list
         for call in calls:
@@ -515,11 +515,11 @@ class StoppedReviewTests(ScanFixture):
                                            stderr=subprocess.DEVNULL, start_new_session=True))
         return [call.args[0][1:] for call in calls], calls[-1].kwargs["env"] if calls else None
 
-    def release(self, *replies):
+    def release(self, *replies, reason="the run was stopped", **results):
         """Run the command of the next scan against the replies of Orca. Return its exit code and the calls."""
-        (cmd,), env = self.starts()
+        (cmd,), env = self.starts(**results)
         self.assertEqual(cmd, ["--state-dir", str(self.engine), "release", self.NODE, "--verify-stopped",
-                               "--reason", "the run was stopped"])
+                               "--reason", reason])
         replies, calls = list(replies), []
 
         def orca(argv, **kwargs):
@@ -537,7 +537,8 @@ class StoppedReviewTests(ScanFixture):
         with host_reservations._host_lock(self.cfg, 5):
             return len(list(host_reservations.unsettled_submissions_locked(self.cfg)))
 
-    def test_seat_is_free_once_orca_proves_the_end_of_the_worker(self):
+    def claim_review(self):
+        """Claim the review through the engine, submit it, and return its fence."""
         entry._write_json(self.cfg / "local-exec.json", dict(
             repos={OTHER: str(self.case.root)}, repo_push_urls={OTHER: f"https://github.com/{OTHER}.git"},
             repo_selectors={OTHER: "id:proj_synth_0001"}, entries=dict(orca_cmd="orca", git_cmd="git")))
@@ -556,11 +557,16 @@ class StoppedReviewTests(ScanFixture):
             self.assertEqual(code, 0, (row, err))
         self.assertEqual((row["node"], row["attempt"]), (self.NODE, 1))
         self.row(fence=row["fence"])
+        return row["fence"]
 
-        def show(**state):
-            return 0, dict(ok=True, result=dict(dispatchId=self.WORKER, **state))
+    OWN_SHOW = ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", WORKER, "--json"]
 
-        own_show = ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.WORKER, "--json"]
+    def show(self, **state):
+        return 0, dict(ok=True, result=dict(dispatchId=self.WORKER, **state))
+
+    def test_seat_is_free_once_orca_proves_the_end_of_the_worker(self):
+        self.claim_review()
+        show, own_show = self.show, self.OWN_SHOW
         for _ in range(2):
             self.assertEqual(self.release(show(state="running", liveness="live")), (1, [own_show]))
             self.assertEqual(self.seats(), 1)
@@ -599,6 +605,107 @@ class StoppedReviewTests(ScanFixture):
 
         with mock.patch.object(Ledger, "exclusive_lock", wait):
             self.assertEqual(self.starts()[0], [])
+
+    @staticmethod
+    def finished(**changes):
+        """The rows of a worker that delivered its result while Orca did not take its seat back."""
+        return [dict(changes), dict(changes, kind="receipt", status="completed", state="completed", exit_code=0),
+                dict(changes, kind="worker_release", status="release_failed", state="release_failed"),
+                dict(changes, kind="unknown_submitted")]
+
+    def refuse(self, seconds=400):
+        """Refuse the run as the driver does, and set the time of its journal and its ledger back."""
+        self.case.save(status="refused", reason=f"review {self.NODE} did not complete cleanly in ledger")
+        os.utime(self.case.journal, (time.time() - seconds,) * 2)
+        os.utime(self.case.ledger, (time.time() - 400,) * 2)
+
+    def test_run_goes_on_once_orca_proves_the_end_of_its_finished_reviewer(self):
+        (self.directory / "stop").unlink()
+        fence = self.claim_review()
+        for row in self.finished(fence=fence)[1:]:
+            self.row(**row)
+        self.refuse()
+        before = self.ledger.read_events()
+        _, receipt, bad = dispatch.latest_node(before, self.NODE)
+        self.assertEqual((receipt["status"], bad), ("completed", True))
+        asked = dict(reason="the worker has finished", example="unknown_submitted")
+        # An answer that cannot be read is asked for once more in full.
+        for replies, calls in (([self.show(state="running", liveness="live")], [self.OWN_SHOW]),
+                               ([(1, {})] * 2, [self.OWN_SHOW, [*self.OWN_SHOW, "--full"]])):
+            self.assertEqual(self.release(*replies, **asked), (1, calls))
+            self.assertEqual((self.ledger.read_events(), self.seats()), (before, 1))
+        old = entry_sweep._look(self.directory)
+        self.assertEqual(old[1], "unknown_submitted")
+        ended = self.show(state="stopped", liveness="exited")
+        self.assertEqual(self.release(ended, *clean_stop_responses(self.WORKER), **asked),
+                         (0, [self.OWN_SHOW, *clean_stop_calls("orca", self.WORKER, "local", end_task=False)]))
+        rows = self.ledger.read_events()
+        self.assertEqual((rows[:-1], rows[-1]["type"], self.seats()), (before, "worker_release", 0))
+        self.assertEqual(dispatch.latest_node(rows, self.NODE)[1:], (receipt, False))
+        # This scan looked at the run before the release, and got the lock of the ledger after it.
+        with mock.patch.object(entry_sweep, "_look", wraps=entry_sweep._look, side_effect=[old, mock.DEFAULT]) as look:
+            self.assertEqual(self.starts()[0], [])
+        self.assertEqual(look.call_count, 2)
+        self.refuse()
+        self.assertEqual((self.scan(), list(self.launched())), ({"example": "resume"}, ["example"]))
+        self.send.assert_not_called()
+
+    def test_only_a_finished_worker_is_released_in_a_run_without_a_stop(self):
+        writer = dict(node="writer-1", graph="writer-1", feature="writer-1", node_type="implement")
+        second = dict(attempt=2, fence=2, sample_ref="ctx_synth_second2")
+        failed = self.finished()
+        failed[1].update(status="failed", state="failed", exit_code=1)
+        freed = dict(writer, kind="worker_release", status="stopped_and_released", state="stopped_and_released",
+                     command="proof:orca_worker_show")
+        for name, rows, seconds, running, stopped in (
+                ("finished review", self.finished(), 400, 1, 1),
+                ("finished writer", self.finished(**writer), 400, 1, 1),
+                ("journal older than a day", self.finished(), DAY + 400, 0, 1),
+                ("remote review", self.finished(placement="remote-a", lane="remote-a"), 400, 0, 0),
+                ("failed review", failed, 400, 0, 0),
+                ("second start timed out", [*self.finished(), second, dict(second, kind="unknown_submitted")], 400, 0, 0),
+                ("open review", [{}, dict(writer, kind="unknown_submitted")], 400, 0, 1),
+                ("next attempt of a writer", [*self.finished(**writer), freed, dict(writer, **second)], 400, None, 0)):
+            self.case.ledger.unlink(missing_ok=True)
+            for row in rows:
+                self.row(**row)
+            self.refuse(seconds)
+            for stop, count in ((False, running), (True, stopped)):
+                if count is None:
+                    continue
+                with self.subTest(name, stop=stop):
+                    for file in ("stop", "sweep-notified", "notify.json"):
+                        (self.directory / file).unlink(missing_ok=True)
+                    if stop:
+                        (self.directory / "stop").touch()
+                    self.launch.reset_mock()
+                    self.send.reset_mock()
+                    self.assertEqual(self.scan(), {} if stop else {"example": "unknown_submitted"})
+                    self.assertEqual(self.launch.call_count, count)
+                    self.assertEqual(self.send.call_count, int(not stop and not count))
+
+    def test_a_release_that_cannot_start_keeps_the_notice(self):
+        (self.directory / "stop").unlink()
+        for row in self.finished():
+            self.row(**row)
+        self.refuse()
+        later = self.directory / "engine-w2" / "ledger.jsonl"
+        later.parent.mkdir()
+        engines = entry_sweep._engines
+        for name, error, text in (("no command", FileNotFoundError("workro"), ""), ("unreadable ledger", None, "{")):
+            with self.subTest(name):
+                for file in ("sweep-notified", "notify.json"):
+                    (self.directory / file).unlink(missing_ok=True)
+                later.write_text(text)
+                os.utime(later, (1, 1))
+                self.launch.side_effect = error
+                self.launch.reset_mock()
+                self.send.reset_mock()
+                # The order of a folder is not fixed, and the first wave has to answer first.
+                with mock.patch.object(entry_sweep, "_engines", lambda directory: sorted(engines(directory))):
+                    self.assertEqual(self.scan(), {"example": "unknown_submitted"})
+                self.launch.assert_called_once()
+                self.send.assert_called_once()
 
 
 if __name__ == "__main__":

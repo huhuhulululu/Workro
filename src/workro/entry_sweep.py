@@ -686,25 +686,33 @@ def child_env(env):
                                        "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())})
 
 
-def _release_reviews(directory, executable, env):
-    """Ask the strict release for each open local review of a stopped run without a driver. Only Orca's proof frees it."""
+def _release_seats(directory, executable, env, *, stopped):
+    """Ask the strict release for each finished local worker whose seat is taken, and for each open local review
+    of a stopped run. Only Orca's proof frees a seat. Return True if a release was started."""
     if not _locks_free(directory):
-        return  # A driver that still runs collects its review itself.
+        return False  # A driver that still runs collects its workers itself.
+    started = False
     for engine in _engines(directory):
         ledger = Ledger(str(engine))
         # A start by hand holds this lock until its submission and its timeout are both written.
         with ledger.exclusive_lock():
             rows = ledger.read_events()
+        cleanups = host_reservations.completed_worker_cleanups(rows)
+        finished = [rows[cleanup.submit_index] for cleanup in cleanups.values() if not cleanup.released]
         # The release works on the node, and frees one with a timed out start without asking Orca.
-        unknown = host_reservations.unknown_submitted_nodes(rows)
+        unknown = host_reservations.unknown_submitted_nodes([row for i, row in enumerate(rows) if i not in cleanups])
         for attempt in _unsettled_attempts(rows):
             event = attempt["event"]
-            if attempt["host"] != "local" or event.get("node_type") != "review" or event["node"] in unknown:
+            wanted = (stopped and event.get("node_type") == "review"
+                      or any(host_reservations._same_attempt(submit, event) for submit in finished))
+            if attempt["host"] != "local" or not wanted or event["node"] in unknown:
                 continue
             cmd = [executable, "--state-dir", str(engine), "release", event["node"], "--verify-stopped",
-                   "--reason", "the run was stopped"]
+                   "--reason", "the run was stopped" if stopped else "the worker has finished"]
             subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
+            started = True
+    return started
 
 
 def sweep(_repo, deps, executable, session_error):
@@ -715,11 +723,22 @@ def sweep(_repo, deps, executable, session_error):
     for directory in folders:
         try:
             if entry_parts.stopped(directory):
-                _release_reviews(directory, executable, env)
+                _release_seats(directory, executable, env, stopped=True)
                 continue
             journal, action = _look(directory)
             if not action:
                 continue
+            started = False
+            if action == "unknown_submitted" and _journal_fresh(directory / "journal.json"):
+                try:
+                    started = _release_seats(directory, executable, env, stopped=False)
+                except Exception:
+                    pass  # Asking for the release must never cost the person the notice.
+                if not started:
+                    # Another release can have freed the seat while this scan waited for the ledger.
+                    journal, again = _look(directory)
+                    if again != action:
+                        continue  # The next scan acts on the new answer.
             if action == "resend_report":
                 # Retry as soon as the newest due journal is reached, before older idle probes.
                 if not checked_reports:
@@ -729,7 +748,7 @@ def sweep(_repo, deps, executable, session_error):
             if action == "resume":
                 _, refusal = entry_bot_repo.decide(journal["repo"])
                 action = refusal or _launch(directory, journal, executable, env, session_error)
-            elif journal is not None:
+            elif journal is not None and not started:
                 _notice(directory, journal, deps, action)
         except Exception as exc:
             action = f"sweep failed ({type(exc).__name__})"
