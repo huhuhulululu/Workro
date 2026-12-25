@@ -375,7 +375,15 @@ def _recheck_after_wait(run_dir, journal, new_base, deps):
     return dict(phase="drive", status="refused", reason=reason, next_command=deps.manual_command(command, journal), updates={})
 
 
-def before_phase(run_dir, journal, *, deps, save):
+def stop_time(run_dir):
+    """Time of the stop file of a run in nanoseconds, or None without such a file."""
+    try:
+        return (Path(run_dir) / "stop").stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def before_phase(run_dir, journal, *, deps, save, known_stop=None):
     if not hasattr(deps, "announce_state_dir") or not hasattr(deps, "peer_state_dirs"):
         return None
     deps.announce_state_dir(journal["state_dir"])
@@ -392,6 +400,9 @@ def before_phase(run_dir, journal, *, deps, save):
                    next_command=deps.manual_command("resume", journal), updates={})
     while True:
         blockers = {} if journal.get("parts") else _find_blockers(run_dir, journal, my_order, files, deps, cache, clock)
+        # A stop file from before this process took up the run counts only once it is renewed.
+        if stop_time(run_dir) not in (None, known_stop):
+            return dict(waiting, status="refused", reason="stop_requested", updates=dict(base_sha=""))
         remaining = limit - clock()
         if not blockers:
             if previous is not None and remaining <= 0:
