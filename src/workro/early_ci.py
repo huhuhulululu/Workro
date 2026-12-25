@@ -76,12 +76,16 @@ class EarlyPullRequest:
         if not remote:
             self.stop()
             return
+        if not self.enabled:
+            return
         rows = self._unopened_rows()
         if rows is not None and not any(row.get("type") == "accept" for row in rows):
             self._publish(tip)
 
     def stop(self):
         """Close an undelivered remote PR on a local handoff or a stop for a person."""
+        if not self.enabled:
+            return
         rows = self._unopened_rows()
         if not rows or not self._had_remote_writer(rows):
             return
@@ -91,7 +95,9 @@ class EarlyPullRequest:
             self._close()
 
     def accept_revision(self, history, submit, tip, *args, remote, expected_base, **kwargs):
-        """Re-run the guard on resume. Only a still-bound accept without a recorded PR can resume delivery."""
+        """Re-run the guard on resume. Only a still-bound accept without a recorded PR can resume delivery.
+
+        This holds in every repository, also where no early pull request is allowed."""
         try:
             return accept.accept_revision(history, self.writer, submit, tip, *args, remote=remote,
                                           expected_base=expected_base, **kwargs)
@@ -123,9 +129,7 @@ class EarlyPullRequest:
                 _report("update pull request text", error)
 
     def _unopened_rows(self):
-        """The writer's ledger rows until delivery records a PR, or None when disabled."""
-        if not self.enabled:
-            return None
+        """The writer's ledger rows until delivery records a PR, or None after that or when unreadable."""
         try:
             rows = [row for row in Ledger(self.state_dir).read_events() if row.get("node") == self.writer]
         except (LedgerError, OSError, ValueError) as exc:
