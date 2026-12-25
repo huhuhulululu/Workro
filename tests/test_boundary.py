@@ -1604,7 +1604,6 @@ def _check_merge_gate_ubuntu_pins(repo_root: Path) -> List[str]:
         ("suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]",
          "suite share excluding test_workro_run.py"),
         ("serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]", "single-part serial share"),
-        ("suite_items, serial_items = [], list(part['cases'])", "serial-only share"),
         ("collect tests --ignore=tests/test_workro_run.py", "full-suite parallel collection excluding test_workro_run.py"),
         ("collect tests/test_workro_run.py", "full-suite serial collection of test_workro_run.py"),
         ('collect "${select_suite[@]}"', "PR suite collection"),

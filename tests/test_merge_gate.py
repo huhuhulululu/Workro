@@ -24,8 +24,6 @@ GATE = ROOT / "scripts/ci/merge_gate.sh"
 WORKFLOW = ROOT / ".github/workflows/merge-gate.yml"
 SERIAL_FILE = "tests/test_workro_run.py"
 PART_COUNT = 8
-SERIAL_INDEXES = (0, 1)
-FILE_INDEXES = range(2, PART_COUNT)
 # The five hosted record checks of scripts/ops/merge-pr.sh, in line order.
 HOSTED_SUMMARY = (
     r"[1-9][0-9]* passed"
@@ -622,7 +620,7 @@ class HostedMergeGateTests(_HostedGateFixture):
         self.assertEqual(json.loads(self.stamp_path.read_text(encoding="utf-8")),
                          {"run_id": "41", "run_attempt": "2", "started_at": self.started_at})
 
-        # Eight files on six indexes: a weighted file keeps its place to itself.
+        # Eight files on eight indexes: the weighted file goes first, to an index without a serial case.
         head = self.suite(*names, "delta", "epsilon", "zeta", "eta", "theta")
         weighted = self.directory / "weighted.sh"
         marker = "# gate-weights: start\n"
@@ -670,12 +668,11 @@ class HostedMergeGateTests(_HostedGateFixture):
         plan = self.plan(self.suite(*names))
         self.assertEqual(plan["part_count"], PART_COUNT)
         self.assertEqual([part["index"] for part in plan["parts"]], list(range(PART_COUNT)))
-        self.assertEqual(sorted(name for index in FILE_INDEXES for name in plan["parts"][index]["files"]),
+        self.assertEqual(sorted(name for part in plan["parts"] for name in part["files"]),
                          [f"tests/test_{name}.py" for name in names])
-        self.assertEqual([len(plan["parts"][index]["files"]) for index in FILE_INDEXES], [5] * 6)
-        for index in range(PART_COUNT):
-            kind = "files" if index in SERIAL_INDEXES else "cases"
-            self.assertEqual(plan["parts"][index][kind], [])
+        self.assertEqual([len(part["files"]) for part in plan["parts"]], [3, 3, 4, 4, 4, 4, 4, 4])
+        self.assertEqual([part["cases"] for part in plan["parts"]],
+                         [[f"{SERIAL_FILE}::Serial::test_one"], [f"{SERIAL_FILE}::Serial::test_two"], *[[]] * 6])
 
         output = self.directory / "output"
         env = {"PATH": self.env["PATH"], "WORKRO_GATE_MODE": "indexes", "GITHUB_OUTPUT": str(output)}
@@ -838,18 +835,18 @@ class CIFanOutTests(_HostedGateFixture):
             self.assertNotIn(SPLIT_FILE, part["files"])
         gate_s1b_counts = [
             sum(1 for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::"))
-            for part in gate_plan["parts"][2:]
+            for part in gate_plan["parts"]
         ]
         self.assertEqual(sum(gate_s1b_counts), 8)
         self.assertGreater(sum(1 for c in gate_s1b_counts if c > 0), 1, gate_s1b_counts)
         self.assertEqual(
-            sorted(nid for part in gate_plan["parts"][2:] for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::")),
+            sorted(nid for part in gate_plan["parts"] for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::")),
             expected_s1b,
         )
         gate_regate_parts = [part["index"] for part in gate_plan["parts"] if REGATE_FILE in part["files"]]
         self.assertEqual(len(gate_regate_parts), 1)
         self.assertFalse(any(nid.startswith(REGATE_FILE + "::") for part in gate_plan["parts"] for nid in part["cases"]))
-        self.assertEqual(gate_s1b_counts[gate_regate_parts[0] - 2], 0)
+        self.assertEqual(gate_s1b_counts[gate_regate_parts[0]], 0)
         self.assertEqual(self.parts(head), [0] * 8)
         self.assertEqual(self.hosted("join", head).returncode, 0)
 
@@ -863,7 +860,7 @@ class CIFanOutTests(_HostedGateFixture):
         # (b) mixing an ordinary file's case into a file part's cases -> refused
         self.plan(head)
         bad_mix = json.loads(self.plan_path.read_text(encoding="utf-8"))
-        for part in bad_mix["parts"][2:]:
+        for part in bad_mix["parts"]:
             if "tests/test_alpha.py" in part["files"]:
                 part["files"].remove("tests/test_alpha.py")
                 part["cases"] = sorted(part["cases"] + ["tests/test_alpha.py::test_alpha"])
@@ -874,9 +871,9 @@ class CIFanOutTests(_HostedGateFixture):
         # (c) putting all test_s1b_go.py cases on a single file part -> refused
         self.plan(head)
         bad_single = json.loads(self.plan_path.read_text(encoding="utf-8"))
-        for part in bad_single["parts"][2:]:
-            part["cases"] = []
-        bad_single["parts"][3]["cases"] = expected_s1b
+        for part in bad_single["parts"]:
+            part["cases"] = [nid for nid in part["cases"] if nid.startswith(SERIAL_FILE + "::")]
+        bad_single["parts"][3]["cases"] = sorted(bad_single["parts"][3]["cases"] + expected_s1b)
         self.write(self.plan_path, bad_single)
         self.assert_red_join(head, reason="not spread across more than one part")
 
@@ -890,14 +887,14 @@ class CIFanOutTests(_HostedGateFixture):
             self.assertNotIn(SPLIT_FILE, part["files"])
         ci_s1b_counts = [
             sum(1 for nid in part["cases"] if nid.startswith(SPLIT_FILE + "::"))
-            for part in ci_plan["parts"][2:]
+            for part in ci_plan["parts"]
         ]
         self.assertEqual(sum(ci_s1b_counts), 8)
         self.assertGreater(sum(1 for c in ci_s1b_counts if c > 0), 1, ci_s1b_counts)
         ci_regate_parts = [part["index"] for part in ci_plan["parts"] if REGATE_FILE in part["files"]]
         self.assertEqual(len(ci_regate_parts), 1)
-        regate_share = ci_s1b_counts[ci_regate_parts[0] - 2]
-        other_shares = [ci_s1b_counts[i] for i in range(3) if i != ci_regate_parts[0] - 2]
+        regate_share = ci_s1b_counts[ci_regate_parts[0]]
+        other_shares = [ci_s1b_counts[i] for i in range(5) if i != ci_regate_parts[0]]
         self.assertLess(regate_share, min(other_shares), f"regate part got too many s1b cases: {ci_s1b_counts}")
         for idx in range(5):
             r = self.ci_call("part", part_count="5", WORKRO_GATE_PART=str(idx))
@@ -1145,15 +1142,13 @@ class CIFanOutTests(_HostedGateFixture):
                     self.assert_each_case_in_one_part(plan, plan["collected"])
                     costs = {name: table.get(name, defaults[path]) for name in plan["collected"]
                              if (path := name.split("::", 1)[0]) in defaults}
-                    longest = {path: max(cost for name, cost in costs.items() if name.startswith(path + "::"))
-                               for path in defaults}
-                    seconds = [sum(costs[name] for name in part["cases"]) for part in plan["parts"]]
-                    serial = seconds[:2]
-                    self.assertLessEqual(max(serial) - min(serial), longest[SERIAL_FILE], seconds)
-                    (fixture,) = [part["index"] for part in plan["parts"] if REGATE_FILE in part["files"]]
-                    others = [seconds[index] for index in range(2, count) if index != fixture]
-                    self.assertLessEqual(max(others) - min(others), longest[SPLIT_FILE], seconds)
-                    self.assertLess(seconds[fixture], min(others), seconds)
+                    longest = max(cost for name, cost in costs.items() if name.startswith(SERIAL_FILE + "::"))
+                    # The class fixture of the regate file takes 150 seconds.
+                    seconds = [sum(costs[name] for name in part["cases"]) + 150 * (REGATE_FILE in part["files"])
+                               for part in plan["parts"]]
+                    self.assertLessEqual(max(seconds) - min(seconds), longest, seconds)
+                    for part in plan["parts"]:
+                        self.assertTrue(any(name.startswith(SERIAL_FILE + "::") for name in part["cases"]), part["index"])
                     # The ordinary files never move a long case.
                     cases = [part["cases"] for part in plan["parts"]]
                     self.assertEqual(plans.setdefault(count, cases), cases)
@@ -1180,20 +1175,21 @@ class CIFanOutTests(_HostedGateFixture):
         script = self.directory / "table.sh"
         known = [f"{path}::Known::test_known" for path in (SERIAL_FILE, SPLIT_FILE)]
         unknown = [[f"{path}::New::test_{name}" for name in "abc"] for path in (SERIAL_FILE, SPLIT_FILE)]
-        head = self.commit_cases(*known, *unknown[0], *unknown[1])
-        # Four parts leave two of each kind. Two unknown cases weigh 10 and 60 seconds: just
-        # below or just above the known case, which decides where the third one goes.
-        for offset, joins_known in ((1, False), (-1, True)):
+        head = self.commit_cases(*known, *unknown[0], *unknown[1], w4_regate=1)
+        # The class fixture fills the third part. The known cases are one second off a tie with
+        # the middle weights of the unknown ones, which decides where the last case of each kind goes.
+        (known_serial, known_split), (serial, split) = known, unknown
+        for offset, expected in (
+            (1, [[known_split, known_serial, *serial[:2]], [*split, serial[2]], []]),
+            (-1, [[known_split, split[2]], [*split[:2], known_serial, *serial], []]),
+        ):
             with self.subTest(offset=offset):
-                lines = f"# weight {known[0]} {10 + offset}\n# weight {known[1]} {60 + offset}\n"
+                lines = f"# weight {known_serial} {19 + offset}\n# weight {known_split} {60 + offset}\n"
                 script.write_text(text.split(start)[0] + start + lines + end + text.split(end, 1)[1], encoding="utf-8")
-                plan = self.plan(head, script=script, WORKRO_GATE_PART_COUNT="4")
-                self.assert_each_case_in_one_part(plan, [*known, *unknown[0], *unknown[1]])
-                expected = []
-                for name, others in zip(known, unknown):
-                    moved = 2 if joins_known else 3
-                    expected += [sorted([name, *others[moved:]]), others[:moved]]
-                self.assertEqual([part["cases"] for part in plan["parts"]], expected)
+                plan = self.plan(head, script=script, WORKRO_GATE_PART_COUNT="3")
+                self.assert_each_case_in_one_part(plan, plan["collected"])
+                self.assertEqual([part["files"] for part in plan["parts"]], [[], [], [REGATE_FILE]])
+                self.assertEqual([part["cases"] for part in plan["parts"]], [sorted(cases) for cases in expected])
 
     def test_selections_keep_their_plan(self):
         new = [f"{SPLIT_FILE}::New::test_{name}" for name in "ab"]
@@ -1204,10 +1200,10 @@ class CIFanOutTests(_HostedGateFixture):
         selection = self.directory / "selection"
         for label, count, targets, expected in (
             ("no split file", 5, [*files, REGATE_FILE, SERIAL_FILE],
-             [serial[::2], serial[1:2], [REGATE_FILE], files[1:], files[:1]]),
+             [[files[0], serial[0]], serial[1:2], serial[2:], [REGATE_FILE], files[1:]]),
             ("single cases", 3, [*new, single], [new[:1], new[1:], [single]]),
             ("single cases and a serial case", 5, [*new, *files, single, serial[1]],
-             [serial[1:2], new[:1], new[1:], files[1:], files[:1]]),
+             [new[:1], new[1:], serial[1:2], files[1:], files[:1]]),
             ("one part", 1, [files[0], single, new[1], REGATE_FILE, serial[0]],
              [[files[0], REGATE_FILE, single, new[1], serial[0]]]),
         ):
