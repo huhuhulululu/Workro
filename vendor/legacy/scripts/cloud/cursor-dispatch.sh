@@ -508,7 +508,7 @@ def build():
     env_name = E.get("_CD_ENVIRONMENT", "")
     base_ref = E.get("_CD_BASE", "")
     task_id = E["_CD_TASK"]
-    if env_name:
+    if env_name and E["_CD_NO_TAIL"] != "1":
         if base_ref:
             env_line = (
                 "【云端环境基线约束】在执行任何其他步骤前，先从 origin 拉取基线提交 %s，"
@@ -521,6 +521,7 @@ def build():
                 "并严格从默认分支创建任务分支 workro/%s。" % task_id
             )
         text = env_line + "\n\n" + text
+    if env_name:
         source = {"environmentName": env_name}
     else:
         source = {"repository": "https://github.com/" + E["_CD_REPO"]}
