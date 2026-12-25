@@ -480,6 +480,24 @@ class SweepTests(unittest.TestCase):
             self.assert_stopped('ship')
         hosts.assert_not_called()
 
+    def test_unconfirmed_deployment_is_resumed_until_done(self):
+        head, merged = 'a' * 40, 'b' * 40
+        self.save(phase='ship', status='refused', reason='host_unconfirmed', merges={'7': merged},
+                  children=[dict(pr=7, head=head, risk='normal')])
+        pull = dict(state='closed', head=dict(sha=head), merged=True, merge_commit_sha=merged)
+        with mock.patch.object(cli._GoDeps, 'pull', return_value=pull), \
+                mock.patch.object(cli._GoDeps, 'deploy', side_effect=['main_unconfirmed', 'ok']) as deploy, \
+                mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
+            result = self.resume()[1]
+            self.assertEqual((result['status'], result['reason']), ('refused', 'main_unconfirmed'))
+            age(self.journal)
+            clock.return_value += 59
+            self.assertIsNone(self.sweep())
+            clock.return_value += 1
+            result = self.resume()[1]
+            self.assertEqual((result['status'], result['reason']), ('done', 'ok'))
+        self.assertEqual([call.args[:2] for call in deploy.call_args_list], [(REPO, merged)] * 2)
+
     def test_stop_before_first_phase(self):
         self.save(phase='handoff')
         write = entry._write_json
@@ -519,21 +537,20 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(self.sweep(), 'head_moved')
         self.send.assert_called_once()
 
-    def test_long_third_resume_ending_with_head_moved_is_not_stuck(self):
+    def test_long_fifth_resume_ending_with_head_moved_is_not_stuck(self):
         self.save(phase='ship', children=[dict(pr=7, head='a' * 40, risk='normal')])
 
         def moved(repo, pr):
-            clock.return_value += 1500
+            clock.return_value += 1800
             return dict(state='open', head=dict(sha='b' * 40))
 
         with mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
-            self.assertEqual(self.crash(), 1)
-            clock.return_value += 60
-            self.assertEqual(self.crash(), 2)
-            clock.return_value += 300
+            for count, delay in enumerate((60, 300, 1500, 1800), 1):
+                self.assertEqual(self.crash(), count)
+                clock.return_value += delay
             with mock.patch.object(cli._GoDeps, 'pull', side_effect=moved):
                 self.assertEqual(self.resume()[1]['reason'], 'head_moved')
-            self.assertEqual(json.loads(self.record.read_text())['count'], 3)
+            self.assertEqual(json.loads(self.record.read_text())['count'], 5)
             age(self.journal)
             self.assertEqual(self.sweep(), 'head_moved')
         self.send.assert_called_once()
@@ -559,13 +576,14 @@ class SweepTests(unittest.TestCase):
     def test_backoff_stuck_and_progress(self):
         with mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
             self.assertEqual(self.crash(), 1)
-            for count, delay in ((2, 60), (3, 300)):
+            for count, delay in ((2, 60), (3, 300), (4, 1500), (5, 1800)):
                 clock.return_value += delay - 1
                 self.assertIsNone(self.sweep())
                 clock.return_value += 1
                 self.assertEqual(self.crash(), count)
+            clock.return_value += 1799
             self.assertIsNone(self.sweep())
-            clock.return_value += 1500
+            clock.return_value += 1
             for _ in range(1):
                 self.assertEqual(self.sweep(), 'stuck')
             clock.return_value += 1500
@@ -715,7 +733,7 @@ class SweepTests(unittest.TestCase):
 
     def test_manual_reasons_and_evidence(self):
         for reason in ('needs_human', 'head_moved', 'pr_not_open', 'deploy_by_hand', 'deploy_unconfirmed',
-                       'main_moved', 'host_unconfirmed', 'release_mismatch', 'invalid_hosts', 'deploy_refused'):
+                       'main_moved', 'release_mismatch', 'invalid_hosts', 'deploy_refused'):
             self.save(status='refused', reason=reason)
             self.assertEqual(self.sweep(), reason)
         self.save()

@@ -16,7 +16,7 @@ from unittest import mock
 
 from tests import test_entry_sweep as sweep
 from tests._helpers_cli_run import policy_docs
-from tests.test_entry_sweep_outage import OutageFixture
+from tests.test_entry_sweep_outage import DAY, DELAYS, OutageFixture
 from workro import cli, entry, entry_bot_repo, entry_sweep, entry_wait, host_reservations
 from workro.policy import policy_digest
 
@@ -394,7 +394,7 @@ class CheckTests(ScanFixture):
         self.check(3, {})
 
     def test_stuck_run(self):
-        self.tries(3, 1501)
+        self.tries(5, 1801)
         self.check(0, {"example": "stuck"})
         (self.directory / "stuck").touch()
         self.check(3, {})
@@ -415,21 +415,25 @@ class CheckTests(ScanFixture):
 class LongBudgetTests(OutageFixture):
     CASES = (("split", "no_decompose_route"), ("drive", "task-1-impl: all_lanes_failed (x)"))
 
-    def test_fifty_tries_then_1500_seconds(self):
+    def test_fifty_tries_until_the_day_ends(self):
         for phase, reason in self.CASES:
             with self.subTest(reason=reason):
                 self.fresh()
                 self.put(phase=phase, reason=reason)
                 for count in range(1, 51):
-                    # Include time spent in the driver while staying within the 24-hour horizon.
-                    self.clock.return_value += 200
-                    self.stamp()
                     self.assertEqual(self.attempt(reason=reason)["count"], count)
-                    self.clock.return_value += (60, 300, 1500)[min(count, 3) - 1] - 1
-                    self.assert_left()
-                    self.assertEqual(self.will_retry(), count < 50)
-                    self.clock.return_value += 1
-                    self.stamp()
+                    if count < 50:
+                        self.clock.return_value += DELAYS[min(count, 5) - 1] - 1
+                        self.assert_left()
+                        self.assertTrue(self.will_retry())
+                        self.clock.return_value += 1
+                        self.stamp()
+                self.assertEqual(self.clock.return_value, self.start + 84660)
+                self.clock.return_value = self.start + DAY
+                self.stamp()
+                self.assert_left()
+                self.assertFalse(self.will_retry())
+                self.clock.return_value += 1
                 self.assert_left("stuck")
 
     def test_first_attempt_horizon_applies_even_with_a_fresh_journal(self):
@@ -454,16 +458,16 @@ class LongBudgetTests(OutageFixture):
             self.clock.return_value += 60
             self.stamp()
         self.assert_left()
-        self.clock.return_value += 1440
+        self.clock.return_value += 1740
         self.stamp()
         self.assert_left("stuck")
 
-    def test_other_phase_or_reason_keeps_three_tries(self):
+    def test_other_phase_or_reason_keeps_five_tries(self):
         for phase, reason in (("split", "all_lanes_failed"), ("drive", "no_decompose_route"), ("split", "no_decompose_route x")):
             with self.subTest(phase=phase, reason=reason):
                 self.fresh()
                 self.put(phase=phase, reason=reason)
-                self.three_tries(reason=reason)
+                self.five_tries(reason=reason)
 
 
 if __name__ == "__main__":
