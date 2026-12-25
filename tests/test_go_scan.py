@@ -17,7 +17,9 @@ from unittest import mock
 from tests import test_entry_sweep as sweep
 from tests._helpers_cli_run import policy_docs
 from tests.test_entry_sweep_outage import DAY, DELAYS, OutageFixture
-from workro import cli, entry, entry_bot_repo, entry_sweep, entry_wait, host_reservations
+from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
+from workro import cli, entry, entry_bot_repo, entry_sweep, entry_wait, exec_local, host_reservations
+from workro.ledger import Ledger
 from workro.policy import policy_digest
 
 REPO, OTHER = sweep.REPO, "example/product"
@@ -468,6 +470,120 @@ class LongBudgetTests(OutageFixture):
                 self.fresh()
                 self.put(phase=phase, reason=reason)
                 self.five_tries(reason=reason)
+
+
+class StoppedReviewTests(ScanFixture):
+    NODE, WORKER = "review-1", "ctx_synth_review1"
+
+    def setUp(self):
+        super().setUp()
+        (self.directory / "stop").touch()
+        self.engine = self.case.engine
+        self.ledger = Ledger(str(self.engine))
+
+    def row(self, kind="submit", **changes):
+        state = "submitted" if kind == "submit" else kind
+        row = dict(type=kind, status=state, state=state, node=self.NODE, graph=self.NODE, feature=self.NODE,
+                   node_type="review", placement="local", lane="local_audit", agent="claude", attempt=1, fence=1,
+                   sample_ref=self.WORKER)
+        self.ledger.append({**row, **changes})
+
+    def starts(self):
+        """Scan once. Return the started commands without the executable, and the last environment."""
+        self.launch.reset_mock()
+        self.assertEqual(self.scan(), {})
+        self.send.assert_not_called()
+        calls = self.launch.call_args_list
+        for call in calls:
+            options = {key: value for key, value in call.kwargs.items() if key != "env"}
+            self.assertEqual(options, dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, start_new_session=True))
+        return [call.args[0][1:] for call in calls], calls[-1].kwargs["env"] if calls else None
+
+    def release(self, *replies):
+        """Run the command of the next scan against the replies of Orca. Return its exit code and the calls."""
+        (cmd,), env = self.starts()
+        self.assertEqual(cmd, ["--state-dir", str(self.engine), "release", self.NODE, "--verify-stopped",
+                               "--reason", "the run was stopped"])
+        replies, calls = list(replies), []
+
+        def orca(argv, **kwargs):
+            calls.append(list(argv))
+            code, doc = replies.pop(0)
+            return exec_local.CommandResult(code, json.dumps(doc), "")
+
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(cmd, runner=orca)
+        self.assertEqual(replies, [])
+        return code, calls
+
+    def seats(self):
+        with host_reservations._host_lock(self.cfg, 5):
+            return len(list(host_reservations.unsettled_submissions_locked(self.cfg)))
+
+    def test_seat_is_free_once_orca_proves_the_end_of_the_worker(self):
+        entry._write_json(self.cfg / "local-exec.json", dict(
+            repos={OTHER: str(self.case.root)}, repo_push_urls={OTHER: f"https://github.com/{OTHER}.git"},
+            repo_selectors={OTHER: "id:proj_synth_0001"}, entries=dict(orca_cmd="orca", git_cmd="git")))
+        handover = self.case.root / "handover.json"
+        entry._write_json(handover, dict(
+            item_ref=self.NODE, repo=OTHER, acceptance=["checks pass"], data_level="normal", risk_tier="small",
+            handed_at="2026-12-09T10:00:00Z", kind="review",
+            writer_node=dict(id="writer-1", type="implement", risk="small", actual_family="google", mainline="writer-main"),
+            writer=dict(actual_family="google", verified=True, verified_by="ledger", status="verified")))
+        writer = dict(node="writer-1", graph="writer-1", feature="writer-1", node_type="implement", family="google",
+                      sample_ref="ctx_synth_writer1")
+        self.row(**writer)
+        self.row("receipt", **dict(writer, status="completed", state="completed", exit_code=0))
+        for args in (("intake-handover", str(handover)), ("plan", self.NODE), ("next",)):
+            code, row, err = self.command("--state-dir", str(self.engine), *args)
+            self.assertEqual(code, 0, (row, err))
+        self.assertEqual((row["node"], row["attempt"]), (self.NODE, 1))
+        self.row(fence=row["fence"])
+
+        def show(**state):
+            return 0, dict(ok=True, result=dict(dispatchId=self.WORKER, **state))
+
+        own_show = ["orca", "orchestration", "worker-show", "--environment", "local", "--dispatch", self.WORKER, "--json"]
+        for _ in range(2):
+            self.assertEqual(self.release(show(state="running", liveness="live")), (1, [own_show]))
+            self.assertEqual(self.seats(), 1)
+        ended = show(state="stopped", liveness="exited")
+        self.assertEqual(self.release(ended, *clean_stop_responses(self.WORKER)),
+                         (0, [own_show, *clean_stop_calls("orca", self.WORKER, "local", end_task=False)]))
+        self.assertEqual(self.seats(), 0)
+        self.assertEqual(self.starts()[0], [])
+
+    def test_other_seats_are_left_alone(self):
+        second = dict(attempt=2, fence=2, sample_ref="ctx_synth_review2")
+        for name, rows, count in (
+                ("open review", [{}], 1),
+                ("writer", [dict(node_type="implement")], 0),
+                ("remote review", [dict(placement="remote-a", lane="remote-a")], 0),
+                ("start timed out", [{}, dict(kind="unknown_submitted")], 0),
+                ("second start timed out", [{}, dict(kind="unknown_submitted", **second)], 0)):
+            with self.subTest(name):
+                self.case.ledger.unlink(missing_ok=True)
+                for row in rows:
+                    self.row(**row)
+                self.assertGreaterEqual(self.seats(), 1)
+                self.assertEqual(len(self.starts()[0]), count)
+                if count:
+                    with cli._GoRunLock(self.directory, create=True):
+                        self.assertEqual(self.starts()[0], [])
+        self.case.ledger.unlink()
+        self.row()
+        lock, late = Ledger.exclusive_lock, [dict(kind="unknown_submitted")]
+
+        def wait(ledger):
+            # A start by hand holds the lock first and writes its timeout before the scan gets it.
+            while late:
+                self.row(**late.pop())
+            return lock(ledger)
+
+        with mock.patch.object(Ledger, "exclusive_lock", wait):
+            self.assertEqual(self.starts()[0], [])
 
 
 if __name__ == "__main__":

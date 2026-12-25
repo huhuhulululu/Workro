@@ -15,6 +15,7 @@ import time
 from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, host_reservations, notify, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
 from .accept_policy import ReviewRejected, load_review_state
+from .ledger import Ledger
 from .policy import resolve_config_dir
 
 _ENGINE = re.compile(r"engine(?:-w[1-9][0-9]*)?")
@@ -680,6 +681,27 @@ def child_env(env):
             "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())}
 
 
+def _release_reviews(directory, executable, env):
+    """Ask the strict release for each open local review of a stopped run without a driver. Only Orca's proof frees it."""
+    if not _locks_free(directory):
+        return  # A driver that still runs collects its review itself.
+    for engine in _engines(directory):
+        ledger = Ledger(str(engine))
+        # A start by hand holds this lock until its submission and its timeout are both written.
+        with ledger.exclusive_lock():
+            rows = ledger.read_events()
+        # The release works on the node, and frees one with a timed out start without asking Orca.
+        unknown = host_reservations.unknown_submitted_nodes(rows)
+        for attempt in _unsettled_attempts(rows):
+            event = attempt["event"]
+            if attempt["host"] != "local" or event.get("node_type") != "review" or event["node"] in unknown:
+                continue
+            cmd = [executable, "--state-dir", str(engine), "release", event["node"], "--verify-stopped",
+                   "--reason", "the run was stopped"]
+            subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def sweep(_repo, deps, executable, session_error):
     """Resume or report the stopped runs of all repos. The repo of the caller does not narrow the scan."""
     env = child_env(deps.env)
@@ -687,6 +709,9 @@ def sweep(_repo, deps, executable, session_error):
     folders = _run_folders(deps.peer_state_dirs(timeout=0.25), deps.default_entry_dir())
     for directory in folders:
         try:
+            if entry_parts.stopped(directory):
+                _release_reviews(directory, executable, env)
+                continue
             journal, action = _look(directory)
             if not action:
                 continue
