@@ -32,8 +32,11 @@ class CollectRetryableTests(unittest.TestCase):
         self.root = Path(os.path.realpath(folder.name))
         self.count = 0
 
-    def drive(self, *answers, kind="implement", timeout=60.0, poll=5.0, run_deadline=None, takes=(), limits=None, budget=None, rework=False):
-        """Drive one fresh node. The last answer repeats; `takes` holds the seconds that each collect needs."""
+    def drive(self, *answers, kind="implement", timeout=60.0, poll=5.0, run_deadline=None, takes=(), limits=None, budget=None, rework=False,
+              placement="remote-a", local_times=None):
+        """Drive one fresh node. The last answer repeats; `takes` holds the seconds that each collect needs.
+
+        With `local_times`, a dead review is recorded and the next route is local; the list gets the time of its collect."""
         self.count += 1
         cfg = self.root / f"cfg-{self.count}"
         cfg.mkdir()
@@ -52,15 +55,21 @@ class CollectRetryableTests(unittest.TestCase):
             self.sleeps.append(seconds)
             self.now += seconds
 
+        def here():
+            return "local" if local_times is not None and self.collects else placement
+
+        def collect_local(_orca_cmd, _did, _report, _poll, seconds, *_args, **_kwargs):
+            local_times.append(seconds)
+
         def run_json(cmd, *_args, **_kwargs):
             self.commands.append(cmd[3])
             if cmd[3] == "next":
                 history.append(dict(bound, type="claim", timestamp=self.now))
                 return dict(bound, claimable=True)
             if cmd[3] == "route":
-                return {"decision": {"placement": "remote-a", "lane": "lane-1"}}
+                return {"decision": {"placement": here(), "lane": f"lane-{here()}"}}
             if cmd[3] == "dispatch":
-                history.append(dict(bound, type="submit", state="submitted", status="submitted", placement="remote-a",
+                history.append(dict(bound, type="submit", state="submitted", status="submitted", placement=here(),
                                     sample_ref="ctx_1", branch=f"workro/{node}", timestamp=self.now))
                 return {"status": "submitted", "dispatch_id": "ctx_1"}
             return {}
@@ -78,6 +87,10 @@ class CollectRetryableTests(unittest.TestCase):
             row = answers[min(index, len(answers) - 1)]
             if rework and row.get("retryable") is True:
                 history.append(dict(bound, type="receipt", state="retryable_failed", status="backpressure", reason=row["reason"]))
+            if local_times is not None:
+                history.append(dict(bound, type="receipt", state="failed", status="failed", placement=placement,
+                                    sample_ref="ctx_1", reason=row["reason"], exit_code=1, timestamp=self.now))
+                bound.update(attempt=2, fence=2)
             return subprocess.CompletedProcess(cmd, 0 if row["status"] == "completed" else 1, json.dumps(row), "")
 
         def fail(reason, next_cmd=None, rc=1):
@@ -98,7 +111,7 @@ class CollectRetryableTests(unittest.TestCase):
                 options, history, str(cfg), {}, base, [*base, "status"], ["resume-command"], self.root, "orca",
                 WRITER, [None], {}, self.root / "review.json", 60, task, None, False,
                 batch_route_lock=None, review_time_left=review_time_left, fmt_cmd=lambda cmd, _cfg: " ".join(cmd), fail=fail,
-                run_json=run_json, sh=sh, run_ok=self.fail, collect_local=self.fail, pinned_env=dict,
+                run_json=run_json, sh=sh, run_ok=self.fail, collect_local=self.fail if local_times is None else collect_local, pinned_env=dict,
                 publish_review=lambda: None, writer_revision=lambda: ("a" * 40, "fix" if rework else ""), clock=clock.monotonic, sleep=sleep)
             handover = {"item_ref": node, "kind": kind, "repo": "org/product", "data_level": "normal"}
             return drive(node, handover, lambda attempt, placement: "Fixture task.\n", _run_deadline=run_deadline)
@@ -160,6 +173,17 @@ class CollectRetryableTests(unittest.TestCase):
     def test_the_pause_is_cut_to_the_review_budget(self):
         self.assertEqual(self.drive(again(), DONE, budget=2.0), "remote-a")
         self.assertEqual(self.sleeps, [2.0])
+
+    def test_the_local_reviewer_after_a_dead_cloud_review_gets_its_own_time(self):
+        for placement, reason, expected in (
+            ("cursor_cloud", "review_unparseable", 60.0), ("cursor_cloud", "review_verdict_missing", 60.0),
+            ("claude_cloud", "review_verdict_missing", 60.0), ("remote-a", "review_verdict_missing", 0.0),
+        ):
+            with self.subTest(placement=placement, reason=reason):
+                times = []
+                dead = {"status": "failed", "outcome": "failed", "reason": reason, "retryable": False}
+                self.assertEqual(self.drive(dead, kind="review", takes=(5400.0,), placement=placement, local_times=times), "local")
+                self.assertEqual((len(self.collects), times), (1, [expected]))
 
     def test_needs_human_ends_and_shows_the_question(self):
         asked = again("needs_human", status="needs_human", exit_code=20)

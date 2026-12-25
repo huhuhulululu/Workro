@@ -11,6 +11,7 @@ import unittest
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
 
+from tests import test_cursor_cloud, test_cursor_refusal
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_route import account, digested_policy, lane, limits, orca_remote, rating, review_delivery_env, verified_writer
 from workro import accept_policy, cursor_cloud, dispatch as workro_dispatch, exec_local, route as workro_route
@@ -560,6 +561,28 @@ class ClaudeCloudReviewRoutingTests(unittest.TestCase):
         node4, cfg4, snap4 = _backup_review_env(risk="high")
         res4 = workro_route.route(node4, cfg4, snap4, _NOW_ISO)
         self.assertEqual((res4["lane_id"], res4["second_reviewer"]["lane_id"]), ("codex-remote", "grok-remote"), res4)
+
+    def test_unmapped_cursor_lane_wins_over_local_and_a_named_environment_never_reviews(self) -> None:
+        for environments, expected in (
+            ({}, ("cursor-cloud", "cursor_cloud")),
+            ({"other-lane": "env-fixture"}, ("cursor-cloud", "cursor_cloud")),
+            ({"cursor-cloud": "env-fixture"}, ("claude-local", "local")),
+            (None, ("claude-local", "local")),
+        ):
+            with self.subTest(environments=environments):
+                node, cfg, snap = _backup_review_env(
+                    paused_lanes=("codex-remote", "grok-remote", "claude-cloud"),
+                    include_cursor_cloud=True, include_claude_local=True,
+                )
+                # The Cursor lane reviews with a Grok model, because the catalog keeps composer from reviews.
+                next(r for r in cfg["routing"]["ratings"] if r["id"] == "review-cursor").update(model=_GROK_MODEL, family="xai")
+                cfg["routing"]["groups"]["cursor"] = ["cursor", "xai"]
+                next(acct for acct in snap["accounts"] if acct["account"] == "acct-c1")["family"] = "xai"
+                cfg["cursor_environments"] = environments
+                res = workro_route.route(node, cfg, snap, _NOW_ISO)
+                self.assertEqual((res.get("lane_id"), res.get("placement")), expected, res)
+        deliverable = workro_route._review_placement_deliverable
+        self.assertFalse(deliverable({"placement": "cursor_cloud", "agent": "claude", "id": "x"}, None, {}))
 
     def test_6_unchanged_other_review_placements_deliverable_and_cursor_cloud_excluded(self) -> None:
         self.assertEqual(
@@ -1187,6 +1210,12 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
             ("malformed_first_line", lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: f"VERDICT: approve\nNONCE: {n}\nSHA: {self.receipt_sha}\n".encode("utf-8")}, "invalid_review_verdict", "bad_first_line"),
             ("oversize_verdict", lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", n, self.receipt_sha) + b"x" * (cursor_cloud.REVIEW_VERDICT_MAX_BYTES + 1)}, "invalid_review_verdict_size", "oversize"),
         ]
+        good = lambda n: {cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: self._verdict_bytes("APPROVE", n, self.receipt_sha)}
+        malformed_cases += [
+            ("first_fetch_fails", good, "invalid_review_verdict", "fetch_failed"),
+            ("second_fetch_fails", good, "invalid_review_verdict", "invalid_review_verdict"),
+        ]
+        lost_fetch = {"first_fetch_fails": 1, "second_fetch_fails": 2}
         for label, files_fn, expected_reason, expected_detail in malformed_cases:
             with self.subTest(malformed=label):
                 self.tearDown(); self.setUp()
@@ -1195,18 +1224,13 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(code_d, 0)
                 nonce, rev_branch = sub["review_nonce"], sub["branch"]
                 self._push_commit(rev_branch, parent_ref=self.receipt_sha, files=files_fn(nonce), tag=label)
-                _, mono, slp = self._fake_clock(0.0)
-                with patch.object(
-                    cursor_cloud,
-                    "collect_cursor_cloud_review",
-                    partial(cursor_cloud.collect_cursor_cloud_review, now=1700000010.0, monotonic_fn=mono, sleep_fn=slp),
-                ):
-                    code_c, rows_c, _ = self.invoke("collect", "rev-1")
-                col = rows_c[0]
+                git = self._git_failing_at("fetch", lost_fetch[label]) if label in lost_fetch else None
+                code_c, col = self._collect_review(git)
                 self.assertEqual((code_c, col["collected"], col["status"], col["approved"]), (1, False, "failed", False), col)
                 self.assertEqual((col["reason"], col["detail"]), (expected_reason, expected_detail), col)
                 self.assertIn(col["reason"], accept_policy.MALFORMED_VERDICT)
                 _, receipt, _ = workro_dispatch.latest_node(ledger.read_events(), "rev-1")
+                self.assertEqual((receipt.get("status"), receipt.get("reason")), ("failed", expected_reason))
                 self.assertNotIn("report_path", receipt)
 
         # 5d) Timeout (no branch pushed) and late verdict -> map to dispatch._REVIEW_DEAD_REASONS.
@@ -1246,6 +1270,164 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(col["reason"], expected_reason, col)
                 self.assertIn(col["reason"], workro_dispatch._REVIEW_DEAD_REASONS)
                 self.assertIn("claude-cloud", workro_dispatch.failed_lanes(ledger.read_events(), "rev-1", 2))
+
+    def _git_failing_at(self, *words_and_nth: Any, on_ls_remote: Any = None) -> Any:
+        """Real git without the fake-clock timeout. The nth command that holds the given words fails."""
+        *words, nth = words_and_nth
+        seen = {"match": 0, "ls-remote": 0}
+
+        def git(cmd, cwd=None, env=None, timeout=None):
+            if "ls-remote" in cmd and on_ls_remote is not None:
+                seen["ls-remote"] += 1
+                on_ls_remote(seen["ls-remote"])
+            if words and all(word in cmd for word in words):
+                seen["match"] += 1
+                if seen["match"] == nth:
+                    return 128, b"", b"synthetic failure"
+            p = subprocess.run(list(cmd), cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+            return p.returncode, p.stdout, p.stderr
+
+        return git
+
+    def _collect_review(self, git: Any = None, **kw: Any) -> Tuple[int, Dict[str, Any]]:
+        _, mono, slp = self._fake_clock(0.0)
+        real = cursor_cloud.collect_cursor_cloud_review
+        fixed = {"now": 1700000010.0, "monotonic_fn": mono, "sleep_fn": slp, **kw, **({"git_runner": git} if git else {})}
+        with patch.object(cursor_cloud, "collect_cursor_cloud_review", lambda *a, **given: real(*a, **{**given, **fixed})):
+            code, rows, _ = self.invoke("collect", "rev-1")
+        return code, rows[0]
+
+    def _start_cursor_review(self, reply: Any = None, *, environments: Optional[Dict[str, str]] = None, **setup: Any) -> Any:
+        """Route rev-1 to the Cursor lane with the real start script; the server knows only branches and commits on main."""
+        bare = ["git", "-C", str(self.bare_remote)]
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "check": False}
+
+        def respond(raw, idx):
+            ref = json.loads(raw)["source"].get("ref", "")
+            known = (subprocess.run([*bare, "show-ref", "--verify", "--quiet", f"refs/heads/{ref}"], **quiet).returncode == 0
+                     or subprocess.run([*bare, "merge-base", "--is-ancestor", ref, "refs/heads/main"], **quiet).returncode == 0)
+            status, doc = reply or (200, {"id": f"bc-rev-{idx}", "target": {"url": "https://cursor.example/agents/bc-rev"}})
+            if not known:
+                status, doc = 400, {"error": "Error", "code": "invalid_argument"}
+            return status, {"Content-Type": "application/json"}, json.dumps(doc).encode("utf-8")
+
+        server = test_cursor_refusal._LoopbackServer(respond)
+        self.addCleanup(server.close)
+        script = test_cursor_cloud.CursorCloudAdapterTests._make_real_cursor_dispatch_copy(
+            self, server.port, synth_key="neutral-cursor-key-review-01", tag="review")
+        self._edit_cursor_config(dispatch_script=str(script), environments=environments or {})
+        ledger, _, _ = self._setup_claimed_routed_review(
+            item_ref="item-cursor", review_placement="cursor_cloud", review_lane="cursor-cloud", review_agent="cursor",
+            review_model=_CURSOR_MODEL, review_family="cursor", review_account="acct-c1", **setup)
+        return server, ledger
+
+    def _edit_cursor_config(self, **values: Any) -> None:
+        path = self.config_dir / "local-exec.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["cursor_cloud"].update(values)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def _push_verdict(self, sub: Dict[str, Any], verdict: str) -> str:
+        body = self._verdict_bytes(verdict, sub["review_nonce"], self.receipt_sha, ["F1: bug"])
+        return self._push_commit(sub["branch"], parent_ref=self.receipt_sha, files={sub["review_verdict_file"]: body}, tag="verdict")
+
+    def test_cursor_review_runs_through_the_real_script_or_leaves_the_lane(self) -> None:
+        failures = lambda ledger: [ev for ev in ledger.read_events() if ev.get("type") == "dispatch_failed"]
+        fresh = lambda: (self.tearDown(), self.setUp())
+
+        with self.subTest(case="approve"):
+            server, ledger = self._start_cursor_review(writer_worktree=self._make_clean_writer_checkout("writer_cursor"))
+            code, row, sub = self._dispatch_claude_review_via_cli()
+            self.assertEqual((code, row["status"], sub.get("commit")), (0, "submitted", self.receipt_sha), row)
+            claim = [ev for ev in ledger.read_events() if ev.get("type") == "claim" and ev.get("state") == "write_ahead"][-1]
+            self.assertEqual(claim.get("commit"), self.receipt_sha)
+            self.assertEqual((len(server.bodies), failures(ledger)), (1, []))
+            sent = json.loads(server.bodies[0])
+            self.assertEqual((sent["source"]["ref"], sent["target"]["branchName"]), (self.writer_branch, sub["branch"]))
+            tail = Path(__file__).resolve().parents[1] / "vendor" / "legacy" / "scripts" / "cloud" / "prompt-tail.md"
+            self.assertNotIn(tail.read_text(encoding="utf-8").splitlines()[0], sent["prompt"]["text"])
+            before = self.ledger_bytes()
+            code, row, _ = self._dispatch_claude_review_via_cli()
+            self.assertEqual((code, len(server.bodies), self.ledger_bytes()), (1, 1, before), row)
+            tip = self._push_verdict(sub, "APPROVE")
+            for nth in (1, 2):
+                code, col = self._collect_review(self._git_failing_at("fetch", nth))
+                self.assertEqual((code, col["outcome"], col["reason"]), (1, "refused", "cursor_fetch_failed"), (nth, col))
+                self.assertEqual(self.ledger_bytes(), before)
+            code, col = self._collect_review(self._git_failing_at(0))
+            self.assertEqual((code, col["outcome"], col["commit"]), (0, "approve", tip), col)
+            code, rows, _ = self.invoke("accept", "rev-1")
+            self.assertEqual((code, rows[0].get("accepted")), (0, True), rows)
+            self.assertEqual(rows[0]["ledger_event"]["sha"], self.receipt_sha)
+
+        for delivered in (True, False):
+            with self.subTest(case="start commit first", delivered=delivered):
+                fresh()
+                self._start_cursor_review()
+                _, _, sub = self._dispatch_claude_review_via_cli()
+                self.git(self.bare_remote, "update-ref", f"refs/heads/{sub['branch']}", self.receipt_sha)
+                publish = lambda poll: self._push_verdict(sub, "APPROVE") if delivered and poll == 4 else None
+                code, col = self._collect_review(self._git_failing_at(0, on_ls_remote=publish), timeout_s=9.0, poll_s=1.0)
+                expected = (0, "review_approved") if delivered else (1, "review_verdict_missing")
+                self.assertEqual((code, col["reason"]), expected, col)
+
+        for words, verdict in ((("cat-file", "-p"), "APPROVE"), (("diff-tree",), "REJECT"), (("cat-file", "-p"), "REJECT"),
+                               (("cat-file", "-t"), "REJECT"), (("diff", "--no-color"), "REJECT")):
+            with self.subTest(case="one failed git read", words=words, verdict=verdict):
+                fresh()
+                self._start_cursor_review()
+                _, _, sub = self._dispatch_claude_review_via_cli()
+                self._push_verdict(sub, verdict)
+                before = self.ledger_bytes()
+                code, col = self._collect_review(self._git_failing_at(*words, 1))
+                self.assertEqual((code, col["outcome"], col["reason"]), (1, "refused", "cursor_fetch_failed"), col)
+                self.assertEqual(self.ledger_bytes(), before)
+                code, col = self._collect_review(self._git_failing_at(0))
+                self.assertEqual((code, col["outcome"]), (0, verdict.lower()), col)
+
+        with self.subTest(case="killed while the start script runs"):
+            fresh()
+
+            class Killed(BaseException):
+                pass
+
+            server, ledger = self._start_cursor_review()
+            real_run = cursor_cloud._run_script
+
+            def killed(*args, **kwargs):
+                real_run(*args, **kwargs)
+                raise Killed
+
+            with patch.object(cursor_cloud, "_run_script", killed), self.assertRaises(Killed):
+                self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
+            for environments in ({}, {"cursor-cloud": "env-fixture"}):  # Another error must not hide the open start.
+                self._edit_cursor_config(environments=environments)
+                code, row, _ = self._dispatch_claude_review_via_cli()
+                self.assertEqual((code, row["dispatched"], len(server.bodies)), (1, False, 1), row)
+                self.assertNotIn("failure_class", row)
+                self.assertEqual((failures(ledger), workro_dispatch.failed_lanes(ledger.read_events(), "rev-1", 1)), ([], set()))
+
+        long_name = patch.object(cursor_cloud, "generate_review_nonce", return_value="ab" * 32)
+        for label, requests, options in (
+            ("http_429", 1, {"reply": (429, {"error": "slow down"})}), ("reviewed_branch_missing", 1, {}),
+            ("name_too_long", 0, {}), ("named_environment", 0, {"environments": {"cursor-cloud": "env-fixture"}}),
+        ):
+            with self.subTest(case=label):
+                fresh()
+                server, ledger = self._start_cursor_review(**options)
+                self.assertEqual(workro_route.load_config(self.config_dir)["cursor_environments"], options.get("environments", {}))
+                if label == "reviewed_branch_missing":
+                    self.git(self.bare_remote, "update-ref", "-d", f"refs/heads/{self.writer_branch}")
+                if label == "name_too_long":
+                    with long_name:
+                        code, row, sub = self._dispatch_claude_review_via_cli()
+                else:
+                    code, row, sub = self._dispatch_claude_review_via_cli()
+                self.assertEqual((code, row["failure_class"], sub, len(server.bodies)), (1, "pre_submit_failure", {}, requests), row)
+                self.assertEqual([ev["lane"] for ev in failures(ledger)], ["cursor-cloud"])
+                self.assertIn("cursor-cloud", workro_dispatch.failed_lanes(ledger.read_events(), "rev-1", 1))
+        self._edit_cursor_config(dispatch_script=None)
+        self.assertIsNone(workro_route.load_config(self.config_dir)["cursor_environments"])
 
     def _make_clean_writer_checkout(self, name: str, *, linked: bool = False) -> Path:
         wt = Path(os.path.realpath(str(self.root / name)))
@@ -1317,23 +1499,8 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         code_a, rows_a, _ = self.invoke("accept", "rev-1")
         self.assertEqual((code_a, rows_a[0].get("accepted"), rows_a[0].get("reason")), (1, False, "review_verdict_rejected"), rows_a)
 
-    def test_6_unchanged_cursor_cloud_review_refused_and_claude_cloud_implement_unchanged(self) -> None:
-        # 6a) cursor_cloud review is still refused with cloud_review_not_routed and zero writes.
-        self._setup_claimed_routed_review(
-            item_ref="item-cur-refused",
-            review_placement="cursor_cloud",
-            review_lane="cursor-cloud",
-            review_agent="cursor",
-            review_model=_CURSOR_MODEL,
-            review_family="cursor",
-            review_account="acct-c1",
-        )
-        before = self.ledger_bytes()
-        code, rows, _ = self.invoke("dispatch", "rev-1", "--spec-file", str(self.spec_file))
-        self.assertEqual((code, rows[0]["dispatched"], rows[0]["reason"]), (1, False, "cloud_review_not_routed"), rows)
-        self.assertEqual(self.ledger_bytes(), before)
-
-        # 6a-2) Direct cursor_cloud review plumbing stays unchanged (wrong nonce -> review_unparseable, no report_path).
+    def test_6_cursor_cloud_wrong_nonce_unparseable_and_claude_cloud_implement_unchanged(self) -> None:
+        # 6a) Direct cursor_cloud review plumbing (wrong nonce -> review_unparseable, no report_path).
         cur_ledger = Ledger(os.path.realpath(str(self.root / "state_cur_unchanged")))
         cur_rec = exec_local.DispatchRecord(
             node_id="rev-cur", task_id="rev-cur", attempt_id=1, lane="cursor-cloud",
@@ -1350,7 +1517,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(cur_dres.status, "submitted", cur_dres)
         cur_sub = [ev for ev in cur_ledger.read_events() if ev.get("type") == "submit"][-1]
         self.assertEqual(cur_sub.get("receipt_sha"), self.receipt_sha)
-        self.assertNotIn("commit", cur_sub)
+        self.assertEqual(cur_sub.get("commit"), self.receipt_sha)
         self._push_commit(
             cur_dres.review_branch,
             parent_ref=self.receipt_sha,

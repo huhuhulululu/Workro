@@ -456,7 +456,7 @@ class CursorRefusalTests(tc.CursorCloudAdapterTests):
 
     # ------------------------------------------------------------------
     # Acceptance E: arguments of first attempt, named environment, and
-    # review (plus claude_cloud rework) stay identical to before.
+    # claude_cloud rework stay identical to before; a review starts at the reviewed branch.
     # ------------------------------------------------------------------
     def test_e_first_attempt_named_environment_review_and_claude_rework_unchanged(self) -> None:
         # 1. First attempt on cursor_cloud passes commit SHA in --base.
@@ -484,7 +484,7 @@ class CursorRefusalTests(tc.CursorCloudAdapterTests):
         self.assertEqual(env_argv[env_argv.index("--base") + 1], tip1)
         self.assertEqual(env_argv[env_argv.index("--environment") + 1], "env-fixture")
 
-        # 3. Review launch passes commit SHA in --base (never a branch name).
+        # 3. Review launch passes the reviewed branch name in --base.
         self.tearDown()
         self.setUp()
         rev_ledger = workro_ledger.Ledger(str(self.root / "state_rev_e"))
@@ -505,7 +505,7 @@ class CursorRefusalTests(tc.CursorCloudAdapterTests):
             now=1700000000.0,
         )
         self.assertEqual((rev_res.status, rev_res.submitted), ("submitted", True), rev_res)
-        self.assertEqual(rev_calls[0][rev_calls[0].index("--base") + 1], self.base_sha)
+        self.assertEqual(rev_calls[0][rev_calls[0].index("--base") + 1], "workro/impl-1")
 
         # 4. claude_cloud rework still puts commit SHA in spec base.
         le_p = self.config_dir / "local-exec.json"

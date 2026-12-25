@@ -617,8 +617,9 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
     def test_dispatch_records_closed_fields_uses_whitelisted_prompt_and_refuses_preexisting_branch(self) -> None:
         ledger = Ledger(self.state)
         res = self._dispatch_review(ledger)
-        expected_branch = cursor_cloud.review_branch_name("rev-1", res.nonce)
-        self.assertRegex(expected_branch, rf"^workro/rv-rev-1-[0-9a-f]{{32}}-{res.nonce}$")
+        expected_branch = cursor_cloud.review_branch_name("rev-1", res.nonce, "cursor_cloud")
+        self.assertRegex(expected_branch, rf"^workro/rv-[0-9a-f]{{16}}-{res.nonce}$")
+        self.assertLessEqual(len(expected_branch[len("workro/"):]), cursor_cloud.MAX_TASK_LEN)
         self.assertEqual((res.review_branch, res.receipt_sha, res.dispatched_agent_id, res.expires_at), (expected_branch, self.receipt_sha, "bc_rev_001", 1700000030.0))
         sub = [ev for ev in ledger.read_events() if ev.get("type") == "submit"][0]
         self.assertEqual((sub["branch"], sub["review_nonce"], sub["receipt_sha"], sub["dispatched_agent_id"], sub["sample_ref"], sub["review_verdict_file"], sub["expires_at"]), (expected_branch, res.nonce, self.receipt_sha, "bc_rev_001", "bc_rev_001", res.verdict_file, 1700000030.0))
@@ -630,7 +631,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
 
         # Pre-existing nonce branch refused with zero ledger writes.
         fixed_nonce = "a1b2c3d4e5f6a1b2c3d4e5f6"
-        self._push_commit(cursor_cloud.review_branch_name("rev-2", fixed_nonce), parent_ref=self.receipt_sha, files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: "VERDICT: APPROVE\n"}, tag="preexist")
+        self._push_commit(cursor_cloud.review_branch_name("rev-2", fixed_nonce, "cursor_cloud"), parent_ref=self.receipt_sha, files={cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE: "VERDICT: APPROVE\n"}, tag="preexist")
         ledger2 = Ledger(os.path.realpath(str(self.root / "state2")))
         bad = cursor_cloud.execute_cursor_cloud_review(self._make_review_record(node_id="rev-2", task_id="rev-2"), receipt_sha=self.receipt_sha, branch_to_review=self.writer_branch, ledger=ledger2, handover={"node": "rev-2", "data_level": "normal"}, config_dir=self.config_dir, now=1700000000.0, nonce_fn=lambda: fixed_nonce)
         self.assertEqual((bad.status, bad.submitted, bad.reason), ("rejected", False, "cursor_review_branch_exists"))
@@ -848,7 +849,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         # 1) Other branch forged in caller + other branch pushed on remote while recorded branch absent.
         ledger = Ledger(self.state)
         dres = self._dispatch_review(ledger)
-        other_br = cursor_cloud.review_branch_name("rev-1", "f" * 24)
+        other_br = cursor_cloud.review_branch_name("rev-1", "f" * 24, "cursor_cloud")
         self._push_commit(other_br, parent_ref=self.receipt_sha, files={dres.verdict_file: self._verdict_bytes("APPROVE", dres.nonce, self.receipt_sha)}, tag="other_br")
         forged = cursor_cloud.CloudReviewDispatchResult(dres.status, dres.submitted, dres.retryable, dres.slot_kept, dres.node_id, dres.task_id, dres.attempt_id, other_br, dres.nonce, dres.receipt_sha, dres.dispatched_agent_id, dres.verdict_file, dres.expires_at, execution=dres.execution)
         calls: List[List[str]] = []
@@ -994,7 +995,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         r3 = cursor_cloud.collect_cursor_cloud_review(dres3, ledger=ledger, config_dir=self.config_dir, git_runner=spy3, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
         self.assertEqual((r3.outcome, r3.approved, r3.reason), ("approve", True, "review_approved"))
         fetches3 = [c for c in seen3 if "fetch" in c]
-        self.assertEqual(len(fetches3), 2, fetches3)
+        self.assertEqual(len(fetches3), 3, fetches3)
         self.assertIn("--filter=blob:none", fetches3[0])
         self.assertIn(f"--filter=blob:limit={cursor_cloud.REVIEW_VERDICT_MAX_BYTES + 1}", fetches3[1])
 

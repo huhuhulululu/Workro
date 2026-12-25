@@ -49,6 +49,7 @@ _LANE_EXCLUSION_REASONS = (
 _REVIEW_DEAD_REASONS = frozenset({
     "orca_worker_dead", "orca_worker_errored", "orca_worker_stopped",
     "review_verdict_missing", "review_verdict_late", "review_leg_timeout", "operator_stopped",
+    "review_unparseable",
 })
 _REVIEW_LEG_FAILURE_COPY_FIELDS: Tuple[str, ...] = (
     "node", "graph", "feature", "node_type", "placement", "lane", "agent", "model",
@@ -1381,7 +1382,7 @@ def _resolve_claude_cloud_review_target(
     state_dir: str,
     validated: exec_local.DispatchRecord,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Resolve (receipt_sha, branch_to_review, err) for a claude_cloud review node from the bound writer."""
+    """Resolve (receipt_sha, branch_to_review, err) for a cloud review node from the bound writer."""
     writer_sub, writer_rec = exec_local._bound_writer_completed_pair(events, state_dir, validated.node_id)
     tip = accept._normalize_git_sha(writer_rec.get("commit")) if writer_rec else None
     writer_branch, br_err = remote_dispatch._resolve_writer_target_branch(writer_sub, writer_rec)
@@ -1585,14 +1586,14 @@ def dispatch_node(
 
     if target_placement != "local":
         cloud_placement = target_placement in cursor_cloud._CLOUD_ROWS
-        if cloud_placement and node_type == "review" and target_placement != "claude_cloud":
+        cloud_review = cloud_placement and node_type == "review"
+        if cloud_review and target_placement == cursor_cloud.PLACEMENT and cursor_cloud.review_environments() is None:
             return _refuse_dispatch("cloud_review_not_routed")
-        claude_cloud_review = target_placement == "claude_cloud" and node_type == "review"
         # A rework checkout must take precedence over the configured remote default base.
         remote_node = dict(node, base=resolved_base) if is_rework else node
         exec_fn = cursor_cloud.execute_cursor_cloud if cloud_placement else remote_dispatch.execute_remote
     elif target_placement == "local":
-        claude_cloud_review = False
+        cloud_review = False
         lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
         if env_err is not None or lane_cfg is None or local_cfg is None: return _refuse_dispatch(env_err or "invalid_config")
         exec_kwargs: Dict[str, Any] = {
@@ -1611,7 +1612,7 @@ def dispatch_node(
         if reason: return _refuse_dispatch(reason)
         if exec_lane in failed_lanes(locked_events, node_id, initial_attempt, fence=initial_fence): return _refuse_dispatch("lane_already_failed", failure_class="pre_submit_failure")
         extra: Dict[str, Any] = {}
-        if claude_cloud_review:
+        if cloud_review:
             receipt_sha, branch_to_review, target_err = _resolve_claude_cloud_review_target(locked_events, ledger.state_dir, validated)
             if target_err or not receipt_sha or not branch_to_review:
                 return _refuse_dispatch(target_err or "missing_remote_writer_revision")
@@ -1643,7 +1644,7 @@ def dispatch_node(
             return _refuse_dispatch(exc.reason)
         except (slots.SlotError, host_reservations.HostReservationError) as exc:
             return _refuse_dispatch_seat(exc)
-        if claude_cloud_review:
+        if cloud_review:
             rev_res = cursor_cloud.execute_cursor_cloud_review(
                 validated,
                 receipt_sha=receipt_sha,
@@ -1676,18 +1677,22 @@ def dispatch_node(
             if is_rework:
                 _drop_unlaunched_files(ledger, validated)
             result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
-        if result.status in ("before_submit_point", "unknown_submitted"):
+        # A Cursor review that surely did not start leaves the lane, whatever status the refusal has.
+        not_started = result.status == "before_submit_point" or (
+            cloud_review and target_placement == cursor_cloud.PLACEMENT and result.submitted is False
+            and not result.slot_kept and result.reason not in _NOT_LANE_FAILURE_REASONS)
+        if not_started or result.status == "unknown_submitted":
             diagnostic: Dict[str, Any] = {
                 "node": node_id, "lane": exec_lane, "attempt": initial_attempt, "fence": initial_fence,
                 "reason": _safe_optional_ledger_str("reason", result.reason) or result.status,
             }
             if result.exit_code is not None: diagnostic["exit_code"] = result.exit_code
             has_submit = any(ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("attempt") == initial_attempt for ev in ledger.read_events())
-            pre_submit = result.status == "before_submit_point" and result.submitted is False and not result.dispatch_id and not has_submit
+            pre_submit = not_started and result.submitted is False and not result.dispatch_id and not has_submit
             if pre_submit:
                 ledger.append({**diagnostic, "type": "dispatch_failed", "status": "pre_submit_failure"})
                 extra["failure_class"] = "pre_submit_failure"
-            else:
+            elif result.status != "rejected":
                 for key, val in (("sample_ref", result.dispatch_id), ("branch", result.branch)):
                     if safe := _safe_optional_ledger_str(key, val): diagnostic[key] = safe
                 ledger.append({**diagnostic, "type": "dispatch_unknown", "status": "submission_unknown"})

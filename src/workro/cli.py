@@ -2716,7 +2716,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 return _emit_result(1, _collect_row(args.node_id, "failed", "refused", False, err or "not_submitted"))
             cmd_runner = workro_dispatch.adapt_command_runner(runner)
             cloud_placement = placement in cursor_cloud._CLOUD_ROWS
-            cloud_review = placement == "claude_cloud" and execution.node_type == "review"
+            cloud_review = cloud_placement and execution.node_type == "review"
             if cloud_review:
                 cres = cursor_cloud.collect_cursor_cloud_review(execution, ledger=ledger, placement=placement, git_runner=cmd_runner)
                 status = "completed" if cres.outcome in ("approve", "reject") and cres.commit else "failed"
