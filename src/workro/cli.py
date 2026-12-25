@@ -18,7 +18,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_parts, entry_ship, entry_wait, host_busy, host_reservations, notify, plane_status, ship, signature_request
+from . import delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_branches, entry_handoff, entry_parts, entry_ship, entry_wait, host_busy, host_reservations, notify, plane_status, ship, signature_request
 from . import dispatch as workro_dispatch
 from . import entry_sweep
 from . import doctor as workro_doctor
@@ -2208,6 +2208,7 @@ def _run_sweep(args, deps):
                 signal.alarm(0)
                 signal.signal(signal.SIGALRM, previous)
     _emit(results)
+    if args.detached: entry_branches.delete_branches(deps)  # The network can be slow, but nobody waits for this scan.
     return 0
 
 
