@@ -9,7 +9,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from . import entry_bot_repo, entry_wait, notify
+from . import entry_bot_repo, entry_parts, entry_wait, notify
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -168,6 +168,10 @@ def _split(run_dir: Path, journal: dict, *, deps) -> dict:
                 ready.append(spec)
         if not ready and deferred:
             raise PhaseRefused("deferred_unstartable")
+        if len(specs) > 1 and getattr(deps, "parts_as_runs", False):
+            parts = {spec["id"]: entry_parts.run_id(journal["run"], spec["id"]) for spec in specs}
+            return dict(phase="split", status="done", reason="", next_command="",
+                        updates=dict(base_sha=base, parts=parts, split_via=split_via, **engine_updates))
         paths = _write_wave_specs(run_dir, ready, journal["risk"], pinned=journal["repo"] in GO_REPOS)
         return dict(phase="split", status="done", reason="queued_after_merge" if deferred else "", next_command="",
                     updates=dict(base_sha=base, specs=paths, wave_specs=paths, deferred=deferred,
@@ -291,6 +295,12 @@ def _report_fields(journal, result):
     fields = dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
                   resume_command=result["next_command"] or None)
     children = journal.get("children") or []
+    if journal.get("parts"):
+        try:
+            children = entry_parts.children(journal, for_report=True)
+        except Exception:
+            # A report that cannot name every part must not mark held reports sent.
+            fields["next_step"] = None
     if children:
         child = children[-1]
         if child.get("pr") is not None:
@@ -308,7 +318,10 @@ def _report_fields(journal, result):
             for host in hosts if isinstance(host, dict)
         ]
     try:
-        entry_bot_repo.add_links(fields, journal["repo"], children)
+        if journal.get("parts"):
+            fields["next_step"] = entry_parts.summary(journal)
+        else:
+            entry_bot_repo.add_links(fields, journal["repo"], children)
     except Exception:
         pass
     return fields
@@ -322,15 +335,19 @@ def _retry_failed_notify(run_dir, journal, result, deps):
     _send(deps, run_dir, _report_fields(journal, result), origin, "handoff")
 
 
+def _plain(reason):
+    """The report requires a reason, so keep the printable part of one that it would refuse."""
+    text = notify._CTRL_RE.sub(" ", str(reason or "")).encode("utf-8", "replace").decode("utf-8")
+    return text.strip() or "unspecified"
+
+
 def _send(deps, run_dir, fields, origin, message_type="handoff"):
-    """Send one report to the origin. No failure here may change the outcome of the run."""
+    """Send one report to the origin and return its fields. No failure here may change the outcome of the run."""
     try:
         send = getattr(deps, "notify", None)
         if not callable(send):
             return
-        # The report requires a reason, so keep the printable part of one that it would refuse.
-        reason = notify._CTRL_RE.sub(" ", str(fields["reason"] or "")).encode("utf-8", "replace").decode("utf-8")
-        fields = dict(fields, reason=reason.strip() or "unspecified")
+        fields = dict(fields, reason=_plain(fields["reason"]))
         for key in ("resume_command", "next_step"):
             try:
                 if fields.get(key) is not None:
@@ -338,6 +355,7 @@ def _send(deps, run_dir, fields, origin, message_type="handoff"):
             except ValueError:
                 del fields[key]
         send(run_dir, fields, origin, message_type)
+        return fields
     except Exception:
         pass
 
@@ -351,7 +369,13 @@ def _announce_run(deps, run):
 
 def _tell(run_dir, journal, result, deps):
     # After a handoff the run goes on in another session, so that is not an end.
-    if (result["phase"], result["status"]) != ("handoff", "waiting"):
+    if journal.get("parts"):
+        fields = _send(deps, run_dir, _report_fields(journal, result), journal.get("origin"))
+        try:
+            entry_parts.mark_told(run_dir, journal, fields)
+        except entry_wait._READ_ERRORS:
+            pass  # The next scan tells the parts themselves.
+    elif (result["phase"], result["status"]) != ("handoff", "waiting"):
         state = "succeeded" if result["status"] == "done" else result["status"]
         _send(deps, run_dir, dict(phase=result["phase"], state=state, reason=result["reason"], repo=journal["repo"],
                                   resume_command=result["next_command"] or None), journal.get("origin"))
@@ -380,6 +404,8 @@ def _run(run_dir, journal, deps):
     while True:
         name = journal["phase"]
         phase = {"split": _split, "drive": _drive}.get(name) or getattr(deps, "phases", {}).get(name)
+        if journal.get("parts"):
+            phase = {"drive": entry_parts.follow, "ship": entry_parts.finish}.get(name, phase)
         phase_deps = _HeldNotify(deps) if name == "ship" else deps
         try:
             before_phase = getattr(deps, "before_phase", None)
@@ -387,7 +413,9 @@ def _run(run_dir, journal, deps):
                 before_phase()
             if name == "drive":
                 _check_drive_policy(journal, deps)
-            result = entry_wait.before_phase(run_dir, journal, deps=deps, save=_write_json)
+            # Only the parts have files to wait for. After a registry timeout the order has no wave to recheck.
+            result = None if journal.get("parts") else entry_wait.before_phase(
+                run_dir, journal, deps=deps, save=_write_json)
             if name == "handoff" and "started_at" not in journal:
                 # Assign the order only once peers can find the engine. A run that
                 # died earlier gets a new time here on resume. A later phase without
@@ -413,7 +441,7 @@ def _run(run_dir, journal, deps):
             checkpoint("after_result", phase=name, result=result, journal=dict(journal))
         if not (isinstance(result, dict) and result.keys() == RESULT_KEYS and result["phase"] == name
                 and result["status"] in ("done", "waiting", "refused") and isinstance(result["updates"], dict)
-                and result["updates"].keys() <= journal.keys() - {"auto_resume"}):
+                and result["updates"].keys() <= (journal.keys() | {"parts", "parts_told"}) - {"auto_resume"}):
             return _tell(run_dir, journal, _refused(name, "invalid_phase_result"), deps)
         phase_result = result
         journal.update(result["updates"])
@@ -445,18 +473,37 @@ def _run(run_dir, journal, deps):
                 notify.write_report(run_dir, _report_fields(journal, phase_result))
             except Exception:
                 pass
+        elif journal.get("parts") and not advance:
+            # parts_told already holds this news, so a death after the write would lose the report.
+            _tell(run_dir, journal, result, deps)
+            told = True
         try:
             if name == "ship" and result["status"] == "done" and not advance:
                 # The journal commits completion. Ignore any receipt until that write succeeds.
                 _write_json(receipt, result)
             _write_json(path, journal)
         except OSError:
-            return _tell(run_dir, journal, dict(_refused(name, "entry_state_unavailable"),
-                                                next_command=deps.manual_command("resume", journal)), deps)
+            failure = dict(_refused(name, "entry_state_unavailable"), next_command=deps.manual_command("resume", journal))
+            return failure if told and journal.get("parts") else _tell(run_dir, journal, failure, deps)
         if checkpoint:
             checkpoint("after_write", phase=name, journal=dict(journal))
         if not advance:
             return result if told else _tell(run_dir, journal, result, deps)
+
+
+def _new_folder(run_dir, goal: bytes, *, repo, checkout, origin, risk, phase="handoff", **extra) -> dict:
+    """Make the folder of a new run and return its first journal. The caller holds the run lock and writes it."""
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for subdir in ("plan", "engine"):
+        (run_dir / subdir).mkdir(mode=0o700, exist_ok=True)
+    path = run_dir / "goal.md"
+    path.write_bytes(goal)
+    path.chmod(0o600)
+    return dict(run=run_dir.name, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=path.name, origin=origin,
+                phase=phase, status="running", reason="", next_command="", auto_resume=True,
+                state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
+                deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
+                split_via="", **extra)
 
 
 def start(requirement, repo, *, risk, state_root, deps) -> dict:
@@ -478,17 +525,7 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
     if getattr(lock, "refusal", None) is not None:
         return lock.refusal
     with lock:
-        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for subdir in ("plan", "engine"):
-            (run_dir / subdir).mkdir(mode=0o700, exist_ok=True)
-        goal = run_dir / "goal.md"
-        goal.write_text(requirement, encoding="utf-8")
-        goal.chmod(0o600)
-        journal = dict(run=run, repo=repo, checkout=checkout, base_sha="", risk=risk, goal_file=goal.name, origin=origin,
-                       phase="handoff", status="running", reason="", next_command="", auto_resume=True,
-                       state_dir=str(run_dir / "engine"), plan_dir=str(run_dir / "plan"), specs=[], wave=1, wave_specs=[],
-                       deferred=[], children=[], merges={}, hosts=[], engine_commit="", engine_prepared=False,
-                       split_via="")
+        journal = _new_folder(run_dir, requirement.encode("utf-8"), repo=repo, checkout=checkout, origin=origin, risk=risk)
         try:
             # No started_at yet: _run sets it after the state directory is announced.
             _write_json(run_dir / "journal.json", journal)
@@ -500,7 +537,7 @@ def start(requirement, repo, *, risk, state_root, deps) -> dict:
         return _run(run_dir, journal, deps)
 
 
-def resume(run, *, state_root, deps, auto_repo=None) -> dict:
+def resume(run, *, state_root, deps, auto_repo=None, part=False) -> dict:
     if not run or Path(run).name != run or run == "..":
         return _refused("handoff", "invalid_run")
     run_dir = Path(state_root).resolve() / "entry" / run
@@ -512,7 +549,13 @@ def resume(run, *, state_root, deps, auto_repo=None) -> dict:
         _announce_run(deps, run)
         if hasattr(deps, "_bind"):
             deps._bind(journal)
-        if auto_repo is None and (run_dir / "stop").exists():
+        if part:
+            def check_stop(*_):
+                if entry_parts.stopped(run_dir):
+                    raise PhaseRefused("stop_requested", deps.manual_command("resume", journal))
+
+            deps.before_phase = deps.on_wait = check_stop
+        elif auto_repo is None and entry_parts.stopped(run_dir):
             print(f"workro go: {run} has a stop file. Automatic resumes are disabled.", file=sys.stderr)
         _, refusal = entry_bot_repo.decide(journal["repo"])
         if refusal:
@@ -520,4 +563,10 @@ def resume(run, *, state_root, deps, auto_repo=None) -> dict:
         if auto_repo is not None:
             from . import entry_sweep
             return entry_sweep.resume_locked(run_dir, journal, deps, auto_repo)
+        markers = [run_dir / name for name in ("stuck", "sweep-notified")]
+        if journal["status"] != "done" and any(marker.exists() for marker in markers):
+            # The record of the old end would make an equal new warning a repeat. It goes first, in case of a kill.
+            (run_dir / "notify.json").unlink(missing_ok=True)
+        for marker in markers:
+            marker.unlink(missing_ok=True)
         return _run(run_dir, journal, deps)

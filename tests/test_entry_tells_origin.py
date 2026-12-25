@@ -48,6 +48,7 @@ class TellsOriginTests(unittest.TestCase):
                      "html_url": "https://example.invalid/pull/7"}
         done = dict(phase="handoff", status="done", reason="", next_command="", updates={})
         stubs = dict(
+            parts_as_runs=False,  # These tests keep the waves of old runs.
             checkout=lambda deps, repo: str(self.root), _handoff=lambda go, *a, **kw: dict(done),
             prepare_engine=lambda deps, *a, **kw: ("", False), engine_commit=lambda deps, journal: "",
             base_sha=lambda deps, repo: "1" * 40, base_contains=lambda deps, *a: self.contains,
