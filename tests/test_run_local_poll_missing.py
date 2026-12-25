@@ -13,14 +13,28 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from workro import accept_policy
+from workro import accept_policy, exec_local
 
 DRIVER = Path(__file__).resolve().parents[1] / "bin" / "workro-run"
-DID = "d-1"
+DID = "ctx_a1"
 RUNNING = (0, json.dumps({"ok": True, "result": {"state": "running", "runId": "run-1"}}), "")
 DONE = (0, json.dumps({"ok": True, "result": {"state": "succeeded", "runId": "run-1"}}), "")
 DOWN = (1, "", "synthetic failure")
 HANG = "hang"  # runs until its timeout
+
+
+def shown(state, **fields):
+    return 0, json.dumps({"ok": True, "result": {"state": state, "runId": "run-1", "dispatchId": DID, **fields}}), ""
+
+
+DEAD = shown("ready", liveness="exited")
+NOT_DEAD = (
+    shown("ready", liveness="live"), shown("ready", liveness="live: pid seen"),
+    shown("ready", liveness="unverifiable"), shown("ready", liveness="unverifiable: no pid"),
+    shown("ready"), shown("ready", worker={"liveness": "exited"}),
+    shown("ready", liveness="exited", waitingOnHuman=True),
+    shown("ready", liveness="exited", dispatchId="ctx_b2"), (0, "no json", ""), DOWN,
+)
 
 
 def refused(error, rc=1):
@@ -35,6 +49,8 @@ class LocalPollMissingTests(unittest.TestCase):
         self.state_dir = os.path.realpath(tmp.name)
         self.rfile = Path(self.state_dir, "report.json")
         self.now, self.calls, self.timeouts = 1000.0, [], []
+        payload = {"dispatchId": DID, "taskId": "t-1", "outcome": "succeeded"}
+        self.inbox = {"messages": [{"type": "worker_done", "payload": payload}]}
 
     def sleep(self, seconds):
         self.now += seconds
@@ -47,8 +63,7 @@ class LocalPollMissingTests(unittest.TestCase):
             self.timeouts.append(timeout)
             answer = self.shows.pop(0) if len(self.shows) > 1 else self.shows[0]
         elif verb == "inbox":
-            payload = {"dispatchId": DID, "taskId": "t-1", "outcome": "succeeded"}
-            answer = 0, json.dumps({"ok": True, "result": {"messages": [{"type": "worker_done", "payload": payload}]}}), ""
+            answer = 0, json.dumps({"ok": True, "result": self.inbox}), ""
         elif verb == "worker-stop":
             answer = self.stop
         else:
@@ -195,6 +210,67 @@ class LocalPollMissingTests(unittest.TestCase):
         _, err = self.collect([RUNNING], leg=5.0, stop=(1, "", "stop refused"))
         self.assertIn(f"worker-stop {DID} failed: stop refused", err)
         self.assertEqual(self.calls, ["worker-show", "worker-stop"])
+
+    def assert_two_dead_answers(self):
+        self.assertEqual((self.calls, self.now - self.start), (["worker-show", "worker-show", "inbox"], 10.0))
+
+    def test_f_a_dead_writer_ends_after_two_answers(self):
+        self.inbox["messages"].clear()
+        for answer in (DEAD, shown("exited", liveness="exited"), shown("exited"),
+                       shown("ready", liveness="exited", waitingOnHuman="unknown")):
+            with self.subTest(answer=answer):
+                _, err = self.collect([answer])
+                self.assertIn(f"workro-run: local_worker_dead: worker_done for {DID} not found\n", err)
+                self.assertIn("Next command: orca orchestration inbox ", err)
+                self.assert_two_dead_answers()
+                self.assertFalse(self.rfile.exists())
+
+    def test_f_a_worker_done_of_a_dead_writer_is_collected(self):
+        self.assert_delivered(self.collect([DEAD]))
+        self.assert_two_dead_answers()
+
+    def test_f_a_dead_reader_is_handled_like_a_stopped_one(self):
+        # First a worker_done that names no file, then an empty inbox.
+        for _ in range(2):
+            self.assertEqual(self.collect([DEAD], leg=1000.0), ("orca_worker_stopped", None))
+            self.assert_two_dead_answers()
+            self.assertFalse(self.rfile.exists())
+            self.inbox["messages"].clear()
+        path = Path(exec_local.verdict_path_for(self.state_dir, "rev-1", "rev-1", 1))
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"repo": "sample/repo", "base": "b" * 40, "tip": "a" * 40,
+                                    "diff_sha256": "c" * 64, "verdict": "approve"}))
+        self.assertEqual(self.collect([DEAD], leg=1000.0), (None, None))
+        self.assert_two_dead_answers()
+        self.assertEqual(json.loads(self.rfile.read_text())["reportPath"], str(path))
+
+    def test_f_an_inbox_without_a_list_keeps_the_dead_reason(self):
+        self.inbox = {}
+        for leg in (None, 1000.0):
+            with self.subTest(leg=leg):
+                _, err = self.collect([DEAD], leg=leg)
+                self.assertIn(f"workro-run: local_worker_dead: invalid inbox response for {DID}\n", err)
+                self.assert_two_dead_answers()
+
+    def test_f_a_state_that_ends_at_once_keeps_its_text_after_a_dead_answer(self):
+        self.inbox["messages"].clear()
+        _, err = self.collect([DEAD, shown("stopped", liveness="exited")])
+        self.assertIn(f"workro-run: worker_done for {DID} not found\n", err)
+
+    def test_f_any_other_answer_starts_the_dead_count_again(self):
+        for other in NOT_DEAD:
+            with self.subTest(other=other):
+                _, err = self.collect([DEAD, other] * 6, timeout_s=100.0)
+                self.assertIn(f"timed out waiting for {DID}", err)
+                self.assertEqual((self.now - self.start, self.calls), (100.0, ["worker-show"] * 10))
+                self.assertEqual(self.collect([DEAD, other] * 6, leg=100.0), ("review_leg_timeout", None))
+                self.assertEqual((self.now - self.start, self.calls),
+                                 (100.0, ["worker-show"] * 10 + ["worker-stop"]))
+
+    def test_f_an_unverifiable_writer_waits_for_the_limit(self):
+        _, err = self.collect([shown("ready", liveness="unverifiable")], timeout_s=5400.0)
+        self.assertIn(f"workro-run: timed out waiting for {DID} (state=ready)", err)
+        self.assertEqual((self.now - self.start, set(self.calls)), (5400.0, {"worker-show"}))
 
 
 if __name__ == "__main__":

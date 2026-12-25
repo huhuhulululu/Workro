@@ -841,7 +841,7 @@ def collect_local_review_aware(
     clock=None, sleep=None, leg_deadline_s: float | None = None,
 ) -> Optional[str]:
     """Poll a local dispatch to completion; overall and per-leg review deadlines bound calls and sleeps."""
-    from . import dispatch, exec_local
+    from . import dispatch, exec_local, orca_remote, remote_dispatch
     from .accept_fs import _has_symlink_component
 
     clock = clock or time.monotonic
@@ -895,7 +895,7 @@ def collect_local_review_aware(
             return None
         return "review_leg_timeout"
 
-    polls = 0
+    polls = dead_polls = 0
     while True:
         check_leg_before = polls > 0 or leg_deadline is None or (leg_left() or 0.0) > 0.0
         out = bounded_call(show_cmd, f"worker-show {did}", check_leg=check_leg_before)
@@ -913,6 +913,14 @@ def collect_local_review_aware(
             else state.startswith(("succeeded", "failed", "stopped", "cancel"))
         )
         if terminal:
+            dead_polls = 0
+            break
+        # After a restart Orca can keep the last state of a worker whose process is gone; only liveness tells.
+        poll = orca_remote.parse_worker_show_response(out, expected_dispatch_id=did)
+        dead = poll.liveness_allows_death and (
+            poll.raw_state in remote_dispatch._DEAD_WRITER_STATES or res.get("liveness") is not None)
+        dead_polls = dead_polls + 1 if dead else 0
+        if dead_polls >= remote_dispatch._WRITER_DEAD_POLLS:
             break
         # The review callback may itself take time, so sample the overall budget after it.
         review_left = review_time_left()
@@ -927,7 +935,7 @@ def collect_local_review_aware(
         nap = min(poll_s, limit_s, review_left if review_left is not None else poll_s)
         if nap > 0.0:
             sleep(nap)
-    stopped_or_exited = verdict_ref is not None and norm_state.startswith(("stopped", "exited"))
+    stopped_or_exited = verdict_ref is not None and (dead_polls > 0 or norm_state.startswith(("stopped", "exited")))
     limit = 50
     inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
     out = bounded_call(inbox, f"inbox {did}", check_leg=False)
@@ -975,7 +983,7 @@ def collect_local_review_aware(
             else:
                 return "orca_worker_stopped"
         else:
-            fail(str(exc), shlex.join(inbox))
+            fail(f"local_worker_dead: {exc}" if dead_polls else str(exc), shlex.join(inbox))
             return None
     if verdict_ref:
         try:
