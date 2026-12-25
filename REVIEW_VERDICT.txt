@@ -1,0 +1,12 @@
+VERDICT: REJECT
+NONCE: 19fa2b559c53cea668f23edb
+SHA: e3d980badb860c2c4391e00918561ffbf55957fd
+BLOCK src/workro/route.py:1939 - low disk fails a high-risk review run instead of waiting.
+Invariant (goal): "少于 3 GB 就不再往本机派，改派别处，没有别处就等，并把原因写清楚".
+Cause: _local_exclusion now returns local_disk_low before local_capacity. When a review needs two reviewer families and the remaining non-local candidates cover only one, route stops at route.py:2984 with two_reviewer_families_unavailable, not no_legal_candidate. bin/workro-run:114 consults capacity_exclusion_can_clear only for no_legal_candidate; for other reasons line 115 waits only when an excluded reason is local_capacity. local_disk_low therefore gets no wait.
+Reproducer: review node, risk high; lanes codex-local (openai), claude-local (anthropic), codex-remote (openai); free bytes 3221225471. Route returns two_reviewer_families_unavailable with local_disk_low on both local candidates. Passing that result to workro-run run_json with capacity_wait=30 exits 1 on the first attempt ("route failed (rc=1): two_reviewer_families_unavailable"), and that message does not name the disk.
+Control: same node with enough disk and an exhausted local reading gives the same top-level reason with local_capacity, and run_json waits and retries. So a machine that is both busy and low on disk waited before this change and now fails.
+Task text gap: it requires waiting only for a no_legal_candidate result, while the goal requires waiting whenever there is no usable other place. The goal takes precedence. The task also bars editing bin/workro-run, so the fix needs either a waitable result from route.py or a wider file scope. tests/test_local_disk.py has no two-family case.
+NOTE: 3 GB made exact as 3 GiB (3221225472), and an unreadable reading treated as low, only make the goal more precise.
+NOTE: threshold, statvfs path, remote fallback, host:local/local_only, the capacity set and the dispatch rename guard match the task text.
+Checks: tests/test_local_disk.py 15 passed. The route, dispatch, remote dispatch, go and rework test files that were run passed. Failures in test_s9_deploy_root (6), test_s9_g1_push (1) and test_s9_agy_cloud_ask (1) also occur in those files on BASE. test_s9_vm_writer_e2e timed out at 90 s here and has no result. The full suite was not run.
