@@ -114,5 +114,3 @@ python3 -B -m workro.deploy_hosts --repo "$repo" --commit "$merged_sha"
 6. `WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<引擎检出目录> scripts/ops/merge-pr.sh --tier normal <拉取请求编号> <头 SHA> --run <运行 id>`。退出码 9 表示拒绝或未知原因：先读提示并查看 `main`，切勿盲目重试。
 7. 各主机上：在源检出目录 `git pull --ff-only origin main`，再 `bash "$DEST_ROOT/scripts/deploy-main.sh" --repo <owner/name> "$source_tree"`；确认每台主机 `state/deploy-main/last-deployed` 已是新提交，且漂移检查输出 `drift=0`。
 8. 若坏合并改动了 `scripts/deploy-main.sh` 或其安装的文件，先按上文 `gate_reinstall_needed` 把已安装文件装回，再执行第 7 步。
-
-每次用过这份清单后，把与实际不符的步骤改正。
