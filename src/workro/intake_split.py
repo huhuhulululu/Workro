@@ -60,6 +60,8 @@ _ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
 _ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
 # Keep the default Python JSON integer limit even on builds without one.
 _ORDER_SIZE_MAX_DIGITS = 4300
+_TITLE_MAX_LEN = 120
+_TITLE_ELLIPSIS = "\u2026"
 
 ReplySource = Callable[[str, Mapping[str, Any], Mapping[str, Any]], str]
 RouteFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -401,6 +403,19 @@ def _keep_order_text(
     return kept
 
 
+def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
+    """Derive task title from order lines when there is no ``Title:`` line."""
+    if explicit is not None:
+        return explicit
+    nonempty = [line.strip() for line in lines if line.strip()]
+    for stripped in nonempty:
+        if not stripped.startswith(_ORDER_PREFIXES):
+            if len(stripped) > _TITLE_MAX_LEN:
+                return stripped[: _TITLE_MAX_LEN - 1] + _TITLE_ELLIPSIS
+            return stripped
+    return nonempty[0]
+
+
 def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
@@ -468,7 +483,7 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False)
             return None
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
-        "title": found.get("title") or next(line.strip() for line in lines if line.strip()),
+        "title": _order_title(lines, found.get("title")),
         "task_prompt": text,
         "allowed_files": found["allowed_files"],
         "verify": verify,
