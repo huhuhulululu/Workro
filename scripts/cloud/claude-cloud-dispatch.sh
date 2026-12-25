@@ -4,7 +4,8 @@ import contextlib, errno, fcntl, json, os, pty, re, select, signal, socket, stat
 from pathlib import Path
 
 
-# 16: refused before the Claude CLI started (nothing submitted).
+# 16: refused before the Claude CLI started, or the CLI stood at its question
+#     whether to trust the folder (nothing submitted in either case).
 # 17: the CLI started, but dispatch could not confirm the session handoff.
 PRE_LAUNCH, AMBIGUOUS_SUBMIT = 16, 17
 
@@ -101,6 +102,13 @@ secret_shape = re.compile(
 )
 proc, master, ids, output = None, None, set(), b""
 interrupted = output_truncated = preserve_cli = False
+
+
+def at_folder_question(raw, order):
+    """Say whether the CLI waits at its folder question. An order with these words may be echoed."""
+    shown, asked = (b"".join(terminal_escape.sub(b"", text).split()) for text in (raw, os.fsencode(order)))
+    _, answer, rest = shown.rpartition(b"Yes,Itrustthisfolder")
+    return bool(answer) and b"No,exit" in shown and len(rest) < 100 and answer not in asked
 
 
 def print_cli_tail(raw, truncated):
@@ -493,6 +501,8 @@ finally:
         os.close(master)
     if not preserve_cli and not stop_group(proc):
         fail(1, "could not stop Claude CLI process group")
+if not ids and at_folder_question(output, prompt):
+    fail(PRE_LAUNCH, "folder not trusted yet; a person must open the checkout once with the Claude CLI")
 if len(ids) != 1:
     print_cli_tail(output, output_truncated)
     fail(AMBIGUOUS_SUBMIT, "no unique session ID; submit outcome unknown")
