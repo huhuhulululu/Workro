@@ -29,6 +29,30 @@ def _purge_roots(roots):
 def _not_str_sequence(value: Any) -> bool:
     return isinstance(value, (str, bytes)) or not isinstance(value, Sequence)
 
+def _refused_tree_entry(mode: str, kind: str, path: str) -> Optional[Tuple[str, str]]:
+    """Return (reason, detail) when no commit may hold this tree entry, else None."""
+    if mode == GIT_SYMLINK_MODE:
+        return "symlink_rejected", f"tip tree contains symlink: {path!r}"
+    if kind != "blob" or mode not in ALLOWED_TREE_BLOB_MODES:
+        return "non_regular_file_rejected", f"tip tree contains non-regular entry {mode}/{kind}: {path!r}"
+    return None
+
+def stop_on_refused_base(git_cmd: str, repo_path: Union[str, Path], base_sha: str, owned_files: Sequence[str]) -> None:
+    """Stop for a person when the base holds an entry that acceptance refuses and this order may not change."""
+    argv = [git_cmd, "-C", str(repo_path), "ls-tree", "-r", "-z", "--full-tree", base_sha]
+    # Local replacement refs are absent from the clean checkout used for acceptance.
+    env = dict(_clean_git_env(), GIT_NO_REPLACE_OBJECTS="1")
+    listed, _, _ = _run_checked(default_runner, argv, env=env, timeout=15)
+    # Without a readable answer nothing stops here: acceptance looks at every commit again.
+    tree = _parse_git_ls_tree_z(listed.stdout)[0] if listed is not None else {}
+    found = [(path, mode, kind, refused[0]) for path, (mode, kind, _sha) in tree.items()
+             if (refused := _refused_tree_entry(mode, kind, path)) and not path_within_owned_files(path, owned_files)]
+    if found:
+        path, mode, kind, reason = found[0]
+        more = f" and {len(found) - 1} more" if len(found) > 1 else ""
+        raise ReviewNeedsHuman(f"remove {path!r} from the base branch, then send the order again: base {base_sha[:12]} holds it as "
+                               f"{mode}/{kind}, and no commit with such an entry is accepted ({reason}){more}")
+
 def _inspect_worktree_impl(
     worker_path: Union[str, Path], base_sha: str, owned_files: Sequence[str], *,
     main_repo_path: Optional[Union[str, Path]] = None, expected_worktree_path: Optional[Union[str, Path]] = None,
@@ -194,10 +218,9 @@ def _inspect_worktree_impl(
         return _fail(fs_reason or "worktree_unreadable", fs_detail or "filesystem scan failed", violations=(fs_reason or "worktree_unreadable",))
 
     for tree_path, (t_mode, t_type, t_sha) in tip_tree.items():
-        if t_mode == GIT_SYMLINK_MODE:
-            return _fail("symlink_rejected", f"tip tree contains symlink: {tree_path!r}", tip=tip_sha)
-        if t_type != "blob" or t_mode not in ALLOWED_TREE_BLOB_MODES:
-            return _fail("non_regular_file_rejected", f"tip tree contains non-regular entry {t_mode}/{t_type}: {tree_path!r}", tip=tip_sha)
+        refused = _refused_tree_entry(t_mode, t_type, tree_path)
+        if refused is not None:
+            return _fail(*refused, tip=tip_sha)
         lit_tp, tp_err = _validate_git_literal_path(tree_path)
         if tp_err is not None or lit_tp is None:
             return _fail(tp_err or "invalid_path", f"invalid path in pinned tip tree: {tree_path!r}", tip=tip_sha)
