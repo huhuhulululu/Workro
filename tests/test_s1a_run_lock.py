@@ -9,7 +9,7 @@ import time
 import unittest
 
 from tests.test_workro_run import REPO_KEY, SRC_DIR, _WorkroRunDriverBase
-from workro import bench_report, cli, engine_pin, ledger
+from workro import cli, engine_pin, ledger
 
 
 PAUSE_RESUME = """
@@ -453,6 +453,7 @@ with (Path(sys.argv[1]) / 'run.lock').open('a') as lock:
         self.assertEqual(first.returncode, 0, stderr)
 
     def test_bench_report_lists_only_task_run_directories_after_batch(self):
+        from workro import bench_report
         cmd = self._batch_cmd(*self._dep_specs("rep"), run_id="repbatch")
         proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)

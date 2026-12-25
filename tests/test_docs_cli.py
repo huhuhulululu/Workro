@@ -699,6 +699,7 @@ class DocsCliParserBuildTests(unittest.TestCase):
         self.assertIn("--title", spec.workro_subcommands["open-pr"])
         self.assertIn("--base", spec.workro_subcommands["open-pr"])
         self.assertNotIn("export", spec.workro_subcommands)
+        self.assertNotIn("bench-report", spec.workro_subcommands)
 
         for expected_flag in (
             "--task-spec",
