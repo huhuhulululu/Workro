@@ -13,6 +13,8 @@ REPO, BASE, HEAD, MERGE, LAST = entry.GO_REPOS[0], "b" * 40, "c" * 40, "d" * 40,
 HEAD2 = "f" * 40
 FAILED, MISMATCH = (1, "workro-ship: merge_failed\n"), (1, "notice\nworkro-ship: merge_tree_mismatch\n")
 BUSY, OK = (1, "workro-ship: ship_busy\n"), (0, "")
+NETWORK, STATUS = (1, "workro-ship: api_failed network\n"), (1, "workro-ship: status_write_failed\n")
+GATE, QUOTA = (1, "workro-ship: gate_failed\n"), (1, "workro-ship: api_failed rate_limit\n")
 MISMATCH_REASON = "ship_refused: workro-ship: merge_tree_mismatch"
 UNREAD = entry.PhaseRefused("pr_unverified", "resume")
 
@@ -158,6 +160,40 @@ class EntryShipConfirmTests(unittest.TestCase):
                    pulls=slow_merged_read, ships=[BUSY, FAILED], merges={}, pull_count=2)
         self.assertEqual(self.pauses, [10.0])
         self.assertEqual(self.reported("merge_commit"), MERGE)
+
+    def test_e_passing_faults_of_a_confirmation_are_repeated(self):
+        self.record()
+        for pulls, ships in (([pull(MERGE)], []), ([pull(), pull(MERGE)], [NETWORK])):
+            with self.subTest(ships=ships):
+                (self.root / f"deploy-{MERGE}.json").unlink(missing_ok=True)
+                self.phase("done", "ok", pulls=pulls, ships=[*ships, NETWORK, OK], deployed=[MERGE], merges={"7": MERGE})
+                self.assertEqual(self.pauses, [10.0])
+        self.phase("refused", MISMATCH_REASON, pulls=[pull(MERGE)], ships=[NETWORK, MISMATCH], merges={})
+        self.assertEqual(self.pauses, [10.0])
+        self.phase("refused", "ship_refused: workro-ship: api_failed network",
+                   pulls=[pull(MERGE)], ships=[NETWORK] * 3, merges={})
+        self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
+        for text in ("pr_not_open", "dispatch_unconfirmed no_answer", "api_failed not_found",
+                     "api_failed network again", "api_failed network\n"):
+            with self.subTest(text=text):
+                line = f"workro-ship: {text}"
+                self.phase("refused", f"ship_refused: {line.rstrip()}",
+                           pulls=[pull(MERGE)], ships=[(1, line + "\n")], merges={})
+                self.assertEqual(self.pauses, [])
+        with patch.object(entry_ship, "_quota_pause", return_value=1.0):
+            self.phase("refused", "ship_refused: workro-ship: status_write_failed",
+                       pulls=[pull(MERGE)], ships=[STATUS] * 4, merges={})
+        self.assertEqual(self.pauses, [1.0] * 3)
+
+    def test_e_only_lines_without_a_kind_are_counted_in_total(self):
+        self.record()
+        with patch.object(entry_ship, "_quota_pause", return_value=1.0):
+            self.phase("done", "ok", pulls=[pull(), pull(MERGE)],
+                       ships=[GATE, NETWORK, *[QUOTA] * 4, *[STATUS] * 3, OK], deployed=[MERGE], merges={"7": MERGE})
+            self.assertEqual(self.pauses, [10.0] + [1.0] * 7)
+            self.phase("refused", "ship_refused: workro-ship: status_write_failed",
+                       pulls=[pull(MERGE)], ships=[STATUS, QUOTA, *[STATUS] * 3], merges={})
+            self.assertEqual(self.pauses, [1.0] * 4)
 
     def test_f_failed_reads_after_a_good_ship_are_repeated(self):
         self.phase("done", "ok", pulls=[pull(), *[UNREAD] * 4, pull(MERGE)], ships=[OK], deployed=[MERGE])
