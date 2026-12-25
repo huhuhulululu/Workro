@@ -108,9 +108,22 @@ python3 -B -m workro.deploy_hosts --repo "$repo" --commit "$merged_sha"
 
 1. 停止新上线：结束本仓库正在等待或正在上线的 `workro go` 运行，或等到没有任何运行正在上线；若之后 `main` 又移动，从第 4 步起用新的 `main` 重做。
 2. 在干净克隆里：`git fetch origin`，`git switch -c revert-<short-sha> origin/main`，`git revert --no-edit <merge-sha>`。本仓库 squash 合并，勿加 `-m`；有冲突则手工解决，或先 revert 依赖它的后续合并。
-3. `git push -u origin HEAD`，再 `gh pr create --base main`。
+
+   若合并拉取请求的标题以 `合批上线` 开头，对合并提交执行 revert 会撤回全部成员。若只需撤回其中一个成员，在同一干净克隆中按下列顺序操作：
+
+   ```sh
+   git fetch origin
+   git fetch origin refs/pull/<合批拉取请求编号>/head
+   git log --merges --format='%H %s' origin/main..FETCH_HEAD
+   git switch -c revert-<short-sha> origin/main
+   git revert -m 1 --no-edit <成员合并提交>
+   ```
+
+   其中的成员合并提交，即 `git log` 输出中主题以拟撤回成员拉取请求头 SHA 结尾的那一行；此处须加 `-m 1`，因为该提交是合并提交。
+
+3. 推送前执行 `git diff origin/main HEAD`，差异应仅为拟撤回的那次变更；若出现更多内容则停止。然后 `git push -u origin HEAD`，再 `gh pr create --base main --title <标题> --body-file <正文文件>`（`gh pr create` 会询问标题与正文，非交互环境须带上 `--title` 与 `--body-file`）。
 4. 启动门禁：`gh workflow run merge-gate.yml --ref main -f base_sha=<main 的 SHA> -f head_shas=<拉取请求头的 SHA>`，记下运行 id；等该运行与拉取请求的必需检查均变绿。
 5. 审阅者看过差异后，在该头上设置签名 `88/review`；级别为 high 时还要 `88/blind`。
 6. `WORKRO_OPS_REPO=<owner/name> WORKRO_OPS_ENGINE=<引擎检出目录> scripts/ops/merge-pr.sh --tier normal <拉取请求编号> <头 SHA> --run <运行 id>`。退出码 9 表示拒绝或未知原因：先读提示并查看 `main`，切勿盲目重试。
-7. 各主机上：在源检出目录 `git pull --ff-only origin main`，再 `bash "$DEST_ROOT/scripts/deploy-main.sh" --repo <owner/name> "$source_tree"`；确认每台主机 `state/deploy-main/last-deployed` 已是新提交，且漂移检查输出 `drift=0`。
+7. 各主机上：先在 shell 中设置 `DEST_ROOT`（该主机的部署根目录）。源检出为站在 `main` 上的干净克隆；若某主机尚无此类检出，先新建一次克隆。在源检出目录执行 `git pull --ff-only origin main`，再 `bash "$DEST_ROOT/scripts/deploy-main.sh" --repo <owner/name> "$source_tree"`；确认每台主机 `state/deploy-main/last-deployed` 已是新提交，且漂移检查输出 `drift=0`。
 8. 若坏合并改动了 `scripts/deploy-main.sh` 或其安装的文件，先按上文 `gate_reinstall_needed` 把已安装文件装回，再执行第 7 步。
