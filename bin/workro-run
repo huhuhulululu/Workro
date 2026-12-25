@@ -311,7 +311,7 @@ def _run_task(a, raw_argv, batch):
         run_json=run_json, sh=sh, run_ok=run_ok, collect_local=collect_local, pinned_env=pinned_env,
         publish_review=publish_review, publish_rework=publish_rework, writer_revision=lambda: (base_sha, feedback), clock=time.monotonic,
     )
-    goal, feedback = raw_task.strip(), ""
+    goal, feedback = raw_task.strip(), ""; accept.stop_on_refused_base(git_cmd, repo_path, base_sha, a.allowed_file)
     original_base, guard_path = base_sha, run_dir / f"{impl_id}-accept-guard.json"
     if rework := accept.resume_rework_state(history, impl_id, guard_path, a.no_rework, state=review_state, state_path=review_state_path, verify_commands=verify_cmds):
         (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S)
