@@ -3165,7 +3165,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         routing_path = self.cfg_dir / "routing.json"
         routing = json.loads(routing_path.read_text())
         routing["ratings"].append({"id": "impl-agy", "source": "catalog/model-info.json#gemini-4-neon/high", "task_type": "implement", "agent": "agy", "family": "google", "group": "Gemini Models", "model": "gemini-4-neon", "effort": "high", "priority": 1})
-        # The round-2 google writer and both blind seats leave only the openai family for the security seat.
+        # Security could take openai, the round-1 writer, but shares a blind family that wrote no round.
         routing["ratings"].append(dict(routing["ratings"][0], id="rev-openai", task_type="review", agent="cursor", priority=3))
         routing_path.write_text(json.dumps(routing))
         lanes_path = self.cfg_dir / "lanes.json"
@@ -3208,7 +3208,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual(accepted["sha"], next_tip)
         self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-security",
                                                     "high-rev-attempt-2-blind_secondary"])
-        self.assertEqual(accepted["review_families"], ["anthropic", "openai", "xai"])
+        self.assertEqual(accepted["review_families"], ["anthropic", "anthropic", "xai"])
         self.assertFalse(any(ev["node"] == "high-rev-security" for ev in events if ev["type"] == "submit"))
 
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:

@@ -2625,12 +2625,19 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     )
 
                 with _pre_submit_failures_keep_lane():
+                    waitable = None  # The last refusal that the driver can wait for. A later one must not hide it.
                     for review_excluded_families in review_exclusions:
                         result = route_with(review_excluded_families, required_reviewer_families)
+                        if result.get("reason") == "backpressure" or (
+                                result.get("reason") == "no_legal_candidate"
+                                and rework_writer.capacity_exclusion_can_clear(result.get("excluded") or (), cfg_dir)):
+                            waitable = result
                         given_up = earlier_writer_families - review_excluded_families
-                        if result.get("placement") or (not given_up and review_excluded_families != security_fallback
+                        shared_busy = review_excluded_families == security_fallback and result.get("reason") == "backpressure"
+                        if result.get("placement") or (not given_up and not shared_busy
                                                        and result.get("reason") not in _REVIEW_FALLBACK_REASONS):
                             break
+                    if not result.get("placement"): result = waitable or result
                     if result.get("placement") and required_reviewer_families == 2 and result.get("family") in given_up:
                         # The pair is legal. This seat takes the family free of all writers, if one is, and the sibling the other.
                         free_seat = route_with(review_excluded_families | given_up, 1)

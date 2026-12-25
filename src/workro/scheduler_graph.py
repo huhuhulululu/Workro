@@ -1088,10 +1088,7 @@ def review_exclusion_order(detail):
     shared = [detail["security_fallback"]] if "security_fallback" in detail else []
     order = list(_writer_exclusion_order(detail))
     strict = [excluded for excluded in order if detail.get("earlier_writer_families", frozenset()) <= excluded]
-    yield from strict + shared
-    if len(strict) < len(order):
-        # The shared set comes last again, so a refusal names the lanes that the driver can wait for.
-        yield from order[len(strict):] + shared
+    yield from strict + shared + order[len(strict):]
 
 def _writer_exclusion_order(detail):
     """Yield the excluded sets to route a review seat with, giving up the fewest earlier writer families first.

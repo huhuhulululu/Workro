@@ -1684,33 +1684,58 @@ class EarlierWriterFamilyTests(unittest.TestCase):
         ])
         self.assertEqual(self.routes()["sec"], ("xai", None))
 
-    def test_security_takes_an_earlier_writer_when_no_blind_family_can_be_shared(self):
-        usable = ["google", "anthropic", "xai"]
-        self.write("google", "openai", risk="high")
+    def test_security_shares_when_every_other_family_wrote_a_round(self):
+        self.write("google", "anthropic", "openai", risk="high")
+        self.blind_seats("cursor", "xai")
+        self.assertEqual(self.route("sec", ["google", "anthropic", "xai", "cursor"])[0], 0)
+        self.assertEqual(self.routes()["sec"], ("xai", None))
+
+    def blind_seats(self, *usable):
         for seat in ("p", "s"):
             self.assertEqual(self.route(seat, usable)[0], 0)
             self.return_review(seat)
         self.claim("sec")
-        real, shared = cli.workro_dispatch.route_after_dispatch_failures, {"openai", "google"}
-        for reason in ("backpressure", "no_legal_candidate"):
-            for earlier_free in (True, False):
-                asked = []
 
-                def answer(*args, review_excluded_families, **kwargs):
-                    asked.append(review_excluded_families)
-                    if review_excluded_families == shared:
-                        return {"reason": reason, "excluded": [{"cand": "lane-xai", "reason": "lane_inflight_cap"}]}
-                    return real(*args, review_excluded_families=review_excluded_families, **kwargs)
+    def route_security(self, answers, usable):
+        """Route the security seat with fixed answers for some excluded sets. Return its result and the sets asked."""
+        real, asked = cli.workro_dispatch.route_after_dispatch_failures, []
 
-                with self.subTest(reason, earlier_free=earlier_free), \
-                        patch.object(cli.workro_dispatch, "route_after_dispatch_failures", side_effect=answer):
-                    code, row = self.route("sec", usable if earlier_free else [])
-                    self.assertEqual(asked[1], shared)
-                    if earlier_free:
-                        self.assertEqual((code, self.routes()["sec"]), (0, ("google", ["google"])))
-                    else:
-                        # The last answer is the one for the shared family, so the driver still waits for its lane.
-                        self.assertEqual((code, row["reason"], row["excluded"][0]["cand"]), (1, reason, "lane-xai"))
+        def answer(*args, review_excluded_families, **kwargs):
+            asked.append(review_excluded_families)
+            return answers.get(review_excluded_families) or real(
+                *args, review_excluded_families=review_excluded_families, **kwargs)
+
+        with patch.object(cli.workro_dispatch, "route_after_dispatch_failures", side_effect=answer):
+            return (*self.route("sec", usable), asked)
+
+    def test_security_takes_an_earlier_writer_when_no_blind_family_can_be_shared(self):
+        self.write("google", "openai", risk="high")
+        self.blind_seats("anthropic", "xai")
+        shared, earlier = frozenset({"openai", "google"}), frozenset({"openai", "anthropic", "xai"})
+        dead = {"reason": "all_lanes_failed", "excluded": []}
+        full = {"reason": "no_legal_candidate", "excluded": [{"cand": "lane-x", "reason": "lane_inflight_cap"}]}
+        for name, refusal in (("busy", {"reason": "backpressure", "excluded": []}), ("full", full), ("dead", dead)):
+            with self.subTest(name):
+                code, _, asked = self.route_security({shared: refusal}, ["google", "anthropic", "xai"])
+                self.assertEqual(asked[1:], [shared, earlier])
+                self.assertEqual((code, self.routes()["sec"]), (0, ("google", ["google"])))
+                # Nobody is free. A refusal that the driver can wait for wins, whichever family gave it.
+                for answers in ({shared: refusal, earlier: dead}, {shared: dead, earlier: refusal}):
+                    code, row, _ = self.route_security(answers, [])
+                    self.assertEqual((code, row["reason"], row["excluded"]), (1, refusal["reason"], refusal["excluded"]))
+        code, row, asked = self.route_security({shared: {"reason": "seats_unreadable"}}, ["google"])
+        self.assertEqual((code, row["reason"], asked[-1]), (1, "seats_unreadable", shared))
+
+    def test_security_waits_for_a_busy_unused_family(self):
+        for writers in (("openai",), ("google", "openai")):
+            with self.subTest(writers):
+                self.reset(str(len(writers)))
+                self.write(*writers, risk="high")
+                self.blind_seats("anthropic", "xai")
+                strict = frozenset({*writers, "anthropic", "xai"})
+                code, row, asked = self.route_security(
+                    {strict: {"reason": "backpressure", "excluded": []}}, ["google", "anthropic", "xai"])
+                self.assertEqual((code, row["reason"], asked), (1, "backpressure", [strict]))
 
     def test_security_waits_for_both_receipts_then_prefers_an_unused_family(self):
         usable = ["google", "anthropic", "xai"]
