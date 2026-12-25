@@ -128,6 +128,14 @@ class EntryShipRetryTests(unittest.TestCase):
                 result = self.run_phase(wait_seconds=80)
                 self.assertEqual(result["reason"], f"ship_refused: {line.strip()}")
                 self.assertEqual(self.deps.ship.call_count, 7)
+        # The same holds when both are merged already and ship only confirms them.
+        self.record()
+        self.record(LAST)
+        self.journal["merges"] = {}
+        self.deps.pull.side_effect = lambda _repo, pr, *_: pull(MERGE, head=HEAD if pr == 7 else LAST)
+        self.deps.ship.reset_mock()
+        self.deps.ship.side_effect = ([(1, "workro-ship: status_write_failed\n")] * 2 + [(0, "")]) * 2
+        self.assertEqual((self.run_phase(wait_seconds=600)["status"], self.deps.ship.call_count), ("done", 6))
 
     def test_merged_while_ship_reported_merge_failed_is_confirmed_once(self):
         self.deps.pull.side_effect = [pull(), pull(MERGE)]
@@ -352,25 +360,135 @@ class EntryShipRetryTests(unittest.TestCase):
                 self.assertEqual(result["status"], "refused")
                 self.assertEqual(self.deps.ship.call_count, 1)
 
-    def record(self):
+    def record(self, head=HEAD):
         record_dir = self.root / "home" / ".local/state/workro-ship" / accept_core._canonical_sha256(REPO.lower())
         record_dir.mkdir(parents=True, exist_ok=True)
-        (record_dir / f"ship-{HEAD}.json").write_text("{}", encoding="utf-8")
+        (record_dir / f"ship-{head}.json").write_text("{}", encoding="utf-8")
 
-    def test_confirm_still_retries_only_ship_busy(self):
+    def confirm(self, *lines, **kwargs):
+        """Resume a run whose pull request is already merged. Ship answers with these lines, then with success."""
         self.record()
         self.journal["merges"] = {}
+        for receipt in self.root.glob("deploy-*"):
+            receipt.unlink()
         self.deps.pull.side_effect = lambda *_: pull(MERGE)
-        mismatch = "workro-ship: merge_tree_mismatch\n"
-        self.deps.ship.side_effect = [(1, READ_LINE)]
-        refused = self.run_phase()
-        self.assertEqual(refused["reason"], f"ship_refused: {READ_LINE.strip()}")
-        self.deps.ship.side_effect = [(1, BUSY), (0, "")]
-        result = self.run_phase()
-        self.assertEqual(result["status"], "done")
-        self.deps.ship.side_effect = [(1, mismatch)]
-        refused = self.run_phase()
-        self.assertEqual(refused["reason"], "ship_refused: workro-ship: merge_tree_mismatch")
+        self.deps.ship.reset_mock()
+        self.deps.deploy.reset_mock()
+        self.quota.reset_mock()
+        self.deps.ship.side_effect = [(1, line) for line in lines] + [(0, "gate_run=1\n")]
+        result = self.run_phase(**kwargs)
+        self.assertEqual(self.deps.deploy.call_count, int(result["status"] == "done"))
+        return result["status"], result["reason"], self.deps.ship.call_count
+
+    def test_confirm_repeats_a_passing_fault_and_then_deploys(self):
+        for line, quota in ((BUSY, 0), (READ_LINE, 0), (TIMEOUT_READ, 0),
+                            ("workro-ship: merge_unknown\n", 0), ("workro-ship: main_moved\n", 0),
+                            ("workro-ship: head_landed\n", 0),
+                            ("workro-ship: landing_unverified squash_mismatch\n", 0),
+                            ("workro-ship: run_binding_mismatch network\n", 0),
+                            ("workro-ship: git_fetch_failed no_answer\n", 0),
+                            ("workro-ship: failure_status_unconfirmed\n" + READ_LINE, 0),
+                            ("workro-ship: pr_unverified rate_limit\n", 2),
+                            ("workro-ship: status_write_failed\n", 2)):
+            with self.subTest(line=line):
+                self.assertEqual(self.confirm(line, line), ("done", "ok", 3))
+                self.assertEqual(self.pauses, [10.0, 10.0])
+                self.assertEqual(self.quota.call_count, quota)
+
+    def test_confirm_stops_at_the_limits(self):
+        self.assertEqual(self.confirm(*[READ_LINE] * 9), ("refused", f"ship_refused: {READ_LINE.strip()}", 3))
+        self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
+        used_up = "workro-ship: api_failed rate_limit\n"
+        self.assertEqual(self.confirm(*[used_up] * 9), ("refused", f"ship_refused: {used_up.strip()}", 3))
+        self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
+        self.assertEqual(self.confirm(BUSY, READ_LINE, *[TIMEOUT_READ] * 9),
+                         ("refused", f"ship_refused: {TIMEOUT_READ.strip()}", 3))
+        for reason in LIMITED_REASONS:
+            with self.subTest(reason=reason):
+                line = f"workro-ship: {reason}\n"
+                self.assertEqual(self.confirm(*[line] * 9, wait_seconds=600),
+                                 ("refused", f"ship_refused: {line.strip()}", 4))
+                self.assertEqual((self.pauses, self.quota.call_count), ([10.0] * 3, 3))
+        line = "workro-ship: status_write_failed\n"
+        refused = ("refused", f"ship_refused: {line.strip()}")
+        self.assertEqual(self.confirm(*[line] * 9), (*refused, 3))
+        self.assertEqual(self.confirm(*[line] * 3, *[GATE] * 9, wait_seconds=600),
+                         ("refused", f"ship_refused: {GATE.strip()}", 4))
+        # The limit is one for all counted reasons. A used up quota is not counted.
+        self.assertEqual(self.confirm(line, line, GATE, *[line] * 9, wait_seconds=600), (*refused, 4))
+        self.assertEqual(self.confirm(*[used_up] * 5, wait_seconds=600), ("done", "ok", 6))
+        # Other lines between them do not start the count again.
+        self.assertEqual(self.confirm(line, line, BUSY, used_up, READ_LINE, *[line] * 9, wait_seconds=600),
+                         (*refused, 7))
+
+    def test_confirm_waits_until_the_quota_is_reset(self):
+        for line in ("workro-ship: api_failed rate_limit\n", "workro-ship: status_write_failed\n"):
+            with self.subTest(line=line), patch.object(entry_ship.time, "time", return_value=1000.0):
+                self.quota.side_effect = [self.quota_answer((0, 1040), (1, 2000))]
+                self.assertEqual(self.confirm(line, wait_seconds=100), ("done", "ok", 2))
+                self.assertEqual(self.pauses, [45.0])
+                # The pause belongs to the last refusal, not to an earlier one.
+                self.quota.side_effect = [self.quota_answer((0, 1040), (1, 2000))]
+                self.assertEqual(self.confirm(READ_LINE, line, READ_LINE, wait_seconds=100), ("done", "ok", 4))
+                self.assertEqual(self.pauses, [10.0, 45.0, 10.0])
+                self.quota.side_effect = [self.quota_answer((0, reset), (1, 2000)) for reset in (1040, 1010)]
+                self.assertEqual(self.confirm(line, line, wait_seconds=100), ("done", "ok", 3))
+                self.assertEqual(self.pauses, [45.0, 15.0])
+
+    def test_confirm_shares_the_deadline_but_not_the_count_with_the_open_pull_request(self):
+        def merged_after_ship(*_):
+            return pull(MERGE) if self.deps.ship.call_count else pull()
+
+        self.record()
+        self.deps.pull.side_effect = merged_after_ship
+        self.deps.ship.side_effect = [(1, WRITE_LINE)] + [(1, "workro-ship: status_write_failed\n")] * 3 + [(0, "")]
+        self.assertEqual((self.run_phase(wait_seconds=600)["status"], self.deps.ship.call_count), ("done", 5))
+
+        def merged_after_pause(*_):
+            return pull(MERGE) if self.pauses else pull()
+
+        def slow_read(*_):
+            self.now += 16.0
+            return pull(MERGE)
+
+        for read, pauses in ((merged_after_pause, [10.0, 10.0, 5.0]), (slow_read, [9.0])):
+            with self.subTest(read=read.__name__):
+                self.journal["merges"] = {}
+                self.deps.pull.side_effect = read
+                self.deps.ship.side_effect = [(1, READ_LINE)] * 9
+                self.assertEqual(self.run_phase()["reason"], f"ship_refused: {READ_LINE.strip()}")
+                self.assertEqual(self.pauses, pauses)
+
+    def test_confirm_records_a_landing_that_appears_after_a_passing_fault(self):
+        for answer in ((1, "workro-ship: head_landed\n"), (0, "")):
+            with self.subTest(answer=answer):
+                self.deps.close_landed.reset_mock()
+                self.record()
+                self.journal["merges"] = {}
+                self.deps.pull.side_effect = lambda *_: pull(MERGE)
+                self.deps.ship.reset_mock()
+                self.deps.ship.side_effect = [(1, READ_LINE), answer]
+                self.deps.landing.side_effect = lambda *_: (
+                    ship.Landing(9, LAST) if self.deps.ship.call_count > 1 else None)
+                result = self.run_phase()
+                self.assertEqual((result["status"], result["updates"]["merges"]), ("done", {"7": LAST}))
+                self.deps.close_landed.assert_called_once_with(REPO, 7, HEAD, 9)
+
+    def test_confirm_ends_at_once_for_a_real_refusal(self):
+        for text in ("merge_tree_mismatch", "merge_parent_mismatch", "merge_unverified", "pr_not_open",
+                     "evidence_mismatch", "run_binding_mismatch", "dispatch_unconfirmed", "ship_unverified",
+                     "pr_unverified not_found", "api_failed refused_credentials"):
+            with self.subTest(text=text):
+                line = f"workro-ship: {text}"
+                self.assertEqual(self.confirm(line + "\n"), ("refused", f"ship_refused: {line}", 1))
+                self.assertEqual(self.pauses, [])
+        self.assertEqual(self.confirm(""), ("refused", "ship_refused", 1))
+        for line in (READ_LINE, "workro-ship: status_write_failed\n"):
+            self.assertEqual(self.confirm(line, "workro-ship: merge_tree_mismatch\n"),
+                             ("refused", "ship_refused: workro-ship: merge_tree_mismatch", 2))
+        # Text after the reason is a detail, also when it is only a space.
+        self.assertEqual(self.confirm("workro-ship: status_write_failed \n"),
+                         ("refused", "ship_refused: workro-ship: status_write_failed", 1))
 
 
 if __name__ == "__main__":
