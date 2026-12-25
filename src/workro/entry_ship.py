@@ -361,17 +361,21 @@ def _run(run_dir, journal, deps, queue, wait_seconds, poll_seconds, monotonic, s
     def confirm(child, argv):
         """Let ship check parent and tree of a merge that was read. Return the reason of a refusal and a landing."""
         nonlocal deadline
+        limited = 0
         while True:
             rc, output, landing = call_ship(child, argv)
             if not rc or landing:
                 return None, landing
             lines = output.rstrip().splitlines()
             reason = f"ship_refused: {lines[-1]}" if lines else "ship_refused"
-            if not lines or lines[-1] not in _WAIT_FOR_SHIP:
+            # The merge was read, so ship only verifies it: a repeat starts no gate and no merge.
+            mode = _repeat_mode(output)
+            limited += mode == "limited"
+            if mode is None or limited > _LIMITED_REPEATS:
                 return reason, None
             if deadline is None:
                 deadline = started + max(0.0, float(limit))
-            if not wait():
+            if not wait(None if mode == "wait" else _quota_pause(repo)):
                 return reason, None
 
     def read_after_ship(child, shipped):

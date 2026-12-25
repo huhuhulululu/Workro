@@ -145,6 +145,39 @@ class EntryShipConfirmTests(unittest.TestCase):
         self.phase("refused", "ship_refused: workro-ship: ship_busy", pulls=[pull(MERGE)], ships=[BUSY] * 3, merges={})
         self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
 
+    def test_e_passing_faults_of_a_confirmation_are_repeated(self):
+        self.record()
+        lost, status = (1, "workro-ship: api_failed network\n"), (1, "workro-ship: status_write_failed\n")
+        for pulls, ships in (([pull(MERGE)], []), ([pull(), pull(MERGE)], [lost])):
+            with self.subTest(ships=ships):
+                (self.root / f"deploy-{MERGE}.json").unlink(missing_ok=True)
+                self.phase("done", "ok", pulls=pulls, ships=[*ships, lost, OK], deployed=[MERGE])
+                self.assertEqual(self.pauses, [10.0])
+        self.phase("refused", MISMATCH_REASON, pulls=[pull(MERGE)], ships=[lost, MISMATCH], merges={})
+        self.phase("refused", "ship_refused: workro-ship: api_failed network", pulls=[pull(MERGE)],
+                   ships=[lost] * 3, merges={})
+        self.assertEqual(self.pauses, [10.0, 10.0, 5.0])
+        for line in ("pr_not_open", "dispatch_unconfirmed", "api_failed not_found", "api_failed network again"):
+            with self.subTest(line=line):
+                self.phase("refused", f"ship_refused: workro-ship: {line}", pulls=[pull(MERGE)],
+                           ships=[(1, f"workro-ship: {line}\n")], merges={})
+                self.assertEqual(self.pauses, [])
+        with patch.object(entry_ship, "_quota_pause", return_value=1.0) as quota:
+            self.phase("refused", "ship_refused: workro-ship: status_write_failed", pulls=[pull(MERGE)],
+                       ships=[status] * 4, merges={})
+        self.assertEqual((self.pauses, quota.call_count), ([1.0] * 3, 3))
+
+    def test_e_only_lines_without_a_kind_are_counted_in_total(self):
+        self.record()
+        red, status, used, lost = ((1, f"workro-ship: {line}\n") for line in (
+            "gate_failed", "status_write_failed", "api_failed rate_limit", "api_failed network"))
+        with patch.object(entry_ship, "_quota_pause", return_value=1.0):
+            self.phase("done", "ok", pulls=[pull(), pull(MERGE)], ships=[red, lost, *[used] * 4, *[status] * 3, OK],
+                       deployed=[MERGE])
+            self.assertEqual(self.pauses, [10.0, *[1.0] * 7])
+            self.phase("refused", "ship_refused: workro-ship: status_write_failed", pulls=[pull(MERGE)],
+                       ships=[status, used, *[status] * 3], merges={})
+
     def test_e_busy_retry_deadline_includes_the_merged_pr_read(self):
         self.record()
 
