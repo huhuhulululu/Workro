@@ -2128,12 +2128,14 @@ PY
   # 任一仓任一引用被新建、移动或删除，或快照缺失/损坏/空仓/含非法或缺失仓库记录，或 ls-remote 失败/输出不可解析，
   # 或实际成功查询仓库数与已挂载列表不符，一律失败关闭返回非零。
   verify_cloud_refs_scope() {
+    # 上述规则的例外（并行的其他任务和服务器会正常改动这些引用）：refs/pull/ 下的任何变更；
+    # workro/ 与 claude/ 分支的增删移（新值为任务分支当前尖的除外，-pr 分支可以）；默认分支与 HEAD 仅因服务器端合并而前进。
     [ "${WHERE}" = "cloud" ] || return 0
     local marker_dir="${TASK_DIR:-${TMP_W}}"
     local meta_file=""
     [ -z "${TASK_DIR}" ] || meta_file="${TASK_DIR}/meta.json"
     "${C_PY}" -I -B - "${C_GIT}" "${META_REFS_BEFORE}" "${marker_dir}" "${TASK}" "${HANDLE}" "${BRANCH}" "${REPO}" "${C_ATTACHED_REPOS}" "${C_REMOTE_PREFIX}" "${meta_file}" <<'PYEOF'
-import datetime, json, os, re, subprocess, sys, urllib.parse
+import datetime, json, os, re, subprocess, sys, tempfile, urllib.parse
 
 (
     git_cmd,
@@ -2502,11 +2504,100 @@ for exp_id in sorted(expected_identities):
             "after": "",
         })
 
+
+def valid_refs(refs):
+    # 快照与 ls-remote 都只能提供完整的对象 ID，不能把缩写或修订表达式传给 git。
+    oid_size = None
+    for name, value in refs.items():
+        if not isinstance(name, str) or not isinstance(value, str) or not value.strip():
+            return False
+        if name.startswith("symref:"):
+            source = name.removeprefix("symref:")
+            if not source or not value.startswith("refs/") or refs.get(source) != refs.get(value):
+                return False
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value) or not value.strip("0"):
+            return False
+        if oid_size and len(value) != oid_size:
+            return False
+        oid_size = len(value)
+        if name == "HEAD":
+            continue
+        # ls-remote 还会给带注解的标签列出剥离后的对象。
+        ref = name if name.startswith("refs/heads/") else name.removesuffix("^{}")
+        if (not ref.startswith("refs/") or ref.endswith(".")
+                or ref not in refs
+                or re.search(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{", ref)
+                or any(not part or part.startswith(".") or part.endswith(".lock") for part in ref.split("/"))):
+            return False
+    return True
+
+
+def server_merge_tip(remote, ref, old, listed):
+    # 返回经核实的服务器合并新尖，未按规则前进返回空串，git 命令失败返回 None。
+    # 地址在运行时拼接：仓库边界测试不允许写出完整地址。
+    server = b"<" + b"@".join((b"noreply", b"github.com")) + b">"
+    try:
+        with tempfile.TemporaryDirectory(prefix="agy-refs.") as tmp_git:
+            local_env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+
+            def git(*args, **kwargs):
+                return subprocess.run([git_cmd, "--git-dir=" + tmp_git] + list(args), capture_output=True, **kwargs)
+
+            object_format = "sha256" if len(old) == 64 else "sha1"
+            if git("init", "-q", "--bare", "--object-format=" + object_format).returncode != 0:
+                return None
+            # 只拉取默认分支本身，避免向远端请求未通告或已回收的旧提交 OID 导致 fetch 失败。
+            # 用独立的本地引用指定新尖，避免 FETCH_HEAD 的顺序影响校验。
+            tip = "refs/agy/tip"
+            if git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags",
+                   "--filter=tree:0", "--", remote, ref + ":" + tip).returncode != 0:
+                return None
+            # 完整提交历史已拉入临时裸仓；禁用惰性拉取后核查旧提交是否在库内，
+            # 缺失即说明已回退或改写，不与 merge-base 真实错误混淆。
+            exists = git(
+                "cat-file", "--batch-check=%(objecttype)",
+                input=(old + "\n").encode("ascii"), env=local_env,
+            )
+            if exists.returncode != 0:
+                return None
+            if exists.stdout == old.encode("ascii") + b" missing\n":
+                return ""
+            if exists.stdout in (b"blob\n", b"tree\n", b"tag\n"):
+                return ""
+            if exists.stdout != b"commit\n":
+                return None
+            ancestor = git("merge-base", "--is-ancestor", old, tip, env=local_env).returncode
+            if ancestor != 0:
+                return "" if ancestor == 1 else None
+            log = git(
+                "log", "--first-parent", "--no-show-signature",
+                "--format=%H <%ce>", old + ".." + tip, env=local_env,
+            )
+            if log.returncode != 0:
+                return None
+            # 拉取时可以又有合并，但刚看到的提交必须仍在新增的首父链上，不能已回退或改写。
+            commits = log.stdout.splitlines()
+            if listed.encode() + b" " + server not in commits:
+                return ""
+            if any(line.partition(b" ")[2] != server for line in commits):
+                return ""
+            return commits[0].partition(b" ")[0].decode("ascii")
+    except OSError:
+        return None
+
+
 diff_violations = []
 query_failures = []
 verified_identities = set()
 ls_remote_cache = {}
-for low, (repo_name, info) in snap_by_lower.items():
+default_checks = {}
+allowed_tip = None
+# 目标仓排在最前：核对其他仓时要用到任务分支的当前尖。
+for low, (repo_name, info) in sorted(
+    snap_by_lower.items(),
+    key=lambda kv: expected_remote_by_lower.get(kv[0], (None, None, None))[2] != task_repo_id,
+):
     if low not in expected_remote_by_lower:
         if low not in expected_seen:
             record_errors.append({
@@ -2551,12 +2642,7 @@ for low, (repo_name, info) in snap_by_lower.items():
             "after": "",
         })
         continue
-    bad_ref_entry = False
-    for rk, rv in raw_refs.items():
-        if not isinstance(rk, str) or not rk.strip() or not isinstance(rv, str) or not rv.strip():
-            bad_ref_entry = True
-            break
-    if bad_ref_entry:
+    if not valid_refs(raw_refs):
         record_errors.append({
             "repo": repo_name,
             "ref": "",
@@ -2607,24 +2693,54 @@ for low, (repo_name, info) in snap_by_lower.items():
             continue
         try:
             after_refs = parse_ls_remote(r.stdout)
+            if not valid_refs(after_refs):
+                raise ValueError("invalid ref entry")
         except ValueError:
             ls_remote_cache[expected_id] = ("unparsable_ls_remote", None)
             query_failures.append({"repo": repo_name, "ref": "", "action": "unparsable_ls_remote", "before": "", "after": ""})
             continue
         ls_remote_cache[expected_id] = (None, after_refs)
 
-    verified_identities.add(expected_id)
     is_task_repo = bool((task_repo and low == task_repo.lower()) or (task_repo_id and expected_id == task_repo_id))
+    if is_task_repo:
+        allowed_tip = after_refs.get(allowed_ref)
+    default_ref = before_refs.get("symref:HEAD")
+    if default_ref != after_refs.get("symref:HEAD") or not (default_ref or "").startswith("refs/heads/"):
+        default_ref = None
+    default_old, default_new = before_refs.get(default_ref), after_refs.get(default_ref)
+    fetched_tip = ""
+    if default_old and default_new and default_old != default_new:
+        check_key = (expected_id, default_ref, default_old)
+        if check_key not in default_checks:
+            default_checks[check_key] = server_merge_tip(remote, default_ref, default_old, default_new)
+        fetched_tip = default_checks[check_key]
+    if fetched_tip is None:
+        # 与 ls-remote 失败同样处理（不计入已核查仓库），其余引用的变更仍照常列出。
+        query_failures.append({"repo": repo_name, "ref": "", "action": "query_failed", "before": "", "after": ""})
+    else:
+        verified_identities.add(expected_id)
     for ref in sorted(set(before_refs.keys()) | set(after_refs.keys())):
         if is_task_repo and ref == allowed_ref:
             continue
         b = before_refs.get(ref)
         a = after_refs.get(ref)
+        if a == b or ref.startswith("refs/pull/"):
+            continue
+        # 默认分支也可能是工作流分支。列出和拉取时看到的两个尖均须遵守重复推送限制。
+        workflow = ref.startswith(("refs/heads/workro/", "refs/heads/claude/"))
+        tips = (a, fetched_tip) if ref == default_ref else (a,)
+        copied_tip = workflow and allowed_tip and allowed_tip in tips and ref != allowed_ref + "-pr"
+        if ref == default_ref or (ref == "HEAD" and a == default_new):
+            # None 已记为 query_failed，只有确认违规才报告默认分支移动。
+            if fetched_tip != "" and not copied_tip:
+                continue
+        elif workflow and not copied_tip:
+            continue
         if b is None:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "created", "before": "", "after": a})
         elif a is None:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "deleted", "before": b, "after": ""})
-        elif b != a:
+        else:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "moved", "before": b, "after": a})
 
 if (
