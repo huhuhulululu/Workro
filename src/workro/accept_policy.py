@@ -1450,9 +1450,28 @@ def load_review_task_text(state_dir: str, review: str, attempt: int, spec_text: 
     return task_text if isinstance(task_text, str) else None
 
 
+def _spare_local_seat(config_dir) -> bool:
+    """A review that ends unresolved keeps its seat, so an extra review must not take the only local one."""
+    from . import policy, route
+    caps, error = route._parse_plane_caps(policy.read_optional_config_object(Path(config_dir, "limits.json")))
+    return not error and caps["local"] > 1
+
+
+# What the cloud dispatch scripts refuse in a prompt besides the engine's own secret shapes; LS0t... is an encoded "-----BEGIN".
+_PROMPT_REFUSED_RE = re.compile(r"(?a)[\x00-\x08\x0b-\x1f\x7f\u2028-\u202e\u2066-\u2069]|AGY-(?:SHIP|READY)|SHIP-OK|READY-FOR|FOR-KEY|(?<![\w-])(?:"
+                                r"(?i:password)\s*=\s*\S|_authToken\s*=|(?:ibk_|sk_live_|sk_test_|xox[baprs]-|AIza|AKIA|eyJ[\w-]{8,}\.)[\w-]{8})"
+                                r"|LS0tLS1CRUdJT|0tLS0tQkVHSU|tLS0tLUJFR0lO")
+
+
+def _writer_dispatch_takes(goal: str, text: str) -> bool:
+    """False for a text that would stop the next writer dispatch (prompt limit 60000 bytes); one that is not UTF-8 raises."""
+    from . import exec_local
+    return len((goal + text).encode("utf-8")) < 40000 and not (_PROMPT_REFUSED_RE.search(text) or exec_local._contains_secret_shape(text))
+
+
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
-                    goal, allowed_files, verify_commands, drive, budget,
+                    goal, allowed_files, verify_commands, drive, budget, config_dir=None,
                     now: Optional[float] = None, clock: Optional[Callable[[], float]] = None,
                     expected_diff_sha256: Optional[str] = None,
                     resolve_binding: Optional[Callable[[], Tuple[str, str, str, Optional[str]]]] = None):
@@ -1549,11 +1568,21 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(pool.map(review_one, slots[:2]))
         stale = binding_moved(outcomes)
-        # Wait for both blind reviews to pass before trying a third family for security.
-        if not stale and all(verdict and not error and verdict["verdict"].lower() in PASSING_VERDICTS
-                             for verdict, _, error, _ in outcomes):
-            outcomes.append(review_one(slots[2]))
-            stale = binding_moved(outcomes)
+        if not stale and all(verdict and not error for verdict, _, error, _ in outcomes):
+            if all(verdict["verdict"].lower() in PASSING_VERDICTS for verdict, *_ in outcomes):
+                outcomes.append(review_one(slots[2]))
+                stale = binding_moved(outcomes)
+            else:
+                # Already refused: security only adds findings. On a pool thread its dispatch turns no SIGTERM into an exit dropped here.
+                with suppress(Exception, SystemExit), ThreadPoolExecutor(max_workers=1) as pool:
+                    if _spare_local_seat(config_dir):
+                        extra = pool.submit(review_one, slots[2]).result()
+                        if (extra[0] and not extra[2] and extra[0]["diff_sha256"] == outcomes[0][0]["diff_sha256"]
+                                and _writer_dispatch_takes(goal, extra[0]["verdict"] + "\n" + dispatch.review_feedback(
+                                    state_dir, slots[2][0], extra[0]["verdict"]))):
+                            outcomes.append(extra)
+                        else:  # An unusable verdict left in place would make a resume rerun both blind reviews.
+                            _reject_review(history, slots[2][0], "invalid_verdict", now=now, clock=clock)
     else:
         outcomes = [review_one(slots[0])]
     state.pop("reviewing", None)
@@ -1884,7 +1913,9 @@ def writer_escalation(families, rejected):
     families = [normalize_family(family) for family in families]
     if len(families) >= MAX_REVIEW_ROUNDS:
         return "needs_human"
-    if all(text.strip().lower() in ("", "reject", "reject:") for _, _, text in rejected):
+    # Next to a blind refusal, security only adds findings: it must not change who writes, or stop the run.
+    blind = [row for row in rejected if not row[0].endswith(("-security", "-security-verdict-retry"))] or rejected
+    if all(text.strip().lower() in ("", "reject", "reject:") for _, _, text in blind):
         return "same_writer"
     # The first rejection already moves the rework to another family. An openai writer rejected
     # again after an earlier openai round has no stronger rewrite left.

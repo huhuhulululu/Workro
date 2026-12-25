@@ -214,7 +214,7 @@ raise SystemExit(process.returncode)
         if high_risk:
             doc = read_json(self.orca_state)
             reject = doc["decisions"][0]
-            doc.update(decisions=[reject] * 2 + ["approve"] * 3)
+            doc.update(decisions=[reject] * 3 + ["approve"] * 3)
             write_json(self.orca_state, doc)
 
     def test_p3_peer_dispatched_and_recorded(self):

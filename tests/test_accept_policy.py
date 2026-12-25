@@ -57,8 +57,12 @@ class TestReviewVerdict(unittest.TestCase):
                 with self.subTest(texts=texts, families=families):
                     self.assertEqual(accept.writer_escalation(families, rejected), expected)
         # A refusal without any findings text is stored as a bare "reject".
-        for empty in ("reject", "reject: "):
+        for empty, seat in (("reject", "rev-security"), ("reject: ", "rev-security-verdict-retry")):
             self.assertEqual(accept.writer_escalation(["cursor"], [("rev", "report", empty)]), "same_writer")
+            blind, security = ("rev-blind_primary", "report", empty), (seat, "report", "reject: finding")
+            self.assertEqual(accept.writer_escalation(["cursor"], [blind, security]), "same_writer")
+            self.assertEqual(accept.writer_escalation(["cursor"], [security]), "escalated")
+            self.assertEqual(accept.writer_escalation(["cursor"], [blind, ("rev-blind_secondary-verdict-retry", *security[1:])]), "escalated")
 
     def test_complete_evidence_blocks_despite_speculation_and_baseline_labels(self):
         finding = {"category": "baseline speculation", "location": "src/parse.py:17",
@@ -746,6 +750,57 @@ class TestReviewCoordinationClock(unittest.TestCase):
         self.assertNotIn("reviewing", persisted)
         deadline = accept.resume_review(persisted, self.BUDGET)
         self.assertEqual(accept.review_time_remaining(deadline), self.BUDGET)
+
+    def test_refused_round_takes_security_findings_but_never_depends_on_them(self):
+        from workro import exec_local, ledger
+        blinds = ["rev-blind_primary", "rev-blind_secondary"]
+        odd = ("one seat", "secret file", '{"a": "ghp_' + "a" * 36 + '"}', "\ud800", "a\u2028b", "x" * 19990, "private" + " key", "PASSWORD = x", "_authToken=",
+               *(mark + "a" * 9 for mark in ("ibk_", "sk_live_", "sk_test_", "xoxb-", "AIza", "AKIA", "eyJ" + "a" * 9 + ".")), "AGY-SHIP", "AGY-READY",
+               "SHIP-OK", "READY-FOR", "FOR-KEY", "LS0tLS1CRUdJTiBY", "Li0tLS0tQkVHSU4gWA", "Li4tLS0tLUJFR0lOIFg")
+        cases = {"reject: db_password = x, sk-learn": ([blinds[0], "rev-security"], ["rev-security"]), "approve": (blinds[:1], []),
+                 **dict.fromkeys(("reject: " + text for text in odd), (blinds[:1], ["rev-security"])),
+                 **dict.fromkeys(("tip_moved", "other_diff", "malformed"), (blinds[:1], None)),
+                 **dict.fromkeys(("bad_binding", "unclean"), (blinds[:1], accept.ReviewRejected)), "no_route": (blinds[:1], SystemExit)}
+        for number, (answer, outcomes) in enumerate(cases.items()):
+            for blind, expected in zip(("reject: blind", "approve"), outcomes):
+                with self.subTest(security=answer[:40], blind=blind):
+                    sd = self.root / f"state-{number}-{blind[:3]}"
+                    sd.mkdir()
+                    history, tip = ledger.Ledger(str(sd)), [BINDING[2]]
+                    seats = {"cloud": 1, "remote": 1, "vm": 1, "local": 1 if answer == "reject: one seat" else 2}
+                    accept.write_json(sd / "limits.json", {"local_workers": {"value": [1, seats["local"]]}, "plane_caps": {"value": seats}})
+
+                    def drive(review, _handover, _spec, on_routed):
+                        _ = on_routed and on_routed()
+                        text = blind if review == blinds[0] else "approve" if review in blinds else answer
+                        if text == "no_route" or (text == answer and blind != "approve" and threading.current_thread() is threading.main_thread()):
+                            raise SystemExit(1)
+                        tip[0] = "f" * 40 if text == "tip_moved" else BINDING[2]
+                        if text.endswith("file") or "ghp_" in text:
+                            accept.write_json(sd / "review_findings" / review / review / "findings.json", "" if "ghp_" in text else "ghp_" + "a" * 36)
+                        doc = verdict(text if text.startswith("reject") else "reject: other" if text == "other_diff" else "approve")
+                        doc.update({"other_diff": {"diff_sha256": "e" * 64}, "bad_binding": {"tip": "f" * 40}}.get(text, {}))
+                        path = Path(exec_local.verdict_path_for(str(sd), review, review, 1))
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text("{" if text == "malformed" else json.dumps(doc), encoding="utf-8")
+                        for event in ({"type": "submit", "status": "submitted", "state": "submitted"},
+                                      {"type": "receipt", "status": "completed", "state": "completed",
+                                       "exit_code": int(text == "unclean"), "report_path": os.path.relpath(path, sd)}):
+                            history.append({**event, "node": review, "node_type": "review", "attempt": 1, "fence": 1, "timestamp": 1700000010.0})
+
+                    state, call = {"reviewing": True}, lambda: accept.review_revision(
+                        history, self.state_path, state, "rev", BINDING, "target", writer=("impl", "high", "openai"),
+                        writer_worktree=None, handed_at="2026-12-14T10:00:00Z", data_level="normal", goal="g" * 10, drive=drive,
+                        allowed_files=["app.py"], verify_commands=["true"], budget=lambda _: "", now=1700000020.0, config_dir=sd,
+                        resolve_binding=lambda: (*BINDING[:2], tip[0], None))
+                    if not isinstance(expected, list):
+                        self.assertRaises(expected, call) if expected else self.assertEqual(call(), (None, []))
+                        continue
+                    self.assertEqual([[review for review, _, _ in call()[1]] for _ in range(2)], [expected] * 2)
+                    self.assertFalse({"retry_slot", "status", "stale_binding_retried", "reviewing"} & set(state))
+                    self.assertIn("started", accept.load_review_state(self.state_path))
+                    retired = {e["node"] for e in history.read_events() if e["type"] == "reject"}
+                    self.assertFalse(retired - ({"rev-security"} if answer not in ("approve", "reject: db_password = x, sk-learn") else set()))
 
     def test_partial_valid_verdict_with_malformed_slot_does_not_start_coordination_clock(self):
         from workro import exec_local, ledger

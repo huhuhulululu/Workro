@@ -3183,10 +3183,11 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         primary = json.dumps({"findings": [shared, {"location": "note.txt:2", "invariant": "first finding", "reproducer": "First fixture"}]})
         secondary = json.dumps({"findings": [{**shared, "category": "baseline speculation"},
                                              {"location": "note.txt:3", "invariant": "second finding", "reproducer": "Second fixture"}]})
+        security = json.dumps({"findings": [{"location": "note.txt:4", "invariant": "security finding", "reproducer": "Third fixture"}]})
         diff, _, err = accept.compute_diff_sha256(self.tmp / f"child-{next_branch.replace('/', '_')}", self.base_sha, next_tip)
         self.assertIsNone(err)
         self.orca_state.write_text(json.dumps(dict(orca_doc, diff_by_tip={next_tip: diff},
-                                                  decisions=[primary, secondary, "approve", "approve", "approve"])))
+                                                  decisions=[primary, secondary, security, "approve", "approve", "approve"])))
         process = self._run_real_driver("high", {"FAKE_WAIT_COMMIT": tip, "FAKE_BRANCH": branch}, ["--risk", "high"])
         self.assertEqual(process.returncode, 0, process.stderr)
         events = ledger.Ledger(str(self.state_dir)).read_events()
@@ -3201,6 +3202,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual(rework_prompt.count(shared["invariant"]), 1)
         self.assertIn("first finding", findings)
         self.assertIn("second finding", findings)
+        self.assertIn("security finding", rework_prompt)
         for path in ("verdict.json", "../outside/verdict.json", str(self.tmp / "outside/verdict.json")):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "invalid saved rejection"):
                 dispatch.resume_rework(str(self.state_dir), {**rejection, "review_rework_paths": [path]})
@@ -3209,7 +3211,7 @@ class WorkroRunRealEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual(accepted["review_nodes"], ["high-rev-attempt-2-blind_primary", "high-rev-attempt-2-security",
                                                     "high-rev-attempt-2-blind_secondary"])
         self.assertEqual(accepted["review_families"], ["anthropic", "openai", "xai"])
-        self.assertFalse(any(ev["node"] == "high-rev-security" for ev in events if ev["type"] == "submit"))
+        self.assertEqual(sum(ev["node"] == "high-rev-security" for ev in events if ev["type"] == "submit"), 1)
 
     def test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr(self) -> None:
         branch = "workro/e7-impl"
