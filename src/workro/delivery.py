@@ -145,15 +145,22 @@ def build_pr_body(
     scheduler, _ = accept._review_scheduler(ledger, events)
     nodes = scheduler.nodes if scheduler else {}
     order = accept.HIGH_RISK_REVIEW_ROLES
+    wrote: Dict[str, List[str]] = {}
+    for number in range(1, attempt):
+        if any(ev.get("type") == "receipt" and ev.get("status") == "completed" and ev.get("node") == node_id
+               and ev.get("attempt") == number for ev in events):
+            wrote.setdefault(_recorded_identity(events, node_id, number).partition("/")[0], []).append(str(number))
+    wrote.pop(_UNRECORDED, None)
     rows = []
     families = {}
     for review_id, review_attempt, verdict, diff_sha256 in reviews:
         role = _first_canonical_str(nodes.get(review_id, {}).get("review_role")) or _UNRECORDED
         identity = _recorded_identity(events, review_id, review_attempt)
-        families[role] = identity.partition("/")[0]
-        rows.append((role, f"审查：{role} {identity} {verdict} {diff_sha256}"))
+        family = families[role] = identity.partition("/")[0]
+        rows.append((role, f"审查：{role} {identity} {verdict} {diff_sha256}", family))
     rows.sort(key=lambda row: order.index(row[0]) if row[0] in order else len(order))
-    lines = [line for _, line in rows]
+    lines = [line for _, line, _ in rows]
+    lines.extend(f"注意：{role} 审查由写过第 {'、'.join(wrote[family])} 轮的 {family} 家族担任。" for role, _, family in rows if family in wrote)
     blind = {families.get(role, _UNRECORDED) for role in ("blind_primary", "blind_secondary")}
     security = families.get("security")
     if len(blind) == 2 and _UNRECORDED not in blind and security in blind:

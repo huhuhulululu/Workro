@@ -178,6 +178,38 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
             "安全审查与一位盲审共用 google 家族，两位盲审来自不同家族。",
         ])
 
+    def test_body_names_a_reviewer_family_that_wrote_an_earlier_round(self) -> None:
+        nodes = {"r3": {"review_role": "security"}, "r1": {"review_role": "blind_primary"}, "r2": {"review_role": "blind_secondary"}}
+
+        def notes(first, second, *, attempt=3, second_status="completed", security="openai"):
+            writers = ((1, first, "completed"), (2, second, second_status), (3, "google", "completed"))
+            events = []
+            for number, family, status in writers[:attempt]:
+                run = {"node": "impl-1", "attempt": number, "fence": number, "model": "m", **({"family": family} if family else {})}
+                events += [{"type": "submit", **run, "status": "submitted"}, {"type": "receipt", **run, "status": status}]
+            # Another node's earlier round never makes its family an author here.
+            events.append({"type": "receipt", "node": "impl-2", "attempt": 1, "family": "xai", "model": "m", "status": "completed"})
+            events += [{"type": "receipt", "node": node, "attempt": 1, "status": "completed", "model": "m", **({"family": family} if family else {})}
+                       for node, family in (("r1", "anthropic"), ("r2", "xai"), ("r3", security))]
+            with patch.object(workro_accept, "_review_scheduler", return_value=(SimpleNamespace(nodes=nodes), None)):
+                body = delivery.build_pr_body(
+                    Ledger(self.state), events, node_id="impl-1", attempt=attempt, title="t", repo=self.REPO, base_branch="main",
+                    base_sha="a" * 40, branch="b", tip_sha="b" * 40, reviews=[(node, None, "approve", "d" * 64) for node in nodes])
+            lines = body.splitlines()[6:]
+            self.assertEqual([line.split()[0] for line in lines[:3]], ["审查：blind_primary", "审查：blind_secondary", "审查：security"])
+            return lines[3:]
+
+        primary = "注意：blind_primary 审查由写过第 1 轮的 anthropic 家族担任。"
+        self.assertEqual(notes("anthropic", "openai"), [primary, "注意：security 审查由写过第 2 轮的 openai 家族担任。"])
+        self.assertEqual(notes("anthropic", "anthropic"), ["注意：blind_primary 审查由写过第 1、2 轮的 anthropic 家族担任。"])
+        self.assertEqual(notes("anthropic", "openai", second_status="failed"), [primary])
+        self.assertEqual(notes("anthropic", None, security=None), [primary])
+        self.assertEqual(notes("anthropic", "openai", security="anthropic"), [
+            primary, "注意：security 审查由写过第 1 轮的 anthropic 家族担任。",
+            "安全审查与一位盲审共用 anthropic 家族，两位盲审来自不同家族。",
+        ])
+        self.assertEqual(notes("anthropic", "openai", attempt=1), [])
+
     def test_worker_artifact_bound_to_sha_accept_then_open_pr_with_ready_notice(self) -> None:
         _wt, tip_sha, runner, calls = self.run_to_accept(pr_number=101)
         code, rows, _ = self.invoke("open-pr", "impl-1", runner=runner)
