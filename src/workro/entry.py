@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import sys
 import time
 from copy import deepcopy
@@ -382,6 +383,26 @@ def _tell(run_dir, journal, result, deps):
     return result
 
 
+def _delete_copies(run_dir):
+    """Delete the private repository copies of a done run. No failure here may change the outcome of the run."""
+    from . import entry_sweep  # entry_sweep imports this module.
+    try:
+        for engine in entry_sweep._engines(run_dir):
+            if engine.is_symlink():
+                continue
+            copies = engine / "clean-repos"
+            try:
+                copies.lstat()
+            except FileNotFoundError:
+                continue
+            shutil.rmtree(copies)  # Refuses a symbolic link and follows none inside.
+    except OSError as exc:
+        try:
+            print(f"workro go: could not delete the repository copies of {run_dir.name} ({type(exc).__name__})", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+
+
 def _run(run_dir, journal, deps):
     path = run_dir / "journal.json"
     receipt = run_dir / "entry-ship-result.json"
@@ -391,6 +412,7 @@ def _run(run_dir, journal, deps):
         else:
             result = {key: journal[key] for key in RESULT_KEYS - {"updates"}} | {"updates": {}}
         _retry_failed_notify(run_dir, journal, result, deps)
+        _delete_copies(run_dir)
         return result
     journal.setdefault("wave", 1)
     journal.setdefault("wave_specs", list(journal.get("specs", [])))
@@ -488,7 +510,11 @@ def _run(run_dir, journal, deps):
         if checkpoint:
             checkpoint("after_write", phase=name, journal=dict(journal))
         if not advance:
-            return result if told else _tell(run_dir, journal, result, deps)
+            if not told:
+                _tell(run_dir, journal, result, deps)
+            if name == "ship" and result["status"] == "done":
+                _delete_copies(run_dir)
+            return result
 
 
 def _new_folder(run_dir, goal: bytes, *, repo, checkout, origin, risk, phase="handoff", **extra) -> dict:
