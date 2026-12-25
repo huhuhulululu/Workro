@@ -1642,6 +1642,7 @@ class _GoDeps:
     notified_wait = None
     on_wait = None
     before_phase = None
+    known_stop = None  # Time of the stop file that a resume found.
 
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
         self.env, self._state_root = dict(os.environ), str(state_root)
@@ -2071,7 +2072,8 @@ class _GoDeps:
                "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir),
                "--engine-pin", info.commit, "--timeout", str(DRIVE_TIMEOUT_SECONDS), "--no-auto-merge"]
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])
-        drive_env = dict(launch_env, WORKRO_CI_OBSERVE="once")
+        drive_env = dict(launch_env, WORKRO_CI_OBSERVE="once",
+                         WORKRO_KNOWN_STOP="" if self.known_stop is None else str(self.known_stop))
         proc = subprocess.run(cmd, cwd=str(info.checkout), env=drive_env, capture_output=True, text=True, check=False)
         children = self._children_from_ledger(run, specs, journal)
         if proc.stderr:

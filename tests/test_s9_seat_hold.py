@@ -103,6 +103,52 @@ class SeatHoldTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(slots.snapshot(config_dir=self.config_dir).total, 0)
         return before
 
+    def test_no_new_seat_after_a_stop(self):
+        stop = self.root / "stop"  # The state folder of a run lies in the folder of the run.
+        cmd = ["workro", "dispatch", self.node]
+        for kind, placement in (("heavy", "local"), ("light", "local"), ("heavy", "claude_cloud")):
+            with self.subTest(kind=kind, placement=placement), patch.dict(os.environ):
+                os.environ.pop("WORKRO_KNOWN_STOP", None)
+                stop.unlink(missing_ok=True)
+                calls = []
+
+                def launch(cmd, env):
+                    calls.append(env[slot_hold.DRIVER_SLOT_ENV])
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(dict(dispatched=True, dispatch_id="d")), "")
+
+                def start():
+                    self.holds = slot_hold._DriverSlots(self.history, self.config_dir)
+                    return self.holds.dispatch(launch, self.node, self.claim, dict(self.route, placement=placement), kind)
+
+                def assert_refused(invoke):
+                    before = self.ledger_bytes()
+                    calls.clear()
+                    result = invoke(cmd, {})
+                    self.assertEqual((result.returncode, json.loads(result.stdout)), (1, {
+                        "dispatched": False, "dispatch_outcome": "refused", "reason": "stop_requested"}))
+                    self.assertEqual((calls, self.holds._held), ([], {}))
+                    self.assertEqual(slots.snapshot(config_dir=self.config_dir).total, 0)
+                    self.assertEqual(self.ledger_bytes(), before)
+
+                def assert_started(invoke):
+                    calls.clear()
+                    self.assertEqual(invoke(cmd, {}).returncode, 0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(self.holds._held), int(placement == "local"))
+                    self._close_slots()
+
+                assert_started(start())
+                invoke = start()
+                stop.touch()
+                os.utime(stop, ns=(5, 5))
+                assert_refused(invoke)
+                os.environ["WORKRO_KNOWN_STOP"] = ""
+                assert_refused(invoke)
+                os.environ["WORKRO_KNOWN_STOP"] = str(stop.stat().st_mtime_ns)
+                assert_started(invoke)
+                os.utime(stop, ns=(6000, 6000))
+                assert_refused(invoke)
+
     def test_h1_unconfirmed_failure_keeps_seat_until_confirmed_receipt(self):
         self._held_dispatch()
         before = self._usage()["total"]

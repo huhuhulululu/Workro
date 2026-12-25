@@ -601,7 +601,7 @@ def resume(run, *, state_root, deps, auto_repo=None, part=False) -> dict:
     if getattr(lock, "refusal", None) is not None:
         return lock.refusal
     with lock:
-        known_stop = entry_wait.stop_time(run_dir)
+        known_stop = deps.known_stop = entry_wait.stop_time(run_dir)
         journal = json.loads((run_dir / "journal.json").read_text())
         _announce_run(deps, run)
         if hasattr(deps, "_bind"):

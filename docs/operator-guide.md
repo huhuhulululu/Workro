@@ -35,6 +35,8 @@
 | `cursor_stale_head` / `cursor_head_not_descendant` / `cursor_out_of_scope` / `cursor_fetch_failed` | `cursor_cloud.collect_cursor_cloud` 在 `<state_dir>/cursor_scratch/` 临时裸仓预检失败：远端分支仍是派发前旧头或等于基线（`cursor_stale_head`）、拉取失败（`cursor_fetch_failed`）、远端提交不是派发 `base_sha` 的后代（`cursor_head_not_descendant`）、或改动路径越出 `owned_files`/命中禁止的 `.git` 路径（`cursor_out_of_scope`）；均写终态 `failed` 回执 | `<state_dir>/ledger.jsonl`、`workro collect <node>` 输出、远端分支提交历史与 `owned_files` | 核查远端分支相对派发 `base_sha` 的提交与改动范围，修复或另开新节点重新派发（详见第 9 节） |
 | `cursor_cloud_collect_timeout`（退出码 `124`） | `cursor_cloud.collect_cursor_cloud` 在 `wait_timeout_s` 内未观测到连续两次 `git ls-remote` 一致的稳定头，写可重收 `backpressure` 回执（`state: "retryable_failed"`、`retryable: true`） | `<state_dir>/ledger.jsonl`、`WORKRO_CONFIG_DIR/local-exec.json` 的 `cursor_cloud.wait_timeout_s`/`poll_s` | **只重收，切勿重新 `dispatch`**；确认远端任务仍在运行或已推送后重跑 `workro collect <node>`（详见第 9 节） |
 
+> 说明：执行 `workro go --stop` 之后，该运行的驱动不再启动新的写手或审查员，已在运行的照常继续；若该运行的进程已经结束而记录仍是 `running` 或 `waiting`，下一次扫描会把它记为 `stop_requested`。
+
 ## 2. 配置自检清单（任务静默落不到非本机通道时逐条核对）
 
 1. **通道未标为 `live`**：`lanes.json` 中目标非本机通道仍为 `entry_present_unprobed`、`stopped` 或 `forbidden`，或 `paused: true`，或缺少非空 `probe` / 合法 `reject_codes`，路由会以 `lane_not_live`/`lane_forbidden`/`lane_paused` 跳过。

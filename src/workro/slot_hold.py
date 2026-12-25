@@ -5,6 +5,8 @@ import atexit
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ from .scheduler_graph import GraphError, is_needs_human_receipt
 from .slots import slot_key as slot_key
 
 DRIVER_SLOT_ENV = "WORKRO_DRIVER_SLOT"
+KNOWN_STOP_ENV = "WORKRO_KNOWN_STOP"
 NONLOCAL_DISPATCH = "nonlocal"
 MAX_UNDELIVERED_RETRIES = 2
 WRITER_BRANCH_BEFORE = "writer_branch_before"
@@ -155,6 +158,12 @@ class _DriverSlots:
         lane = decision.get("lane_id") or decision.get("lane")
 
         def invoke(cmd, env):
+            from . import entry_wait  # entry_wait imports dispatch, which imports this module.
+
+            # After a stop of the run no new seat starts. A stop file from before a resume by hand does not count.
+            stop = entry_wait.stop_time(Path(self.history.state_dir).parent)
+            if stop is not None and str(stop) != os.environ.get(KNOWN_STOP_ENV):
+                return _refusal(cmd, "stop_requested")
             marker = NONLOCAL_DISPATCH
             slot = None
             placement = decision["placement"]

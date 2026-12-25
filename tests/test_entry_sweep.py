@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -649,6 +650,80 @@ class SweepTests(unittest.TestCase):
                 self.assertIn('stop', err)
             (self.directory / 'stop').unlink()
         self.launch.assert_not_called()
+
+    def test_scan_records_the_stop_of_a_dead_run(self):
+        report = self.directory / 'report.md'
+        command = ['--state-dir', str(self.state), 'go', '--resume', self.directory.name]
+        pins = dict(base_sha='a' * 40, engine_commit='b' * 40, engine_prepared=True)
+        for changes, kept in ((dict(status='running'), pins),
+                              (dict(status='waiting', reason='awaiting_signature', phase='ship'), pins),
+                              # A resume after a wait for files must read main and the engine again.
+                              (dict(status='waiting', reason='awaiting_files'),
+                               dict(base_sha='', engine_commit='', engine_prepared=False))):
+            with self.subTest(changes=changes):
+                self.save(**pins, **changes)
+                report.unlink(missing_ok=True)
+                self.request_stop()
+                before = self.journal.stat().st_mtime_ns
+                self.assertIsNone(self.sweep())
+                doc = json.loads(self.journal.read_text())
+                self.assertEqual((doc['status'], doc['reason']), ('refused', 'stop_requested'))
+                self.assertEqual(shlex.split(doc['next_command'])[1:], command)
+                self.assertEqual({key: doc[key] for key in kept}, kept)
+                self.assertEqual(self.journal.stat().st_mtime_ns, before)
+                text = report.read_text()
+                self.assertIn('stop_requested', text)
+                self.assertIn('refused', text)
+                written = self.journal.read_bytes(), self.journal.stat().st_ino, report.stat().st_mtime_ns
+                self.assertIsNone(self.sweep())
+                self.assertEqual((self.journal.read_bytes(), self.journal.stat().st_ino, report.stat().st_mtime_ns), written)
+                with mock.patch.object(entry, '_run', return_value=entry._refused('drive', 'manual')) as work:
+                    self.assertEqual(self.command(*command)[1]['reason'], 'manual')
+                work.assert_called_once()
+                # Without the stop file a scan still leaves the run to a person, also while its journal is recent.
+                (self.directory / 'stop').unlink()
+                recent = time.time() - 600
+                os.utime(self.journal, (recent, recent))
+                self.assertIsNone(self.sweep())
+        self.send.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_scan_keeps_the_record_of_a_live_or_ended_stopped_run(self):
+        self.request_stop()
+        for changes, held in ((dict(status='running'), True), (dict(status='done', phase='ship'), False),
+                              (dict(status='refused', reason='writer_failed'), False)):
+            with self.subTest(changes=changes):
+                self.save(**changes)
+                before = self.journal.read_bytes()
+                with cli._GoRunLock(self.directory, create=False) if held else contextlib.nullcontext():
+                    self.assertIsNone(self.sweep())
+                self.assertEqual(self.journal.read_bytes(), before)
+                self.assertFalse((self.directory / 'report.md').exists())
+        # A split order that was stopped while it made this folder has written no journal.
+        self.journal.unlink()
+        self.assertIsNone(self.sweep())
+        self.assertFalse(self.journal.exists())
+
+    def test_driver_gets_the_time_of_an_old_stop(self):
+        stop = self.directory / 'stop'
+        engine = SimpleNamespace(checkout=self.root, commit='b' * 40)
+        launch = engine, dict(os.environ, WORKRO_KNOWN_STOP='outer')
+        ended = subprocess.CompletedProcess([], 1, '', 'workro-run: writer_failed')
+        for old in (True, False):
+            self.save(started_at=1, base_sha='a' * 40, risk='normal', engine_commit='b' * 40, engine_prepared=True,
+                      specs=[], wave_specs=['task.json'])
+            if old:
+                stop.touch()
+                os.utime(stop, ns=(7000, 7000))
+            with self.subTest(old=old), mock.patch.object(cli._GoDeps, '_prepare_launch', return_value=launch), \
+                    mock.patch.object(cli.intake_split, '_derive_split_data_level', return_value=('normal', None)), \
+                    mock.patch.object(subprocess, 'run', return_value=ended) as run:
+                _, result, err = self.command('--state-dir', str(self.state), 'go', '--resume', self.directory.name)
+                self.assertEqual((result['phase'], result['reason']), ('drive', 'writer_failed'), err)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs['env']['WORKRO_KNOWN_STOP'],
+                                 str(stop.stat().st_mtime_ns) if old else '')
+            stop.unlink(missing_ok=True)
 
     def test_backoff_stuck_and_progress(self):
         with mock.patch.object(entry_sweep.time, 'time', return_value=1000) as clock:
