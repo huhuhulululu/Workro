@@ -691,7 +691,6 @@ class DocsCliParserBuildTests(unittest.TestCase):
             "open-pr",
             "status",
             "reconcile",
-            "export",
         ):
             self.assertIn(expected_sub, spec.workro_subcommands)
 
@@ -699,7 +698,7 @@ class DocsCliParserBuildTests(unittest.TestCase):
         self.assertIn("--file", spec.workro_subcommands["report"])
         self.assertIn("--title", spec.workro_subcommands["open-pr"])
         self.assertIn("--base", spec.workro_subcommands["open-pr"])
-        self.assertIn("--output", spec.workro_subcommands["export"])
+        self.assertNotIn("export", spec.workro_subcommands)
 
         for expected_flag in (
             "--task-spec",
@@ -775,7 +774,6 @@ class DocsCliContractTests(unittest.TestCase):
             "report",
             "accept",
             "open-pr",
-            "export",
         }
         self.assertEqual(subcommands, expected_flow)
 

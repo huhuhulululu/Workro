@@ -423,7 +423,7 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(row["status"], "submitted")
                 self.assertEqual(row["dispatch_id"], "bc_agent-42")
                 self.assertEqual(row["branch"], "workro/impl-1")
-                # Absolute spec_file path must never leak into persisted result, ledger, or export.
+                # Absolute spec_file path must never leak into persisted result or ledger.
                 self.assertIsNone(row["spec_file"])
 
                 calls = _parse_call_log(self.fake_log)
@@ -515,14 +515,6 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertNotIn(str(self.fake_script), raw_ledger)
                 self.assertNotIn(str(prompt_path), raw_ledger)
                 self.assertNotIn(".spec.txt", raw_ledger)
-
-                # Export also never contains spec_file path.
-                exp_out = self.root / "export.jsonl"
-                ec, _, _ = self.invoke("export", "--output", str(exp_out))
-                self.assertEqual(ec, 0)
-                exp_text = exp_out.read_text(encoding="utf-8")
-                self.assertNotIn(str(prompt_path), exp_text)
-                self.assertNotIn(".spec.txt", exp_text)
 
                 # Second collect after completion refuses as already_collected.
                 before_c2 = self.ledger_bytes()
