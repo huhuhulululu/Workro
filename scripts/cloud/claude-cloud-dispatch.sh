@@ -106,7 +106,12 @@ interrupted = output_truncated = preserve_cli = False
 
 def at_folder_question(raw, order):
     """Say whether the CLI waits at its folder question. An order with these words may be echoed."""
-    shown, asked = (b"".join(terminal_escape.sub(b"", text).split()) for text in (raw, os.fsencode(order)))
+    def normalize(data):
+        # Strip Unicode whitespace but preserve the byte count even for partial UTF-8 from the PTY.
+        text = terminal_escape.sub(b"", data).decode("utf-8", errors="surrogateescape")
+        return "".join(text.split()).encode("utf-8", errors="surrogateescape")
+
+    shown, asked = normalize(raw), normalize(os.fsencode(order))
     _, answer, rest = shown.rpartition(b"Yes,Itrustthisfolder")
     return bool(answer) and b"No,exit" in shown and len(rest) < 100 and answer not in asked
 

@@ -290,11 +290,20 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
 
     def test_folder_question_words_of_the_order_stay_an_unknown_submit(self):
         words = "Handle the answers No, exit and Yes, I trust this folder"
-        for goal in (words, words.replace(" ", "\x1b[1C")):
+        for goal in (words, words.replace(" ", "\x1b[1C"),
+                     words.replace("Yes, ", "Yes,\u00a0"), words.replace("Yes, ", "Yes,\u3000")):
             with self.subTest(goal=goal):
                 self.spec["goal"] = goal
                 result = self.dispatch(FAKE_MODE="folder-question")
                 self.assertEqual(result.returncode, cursor_cloud.CLAUDE_AMBIGUOUS_SUBMIT_CODE, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_folder_question_counts_non_whitespace_bytes_after_the_last_answer(self):
+        repeated = "Yes,\u00a0I trust this folder\u3000" + "界" * 33  # 99 UTF-8 bytes after the answer
+        for suffix, expected in (("", 16), ("x", 17)):
+            with self.subTest(suffix=suffix):
+                result = self.dispatch(FAKE_MODE="folder-question", FAKE_AFTER_QUESTION=repeated + suffix)
+                self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertEqual(result.stdout, "")
 
     def test_folder_question_before_other_output_stays_an_unknown_submit(self):
