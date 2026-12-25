@@ -617,6 +617,24 @@ def _create_pinned_snapshot(
 
     return tmp_root, checkout_dir, clean_home, None
 
+def red_without_change(checkout: str, base: str, tip: str, allowed, commands, red: VerifyResult, *, git, run) -> bool:
+    """True when the writer says that no allowed change can turn the last command green, and a clean base is red over the same file."""
+    plain = lambda text: " ".join(text.replace("`", "").split())
+    names = lambda text, word=r"[\w./@+$\[\]-]+": {os.path.normpath(name.rstrip(".")) for name in re.findall(word, re.sub(r"\x1b\[[\d;:]*[A-Za-z]", "", text).replace(f"{checkout}/", ""))}
+    try:
+        claim = re.compile(f"{RED_WITHOUT_CHANGE_LINE}((?!/|[.][.]/).+): {re.escape(plain(commands[-1][2]))}")
+        path = next((m.group(1) for p in re.split(r"\n\s*\n", git("log", "-1", "--format=%B", tip)) if (m := claim.fullmatch(plain(p)))), "")
+        named = path and names(red.output) | names(red.output, r"(?:(?<!\w)|(?<=\\[abfnrtv]))(?=([\w./@+$-]{1,300}))") | {name for name in [*allowed, *git("ls-tree", "-r", "-z", "--name-only", tip).split("\0")] if name and name in red.output}
+        if not path or not 1 <= red.exit_code <= 125 or any(path_within_owned_files(name, allowed) for name in named):
+            return False
+        git("-c", "core.symlinks=false", "checkout", "-q", "--force", "--detach", base)  # _AcceptGit empties the tree first.
+        home = tempfile.mkdtemp(dir=os.path.dirname(checkout))  # The tip may have left files in the other one.
+        old = [run(command, home) for command in commands][-1]  # An earlier one may be red here, for example a test that this order adds.
+        same = os.path.isfile(os.path.join(checkout, path)) and old.exit_code == red.exit_code
+        return same and any(path in names(line) for line in set(red.output.splitlines()) & set(old.output.splitlines()))
+    except Exception:  # Any doubt means the next round, as before.
+        return False
+
 def _run_verify_sequence(
     checkout_dir: str,
     clean_home: str,
@@ -669,7 +687,7 @@ def _run_verify_sequence(
         red = classify_failure({"step": display, "exit_reason": combined_err or f"exit_code={res.returncode}"})
         if red not in VALID_RED_CLASSES:
             red = "test_red"
-        return _stop(red, f"verify command exited {res.returncode}", res.returncode)
+        return replace(_stop(red, f"verify command exited {res.returncode}", res.returncode), output=combined_err)
     return VerifyResult(ok=True, commands_run=tuple(ran))
 
 def _execute_verify_commands_in_checkout(
@@ -718,18 +736,7 @@ def _execute_verify_commands_in_checkout(
         all_ran = tuple(cmd for res in results for cmd in res.commands_run)
         for res in results:
             if not res.ok:
-                return VerifyResult(
-                    ok=False,
-                    reason=res.reason,
-                    detail=res.detail,
-                    red_class=res.red_class,
-                    failed_command=res.failed_command,
-                    exit_code=res.exit_code,
-                    commands_run=all_ran,
-                    timed_out=res.timed_out,
-                    timeout_s=res.timeout_s,
-                    elapsed_s=res.elapsed_s,
-                )
+                return replace(res, commands_run=all_ran)
         return VerifyResult(ok=True, commands_run=all_ran)
     finally:
         _purge_roots(group_homes)

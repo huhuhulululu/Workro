@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -850,6 +851,27 @@ class GuardSnapshotUnitTests(unittest.TestCase):
                     verify_commands=[_py("print(1)")], env=self.env, timeout_s=30.0)
         args.update(kw)
         return accept.guard_remote_snapshot(str(self.repo), **args)
+
+    def test_only_a_red_that_writer_and_clean_base_name_alike_is_red_without_change(self) -> None:
+        git = lambda *args: _run_git(self.repo, self.root / "git-home", *args)
+        says = lambda file, *code: f"tip\n\nRed without this change: {file}: {shlex.join([PY, '-c', *code])}\n\nA: b"
+        check = "import os, sys; os.write(1, b'\\xff'); app = open('app.txt').read(); made = os.path.exists('made') or os.path.exists(os.path.expanduser('~/made')); print('', app, {!r}, sep=chr(10)); sys.exit({})".format
+        red, no_git = check(f"\x1b[1;31m\x1b[K{self.repo}/./old.txt. bad", "3 * (made or os.path.exists('ran'))"), check("old.txt", "1")
+        (self.repo / "old.txt").write_text("bad\n", encoding="utf-8")
+        base = git("add", "-A") or git("commit", "-qm", says("old.txt", red)) or git("rev-parse", "HEAD")
+        for code, message, marked in (
+            (red, says("old.txt", red), True), (red, "tip", False), (red, says("old.txt", red).replace("tip\n", "tip"), False), (red, says("old.txt", red, "x"), False),
+            (red, says("old.txt", "1"), False), (red, says("old", red), False), *((code, says(file, code), False) for file, code in (
+                (os.__file__, check(os.__file__, 1)), ("old.txt", check("sub/old.txt: bad", 1)), ("old.txt", check("old.txt: bad, xnew.txt", 1)), ("old.txt", check("old.txt: bad, xsub/in.txt", 1)), ("old.txt", check("old.txt: bad, lib/[a].md", 1)), ("old.txt", check("old.txt: bad, a-lib/b", 1)), ("old.txt", check("old.txt: bad, \\nlib/b", 1)),
+                ("old.txt", check("old.txt", "app == 'tip' or made")), ("old.txt", check("old.txt", "1 + (app == 'tip')")), ("old.txt", check("old.txt", 126)),
+                ("old.txt", check("old.txt", 1).replace("app, 'old.txt'", "'old.txt:' + app")), ("old.txt", no_git), ("gone.txt", check("gone.txt", 1)), ("old.txt", check("old.txt", "sys.stdout.flush() or os.abort()"))))):
+            with self.subTest(code=code, message=message):
+                git("checkout", "-q", "--force", "--detach", base)
+                [(self.repo / name).parent.mkdir(exist_ok=True) or (self.repo / name).write_text("tip", encoding="utf-8") for name in ("app.txt", "sub/in.txt")]
+                git("add", "app.txt", "sub") or git("commit", "-qm", message)
+                first = _py("import os, sys; new = open('app.txt').read() == 'tip'; [open(p, 'w') for p in (('made', os.path.expanduser('~/made')) if new else ('ran',))]; sys.exit(not new)")
+                res = self._guard(base_sha=base, tip_sha=git("rev-parse", "HEAD"), verify_commands=[first, _py(code), _py("1")], allowed_files=["app.txt", "sub/i*", "new.txt", "lib/**"], git_runner=lambda argv, **kw: accept.default_runner(["false"] if code == no_git and "log" in argv else argv, **kw))
+                self.assertEqual((res.reason, res.decision.get("red_without_change", False)), ("verify_failed", marked))
 
     def test_driver_recorded_diff_sha_compared(self) -> None:
         ok = self._guard(recorded_diff_sha256=self.info["diff_sha"], recorded_by_driver=True)

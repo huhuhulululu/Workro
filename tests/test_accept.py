@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import struct
@@ -1847,7 +1848,7 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
         events = [e for e in self.ledger.read_events() if e.get("node") == "n-g1-1"]
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["type"], "reject")
-        self.assertEqual(events[0]["reason"], "test_red")
+        self.assertEqual((events[0]["reason"], events[0]["status"]), ("test_red", "rework"))
         self.assertEqual(events[0]["exit_code"], 1)
 
     def test_any_gate_failure_records_reject_and_zero_accept_events(self) -> None:
@@ -3033,7 +3034,8 @@ class TestLocalGitIntegrationNoNetwork(AcceptTmpCase):
         isolated = self._clone_isolated(main_repo, "isolated_worker")
         (isolated / "src" / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
         self._git(isolated, "add", "src/app.py")
-        self._git(isolated, "commit", "-m", "update value")
+        red = [sys.executable, "-c", "import os; print('.gitignore: bad'); raise SystemExit(os.path.exists('ran') and os.path.exists(os.path.expanduser('~/ran')) and not (os.path.exists('../ran') and '42' in open('src/app.py').read()))"]
+        self._git(isolated, "commit", "-m", f"update value\n\nRed without this change: .gitignore: {shlex.join(red)}")
         tip_sha = self._git(isolated, "rev-parse", "HEAD")
 
         diff_sha, diff_text, diff_err = compute_diff_sha256(
@@ -3088,6 +3090,12 @@ class TestLocalGitIntegrationNoNetwork(AcceptTmpCase):
         )
         self.assertTrue(acc.ok, acc.detail)
         self.assertEqual(acc.event_type, "accept")
+
+        bad = accept_worker_result(
+            ledger=self.ledger, worker_path=isolated, main_repo_path=main_repo, repo=REPO_NAME, base_sha=base_sha, owned_files=["src/app.py"],
+            node="n-local-1", repo_policy={"repo": REPO_NAME, "verify_groups": [policy["verify_commands"], [["sh", "-c", "mkdir ~/ran ~/../ran && touch ran"], red, ["true"]]]}, now=901.0,
+            review_nodes=["n-rev-local-1"], writer_actual={"family": "anthropic", "served_model": "claude-opus-5-5"}, runner=self._local_only_runner)
+        self.assertEqual((bad.reason, bad.ledger_event["status"], bad.verify.to_dict()["output"], len(bad.verify.commands_run)), ("test_red", "red_without_change", "", 3))
 
         # Moving HEAD invalidates the prior verdict + audit as stale_tip.
         (isolated / "src" / "app.py").write_text("VALUE = 43\n", encoding="utf-8")

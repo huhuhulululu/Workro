@@ -87,6 +87,7 @@ Workro 会在后台扫描中断的运行并续跑，启动命令不等扫描结�
 
 | reason | 下一步 |
 | --- | --- |
+| `needs_human: main is red without this change:` 后跟命令 | 这条命令在任务单的基线提交上就已经不过，原因在任务单不能改的文件里。先修好 main，再重新发单。续跑原来的运行仍会停在这里。 |
 | `handed_off:` 后跟会话 ID | 到该 Orca 会话看进度，它已收到续跑命令。 |
 | `handoff_start_unknown`、`handoff_launch_failed`、`handoff_launch_unparsed` | 先在 Orca 核对上次启动记录。若已启动，跟进原会话。确认未启动后，在一个 Orca 会话内续跑原 ID。 |
 | `pool_cap_reached` | 拆分工人一直没等到空的本机席位。有席位空出后续跑。 |

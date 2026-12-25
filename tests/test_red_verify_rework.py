@@ -171,7 +171,7 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "add check_note"], env=env, check=True)
         self.base_sha = subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], env=env, text=True).strip()
 
-    def _push_note_commit(self, parent: str, branch: str, content: str) -> str:
+    def _push_note_commit(self, parent: str, branch: str, content: str, message: str = "update") -> str:
         work = self.tmp / f"commit-{branch.replace('/', '_')}"
         bare = self.tmp / "remote.git"
         env = git_identity_env(self.home_dir)
@@ -179,7 +179,7 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch, parent], env=env, check=True)
         (work / "note.txt").write_text(content, encoding="utf-8")
         subprocess.run(["git", "-C", str(work), "add", "note.txt"], env=env, check=True)
-        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", f"update {branch}"], env=env, check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", message], env=env, check=True)
         subprocess.run(["git", "-C", str(work), "push", "-q", "-f", bare.as_uri(), f"HEAD:refs/heads/{branch}"], env=env, check=True)
         return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], env=env, text=True).strip()
 
@@ -281,6 +281,7 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         self.assertEqual(calls[1][calls[1].index("--base") + 1], tips[1])
         rework_prompt = Path(calls[1][calls[1].index("--prompt-file") + 1]).read_text(encoding="utf-8")
         self.assertIn(f"Base: {tips[1]}", rework_prompt)
+        self.assertIn(f"{accept.RED_WITHOUT_CHANGE_RULE}\n", rework_prompt)
         self.assertIn("test_note_green", rework_prompt)
         self.assertIn("expected_green2_tail", rework_prompt)
         feedback = rework_prompt.split("Local accept verification failed", 1)[1]
@@ -303,6 +304,15 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         self.assertEqual(gh_creates[0]["argv"][gh_creates[0]["argv"].index("--head") + 1], "workro/r-impl-attempt-2")
         self.assertIn(tips[2], gh_creates[0]["body"])
         self.assertNotIn(tips[1], gh_creates[0]["body"])
+
+    def test_red_without_this_change_ends_after_one_writer_and_stays_ended(self) -> None:
+        self._setup_attempts([], ["approve"])
+        verify_cmd = _verify_note_cmd("never-present", "test_old_red", extra_tail="check_note.py")
+        tip = self._push_note_commit(self.base_sha, "workro/r-impl", "good\n", f"a\n\nRed without this change: check_note.py:\n`{verify_cmd}`\n\nA: x")
+        for _ in range(2):
+            proc = self._run_with_verify("r", tip, verify_cmd)
+            self.assertEqual((proc.returncode, f"needs_human: main is red without this change: {verify_cmd}; repair main" in proc.stderr), (20, True), proc.stderr)
+        self.assertEqual(["Red without this change: <path of that file>: <the whole command>. Never write it" in Path(c[c.index("--prompt-file") + 1]).read_text() for c in self._writer_dispatches()], [True])
 
     def test_high_risk_red_then_green_requires_all_three_seats_on_new_commit(self) -> None:
         tips = self._setup_attempts(["red-1\n", "green-2\n"], ["approve"] * 6, run_id="hr", high_risk=True)
@@ -626,6 +636,13 @@ class LocalRedVerifyReworkTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertIn(f"Failed command: {self.COMMAND}", text)
         self.assertEqual(resume(), (base, text))
         self.assertEqual(sum(ev.get("reason") == "review_rework" for ev in history.read_events()), 1)
+
+    def test_local_red_without_this_change_starts_no_second_writer(self) -> None:
+        history = ledger.Ledger(str(self.state_dir))
+        history.append_many([*self._round(1, TIP_SHA), self._red(1, TIP_SHA, status="red_without_change")])
+        with self.assertRaisesRegex(accept.ReviewNeedsHuman, f"main is red without this change: {self.COMMAND}"):
+            accept.resume_rework_state(history, "t1-impl", self.state_dir / "guard.json", False, state={}, state_path=self.state_dir / "state.json")
+        self.assertIsNone(dispatch.last_rework(history.read_events(), "t1-impl"))
 
     def test_local_rework_rechecks_the_last_rejection_under_lock(self) -> None:
         history = ledger.Ledger(str(self.state_dir))

@@ -410,6 +410,12 @@ def guard_remote_snapshot(
             summary_output = failure_output[:remaining_output]
             if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
                 summary_output = summary_output.rpartition(b"\n")[0]
+            def run(cmd, home):
+                code, _, raw = run_isolated_capped(cmd[0], cwd=scratch_repo, env={**env, "HOME": home, **cmd[1]}, cap_bytes=capture_limit, timeout_s=min(deadline - time.monotonic(), eff_verify_timeout_s))
+                return VerifyResult(ok=code == 0, exit_code=code, output=raw.decode("utf-8", "replace"))
+            red = VerifyResult(ok=False, exit_code=rc, output=failure_output.decode("utf-8", "replace"))
+            if red_without_change(scratch_repo, base, tip, allowed, parsed[:idx], red, git=lambda *args: _git(*args).stdout, run=run):
+                fields[RED_WITHOUT_CHANGE] = True
             return _remote_decision(
                 "verify_failed",
                 verify_commands_run=idx,

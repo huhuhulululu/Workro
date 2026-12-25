@@ -509,6 +509,15 @@ def accept_worker_result(
                 if verify.red_class == "infra_red"
                 else ("rework" if verify.red_class == "test_red" else "rejected")
             )
+            if verify.red_class == "test_red":
+                groups = [parsed_cmds] if _is_parsed_verify_command(parsed_cmds[0]) else parsed_cmds
+                group, last = next((g, i) for g in groups for i, cmd in enumerate(g, 1) if cmd[2] == verify.failed_command)
+                if red_without_change(
+                    snapshot_dir, norm_base, pinned_tip, owned_files, group[:last], verify,
+                    run=lambda cmd, home: _run_verify_sequence(snapshot_dir, home, [cmd], runner=plain_runner, timeout_s=verify_timeout_s),
+                    git=lambda *args: _invoke_runner(runner, ["git", "-C", snapshot_dir, *args], env=_clean_git_env(clean_home))[0].stdout,
+                ):
+                    reject_status = RED_WITHOUT_CHANGE
             reject_reason = verify.red_class if verify.reason in VALID_RED_CLASSES else (verify.reason or "verify_failed")
             command_kw: Dict[str, Any] = {"command": verify.failed_command}
             if verify.timed_out:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import errno
 import fcntl
 import hashlib
@@ -200,9 +200,10 @@ class VerifyResult:
     timed_out: bool = False
     timeout_s: Optional[float] = None
     elapsed_s: Optional[float] = None
+    output: str = field(default="", repr=False)  # Unscrubbed, so never printed.
 
     def to_dict(self) -> Dict[str, Any]:
-        return _result_dict(self)
+        return _result_dict(replace(self, output=""))
 
 @dataclass(frozen=True)
 class AcceptResult:

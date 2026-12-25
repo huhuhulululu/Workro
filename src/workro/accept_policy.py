@@ -1600,6 +1600,12 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
 
 VERIFY_REWORK_REF = "remote_accept_verify_failed"
 VERIFY_FEEDBACK_MAX_BYTES = 4096
+RED_WITHOUT_CHANGE = "red_without_change"
+RED_WITHOUT_CHANGE_LINE = "Red without this change: "
+RED_WITHOUT_CHANGE_RULE = (
+    "If a verify command names a file outside the allowed files, fails in the same way on the base commit, and no change to the allowed files "
+    f"could make it pass, finish your work and add this to your last commit message, as its own paragraph above any trailer: {RED_WITHOUT_CHANGE_LINE}<path of that file>: <the whole command>. "
+    "Never write it for a missing tool or network, or when the task asks for that command to pass.")
 
 
 def is_verify_red(event) -> bool:
@@ -1816,6 +1822,8 @@ def rework_verify_failure(
     events = [ev for ev in history.read_events() if ev.get("node") == writer]
     if _delivered(events, writer):
         raise ReviewRejected(f"remote accept guard refused {writer}: {reason}")
+    if decision.get(RED_WITHOUT_CHANGE) is True:
+        raise ReviewNeedsHuman(f"main is red without this change: {_redact_error_text(cmd or '')}; repair main, then send a new order")
     already = any(
         ev.get("type") == "reject" and ev.get("reason") == "review_rework"
         and ev.get("attempt") == submit.get("attempt") and ev.get("fence") == submit.get("fence")
@@ -1863,7 +1871,7 @@ def resume_rework_state(history, writer, decision_path, no_rework, *, state, sta
             raise ReviewRejected(f"remote accept guard refused {writer}: verify_failed")
         if local:  # The local acceptance records only the row, so the decision file comes from it.
             write_json(Path(decision_path), {"accepted": False, "reason": "verify_failed", "tip_sha": tip,
-                                             "verify_exit_code": rej["exit_code"]})
+                                             "verify_exit_code": rej["exit_code"], RED_WITHOUT_CHANGE: rej.get("status") == RED_WITHOUT_CHANGE})
         return rework_verify_failure(
             history, writer, sub, tip, rec.get("branch") or sub.get("branch"), None, decision_path, no_rework,
             state=state, state_path=state_path, verify_commands=verify_commands, failed_command=rej.get("command"),
