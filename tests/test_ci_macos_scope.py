@@ -1,4 +1,4 @@
-"""The macOS job on push/workflow_dispatch runs only the macOS platform-sensitive targets.
+"""The macOS job, started nightly or by hand, runs only the macOS platform-sensitive targets.
 
 Ubuntu jobs keep the full suite, pull requests keep their changed-path selection, and every
 job keeps the zero-skip rule.
@@ -200,19 +200,6 @@ class WorkflowScopeTests(unittest.TestCase):
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
         self.run_block = _step_run(self.workflow, PYTEST_STEP)
 
-    def test_branch_order_keeps_pr_first_then_macos_then_full_suite(self):
-        pr = self.run_block.index('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then')
-        macos = self.run_block.index('elif [[ "$RUNNER_OS" == macOS ]]; then')
-        full = self.run_block.index(
-            "python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py"
-        )
-        self.assertLess(pr, macos)
-        self.assertLess(macos, full)
-        macos_branch = self.run_block[macos:full]
-        self.assertIn("scripts/ci/changed_paths.py --runner-os macOS --full-suite", macos_branch)
-        self.assertIn("scripts/ci/changed_paths.py --runner-os macOS --linux-only", macos_branch)
-        self.assertNotIn(" -q tests ", macos_branch)
-
     def test_ubuntu_matrix_unchanged_and_macos_shares_the_test_steps(self):
         test_job = _job_block(self.workflow, "test")
         self.assertIn('os: ubuntu-24.04\n            label: ubuntu-latest\n            python-version: "3.9"', test_job)
@@ -223,7 +210,7 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn('python-version: ["3.12"]', macos_job)
         self.assertIn(f"- name: {PYTEST_STEP}", macos_job)
 
-    def _run_ubuntu_fanout_push(self, *, skip_case=False):
+    def _run_ubuntu_fanout_schedule(self, *, skip_case=False):
         import json
         plan_run = _step_run(self.workflow, "Plan Ubuntu test shares")
         active_py = f"{sys.version_info[0]}.{sys.version_info[1]}"
@@ -306,7 +293,7 @@ class WorkflowScopeTests(unittest.TestCase):
                 "HOME": str(base),
                 "TMPDIR": str(base),
                 "RUNNER_TEMP": str(base),
-                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_EVENT_NAME": "schedule",
                 "GITHUB_OUTPUT": str(gh_output),
                 "DOCS_ONLY": "false",
                 "WORKRO_GATE_MODE": "plan",
@@ -339,12 +326,22 @@ class WorkflowScopeTests(unittest.TestCase):
             calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
             return outputs, part_results, calls
 
-    def _run_step(self, *, event, runner_os, skip_case=False):
+    def _run_step(self, *, targets=None, deselect=None, skip_report=""):
+        """Run the macOS script; `targets` and `deselect` replace the lists of changed_paths.py."""
         recorder = textwrap.dedent("""
             python() {
                 if [[ "$1" == scripts/ci/changed_paths.py ]]; then
                     shift
-                    "$TEST_PYTHON" -I -B "$TEST_CHANGED_PATHS" "$@"
+                    case "$*" in
+                        "--runner-os macOS --full-suite") list="$TEST_TARGETS" ;;
+                        "--runner-os macOS --linux-only") list="$TEST_DESELECT" ;;
+                        *) echo "unexpected changed_paths.py call: $*" >&2; return 1 ;;
+                    esac
+                    if [[ -n "$list" ]]; then
+                        cat "$list"
+                    else
+                        "$TEST_PYTHON" -I -B "$TEST_CHANGED_PATHS" "$@"
+                    fi
                 elif [[ "$1" == "-m" && "$2" == "pytest" ]]; then
                     shift 2
                     printf '%s\\n' "$*" >> "$TEST_PYTEST_LOG"
@@ -352,7 +349,7 @@ class WorkflowScopeTests(unittest.TestCase):
                     for arg in "$@"; do
                         case "$arg" in --junitxml=*) junit="${arg#--junitxml=}" ;; esac
                     done
-                    if [[ -n "$TEST_SKIP_CASE" ]]; then
+                    if [[ "${junit##*/}" == "$TEST_SKIP_REPORT" ]]; then
                         printf '%s\\n' '<testsuite><testcase classname="c" name="t"><skipped type="pytest.skip"/></testcase></testsuite>' > "$junit"
                     else
                         printf '%s\\n' '<testsuite><testcase classname="c" name="t"/></testsuite>' > "$junit"
@@ -370,14 +367,16 @@ class WorkflowScopeTests(unittest.TestCase):
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": str(base),
                 "TMPDIR": str(base),
-                "GITHUB_EVENT_NAME": event,
-                "RUNNER_OS": runner_os,
                 "PYTHONPATH": "src",
                 "TEST_PYTHON": sys.executable,
                 "TEST_CHANGED_PATHS": str(CHANGED_PATHS_SCRIPT),
                 "TEST_PYTEST_LOG": str(log),
-                "TEST_SKIP_CASE": "1" if skip_case else "",
+                "TEST_SKIP_REPORT": skip_report,
             }
+            for key, records in (("TEST_TARGETS", targets), ("TEST_DESELECT", deselect)):
+                env[key] = "" if records is None else str(base / key)
+                if records is not None:
+                    (base / key).write_bytes(records)
             result = subprocess.run(
                 ["bash", "-c", recorder + self.run_block],
                 cwd=ROOT, env=env, capture_output=True, text=True,
@@ -385,25 +384,44 @@ class WorkflowScopeTests(unittest.TestCase):
             calls = [line.split(" ") for line in log.read_text(encoding="utf-8").splitlines()]
         return result, calls
 
-    def test_macos_push_and_dispatch_run_scoped_targets_without_linux_only_tests(self):
+    def test_macos_script_runs_scoped_targets_without_linux_only_tests(self):
         with _InDirectory(ROOT):
             targets = changed_paths.macos_suite_targets(ROOT)
-        for event in ("push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                result, calls = self._run_step(event=event, runner_os="macOS")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(len(calls), 2, calls)
-                parallel, serial = calls
-                self.assertEqual(parallel[:5], ["-n", "auto", "--dist", "loadfile", "-q"])
-                positional = [a for a in parallel[5:] if not a.startswith("-")]
-                self.assertEqual(positional, [t for t in targets if t != "tests/test_workro_run.py"])
-                self.assertNotIn("tests", positional)
-                self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", parallel)
-                self.assertEqual([a for a in serial if not a.startswith("-")], ["tests/test_workro_run.py"])
-                self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", serial)
+        result, calls = self._run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(calls), 2, calls)
+        parallel, serial = calls
+        self.assertEqual(parallel[:5], ["-n", "auto", "--dist", "loadfile", "-q"])
+        positional = [a for a in parallel[5:] if not a.startswith("-")]
+        self.assertEqual(positional, [t for t in targets if t != "tests/test_workro_run.py"])
+        self.assertNotIn("tests", positional)
+        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", parallel)
+        self.assertNotIn("-n", serial)
+        self.assertEqual([a for a in serial if not a.startswith("-")], ["tests/test_workro_run.py"])
+        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", serial)
 
-    def test_ubuntu_push_still_runs_the_full_suite(self):
-        outputs, part_results, calls = self._run_ubuntu_fanout_push()
+    def test_macos_script_accepts_an_empty_deselect_list_and_refuses_bad_lists(self):
+        good = b"tests/test_vm_adapter.py\0tests/test_workro_run.py\0"
+        result, calls = self._run_step(targets=good, deselect=b"")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertFalse(any(a.startswith("--deselect") for call in calls for a in call), calls)
+
+        for label, targets, deselect, message in (
+            ("deselect_without_end", good, LINUX_ONLY_CLASS.encode(), "unterminated record in macOS deselect list"),
+            ("deselect_leading_dash", good, b"-k\0", "invalid macOS deselect record: -k"),
+            ("target_leading_dash", b"-k\0", b"", "invalid macOS target record: -k"),
+            ("targets_without_end", good[:-1], b"", "unterminated target record in macOS test list"),
+            ("no_targets", b"", b"", "no macOS platform-sensitive tests selected"),
+        ):
+            with self.subTest(case=label):
+                result, calls = self._run_step(targets=targets, deselect=deselect)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"CI FAIL: {message}\n", result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_ubuntu_schedule_still_runs_the_full_suite(self):
+        outputs, part_results, calls = self._run_ubuntu_fanout_schedule()
         self.assertEqual(outputs["part_count"], "5")
         self.assertEqual(outputs["parts"], "[0,1,2,3,4]")
         self.assertEqual([r.returncode for r in part_results], [0, 0, 0, 0, 0], [r.stderr for r in part_results])
@@ -426,11 +444,14 @@ class WorkflowScopeTests(unittest.TestCase):
             self.assertFalse(any(t == "tests/test_workro_run.py" or t.startswith("tests/test_workro_run.py::") for t in targets))
 
     def test_fail_on_skip_still_applies_to_every_non_pr_job(self):
-        result, _ = self._run_step(event="push", runner_os="macOS", skip_case=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
+        for report in ("parallel.xml", "serial.xml"):
+            with self.subTest(skip_report=report):
+                result, calls = self._run_step(skip_report=report)
+                self.assertEqual(len(calls), 2, calls)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
 
-        _, part_results, _ = self._run_ubuntu_fanout_push(skip_case=True)
+        _, part_results, _ = self._run_ubuntu_fanout_schedule(skip_case=True)
         self.assertTrue(all(r.returncode != 0 for r in part_results))
         self.assertTrue(any("CI FAIL: skipped tests are forbidden" in r.stderr for r in part_results))
 

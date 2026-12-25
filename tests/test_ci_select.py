@@ -23,7 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/ci/select_pr_tests.py"
 CHANGED_PATHS_SCRIPT = ROOT / "scripts/ci/changed_paths.py"
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
-LINUX_ONLY_CLASS = "tests/test_remote_dispatch.py::RunWaitProcessGroupTests"
 FIXED = (
     "tests/test_boundary.py",
     "tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::"
@@ -51,17 +50,6 @@ def workflow_jobs(workflow):
     return dict(zip(parts[1::2], parts[2::2]))
 
 
-def plan_step_run(workflow):
-    step = workflow_jobs(workflow)["plan"].split("      - name: Decide whether macOS tests are needed\n", 1)[1]
-    lines = step.split("        run: |\n", 1)[1].splitlines()
-    block = []
-    for line in lines:
-        if line.strip() and not line.startswith("          "):
-            break
-        block.append(line)
-    return textwrap.dedent("\n".join(block)) + "\n"
-
-
 # Fixture repo: one pure-Python module and one module whose test drives a subprocess.
 PLAN_FIXTURE = {
     "README.md": "# fixture\n",
@@ -76,184 +64,8 @@ PLAN_FIXTURE = {
 }
 
 
-def git(root, *args):
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(root),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "Workro Test",
-        "GIT_AUTHOR_EMAIL": "workro-test.invalid",
-        "GIT_COMMITTER_NAME": "Workro Test",
-        "GIT_COMMITTER_EMAIL": "workro-test.invalid",
-        "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
-        "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
-    }
-    result = subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True, text=True, check=True)
-    return result.stdout.strip()
-
-
-class TestPlanMacOSNeed(unittest.TestCase):
-    """Run the workflow's real plan step against fixture repos for each event type."""
-
-    def make_repo(self, tmp, changes):
-        root = Path(os.path.realpath(tmp)) / "repo"
-        for name, content in PLAN_FIXTURE.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-        git(root, "init", "-q", "-b", "main")
-        git(root, "add", "-A")
-        git(root, "commit", "-q", "-m", "base")
-        base = git(root, "rev-parse", "HEAD")
-        git(root, "checkout", "-q", "-b", "feature")
-        for name, content in changes.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-        git(root, "add", "-A")
-        git(root, "commit", "-q", "--allow-empty", "-m", "change")
-        return root, base
-
-    def run_plan(self, root, *, event, before="", docs_only="false", force=""):
-        output = root.parent / "github-output"
-        output.write_text("", encoding="utf-8")
-        shim = textwrap.dedent("""
-            python3() {
-                local script="$1"
-                shift
-                "$TEST_PYTHON" -B "$TEST_REPO_ROOT/$script" "$@"
-            }
-        """)
-        env = dict(
-            os.environ, EVENT=event, BEFORE=before, DOCS_ONLY=docs_only, FORCE_MACOS=force,
-            GITHUB_OUTPUT=str(output), TEST_PYTHON=sys.executable, TEST_REPO_ROOT=str(ROOT),
-            GIT_CONFIG_NOSYSTEM="1", HOME=str(root.parent),
-        )
-        result = subprocess.run(
-            ["bash", "-c", shim + plan_step_run(WORKFLOW.read_text(encoding="utf-8"))],
-            cwd=root, env=env, capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-        return outputs["need_macos"], result.stdout
-
-    def run_pr(self, changes, **kwargs):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, _ = self.make_repo(tmp, changes)
-            git(root, "checkout", "-q", "main")
-            git(root, "merge", "-q", "--no-ff", "-m", "merge", "feature")
-            return self.checked(self.run_plan(root, event="pull_request", **kwargs))
-
-    def checked(self, result):
-        self.assertNotIn("::warning::", result[1], "selection must not fall back to fail-closed")
-        return result
-
-    def run_push(self, changes, *, use_before=True, **kwargs):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, base = self.make_repo(tmp, changes)
-            return self.checked(self.run_plan(root, event="push", before=base if use_before else "", **kwargs))
-
-    def test_pr_docs_only_does_not_need_macos(self):
-        need, out = self.run_pr({"docs/guide.md": "changed\n"}, docs_only="true")
-        self.assertEqual(need, "false")
-        self.assertIn("Documentation-only change", out)
-
-    def test_pr_docs_paths_select_no_macos_tests_even_without_scope_flag(self):
-        need, _ = self.run_pr({"README.md": "changed\n", "docs/new.md": "new\n"})
-        self.assertEqual(need, "false")
-
-    def test_pr_pure_python_and_linux_changes_do_not_need_macos(self):
-        need, _ = self.run_pr({
-            "src/workro/pure_mod.py": "def add(a, b):\n    return b + a\n",
-            "tests/test_pure.py": "from workro import pure_mod\nassert pure_mod.add(2, 2) == 4\n",
-            "vendor/linux/setup.sh": "echo changed\n",
-        })
-        self.assertEqual(need, "false")
-
-    def test_pr_macos_relevant_change_needs_macos(self):
-        need, _ = self.run_pr({"src/workro/proc_mod.py": "def argv():\n    return ['true', '-x']\n"})
-        self.assertEqual(need, "true")
-
-    def test_pr_rename_of_macos_relevant_module_needs_macos(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, _ = self.make_repo(tmp, {})
-            git(root, "mv", "src/workro/proc_mod.py", "src/workro/proc_mod2.py")
-            git(root, "commit", "-q", "-m", "rename")
-            git(root, "checkout", "-q", "main")
-            git(root, "merge", "-q", "--no-ff", "-m", "merge", "feature")
-            need, _ = self.checked(self.run_plan(root, event="pull_request"))
-        self.assertEqual(need, "true")
-
-    def test_pr_selection_failure_fails_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, _ = self.make_repo(tmp, {"README.md": "changed\n"})
-            # No PR merge commit: the base cannot be determined.
-            need, out = self.run_plan(root, event="pull_request")
-        self.assertEqual(need, "true")
-        self.assertIn("::warning::macOS test selection failed", out)
-
-    def test_push_pure_python_change_does_not_need_macos(self):
-        need, _ = self.run_push({"src/workro/pure_mod.py": "def add(a, b):\n    return b + a\n"})
-        self.assertEqual(need, "false")
-
-    def test_push_docs_change_does_not_need_macos(self):
-        need, _ = self.run_push({"docs/guide.md": "changed\n"})
-        self.assertEqual(need, "false")
-
-    def test_push_macos_relevant_change_needs_macos(self):
-        need, _ = self.run_push({"src/workro/proc_mod.py": "def argv():\n    return ['true', '-x']\n"})
-        self.assertEqual(need, "true")
-
-    def test_push_without_before_falls_back_to_parent_commit(self):
-        need, _ = self.run_push({"tests/test_proc.py": "import subprocess\n"}, use_before=False)
-        self.assertEqual(need, "true")
-        need, _ = self.run_push({"src/workro/pure_mod.py": "X = 1\n"}, use_before=False)
-        self.assertEqual(need, "false")
-
-    def make_multi_commit_push(self, tmp):
-        """Base A, then B (macOS-relevant proc_mod.py) and C (docs only) on main."""
-        root, base = self.make_repo(tmp, {"src/workro/proc_mod.py": "def argv():\n    return ['true', '-x']\n"})
-        (root / "docs/guide.md").write_text("changed\n", encoding="utf-8")
-        git(root, "commit", "-q", "-am", "docs")
-        return root, base
-
-    def test_push_range_includes_earlier_macos_relevant_commit(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, base = self.make_multi_commit_push(tmp)
-            need, _ = self.checked(self.run_plan(root, event="push", before=base))
-        self.assertEqual(need, "true")
-
-    def test_push_unreachable_before_fails_closed_instead_of_diffing_parent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            origin, base = self.make_multi_commit_push(tmp)
-            clone = origin.parent / "clone"
-            git(origin.parent, "clone", "-q", "--depth=2", "--branch", "feature", f"file://{origin}", str(clone))
-            with self.assertRaises(subprocess.CalledProcessError):
-                git(clone, "cat-file", "-e", f"{base}^{{commit}}")
-            git(clone, "remote", "set-url", "origin", str(origin.parent / "missing-origin"))
-            # Sanity: the parent-only range is docs-only and would select nothing.
-            self.assertEqual(git(clone, "diff", "--name-only", "HEAD^1", "HEAD"), "docs/guide.md")
-            need, out = self.run_plan(clone, event="push", before=base)
-        self.assertEqual(need, "true")
-        self.assertIn("::warning::macOS test selection failed", out)
-
-    def test_push_zero_before_fails_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, _ = self.make_repo(tmp, {"docs/guide.md": "changed\n"})
-            need, out = self.run_plan(root, event="push", before="0" * 40)
-        self.assertEqual(need, "true")
-        self.assertIn("::warning::macOS test selection failed", out)
-
-    def test_force_macos_overrides_docs_only_and_pure_changes(self):
-        need, out = self.run_push({"docs/guide.md": "changed\n"}, docs_only="true", force="true")
-        self.assertEqual(need, "true")
-        self.assertIn("forced", out)
-        need, _ = self.run_push({"src/workro/pure_mod.py": "X = 1\n"}, force="false")
-        self.assertEqual(need, "false")
-
-
 class TestPRSelection(unittest.TestCase):
-    def test_pr_matrix_keeps_macos_py312(self):
+    def test_macos_matrix_keeps_py312(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(workflow)
         for index, (_, line) in enumerate(lines):
@@ -276,23 +88,25 @@ class TestPRSelection(unittest.TestCase):
                 entry[0] for indent, line in lines[index + 1:end + 1]
                 if indent == child_indent and (entry := _split_yaml_key_value(line))
             }
-        self.assertNotIn("exclude", keys, "CI must run the macOS matrix entry on pull requests")
+        self.assertNotIn("exclude", keys, "CI must not exclude the macOS matrix entry")
 
-    def test_macos_job_is_gated_on_plan_and_ubuntu_checks_are_not(self):
+    def test_macos_job_runs_only_nightly_or_by_hand_and_ubuntu_checks_always(self):
         jobs = workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
         name = "    name: test (${{ matrix.label }}, py${{ matrix.python-version }})\n"
 
         plan = jobs["plan"]
         self.assertIn("    runs-on: ubuntu-latest\n", plan)
         self.assertIn("      docs_only: ${{ steps.scope.outputs.docs_only }}\n", plan)
-        self.assertIn("      need_macos: ${{ steps.macos.outputs.need_macos }}\n", plan)
-        self.assertIn("python3 scripts/ci/select_pr_tests.py --runner-os macOS", plan)
-        self.assertIn("python3 scripts/ci/changed_paths.py --runner-os macOS", plan)
-        self.assertNotIn("macos-latest", plan)
+        self.assertNotIn("macos", plan.lower())
 
         macos = jobs["test-macos"]
-        self.assertIn("    needs: plan\n", macos)
-        self.assertIn("    if: needs.plan.outputs.need_macos == 'true'\n", macos)
+        # The job condition is the only one: no step is conditional.
+        self.assertEqual(
+            [(indent, line) for indent, line in _prepare_yaml_lines(macos) if line.startswith("if:")],
+            [(4, "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'")],
+        )
+        for text in ("needs:", "pull_request", "RUNNER_OS", "docs_only"):
+            self.assertNotIn(text, macos)
         self.assertIn(name, macos)
 
         ubuntu = jobs["test"]
@@ -303,7 +117,6 @@ class TestPRSelection(unittest.TestCase):
             ubuntu,
         )
         self.assertNotIn("macos", ubuntu.split("    steps:", 1)[0])
-        self.assertNotIn("need_macos", ubuntu)
         labels = re.findall(r"(?m)^\s+label: (\S+)\n\s+python-version: \"([0-9.]+)\"$", ubuntu)
         self.assertEqual(labels, [("ubuntu-latest", "3.9"), ("ubuntu-latest", "3.12")])
         self.assertIn("    needs: plan\n", jobs["plan-py39"])
@@ -311,13 +124,15 @@ class TestPRSelection(unittest.TestCase):
         self.assertIn("    needs: [plan, plan-py39]\n", jobs["part-py39"])
         self.assertIn("    needs: [plan, plan-py312]\n", jobs["part-py312"])
 
-    def test_workflow_dispatch_force_macos_defaults_false(self):
+    def test_triggers_are_pull_request_daily_schedule_and_manual_run_only(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        trigger = workflow.split("  workflow_dispatch:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("      force_macos:\n", trigger)
-        self.assertIn("        type: boolean\n", trigger)
-        self.assertIn("        default: false", trigger)
-        self.assertIn("FORCE_MACOS: ${{ inputs.force_macos }}", workflow_jobs(workflow)["plan"])
+        self.assertEqual(workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0], (
+            "  pull_request:\n"
+            "    types: [opened, synchronize, reopened, ready_for_review]\n"
+            "  schedule:\n"
+            "    - cron: '23 7 * * *'\n"
+            "  workflow_dispatch:\n"
+        ))
 
     def select(self, changed, **kwargs):
         result = run_selector(changed, **kwargs)
@@ -391,36 +206,6 @@ class TestPRSelection(unittest.TestCase):
             fixed = [f"{pure}::test_logic", f"{wait}::test_wait"]
             self.assertEqual(self.select([shell], root=root, fixed=fixed, runner_os="macOS"), {shell, fixed[1]})
             self.assertEqual(self.select([pure, shell], root=root, fixed=fixed), {pure, shell, fixed[1]})
-
-    def test_workflow_passes_when_macos_selection_is_empty(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
-        step = workflow.split("      - name: Run pytest suite (fail on skip)\n", 1)[1]
-        run = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
-        fixture_commands = r"""
-git() { printf 'tests/test_logic.py\0'; }
-python() {
-    if [[ "$1" != scripts/ci/select_pr_tests.py ]]; then
-        echo 'Unexpected Python invocation for empty selection' >&2
-        return 1
-    fi
-    # Exercise the real selector with the workflow's options and one fixed fixture.
-    "$TEST_PYTHON" "$TEST_SELECTOR" "$2" "$3" tests/test_logic.py
-}
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(os.path.realpath(tmp))
-            (root / "tests").mkdir()
-            (root / "tests/test_logic.py").write_text("assert 2 + 2 == 4\n", encoding="utf-8")
-            result = subprocess.run(
-                ["bash", "-c", fixture_commands + textwrap.dedent(run)],
-                cwd=root,
-                env=dict(os.environ, GITHUB_EVENT_NAME="pull_request", RUNNER_OS="macOS",
-                         PR_BASE_SHA="fixture", TEST_PYTHON=sys.executable, TEST_SELECTOR=str(SELECTOR)),
-                capture_output=True,
-                text=True,
-            )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("No selected PR tests require macOS.", result.stdout)
 
     def test_macos_selection_is_empty_for_docs_and_pure_linux_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -671,233 +456,8 @@ python() {
                 select_pr_tests.module_dependents(["../outside.py"], root)
 
 
-def _pytest_step_run(workflow_text):
-    marker = "      - name: Run pytest suite (fail on skip)\n"
-    parts = workflow_text.split(marker)
-    if len(parts) != 2:
-        raise AssertionError("expected exactly one Run pytest suite (fail on skip) step")
-    run_block = parts[1].split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
-    return textwrap.dedent(run_block)
-
-
 class TestWorkflowPRRunnerScope(unittest.TestCase):
-    """Execute the real ci.yml pull_request pytest step on macOS and Ubuntu runner modes."""
-
-    def setUp(self):
-        self.run_block = _pytest_step_run(WORKFLOW.read_text(encoding="utf-8"))
-
-    def _run_pr_step(
-        self,
-        *,
-        runner_os,
-        diff_paths=(),
-        changed_path_bytes=b"",
-        deselect_override=None,
-        skip_xml="",
-        xdist_available=True,
-        parallel_rc=0,
-        serial_rc=0,
-        junit_capture_dir=None,
-        serial_marker_path=None,
-        cwd=ROOT,
-    ):
-        shim = textwrap.dedent("""
-            _record_call() {
-                "$TEST_PYTHON" -I -B -c 'import json, sys; open(sys.argv[1], "a", encoding="utf-8").write(json.dumps(sys.argv[2:]) + "\\n")' "$TEST_CALL_LOG" "$@"
-            }
-            git() {
-                cat "$TEST_GIT_DIFF_FILE"
-            }
-            python() {
-                if [[ "$1" == "scripts/ci/select_pr_tests.py" ]]; then
-                    shift
-                    _record_call select_pr_tests "$@"
-                    "$TEST_PYTHON" -I -B "$TEST_SELECTOR" "$@"
-                elif [[ "$1" == "scripts/ci/changed_paths.py" ]]; then
-                    shift
-                    _record_call changed_paths "$@"
-                    if [[ -n "${TEST_DESELECT_FILE:-}" ]]; then
-                        cat "$TEST_DESELECT_FILE"
-                    else
-                        "$TEST_PYTHON" -I -B "$TEST_CHANGED_PATHS" "$@"
-                    fi
-                elif [[ "$1" == "-c" && "${2:-}" == "import xdist" ]]; then
-                    _record_call xdist_check "$@"
-                    [[ "${TEST_XDIST_AVAILABLE:-1}" == "1" ]]
-                elif [[ "$1" == "-m" && "$2" == "pytest" ]]; then
-                    shift 2
-                    _record_call pytest "$@"
-                    junit=""
-                    has_workro_run=0
-                    for arg in "$@"; do
-                        case "$arg" in
-                            --junitxml=*) junit="${arg#--junitxml=}" ;;
-                            tests/test_workro_run.py|tests/test_workro_run.py::*) has_workro_run=1 ;;
-                        esac
-                    done
-                    junit_name="$(basename "$junit")"
-                    rc=0
-                    if [[ "$junit_name" == "parallel.xml" ]]; then
-                        rc="${TEST_PARALLEL_RC:-0}"
-                    elif [[ "$junit_name" == "serial.xml" ]]; then
-                        rc="${TEST_SERIAL_RC:-0}"
-                    fi
-                    if [[ "$has_workro_run" -eq 1 && -n "${TEST_SERIAL_MARKER:-}" ]]; then
-                        printf 'ran\\n' > "$TEST_SERIAL_MARKER"
-                    fi
-                    if [[ "$TEST_SKIP_XML" == "any" || ( -n "$TEST_SKIP_XML" && "$junit_name" == "$TEST_SKIP_XML" ) ]]; then
-                        printf '%s\\n' '<testsuite><testcase classname="c" name="t"><skipped type="pytest.skip"/></testcase></testsuite>' > "$junit"
-                    elif [[ "$rc" -ne 0 ]]; then
-                        printf '%s\\n' '<testsuite><testcase classname="c" name="t"><failure message="boom"/></testcase></testsuite>' > "$junit"
-                    else
-                        printf '%s\\n' '<testsuite><testcase classname="c" name="t"/></testsuite>' > "$junit"
-                    fi
-                    if [[ -n "${TEST_JUNIT_CAPTURE_DIR:-}" ]]; then
-                        cp "$junit" "$TEST_JUNIT_CAPTURE_DIR/$junit_name"
-                    fi
-                    return "$rc"
-                else
-                    "$TEST_PYTHON" -I -B "$@"
-                fi
-            }
-        """)
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(os.path.realpath(tmp))
-            home = base / "home"
-            home.mkdir()
-            diff_file = base / "git-diff.bin"
-            diff_file.write_bytes(b"".join(os.fsencode(p) + b"\0" for p in diff_paths))
-            changed_file = base / "changed-path-tests"
-            changed_file.write_bytes(changed_path_bytes)
-            call_log = base / "calls.jsonl"
-            call_log.write_text("", encoding="utf-8")
-            env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": str(home),
-                "TMPDIR": str(base),
-                "GITHUB_EVENT_NAME": "pull_request",
-                "RUNNER_OS": runner_os,
-                "PR_BASE_SHA": "fixture-base",
-                "CI_CHANGED_PATH_TESTS_LIST": str(changed_file),
-                "TEST_PYTHON": sys.executable,
-                "TEST_SELECTOR": str(SELECTOR),
-                "TEST_CHANGED_PATHS": str(CHANGED_PATHS_SCRIPT),
-                "TEST_GIT_DIFF_FILE": str(diff_file),
-                "TEST_CALL_LOG": str(call_log),
-                "TEST_SKIP_XML": skip_xml,
-                "TEST_XDIST_AVAILABLE": "1" if xdist_available else "0",
-                "TEST_PARALLEL_RC": str(parallel_rc),
-                "TEST_SERIAL_RC": str(serial_rc),
-            }
-            if junit_capture_dir is not None:
-                env["TEST_JUNIT_CAPTURE_DIR"] = str(junit_capture_dir)
-            if serial_marker_path is not None:
-                env["TEST_SERIAL_MARKER"] = str(serial_marker_path)
-            if deselect_override is not None:
-                deselect_file = base / "deselect.bin"
-                deselect_file.write_bytes(deselect_override)
-                env["TEST_DESELECT_FILE"] = str(deselect_file)
-
-            result = subprocess.run(
-                ["bash", "-c", shim + "\n" + self.run_block],
-                cwd=cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            calls = [
-                json.loads(line)
-                for line in call_log.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-        return result, calls
-
-    def test_macos_pr_skips_always_on_runs_parallel_with_deselect_and_serial_workro_run(self):
-        result, calls = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=[
-                "tests/test_remote_dispatch.py",
-                "tests/test_vm_adapter.py",
-                "tests/test_workro_run.py",
-            ],
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-        select_calls = [c[1:] for c in calls if c[0] == "select_pr_tests"]
-        self.assertEqual(select_calls, [["--runner-os", "macOS"]])
-
-        changed_calls = [c[1:] for c in calls if c[0] == "changed_paths"]
-        self.assertEqual(changed_calls, [["--runner-os", "macOS", "--linux-only"]])
-
-        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
-        self.assertEqual(len(pytest_calls), 2, pytest_calls)
-        parallel, serial = pytest_calls
-
-        self.assertEqual(parallel[:5], ["-n", "auto", "--dist", "loadfile", "-q"])
-        parallel_targets = [a for a in parallel[5:] if not a.startswith("-")]
-        self.assertEqual(parallel_targets, ["tests/test_remote_dispatch.py", "tests/test_vm_adapter.py"])
-        for fixed_target in UBUNTU_PR_ALWAYS_ON_TARGETS:
-            self.assertNotIn(fixed_target, parallel_targets)
-        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", parallel)
-        self.assertTrue(any(a.startswith("--junitxml=") and a.endswith("/parallel.xml") for a in parallel))
-
-        self.assertEqual(serial[0], "-q")
-        self.assertNotIn("-n", serial)
-        serial_targets = [a for a in serial[1:] if not a.startswith("-")]
-        self.assertEqual(serial_targets, ["tests/test_workro_run.py"])
-        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", serial)
-        self.assertTrue(any(a.startswith("--junitxml=") and a.endswith("/serial.xml") for a in serial))
-
-    def test_macos_pr_parallel_only_serial_only_and_empty_selection(self):
-        # 1) Parallel-only selection (no tests/test_workro_run.py)
-        result, calls = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=["tests/test_remote_dispatch.py"],
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
-        self.assertEqual(len(pytest_calls), 1, pytest_calls)
-        self.assertEqual(pytest_calls[0][:5], ["-n", "auto", "--dist", "loadfile", "-q"])
-        self.assertEqual(
-            [a for a in pytest_calls[0][5:] if not a.startswith("-")],
-            ["tests/test_remote_dispatch.py"],
-        )
-        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", pytest_calls[0])
-
-        # 2) Serial-only selection (only tests/test_workro_run.py)
-        result, calls = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=["tests/test_workro_run.py"],
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        pytest_calls = [c[1:] for c in calls if c[0] == "pytest"]
-        self.assertEqual(len(pytest_calls), 1, pytest_calls)
-        self.assertEqual(pytest_calls[0][0], "-q")
-        self.assertNotIn("-n", pytest_calls[0])
-        self.assertEqual(
-            [a for a in pytest_calls[0][1:] if not a.startswith("-")],
-            ["tests/test_workro_run.py"],
-        )
-        self.assertIn(f"--deselect={LINUX_ONLY_CLASS}", pytest_calls[0])
-
-        # 3) Empty macOS selection (no platform-sensitive paths changed) exits 0 cleanly
-        result, calls = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=["README.md"],
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("No selected PR tests require macOS.", result.stdout)
-        self.assertEqual([c[0] for c in calls], ["select_pr_tests"])
-        self.assertEqual(calls[0][1:], ["--runner-os", "macOS"])
-
-        # Negative contrast: passing the Ubuntu always-on list on macOS would NOT be empty.
-        with_fixed = run_selector(["README.md"], fixed=UBUNTU_PR_ALWAYS_ON_TARGETS, runner_os="macOS")
-        self.assertEqual(with_fixed.returncode, 0, os.fsdecode(with_fixed.stderr))
-        leaked = set(os.fsdecode(with_fixed.stdout).split("\0")) - {""}
-        self.assertTrue(
-            {"tests/test_boundary.py", "tests/test_cli.py"} <= leaked,
-            f"expected platform-sensitive always-on targets when fixed list is passed: {leaked}",
-        )
+    """Execute the real ci.yml Ubuntu plan step and the merge_gate.sh parts it plans."""
 
     def _ubuntu_plan_run(self):
         workflow_text = WORKFLOW.read_text(encoding="utf-8")
@@ -945,8 +505,12 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 "if [[ \"$1\" == diff && \"$2\" == --name-only ]]; then\n"
                 "  cat \"$TEST_DIFF_NAME_ONLY\"\n"
-                "elif [[ \"$1\" == diff && \"$2\" == --name-status ]]; then\n"
+                "elif [[ $# -eq 6 && $1 == diff && $2 == --name-status && $3 == -z &&\n"
+                "        $4 == -M && $5 == fixture-base...HEAD && $6 == -- ]]; then\n"
                 "  cat \"$TEST_DIFF_NAME_STATUS\"\n"
+                "elif [[ $1 == diff ]]; then\n"
+                "  echo 'Unexpected git diff arguments' >&2\n"
+                "  exit 1\n"
                 "else\n"
                 "  exec \"$REAL_GIT\" \"$@\"\n"
                 "fi\n",
@@ -1224,7 +788,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 ])
                 self.assertIn(["leak"], calls)
 
-    def test_ubuntu_pr_fanout_five_parts_for_s1b_go_push_and_docs_only(self):
+    def test_ubuntu_fanout_for_s1b_go_schedule_docs_only_and_changed_path_records(self):
         # 1) PR selection containing tests/test_s1b_go.py uses 5 parts and spreads s1b_go across >1 file part
         plan_res, plan_doc, part_results, join_res, _ = self._run_ubuntu_fanout(
             diff_paths=["tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py"],
@@ -1261,16 +825,16 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertEqual(sum(call[0] == "pytest" for call in calls), 5)
         self.assertEqual(join.returncode, 0, join.stderr)
 
-        # 2) Push to main uses 5 parts and collects the full suite
-        plan_push, push_doc, push_parts, push_join, _ = self._run_ubuntu_fanout(event="push")
-        self.assertEqual(plan_push.returncode, 0, plan_push.stderr)
-        self.assertEqual(push_doc["part_count"], 5)
+        # 2) The nightly run uses 5 parts and collects the full suite
+        plan_nightly, nightly_doc, nightly_parts, nightly_join, _ = self._run_ubuntu_fanout(event="schedule")
+        self.assertEqual(plan_nightly.returncode, 0, plan_nightly.stderr)
+        self.assertEqual(nightly_doc["part_count"], 5)
         self.assertEqual(
-            {case.split("::")[0] for case in push_doc["collected"]},
+            {case.split("::")[0] for case in nightly_doc["collected"]},
             {"tests/test_readings.py", "tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py"},
         )
-        self.assertEqual([r.returncode for r in push_parts], [0] * 5)
-        self.assertEqual(push_join.returncode, 0, push_join.stderr)
+        self.assertEqual([r.returncode for r in nightly_parts], [0] * 5)
+        self.assertEqual(nightly_join.returncode, 0, nightly_join.stderr)
 
         # 3) Documentation-only uses 1 part, runs no pytest, runs leak scan once, and join passes
         plan_docs, docs_doc, docs_parts, docs_join, docs_calls = self._run_ubuntu_fanout(docs_only=True)
@@ -1294,7 +858,23 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 )
                 self.assertNotEqual(bad_plan.returncode, 0)
 
-    def test_pr_zero_skip_guard_applies_to_macos_and_ubuntu(self):
+        # 5) The record of a deleted module selects a test that imports it
+        importer = "tests/test_early_ci.py"
+        gone_plan, gone_doc, _, _, _ = self._run_ubuntu_fanout(
+            changed_status_bytes=b"D\0src/workro/early_ci.py\0",
+        )
+        self.assertEqual(gone_plan.returncode, 0, gone_plan.stderr)
+        self.assertNotIn(importer, UBUNTU_PR_ALWAYS_ON_TARGETS)
+        self.assertIn(importer, {case.split("::")[0] for case in gone_doc["collected"]})
+
+        # 6) A rename record without its second path fails in plan
+        cut_plan, _, _, _, _ = self._run_ubuntu_fanout(
+            changed_status_bytes=b"R100\0src/workro/only_one.py\0",
+        )
+        self.assertNotEqual(cut_plan.returncode, 0)
+        self.assertIn("truncated", cut_plan.stderr)
+
+    def test_pr_zero_skip_guard_applies_to_ubuntu(self):
         for diff_paths, skip_phase in (
             (["tests/test_readings.py"], "any"),
             (["tests/test_readings.py", "tests/test_workro_run.py"], "serial"),
@@ -1308,56 +888,3 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 self.assertNotEqual(part_results[0].returncode, 0)
                 self.assertIn("CI FAIL: skipped tests are forbidden", part_results[0].stderr)
                 self.assertNotEqual(join_res.returncode, 0)
-
-        for diff_paths, skip_xml in (
-            (["tests/test_remote_dispatch.py"], "any"),
-            (["tests/test_remote_dispatch.py", "tests/test_workro_run.py"], "serial.xml"),
-        ):
-            with self.subTest(runner_os="macOS", skip_xml=skip_xml):
-                result, _ = self._run_pr_step(
-                    runner_os="macOS",
-                    diff_paths=diff_paths,
-                    skip_xml=skip_xml,
-                    xdist_available=True,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("CI FAIL: skipped tests are forbidden", result.stdout + result.stderr)
-
-    def test_macos_pr_empty_and_malformed_deselect_and_bad_target(self):
-        # Empty deselect list must succeed cleanly under set -euo pipefail (bash 3.2 safe).
-        ok_res, ok_calls = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=["tests/test_vm_adapter.py"],
-            deselect_override=b"",
-        )
-        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
-        pytest_calls = [c[1:] for c in ok_calls if c[0] == "pytest"]
-        self.assertEqual(len(pytest_calls), 1, pytest_calls)
-        self.assertFalse(any(a.startswith("--deselect") for a in pytest_calls[0]), pytest_calls[0])
-
-        # Unterminated deselect record fails closed.
-        unterm_res, _ = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=["tests/test_vm_adapter.py"],
-            deselect_override=b"tests/test_remote_dispatch.py::RunWaitProcessGroupTests",
-        )
-        self.assertNotEqual(unterm_res.returncode, 0)
-        self.assertIn("unterminated record in macOS deselect list", unterm_res.stderr)
-
-        # Leading-dash deselect record fails closed.
-        dash_deselect_res, _ = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=["tests/test_vm_adapter.py"],
-            deselect_override=b"-k\0",
-        )
-        self.assertNotEqual(dash_deselect_res.returncode, 0)
-        self.assertIn("invalid macOS deselect record", dash_deselect_res.stderr)
-
-        # Leading-dash target record in PR list fails closed on macOS.
-        bad_target_res, _ = self._run_pr_step(
-            runner_os="macOS",
-            diff_paths=[],
-            changed_path_bytes=b"-k\0",
-        )
-        self.assertNotEqual(bad_target_res.returncode, 0)
-        self.assertIn("invalid macOS target record", bad_target_res.stderr)

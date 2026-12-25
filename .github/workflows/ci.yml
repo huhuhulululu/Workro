@@ -3,15 +3,9 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches:
-      - main
+  schedule:
+    - cron: '23 7 * * *'
   workflow_dispatch:
-    inputs:
-      force_macos:
-        description: Run the macOS test job even when no changed path needs macOS
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -21,8 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Fast Ubuntu planner: decides whether this run needs a macOS runner at all, so
-  # docs, pure-Python, and Linux-only changes never queue macos-latest.
+  # Decides whether a pull request changes documentation only.
   plan:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: plan
@@ -30,7 +23,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
-      need_macos: ${{ steps.macos.outputs.need_macos }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,70 +34,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: bash vendor/legacy/scripts/ci/decide-scope.sh --docs-only
-
-      - name: Decide whether macOS tests are needed
-        id: macos
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-          FORCE_MACOS: ${{ inputs.force_macos }}
-        run: |
-          set -uo pipefail
-          selected="$(mktemp)"
-          trap 'rm -f "$selected"' EXIT
-          select_macos_tests() {
-            set -o pipefail
-            if [[ "$EVENT" == pull_request ]]; then
-              # The PR merge commit's first parent is the base used for this check.
-              git rev-parse -q --verify 'HEAD^2' >/dev/null || return 1
-              git diff --name-only -z --no-renames --diff-filter=d 'HEAD^1' HEAD -- |
-                python3 scripts/ci/select_pr_tests.py --runner-os macOS > "$selected" || return 1
-              git diff --name-status -z -M 'HEAD^1' HEAD -- |
-                python3 scripts/ci/changed_paths.py --runner-os macOS >> "$selected" || return 1
-            else
-              # Diff the whole pushed range BEFORE..HEAD. Only a run without a
-              # BEFORE SHA (workflow_dispatch) falls back to the parent commit;
-              # an all-zero or unreachable BEFORE means the pushed range is
-              # unknown, so fail closed instead of diffing a narrower range.
-              case "$BEFORE" in
-                '') base='HEAD^1' ;;
-                0000000000000000000000000000000000000000) return 1 ;;
-                *)
-                  if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null ||
-                    { git fetch -q --depth=1 origin "$BEFORE" &&
-                      git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; }; then
-                    base="$BEFORE"
-                  else
-                    return 1
-                  fi
-                  ;;
-              esac
-              git diff --name-status -z -M "$base" HEAD -- |
-                python3 scripts/ci/changed_paths.py --runner-os macOS > "$selected" || return 1
-            fi
-          }
-          if [[ "$FORCE_MACOS" == true ]]; then
-            need_macos=true
-            echo 'macOS tests forced by workflow_dispatch input force_macos.'
-          elif [[ "$DOCS_ONLY" == true ]]; then
-            need_macos=false
-            echo 'Documentation-only change: macOS tests not needed.'
-          elif select_macos_tests; then
-            if [[ -s "$selected" ]]; then
-              need_macos=true
-              echo 'Changed paths select macOS platform-sensitive tests.'
-            else
-              need_macos=false
-              echo 'No changed path selects macOS platform-sensitive tests.'
-            fi
-          else
-            # Fail closed: run the macOS job when the selection cannot be computed.
-            need_macos=true
-            echo '::warning::macOS test selection failed; running the macOS job.'
-          fi
-          printf 'need_macos=%s\n' "$need_macos" >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
 
   plan-py39:
     needs: plan
@@ -363,8 +291,7 @@ jobs:
         run: bash scripts/ci/merge_gate.sh
 
   test-macos:
-    needs: plan
-    if: needs.plan.outputs.need_macos == 'true'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -377,14 +304,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
-
-      - name: Check for documentation-only changes
-        id: scope
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-        run: bash vendor/legacy/scripts/ci/decide-scope.sh --docs-only
+          fetch-depth: 2
 
       - uses: actions/setup-python@v5
         with:
@@ -394,191 +314,54 @@ jobs:
         run: python --version
 
       - name: Install test dependencies
-        if: steps.scope.outputs.docs_only != 'true'
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
 
-      - name: Select PR tests for changed, deleted, and renamed paths
-        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only != 'true'
-        shell: bash
-        env:
-          PYTHONPATH: src
-          PYTHONUNBUFFERED: "1"
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          git diff --name-status -z -M "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
-            python scripts/ci/changed_paths.py --runner-os "$RUNNER_OS" > "${RUNNER_TEMP:?missing RUNNER_TEMP}/changed-path-tests"
-
       - name: Run pytest suite (fail on skip)
-        if: steps.scope.outputs.docs_only != 'true'
         shell: bash
         env:
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          # Step-scoped name: read once below and unset so pytest and its
-          # subprocesses (workflow fixtures in tests) never inherit it.
-          CI_CHANGED_PATH_TESTS_LIST: ${{ runner.temp }}/changed-path-tests
         run: |
           set -euo pipefail
-          changed_path_tests_file="${CI_CHANGED_PATH_TESTS_LIST:-}"
-          unset CI_CHANGED_PATH_TESTS_LIST CHANGED_PATH_TESTS_FILE
           reports="$(mktemp -d)"
           trap 'rm -rf "$reports"' EXIT
-          partition_pr_tests() {
-            local label="$1"
-            local serial_target="$2"
-            shift 2
-            pr_parallel=()
-            pr_serial=()
-            local item
-            for item in "$@"; do
-              case "$item" in
-                ''|-*) echo "CI FAIL: invalid ${label} target record: $item" >&2; exit 1 ;;
-                "$serial_target"|"$serial_target"::*) pr_serial+=("$item") ;;
-                *) pr_parallel+=("$item") ;;
-              esac
-            done
-          }
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
-                python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" > "$reports/pr-tests"
-            else
-              git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA:?missing PR base SHA}...HEAD" -- |
-                python scripts/ci/select_pr_tests.py --runner-os "$RUNNER_OS" \
-                  tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \
-                  tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection \
-                  tests/test_policy.py tests/test_accept_policy.py tests/test_route.py \
-                  tests/test_route_lanes_invalid.py tests/test_lane_caps.py \
-                  tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$reports/pr-tests"
-            fi
-            if [[ -n "$changed_path_tests_file" ]]; then
-              if [[ ! -f "$changed_path_tests_file" ]]; then
-                echo "CI FAIL: missing changed-path test list: $changed_path_tests_file" >&2
-                exit 1
-              fi
-              cat "$changed_path_tests_file" >> "$reports/pr-tests"
-            fi
-            if [[ "$RUNNER_OS" == macOS && ! -s "$reports/pr-tests" ]]; then
-              echo 'No selected PR tests require macOS.'
-              exit 0
-            fi
-            pr_tests=()
-            target=""
-            while IFS= read -r -d '' target; do
-              if [[ -z "$target" ]]; then
-                echo "CI FAIL: empty target record in PR test list" >&2
-                exit 1
-              fi
-              seen=0
-              if [[ ${#pr_tests[@]} -gt 0 ]]; then
-                for existing in "${pr_tests[@]}"; do
-                  if [[ "$existing" == "$target" ]]; then
-                    seen=1
-                    break
-                  fi
-                done
-              fi
-              if [[ "$seen" -eq 0 ]]; then
-                pr_tests+=("$target")
-              fi
-            done < "$reports/pr-tests"
-            if [[ -n "${target:-}" ]]; then
-              echo "CI FAIL: unterminated target record in PR test list" >&2
-              exit 1
-            fi
-            if [[ ${#pr_tests[@]} -eq 0 ]]; then
-              echo "CI FAIL: no PR tests selected" >&2
-              exit 1
-            fi
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              python scripts/ci/changed_paths.py --runner-os macOS --linux-only < /dev/null > "$reports/macos-deselect"
-              partition_pr_tests macOS tests/test_workro_run.py "${pr_tests[@]}"
-              macos_parallel=(${pr_parallel[@]+"${pr_parallel[@]}"})
-              macos_serial=(${pr_serial[@]+"${pr_serial[@]}"})
-              macos_deselect=()
-              target=""
-              while IFS= read -r -d '' target; do
-                case "$target" in
-                  ''|-*) echo "CI FAIL: invalid macOS deselect record: $target" >&2; exit 1 ;;
-                  *) macos_deselect+=("--deselect=$target") ;;
-                esac
-              done < "$reports/macos-deselect"
-              if [[ -n "${target:-}" ]]; then
-                echo "CI FAIL: unterminated record in macOS deselect list" >&2
-                exit 1
-              fi
-              if [[ ${#macos_parallel[@]} -gt 0 ]]; then
-                python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/parallel.xml"
-              fi
-              if [[ ${#macos_serial[@]} -gt 0 ]]; then
-                python -m pytest -q "${macos_serial[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/serial.xml"
-              fi
-            else
-              partition_pr_tests Linux tests/test_workro_run.py "${pr_tests[@]}"
-              if python -c 'import xdist' >/dev/null 2>&1; then
-                parallel_rc=0
-                serial_rc=0
-                if [[ ${#pr_parallel[@]} -gt 0 ]]; then
-                  python -m pytest -n auto --dist loadfile -q --durations=10 --junitxml="$reports/parallel.xml" "${pr_parallel[@]}" || parallel_rc=$?
-                fi
-                if [[ ${#pr_serial[@]} -gt 0 ]]; then
-                  python -m pytest -q --durations=10 --junitxml="$reports/serial.xml" "${pr_serial[@]}" || serial_rc=$?
-                fi
-                if [[ "$parallel_rc" -ne 0 ]]; then
-                  exit "$parallel_rc"
-                fi
-                if [[ "$serial_rc" -ne 0 ]]; then
-                  exit "$serial_rc"
-                fi
-              else
-                echo "pytest-xdist unavailable; falling back to serial pytest."
-                python -m pytest -q --durations=10 --junitxml="$reports/pr.xml" "${pr_tests[@]}"
-              fi
-            fi
-          elif [[ "$RUNNER_OS" == macOS ]]; then
-            # Push/workflow_dispatch on macOS: run only the platform-sensitive modules that
-            # changed_paths.py selects for macOS, and deselect Linux-only tests, which would
-            # otherwise skip and fail the zero-skip rule below. Ubuntu keeps the full suite.
-            python scripts/ci/changed_paths.py --runner-os macOS --full-suite < /dev/null > "$reports/macos-tests"
-            python scripts/ci/changed_paths.py --runner-os macOS --linux-only < /dev/null > "$reports/macos-deselect"
-            macos_parallel=()
-            macos_serial=()
-            macos_deselect=()
-            target=""
-            while IFS= read -r -d '' target; do
-              case "$target" in
-                ''|-*) echo "CI FAIL: invalid macOS target record: $target" >&2; exit 1 ;;
-                tests/test_workro_run.py) macos_serial+=("$target") ;;
-                *) macos_parallel+=("$target") ;;
-              esac
-            done < "$reports/macos-tests"
-            if [[ -n "${target:-}" ]]; then
-              echo "CI FAIL: unterminated target record in macOS test list" >&2
-              exit 1
-            fi
-            while IFS= read -r -d '' target; do
-              case "$target" in
-                ''|-*) echo "CI FAIL: invalid macOS deselect record: $target" >&2; exit 1 ;;
-                *) macos_deselect+=("--deselect=$target") ;;
-              esac
-            done < "$reports/macos-deselect"
-            if [[ -n "${target:-}" ]]; then
-              echo "CI FAIL: unterminated record in macOS deselect list" >&2
-              exit 1
-            fi
-            if [[ ${#macos_parallel[@]} -eq 0 ]]; then
-              echo "CI FAIL: no macOS platform-sensitive tests selected" >&2
-              exit 1
-            fi
-            python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/parallel.xml"
-            if [[ ${#macos_serial[@]} -gt 0 ]]; then
-              python -m pytest -q "${macos_serial[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/serial.xml"
-            fi
-          else
-            python -m pytest -n auto --dist loadfile -q tests --ignore=tests/test_workro_run.py --junitxml="$reports/parallel.xml"
-            python -m pytest -q tests/test_workro_run.py --junitxml="$reports/serial.xml"
+          # Run only the platform-sensitive modules that changed_paths.py selects for macOS, and
+          # deselect Linux-only tests, which would otherwise skip and fail the zero-skip rule
+          # below. Ubuntu keeps the full suite.
+          python scripts/ci/changed_paths.py --runner-os macOS --full-suite < /dev/null > "$reports/macos-tests"
+          python scripts/ci/changed_paths.py --runner-os macOS --linux-only < /dev/null > "$reports/macos-deselect"
+          macos_parallel=()
+          macos_serial=()
+          macos_deselect=()
+          target=""
+          while IFS= read -r -d '' target; do
+            case "$target" in
+              ''|-*) echo "CI FAIL: invalid macOS target record: $target" >&2; exit 1 ;;
+              tests/test_workro_run.py) macos_serial+=("$target") ;;
+              *) macos_parallel+=("$target") ;;
+            esac
+          done < "$reports/macos-tests"
+          if [[ -n "${target:-}" ]]; then
+            echo "CI FAIL: unterminated target record in macOS test list" >&2
+            exit 1
+          fi
+          while IFS= read -r -d '' target; do
+            case "$target" in
+              ''|-*) echo "CI FAIL: invalid macOS deselect record: $target" >&2; exit 1 ;;
+              *) macos_deselect+=("--deselect=$target") ;;
+            esac
+          done < "$reports/macos-deselect"
+          if [[ -n "${target:-}" ]]; then
+            echo "CI FAIL: unterminated record in macOS deselect list" >&2
+            exit 1
+          fi
+          if [[ ${#macos_parallel[@]} -eq 0 ]]; then
+            echo "CI FAIL: no macOS platform-sensitive tests selected" >&2
+            exit 1
+          fi
+          python -m pytest -n auto --dist loadfile -q "${macos_parallel[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/parallel.xml"
+          if [[ ${#macos_serial[@]} -gt 0 ]]; then
+            python -m pytest -q "${macos_serial[@]}" ${macos_deselect[@]+"${macos_deselect[@]}"} --junitxml="$reports/serial.xml"
           fi
           python - "$reports"/*.xml <<'PY'
           import sys
