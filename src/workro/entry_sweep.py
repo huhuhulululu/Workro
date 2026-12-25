@@ -415,15 +415,17 @@ def _notice(directory, journal, deps, reason):
             fields = dict(repo=journal["repo"], phase=journal.get("phase", "go"), state="needs_human", reason=reason,
                           next_step=f"Inspect run {directory.name}")
             outcome = deps.notify(directory, fields, journal.get("origin"), "handoff")
-            if outcome in ("sent", "unknown", "no_origin", "same_session"):
+            if (outcome in ("sent", "no_origin", "same_session")
+                    or outcome == "unknown" and not _notify_failed(directory)):
                 marker.touch(mode=0o600, exist_ok=False)
     except Exception:
         pass  # A busy lock or notification failure leaves the sweep decision intact.
 
 
 def _notify_failed(directory):
+    """True if the last report failed or got no answer and has to be sent again."""
     record = entry._read_notify_record(directory / "notify.json")
-    return record is not None and record.get("outcome") == "failed"
+    return record is not None and notify.needs_resend(record)
 
 
 def resume_locked(directory, journal, deps, repo):

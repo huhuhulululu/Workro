@@ -25,6 +25,8 @@ _VALID_TYPES = frozenset({
 })
 _DEDUP_OUTCOMES = frozenset({"sent", "unknown"})
 _ERROR_OUTCOMES = frozenset({"failed", "unknown"})
+# Orca can have delivered a send that it did not answer, so one text is not repeated without end.
+_MAX_UNANSWERED = 3
 _ORIGIN_IS_CALLER = "origin_is_caller: origin matches the calling session"
 _TOKEN_ENV_RE = re.compile(r"^ORCA_.*(TOKEN|CODE)", re.I)
 
@@ -166,6 +168,18 @@ def _read_record(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _unanswered(record: Mapping[str, Any]) -> int:
+    """How many sends of the recorded text got no answer. A record without a valid number counts as 0."""
+    count = record.get("unanswered")
+    return count if type(count) is int and count > 0 else 0
+
+
+def needs_resend(record: Mapping[str, Any]) -> bool:
+    """True if the recorded report failed, or got no answer in fewer than three sends."""
+    outcome = record.get("outcome")
+    return outcome == "failed" or (outcome == "unknown" and _unanswered(record) < _MAX_UNANSWERED)
+
+
 class _SendResult(NamedTuple):
     outcome: str
     error: str = ""
@@ -229,8 +243,9 @@ def notify(
     must not use ``status`` when somebody has to act.
 
     Records the outcome in notify.json beside report.md so a repeated call for
-    the same report content skips sending after ``sent`` or ``unknown`` (and
-    may send again after ``failed``). Returns ``same_session``, ``no_origin``,
+    the same report content skips sending after ``sent`` or the third
+    ``unknown`` (and may send again after ``failed`` or an earlier
+    ``unknown``). Returns ``same_session``, ``no_origin``,
     ``sent``, ``failed``, or ``unknown``; never raises for a failed send and
     forwards once to the recorded bot only when Orca refuses an unknown origin.
     """
@@ -248,11 +263,15 @@ def notify(
     digest = _report_digest(fields)
     record_path = report_path.parent / "notify.json"
     prior = _read_record(record_path)
+    same_text = prior is not None and prior.get("report_sha256") == digest
+    told = same_text and prior.get("outcome") in _DEDUP_OUTCOMES and not needs_resend(prior)
+    unanswered = _unanswered(prior) if same_text else 0
     valid_origin = _valid_session_id(origin, "origin", err)
     caller = origin_from_env(environ, stderr=err)
 
     def _save(result: _SendResult, address: Optional[str] = None) -> None:
-        payload: Dict[str, Any] = {"message_type": message_type, "origin": valid_origin, "outcome": result.outcome, "report_sha256": digest}
+        payload: Dict[str, Any] = {"message_type": message_type, "origin": valid_origin, "outcome": result.outcome, "report_sha256": digest,
+                                   "unanswered": unanswered + (result.outcome == "unknown")}
         if result.outcome in _ERROR_OUTCOMES:
             payload["error"] = _redact_notify_error(result, environ)
         if result.outcome == "sent" and address:
@@ -265,22 +284,22 @@ def notify(
     if valid_origin is None:
         outcome = "no_origin"
         out.write(report_text)
-        if not (prior and prior.get("report_sha256") == digest and prior.get("outcome") in _DEDUP_OUTCOMES):
+        if not told:
             _save(_SendResult(outcome))
         return outcome
 
     if valid_origin == caller:
         if resumed_by_sweep:
-            if not (prior and prior.get("report_sha256") == digest and prior.get("outcome") in _DEDUP_OUTCOMES):
+            if not told:
                 _save(_SendResult("failed", _ORIGIN_IS_CALLER))
             return "failed"
         outcome = "same_session"
         (err if same_session_to_stderr else out).write(report_text)
-        if not (prior and prior.get("report_sha256") == digest and prior.get("outcome") in _DEDUP_OUTCOMES):
+        if not told:
             _save(_SendResult(outcome))
         return outcome
 
-    if prior and prior.get("report_sha256") == digest and prior.get("origin") == valid_origin and prior.get("outcome") in _DEDUP_OUTCOMES:
+    if told and prior.get("origin") == valid_origin:
         return str(prior["outcome"])
 
     raw_cmd = environ.get("ORCA_CLI_COMMAND")

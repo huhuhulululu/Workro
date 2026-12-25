@@ -2613,7 +2613,7 @@ class _GoDeps:
         return notify.notify(run_dir, fields, origin, "handoff", env=env,
                              same_session_to_stderr=self.sweeping,
                              resumed_by_sweep=self.detached or bool(self.launch_session),
-                             timeout_s=1 if self.sweeping else notify.DEFAULT_TIMEOUT_S)
+                             timeout_s=5 if self.sweeping else notify.DEFAULT_TIMEOUT_S)
 
 
 def _go_journal(state_root, run_id):
