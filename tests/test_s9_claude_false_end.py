@@ -89,7 +89,9 @@ class ClaudeFalseEndTests(cc.ClaudeCloudAdapterTests):
         pointer = f"question in CLOUD_ASK.md on branch {result.branch} at {cc._SHA_A}"
         self.assertEqual((receipt["status"], receipt["ask_lines"]), ("needs_human", [pointer]))
         self.assertEqual(remote_dispatch.latest_ask_lines(events, node), [pointer])
-        self.assertEqual(polls[-2:], [800.0, 900.0])
+        # The strict read after the ended answer sees the question's commit again and proves the end.
+        self.assertEqual(polls[-3:], [800.0, 900.0, 900.0])
+        self.assertEqual([ev["type"] for ev in events[events.index(receipt):]], ["receipt", "worker_release"])
 
 
 for _name in dir(cc.ClaudeCloudAdapterTests):

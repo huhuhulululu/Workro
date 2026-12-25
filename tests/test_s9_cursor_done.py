@@ -13,10 +13,10 @@ import socket
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import test_cursor_cloud as tc
-from workro import accept, cursor_cloud, exec_local, remote_dispatch, scheduler
+from workro import accept, cursor_cloud, entry_wait, exec_local, host_reservations, remote_dispatch, scheduler
 from workro.ledger import Ledger, validate_event
 
 _SHA_A = tc._SHA_A
@@ -658,7 +658,8 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         cres_ask, receipts_ask, _ = self._collect(ledger_ask, ex_ask, ask_git)
         self.assertEqual((cres_ask.outcome, cres_ask.reason, cres_ask.exit_code, cres_ask.commit), ("needs_human", "needs_human", 20, None))
         self.assertEqual([r["status"] for r in receipts_ask], ["needs_human"])
-        self.assertEqual(len(reqs), 1)
+        # One answer accepts the marker; a fresh one proves the end of the writer.
+        self.assertEqual(len(reqs), 2)
 
         # 3. Existing checks (ancestry, file modes, scope) stay enforced in full after FINISHED + same head.
         for label, rows, is_anc, exp_reason in (
@@ -719,6 +720,95 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 self.assertEqual([ev["type"] for ev in events], expected)
                 self.assertEqual(events[0]["state"], "failed" if len(expected) == 3 else "writer_unconfirmed")
                 self.assertEqual(len(requests), 1)
+
+    def test_cursor_question_with_proven_end_releases_files_and_seat(self) -> None:
+        for label, status, before, on_answer, released in (
+            ("finished", "FINISHED", _SHA_A, _SHA_A, True),
+            ("moves-on-answer", "FINISHED", _SHA_A, _SHA_B, False),
+            ("running", "RUNNING", _SHA_A, _SHA_A, False),
+            ("raises", None, _SHA_A, _SHA_A, False),
+            ("moved", "FINISHED", _SHA_B, _SHA_B, False),
+            ("gone", "FINISHED", _SHA_A, "", False),
+            ("unread", "FINISHED", _SHA_A, None, False),
+        ):
+            with self.subTest(case=label):
+                task = f"ask-end-{label}"
+                ledger, ex, _ = self._configure_status_dispatch(task, api_base="http://127.0.0.1:1", wait_timeout_s=1.0, poll_s=0.1)
+                # The branch really moves: once while the question is inspected, once with the status answer.
+                remote: Dict[str, Optional[str]] = {"head": _SHA_A}
+                log: List[Tuple[str, Optional[str]]] = []
+
+                def answer(*args, **kwargs):
+                    log.append(("status", remote["head"]))
+                    remote["head"] = on_answer
+                    if status is None:
+                        raise RuntimeError("synthetic status failure")
+                    return status
+
+                def ls_remote(*args, **kwargs):
+                    head = remote["head"]
+                    log.append(("read", head))
+                    if head is None:
+                        return exec_local.CommandResult(128, "", "read failed")
+                    return exec_local.CommandResult(0, f"{head}\trefs/heads/{ex.branch}\n" if head else "", "")
+
+                inner = self._make_fake_git(
+                    ls_remote, commits={_SHA_A: (f"question\n\nCursor-Task: {task} ask\n", (_ASK_ADD_100644,), True)},
+                )
+
+                def runner(cmd, **kwargs):
+                    if "cat-file" in cmd:
+                        log.clear()
+                        remote["head"] = before
+                    return inner(cmd, **kwargs)
+
+                with patch.object(cursor_cloud, "_fetch_cursor_agent_status", answer):
+                    cres, _, _ = self._collect(ledger, ex, runner)
+                # What follows the inspection, with the head of the branch at that moment.
+                self.assertEqual(log, [("status", before)] + ([("read", on_answer)] if status == "FINISHED" else []))
+                self.assertEqual((cres.outcome, cres.reason, cres.exit_code, cres.commit), ("needs_human", "needs_human", 20, None))
+                events = ledger.read_events()
+                si = max(i for i, ev in enumerate(events) if ev["type"] == "submit")
+                submit, after = events[si], events[si + 1:]
+                self.assertEqual([ev["type"] for ev in after], ["receipt", "worker_release"] if released else ["receipt"])
+                pointer = f"question in {cursor_cloud.CLOUD_ASK_FILE} on branch {ex.branch} at {_SHA_A}"
+                self.assertEqual(
+                    tuple(after[0][key] for key in ("state", "status", "reason", "exit_code", "branch", "ask_lines")),
+                    ("writer_unconfirmed", "needs_human", "needs_human", 20, ex.branch, [pointer]),
+                )
+                if released:
+                    self.assertEqual((after[1]["status"], after[1]["reason"]), ("released", "needs_human"))
+                    for key in ("node", "attempt", "fence", "sample_ref"):
+                        self.assertEqual(after[1][key], submit[key])
+                self.assertEqual(bool(host_reservations._extract_unsettled_ledger_attempts(events)), not released)
+                self.assertEqual(entry_wait._writer_activity(Path(ledger.state_dir))[2], not released)
+                self.assertTrue(scheduler.is_unconfirmed_writer_receipt(after[0], submit, following_events=after[1:]))
+                self.assertEqual(remote_dispatch.latest_ask_lines(events, task), [pointer])
+
+    def test_finished_ask_keeps_receipt_when_final_read_cannot_create_scratch(self) -> None:
+        task = "ask-scratch"
+        ledger, ex, _ = self._configure_status_dispatch(task, api_base="http://127.0.0.1:1")
+        git = self._make_fake_git(
+            lambda *a, **kw: exec_local.CommandResult(0, f"{_SHA_A}\trefs/heads/{ex.branch}\n", ""),
+            commits={_SHA_A: (f"Cursor-Task: {task} ask\n", (_ASK_ADD_100644,), True)},
+        )
+        denied = Mock(side_effect=PermissionError)
+
+        def finished(*args, **kwargs):
+            scratch.TemporaryDirectory = denied
+            return "FINISHED"
+
+        with patch.object(cursor_cloud, "tempfile", wraps=cursor_cloud.tempfile) as scratch:
+            with patch.object(cursor_cloud, "_fetch_cursor_agent_status", finished):
+                cres, _, _ = self._collect(ledger, ex, git)
+        denied.assert_called()
+        self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("needs_human", "needs_human", 20))
+        events = ledger.read_events()
+        self.assertEqual([ev["type"] for ev in events[-2:]], ["submit", "receipt"])
+        self.assertEqual(events[-1]["state"], "writer_unconfirmed")
+        pointer = f"question in {cursor_cloud.CLOUD_ASK_FILE} on branch {ex.branch} at {_SHA_A}"
+        self.assertEqual(remote_dispatch.latest_ask_lines(events, task), [pointer])
+        self.assertTrue(host_reservations._extract_unsettled_ledger_attempts(events))
 
     def test_cursor_refusal_without_status_function_stays_unconfirmed(self) -> None:
         ledger, ex = self._dispatch_cursor("refused-no-status")
@@ -1284,7 +1374,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                     self.assertNotIn(neutral_key, blob)
                     self.assertNotIn(b64_key, blob)
 
-    # Acceptance I: last-line marker collects with zero requests to the service (even when key file is missing).
+    # Acceptance I: a last-line marker needs no request to be recognised; done waits for FINISHED, ask proves the end once.
     def test_i_last_line_marker_makes_zero_requests(self) -> None:
         agent_id = "ag_neutral_009"
         port, reqs = self._start_status_standin(
@@ -1296,7 +1386,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
         )
         for label, suffix, exp_outcome, remove_key, expected_requests in (
             ("done_last_line", "done", "pushed", False, 1),
-            ("ask_last_line", "ask", "needs_human", False, 0),
+            ("ask_last_line", "ask", "needs_human", False, 1),
             ("done_missing_key", "done", "timeout", True, 0),
         ):
             with self.subTest(case=label):
