@@ -1,5 +1,6 @@
 """Admit repos whose own bot merges, and end their ship phase at the open pull requests."""
 
+import os
 import re
 import time
 
@@ -254,3 +255,125 @@ def run(run_dir, journal, *, deps):
     if open_nodes:
         return finish("waiting", "awaiting_bot_merge", deps.resume_command())
     return finish("done", "wave_merged")
+
+
+_HANDED_IN = "handed in, NOT merged: the bot of this repository must check and merge the open pull requests"
+_MERGE_SCAN_AGE = 14 * 24 * 3600
+_MERGE_READ_LIMIT = 20
+
+
+def _merge_scan_fresh(directory):
+    try:
+        return (directory / "journal.json").stat().st_mtime >= time.time() - _MERGE_SCAN_AGE
+    except OSError:
+        return False
+
+
+def _children_fully_merged(journal):
+    children = journal.get("children") or []
+    if not children:
+        return False
+    merges = journal.get("merges") or {}
+    return all(str(child.get("pr")) in merges for child in children)
+
+
+def _part_landed_told(doc):
+    return dict(phase=doc["phase"], status=doc["status"], reason=doc["reason"], note="landed")
+
+
+def _eligible_record_merges(directory, journal):
+    if journal.get("repo") in entry.GO_REPOS:
+        return False
+    if (journal.get("phase"), journal.get("status")) != ("ship", "done"):
+        return False
+    if not _merge_scan_fresh(directory):
+        return False
+    if decide(journal["repo"])[1] is not None:
+        return False
+    if entry.outcome(journal, journal) != _HANDED_IN:
+        return False
+    return True
+
+
+def _record_merges_updates(journal, pull):
+    """Return journal fields to write, or None when nothing may change."""
+    from . import entry_parts
+
+    if journal.get("parts"):
+        parts_told = dict(journal.get("parts_told") or {})
+        changed = False
+        for name, folder in entry_parts.folders(journal).items():
+            try:
+                doc = entry_parts._read_journal(folder)
+                if doc is None or (doc.get("phase"), doc.get("status")) != ("ship", "done"):
+                    continue
+                if not _children_fully_merged(doc):
+                    continue
+                told = _part_landed_told(doc)
+            except Exception:
+                continue  # A damaged part keeps its note and does not hold up the others.
+            if parts_told.get(name) != told:
+                parts_told[name] = told
+                changed = True
+        return dict(parts_told=parts_told) if changed else None
+    if not journal.get("children"):
+        return None
+    work = dict(journal, merges=dict(journal.get("merges") or {}))
+    commits, _ = entry_parts._landing(work, pull)
+    if commits is None:
+        return None
+    merges = {str(child["pr"]): commit for child, commit in zip(journal["children"], commits)}
+    return dict(merges=merges)
+
+
+def _write_merged_journal(deps, directory, journal, updates):
+    from . import entry_sweep, entry_wait, notify
+
+    merged = dict(journal, **updates)
+    result = {key: merged.get(key, "") for key in ("phase", "status", "reason", "next_command")}
+    path = directory / "journal.json"
+    with deps.lock(directory) as lock:
+        if lock.refusal is not None or not entry_sweep._locks_free(directory, locked=True):
+            return False
+        if journal != entry_wait._read_regular_json(path):
+            return False
+        # Keep the age of the journal: a renewed one would send an expired failed letter again.
+        before = path.stat()
+        entry._write_json(path, merged)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        notify.write_report(directory, entry._report_fields(merged, result))
+    return True
+
+
+def record_merges(folders, deps):
+    """After bot merges, record landing on finished runs that still say handed in. Never affect the sweep result."""
+    from . import entry_parts, entry_sweep, entry_wait
+
+    reads, stop = 0, False
+
+    def pull(repo, pr):
+        nonlocal reads, stop
+        if stop or reads >= _MERGE_READ_LIMIT:
+            stop = True
+            raise ship.Refused("merge_scan_limit")
+        reads += 1
+        try:
+            return deps.pull(repo, pr)
+        except Exception:
+            stop = True
+            raise
+
+    for directory in folders:
+        if stop:
+            break
+        try:
+            if entry_parts.stopped(directory) or entry_sweep._observe_run_lock(directory) != "not_held":
+                continue
+            journal = entry_wait._read_regular_json(directory / "journal.json")
+            if not _eligible_record_merges(directory, journal):
+                continue
+            updates = _record_merges_updates(journal, pull)
+            if updates:
+                _write_merged_journal(deps, directory, journal, updates)
+        except Exception:
+            continue  # A local fault costs only this folder. pull() sets stop for a failed read or the limit.
