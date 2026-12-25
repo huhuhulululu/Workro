@@ -32,7 +32,7 @@ class CollectRetryableTests(unittest.TestCase):
         self.root = Path(os.path.realpath(folder.name))
         self.count = 0
 
-    def drive(self, *answers, kind="implement", timeout=60.0, poll=5.0, run_deadline=None, takes=(), limits=None, budget=None, rework=False):
+    def drive(self, *answers, kind="implement", timeout=60.0, poll=5.0, run_deadline=None, takes=(), limits=None, budget=None, rework=False, placement="remote-a"):
         """Drive one fresh node. The last answer repeats; `takes` holds the seconds that each collect needs."""
         self.count += 1
         cfg = self.root / f"cfg-{self.count}"
@@ -58,9 +58,9 @@ class CollectRetryableTests(unittest.TestCase):
                 history.append(dict(bound, type="claim", timestamp=self.now))
                 return dict(bound, claimable=True)
             if cmd[3] == "route":
-                return {"decision": {"placement": "remote-a", "lane": "lane-1"}}
+                return {"decision": {"placement": placement, "lane": "lane-1"}}
             if cmd[3] == "dispatch":
-                history.append(dict(bound, type="submit", state="submitted", status="submitted", placement="remote-a",
+                history.append(dict(bound, type="submit", state="submitted", status="submitted", placement=placement,
                                     sample_ref="ctx_1", branch=f"workro/{node}", timestamp=self.now))
                 return {"status": "submitted", "dispatch_id": "ctx_1"}
             return {}
@@ -156,6 +156,12 @@ class CollectRetryableTests(unittest.TestCase):
         self.assertLessEqual(self.now, 1009.0)
         # The limit is one of review legs only.
         self.assertEqual(self.drive(again(), again(), DONE, limits=limits), "remote-a")
+
+    def test_the_local_reviewer_after_a_dead_cloud_review_gets_its_own_time(self):
+        for placement, left in (("cursor_cloud", 60.0), ("claude_cloud", 60.0), ("remote-a", 0.0)):
+            with self.subTest(placement=placement), patch.object(self, "fail", side_effect=Stopped) as local:
+                self.stopped(again("review_unparseable", retryable=False), kind="review", takes=(5400.0,), placement=placement)
+                self.assertEqual(local.call_args.args[4], left)
 
     def test_the_pause_is_cut_to_the_review_budget(self):
         self.assertEqual(self.drive(again(), DONE, budget=2.0), "remote-a")

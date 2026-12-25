@@ -670,7 +670,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             collected_reason = col.get("reason")
             if is_review and col.get("status") == "failed" and isinstance(collected_reason, str):
                 accept.check_remote_review_binding(history, nid, collected_reason, cfg_dir, review_time_left)
-                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
+                if collected_reason in dispatch._REVIEW_DEAD_REASONS: return drive(nid, ho, spec_fn, on_routed, _run_deadline=None if placement in cursor_cloud._CLOUD_ROWS else review_leg.retry_deadline)  # A cloud wait can outlast the run timeout.
                 if collected_reason in MALFORMED_VERDICT: raise MalformedVerdict(f"{nid}: {collected_reason}")
             if renewable(nid): raise _WriterUndelivered
             detail = col.get("reason") or col.get("error") or col.get("status") or p.stderr.strip() or p.stdout.strip() or f"rc={p.returncode}"

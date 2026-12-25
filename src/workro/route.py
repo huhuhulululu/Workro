@@ -385,7 +385,7 @@ def _or_reason(*checks):
             return reason
     return None
 
-def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remote_cfg, denied_placements=frozenset()):
+def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remote_cfg, denied_placements=frozenset(), cursor_environments=None):
     placement = lane.get("placement")
     if _lane_not_live(lane):
         return "lane_not_live"
@@ -395,7 +395,7 @@ def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remo
         return PLACEMENT_DENIED_BY_POLICY_REASON
     if not restricted and constraint.startswith("host:") and placement != constraint[5:]:
         return "placement_constraint"
-    if node_type == "review" and (placement == "vm_pro" or not _review_placement_deliverable(lane, orca_remote_cfg)):
+    if node_type == "review" and (placement == "vm_pro" or not _review_placement_deliverable(lane, orca_remote_cfg, cursor_environments)):
         return "review_placement_not_deliverable"
     return vm_placement_refusal(placement, node_type)
 
@@ -1324,8 +1324,10 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
     if not readings_map.get("valid"):
         return {"reason": readings_map.get("reason", "invalid readings-map.json")}
     config["readings_map"] = readings_map
-    from . import orca_remote
+    from . import cursor_cloud, orca_remote
 
+    cursor_cfg, _ = cursor_cloud.load_cursor_cloud_config(local_dir, require_script=False, _validate_cursor_env=False)
+    config["cursor_environments"] = cursor_cfg and cursor_cfg["environments"]
     orca_cfg, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
     config["orca_remote"] = orca_cfg
     return config
@@ -1354,8 +1356,10 @@ def remote_dispatch_exclusion(agent, placement, orca_config=None):
         return "remote_a_orca_unconfigured"
     return "remote_a_requires_agy"
 
-def _review_placement_deliverable(lane, orca_config):
+def _review_placement_deliverable(lane, orca_config, cursor_environments=None):
     placement = lane.get("placement")
+    if placement == "cursor_cloud":  # A lane with a named environment only writes; without readable settings none reviews.
+        return lane.get("agent") == "cursor" and isinstance(cursor_environments, Mapping) and lane.get("id") not in cursor_environments
     if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
         return False
     if placement in ("local", "agy_cloud", "claude_cloud"):
@@ -2630,6 +2634,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     rule_args = {
         "restricted": restricted, "constraint": constraint, "node_type": node_type,
         "orca_remote_cfg": orca_remote_cfg, "denied_placements": denied_placements,
+        "cursor_environments": config.get("cursor_environments"),
     }
 
     for idx, rating in enumerate(ratings):
