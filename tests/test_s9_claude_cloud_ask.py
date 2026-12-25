@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_claude_cloud as cc
-from workro import accept, cursor_cloud, exec_local, remote_dispatch
+from workro import accept, cursor_cloud, entry_wait, exec_local, host_reservations, remote_dispatch, scheduler
 from workro import ledger as ledger_mod
 from workro.ledger import Ledger
 
@@ -153,6 +153,60 @@ class ClaudeCloudAskTests(cc.ClaudeCloudAdapterTests):
         self.assertEqual(statuses.get(spec["attempt_uuid"]), "done")
         again, _, _ = self._collect(ledger, res, self._ask_git(spec, diff=_ASK_ROW, calls=[]))
         self.assertEqual((again.outcome, again.reason), ("refused", "already_collected"))
+
+    def test_b_proven_end_of_an_asking_writer_releases_its_files_and_seat(self) -> None:
+        for label, status, late_read, released in (
+            ("ended", "ended", None, True),
+            ("running", "running", None, False),
+            ("no-session", None, None, False),
+            ("moved", "ended", (0, "2" * 40), False),
+            ("gone", "ended", (0, None), False),
+            ("unread", "ended", (128, None), False),
+        ):
+            with self.subTest(case=label):
+                name = f"ask-end-{label}"
+                ledger, res, spec = self._dispatch(name)
+                inner = self._ask_git(spec, diff=_ASK_ROW, calls=[])
+                log: List[str] = []
+                real_phase = cursor_cloud._claude_session_phase
+
+                def phase(*args):
+                    log.append("phase")
+                    return real_phase(*args)
+
+                def runner(cmd, **kwargs):
+                    if "diff" in cmd:
+                        log.append("diff")
+                        # Polling never adopts the branch of a running session, so the receipt appears after it.
+                        if status is not None:
+                            self._write_session(ledger.state_dir, res.dispatch_id, status)
+                    elif "ls-remote" in cmd:
+                        log.append("read")
+                        # The branch changes only once the session has answered after the question was seen.
+                        if late_read is not None and "diff" in log and "phase" in log[log.index("diff"):]:
+                            code, head = late_read
+                            return exec_local.CommandResult(code, f"{head}\t{cmd[-1]}\n" if head else "", "")
+                    return inner(cmd, **kwargs)
+
+                with patch.object(cursor_cloud, "_claude_session_phase", phase):
+                    cres, events, after = self._collect(ledger, res, runner)
+                after_diff = log[log.index("diff") + 1:]
+                self.assertEqual(after_diff[:2], ["phase", "read"] if status == "ended" else ["phase"])
+                self.assertEqual(after_diff.count("phase"), 1)
+                self.assertEqual((cres.outcome, cres.exit_code, cres.reason, cres.commit), ("needs_human", 20, "needs_human", None))
+                self.assertEqual([ev["type"] for ev in after], ["receipt", "worker_release"] if released else ["receipt"])
+                rec, submit = after[0], next(ev for ev in events if ev["type"] == "submit")
+                self.assertEqual((rec["state"], rec["status"], rec["reason"], rec["exit_code"], rec["branch"]),
+                                 ("writer_unconfirmed", "needs_human", "needs_human", 20, spec["branch_out"]))
+                if released:
+                    self.assertEqual((after[1]["status"], after[1]["reason"]), ("released", "needs_human"))
+                    for key in ("node", "attempt", "fence", "sample_ref"):
+                        self.assertEqual(after[1][key], submit[key])
+                rows = ledger.read_events()
+                self.assertEqual(bool(host_reservations._extract_unsettled_ledger_attempts(rows)), not released)
+                self.assertEqual(entry_wait._writer_activity(pathlib.Path(ledger.state_dir))[2], not released)
+                self.assertTrue(scheduler.is_unconfirmed_writer_receipt(rec, submit, following_events=after[1:]))
+                self.assertEqual(remote_dispatch.latest_ask_lines(rows, name), [self._pointer(spec["branch_out"])])
 
     def _collect_claude_branch(self, name: str, branch: str, *, adopted: bool = True):
         ledger, res, spec = self._dispatch(name)

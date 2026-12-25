@@ -1689,12 +1689,12 @@ def _record_collect_receipt(ledger: _ledger.Ledger, execution: exec_local.Execut
         if release_reason is None:
             ledger.append(rec_ev)
         else:
-            # The writer is provably stopped: pair the failed receipt with its confirmed releases so a retry can start.
-            ledger.append_many([
-                rec_ev,
-                remote_dispatch._event(execution, eff_pl, rec_ts, "worker_release", status="released", reason=release_reason),
-                remote_dispatch._event(execution, eff_pl, rec_ts, "release", status="attempt_failed", reason=release_reason),
-            ])
+            # The writer is provably stopped: pair the receipt with its confirmed worker_release. Only a failed
+            # attempt also gets the release that lets a retry start; a question must not start a next writer.
+            rows = [rec_ev, remote_dispatch._event(execution, eff_pl, rec_ts, "worker_release", status="released", reason=release_reason)]
+            if ev_kw.get("status") != "needs_human":
+                rows.append(remote_dispatch._event(execution, eff_pl, rec_ts, "release", status="attempt_failed", reason=release_reason))
+            ledger.append_many(rows)
     return None
 def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None, cursor_config: Optional[_CursorDispatchConfig] = None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
     eff_t, out_info = (exec_local.DEFAULT_EXEC_TIMEOUT_S if timeout_s is None else timeout_s), {}
@@ -2022,16 +2022,18 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 asked = execution.node_type == "implement" and fail_reason in (None, "cursor_out_of_scope") and _ask_only_diff(seen_diffs)
                 if asked: fail_reason = None
             if fail_reason in _CRED_REFUSE_ERRORS: return refuse(fail_reason)
+            def read_delivered() -> Tuple[Optional[str], Optional[str]]:
+                return reread(
+                    lambda t, **kw: _poll_ls_remote(
+                        lcfg.git_cmd, url, adopted_br, git_runner, t, repo_roots,
+                        strict=True, push_credential=lcfg.push_credential, **kw,
+                    ),
+                    _LS_NO_ANSWER, accept.DEFAULT_CMD_TIMEOUT_S,
+                )
             if fail_reason is None and not asked:
                 try:
                     # An empty answer is an answer: the branch is gone, so the delivery is unverified.
-                    deliv_sha, deliv_err = reread(
-                        lambda t, **kw: _poll_ls_remote(
-                            lcfg.git_cmd, url, adopted_br, git_runner, t, repo_roots,
-                            strict=True, push_credential=lcfg.push_credential, **kw,
-                        ),
-                        _LS_NO_ANSWER, accept.DEFAULT_CMD_TIMEOUT_S,
-                    )
+                    deliv_sha, deliv_err = read_delivered()
                 except _DeliveryUnanswered:
                     return refuse(remote_dispatch.MISSING_READ_REASON)
                 if deliv_err in _CRED_REFUSE_ERRORS: return refuse(deliv_err)
@@ -2046,6 +2048,12 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
             execution.node_type == "implement" and fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope")
             and _claude_session_phase(state_dir, execution.dispatch_id) == "ended"
         )
+        if asked and _claude_session_phase(state_dir, execution.dispatch_id) == "ended":
+            # The local CLI can end before the cloud writer's last push, so only a read after that answer proves the end.
+            try:
+                writer_stopped = read_delivered() == (commit_sha, None)
+            except _DeliveryUnanswered:
+                pass
         if asked:
             # Same receipt shape as the agy ask path; the pointer names the branch and commit, never the file content.
             # Not passed through the free-text scrub: branch and SHA come from git, and the branch already passed the
@@ -2122,9 +2130,11 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
         mono, slp, push_credential=lcfg.push_credential, require_changes=(execution.node_type != "review"),
         status_fn=poll_status_fn,
     )
-    if (execution.node_type == "implement" and eff_pl == PLACEMENT and verdict in ("failed", "refused", "timeout")
+    asked, ask_release = verdict == "needs_human" and bool(commit_sha), None
+    if (execution.node_type == "implement" and eff_pl == PLACEMENT and (asked or verdict in ("failed", "refused", "timeout"))
             and status_fn is not None):
-        if fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
+        needs_proof = asked or fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope")
+        if needs_proof:
             try:
                 terminal_status = status_fn()
             except Exception:
@@ -2136,9 +2146,11 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 terminal_status = status_fn()
             except Exception:
                 terminal_status = "error"
-        if terminal_status == "FINISHED" and fail_reason in ("cursor_head_not_descendant", "cursor_empty_change", "cursor_out_of_scope"):
+        if terminal_status == "FINISHED" and needs_proof:
             head, head_err = _poll_ls_remote(lcfg.git_cmd, url, br, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, repo_roots, strict=True, push_credential=lcfg.push_credential)
-            if not head_err and head == commit_sha:
+            if not head_err and head == commit_sha and asked:
+                ask_release = "needs_human"
+            elif not head_err and head == commit_sha:
                 terminal = fail_reason
                 rec_ts = ts if now is not None else time.time()
                 ev_kw = dict(state="failed", status="failed", reason=terminal, exit_code=1)
@@ -2147,7 +2159,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 return remote_dispatch.CollectResult("failed", aid, tid, br, 1, terminal, None)
     if verdict == "refused": return refuse(fail_reason or "ls_remote_failed")
     rec_ts = ts if now is not None else time.time()
-    if verdict == "needs_human" and commit_sha:
+    if asked:
         ask_lines, _ = _claude_ask_pointer(br, commit_sha)
         outcome, ev_kw, out_sha = "needs_human", dict(state="writer_unconfirmed", status="needs_human", reason="needs_human", exit_code=20, branch=br, ask_lines=ask_lines), None
     elif verdict == "failed" and fail_reason:
@@ -2157,7 +2169,7 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     else:
         timeout_reason = fail_reason if fail_reason == _CURSOR_FINISHED_WITHOUT_MARKER_REASON else "cursor_cloud_collect_timeout"
         outcome, ev_kw, out_sha = "timeout", dict(state="retryable_failed", status="backpressure", reason=timeout_reason, exit_code=124), None
-    if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
+    if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=ask_release)): return refuse(re_err)
     return remote_dispatch.CollectResult(outcome, aid, tid, br, ev_kw["exit_code"], ev_kw["reason"], out_sha)
 
 REVIEW_NONCE_BYTES, DEFAULT_REVIEW_VERDICT_FILE, REVIEW_VERDICT_MAX_BYTES = 12, "REVIEW_VERDICT.txt", 65536
