@@ -978,6 +978,19 @@ class ParseOrderTests(unittest.TestCase):
         self.assertIsNone(self._parse(*base, "Repo: example/repo"))
         self.assertIsNone(self._parse(*base, "Tier: normal work goes on."))
 
+    def test_title_without_title_line(self):
+        tier, files, verify_a, verify_b = self.LINES[1:5]
+        core = (tier, files, verify_a, verify_b)
+        padded = "  A readable title sentence.  "
+        self.assertEqual(self._parse(*core, "", padded)["tasks"][0]["title"], padded.strip())
+        s120 = "x" * 120
+        self.assertEqual(self._parse(s120, *core)["tasks"][0]["title"], s120)
+        s121 = "y" * 121
+        self.assertEqual(self._parse(s121, *core)["tasks"][0]["title"], "y" * 119 + "\u2026")
+        long_title = "z" * 200
+        self.assertEqual(self._parse(*core, f"Title: {long_title}")["tasks"][0]["title"], long_title)
+        self.assertEqual(self._parse(*core)["tasks"][0]["title"], tier)
+
 
 if __name__ == "__main__":
     unittest.main()
