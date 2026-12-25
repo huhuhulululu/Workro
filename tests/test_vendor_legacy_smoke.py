@@ -2929,15 +2929,15 @@ class VendoredVmAndGrokAssetsSmokeTests(unittest.TestCase):
         )
         self.assertNotEqual(gh_fail.returncode, 0)
 
-        # gh_render_profiles expands every placeholder of the shipped sandbox template.
+        # Match audit.sh's set -u and render without extra read-only directories.
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
+            root = Path(os.path.realpath(tmp))
             dest = root / "sandbox.toml"
             rt = root / "rt"
             home = root / "home"
             home.mkdir()
             render = subprocess.run(
-                ["bash", "-c", '. "$1" && gh_render_profiles "$2" "$3"', "render",
+                ["bash", "-uc", '. "$1" && gh_render_profiles "$2" "$3"', "render",
                  str(grok_dir / "grok-home.sh"), str(grok_dir / "sandbox.toml.template"), str(rt)],
                 env={**env, "HOME": str(home)}, capture_output=True, text=True, timeout=10,
             )
