@@ -508,7 +508,7 @@ def build():
     env_name = E.get("_CD_ENVIRONMENT", "")
     base_ref = E.get("_CD_BASE", "")
     task_id = E["_CD_TASK"]
-    if env_name:
+    if env_name and E["_CD_NO_TAIL"] != "1":
         if base_ref:
             env_line = (
                 "【云端环境基线约束】在执行任何其他步骤前，先从 origin 拉取基线提交 %s，"
@@ -521,6 +521,7 @@ def build():
                 "并严格从默认分支创建任务分支 workro/%s。" % task_id
             )
         text = env_line + "\n\n" + text
+    if env_name:
         source = {"environmentName": env_name}
     else:
         source = {"repository": "https://github.com/" + E["_CD_REPO"]}
@@ -714,6 +715,13 @@ read -r -d '' PREAMBLE <<'EOT'
 - 提问：把问题写进仓库根目录 CLOUD_ASK.md 并单独提交，提交信息末行写 Cursor-Task: @TASK@ ask，推送后停下等回答，不要自行猜测继续。
 - 推送后用 git ls-remote origin refs/heads/workro/@TASK@ 核对，并在最终回复里贴出该行。
 EOT
+# --no-tail（审查）用的短前言：只含 PREAMBLE 的标题行、首条与末条，改动时两处同步
+read -r -d '' PREAMBLE_NO_TAIL <<'EOT'
+【云端执行者固定约束（脚本自动加入，优先于下文）】
+- 只推 workro/@TASK@ 这一个分支；不开 PR；不推默认分支；不 force-push（包括改写已推送的 ask / done 提交）；不打 tag、不删分支、不改仓库设置。
+- 推送后用 git ls-remote origin refs/heads/workro/@TASK@ 核对，并在最终回复里贴出该行。
+EOT
+[ "${NO_TAIL}" = 1 ] && PREAMBLE="${PREAMBLE_NO_TAIL}"
 PREAMBLE="${PREAMBLE//@TASK@/${TASK}}"
 
 pyrun() {  # $1=模式；本脚本显式设置 python 读取的全部变量，不依赖外部环境里的同名变量

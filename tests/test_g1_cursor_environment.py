@@ -565,6 +565,9 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         self.assertEqual(base_proc.stdout.rstrip("\n").encode("utf-8"), expected_base_raw)
         base_body = json.loads(base_proc.stdout)
         self.assertNotIn("environmentName", base_body["source"])
+        bullets = [ln for ln in base_body["prompt"]["text"].partition("\n\n---\n\n")[0].split("\n") if ln.startswith("- ")]
+        words = ("不 force-push", "不新增依赖", "BSD 工具", "必须全绿才算完成", "Cursor-Task: t1 done", "Cursor-Task: t1 ask", "git ls-remote origin")
+        self.assertEqual([[w for w in words if w in ln] for ln in bullets], [[w] for w in words])
 
         # Dry-run with --environment (no --base) sends environmentName-only source and prepends
         # one fixed default-branch instruction line before the existing preamble.
@@ -640,6 +643,26 @@ class CursorDispatchScriptEnvironmentTests(unittest.TestCase):
         # Without --environment (with --base): exact base request body byte-for-byte.
         expected_base_with_ref = self._expected_base_body_bytes(base=base_ref)
         self.assertEqual(self.server.captured[1], expected_base_with_ref)
+
+    def test_script_no_tail_with_environment_uses_only_review_preamble(self) -> None:
+        self.server = _CaptureServer()
+        api_script = self._make_fake_api_script(self.server.port)
+        review = cursor_cloud.compose_cloud_review_prompt(
+            repo="owner/name", base="main", branch_to_review="workro/impl",
+            receipt_sha="b" * 40, nonce="ab" * 12,
+        )
+        self.prompt_file.write_text(review, encoding="utf-8")
+        rules = self._expected_base_prompt_text().partition("\n\n---\n\n")[0].splitlines()
+        preamble = "\n".join((rules[0], rules[1], rules[-1]))
+        args = ("--no-tail", "--no-tail-reason", "review delivers one verdict file", "--environment", "env-test")
+        for base_args in ((), ("--base", "workro/impl")):
+            with self.subTest(base_args=base_args):
+                proc = self._run_script(api_script, extra_args=args + base_args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                body = json.loads(self.server.captured[-1])
+                self.assertEqual(body["source"], {"environmentName": "env-test"})
+                self.assertEqual(body["prompt"]["text"], preamble + "\n\n---\n\n" + review)
+        self.assertEqual(len(self.server.captured), 2)
 
     def test_script_400_reply_omits_server_message_with_and_without_environment(self) -> None:
         self.server = _CaptureServer()

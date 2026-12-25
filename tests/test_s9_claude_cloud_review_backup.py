@@ -6,6 +6,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import unittest
@@ -1360,9 +1361,11 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 _, _, sub = self._dispatch_claude_review_via_cli()
                 tip = self._push_verdict(sub, "REJECT")
                 before = self.ledger_bytes()
+                receipts = lambda: [ev for ev in Ledger(self.state).read_events() if ev.get("node") == "rev-1" and ev.get("type") == "receipt"]
                 _, mono, slp = self._fake_clock(sub["expires_at"] - 2.0)
                 code, col = self._collect_review(self._git_failing_at("fetch", 1), now=mono(), monotonic_fn=mono, sleep_fn=slp)
                 self.assertEqual((code, col["reason"], mono()), (1, "cursor_fetch_failed", sub["expires_at"] - 1.0), col)
+                self.assertIs(col["retryable"], True, col)
                 self.assertEqual(self.ledger_bytes(), before)
                 slp(delay)
                 if replaced:
@@ -1373,6 +1376,8 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                     self.assertEqual((code, col["reason"]), (1, "review_verdict_late"), col)
                 else:
                     self.assertEqual((code, col["reason"], col["commit"]), (0, "review_rejected", tip), col)
+                self.assertIs(col["retryable"], False, col)
+                self.assertEqual([ev["reason"] for ev in receipts()], [col["reason"]])
 
     def test_cursor_start_commit_only_is_missing_at_the_submit_deadline(self) -> None:
         _, ledger = self._start_cursor_review()
@@ -1399,6 +1404,23 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
             self.assertEqual((sent["source"]["ref"], sent["target"]["branchName"]), (self.writer_branch, sub["branch"]))
             tail = Path(__file__).resolve().parents[1] / "vendor" / "legacy" / "scripts" / "cloud" / "prompt-tail.md"
             self.assertNotIn(tail.read_text(encoding="utf-8").splitlines()[0], sent["prompt"]["text"])
+            script_text = tail.with_name("cursor-dispatch.sh").read_text(encoding="utf-8")
+            block = script_text.split("read -r -d '' PREAMBLE <<'EOT'\n", 1)[1].split("\nEOT\n", 1)[0]
+            rules = block.replace("@TASK@", sub["branch"].split("/", 1)[1]).split("\n")
+            preamble, _, order = sent["prompt"]["text"].partition("\n\n---\n\n")
+            self.assertEqual((len(rules), preamble.split("\n")), (8, [rules[0], rules[1], rules[-1]]))
+            for words in ("不开 PR", "不 force-push", "git ls-remote origin"):
+                self.assertIn(words, preamble)
+            for absent in ("CLOUD_ASK.md", *rules[2:-1]):
+                self.assertNotIn(absent, sent["prompt"]["text"])
+            numbered = {line[:2]: line for line in order.splitlines() if re.match(r"[2-6]\. ", line)}
+            self.assertEqual(list(numbered), ["2.", "3.", "4.", "5.", "6."])
+            self.assertTrue(numbered["3."].endswith(
+                " This is a review: a command that fails is something to report, never something to repair. Push once."))
+            self.assertTrue(numbered["5."].endswith(
+                " A finding is a reason for VERDICT: REJECT only when it demonstrates a violation caused by this revision, "
+                "or a departure from the goal when a goal is given below. Preferences, speculation about unsupported inputs, "
+                "and unrelated baseline defects are notes. Write notes from line 4 on as well; with only notes write VERDICT: APPROVE."))
             before = self.ledger_bytes()
             code, row, _ = self._dispatch_claude_review_via_cli()
             self.assertEqual((code, len(server.bodies), self.ledger_bytes()), (1, 1, before), row)

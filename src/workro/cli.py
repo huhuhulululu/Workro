@@ -2742,6 +2742,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             retryable = (not has_unknown) and (
                 cres.exit_code == 24 or (is_orca and (cres.reason in ("waiting_on_human", "collect_ls_remote_failed") or pending))
                 or (cloud_placement and cres.outcome == "timeout")
+                or (cloud_review and cres.outcome == "refused" and cres.reason == cursor_cloud._FETCH_NO_ANSWER)
             )
             return _emit_result(0 if status == "completed" else 1, _collect_row(args.node_id, status, cres.outcome, status == "completed", cres.reason, cres, retryable))
         if args.command == "accept":
