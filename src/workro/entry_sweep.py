@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -74,8 +75,17 @@ def _busy_resume(journal):
             or journal["phase"] == "split" and reason == "no_decompose_route")
 
 
+def _stop_refusal(journal):
+    """Recognize the journal reason and workro-run's dispatch error, even after the stop file is gone."""
+    reason = journal.get("reason", "")
+    return journal.get("status") == "refused" and (
+        reason == "stop_requested" or re.fullmatch(r"dispatch \S+ failed \(rc=1\): stop_requested", reason) is not None)
+
+
 def _engine_resume(journal, directory):
     """The engine recorded its own resume, or nothing, as the next step of a recent refusal."""
+    if _stop_refusal(journal):
+        return False  # A person made the stop, so a person resumes the run.
     command = journal.get("next_command") or ""
     return (journal["status"] == "refused" and journal["phase"] in ("handoff", "split", "drive")
             and (not command or "--resume" in command) and _journal_fresh(directory / "journal.json"))
@@ -527,7 +537,7 @@ def resume_locked(directory, journal, deps, repo):
 def _failed_report(directory, journal):
     """Only a report that can be built from the journal can spend a retry slot."""
     try:
-        if (journal.get("auto_resume") is not True or entry_parts.stopped(directory)
+        if (journal.get("auto_resume") is not True or entry_parts.stopped(directory) or _stop_refusal(journal)
                 or not isinstance(journal.get("repo"), str) or not journal["repo"].strip()
                 or not _notify_failed(directory) or not _journal_fresh(directory / "journal.json")
                 or time.time() - (directory / "notify.json").stat().st_mtime <= _NOTICE_PAUSE):
@@ -718,6 +728,22 @@ def _release_seats(directory, executable, env, *, stopped):
     return started
 
 
+def _record_stop(directory, deps, executable):
+    """Record the stop of a run whose process ended without a last write. Tell nobody: a person made the stop."""
+    try:
+        journal = entry_wait._read_regular_json(directory / "journal.json")
+    except FileNotFoundError:
+        return  # The split order was stopped while it made this folder.
+    if journal.get("status") not in ("running", "waiting"):
+        return
+    command = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", directory.name]
+    updates = dict(status="refused", reason="stop_requested", next_command=shlex.join(command))
+    if entry_wait._sleeping_peer(journal):
+        # The new reason hides the wait for files, so clear what a resume after that wait reads again.
+        updates.update(base_sha="", engine_commit="", engine_prepared=False)
+    entry_bot_repo._write_merged_journal(deps, directory, journal, updates)
+
+
 def sweep(_repo, deps, executable, session_error):
     """Resume or report the stopped runs of all repos. The repo of the caller does not narrow the scan."""
     env = child_env(deps.env)
@@ -727,6 +753,7 @@ def sweep(_repo, deps, executable, session_error):
         try:
             if entry_parts.stopped(directory):
                 _release_seats(directory, executable, env, stopped=True)
+                _record_stop(directory, deps, executable)
                 continue
             journal, action = _look(directory)
             if not action:
