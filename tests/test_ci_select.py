@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/ci/select_pr_tests.py"
 CHANGED_PATHS_SCRIPT = ROOT / "scripts/ci/changed_paths.py"
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+MERGE_GATE_WORKFLOW = ROOT / ".github/workflows/merge-gate.yml"
 FIXED = (
     "tests/test_boundary.py",
     "tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::"
@@ -479,9 +480,9 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         skip_phase="",
         suite_rc=0,
         serial_rc=0,
+        ci_python_version="3.9",
     ):
         plan_run = self._ubuntu_plan_run()
-        active_py = f"{sys.version_info[0]}.{sys.version_info[1]}"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(os.path.realpath(tmp))
             home = base / "home"
@@ -593,6 +594,12 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                     if args[-1:] == ["scripts/leak_scan.py"]:
                         rec("leak")
                         sys.exit(0)
+                    if args == [
+                        "-I", "-B", "-c",
+                        'import sys; print("%d.%d" % sys.version_info[:2])',
+                    ]:
+                        print(os.environ["CI_PYTHON_VERSION"])
+                        sys.exit(0)
                     os.execv(os.environ["TEST_PYTHON"], [os.environ["TEST_PYTHON"], *args])
                 """),
                 encoding="utf-8",
@@ -613,7 +620,8 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 "PR_BASE_SHA": "fixture-base",
                 "WORKRO_GATE_MODE": "plan",
                 "WORKRO_GATE_CHECKOUT": "1",
-                "WORKRO_GATE_PYTHON_VERSION": active_py,
+                "CI_PYTHON_VERSION": ci_python_version,
+                "WORKRO_GATE_PYTHON_VERSION": ci_python_version,
                 "WORKRO_GATE_PLAN": str(plan_path),
                 "WORKRO_GATE_RUN_ID": "88",
                 "WORKRO_GATE_RUN_ATTEMPT": "1",
@@ -788,20 +796,63 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 ])
                 self.assertIn(["leak"], calls)
 
+    def test_python_312_leaves_a_near_full_selection_to_the_merge_gate(self):
+        merge_gate_text = MERGE_GATE_WORKFLOW.read_text(encoding="utf-8")
+        py_versions = re.findall(r'python-version:\s*"([^"]+)"', merge_gate_text)
+        self.assertEqual(py_versions, ["3.12", "3.12", "3.12"])
+        self.assertNotIn("WORKRO_GATE_SELECTION", merge_gate_text)
+
+        always_files = {target.split("::")[0] for target in UBUNTU_PR_ALWAYS_ON_TARGETS}
+
+        plan_res, plan_doc, part_results, join_res, calls = self._run_ubuntu_fanout(
+            ci_python_version="3.12",
+            diff_paths=["tests/test_s1b_go.py", "tests/test_workro_run.py"],
+        )
+        self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
+        self.assertEqual(plan_doc["part_count"], 1)
+        self.assertEqual([r.returncode for r in part_results], [0], [r.stderr for r in part_results])
+        self.assertEqual(join_res.returncode, 0, join_res.stderr)
+        self.assertEqual({case.split("::")[0] for case in plan_doc["collected"]}, always_files)
+        select_calls = [c[1:] for c in calls if c[0] == "select_pr_tests"]
+        self.assertEqual(select_calls[-1], ["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS])
+
+        plan_res2, plan_doc2, part_results2, join_res2, calls2 = self._run_ubuntu_fanout(
+            ci_python_version="3.12",
+            diff_paths=["tests/test_readings.py"],
+            changed_path_override=b"tests/test_readings.py\0",
+        )
+        self.assertEqual(plan_res2.returncode, 0, plan_res2.stderr)
+        self.assertEqual(plan_doc2["part_count"], 1)
+        self.assertEqual([r.returncode for r in part_results2], [0], [r.stderr for r in part_results2])
+        self.assertEqual(join_res2.returncode, 0, join_res2.stderr)
+        self.assertEqual(
+            {case.split("::")[0] for case in plan_doc2["collected"]},
+            always_files | {"tests/test_readings.py"},
+        )
+        select_calls2 = [c[1:] for c in calls2 if c[0] == "select_pr_tests"]
+        self.assertEqual(select_calls2, [["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS]])
+
     def test_ubuntu_fanout_for_s1b_go_schedule_docs_only_and_changed_path_records(self):
-        # 1) PR selection containing tests/test_s1b_go.py uses 5 parts and spreads s1b_go across >1 file part
+        # 1) PR selection containing tests/test_s1b_go.py uses 8 parts on py3.9 and spreads s1b_go across >1 file part
         plan_res, plan_doc, part_results, join_res, _ = self._run_ubuntu_fanout(
             diff_paths=["tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py"],
         )
         self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
-        self.assertEqual(plan_doc["part_count"], 5)
-        self.assertEqual([r.returncode for r in part_results], [0] * 5, [r.stderr for r in part_results])
+        self.assertEqual(plan_doc["part_count"], 8)
+        self.assertEqual([r.returncode for r in part_results], [0] * 8, [r.stderr for r in part_results])
         self.assertEqual(join_res.returncode, 0, join_res.stderr)
-        self.assertEqual(
-            {case.split("::")[0] for case in plan_doc["collected"]},
-            {*(target.split("::")[0] for target in UBUNTU_PR_ALWAYS_ON_TARGETS),
-             "tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py"},
-        )
+        expected_files = {
+            *(target.split("::")[0] for target in UBUNTU_PR_ALWAYS_ON_TARGETS),
+            "tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py",
+        }
+        self.assertEqual({case.split("::")[0] for case in plan_doc["collected"]}, expected_files)
+        collected_in_parts = set()
+        for part in plan_doc["parts"]:
+            for case in part["cases"]:
+                collected_in_parts.add(case.split("::")[0])
+            for path in part["files"]:
+                collected_in_parts.add(path)
+        self.assertEqual(collected_in_parts, expected_files)
         s1b_holders = [
             p["index"] for p in plan_doc["parts"][2:]
             if any(c.startswith("tests/test_s1b_go.py::") for c in p["cases"])
@@ -818,11 +869,11 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
             diff_paths=[heavy], changed_status_bytes=f"M\0{heavy}\0".encode(),
         )
         self.assertEqual(plan.returncode, 0, plan.stderr)
-        self.assertEqual(doc["part_count"], 5)
+        self.assertEqual(doc["part_count"], 8)
         self.assertFalse(any(case.startswith("tests/test_workro_run.py::") for case in doc["collected"]))
         self.assertTrue(all(p["files"] or p["cases"] for p in doc["parts"]))
-        self.assertEqual([p.returncode for p in parts], [0] * 5, [p.stderr for p in parts])
-        self.assertEqual(sum(call[0] == "pytest" for call in calls), 5)
+        self.assertEqual([p.returncode for p in parts], [0] * 8, [p.stderr for p in parts])
+        self.assertEqual(sum(call[0] == "pytest" for call in calls), 8)
         self.assertEqual(join.returncode, 0, join.stderr)
 
         # 2) The nightly run uses 5 parts and collects the full suite
