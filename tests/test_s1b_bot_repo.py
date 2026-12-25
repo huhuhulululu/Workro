@@ -834,6 +834,69 @@ class BotRepoTests(unittest.TestCase):
         self.api.assert_not_called()
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_records_merges_past_a_corrupt_journal(self):
+        self.begin()
+        self.resume("ship", "done", "prs_open")
+        self.merge(7)
+        self.merge(8)
+        old = real_time.time() - 3600
+        os.utime(self.run_dir / "journal.json", (old, old))
+        broken = self.run_dir.parent / "other-run"
+        broken.mkdir()
+        (broken / "journal.json").write_text("{", encoding="utf-8")
+        reads = self.api.call_count
+        self.sweep()
+        self.assertEqual(self.api.call_count - reads, 2)
+        self.assertEqual(self.journal()["merges"], {"7": self.main, "8": self.main})
+        self.assertIn(" merged, not deployed", (self.run_dir / "report.md").read_text(encoding="utf-8").splitlines()[0])
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_ends_recording_at_the_first_failed_read(self):
+        self.begin()
+        self.resume("ship", "done", "prs_open")
+        older = self.run_dir.parent / "older-run"
+        older.mkdir()
+        entry._write_json(older / "journal.json", self.journal())
+        old = real_time.time() - 3600
+        os.utime(older / "journal.json", (old, old))
+        self.api.reset_mock()
+        self.api.side_effect = ship.Refused("pr_unverified")
+        self.sweep()
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_corrupt_part_journal_does_not_hold_up_other_parts(self):
+        root = self.state / "entry"
+        done = dict(phase="ship", status="done", reason="prs_open", children=[dict(pr=7)], merges={"7": self.main})
+        for run in ("part-a", "part-b"):
+            (root / run).mkdir(parents=True)
+        (root / "part-a" / "journal.json").write_text("{", encoding="utf-8")
+        entry._write_json(root / "part-b" / "journal.json", done)
+        order = dict(state_dir=str(root / "order-1" / "engine"), parts={"a": "part-a", "b": "part-b"}, parts_told={})
+        updates = entry_bot_repo._record_merges_updates(order, mock.Mock(side_effect=AssertionError("read")))
+        self.assertEqual(updates, {"parts_told": {
+            "b": dict(phase="ship", status="done", reason="prs_open", note="landed")}})
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_recorded_merge_does_not_send_an_expired_failed_letter(self):
+        self.begin()
+        self.resume("ship", "done", "prs_open")
+        self.merge(7)
+        self.merge(8)
+        journal_path, notify_path = self.run_dir / "journal.json", self.run_dir / "notify.json"
+        record = json.loads(notify_path.read_text(encoding="utf-8")) if notify_path.exists() else {}
+        entry._write_json(notify_path, dict(record, outcome="failed"))
+        self.assertTrue(entry_sweep._notify_failed(self.run_dir))
+        old = real_time.time() - 3 * 24 * 3600
+        for path in (journal_path, notify_path):
+            os.utime(path, (old, old))
+        with mock.patch.object(entry, "_send") as send:
+            self.sweep()
+            self.assertEqual(self.journal()["merges"], {"7": self.main, "8": self.main})
+            self.sweep()
+            send.assert_not_called()
+        self.assertAlmostEqual(journal_path.stat().st_mtime, old, delta=1)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_sweep_skips_stale_stopped_and_locked_bot_runs(self):
         self.begin()
         self.resume("ship", "done", "prs_open")

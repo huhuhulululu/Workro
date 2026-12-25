@@ -1,5 +1,6 @@
 """Admit repos whose own bot merges, and end their ship phase at the open pull requests."""
 
+import os
 import re
 import time
 
@@ -302,12 +303,15 @@ def _record_merges_updates(journal, pull):
         parts_told = dict(journal.get("parts_told") or {})
         changed = False
         for name, folder in entry_parts.folders(journal).items():
-            doc = entry_parts._read_journal(folder)
-            if doc is None or (doc.get("phase"), doc.get("status")) != ("ship", "done"):
-                continue
-            if not _children_fully_merged(doc):
-                continue
-            told = _part_landed_told(doc)
+            try:
+                doc = entry_parts._read_journal(folder)
+                if doc is None or (doc.get("phase"), doc.get("status")) != ("ship", "done"):
+                    continue
+                if not _children_fully_merged(doc):
+                    continue
+                told = _part_landed_told(doc)
+            except Exception:
+                continue  # A damaged part keeps its note and does not hold up the others.
             if parts_told.get(name) != told:
                 parts_told[name] = told
                 changed = True
@@ -333,7 +337,10 @@ def _write_merged_journal(deps, directory, journal, updates):
             return False
         if journal != entry_wait._read_regular_json(path):
             return False
+        # Keep the age of the journal: a renewed one would send an expired failed letter again.
+        before = path.stat()
         entry._write_json(path, merged)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
         notify.write_report(directory, entry._report_fields(merged, result))
     return True
 
@@ -369,4 +376,4 @@ def record_merges(folders, deps):
             if updates:
                 _write_merged_journal(deps, directory, journal, updates)
         except Exception:
-            stop = True
+            continue  # A local fault costs only this folder. pull() sets stop for a failed read or the limit.
