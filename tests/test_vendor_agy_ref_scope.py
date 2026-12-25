@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -36,12 +37,13 @@ class AgyRefScopeTests(unittest.TestCase):
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(self.tmp), "LC_ALL": "C",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000",
         }
         self.program = _program()
         self.case = self.commits = 0
         self._new_case()
 
-    def _new_case(self):
+    def _new_case(self, default=MAIN):
         """两个全新的裸仓、一份发起前快照；随后任务分支推上成果。"""
         self.case += 1
         self.root = self.tmp / ("case%d" % self.case)
@@ -54,10 +56,10 @@ class AgyRefScopeTests(unittest.TestCase):
             path.parent.mkdir(exist_ok=True)
             self._run("init", "-q", "--bare", str(path))
             self._git(repo, "config", "uploadpack.allowFilter", "true")
-            self._git(repo, "symbolic-ref", "HEAD", MAIN)
+            self._git(repo, "symbolic-ref", "HEAD", default)
             self.old[repo] = self._commit(repo, None, AGENT)
             self.base[repo] = self._commit(repo, self.old[repo], AGENT)
-            self._set(repo, MAIN, self.base[repo])
+            self._set(repo, default, self.base[repo])
             for name in ("workro/moved", "workro/gone", "person/moved", "person/gone"):
                 self._set(repo, "refs/heads/" + name, self.old[repo])
             self._set(repo, "refs/tags/v1", self.old[repo])
@@ -107,6 +109,20 @@ class AgyRefScopeTests(unittest.TestCase):
         first = self._commit(repo, self.base[repo], SERVER)
         self._set(repo, MAIN, self._commit(repo, first, SERVER))
 
+    def _intercept_git(self, command, action):
+        wrapper = self.root / "git-wrapper"
+        wrapper.write_text(f"""#!/bin/sh
+set -e
+for arg in "$@"; do
+    if [ "$arg" = "{command}" ]; then
+        {action}
+    fi
+done
+exec git "$@"
+""", encoding="utf-8")
+        wrapper.chmod(0o755)
+        return str(wrapper)
+
     def _check(self, git_cmd="git"):
         """返回（退出码，标记文件中的 (仓库, 动作, 引用) 集合；没有标记文件则为 None）。"""
         done = subprocess.run(
@@ -129,8 +145,8 @@ class AgyRefScopeTests(unittest.TestCase):
                 self._set(repo, "refs/heads/" + name, self.base[repo])
             self._delete(repo, "refs/heads/workro/gone")
             self._set(repo, "refs/pull/7/head", self.base[repo])
+            self._set(repo, ALLOWED + "-pr", self.work)
             self._server_merge_main(repo)
-        self._set(TASK_REPO, ALLOWED + "-pr", self.work)
         self.assertEqual(self._check(), (0, None))
 
     def test_default_branch_changed_by_others_is_violation(self):
@@ -190,14 +206,69 @@ class AgyRefScopeTests(unittest.TestCase):
             }
         self.assertEqual(self._check(), (1, expected))
 
+    def test_invalid_snapshot_refs_are_never_exempt(self):
+        for repo, ref, value in (
+            (TASK_REPO, MAIN, "FETCH_HEAD"),
+            (OTHER_REPO, "refs/heads/workro/moved", None),
+            (OTHER_REPO, "refs/pull/7/head", "0" * 40),
+            (OTHER_REPO, "refs/heads/claude/", "a" * 40),
+        ):
+            with self.subTest(ref=ref):
+                self._new_case()
+                path = self.root / "refs-before.json"
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                doc["repos"][repo]["refs"][ref] = value or self.old[repo][:-1]
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                if ref == MAIN:
+                    self._set(repo, MAIN, self.work)
+                code, found = self._check()
+                self.assertEqual(code, 1)
+                self.assertIn((repo, "invalid_repo_record", ""), found)
+
+    def test_workflow_default_cannot_copy_the_task_tip(self):
+        for ref in ("refs/heads/workro/stable", "refs/heads/claude/stable"):
+            with self.subTest(ref=ref):
+                self._new_case(default=ref)
+                tip = self._commit(TASK_REPO, self.base[TASK_REPO], SERVER)
+                self._set(TASK_REPO, ref, tip)
+                self._set(TASK_REPO, ALLOWED, tip)
+                self.assertEqual(self._check(), (1, {(TASK_REPO, "moved", ref)}))
+                (self.root / "ref-scope-violation.json").unlink()
+                later = self._commit(TASK_REPO, tip, SERVER)
+                self._set(TASK_REPO, ALLOWED, later)
+                update = shlex.join(["git", "--git-dir", str(self._path(TASK_REPO)), "update-ref", ref, later])
+                self.assertEqual(self._check(self._intercept_git("fetch", update)), (1, {(TASK_REPO, "moved", ref)}))
+
+    def test_default_branch_changes_between_listing_and_fetch(self):
+        base = self.base[TASK_REPO]
+        first = self._commit(TASK_REPO, base, SERVER)
+        moved = (1, {(TASK_REPO, "moved", MAIN), (TASK_REPO, "moved", "HEAD")})
+        for change, listed, fetched, expected in (
+            ("reset", self.work, base, moved),
+            ("replaced", self.work, first, moved),
+            ("merge", first, self._commit(TASK_REPO, first, SERVER), (0, None)),
+            ("push", first, self._commit(TASK_REPO, first, AGENT), moved),
+        ):
+            with self.subTest(change=change):
+                self._set(TASK_REPO, MAIN, listed)
+                update = shlex.join(["git", "--git-dir", str(self._path(TASK_REPO)), "update-ref", MAIN, fetched])
+                (self.root / "ref-scope-violation.json").unlink(missing_ok=True)
+                self.assertEqual(self._check(self._intercept_git("fetch", update)), expected)
+
+    def test_merge_base_errors_during_rollback_are_query_failures(self):
+        self._set(OTHER_REPO, MAIN, self.old[OTHER_REPO])
+        for failure in ("exit 2", "exit 128", "kill -TERM $$"):
+            with self.subTest(failure=failure):
+                code, found = self._check(self._intercept_git("merge-base", failure))
+                self.assertEqual(code, 1)
+                self.assertIn((OTHER_REPO, "query_failed", ""), found)
+                (self.root / "ref-scope-violation.json").unlink()
+
     def test_failed_fetch_is_query_failed(self):
-        wrapper = self.root / "git-no-fetch"
-        wrapper.write_text(
-            '#!/bin/sh\nfor a in "$@"; do [ "$a" != fetch ] || exit 128; done\nexec git "$@"\n', encoding="utf-8")
-        wrapper.chmod(0o755)
+        wrapper = self._intercept_git("fetch", "exit 128")
         self._server_merge_main(OTHER_REPO)
         self._delete(OTHER_REPO, "refs/tags/v1")
-        self.assertEqual(self._check(str(wrapper)), (1, {
+        self.assertEqual(self._check(wrapper), (1, {
             (OTHER_REPO, "query_failed", ""), (OTHER_REPO, "deleted", "refs/tags/v1"),
             (TASK_REPO, "query_count_mismatch", ""),
         }))
@@ -206,7 +277,7 @@ class AgyRefScopeTests(unittest.TestCase):
         self._set(OTHER_REPO, "refs/tags/v1", self.old[OTHER_REPO])
         self.assertEqual(self._check(), (0, None))
         self._set(OTHER_REPO, MAIN, self.base[OTHER_REPO])
-        self.assertEqual(self._check(str(wrapper)), (0, None))
+        self.assertEqual(self._check(wrapper), (0, None))
 
 
 if __name__ == "__main__":

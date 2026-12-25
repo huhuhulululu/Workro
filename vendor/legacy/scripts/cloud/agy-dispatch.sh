@@ -2505,8 +2505,36 @@ for exp_id in sorted(expected_identities):
         })
 
 
-def only_server_merges(remote, ref, old):
-    # 默认分支从 old 起是否只因服务器端合并而前进：True / False；git 命令失败为 None。
+def valid_refs(refs):
+    # 快照与 ls-remote 都只能提供完整的对象 ID，不能把缩写或修订表达式传给 git。
+    oid_size = None
+    for name, value in refs.items():
+        if not isinstance(name, str) or not isinstance(value, str) or not value.strip():
+            return False
+        if name.startswith("symref:"):
+            source = name.removeprefix("symref:")
+            if not source or not value.startswith("refs/") or refs.get(source) != refs.get(value):
+                return False
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value) or not value.strip("0"):
+            return False
+        if oid_size and len(value) != oid_size:
+            return False
+        oid_size = len(value)
+        if name == "HEAD":
+            continue
+        # ls-remote 还会给带注解的标签列出剥离后的对象。
+        ref = name if name.startswith("refs/heads/") else name.removesuffix("^{}")
+        if (not ref.startswith("refs/") or ref.endswith(".")
+                or ref not in refs
+                or re.search(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{", ref)
+                or any(not part or part.startswith(".") or part.endswith(".lock") for part in ref.split("/"))):
+            return False
+    return True
+
+
+def server_merge_tip(remote, ref, old, listed):
+    # 返回经核实的服务器合并新尖，未按规则前进返回空串，git 命令失败返回 None。
     # 地址在运行时拼接：仓库边界测试不允许写出完整地址。
     server = b"<" + b"@".join((b"noreply", b"github.com")) + b">"
     try:
@@ -2514,22 +2542,28 @@ def only_server_merges(remote, ref, old):
             def git(*args):
                 return subprocess.run([git_cmd, "--git-dir=" + tmp_git] + list(args), capture_output=True)
 
-            if git("init", "-q", "--bare").returncode != 0:
+            object_format = "sha256" if len(old) == 64 else "sha1"
+            if git("init", "-q", "--bare", "--object-format=" + object_format).returncode != 0:
                 return None
-            # 关掉自动维护，免得后台进程在删除临时仓时仍在写。
+            # 同次取回旧提交，让 merge-base 在回退后仍能区分非祖先与查询失败。
+            # 用独立的本地引用指定新尖，避免多条 FETCH_HEAD 的顺序影响校验。
+            tip = "refs/agy/tip"
             if git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags",
-                   "--filter=tree:0", "--", remote, ref).returncode != 0:
+                   "--filter=tree:0", "--", remote, ref + ":" + tip, old).returncode != 0:
                 return None
-            ancestor = git("merge-base", "--is-ancestor", old, "FETCH_HEAD").returncode
+            ancestor = git("merge-base", "--is-ancestor", old, tip).returncode
             if ancestor != 0:
-                # 该分支的提交历史已完整拉取：其中没有 old 时 merge-base 以 128 退出，同样说明 old 不是祖先。
-                if ancestor == 1 or git("cat-file", "-e", old).returncode == 1:
-                    return False
-                return None
-            log = git("log", "--first-parent", "--no-show-signature", "--format=<%ce>", old + "..FETCH_HEAD")
+                return "" if ancestor == 1 else None
+            log = git("log", "--first-parent", "--no-show-signature", "--format=%H <%ce>", old + ".." + tip)
             if log.returncode != 0:
                 return None
-            return all(line == server for line in log.stdout.splitlines())
+            # 拉取时可以又有合并，但刚看到的提交必须仍在新增的首父链上，不能已回退或改写。
+            commits = log.stdout.splitlines()
+            if listed.encode() + b" " + server not in commits:
+                return ""
+            if any(line.partition(b" ")[2] != server for line in commits):
+                return ""
+            return commits[0].partition(b" ")[0].decode("ascii")
     except OSError:
         return None
 
@@ -2589,12 +2623,7 @@ for low, (repo_name, info) in sorted(
             "after": "",
         })
         continue
-    bad_ref_entry = False
-    for rk, rv in raw_refs.items():
-        if not isinstance(rk, str) or not rk.strip() or not isinstance(rv, str) or not rv.strip():
-            bad_ref_entry = True
-            break
-    if bad_ref_entry:
+    if not valid_refs(raw_refs):
         record_errors.append({
             "repo": repo_name,
             "ref": "",
@@ -2645,6 +2674,8 @@ for low, (repo_name, info) in sorted(
             continue
         try:
             after_refs = parse_ls_remote(r.stdout)
+            if not valid_refs(after_refs):
+                raise ValueError("invalid ref entry")
         except ValueError:
             ls_remote_cache[expected_id] = ("unparsable_ls_remote", None)
             query_failures.append({"repo": repo_name, "ref": "", "action": "unparsable_ls_remote", "before": "", "after": ""})
@@ -2658,13 +2689,13 @@ for low, (repo_name, info) in sorted(
     if default_ref != after_refs.get("symref:HEAD") or not (default_ref or "").startswith("refs/heads/"):
         default_ref = None
     default_old, default_new = before_refs.get(default_ref), after_refs.get(default_ref)
-    default_ok = False
+    fetched_tip = ""
     if default_old and default_new and default_old != default_new:
         check_key = (expected_id, default_ref, default_old)
         if check_key not in default_checks:
-            default_checks[check_key] = only_server_merges(remote, default_ref, default_old)
-        default_ok = default_checks[check_key]
-    if default_ok is None:
+            default_checks[check_key] = server_merge_tip(remote, default_ref, default_old, default_new)
+        fetched_tip = default_checks[check_key]
+    if fetched_tip is None:
         # 与 ls-remote 失败同样处理（不计入已核查仓库），其余引用的变更仍照常列出。
         query_failures.append({"repo": repo_name, "ref": "", "action": "query_failed", "before": "", "after": ""})
     else:
@@ -2674,20 +2705,23 @@ for low, (repo_name, info) in sorted(
             continue
         b = before_refs.get(ref)
         a = after_refs.get(ref)
-        if ref == default_ref or (ref == "HEAD" and a == default_new):
-            if default_ok is not False:
-                continue
-        elif ref.startswith("refs/pull/"):
+        if a == b or ref.startswith("refs/pull/"):
             continue
-        elif ref.startswith(("refs/heads/workro/", "refs/heads/claude/")):
-            # 新值等于任务分支当前尖，说明代理把成果又推到了别处；只有引擎建的 -pr 分支可以如此。
-            if a is None or a != allowed_tip or ref == allowed_ref + "-pr":
+        # 默认分支也可能是工作流分支。列出和拉取时看到的两个尖均须遵守重复推送限制。
+        workflow = ref.startswith(("refs/heads/workro/", "refs/heads/claude/"))
+        tips = (a, fetched_tip) if ref == default_ref else (a,)
+        copied_tip = workflow and allowed_tip and allowed_tip in tips and ref != allowed_ref + "-pr"
+        if ref == default_ref or (ref == "HEAD" and a == default_new):
+            # None 已记为 query_failed，只有确认违规才报告默认分支移动。
+            if fetched_tip != "" and not copied_tip:
                 continue
+        elif workflow and not copied_tip:
+            continue
         if b is None:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "created", "before": "", "after": a})
         elif a is None:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "deleted", "before": b, "after": ""})
-        elif b != a:
+        else:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "moved", "before": b, "after": a})
 
 if (
