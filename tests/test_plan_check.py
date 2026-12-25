@@ -891,9 +891,8 @@ class PrCiObservationTests(unittest.TestCase):
         gh_path.chmod(0o755)
         return gh_path
 
-    def test_observe_pr_ci_run_polls_fake_gh_and_records_w4_verify_shape(self) -> None:
+    def test_observe_pr_ci_run_polls_fake_gh_and_records_its_shape(self) -> None:
         from functools import partial
-        from workro import w4_verify
 
         with tempfile.TemporaryDirectory() as raw_tmp:
             tmp = Path(os.path.realpath(raw_tmp))
@@ -959,8 +958,8 @@ print(json.dumps(rows))
             )
             self.assertIsNotNone(record, err_buf.getvalue())
             self.assertEqual(len(sleeps), 1)
-            metadata, err = w4_verify._load_run_metadata(state, ["t01"])
-            self.assertIsNone(err)
+            metadata = json.loads((state / "run-metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["manifest_node_map"], {"t01": "batch-1-impl"})
             self.assertEqual(metadata["ci_run_map"], {"t01": 55101})
             self.assertEqual(len(metadata["runs"]), 1)
             row = metadata["runs"][0]
@@ -971,32 +970,7 @@ print(json.dumps(rows))
             self.assertEqual(row["conclusion"], "success")
             self.assertEqual(row["started_at"], "2026-12-14T10:00:00Z")
             self.assertEqual(row["completed_at"], "2026-12-14T10:01:30Z")
-
-            events_by_task = {
-                "t01": [
-                    {
-                        "type": "route", "node": "batch-1-impl", "attempt": 1, "fence": 1,
-                        "placement": "remote-a", "lane": "codex-remote", "timestamp": 100.0,
-                        "excluded": [{"cand": "agy-cloud", "reason": "quota_exhausted"}],
-                    },
-                    {
-                        "type": "submit", "node": "batch-1-impl", "attempt": 1, "fence": 1,
-                        "placement": "remote-a", "lane": "codex-remote", "status": "submitted",
-                        "sample_ref": "disp-1", "timestamp": 101.0,
-                    },
-                    {
-                        "type": "receipt", "node": "batch-1-impl", "attempt": 1, "fence": 1,
-                        "placement": "remote-a", "status": "completed", "exit_code": 0,
-                        "sample_ref": "disp-1", "timestamp": 110.0,
-                    },
-                ]
-            }
-            prs = {"t01": {"pr_number": 42, "sha": head_sha, "repo": "owner/repo"}}
-            i5, ci_ts = w4_verify._check_i5(
-                ["t01"], events_by_task, state / "run-metadata.json", prs, metadata["ci_run_map"], set()
-            )
-            self.assertTrue(i5["passed"], i5)
-            self.assertIn("t01", ci_ts)
+            self.assertEqual(row["repo"], "owner/repo")
 
     def test_observe_pr_ci_run_records_nothing_when_gh_unavailable_or_timed_out(self) -> None:
         from functools import partial
@@ -1197,10 +1171,11 @@ class PinTaskBaseTests(unittest.TestCase):
             plan_check.record_task_base(history, "run-a", "w4-t01", "a" * 40)
             plan_check.record_task_base(history, "run-a", "w4-t01", "a" * 40)
             plan_check.record_task_base(history, "run-b", "w4-t01", "b" * 40)
+            plan_check.record_task_base(history, "run-a", "w4-t02", "c" * 40)
             with self.assertRaisesRegex(ValueError, "already pinned to base " + "a" * 40):
                 plan_check.record_task_base(history, "run-a", "w4-t01", "c" * 40)
             pins = [(ev["graph"], ev["sha"]) for ev in history.read_events() if ev.get("status") == "base_pinned"]
-            self.assertEqual(pins, [("run-a", "a" * 40), ("run-b", "b" * 40)])
+            self.assertEqual(pins, [("run-a", "a" * 40), ("run-b", "b" * 40), ("run-a", "c" * 40)])
             # Through pin_task_base, the refusal reaches fail() before any dispatch.
             fail = lambda msg: (_ for _ in ()).throw(SystemExit(msg))
             record = lambda sha: plan_check.record_task_base(history, "run-a", "w4-t01", sha)
@@ -1222,6 +1197,48 @@ class PinTaskBaseTests(unittest.TestCase):
             self.assertEqual(plan_check.record_manifest_nodes(history, "run-a", entries, deps),
                              {"w4-t01": "run-a-1-impl", "w4-t02": "run-a-2-impl"})
             self.assertEqual(path.read_bytes(), before)
+
+    def test_second_batch_appends_to_the_recorded_map_and_refuses_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Ledger(os.path.join(tmp, "state"))
+            path = Path(history.state_dir, "run-metadata.json")
+
+            def record(batch, *numbers, deps=None):
+                entries = {f"t{n}": (i, f"t{n}.json", {"ci_run_id": n}) for i, n in enumerate(numbers, 1)}
+                return plan_check.record_manifest_nodes(history, batch, entries, deps or {})
+
+            def refused(reason, *args, **kwargs):
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, reason):
+                    record(*args, **kwargs)
+                self.assertEqual(path.read_bytes(), before)
+
+            record("run-a", 1, 2)
+            refused("repeats task", "run-b", 2, 3)
+            refused("manifest_node_map disagrees", "run-a", 3)
+            refused("manifest_node_map disagrees", "run-a", 1, 2, 3)
+            refused("outside the recorded batches", "run-b", 3, deps={"t3": ("t9",)})
+            refused("node_dependency_edges disagrees", "run-a", 1, 2, deps={"t2": ("t1",)})
+            record("run-b", 3, 4, deps={"t3": ("t2", "t1"), "t4": ("t3",)})
+            map_a = {"t1": "run-a-1-impl", "t2": "run-a-2-impl"}
+            map_b = {"t3": "run-b-1-impl", "t4": "run-b-2-impl"}
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(metadata, {
+                "manifest_node_map": {**map_a, **map_b},
+                "manifest_batches": [{"run_id": "run-a", "manifest_node_map": map_a},
+                                     {"run_id": "run-b", "manifest_node_map": map_b}],
+                "node_dependency_edges": {"run-b-1-impl": ["run-a-1-impl", "run-a-2-impl"], "run-b-2-impl": ["run-b-1-impl"]},
+            })
+            before = path.read_bytes()
+            self.assertEqual(record("run-a", 1, 2), map_a)
+            self.assertEqual(path.read_bytes(), before)
+            refused("manifest_node_map disagrees", "run-a", 1)
+            refused("manifest_node_map disagrees", "run-b", 3, 4, 5)
+            refused("node_dependency_edges disagrees", "run-b", 3, 4, deps={"t3": ("t1",), "t4": ("t3",)})
+            refused("manifest_node_map disagrees", "run-c")
+            metadata["manifest_batches"][1]["manifest_node_map"]["t1"] = "run-a-1-impl"
+            path.write_text(json.dumps(metadata), encoding="utf-8")
+            refused("manifest_batches disagrees", "run-c", 5)
 
 
 class RunTaskSpecsLockTests(unittest.TestCase):

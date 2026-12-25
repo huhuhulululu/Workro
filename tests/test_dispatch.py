@@ -1008,7 +1008,6 @@ class RejectTimestampTests(unittest.TestCase):
 
     def test_reject_for_rework_writes_numeric_timestamp_default_and_injected_clock(self):
         import time
-        from workro import w4_verify
         from workro.ledger import Ledger
 
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -1032,7 +1031,6 @@ class RejectTimestampTests(unittest.TestCase):
             self.assertNotIsInstance(ts_default, bool)
             self.assertGreaterEqual(ts_default, before - 1.0)
             self.assertLessEqual(ts_default, after + 1.0)
-            self.assertEqual(w4_verify._parse_ts_seconds(ts_default), float(ts_default))
 
             sub2 = self._seed_completed_writer(history, node="impl-clock", attempt=1, fence=2)
             injected_now = 1700000123.5
@@ -1044,7 +1042,6 @@ class RejectTimestampTests(unittest.TestCase):
                 if ev.get("node") == "impl-clock" and ev.get("type") == "reject"
             ][-1]
             self.assertEqual(rej_clock.get("timestamp"), injected_now)
-            self.assertEqual(w4_verify._parse_ts_seconds(rej_clock.get("timestamp")), injected_now)
 
 
 if __name__ == "__main__":

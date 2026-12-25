@@ -3276,8 +3276,6 @@ class SingleLaneReviewPreSubmitRetryTests(CliFlowMixin, unittest.TestCase):
 
 class GraphRejectedTimestampTests(CliFlowMixin, unittest.TestCase):
     def test_plan_graph_rejected_writes_numeric_timestamp(self):
-        from workro import w4_verify
-
         # Review handover referencing a writer not in ledger triggers graph_rejected in cli.py.
         bad_review = {
             "item_ref": "rev-missing-writer",
@@ -3304,7 +3302,7 @@ class GraphRejectedTimestampTests(CliFlowMixin, unittest.TestCase):
         ts = rej.get("timestamp")
         self.assertIsInstance(ts, (int, float))
         self.assertNotIsInstance(ts, bool)
-        self.assertIsNotNone(w4_verify._parse_ts_seconds(ts))
+        self.assertGreater(ts, 0)
 
 
 class RouteReadingsSnapshotPersistTests(CliFlowMixin, unittest.TestCase):

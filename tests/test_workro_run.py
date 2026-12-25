@@ -793,8 +793,6 @@ class WorkroRunDriverTests(_WorkroRunDriverBase, unittest.TestCase):
             self.assertEqual(db["handovers"][runtime_node]["base_sha"], self.base_sha)
 
     def test_batch_auto_merge_off_records_pr_ci_run_via_fake_gh(self):
-        from workro import w4_verify
-
         self._write_stubs(workro_overrides={"pr_numbers": {"planner-1-impl": 101}})
         _write_exec(
             self.stub_bin / "gh",
@@ -821,8 +819,8 @@ raise SystemExit(2)
         proc = subprocess.run(self._batch_cmd(spec), env=self._fixture_env(),
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        metadata, err = w4_verify._load_run_metadata(self.state_dir, ["solo"])
-        self.assertIsNone(err)
+        metadata = json.loads((self.state_dir / "run-metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["manifest_node_map"], {"solo": "planner-1-impl"})
         self.assertEqual(metadata["ci_run_map"], {"solo": 88421})
         self.assertEqual(len(metadata["runs"]), 1)
         row = metadata["runs"][0]
