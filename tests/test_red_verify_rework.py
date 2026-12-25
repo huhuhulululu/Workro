@@ -13,11 +13,13 @@ import unittest
 from tests.test_workro_run import (
     FAKE_AGY_DISPATCH,
     REPO_KEY,
+    TIP_SHA,
+    _WorkroRunDriverBase,
     _WorkroRunRealEndToEndBase,
     _write_exec,
     git_identity_env,
 )
-from workro import accept, ledger
+from workro import accept, dispatch, ledger
 
 
 CHECK_NOTE_SCRIPT = """import os, pathlib, signal, sys, time
@@ -561,6 +563,88 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
         events_end = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertEqual(sum(ev.get("type") == "reject" and ev.get("reason") == "review_rework" for ev in events_end), 1)
         self.assertEqual(sum(ev.get("type") == "submit" and ev.get("node") == "r-impl" for ev in events_end), 2)
+
+
+class LocalRedVerifyReworkTests(_WorkroRunDriverBase, unittest.TestCase):
+    COMMAND = "python3 -m unittest tests.test_note"
+
+    def _round(self, attempt: int, tip: str) -> list[dict]:
+        ids = {"node": "t1-impl", "attempt": attempt, "fence": attempt, "sample_ref": f"ctx_{attempt}"}
+        return [{"type": "claim", **ids, "status": "claimed"},
+                {"type": "submit", **ids, "status": "submitted", "placement": "local", "family": "openai", "sha": self.base_sha},
+                {"type": "receipt", **ids, "status": "completed", "exit_code": 0, "commit": tip, "family": "openai"}]
+
+    def _red(self, attempt: int, tip: str, code: int = 1, **changes) -> dict:
+        return {"type": "reject", "node": "t1-impl", "attempt": attempt, "fence": attempt, "reason": "test_red", "status": "rework",
+                "exit_code": code, "command": self.COMMAND, "commit": self.base_sha, "sha": tip, **changes}
+
+    def test_resume_gives_a_local_red_to_the_writer_and_reviews_the_new_commit(self) -> None:
+        stubs = {"track_attempts": True, "impl_family": "openai", "review_family": "anthropic",
+                 "fail_at": {"cmd": "accept", "node": "t1-impl", "fail_times": 1, "body": {"accepted": False, "reason": "test_red"}}}
+        self._write_stubs(workro_overrides=stubs)
+        first = self._run_driver()
+        self.assertEqual(first.returncode, 1, first.stderr)
+        self.assertIn("accept t1-impl failed (rc=1): test_red", first.stderr)
+        history = ledger.Ledger(str(self.state_dir))
+        history.append(self._red(1, TIP_SHA, 3))
+        self._write_stubs(workro_overrides={**stubs, "tip_sha": "c" * 40})
+        second = self._run_driver()
+        self.assertEqual(second.returncode, 0, second.stderr)
+
+        calls = self._read_log(self.workro_log)
+        writers = [call for call in calls if call[:2] == ["dispatch", "t1-impl"]]
+        self.assertEqual(len(writers), 2)
+        self.assertEqual(writers[1][writers[1].index("--base-sha") + 1], TIP_SHA)
+        spec = json.loads((self.state_dir / "stub-db.json").read_text(encoding="utf-8"))["specs"]["t1-impl"]
+        for part in ("exit code 3", f"Failed command: {self.COMMAND}", f"Add new commits on top of {TIP_SHA}"):
+            self.assertIn(part, spec)
+        self.assertEqual([call[1] for call in calls if call[0] == "dispatch" and "-rev" in call[1]], ["t1-rev", "t1-rev-attempt-2"])
+        self.assertEqual(sum(call[:2] == ["accept", "t1-impl"] for call in calls), 2)
+        self.assertEqual(sum(call[0] == "open-pr" for call in calls), 1)
+        rework = [ev for ev in history.read_events() if ev.get("reason") == "review_rework"]
+        self.assertEqual([(ev["commit"], ev["sample_ref"]) for ev in rework], [(TIP_SHA, accept.VERIFY_REWORK_REF)])
+
+    def test_third_local_red_stops_for_a_person_and_no_red_commit_is_reviewed_again(self) -> None:
+        history, state = ledger.Ledger(str(self.state_dir)), {}
+        run_dir = self.state_dir / "runs" / "t1"
+        run_dir.mkdir(parents=True)
+        state_path = run_dir / "review-state.json"
+        resume = lambda: accept.resume_rework_state(
+            history, "t1-impl", run_dir / "t1-impl-accept-guard.json", False, state=state, state_path=state_path)
+        for attempt, tip in ((1, "a" * 40), (2, "b" * 40)):
+            state["approved_tip"] = tip
+            history.append_many([*self._round(attempt, tip), *[self._red(attempt, tip, 10 + attempt)] * attempt])
+            for _ in range(2):  # A repeated resume gives the same answer and adds no row.
+                base, text = resume()
+                self.assertEqual(base, tip)
+                self.assertIn(f"exit code {10 + attempt}", text)
+                self.assertIn(self.COMMAND, text)
+            self.assertNotIn("approved_tip", state)
+            self.assertEqual(sum(ev.get("reason") == "review_rework" for ev in history.read_events()), attempt)
+        history.append_many([*self._round(3, "c" * 40), self._red(3, "c" * 40, 13)])
+        with self.assertRaisesRegex(accept.ReviewNeedsHuman, "exit_code=13"):
+            resume()
+        for tip in ("a" * 40, "b" * 40, "c" * 40):
+            with self.assertRaisesRegex(accept.ReviewNeedsHuman, "already failed"):
+                accept.start_review(state_path, {}, tip, submit={"node": "t1-impl", "attempt": 4}, events=history.read_events())
+
+        # A red row after an accept of an older attempt is not handled, as before.
+        accepted = {"type": "accept", "node": "t1-impl", "attempt": 1, "fence": 1, "status": "accepted"}
+        delivered = ledger.Ledger(str(self.tmp / "delivered"))
+        delivered.append_many([*self._round(1, "a" * 40), accepted, *self._round(2, "b" * 40), self._red(2, "b" * 40)])
+        self.assertIsNone(accept.resume_rework_state(delivered, "t1-impl", run_dir / "unused.json", False, state={}, state_path=state_path))
+
+    def test_only_an_exit_code_from_1_to_125_goes_back_to_the_writer(self) -> None:
+        tip = "a" * 40
+        pending = lambda *rows: dispatch.pending_verify_rework([*self._round(1, tip), *rows], "t1-impl")
+        for code in (1, 125):
+            red = self._red(1, tip, code)
+            self.assertEqual(pending(red)[2], red)
+        for changes in (*({"exit_code": code} for code in (-1, 0, 126, 127, None, True)),
+                        {"reason": "infra_red"}, {"reason": "dirty_worktree"}, {"fence": 2}):
+            self.assertIsNone(pending({**self._red(1, tip), **changes}), changes)
+        for later in ({"type": "claim", "status": "claimed"}, {"type": "release", "status": "released"}, {"type": "accept"}):
+            self.assertIsNone(pending(self._red(1, tip), {"node": "t1-impl", **later}), later)
 
 
 if __name__ == "__main__":

@@ -1243,7 +1243,7 @@ def start_review(path: Path, state: dict, tip: str, *, submit, events) -> None:
     if type(attempt) is not int or attempt < previous:
         raise ReviewNeedsHuman("invalid writer attempt")
     # A repeated check can pass by chance, so a commit that was red here is never reviewed or accepted again.
-    if any(event.get("node") == submit["node"] and event.get("type") == "reject" and event.get("reason") == VERIFY_REWORK_REF
+    if any(event.get("node") == submit["node"] and is_verify_red(event)
            and _normalize_git_sha(event.get("sha")) == _normalize_git_sha(tip) for event in events):
         raise ReviewNeedsHuman(f"writer attempt {attempt} delivered {tip}, which already failed local accept verification")
     if attempt > previous and any(event.get("node") == submit["node"] and event.get("type") == "reject"
@@ -1602,6 +1602,15 @@ VERIFY_REWORK_REF = "remote_accept_verify_failed"
 VERIFY_FEEDBACK_MAX_BYTES = 4096
 
 
+def is_verify_red(event) -> bool:
+    """True for a reject row of a red Verify command: a remote writer's guard, or a local acceptance that exited 1 to 125."""
+    if event.get("type") != "reject":
+        return False
+    code = event.get("exit_code")
+    return event.get("reason") == VERIFY_REWORK_REF or (
+        event.get("reason") == "test_red" and type(code) is int and 1 <= code <= 125)
+
+
 def _tail_utf8(text: str, max_bytes: int) -> str:
     if max_bytes <= 0 or not text:
         return ""
@@ -1837,19 +1846,24 @@ def rework_verify_failure(
 
 
 def resume_rework_state(history, writer, decision_path, no_rework, *, state, state_path, verify_commands=None):
-    """Resume a saved review/verify rework, or convert an unhandled remote_accept_verify_failed row."""
+    """Resume a saved review/verify rework, or convert an unhandled row of a red Verify command."""
     from . import dispatch
 
     events = history.read_events()
     latest = next((ev for ev in reversed(events) if ev.get("node") == writer and ev.get("type") in ("accept", "reject", "submit")), {})
     if latest.get("reason") == VERIFY_REWORK_REF and _delivered(events, writer):
         raise ReviewRejected(f"remote accept guard refused {writer}: verify_failed")
-    if pending := dispatch.pending_verify_rework(events, writer):
+    pending = dispatch.pending_verify_rework(events, writer)
+    local = pending is not None and pending[2].get("reason") == "test_red"
+    if pending and not (local and _delivered(events, writer)):
         sub, rec, rej = pending
         tip = _normalize_git_sha(rej.get("sha"))
         rec_tip = _normalize_git_sha(rec.get("commit") or sub.get("commit"))
         if tip is None or (rec_tip is not None and rec_tip != tip):
             raise ReviewRejected(f"remote accept guard refused {writer}: verify_failed")
+        if local:  # The local acceptance records only the row, so the decision file comes from it.
+            write_json(Path(decision_path), {"accepted": False, "reason": "verify_failed", "tip_sha": tip,
+                                             "verify_exit_code": rej["exit_code"]})
         return rework_verify_failure(
             history, writer, sub, tip, rec.get("branch") or sub.get("branch"), None, decision_path, no_rework,
             state=state, state_path=state_path, verify_commands=verify_commands, failed_command=rej.get("command"),

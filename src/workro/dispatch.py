@@ -1982,16 +1982,11 @@ def last_rework(events, writer):
 
 
 def pending_verify_rework(events, writer):
-    """Return (submit, receipt, reject) for an unhandled remote_accept_verify_failed on writer's latest submit."""
+    """Return (submit, receipt, reject) for an unhandled red Verify command on writer's latest submit."""
     si = _rfind(events, lambda ev: ev.get("node") == writer and _is_open_submit(ev))
     if si < 0:
         return None
     sub = events[si]
-    rt = next((e for e in reversed(events[:si]) if e.get("node") == writer and e.get("type") == "route"
-               and (sub.get("fence") is None or e.get("fence") in (None, sub.get("fence")))), {})
-    pl = rt.get("placement") or sub.get("placement")
-    if not isinstance(pl, str) or not pl.strip() or pl.strip() == "local" or pl.strip() in exec_local.LOCAL_LANES:
-        return None
     after = [e for e in events[si + 1:] if e.get("node") == writer]
     for ev in after:
         kind = ev.get("type")
@@ -2004,7 +1999,7 @@ def pending_verify_rework(events, writer):
         if kind == "reject" and ev.get("reason") == "review_rework":
             return None
     rej_pos = _rfind(after, lambda ev: ev.get("type") == "reject")
-    if rej_pos < 0 or after[rej_pos].get("reason") != VERIFY_REWORK_REF:
+    if rej_pos < 0 or not accept.is_verify_red(after[rej_pos]):
         return None
     rej = after[rej_pos]
     if sub.get("fence") is not None and rej.get("fence") is not None and rej.get("fence") != sub.get("fence"):
@@ -2056,18 +2051,17 @@ def reject_for_rework(history, writer, submit, tip, path, review, *, other_revie
             if any(ev.get("node") == writer and ev.get("type") == "reject" and ev.get("reason") == "review_rework"
                    and ev.get("attempt") == submit["attempt"] and ev.get("fence") == submit["fence"] for ev in events):
                 return
-            guard_idx = _rfind(
-                events,
-                lambda ev: ev.get("node") == writer and ev.get("type") == "reject"
-                and ev.get("reason") == VERIFY_REWORK_REF and ev.get("fence") == submit["fence"]
-                and (ev.get("attempt") is None or ev.get("attempt") == submit["attempt"]),
-            )
+            # The first red row ended the delivery. A repeated acceptance by hand can add more of them.
+            guard_idx = next((
+                i for i, ev in enumerate(events) if ev.get("node") == writer and accept.is_verify_red(ev)
+                and ev.get("fence") == submit["fence"] and ev.get("attempt") in (None, submit["attempt"])
+            ), -1)
             if guard_idx < 0:
                 raise ValueError(f"{writer} missing {VERIFY_REWORK_REF} rejection")
             state = replay_ledger_nodes(events[:guard_idx]).get(writer, {})
             after_guard = [ev for ev in events[guard_idx + 1:] if ev.get("node") == writer]
             if state.get("completed_fence") != submit["fence"] or any(
-                ev.get("type") != "reject" or ev.get("reason") != VERIFY_REWORK_REF for ev in after_guard
+                not accept.is_verify_red(ev) for ev in after_guard
             ):
                 raise ValueError(f"{writer} changed during accept")
         else:
