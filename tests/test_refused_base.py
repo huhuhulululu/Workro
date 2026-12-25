@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import subprocess
+import time as stdlib_time
 import unittest
+from unittest.mock import patch
 
 from tests.test_workro_run import _WorkroRunDriverBase
 from workro.accept import ReviewNeedsHuman, inspect_worktree, stop_on_refused_base
@@ -104,6 +107,23 @@ class RefusedBaseTests(_WorkroRunDriverBase, unittest.TestCase):
         self.assertIsNone(self._stop("f" * 40, "note.txt"))
         refused = self._base_with("160000", "vendor/lib")
         self.assertIsNone(stop_on_refused_base(str(self.tmp / "no-git"), self.repo_dir, refused, ["note.txt"]))
+
+    def test_driver_clock_delegates_to_stdlib_and_isolates_per_driver_patches(self) -> None:
+        driver = runpy.run_path(str(self.driver))["main"].__globals__
+        with patch("time.monotonic", return_value=42.0), patch("time.sleep") as global_sleep:
+            self.assertEqual(driver["time"].monotonic(), 42.0)
+            driver["time"].sleep(5.0)
+            global_sleep.assert_called_once_with(5.0)
+        real_sleep, real_monotonic = stdlib_time.sleep, stdlib_time.monotonic
+        with patch.object(driver["time"], "monotonic", return_value=7.0), \
+                patch.object(driver["time"], "sleep") as local_sleep:
+            self.assertEqual(driver["time"].monotonic(), 7.0)
+            driver["time"].sleep(3.0)
+            local_sleep.assert_called_once_with(3.0)
+            self.assertIs(stdlib_time.sleep, real_sleep)
+            self.assertIs(stdlib_time.monotonic, real_monotonic)
+        self.assertIs(driver["time"].sleep, real_sleep)
+        self.assertIs(driver["time"].monotonic, real_monotonic)
 
 
 if __name__ == "__main__":
