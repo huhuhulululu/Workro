@@ -688,6 +688,32 @@ class SweepTests(unittest.TestCase):
         self.send.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_retry_depends_on_the_refusal_not_the_task_name(self):
+        recent = time.time() - 400
+        for reason, action in (('dispatch example-impl failed (rc=1): stop_requested', None),
+                               ('missing file: repair_stop_requested.spec.json', 'resume')):
+            with self.subTest(reason=reason):
+                self.save(status='refused', reason=reason, next_command='workro go --resume example')
+                os.utime(self.journal, (recent, recent))
+                self.assertEqual(self.sweep(), action)
+        self.launch.assert_called_once()
+
+    def test_failed_wait_notification_does_not_send_the_stop_report(self):
+        self.save(status='waiting', reason='awaiting_files')
+        failed = self.directory / 'notify.json'
+        entry._write_json(failed, dict(outcome='failed'))
+        now = time.time()
+        os.utime(self.journal, (now - 600,) * 2)
+        os.utime(failed, (now - 500,) * 2)
+        self.request_stop()
+        self.assertIsNone(self.sweep())
+        self.assertEqual(json.loads(self.journal.read_text())['reason'], 'stop_requested')
+        (self.directory / 'stop').unlink()
+        self.assertEqual(self.command('go', '--sweep', '--check')[:2], (3, {}))
+        self.assertIsNone(self.sweep())
+        self.send.assert_not_called()
+        self.launch.assert_not_called()
+
     def test_scan_keeps_the_record_of_a_live_or_ended_stopped_run(self):
         self.request_stop()
         for changes, held in ((dict(status='running'), True), (dict(status='done', phase='ship'), False),

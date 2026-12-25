@@ -75,9 +75,16 @@ def _busy_resume(journal):
             or journal["phase"] == "split" and reason == "no_decompose_route")
 
 
+def _stop_refusal(journal):
+    """Recognize the journal reason and workro-run's dispatch error, even after the stop file is gone."""
+    reason = journal.get("reason", "")
+    return journal.get("status") == "refused" and (
+        reason == "stop_requested" or re.fullmatch(r"dispatch \S+ failed \(rc=1\): stop_requested", reason) is not None)
+
+
 def _engine_resume(journal, directory):
     """The engine recorded its own resume, or nothing, as the next step of a recent refusal."""
-    if "stop_requested" in journal["reason"]:
+    if _stop_refusal(journal):
         return False  # A person made the stop, so a person resumes the run.
     command = journal.get("next_command") or ""
     return (journal["status"] == "refused" and journal["phase"] in ("handoff", "split", "drive")
@@ -530,7 +537,7 @@ def resume_locked(directory, journal, deps, repo):
 def _failed_report(directory, journal):
     """Only a report that can be built from the journal can spend a retry slot."""
     try:
-        if (journal.get("auto_resume") is not True or entry_parts.stopped(directory)
+        if (journal.get("auto_resume") is not True or entry_parts.stopped(directory) or _stop_refusal(journal)
                 or not isinstance(journal.get("repo"), str) or not journal["repo"].strip()
                 or not _notify_failed(directory) or not _journal_fresh(directory / "journal.json")
                 or time.time() - (directory / "notify.json").stat().st_mtime <= _NOTICE_PAUSE):

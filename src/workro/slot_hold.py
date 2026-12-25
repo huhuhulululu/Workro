@@ -148,6 +148,14 @@ class _DriverSlots:
                     slot.close()
                     del self._held[attempt]
 
+    def _check_stop(self):
+        from . import entry_wait  # entry_wait imports dispatch, which imports this module.
+
+        # A stop file from before a resume by hand does not count.
+        stop = entry_wait.stop_time(Path(self.history.state_dir).parent)
+        if stop is not None and str(stop) != os.environ.get(KNOWN_STOP_ENV):
+            raise slots.SlotError("run stopped", code="stop_requested")
+
     def dispatch(self, sh, node, claim, decision, kind="heavy"):
         """Acquire immediately before each dispatch call and observe its receipts on return.
 
@@ -158,18 +166,15 @@ class _DriverSlots:
         lane = decision.get("lane_id") or decision.get("lane")
 
         def invoke(cmd, env):
-            from . import entry_wait  # entry_wait imports dispatch, which imports this module.
-
-            # After a stop of the run no new seat starts. A stop file from before a resume by hand does not count.
-            stop = entry_wait.stop_time(Path(self.history.state_dir).parent)
-            if stop is not None and str(stop) != os.environ.get(KNOWN_STOP_ENV):
-                return _refusal(cmd, "stop_requested")
             marker = NONLOCAL_DISPATCH
             slot = None
             placement = decision["placement"]
             try:
+                self._check_stop()
                 if placement == "local" or slots.placement_has_host(placement, config_dir=self.config_dir):
                     slot = self._take_for_dispatch(node, attempt, lane, kind, placement)
+                if slot is None:
+                    self._check_stop()
             except slots.SlotRefused as exc:
                 return _refusal(cmd, "workro_inflight_cap", exc.code)
             except slots.SlotError as exc:
@@ -202,8 +207,14 @@ class _DriverSlots:
                 if not any(ev.get("type") == "route" and ev.get("node") == node and ev.get("fence") == attempt.fence
                            and ev.get("placement") == placement and ev.get("lane") == lane for ev in events):
                     return None
-                slot = rollback.enter_context(self._take(attempt, lane, kind, placement))
+                self._check_stop()  # The ledger lock may have blocked since invoke's check.
+                try:
+                    slot = rollback.enter_context(self._take(attempt, lane, kind, placement))
+                except slots.SlotError:
+                    self._check_stop()  # A stopped run must not retry a capacity refusal.
+                    raise
             with self._lock:
+                self._check_stop()  # A stop during the capacity wait rolls back the unlaunched seat.
                 self._remember(attempt, slot, len(events))
                 rollback.pop_all()
             return slot

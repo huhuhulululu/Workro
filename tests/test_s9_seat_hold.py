@@ -149,6 +149,38 @@ class SeatHoldTests(CliFlowMixin, unittest.TestCase):
                 os.utime(stop, ns=(6000, 6000))
                 assert_refused(invoke)
 
+    def test_stop_while_dispatch_waits_for_ledger_or_capacity(self):
+        stop = self.root / "stop"
+        self.holds = slot_hold._DriverSlots(self.history, self.config_dir)
+        self.addCleanup(self._close_slots)
+        invoke = self.holds.dispatch(lambda *_: self.fail("launched after stop"), self.node, self.claim, self.route)
+        before = self.ledger_bytes()
+        lock, take = self.history.exclusive_lock, self.holds._take
+
+        def wait_for_ledger():
+            stop.touch()
+            return lock()
+
+        def take_after_wait(*args):
+            stop.touch()
+            if waiting == "full":
+                raise slots.SlotRefused("full", code="host_full", key="fixture")
+            return take(*args)
+
+        for waiting in ("ledger", "capacity", "full"):
+            acquire_lock = wait_for_ledger if waiting == "ledger" else lock
+            with self.subTest(waiting=waiting), patch.dict(os.environ, WORKRO_KNOWN_STOP=""), \
+                    patch.object(self.history, "exclusive_lock", side_effect=acquire_lock), \
+                    patch.object(self.holds, "_take", side_effect=take_after_wait) as acquire:
+                stop.unlink(missing_ok=True)
+                result = invoke(["workro", "dispatch", self.node], {})
+                self.assertEqual(json.loads(result.stdout), {
+                    "dispatched": False, "dispatch_outcome": "refused", "reason": "stop_requested"})
+                self.assertEqual(acquire.call_count, int(waiting != "ledger"))
+                self.assertEqual(self.holds._held, {})
+                self.assertEqual(slots.snapshot(config_dir=self.config_dir).total, 0)
+                self.assertEqual(self.ledger_bytes(), before)
+
     def test_h1_unconfirmed_failure_keeps_seat_until_confirmed_receipt(self):
         self._held_dispatch()
         before = self._usage()["total"]
