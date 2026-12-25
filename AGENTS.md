@@ -4,6 +4,7 @@
 - Review affected entry points and reuse existing interfaces. Keep changes focused and handle failures that could leave state inconsistent.
 - Validate untrusted inputs and keep access within the task's authorization. Keep credentials and private environment details out of code, fixtures, and reports.
 - Exercise affected behavior through its normal entry points. Use deterministic fixtures and report what changed, which checks ran, and any verification gaps.
+- Read `docs/SECURITY.md` for what the engine protects against, the guards no change may loosen, and the rules for every change.
 
 ## Entry point (`workro go`)
 
