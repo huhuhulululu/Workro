@@ -88,6 +88,8 @@ state["calls"].append(call)
 if args[:2] == ["run", "list"]:
     done("[]")
 if args[:2] == ["pr", "create"]:
+    if "create" in state["faults"]:
+        done(error="connection refused", rc=1)
     body = Path(option("--body-file")).read_text(encoding="utf-8") if "--body-file" in args else option("--body")
     done(create(option("--repo"), option("--head"), option("--base"), option("--title"), body)["url"])
 if args[:2] == ["pr", "view"]:
@@ -236,13 +238,16 @@ class _EarlyDriverBase(_FakeGitHubBase):
 
     flagged = False
 
+    def _forbid_self_merge(self) -> None:
+        _, doc = policy_docs(REPO_KEY)
+        doc["repos"][REPO_KEY]["no_self_merge"] = True
+        doc["sha256"] = policy_digest(doc)
+        (self.cfg_dir / "repo-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+
     def _assert_no_early_pull_request(self, *extra_args: str) -> None:
         tips = self._setup_attempts(["one\n"], ["approve"])
         if self.flagged:
-            _, doc = policy_docs(REPO_KEY)
-            doc["repos"][REPO_KEY]["no_self_merge"] = True
-            doc["sha256"] = policy_digest(doc)
-            (self.cfg_dir / "repo-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+            self._forbid_self_merge()
         proc = self._run_with_verify("r", tips[1], VERIFY, extra_args)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         github = self._github()
@@ -370,6 +375,35 @@ class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
         self.assertEqual(len(self._writer_dispatches()), 1)
         self.assertIn("already_accepted", drive().stderr)
         self.assertEqual(self._github(), github)
+
+    def test_resume_opens_the_missing_pull_request_when_the_product_bot_merges(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        self._forbid_self_merge()
+        self._set_faults("create")
+        stopped = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        self.assertIn("gh_pr_create_failed", stopped.stderr)
+        self.assertEqual((self._github()["pulls"], self._pr_rows()), ([], []))
+
+        self._set_faults()
+        resumed = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        github = self._github()
+        self.assertEqual(len(github["pulls"]), 1)
+        self._assert_delivered(github["pulls"][0], tips[1], "workro/r-impl")
+        self.assertEqual(github["branches"], {})
+        events = ledger.Ledger(str(self.state_dir)).read_events()
+        self.assertEqual([row["type"] for row in events if row.get("node") == "r-impl"
+                          and row["type"] in ("accept", "pr_open_failed", "pr_opened")],
+                         ["accept", "pr_open_failed", "pr_opened"])
+        self.assertEqual(len(self._writer_dispatches()), 1)
+
+        again = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(again.returncode, 1, again.stderr)
+        self.assertIn("already_accepted", again.stderr)
+        self.assertEqual(self._github(), github)
+        self.assertEqual(len(self._pr_rows()), 1)
+        self.assertEqual(len(self._writer_dispatches()), 1)
 
     def test_human_stop_closes_the_pull_request_after_a_head_mismatch_voids_accept(self) -> None:
         tips = self._setup_attempts(["one\n", "two\n", "three\n"], ["reject:", "reject:", "approve"])
@@ -528,6 +562,10 @@ class EarlyPullRequestStepTests(_FakeGitHubBase, unittest.TestCase):
         self.assertEqual(self._states(), [(REPO_KEY, "open")])
         for entry in ({REPO_KEY: {"no_self_merge": False}}, {}):
             self.assertFalse(self._early(policy={"repos": entry}).enabled)
+        calls = self._github()["calls"]
+        self._record(type="route", placement="agy_cloud")
+        self._early(policy={"repos": {REPO_KEY: {"no_self_merge": True}}}).stop()
+        self.assertEqual(self._github()["calls"], calls)
 
     def test_patterns_that_cover_a_workflow_file(self) -> None:
         for pattern in (".github/workflows/ci.yml", ".github/workflows", ".github/**", "**", "**/*.yml",

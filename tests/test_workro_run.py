@@ -2778,13 +2778,15 @@ class _WorkroRunRealEndToEndBase:
         return tip
 
     def _assert_e11_resume_proc(self, proc) -> None:
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("remote accept guard refused e11-impl: already_accepted", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), f"https://github.com/{REPO_KEY}/pull/101")
 
     def _assert_e11_resume(self, env5, tip5, ev_before, ev_after) -> None:
-        # Without rerun reuse: the resume re-verifies, then refuses a second accept and opens no PR.
+        # The resume re-verifies, keeps the one accept and the one writer, and opens the missing PR.
         self.assertEqual(sum(e["type"] == "accept" and e.get("node") == "e11-impl" for e in ev_after), 1)
-        self.assertFalse(any(e["type"] == "pr_opened" for e in ev_after[ev_before:]))
+        self.assertEqual(sum(e["type"] == "submit" and e.get("node") == "e11-impl" for e in ev_after), 1)
+        self.assertEqual([e["sha"] for e in ev_after if e["type"] == "pr_opened"], [tip5])
+        self.assertEqual([e["sha"] for e in ev_after[ev_before:] if e["type"] == "pr_opened"], [tip5])
 
     def _setup_multi_lane_stack(self, *, branches: dict[str, str], include_local_codex: bool = False, dispatch_script=FAKE_AGY_DISPATCH):
         tips, diffs = {}, {}
