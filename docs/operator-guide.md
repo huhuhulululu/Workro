@@ -494,7 +494,8 @@ Next command: WORKRO_CONFIG_DIR=/path/to/workro-config workro --state-dir /path/
 
 - 列在 `cursor_cloud.environments` 里的通道不接审查；`cursor_cloud` 配置读不出或没有派发脚本时，所有 Cursor 通道都不接审查。
 - 确定没有启动的审查记一行 `dispatch_failed`，换到下一条通道；启动结果不明（`unknown_submitted`）仍停下等人核实。
-- 裁决不可用（`review_unparseable`）、缺失或迟到时换下一位审查者。裁决已推送但 git 读取失败时，回收以 `cursor_fetch_failed` 拒收且不写账本，重跑 `workro collect <node>` 会读到同一份裁决。
+- 回收按派发时记录的截止时间等待。到期时审查分支仍指向被审提交，记为裁决缺失（`review_verdict_missing`）。裁决缺失、迟到或不可用（`review_unparseable`）时换下一位审查者。
+- 截止前连续两次看到同一个裁决提交后，引擎将其 SHA 和确认时间保存到 `cursor_meta`。Git 读取失败时，回收以 `cursor_fetch_failed` 拒收且不写账本。即使已过截止时间，重跑 `workro collect <node>` 仍可读取该提交，拉取时会核对远端分支头是否与保存的 SHA 一致。
 
 ### 9.1 运维配置键与入口约束（`cursor_cloud.load_cursor_cloud_config`、`cursor_cloud._valid_script`）
 

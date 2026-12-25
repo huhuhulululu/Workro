@@ -2359,9 +2359,17 @@ def _read_git_blob_bytes(git_cmd: str, bare: str, obj_spec: str, home: str, scra
     except Exception:
         return None, "fetch_failed"
 
-def _verify_and_read_review_verdict(git_cmd: str, url: str, branch: str, commit_sha: str, receipt_sha: str, verdict_file: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
+def _verify_and_read_review_verdict(git_cmd: str, url: str, branch: str, commit_sha: str, receipt_sha: str, verdict_file: str, state_dir: str, repo_roots: Sequence[str], git_runner, timeout: float, *, push_credential=None, cursor_review: bool = False) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
     ok = lambda pair: not pair[1] and pair[0] is not None and pair[0].returncode == 0
     obj_spec = f"{commit_sha}:{verdict_file}"
+
+    def filtered_out(bare, run, probe, blob_sha):
+        # A failed cat-file -e alone cannot distinguish an omitted blob from a read error.
+        if probe[1] or probe[0] is None or probe[0].returncode not in (1, 128):
+            return False
+        listing = run("-C", bare, "rev-list", "--objects", "--missing=print", "--no-object-names", commit_sha, "--", verdict_file)
+        return ok(listing) and f"?{blob_sha}" in listing[0].stdout.splitlines()
+
     def _read_checked(bare: str, home: str, scratch: str, run) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
         if not ok(ctype := run("-C", bare, "cat-file", "-t", obj_spec)): return None, "fetch_failed", None
         if ctype[0].stdout.strip() != "blob": return None, "not_blob", None
@@ -2388,15 +2396,19 @@ def _verify_and_read_review_verdict(git_cmd: str, url: str, branch: str, commit_
         if old_mode != "000000" or status != "A": return None, "extra_or_missing_files", None
         if path != verdict_file: return None, "wrong_verdict_file", None
         if new_mode != "100644": return None, "wrong_file_mode", None
-        if ok(run("-C", bare, "cat-file", "-e", obj_spec)):
+        if ok(probe := run("-C", bare, "cat-file", "-e", obj_spec)):
             return _read_checked(bare, home, scratch, run)
+        blob_sha = out.partition("\x00")[0].split()[3]  # New object in the sole validated raw diff row.
+        if cursor_review and not filtered_out(bare, run, probe, blob_sha):
+            return None, "fetch_failed", None
 
     with _fetched_bare(git_cmd, url, branch, commit_sha, state_dir, repo_roots, git_runner, timeout, push_credential=push_credential, extra_fetch_args=("--depth=1", f"--filter=blob:limit={REVIEW_VERDICT_MAX_BYTES + 1}")) as (bare2, home2, scratch2, run2, ferr2):
         if ferr2 in _CRED_REFUSE_ERRORS: return None, None, ferr2
         if ferr2: return None, ("fetch_failed" if ferr2 == "cursor_fetch_failed" else "stale_or_wrong_tip"), None
-        if not ok(found := run2("-C", bare2, "cat-file", "-e", obj_spec)):
-            # 1 and 128 are a blob that the size filter left out. Any other end is a git that broke off.
-            return None, ("oversize" if not found[1] and found[0] is not None and found[0].returncode in (1, 128) else "fetch_failed"), None
+        if not ok(probe := run2("-C", bare2, "cat-file", "-e", obj_spec)):
+            if cursor_review and not filtered_out(bare2, run2, probe, blob_sha):
+                return None, "fetch_failed", None
+            return None, "oversize", None
         return _read_checked(bare2, home2, scratch2, run2)
 
 def _claude_review_unparseable_reason(detail: Optional[str]) -> str:
@@ -2485,6 +2497,30 @@ def _materialize_claude_review_verdict(
         return None, "review_verdict_write_failed", None
 
 
+def _cursor_review_head(state_dir, ex, submit, *, head=None, seen_at=None) -> Tuple[Optional[str], Optional[str]]:
+    """Read the pinned head, or save the first on-time observation under the caller's ledger lock."""
+    try:
+        path = pathlib.Path(_meta_path(state_dir, ex.task_id, ex.node_id, ex.attempt_id))
+        meta = policy.read_config_object(path, allow_checkout=True)
+        binding = ("review_nonce", "receipt_sha", "review_verdict_file", "dispatched_agent_id", "expires_at")
+        if any(meta.get(key) != submit.get(key) for key in binding):
+            return None, "invalid_cursor_meta"
+        if "review_head" in meta:
+            head, seen_at = meta["review_head"], meta.get("review_head_seen_at")
+        elif head is None:
+            return None, None
+        if (not _valid_canonical_sha(head) or head == submit["receipt_sha"]
+                or type(seen_at) not in (int, float) or type(submit.get("timestamp")) not in (int, float)
+                or not submit["timestamp"] <= seen_at <= submit["expires_at"]):
+            return None, "invalid_cursor_meta"
+        if "review_head" not in meta:
+            meta.update(review_head=head, review_head_seen_at=seen_at)
+            remote_adapter._write_json(path, meta)
+        return head, None
+    except (OSError, ValueError):
+        return None, "invalid_cursor_meta"
+
+
 def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger, timeout_s: Optional[float] = None, poll_s: Optional[float] = None, placement: Optional[str] = None, config_dir=None, git_runner=None, now=None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None, reported_agent_id: Optional[str] = None) -> CloudReviewCollectResult:
     """Collect a cloud review verdict from the recorded branch via shared poll/fetch plumbing and cat-file."""
     if isinstance(dispatch_result, CloudReviewDispatchResult):
@@ -2514,19 +2550,44 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
         ev_kw: Dict[str, Any] = dict(state=ev_st, status=ev_st, reason=reason, exit_code=exit_code, review_verdict=out_v, **closed, **({"commit": out_commit} if out_commit is not None else {}), **({"review_findings": out_findings} if out_findings else {}), **({"report_path": report_path} if report_path is not None else {}))
         if (re_err := _record_collect_receipt(ledger, ex, eff_pl, submit_ts, rec_ts_val, start_m, mono, ev_kw, sub_ev=sub_ev)): return refuse(re_err)
         return CloudReviewCollectResult(outcome, approved, out_v, reason, detail, aid, tid, rec_branch, out_commit, exit_code, (tuple(out_findings) if out_findings else None), True, report_path)
-    if rec_exp is None or ts > rec_exp:
+    commit_sha = None
+    if not claude and rec_exp is not None:
+        commit_sha, err = _cursor_review_head(state_dir, ex, sub_ev)
+        if err: return refuse(err)
+    if rec_exp is None or (ts > rec_exp and commit_sha is None):
         return _record((ts if now is not None else time.time()), "late", False, "late", "review_verdict_late", 1, "failed")
     if reported_agent_id is not None and (not _valid_agent_id(reported_agent_id) or not secrets.compare_digest(reported_agent_id, rec_aid)):
         bad_reason = _claude_review_unparseable_reason("agent_mismatch") if claude else "review_unparseable"
         return _record((ts if now is not None else time.time()), "unparseable", False, "unparseable", bad_reason, 1, "failed", "agent_mismatch")
-    commit_sha, poll_err = _poll_until_stable(lcfg.git_cmd, url, rec_branch, git_runner, float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s), float(cfg["poll_s"] if poll_s is None else poll_s), repo_roots, mono, slp, push_credential=lcfg.push_credential, start_sha=None if claude else rec_sha)
-    if poll_err: return refuse(poll_err)
-    rec_ts = (ts + max(0.0, mono() - start_m)) if now is not None else time.time()
-    if rec_ts > rec_exp:
-        return _record(rec_ts, "late", False, "late", "review_verdict_late", 1, "failed")
+    rec_ts = ts
     if commit_sha is None:
-        return _record(rec_ts, "missing", False, "missing", "review_verdict_missing", 124, "failed")
-    raw_bytes, udetail, cred_err = _verify_and_read_review_verdict(lcfg.git_cmd, url, rec_branch, commit_sha, rec_sha, rec_vf, state_dir, repo_roots, git_runner, accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential)
+        wait = float(cfg["wait_timeout_s"] if timeout_s is None else timeout_s)
+        if not claude and timeout_s is None:
+            wait = min(wait, rec_exp - ts)
+        commit_sha, poll_err = _poll_until_stable(
+            lcfg.git_cmd, url, rec_branch, git_runner, wait, float(cfg["poll_s"] if poll_s is None else poll_s),
+            repo_roots, mono, slp, push_credential=lcfg.push_credential, start_sha=None if claude else rec_sha,
+        )
+        if poll_err: return refuse(poll_err)
+        rec_ts = (ts + max(0.0, mono() - start_m)) if now is not None else time.time()
+        late = rec_ts > rec_exp and (claude or commit_sha is not None)
+        if late:
+            commit_sha = None
+        # Another collector may have seen a stable Cursor head while this one was polling.
+        with ledger.exclusive_lock():
+            if not claude:
+                commit_sha, err = _cursor_review_head(state_dir, ex, sub_ev, head=commit_sha, seen_at=rec_ts)
+                if err: return refuse(err)
+            if commit_sha is None:
+                if late:
+                    return _record(rec_ts, "late", False, "late", "review_verdict_late", 1, "failed")
+                return _record(rec_ts, "missing", False, "missing", "review_verdict_missing", 124, "failed")
+    raw_bytes, udetail, cred_err = _verify_and_read_review_verdict(
+        lcfg.git_cmd, url, rec_branch, commit_sha, rec_sha, rec_vf, state_dir, repo_roots, git_runner,
+        accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential, cursor_review=not claude,
+    )
+    if udetail == "stale_or_wrong_tip" and rec_ts > rec_exp:
+        return _record(rec_ts, "late", False, "late", "review_verdict_late", 1, "failed")
     if cred_err in _CRED_REFUSE_ERRORS: return refuse(cred_err)
     # The pushed verdict is still there: write no row, so that the next collect reads it again.
     if udetail == "fetch_failed" and not claude: return refuse(_FETCH_NO_ANSWER)

@@ -6,6 +6,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import unittest
 from typing import Any, Dict, List, Optional, Tuple
@@ -1214,6 +1215,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         malformed_cases += [
             ("first_fetch_fails", good, "invalid_review_verdict", "fetch_failed"),
             ("second_fetch_fails", good, "invalid_review_verdict", "invalid_review_verdict"),
+            ("filtered_probe_interrupted", good, "invalid_review_verdict_size", "oversize"),
         ]
         lost_fetch = {"first_fetch_fails": 1, "second_fetch_fails": 2}
         for label, files_fn, expected_reason, expected_detail in malformed_cases:
@@ -1225,6 +1227,9 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 nonce, rev_branch = sub["review_nonce"], sub["branch"]
                 self._push_commit(rev_branch, parent_ref=self.receipt_sha, files=files_fn(nonce), tag=label)
                 git = self._git_failing_at("fetch", lost_fetch[label]) if label in lost_fetch else None
+                if label == "filtered_probe_interrupted":
+                    self.git(self.bare_remote, "config", "uploadpack.allowFilter", "true")
+                    git = self._git_failing_at("cat-file", "-e", 2, returncode=-signal.SIGTERM)
                 code_c, col = self._collect_review(git)
                 self.assertEqual((code_c, col["collected"], col["status"], col["approved"]), (1, False, "failed", False), col)
                 self.assertEqual((col["reason"], col["detail"]), (expected_reason, expected_detail), col)
@@ -1271,7 +1276,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
                 self.assertIn(col["reason"], workro_dispatch._REVIEW_DEAD_REASONS)
                 self.assertIn("claude-cloud", workro_dispatch.failed_lanes(ledger.read_events(), "rev-1", 2))
 
-    def _git_failing_at(self, *words_and_nth: Any, on_ls_remote: Any = None) -> Any:
+    def _git_failing_at(self, *words_and_nth: Any, on_ls_remote: Any = None, returncode: int = 128) -> Any:
         """Real git without the fake-clock timeout. The nth command that holds the given words fails."""
         *words, nth = words_and_nth
         seen = {"match": 0, "ls-remote": 0}
@@ -1283,7 +1288,7 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
             if words and all(word in cmd for word in words):
                 seen["match"] += 1
                 if seen["match"] == nth:
-                    return 128, b"", b"synthetic failure"
+                    return returncode, b"", b"synthetic failure"
             p = subprocess.run(list(cmd), cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
             return p.returncode, p.stdout, p.stderr
 
@@ -1330,6 +1335,54 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
     def _push_verdict(self, sub: Dict[str, Any], verdict: str) -> str:
         body = self._verdict_bytes(verdict, sub["review_nonce"], self.receipt_sha, ["F1: bug"])
         return self._push_commit(sub["branch"], parent_ref=self.receipt_sha, files={sub["review_verdict_file"]: body}, tag="verdict")
+
+    def test_cursor_failed_blob_probe_preserves_reject(self) -> None:
+        self._start_cursor_review()
+        _, _, sub = self._dispatch_claude_review_via_cli()
+        tip = self._push_verdict(sub, "REJECT")
+        before = self.ledger_bytes()
+        for nth, filtered in ((2, "true"), (1, "false")):
+            with self.subTest(probe=nth):
+                self.git(self.bare_remote, "config", "uploadpack.allowFilter", filtered)
+                code, col = self._collect_review(self._git_failing_at("cat-file", "-e", nth))
+                self.assertEqual((code, col["outcome"], col["reason"]), (1, "refused", "cursor_fetch_failed"), col)
+                self.assertEqual(self.ledger_bytes(), before)
+        self.git(self.bare_remote, "config", "uploadpack.allowFilter", "true")
+        code, col = self._collect_review(self._git_failing_at(0))
+        self.assertEqual((code, col["reason"], col["commit"]), (0, "review_rejected", tip), col)
+
+    def test_cursor_retry_reads_only_the_head_seen_before_expiry(self) -> None:
+        for delay, replaced in ((0.25, False), (2.0, False), (2.0, True)):
+            with self.subTest(delay=delay, replaced=replaced):
+                self.tearDown()
+                self.setUp()
+                self._start_cursor_review()
+                _, _, sub = self._dispatch_claude_review_via_cli()
+                tip = self._push_verdict(sub, "REJECT")
+                before = self.ledger_bytes()
+                _, mono, slp = self._fake_clock(sub["expires_at"] - 2.0)
+                code, col = self._collect_review(self._git_failing_at("fetch", 1), now=mono(), monotonic_fn=mono, sleep_fn=slp)
+                self.assertEqual((code, col["reason"], mono()), (1, "cursor_fetch_failed", sub["expires_at"] - 1.0), col)
+                self.assertEqual(self.ledger_bytes(), before)
+                slp(delay)
+                if replaced:
+                    self.git(self.bare_remote, "update-ref", "-d", f"refs/heads/{sub['branch']}")
+                    self._push_verdict(sub, "APPROVE")
+                code, col = self._collect_review(self._git_failing_at(0), now=mono(), monotonic_fn=mono, sleep_fn=slp)
+                if replaced:
+                    self.assertEqual((code, col["reason"]), (1, "review_verdict_late"), col)
+                else:
+                    self.assertEqual((code, col["reason"], col["commit"]), (0, "review_rejected", tip), col)
+
+    def test_cursor_start_commit_only_is_missing_at_the_submit_deadline(self) -> None:
+        _, ledger = self._start_cursor_review()
+        _, _, sub = self._dispatch_claude_review_via_cli()
+        self.git(self.bare_remote, "update-ref", f"refs/heads/{sub['branch']}", self.receipt_sha)
+        _, mono, slp = self._fake_clock(sub["expires_at"] - 20.0)
+        code, col = self._collect_review(self._git_failing_at(0), now=mono(), monotonic_fn=mono, sleep_fn=slp)
+        self.assertEqual((code, col["reason"], mono()), (1, "review_verdict_missing", sub["expires_at"]), col)
+        _, receipt, _ = workro_dispatch.latest_node(ledger.read_events(), "rev-1")
+        self.assertEqual((receipt["status"], receipt["reason"]), ("failed", "review_verdict_missing"))
 
     def test_cursor_review_runs_through_the_real_script_or_leaves_the_lane(self) -> None:
         failures = lambda ledger: [ev for ev in ledger.read_events() if ev.get("type") == "dispatch_failed"]
