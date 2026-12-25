@@ -35,6 +35,14 @@ cat "$state/entry/$run/journal.json"
 
 `journal.json` 里 `phase` 依次为 `handoff`、`split`、`drive`、`ship`，`status`/`reason`/`next_command` 说明进展，末阶段 `done` 即完成。
 
+`done` 不一定表示已经上线。运行以 `done` 结束时，消息标题、报告首行和末行 JSON 的 `outcome` 会写明结果，是下面三种文字之一：
+
+- `live`：全部 PR 已合并，并已在配置的主机上线。
+- `handed in, NOT merged: the bot of this repository must check and merge the open pull requests`：只交回了 PR，至少有一个在运行结束时没有合并记录，接下来由该仓库的 bot 检查并合并。
+- `merged, not deployed by this run`：全部 PR 已合并，但本次运行没有把它们全部部署上线。
+
+这段文字是运行结束时记录的状态，之后续跑已结束的运行只会重复它，不会重新读取 PR。
+
 在自动合并的工作流仓库中，每次运行只把下一个已签名的 PR 放入本机队列。上线前和等锁重试时，若同仓库还有其他可用的 PR，就按入队顺序合成一批（共 2 到 4 个），否则立即单独上线。
 合批的头提交仍需同时取得 `88/review` 和 `88/blind` 签名。若查明本次 PR 未随批次合并，运行会输出原因并改为单独上线。
 

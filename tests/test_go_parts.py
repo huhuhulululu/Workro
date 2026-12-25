@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -48,7 +49,7 @@ class PartsTests(unittest.TestCase):
         self.cfg.mkdir()
         self.specs, self.repo = FAN, REPO
         self.started, self.processes, self.steps, self.sent, self.splits, self.drives = [], {}, [], [], [], []
-        self.sessions = {}
+        self.sessions, self.subjects = {}, []
         self.pulls, self.contains, self.base_reads, self.on_start = {}, True, 0, lambda name: None
         done = dict(phase="handoff", status="done", reason="", next_command="", updates={})
         stubs = dict(
@@ -130,6 +131,7 @@ class PartsTests(unittest.TestCase):
 
     def orca(self, argv, **kwargs):
         value = lambda flag: argv[argv.index(flag) + 1]
+        self.subjects.append(value("--subject"))
         self.sent.append(Path(value("--body-file")).read_text(encoding="utf-8"))
         return SimpleNamespace(returncode=0, stdout=b'{"ok": true}', stderr=b"")
 
@@ -272,6 +274,44 @@ class PartsTests(unittest.TestCase):
         self.steps = [lambda: self.land("b")]
         self.assert_done(self.resume())
         self.assertEqual((self.started, len(self.splits)), (["a", "b", "c", "b", "b"], 1))
+
+    def assert_outcome(self, doc, text, reason, links):
+        self.assertEqual(doc["outcome"], text)
+        self.assertEqual(self.subjects[-1], f"{self.repo} {text}")
+        first = self.sent[-1].splitlines()[0]
+        self.assertTrue(first.startswith(f"{self.repo} {text} ({reason}); next: "), first)
+        for pr in links:
+            self.assertIn(self.link(pr, self.repo), first)
+
+    def test_done_split_order_says_whether_every_part_is_live(self):
+        handed_in = "handed in, NOT merged: the bot of this repository must check and merge the open pull requests"
+
+        def land_open(name):
+            self.open(name)
+            self.merge(name)
+
+        for repo, finish_b, text in ((REPO, self.land, "live"), (PRODUCT, self.open, handed_in),
+                                     (PRODUCT, land_open, "merged, not deployed by this run")):
+            with self.subTest(text=text):
+                shutil.rmtree(self.root / "state", ignore_errors=True)
+                self.repo, self.specs = repo, TWO
+                finish_a = self.land if repo == REPO else land_open
+                self.steps = [lambda: self.refuse("b")]
+                doc = self.begin()
+                self.assert_open(doc)
+                self.assertNotIn("outcome", doc)
+                finish_a("a")
+                self.steps = [lambda: finish_b("b")]
+                doc = self.resume()
+                self.assert_done(doc)
+                self.assert_outcome(doc, text, "parts_done", (7, 8))
+
+    def test_single_run_in_the_workflow_repo_says_live(self):
+        self.specs = [{"id": "a"}]
+        doc = self.begin()
+        self.assertEqual((doc["phase"], doc["status"], doc["reason"], doc["outcome"]), ("ship", "done", "ok", "live"))
+        report = (self.order / "report.md").read_text()
+        self.assertEqual(report.splitlines()[0], f"{REPO} live (ok); next: {self.link(7)}.")
 
     def test_goal_and_risk_of_a_part(self):
         self.specs = [{"id": "a", "risk": "high"}, {"id": "b", "risk": "small"}]

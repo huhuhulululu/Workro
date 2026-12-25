@@ -17,7 +17,7 @@ _SESSION_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _REQUIRED = ("phase", "state", "reason", "repo")
 _OPT_STR = ("head", "merge_commit", "resume_command", "next_step")
-_ALLOWED = frozenset((*_REQUIRED, "pr", *_OPT_STR, "hosts"))
+_ALLOWED = frozenset((*_REQUIRED, "outcome", "pr", *_OPT_STR, "hosts"))
 _HOST_KEYS = ("label", "commit", "drift", "release_hash")
 _VALID_TYPES = frozenset({
     "status", "dispatch", "worker_done", "merge_ready",
@@ -94,6 +94,11 @@ def _utc_written_line() -> str:
     return f"Written at {stamp} (UTC)\n"
 
 
+def _headline(fields: Mapping[str, Any]) -> str:
+    """Name the repo and its outcome, or its phase and state if the report has no outcome."""
+    return f"{fields['repo']} {fields.get('outcome') or fields['phase'] + ' ' + fields['state']}"
+
+
 def _render_report(fields: Mapping[str, Any]) -> str:
     if not isinstance(fields, Mapping):
         raise ValueError("fields: expected mapping")
@@ -109,7 +114,9 @@ def _render_report(fields: Mapping[str, Any]) -> str:
     opt = {k: _check_str(fields[k], k) for k in _OPT_STR if fields.get(k) is not None}
     hosts = _check_hosts(fields["hosts"]) if fields.get("hosts") is not None else []
 
-    summary = f"{req['repo']} {req['phase']} {req['state']} ({req['reason']})"
+    if fields.get("outcome") is not None:
+        _check_str(fields["outcome"], "outcome")
+    summary = f"{_headline(fields)} ({req['reason']})"
     step = opt.get("next_step")
     first = f"{summary}; next: {step}{'' if step[-1] in '.!?' else '.'}" if step else f"{summary}."
     lines = [first, "", *(f"- {k}: {req[k]}" for k in ("repo", "phase", "state", "reason"))]
@@ -150,7 +157,8 @@ def write_report(run_dir: Union[str, Path], fields: Mapping[str, Any]) -> Path:
     """Validate fixed report fields and atomically write report.md (mode 0600).
 
     Required: phase, state, reason, repo. Optional: pr, head, merge_commit,
-    hosts (label, commit, drift, release_hash), resume_command, next_step.
+    hosts (label, commit, drift, release_hash), resume_command, next_step, and
+    outcome, which replaces phase and state in the first line and the subject.
     Raises ValueError naming the field before touching report.md.
     """
     report_path = Path(run_dir) / "report.md"
@@ -307,7 +315,7 @@ def notify(
         _save(_SendResult("failed", "invalid_orca_cli_command"))
         return "failed"
     orca_cmd = (raw_cmd or "").strip() or "orca"
-    subj = subject if subject is not None else f"{fields['repo']} {fields['phase']} {fields['state']}"
+    subj = subject if subject is not None else _headline(fields)
 
     def send(destination: str, timeout: float) -> _SendResult:
         argv = [orca_cmd, "orchestration", "send", "--to", destination, "--type", message_type,

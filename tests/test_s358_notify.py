@@ -95,6 +95,23 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(calls[0]["body"], report_text)
             self.assertIn("next: sign off PR #7", report_text.splitlines()[0])
 
+    def test_subject_and_first_line_say_the_outcome_in_place_of_phase_and_state(self):
+        from workro import notify
+
+        lines = ["", "- repo: example/demo", "- phase: ship", "- state: succeeded", "- reason: ok", "- next_step: LINK"]
+        for name, extra, subject, first in (
+            ("with", {"outcome": "live"}, "example/demo live", "example/demo live (ok); next: LINK."),
+            ("without", {}, "example/demo ship succeeded", "example/demo ship succeeded (ok); next: LINK."),
+        ):
+            with self.subTest(case=name):
+                notify.notify(self.root / name, _fields(reason="ok", next_step="LINK", **extra), "origin-1", "handoff",
+                              env=self._env())
+                call = self._calls()[-1]
+                self.assertEqual(call["argv"][call["argv"].index("--subject") + 1], subject)
+                self.assertEqual(call["body"].splitlines()[:-1], [first, *lines])
+        with self.assertRaisesRegex(ValueError, "outcome"):
+            notify.write_report(self.root / "bad", _fields(outcome="two\nlines"))
+
     def test_t2_same_session_and_no_origin_skip_send_and_print_report(self):
         from workro import notify
 

@@ -234,6 +234,27 @@ class BotRepoTests(unittest.TestCase):
         self.assertEqual([child.get("pr_url") for child in self.journal()["children"]], [link(7), None])
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_done_run_says_whether_its_pull_requests_are_merged(self):
+        handed_in = "handed in, NOT merged: the bot of this repository must check and merge the open pull requests"
+        for merged, text in (((), handed_in), ((7,), handed_in), ((7, 8), "merged, not deployed by this run")):
+            with self.subTest(merged=merged):
+                self.pulls.clear()
+                self.assertNotIn("outcome", self.begin())
+                for pr in merged:
+                    self.merge(pr)
+                doc = self.resume("ship", "done", "prs_open")
+                self.assertEqual(doc["outcome"], text)
+                first = f"{REPO} {text} (prs_open); next: {link(7)} {link(8)}."
+                self.assertEqual((self.run_dir / "report.md").read_text().splitlines()[0], first)
+                # A repeated letter has the same text.
+                record = self.run_dir / "notify.json"
+                record.write_text(json.dumps(dict(json.loads(record.read_text()), outcome="failed")))
+                (self.run_dir / "report.md").unlink()
+                with mock.patch.dict(os.environ, ORCA_AGENT_SESSION_ID="other-1"):
+                    self.assertEqual(self.resume("ship", "done", "prs_open"), doc)
+                self.assertEqual((self.run_dir / "report.md").read_text().splitlines()[0], first)
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_second_wave_waits_for_the_bot_merge(self):
         self.specs = CHAIN
         for local_only in (True, False):
