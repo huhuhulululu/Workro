@@ -431,17 +431,20 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("tests", collect_calls[0])
         self.assertIn("--ignore=tests/test_workro_run.py", collect_calls[0])
         self.assertIn("tests/test_workro_run.py", collect_calls[1])
-        self.assertEqual(len(run_calls), 5)
+        # Each of the five shares runs its suite with xdist first, then its serial cases alone.
+        self.assertEqual(len(run_calls), 10)
         self.assertFalse(any(a.startswith("--deselect") for call in calls for a in call))
-        for call in run_calls[:2]:
-            self.assertNotIn("-n", call)
-            targets = [a for a in call if a.startswith("tests/")]
-            self.assertTrue(targets and all(t.startswith("tests/test_workro_run.py::") for t in targets))
-        for call in run_calls[2:]:
+        for call in run_calls[::2]:
             self.assertIn("-n", call)
             self.assertIn("loadfile", call)
             targets = [a for a in call if a.startswith("tests/")]
+            self.assertTrue(targets)
             self.assertFalse(any(t == "tests/test_workro_run.py" or t.startswith("tests/test_workro_run.py::") for t in targets))
+        for call in run_calls[1::2]:
+            self.assertNotIn("-n", call)
+            self.assertNotIn("--dist", call)
+            targets = [a for a in call if a.startswith("tests/")]
+            self.assertTrue(targets and all(t.startswith("tests/test_workro_run.py::") for t in targets))
 
     def test_fail_on_skip_still_applies_to_every_non_pr_job(self):
         for report in ("parallel.xml", "serial.xml"):

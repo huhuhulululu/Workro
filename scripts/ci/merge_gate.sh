@@ -5,15 +5,18 @@ set -euo pipefail
 # indexes, plan, part, or join. WORKRO_GATE_PART_COUNT overrides the default of 8 parts
 # (1 for single-part CI selections, or >= 3 for fan-out).
 PART_COUNT=8
-# A timed whole file that needs its own part gets a line "# weight <path> <positive-integer>".
+# A timed whole file that weighs more than its case count gets a line
+# "# weight <path> <positive-integer>".
 # A line "# weight <node-id> <seconds>" holds the measured time of one case of the two files that
 # are planned by case. The lines may be old: a missing case gets a middle weight and an unknown
 # name is ignored.
 # gate-weights: start
+# weight tests/test_s9_vm_writer_e2e.py 65
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_kill_resume_refusals_and_old_journals 76
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_fanout_fanin 74
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_three_waves_risk_checkout_and_no_deps 66
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_kills_refusals_hard_deps_and_disabled_repo 63
+# weight tests/test_s1b_go.py::GoDeployCheckoutTests::test_base_sha_not_called_when_deploy_is_not_ok 55
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_crash_recovery_base_and_old_journals 49
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_pointer_move_waves_ship_and_same_wave_overlap 45
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_e2e_sentence_to_deploy_by_hand_no_automerge 45
@@ -468,17 +471,6 @@ def parse_selection(selection_path, scratch):
     (scratch / 'requested').write_text(canonical(unique), encoding='utf-8')
 
 
-def suite_part_indexes(files):
-    if PART_COUNT == 1:
-        return range(1)
-    # The full gate reserves two serial shares. A PR can select just one
-    # serial case, or none, so release unused shares to the suite.
-    serial_count = min(2, files.get(SERIAL_FILE, 0)) if CHECKOUT_MODE else 2
-    if files.get(SPLIT_FILE, 0) >= 2:
-        serial_count = min(serial_count, PART_COUNT - 2)
-    return range(serial_count, PART_COUNT)
-
-
 def deal_cases(cases, weights, load, parts):
     """Give each case, longest first, to the part with the least seconds."""
     timed = [(weights.get(node_id, MIDDLE_SECONDS[file_of(node_id)]), node_id) for node_id in cases]
@@ -491,9 +483,6 @@ def deal_cases(cases, weights, load, parts):
 def pack(collected, weights, partial_files=()):
     parts = [{'index': index, 'files': [], 'cases': [], 'leak': index == LEAK_INDEX} for index in range(PART_COUNT)]
     counts = Counter(file_of(node_id) for node_id in collected)
-    suite_indexes = suite_part_indexes(counts)
-    serial = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
-    deal_cases(serial, weights, dict.fromkeys(range(max(1, suite_indexes.start)), 0), parts)
     partial_set = set(partial_files)
     partial_by_file = {}
     for node_id in collected:
@@ -501,43 +490,31 @@ def pack(collected, weights, partial_files=()):
         if path in partial_set:
             partial_by_file.setdefault(path, []).append(node_id)
     split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
-    # One worker of a part runs all its split cases in turn, so balance their
-    # seconds alone. The other files run beside them and are dealt afterwards.
-    long_load = dict.fromkeys(suite_indexes, 0)
-    load = dict.fromkeys(suite_indexes, 0)
+    serial_cases = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
+    # One worker of a part runs all its split cases in turn, and its serial cases
+    # run alone after them, so balance the seconds of both together. The other
+    # files run beside the split cases and are dealt afterwards.
+    long_load = dict.fromkeys(range(PART_COUNT), 0)
+    load = dict.fromkeys(range(PART_COUNT), 0)
     placed = {SERIAL_FILE, SPLIT_FILE} | partial_set
     if split_cases and FIXTURE_FILE in counts:
-        first = suite_indexes[0]
         # Selecting methods still runs their class fixture. Keep those selectors
-        # together on the reserved part without expanding them to the whole file.
+        # together on the part of the leak scan without expanding them to the whole file.
         if FIXTURE_FILE in partial_by_file:
-            parts[first]['cases'].extend(partial_by_file.pop(FIXTURE_FILE))
+            parts[LEAK_INDEX]['cases'].extend(partial_by_file.pop(FIXTURE_FILE))
         else:
-            parts[first]['files'].append(FIXTURE_FILE)
-        long_load[first] = FIXTURE_SECONDS
-        load[first] = weights.get(FIXTURE_FILE, counts[FIXTURE_FILE])
+            parts[LEAK_INDEX]['files'].append(FIXTURE_FILE)
+        long_load[LEAK_INDEX] = FIXTURE_SECONDS
+        load[LEAK_INDEX] = weights.get(FIXTURE_FILE, counts[FIXTURE_FILE])
         placed.add(FIXTURE_FILE)
     deal_cases(split_cases, weights, long_load, parts)
-    if len(split_cases) >= 2 and len(suite_indexes) >= 2:
-        holders = [
-            index for index in suite_indexes
-            if any(file_of(nid) == SPLIT_FILE for nid in parts[index]['cases'])
-        ]
-        if len(holders) == 1:
-            src = holders[0]
-            moved = next(nid for nid in reversed(parts[src]['cases']) if file_of(nid) == SPLIT_FILE)
-            parts[src]['cases'].remove(moved)
-            dst = min((index for index in suite_indexes if index != src), key=lambda item: (long_load[item], item))
-            parts[dst]['cases'].append(moved)
-            seconds = weights.get(moved, MIDDLE_SECONDS[SPLIT_FILE])
-            long_load[src] -= seconds
-            long_load[dst] += seconds
+    deal_cases(serial_cases, weights, long_load, parts)
     items = [(weights.get(path, count), 0, path, None) for path, count in counts.items() if path not in placed]
     items += [(len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
     for cost, kind, name, cases in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
         # On a tie prefer the part with the fewest long seconds, so that a small
         # selection fills the parts without a long case first.
-        index = min(suite_indexes, key=lambda item: (load[item], long_load[item], item))
+        index = min(load, key=lambda item: (load[item], long_load[item], item))
         if kind == 0:
             parts[index]['files'].append(name)
         else:
@@ -575,7 +552,7 @@ def check_plan(plan):
         require(max(Counter(map(pair, collected)).values()) == 1, 'plan node ids share a JUnit identity')
         require(files == Counter(map(file_of, collected)), 'plan files do not match its node ids')
         require(partial_set <= set(files), 'plan partial files missing from collected tests')
-    suite_indexes = suite_part_indexes(files)
+    case_file_set = {SERIAL_FILE, SPLIT_FILE} | partial_set
     planned_files, planned_cases = [], []
     for index, part in enumerate(parts):
         require(type(part) is dict and set(part) == {'index', 'files', 'cases', 'leak'}
@@ -586,31 +563,23 @@ def check_plan(plan):
         require(part['leak'] is (index == LEAK_INDEX), f'plan part {index} has the wrong leak flag')
         if CHECKOUT_MODE and not DOCS_ONLY:
             require(part['files'] or part['cases'], f'plan part {index} has no assigned tests')
-        if index not in suite_indexes:
-            require(not part['files'], f'plan part {index} has the wrong kind')
-            require(all(file_of(nid) == SERIAL_FILE for nid in part['cases']),
-                    f'plan part {index} has non-serial cases')
-        else:
-            require(all(name not in (SERIAL_FILE, SPLIT_FILE) and name not in partial_set for name in part['files']),
-                    f'plan part {index} has a forbidden file')
-            allowed_case_files = {SPLIT_FILE} | partial_set | ({SERIAL_FILE} if PART_COUNT == 1 else set())
-            require(all(file_of(nid) in allowed_case_files for nid in part['cases']),
-                    f'plan part {index} has the wrong kind')
+        require(case_file_set.isdisjoint(part['files']), f'plan part {index} has a forbidden file')
+        require(all(file_of(nid) in case_file_set for nid in part['cases']),
+                f'plan part {index} has the wrong kind')
         planned_files += part['files']
         planned_cases += part['cases']
     if DOCS_ONLY:
         require(not planned_files and not planned_cases, 'docs-only plan must have empty parts')
         return
-    whole_expected = sorted(set(files) - {SERIAL_FILE, SPLIT_FILE} - partial_set)
+    whole_expected = sorted(set(files) - case_file_set)
     require(sorted(planned_files) == whole_expected, 'plan files are not a partition')
-    case_file_set = {SERIAL_FILE, SPLIT_FILE} | partial_set
     case_expected = [node_id for node_id in collected if file_of(node_id) in case_file_set]
     require(sorted(planned_cases) == case_expected, 'plan cases are not a partition')
     split_ids = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
     if len(split_ids) >= 2 and PART_COUNT > 1:
         split_parts = sum(
-            1 for index in suite_indexes
-            if any(file_of(nid) == SPLIT_FILE for nid in parts[index]['cases'])
+            1 for part in parts
+            if any(file_of(nid) == SPLIT_FILE for nid in part['cases'])
         )
         require(split_parts >= 2, 'split file is not spread across more than one part')
 
@@ -654,11 +623,8 @@ def write_share(path, run_id, attempt, tree, index, scratch):
     plan = read_plan(path, run_id, attempt, tree)
     part = plan['parts'][int(index)]
     scratch = Path(scratch)
-    if int(index) not in suite_part_indexes(plan['files']):
-        suite_items, serial_items = [], list(part['cases'])
-    else:
-        suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]
-        serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]
+    suite_items = list(part['files']) + [nid for nid in part['cases'] if file_of(nid) != SERIAL_FILE]
+    serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]
     (scratch / 'share-suite').write_bytes(b''.join(item.encode() + b'\0' for item in suite_items))
     (scratch / 'share-serial').write_bytes(b''.join(item.encode() + b'\0' for item in serial_items))
     if part['leak']:
