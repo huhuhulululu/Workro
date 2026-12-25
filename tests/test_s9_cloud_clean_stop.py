@@ -568,7 +568,7 @@ class S9CloudCleanStopAdapterTests(cc.ClaudeCloudAdapterTests):
     self._write_session(ledger.state_dir, res.dispatch_id, "finished")
     cres, _sleeps, after = self._collect(ledger, res, runner, timeout_s=12.0, poll_s=3.0)
     self.assertEqual((cres.outcome, cres.reason, cres.exit_code), ("needs_human", "needs_human", 20))
-    self.assertEqual([ev["type"] for ev in after], ["receipt"])
+    self.assertEqual([ev["type"] for ev in after], ["receipt", "worker_release"])
     self.assertEqual(after[0]["status"], "needs_human")
     self.assertIn("ask_lines", after[0])
 
