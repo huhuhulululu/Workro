@@ -2208,6 +2208,8 @@ def _run_sweep(args, deps):
                 signal.alarm(0)
                 signal.signal(signal.SIGALRM, previous)
     _emit(results)
+    sys.stdout.flush()
+    entry_sweep.delete_scratch(deps)  # The scan lock is free and the result is out, so nothing waits for this.
     return 0
 
 

@@ -6,13 +6,14 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import subprocess
 import sys
 import time
 
-from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, host_reservations, notify, orca_probe, ship, split_worker
+from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, exec_local, host_reservations, notify, orca_probe, ship, split_worker
 from .accept_core import _canonical_sha256
 from .accept_policy import ReviewRejected, load_review_state
 from .ledger import Ledger
@@ -737,3 +738,28 @@ def sweep(_repo, deps, executable, session_error):
         # A scan can be cut short, so show each action at once.
         print(f"workro go: {directory.name} {action}", file=sys.stderr, flush=True)
     return results
+
+
+def delete_scratch(deps):
+    """Delete the temporary files of each local attempt whose worker the ledger shows as released. Never raise."""
+    try:
+        state_dirs = deps.read_state_dirs()
+    except Exception as exc:
+        return print(f"workro go: could not look for temporary files ({type(exc).__name__})", file=sys.stderr)
+    for state_dir in state_dirs:
+        root = os.path.join(state_dir, "tmp")
+        try:
+            left = [os.path.join(root, name) for name in os.listdir(root)] if os.path.isdir(root) else []
+            events = host_reservations._read_ledger_events_readonly(state_dir, ignore_fragment=True) if left else []
+            over = {exec_local.scratch_path(state_dir, *map(event.get, ("graph", "node", "attempt", "placement"))) for event in events
+                    if event.get("type") == "worker_release" and event.get("status") in ("released", "stopped_and_released")}
+        except Exception as exc:
+            print(f"workro go: could not check {root} ({type(exc).__name__})", file=sys.stderr)
+            continue
+        for path in over.intersection(left):
+            try:
+                for folder, _, _ in () if os.path.islink(path) else os.walk(path):
+                    os.chmod(folder, 0o700)  # A read-only folder, for example of a module cache, keeps its files.
+                shutil.rmtree(path)
+            except (OSError, RecursionError) as exc:
+                print(f"workro go: could not delete {path} ({type(exc).__name__})", file=sys.stderr)

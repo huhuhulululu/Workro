@@ -568,6 +568,7 @@ class DeliveryEntryTests(CliFlowMixin, unittest.TestCase):
         )
         self.assertEqual(dcode, 0, drows)
         self.assertTrue(drows[0]["dispatched"] and drows[0]["status"] == "submitted")
+        self.assertIn(f"create it first: {self.state}/tmp/", Path(drows[0]["spec_file"]).read_text(encoding="utf-8"))
         ws_cmd = next(c for c, _ in rev_calls if c[:3] == ["orca", "orchestration", "worker-start"])
         self.assertEqual(ws_cmd[ws_cmd.index("--repo") + 1], f"id:{self.REPO_PROJECT_ID}")
         self.assertEqual(ws_cmd[ws_cmd.index("--worktree") + 1], "new-top-level")

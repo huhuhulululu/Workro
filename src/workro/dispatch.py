@@ -653,6 +653,13 @@ def _inflight_cap_exceeded(
     return False
 
 
+_SCRATCH_RULE = (
+    "\n\nPut every temporary file, folder or clone that you make outside the repository below this folder, and create it "
+    "first: {}\nIt is deleted after your task, so leave no result there and stop what you started from it. "
+    "Files whose path this task names stay where it says. If you cannot write there, work as usual."
+)
+
+
 def _compose_spec(raw: str, *, node_id: str, task_id: str, attempt_id: int, branch: str) -> str:
     return (f"{raw.strip()}\n\n---\nnode_id: {node_id}\ntask_id: {task_id}\n"
             f"attempt_id: {attempt_id}\nbranch: {branch}")
@@ -1489,6 +1496,8 @@ def dispatch_node(
     resolved_branch = branch if branch is not None else default_branch_for_node(node_id)
     cmd_runner = adapt_command_runner(runner)
     is_non_repo = node_type in _NON_REPO_NODE_TYPES
+    if target_placement == "local" and not is_non_repo:
+        raw_spec += _SCRATCH_RULE.format(exec_local.scratch_path(ledger.state_dir, task_id, node_id, initial_attempt, exec_lane))
     target_repo_key = None if is_non_repo else (node.get("repo") or handover.get("repo"))
     cfg: Optional[exec_local.LocalExecConfig] = None
     if is_non_repo: resolved_base = base_sha

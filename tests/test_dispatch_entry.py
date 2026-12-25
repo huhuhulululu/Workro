@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from workro import dispatch as workro_dispatch
-from workro import exec_local
+from workro import cli, exec_local
 from workro.ledger import Ledger, validate_event
 
 
@@ -875,6 +878,57 @@ class DispatchEntryTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(nxt_code, 0)
                 self.assertNotIn("impl-1", [r.get("node") for r in nxt_rows])
                 self.assertEqual(nxt_rows, [{"claimable": False, "message": "nothing claimable"}])
+
+    def test_sweep_deletes_the_temporary_files_of_a_released_worker_only(self) -> None:
+        # What Orca answers to release, stop and the second release.
+        for answers in ([0], [1, 0, 0], [1, 1]):
+            with self.subTest(answers=answers), patch.dict(os.environ):
+                self.tearDown()
+                self.setUp()
+                os.environ["WORKRO_STATE_DIR"] = self.state
+                self._prepare_routed_node()
+                (base_runner, _), live = self.make_runner(), answers[-1] == 1
+
+                def runner(argv, **kwargs):
+                    if argv[2:3] in (["worker-release"], ["worker-stop"]):
+                        return exec_local.CommandResult(answers.pop(0), "", "")
+                    return base_runner(argv, **kwargs)
+
+                _, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+                spec = Path(rows[0]["spec_file"]).read_text(encoding="utf-8")
+                folder = Path(re.search(r"create it first: (.+)", spec).group(1))
+                sent = next(row for row in Ledger(self.state).read_events() if row["type"] == "submit")
+                own = [sent[key] for key in ("graph", "node", "attempt", "placement")]
+                others = [Path(exec_local.scratch_path(self.state, *own[:i], own[i] + type(own[i])(1), *own[i + 1:])) for i in range(4)]
+                self.assertEqual((folder.parent, len({folder, *others})), (Path(self.state, "tmp"), 5))
+                for path in (folder / "clone", *others):
+                    path.mkdir(parents=True)
+                    (path / "file").write_text("x", encoding="utf-8")
+                (folder / "clone").chmod(0o500)  # As in a module cache.
+                self.assertEqual(self.invoke("go", "--sweep")[:2], (0, [{}]))
+                self.assertTrue(folder.exists(), "the worker is live")
+
+                self.report_file.write_text(json.dumps({"dispatch_id": self.DISPATCH_ID, "exit_code": 1}), encoding="utf-8")
+                self.invoke("report", "impl-1", "--file", str(self.report_file), runner=runner)
+                Ledger(self.state).append({**sent, "type": "worker_release", "status": "operator_override", "attempt": 2})
+                ledger = self.ledger_bytes()
+                self.invoke("go", "--sweep", "--check")
+                self.assertTrue(folder.exists(), "a check deletes nothing")
+
+                def fail(_path):
+                    with cli._scan_lock() as free:
+                        raise PermissionError if free and cli.sys.stdout.getvalue() else AssertionError("a scan or its caller has to wait")
+
+                with patch.object(shutil, "rmtree", side_effect=fail):
+                    code, rows, err = self.invoke("go", "--sweep")
+                self.assertEqual((code, rows, err.count("could not delete")), (0, [{}], 0 if live else 1))
+                for owner, name in ((cli._GoDeps, "read_state_dirs"), (exec_local, "scratch_path")):
+                    with patch.object(owner, name, side_effect=OSError):
+                        self.assertEqual(self.invoke("go", "--sweep")[:2], (0, [{}]))
+                self.assertEqual(self.invoke("go", "--sweep")[:2], (0, [{}]))
+                self.assertEqual(folder.exists(), live)
+                self.assertTrue(all((other / "file").exists() for other in others), "another attempt, lane, node or task")
+                self.assertEqual(self.ledger_bytes(), ledger)
 
 
 if __name__ == "__main__":

@@ -224,6 +224,12 @@ def _attempt_subpath(state_dir: str, category: str, dispatch: DispatchRecord, le
     )
 
 
+def scratch_path(state_dir: str, task_id: str, node_id: str, attempt_id: int, lane: str) -> str:
+    """The folder for the temporary files of one local attempt. Its name is short because sockets limit the path length."""
+    identity = json.dumps([task_id, node_id, attempt_id, lane]).encode("utf-8")
+    return os.path.join(state_dir, "tmp", hashlib.sha256(identity).hexdigest()[:10])
+
+
 def _spec_leaf(dispatch: DispatchRecord, *, hop: Optional[int] = None) -> str:
     lane = dispatch.lane
     if not _is_canonical_str(lane) or ".." in lane or not _ID_RE.match(lane):
