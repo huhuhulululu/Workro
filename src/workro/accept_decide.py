@@ -630,7 +630,14 @@ def open_pr(
                 env=git_env,
             )
             if push_err is not None or push_res is None or push_res.returncode != 0:
-                return _fail_pr("git_push_failed", push_err or (push_res.stderr.strip() if push_res else "git push failed"), exit_code=push_res.returncode if push_res else -1)
+                # Keep the approval unless git itself says the remote branch holds other work: a push without force can never land there.
+                other_work = push_res is not None and re.search(r"^[ \t]*! \[rejected\]", push_res.stderr, re.MULTILINE) is not None
+                return _fail_pr(
+                    "git_push_failed",
+                    push_err or (push_res.stderr.strip() if push_res else "git push failed"),
+                    exit_code=push_res.returncode if push_res else -1,
+                    void_accept=other_work,
+                )
 
             gh_cwd = os.path.realpath(tempfile.mkdtemp(prefix="workro-gh-"))
             try:
@@ -658,7 +665,7 @@ def open_pr(
                     env=git_env,
                 )
                 if ls_err is not None or ls_res is None or ls_res.returncode != 0:
-                    return _fail_pr("ls_remote_failed", ls_err or (ls_res.stderr.strip() if ls_res else "git ls-remote failed"), exit_code=ls_res.returncode if ls_res else -1)
+                    return _fail_pr("ls_remote_failed", ls_err or (ls_res.stderr.strip() if ls_res else "git ls-remote failed"), exit_code=ls_res.returncode if ls_res else -1, void_accept=False)
                 remote_sha, ls_reason, ls_detail = _parse_ls_remote_heads_strict(ls_res.stdout, branch)
                 if ls_reason is not None or remote_sha is None:
                     return _fail_pr(ls_reason or "remote_branch_missing", ls_detail or "ls-remote verification failed")

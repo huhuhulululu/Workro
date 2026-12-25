@@ -2722,8 +2722,8 @@ class TestOpenPR(AcceptTmpCase):
         self.assertEqual(res_closed.reason, "pr_not_open")
         self.assertEqual([e for e in self.ledger.read_events() if e["type"] == "pr_opened"], [])
 
-    def test_b9_gh_failure_retry_without_reaccept_and_push_guard_still_voids(self) -> None:
-        """B9: post-push gh failure records pr_open_failed; retry works; pre-push guard still voids accept."""
+    def test_b9_gh_failure_retry_without_reaccept_and_push_failure_keeps_accept(self) -> None:
+        """B9: post-push gh failure records pr_open_failed; retry works; a failed push records pr_open_failed too."""
         _seed_writer_accept(self.ledger, node="n-1")
         fail_runner = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, gh_create_rc=1)
         res_fail = open_pr(
@@ -2754,7 +2754,7 @@ class TestOpenPR(AcceptTmpCase):
         self.assertFalse(res_push.ok)
         self.assertEqual(res_push.reason, "git_push_failed")
         assert res_push.ledger_event is not None
-        self.assertEqual(res_push.ledger_event["type"], "reject")
+        self.assertEqual(res_push.ledger_event["type"], "pr_open_failed")
 
     def test_negative_protected_default_branch_and_push_failure_rejected(self) -> None:
         _seed_writer_accept(self.ledger, node="n-1")
