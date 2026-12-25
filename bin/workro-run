@@ -3,7 +3,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock, local
-import argparse, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time as _time, types
 from datetime import datetime, timezone
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,6 +12,7 @@ WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
 from workro import accept, accept_policy, automerge, cli, delivery, dispatch, early_ci, exec_local, host_busy, ledger, plan_check, policy, red_ci, remote_dispatch, rework_writer, route, scopecheck, ship, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
+time = types.SimpleNamespace(monotonic=_time.monotonic, sleep=_time.sleep)  # Isolate the routing clock from subprocess waits.
 REVIEW_BUDGET_S = 24 * 60 * 60
 def review_time_left():
     return accept.review_time_remaining(getattr(_task, "review_deadline", None))
@@ -39,7 +40,6 @@ def dispatch_gone(p, did: str, stdout: dict) -> bool:
 def collect_local(orca_cmd, did, rfile, poll_s, timeout_s, env, verdict_ref, *, clock=None, sleep=None, leg_deadline_s=None):
     clock, sleep = clock or accept_policy.time.monotonic, sleep or accept_policy.time.sleep
     missing_deadline = last_failure = None
-
     def run(cmd, env, step, next_cmd, *, timeout):
         nonlocal missing_deadline, last_failure
         if cmd[1:3] != ["orchestration", "worker-show"]:
@@ -309,7 +309,7 @@ def _run_task(a, raw_argv, batch):
         impl_id, node_ref, review_state, review_state_path, REVIEW_BUDGET_S, _task, upstream_tip, batch,
         batch_route_lock=_batch_route_lock, review_time_left=review_time_left, fmt_cmd=fmt_cmd, fail=fail,
         run_json=run_json, sh=sh, run_ok=run_ok, collect_local=collect_local, pinned_env=pinned_env,
-        publish_review=publish_review, publish_rework=publish_rework, writer_revision=lambda: (base_sha, feedback), clock=time.monotonic,
+        publish_review=publish_review, publish_rework=publish_rework, writer_revision=lambda: (base_sha, feedback), clock=time.monotonic, sleep=time.sleep,
     )
     goal, feedback = raw_task.strip(), ""; accept.stop_on_refused_base(git_cmd, repo_path, base_sha, a.allowed_file)
     original_base, guard_path = base_sha, run_dir / f"{impl_id}-accept-guard.json"

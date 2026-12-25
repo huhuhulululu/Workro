@@ -40,7 +40,9 @@ def _refused_tree_entry(mode: str, kind: str, path: str) -> Optional[Tuple[str, 
 def stop_on_refused_base(git_cmd: str, repo_path: Union[str, Path], base_sha: str, owned_files: Sequence[str]) -> None:
     """Stop for a person when the base holds an entry that acceptance refuses and this order may not change."""
     argv = [git_cmd, "-C", str(repo_path), "ls-tree", "-r", "-z", "--full-tree", base_sha]
-    listed, _, _ = _run_checked(default_runner, argv, env=_clean_git_env(), timeout=15)
+    # Local replacement refs are absent from the clean checkout used for acceptance.
+    env = dict(_clean_git_env(), GIT_NO_REPLACE_OBJECTS="1")
+    listed, _, _ = _run_checked(default_runner, argv, env=env, timeout=15)
     # Without a readable answer nothing stops here: acceptance looks at every commit again.
     tree = _parse_git_ls_tree_z(listed.stdout)[0] if listed is not None else {}
     found = [(path, mode, kind, refused[0]) for path, (mode, kind, _sha) in tree.items()

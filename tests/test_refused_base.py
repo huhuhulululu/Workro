@@ -67,6 +67,20 @@ class RefusedBaseTests(_WorkroRunDriverBase, unittest.TestCase):
                     self.assertFalse(any("worker-start" in call and "--help" not in call
                                          for call in self._read_log(self.orca_log)))
 
+    def test_local_replace_cannot_change_the_pinned_base(self) -> None:
+        base = self._base_with("160000", "vendor/lib")
+        self._git("replace", base, self.base_sha)
+        kept = self._accept(base, "kept", "note.txt")
+        self.assertEqual((kept.ok, kept.reason), (False, "non_regular_file_rejected"))
+        proc = self._run_driver(["--base-sha", base], process_timeout=60, extra_env={"GIT_NO_REPLACE_OBJECTS": None})
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn(self._text(base, "160000", "commit", kept.reason), proc.stderr)
+        self.assertFalse(self.workro_log.exists())
+
+        self._git("replace", "-d", base)
+        self._git("replace", self.base_sha, base)
+        self.assertIsNone(self._stop(self.base_sha, "note.txt"))
+
     def test_start_and_acceptance_agree(self) -> None:
         for mode, kind, reason in KINDS:
             with self.subTest(mode=mode):
