@@ -26,7 +26,6 @@ PLATFORM_SENSITIVE_MODULES = (
     "tests/test_remote_dispatch.py",
     "tests/test_vm_adapter.py",
     "tests/test_ci_changed_paths.py",
-    "tests/test_run_full_suite.py",
 )
 
 
@@ -209,6 +208,7 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("os: [macos-latest]", macos_job)
         self.assertIn('python-version: ["3.12"]', macos_job)
         self.assertIn(f"- name: {PYTEST_STEP}", macos_job)
+        self.assertIn("        run: python scripts/leak_scan.py", macos_job.splitlines())
 
     def _run_ubuntu_fanout_schedule(self, *, skip_case=False):
         import json
@@ -233,6 +233,8 @@ class WorkflowScopeTests(unittest.TestCase):
                     args = sys.argv[1:]
                     if args == ["-c", "import xdist"]:
                         sys.exit(0)
+                    if args[:2] == ["-m", "pytest"] and "PYTEST_ADDOPTS" in os.environ:
+                        sys.exit("PYTEST_ADDOPTS would give pytest further arguments")
                     if args[:2] == ["-m", "pytest"] and "--collect-only" in args:
                         with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps(["collect", *args[2:]]) + "\\n")
@@ -241,15 +243,19 @@ class WorkflowScopeTests(unittest.TestCase):
                                            if p.as_posix() != "tests/test_workro_run.py")
                         else:
                             paths = [a for a in args if a.startswith("tests/")]
+                        ids = []
                         for path in paths:
                             tree = ast.parse(Path(path).read_text(encoding="utf-8"))
                             for node in tree.body:
                                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-                                    print(f"{path}::{node.name}")
+                                    ids.append(f"{path}::{node.name}")
                                 elif isinstance(node, ast.ClassDef):
                                     for m in node.body:
                                         if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
-                                            print(f"{path}::{node.name}::{m.name}")
+                                            ids.append(f"{path}::{node.name}::{m.name}")
+                        print("\\n".join(ids))
+                        with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(["ids", *ids]) + "\\n")
                         sys.exit(0)
                     if args[:2] == ["-m", "pytest"]:
                         with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
@@ -431,6 +437,14 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("tests", collect_calls[0])
         self.assertIn("--ignore=tests/test_workro_run.py", collect_calls[0])
         self.assertIn("tests/test_workro_run.py", collect_calls[1])
+        # Only output options may stand beside the two selections; a further one could shorten the plan.
+        output = ("--collect-only", "-q", "--disable-warnings", "--color=no")
+        plugin = ["-p", "no:cacheprovider"]
+        self.assertEqual(
+            [[a for i, a in enumerate(call) if a not in output and not a.startswith("-r")
+              and plugin not in (call[i:i + 2], call[i - 1:i + 1])] for call in collect_calls],
+            [["tests", "--ignore=tests/test_workro_run.py"], ["tests/test_workro_run.py"]],
+        )
         # Each of the five shares runs its suite with xdist first, then its serial cases alone.
         self.assertEqual(len(run_calls), 10)
         self.assertFalse(any(a.startswith("--deselect") for call in calls for a in call))
@@ -445,6 +459,11 @@ class WorkflowScopeTests(unittest.TestCase):
             self.assertNotIn("--dist", call)
             targets = [a for a in call if a.startswith("tests/")]
             self.assertTrue(targets and all(t.startswith("tests/test_workro_run.py::") for t in targets))
+        # Every collected test runs once: by its name in a file that is run by case, else by its file.
+        ran = sorted(a for call in run_calls for a in call if a.startswith("tests/"))
+        by_case = {t.split("::")[0] for t in ran if "::" in t}
+        ids = [i for c in calls if c[0] == "ids" for i in c[1:]]
+        self.assertEqual(ran, sorted({i if i.split("::")[0] in by_case else i.split("::")[0] for i in ids}))
 
     def test_fail_on_skip_still_applies_to_every_non_pr_job(self):
         for report in ("parallel.xml", "serial.xml"):
