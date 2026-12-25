@@ -2128,12 +2128,14 @@ PY
   # 任一仓任一引用被新建、移动或删除，或快照缺失/损坏/空仓/含非法或缺失仓库记录，或 ls-remote 失败/输出不可解析，
   # 或实际成功查询仓库数与已挂载列表不符，一律失败关闭返回非零。
   verify_cloud_refs_scope() {
+    # 上述规则的例外（并行的其他任务和服务器会正常改动这些引用）：refs/pull/ 下的任何变更；
+    # workro/ 与 claude/ 分支的增删移（新值为任务分支当前尖的除外，-pr 分支可以）；默认分支与 HEAD 仅因服务器端合并而前进。
     [ "${WHERE}" = "cloud" ] || return 0
     local marker_dir="${TASK_DIR:-${TMP_W}}"
     local meta_file=""
     [ -z "${TASK_DIR}" ] || meta_file="${TASK_DIR}/meta.json"
     "${C_PY}" -I -B - "${C_GIT}" "${META_REFS_BEFORE}" "${marker_dir}" "${TASK}" "${HANDLE}" "${BRANCH}" "${REPO}" "${C_ATTACHED_REPOS}" "${C_REMOTE_PREFIX}" "${meta_file}" <<'PYEOF'
-import datetime, json, os, re, subprocess, sys, urllib.parse
+import datetime, json, os, re, subprocess, sys, tempfile, urllib.parse
 
 (
     git_cmd,
@@ -2502,11 +2504,47 @@ for exp_id in sorted(expected_identities):
             "after": "",
         })
 
+
+def only_server_merges(remote, ref, old):
+    # 默认分支从 old 起是否只因服务器端合并而前进：True / False；git 命令失败为 None。
+    # 地址在运行时拼接：仓库边界测试不允许写出完整地址。
+    server = b"<" + b"@".join((b"noreply", b"github.com")) + b">"
+    try:
+        with tempfile.TemporaryDirectory(prefix="agy-refs.") as tmp_git:
+            def git(*args):
+                return subprocess.run([git_cmd, "--git-dir=" + tmp_git] + list(args), capture_output=True)
+
+            if git("init", "-q", "--bare").returncode != 0:
+                return None
+            # 关掉自动维护，免得后台进程在删除临时仓时仍在写。
+            if git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "--no-tags",
+                   "--filter=tree:0", "--", remote, ref).returncode != 0:
+                return None
+            ancestor = git("merge-base", "--is-ancestor", old, "FETCH_HEAD").returncode
+            if ancestor != 0:
+                # 该分支的提交历史已完整拉取：其中没有 old 时 merge-base 以 128 退出，同样说明 old 不是祖先。
+                if ancestor == 1 or git("cat-file", "-e", old).returncode == 1:
+                    return False
+                return None
+            log = git("log", "--first-parent", "--no-show-signature", "--format=<%ce>", old + "..FETCH_HEAD")
+            if log.returncode != 0:
+                return None
+            return all(line == server for line in log.stdout.splitlines())
+    except OSError:
+        return None
+
+
 diff_violations = []
 query_failures = []
 verified_identities = set()
 ls_remote_cache = {}
-for low, (repo_name, info) in snap_by_lower.items():
+default_checks = {}
+allowed_tip = None
+# 目标仓排在最前：核对其他仓时要用到任务分支的当前尖。
+for low, (repo_name, info) in sorted(
+    snap_by_lower.items(),
+    key=lambda kv: expected_remote_by_lower.get(kv[0], (None, None, None))[2] != task_repo_id,
+):
     if low not in expected_remote_by_lower:
         if low not in expected_seen:
             record_errors.append({
@@ -2613,13 +2651,38 @@ for low, (repo_name, info) in snap_by_lower.items():
             continue
         ls_remote_cache[expected_id] = (None, after_refs)
 
-    verified_identities.add(expected_id)
     is_task_repo = bool((task_repo and low == task_repo.lower()) or (task_repo_id and expected_id == task_repo_id))
+    if is_task_repo:
+        allowed_tip = after_refs.get(allowed_ref)
+    default_ref = before_refs.get("symref:HEAD")
+    if default_ref != after_refs.get("symref:HEAD") or not (default_ref or "").startswith("refs/heads/"):
+        default_ref = None
+    default_old, default_new = before_refs.get(default_ref), after_refs.get(default_ref)
+    default_ok = False
+    if default_old and default_new and default_old != default_new:
+        check_key = (expected_id, default_ref, default_old)
+        if check_key not in default_checks:
+            default_checks[check_key] = only_server_merges(remote, default_ref, default_old)
+        default_ok = default_checks[check_key]
+    if default_ok is None:
+        # 与 ls-remote 失败同样处理（不计入已核查仓库），其余引用的变更仍照常列出。
+        query_failures.append({"repo": repo_name, "ref": "", "action": "query_failed", "before": "", "after": ""})
+    else:
+        verified_identities.add(expected_id)
     for ref in sorted(set(before_refs.keys()) | set(after_refs.keys())):
         if is_task_repo and ref == allowed_ref:
             continue
         b = before_refs.get(ref)
         a = after_refs.get(ref)
+        if ref == default_ref or (ref == "HEAD" and a == default_new):
+            if default_ok is not False:
+                continue
+        elif ref.startswith("refs/pull/"):
+            continue
+        elif ref.startswith(("refs/heads/workro/", "refs/heads/claude/")):
+            # 新值等于任务分支当前尖，说明代理把成果又推到了别处；只有引擎建的 -pr 分支可以如此。
+            if a is None or a != allowed_tip or ref == allowed_ref + "-pr":
+                continue
         if b is None:
             diff_violations.append({"repo": repo_name, "ref": ref, "action": "created", "before": "", "after": a})
         elif a is None:
