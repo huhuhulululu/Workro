@@ -1214,8 +1214,8 @@ class PinTaskBaseTests(unittest.TestCase):
             refused("manifest_node_map disagrees", "run-a", 3)
             refused("manifest_node_map disagrees", "run-a", 1, 2, 3)
             refused("outside the recorded batches", "run-b", 3, deps={"t3": ("t9",)})
-            record("run-b", 3, 4, deps={"t3": ("t2", "t1"), "t4": ("t3",)})
             map_a, map_b = {"t1": "run-a-1-impl", "t2": "run-a-2-impl"}, {"t3": "run-b-1-impl", "t4": "run-b-2-impl"}
+            self.assertEqual(record("run-b", 3, 4, deps={"t3": ("t2", "t1"), "t4": ("t3",)}), map_b)
             metadata = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(metadata, {
                 "manifest_node_map": {**map_a, **map_b},

@@ -641,7 +641,7 @@ class W4RealEntrypointTests(unittest.TestCase):
         cls.metadata = json.loads((state_dir / "run-metadata.json").read_text(encoding="utf-8"))
 
     def _worker_rows(self, node: str, count: int, after: float = 0) -> dict:
-        rows = [row for row in self.rows if row.get("node") == node and row["type"] in _ROW_STATUS]
+        rows = [row for row in self.rows if row.get("node") == node and row["type"] in _ROW_STATUS and row.get("state") != "before_submit_point"]
         self.assertEqual([(row["type"], row.get("status")) for row in rows], list(_ROW_STATUS.items())[:count])
         for row, keys in zip(rows[2:4], ("attempt fence repo placement node_type sample_ref", "attempt fence repo")):
             self.assertEqual([row[key] for key in keys.split()], [rows[1][key] for key in keys.split()])
@@ -666,7 +666,7 @@ class W4RealEntrypointTests(unittest.TestCase):
                 opened, merged = rows["pr_opened"], rows["merge"]
                 self.assertLessEqual(review["receipt"]["timestamp"], rows["accept"]["timestamp"])
                 self.assertTrue(opened["timestamp"] <= run["started_at"] <= run["completed_at"] <= merged["timestamp"], run)
-                self.assertEqual((run["status"], run.get("conclusion", "success"), merged["commit"] in self.main_commits), ("passed", "success", True))
+                self.assertEqual((run["status"], run.get("conclusion", "success"), merged["node_type"], merged["commit"] in self.main_commits), ("passed", "success", "merge", True))
                 for row in (merged, {**run, "sha": run["head_sha"]}):
                     self.assertEqual([key for key in ("sha", "pr_number", "repo") if row[key] != opened[key]], [])
                 bound = [opened["repo"], rows["submit"]["sha"], rows["receipt"]["commit"], opened["diff_sha256"]]
