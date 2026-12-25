@@ -462,10 +462,62 @@ class SweepTests(unittest.TestCase):
                     mock.patch.object(cli._GoDeps, 'deploy') as deploy:
                 self.assert_stopped('ship')
                 pause.assert_called_once()
-                self.assertEqual(ask.call_count, len(states))
+                self.assertEqual(ask.call_count, 1)  # The look after the stop asks for no signature.
                 self.assertEqual(merge.call_count, calls)
                 deploy.assert_not_called()
             (self.directory / 'stop').unlink()
+
+    def by_hand(self, states, ships, pauses=(), commit='b' * 40):
+        """Resume by hand. Return the outcome and the numbers of signature requests, calls of ship and deployments."""
+        spec, stop, clock = self.directory / 'task.spec.json', self.directory / 'stop', [0]
+        entry._write_json(spec, dict(allowed_files=['src/example.py']))
+        child = dict(pr=7, head='a' * 40, base_sha='b' * 40, risk='normal', spec=str(spec))
+        self.save(phase='ship', children=[child])
+        if stop.exists():
+            age(stop)  # The next stop then has another time, however coarse the clock of the file system is.
+        pull = dict(state='open', head=dict(sha=child['head']))
+        acts = dict(stop=self.request_stop, late=lambda: clock.append(cli.entry_ship.SIGNATURE_WAIT_SECONDS + 1),
+                    merge=lambda: pull.update(state='closed', merged=True, merge_commit_sha=commit))
+        ships, pauses = iter(ships), iter(pauses)
+
+        def play(names):
+            for name in names.split():
+                acts[name]()
+
+        def answer(argv):
+            names, line = next(ships)
+            play(names)
+            print(line, file=sys.stderr)
+            return int(bool(line))
+
+        with mock.patch.object(cli._GoDeps, 'pull', side_effect=lambda *_: dict(pull)), \
+                mock.patch.object(cli.signature_request, 'request_signature',
+                                  side_effect=[dict(state=state) for state in states]) as ask, \
+                mock.patch.object(cli.entry_ship, '_verdicts', return_value=['verdict.json']), \
+                mock.patch.object(cli.entry_ship, '_monotonic', side_effect=lambda: clock[-1]), \
+                mock.patch.object(cli.entry_ship, '_sleep', side_effect=lambda _: play(next(pauses))), \
+                mock.patch.object(ship, 'main', side_effect=answer) as merge, \
+                mock.patch.object(cli._GoDeps, 'deploy', return_value='ok') as deploy:
+            _, result, _ = self.command('--state-dir', str(self.state), 'go', '--resume', self.directory.name)
+        return result['status'], result['reason'], (ask.call_count, merge.call_count, deploy.call_count)
+
+    def test_stop_ends_a_run_by_hand_before_its_merge(self):
+        refusal = 'workro-ship: stop_requested'
+        for states, ships, pauses, counts in (
+                (['awaiting_signature'], [], ['stop'], (1, 0, 0)),
+                (['signed'], [('', cli.entry_ship.SHIP_BUSY)], ['stop'], (1, 1, 0)),
+                # The call of ship also outlasts the limit of the waits.
+                (['awaiting_signature', 'signed'], [('late stop', refusal)], [''], (2, 1, 0))):
+            with self.subTest(counts=counts):
+                self.assertEqual(self.by_hand(states, ships, pauses), ('refused', 'stop_requested', counts))
+        self.assertTrue((self.directory / 'stop').exists())
+        self.assertEqual(self.by_hand(['signed'], [('merge', '')]), ('done', 'ok', (1, 1, 1)))
+
+    def test_stop_after_the_merge_lets_a_run_by_hand_deploy(self):
+        for commit, ships, pauses in (('b' * 40, [('merge stop', '')], []),
+                                      ('c' * 40, [('', 'workro-ship: merge_unknown')], ['stop merge'])):
+            with self.subTest(commit=commit):
+                self.assertEqual(self.by_hand(['signed'], ships, pauses, commit), ('done', 'ok', (1, 1, 1)))
 
     def test_stop_before_deploy(self):
         head = 'a' * 40

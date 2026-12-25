@@ -631,6 +631,21 @@ class ShipTest(unittest.TestCase):
         self.assert_landed()
         self.assertEqual((self.calls, self.comments), (["pending", "dispatch"], []))
 
+    def test_stop_during_the_gate_ends_before_the_merge(self):
+        stop, gh = Path(self.task["engine_state_dir"]).parent / "stop", self.gh
+
+        def stopped_with_the_gate(args, payload):
+            if args[:2] == ["run", "download"] and not stop.exists():
+                stop.touch()
+            return gh(args, payload)
+
+        self.gh = stopped_with_the_gate
+        result = self.invoke()
+        self.assertEqual((result.returncode, result.stderr.splitlines()[-1]), (1, "workro-ship: stop_requested"))
+        self.assertEqual((self.merges, self.statuses[-1]["description"]), ([], "stop_requested"))
+        self.success()
+        self.assertEqual((len(self.merges), len(self.dispatches)), (1, 1))
+
     def test_s1_queued_head_has_landed(self):
         land = self.landed()
         head, self.prs[6] = self.task["head"], self.task["head"]
