@@ -482,14 +482,25 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             ("file", "app.txt", {}, ("app.txt",)),
             ("folder", "core/", {"extra_tip_files": {"core/new.txt": "x\n"}}, ("app.txt", "core/new.txt")),
             ("renamed away", "app.txt", {"rename_to": "moved.txt"}, ("app.txt", "moved.txt")),
+            ("renamed into", "MOVED.txt", {"rename_to": "moved.txt"}, ("app.txt", "moved.txt")),
         ):
             with self.subTest(case=case):
                 root, info, h, ledger, ran, verify = self._listed_setup(self._listing("other.txt", listed), **repo)
                 res = self._call(root, info, h, ledger, allowed=allowed, verify=verify)
                 self._assert_refused(res, ledger, "high_risk_path_below_high")
                 self.assertEqual(json.loads((root / "decision.json").read_text(encoding="utf-8"))["high_risk_path"], listed)
+                reject = json.dumps(next(e for e in ledger.read_events() if e["type"] == "reject"))
+                for path in (*allowed, listed):
+                    self.assertNotIn(path, reject)
                 self.assertEqual(res.decision["verify_commands_run"], 0)
                 self.assertFalse(ran.exists())
+
+    def test_scope_refusal_precedes_high_risk_path_check(self) -> None:
+        root, info, h, ledger, ran, verify = self._listed_setup(self._listing("app.txt"))
+        res = self._call(root, info, h, ledger, allowed=("other.txt",), verify=verify)
+        self._assert_refused(res, ledger, "out_of_scope_file")
+        self.assertNotIn("high_risk_path", res.decision)
+        self.assertFalse(ran.exists())
 
     def test_high_risk_list_accepts_tier_high_and_untouched_paths(self) -> None:
         for case, doc, risk in (("tier high", self._listing("app.txt"), "high"), ("untouched", self._listing("core/"), "normal"),

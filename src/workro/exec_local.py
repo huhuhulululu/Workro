@@ -896,7 +896,7 @@ def accept_remote_writer(
     if overall_timeout_s is None or overall_timeout_s <= 0:
         return _no("invalid_timeout")
     # Reviews that disagree yield None here and are refused by the review proof under the ledger lock.
-    review_diff, _ = _accept.remote_review_diff_sha256(ledger, evs, node=node, repo=repo_key, base=base, tip=tip)
+    review_diff, _, high_risk = _accept._remote_review_context(ledger, evs, node=node, repo=repo_key, base=base, tip=tip)
     deadline = time.monotonic() + overall_timeout_s
     try:
         cfg = load_local_exec_config(config_dir=config_dir)
@@ -910,11 +910,10 @@ def accept_remote_writer(
         if exc.kind != "missing":
             return _no("invalid_timeout")
         accept_pol = None
-    below_high = not _accept._recorded_high_risk(ledger, evs, node)
     if accept_pol is not None:
         verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
         # Below tier high the guard itself refuses a malformed repository entry, as high_risk_paths_invalid.
-        if to_reason is not None and not (below_high and to_reason == "missing_repo_policy"):
+        if to_reason is not None and (high_risk or to_reason != "missing_repo_policy"):
             return _no("invalid_timeout")
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
@@ -943,7 +942,7 @@ def accept_remote_writer(
                                             verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
                                             recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
                                             git_runner=_adapt_accept_runner(runner) if runner is not None else None,
-                                            high_risk_check=partial(_accept.high_risk_path_refusal, accept_pol, repo_key) if below_high else None)
+                                            high_risk_check=None if high_risk else partial(_accept.high_risk_path_refusal, accept_pol, repo_key))
     finally:
         if scratch_root is not None:
             _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)

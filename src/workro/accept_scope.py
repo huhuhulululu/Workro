@@ -533,7 +533,23 @@ def _extract_verify_timeout_s(
         return DEFAULT_VERIFY_TIMEOUT_S, "invalid_verify_timeout", err
     return timeout_s, None, None
 
+_INVALID_HIGH_RISK_PATHS_DETAIL = (
+    "repos and the repository entry must be objects, and high_risk_paths must be a list of non-empty strings"
+)
+
 def _extract_trusted_verify_commands(
+    repo_policy: Any,
+    expected_repo: Optional[str] = None,
+) -> Tuple[Optional[_ParsedVerifyPlan], Optional[str], Optional[str]]:
+    plan, reason, detail = _parse_trusted_verify_commands(repo_policy, expected_repo)
+    if reason and expected_repo is not None:
+        # A malformed repository mapping can also hide the commands during CLI preflight.
+        path_reason, _ = high_risk_path_refusal(repo_policy, expected_repo, ())
+        if path_reason:
+            return None, path_reason, _INVALID_HIGH_RISK_PATHS_DETAIL
+    return plan, reason, detail
+
+def _parse_trusted_verify_commands(
     repo_policy: Any,
     expected_repo: Optional[str] = None,
 ) -> Tuple[Optional[_ParsedVerifyPlan], Optional[str], Optional[str]]:
@@ -594,7 +610,7 @@ def high_risk_path_refusal(accept_policy: Any, repo: str, changed: Sequence[str]
     listed = entry.get("high_risk_paths", []) if isinstance(entry, Mapping) else None
     if not isinstance(listed, list) or not all(isinstance(item, str) and item.strip() for item in listed):
         return "high_risk_paths_invalid", None
-    if not listed:
+    if not listed or not changed:
         return None, None
     from .plan_check import paths_conflict
 

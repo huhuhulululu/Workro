@@ -400,8 +400,9 @@ def accept_worker_result(
         if risk != "high":
             path_reason, listed_path = high_risk_path_refusal(repo_policy, norm_repo, intake.changed_files)
             if path_reason is not None:
-                return _reject(path_reason, "repos, the repository entry or high_risk_paths has a wrong form" if listed_path is None
-                               else f"a changed path conflicts with the listed high-risk path {listed_path!r}")
+                if listed_path is None:
+                    return _reject(path_reason, _INVALID_HIGH_RISK_PATHS_DETAIL)
+                return _reject(path_reason, f"a changed path conflicts with the listed high-risk path {listed_path!r}")
 
         review_results: List[ReviewEvidenceResult] = []
         reviewer_families = {}

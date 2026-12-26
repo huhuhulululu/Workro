@@ -82,11 +82,19 @@ def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
 
 def remote_review_diff_sha256(ledger, events, *, node, repo, base, tip):
     """The verified review report diff_sha256 for this writer revision (None when no review is bound to it)."""
+    digest, error, _ = _remote_review_context(ledger, events, node=node, repo=repo, base=base, tip=tip)
+    return digest, error
+
+def _remote_review_context(ledger, events, *, node, repo, base, tip):
+    """Resolve the review digest and writer tier from the same plan before verification."""
     scheduler, err = _remote_review_scheduler(ledger, events)
+    writer = scheduler.nodes.get(node) if scheduler else None
+    high_risk = _writer_requires_high_risk_reviews(events, node, writer)
     if err:
-        return None, err
+        return None, err, high_risk
     lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
-    return _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+    digest, err = _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+    return digest, err, high_risk
 
 def _review_diff_error(ledger, scheduler, lineage, *, node, repo, base, tip, diff):
     review_diff, err = _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
