@@ -1533,13 +1533,13 @@ class TestSlotsRoundFour(unittest.TestCase):
 class TestPlacementCapAcrossRuns(unittest.TestCase):
     CAPS = SlotCaps(total=1, placement={"cloud-a": 2, "local": 2}, plane={"cloud": 1, "local": 2})
 
-    def _run_with_submit(self, root: Path, cfg: Path, name: str, placement: str) -> str:
+    def _run_with_submit(self, root: Path, cfg: Path, name: str, placement: str, **extra: Any) -> str:
         """Register a state folder with one unsettled submission and return the key of its attempt."""
         state = root / name
         state.mkdir()
         (state / "ledger.jsonl").write_text(json.dumps({
             "type": "submit", "node": name, "graph": "task-fixture", "attempt": 1, "fence": 1, "placement": placement,
-            "state": "submitted", "status": "submitted", "timestamp": 1_700_000_000,
+            "state": "submitted", "status": "submitted", "timestamp": 1_700_000_000, **extra,
         }) + "\n", encoding="utf-8")
         host_reservations.register_state_dir(str(state), config_dir=cfg)
         return slots.slot_key(state, "task-fixture", name, 1, 1)
@@ -1560,6 +1560,29 @@ class TestPlacementCapAcrossRuns(unittest.TestCase):
                 # These seats count toward no shared total or plane cap.
                 take("run-l", placement="local", lane="lane-l", caps=SlotCaps(total=1, placement={"cloud-a": 2}),
                      config_dir=cfg).close()
+
+    def test_inflight_loads_count_every_attempt_of_all_runs_once(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            self.assertEqual(slots.inflight_loads(config_dir=cfg), ({}, {}))
+            self.assertFalse(cfg.exists())
+            own = self._run_with_submit(root, cfg, "run-a", "cloud-a", lane="lane-a")
+            submitted = ({"lane-a": 1}, {"cloud": 1})
+            self.assertEqual(slots.inflight_loads(config_dir=cfg), submitted)
+            # A dispatch seat is left out of the shared caps, but it is a dispatch in flight.
+            with take(own, placement="cloud-a", lane="lane-a", caps=self.CAPS, config_dir=cfg,
+                      placement_only=True, resuming=True):
+                self.assertEqual(slots.inflight_loads(config_dir=cfg), submitted)
+                self._run_with_submit(root, cfg, "run-b", "cloud-a", lane="lane-a")
+                self._run_with_submit(root, cfg, "run-c", "local")  # This submission names no lane.
+                with take("run-d", placement="local", lane="lane-l", caps=self.CAPS, config_dir=cfg):
+                    self.assertEqual(slots.inflight_loads(config_dir=cfg),
+                                     ({"lane-a": 2, "lane-l": 1}, {"cloud": 2, "local": 2}))
+            self.assertEqual(slots.inflight_loads(config_dir=cfg), ({"lane-a": 2}, {"cloud": 2, "local": 1}))
+            (root / "run-b" / "ledger.jsonl").write_text("{\n", encoding="utf-8")
+            with self.assertRaises(SlotError):
+                slots.inflight_loads(config_dir=cfg)
 
     def test_ordinary_seats_on_a_capped_placement_enforce_shared_caps(self) -> None:
         for limits, reason in (({"total": 1}, "total_cap_reached"),
