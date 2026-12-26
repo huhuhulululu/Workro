@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -146,14 +147,16 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
     REFUSED = {"routed": False, "reason": "no_legal_candidate", "excluded": []}
     CAPPED = dict(REFUSED, excluded=[{"cand": "fixture-writer/model", "reason": "lane_inflight_cap"}])
 
-    def _choose(self, families, answers):
+    def _choose(self, families, answers, *, omit_first_family=False):
         """Return the chosen family and the flags of each route call; a refusal is what the wait ended with."""
         events, calls, answers = [], [], iter(answers)
         for number, family in enumerate(families, 1):
             row = dict(node="r-impl", attempt=number, fence=number)
             writer = dict(row, family=family, model=self.MODELS[family], effort="high", placement="local")
-            events += [dict(row, type="claim"), dict(writer, type="route"),
-                       dict(writer, type="submit", state="submitted", status="submitted", sample_ref=f"ctx_{number}"),
+            submit = dict(writer, type="submit", state="submitted", status="submitted", sample_ref=f"ctx_{number}")
+            if omit_first_family and number == 1:
+                del submit["family"]
+            events += [dict(row, type="claim"), dict(writer, type="route"), submit,
                        dict(row, type="receipt", state="completed", status="completed", exit_code=0,
                             sample_ref=f"ctx_{number}"),
                        dict(row, type="reject", reason="review_rework")]
@@ -166,11 +169,14 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
             return {"decision": {"placement": "local", "family": answer,
                                  "agent": "codex" if "--codex-rewrite" in cmd else "agy"}}
 
-        with tempfile.TemporaryDirectory() as config_dir:
+        with tempfile.TemporaryDirectory() as td:
+            config_dir = os.path.realpath(td)
+            history = ledger.Ledger(config_dir)
+            history.append_many(events)
             try:
                 decision = rework_writer.writer_decision(
                     {}, ["workro"], "r-impl", None, True, {}, config_dir, [], run_json=run_json,
-                    capacity_wait=lambda: 30.0, wait_lock=None, events=events, step="route r-impl")
+                    capacity_wait=lambda: 30.0, wait_lock=None, events=history.read_events(), step="route r-impl")
             except rework_writer.StrongerWriterUnavailable:
                 return None, calls
         return decision["family"], calls
@@ -199,3 +205,13 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
         self.assertEqual(self._choose(("openai", "google"), [self.REFUSED, "xai"]), ("xai", [claude, both]))
         self.assertEqual(self._choose(("openai", "google"), [self.REFUSED, self.REFUSED, "openai"]),
                          ("openai", [claude, both, last]))
+
+    def test_rejected_family_inferred_from_the_first_submitted_model(self):
+        for rejected in (("openai", "google"), ("google", "anthropic"), ("anthropic", "openai")):
+            with self.subTest(rejected=rejected):
+                answers = ["xai"] if rejected[0] == "anthropic" else [self.REFUSED, "xai"]
+                family, calls = self._choose(rejected, answers, omit_first_family=True)
+                self.assertEqual(family, "xai")
+                self.assertEqual(calls[-1], self._exclude(*rejected))
+                if "openai" in rejected:
+                    self.assertTrue(all("--codex-rewrite" not in flags for flags, _ in calls))

@@ -1561,6 +1561,43 @@ class TestPlacementCapAcrossRuns(unittest.TestCase):
                 take("run-l", placement="local", lane="lane-l", caps=SlotCaps(total=1, placement={"cloud-a": 2}),
                      config_dir=cfg).close()
 
+    def test_ordinary_seats_on_a_capped_placement_enforce_shared_caps(self) -> None:
+        for limits, reason in (({"total": 1}, "total_cap_reached"),
+                               ({"plane": {"cloud": 1}}, "plane_cap_reached")):
+            with self.subTest(reason=reason), config_test_dir() as td:
+                cfg = Path(os.path.realpath(td)) / "cfg"
+                caps = SlotCaps(placement={"claude_cloud": 3}, **limits)
+                seat = dict(placement="claude_cloud", caps=caps, config_dir=cfg)
+                with take("first", lane="lane-a", **seat):
+                    with self.assertRaises(SlotRefused) as refused:
+                        take("second", lane="lane-b", **seat)
+                    self.assertEqual((refused.exception.code, refused.exception.current), (reason, 1))
+                    self.assertEqual(snapshot(config_dir=cfg).total, 1)
+                    with take("dispatch", lane="lane-c", placement_only=True, **seat):
+                        with self.assertRaises(SlotRefused) as mixed:
+                            take("second", lane="lane-b", **seat)
+                        self.assertEqual((mixed.exception.code, mixed.exception.current), (reason, 1))
+
+    def test_dispatch_seat_is_exempt_even_if_the_next_take_has_different_limits(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            with take("dispatch", placement="cloud-a", lane="lane-a", caps=self.CAPS,
+                      placement_only=True, config_dir=cfg):
+                caps = SlotCaps(total=1, plane={"cloud": 1}, lane={"lane-a": 1})
+                with take("ordinary", placement="cloud-a", lane="lane-a", caps=caps, config_dir=cfg):
+                    self.assertEqual(snapshot(config_dir=cfg).keys, {"dispatch", "ordinary"})
+
+    def test_invalid_accounting_scope_fails_closed(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            with take("run-a", placement="cloud-a", lane="lane-a", caps=self.CAPS,
+                      placement_only=True, config_dir=cfg) as held:
+                meta = json.loads(held.path.read_text())
+                held.path.write_text(json.dumps(dict(meta, scope="unknown")))
+                with self.assertRaises(SlotError) as invalid:
+                    take("run-b", placement="local", lane="lane-b", caps=self.CAPS, config_dir=cfg)
+                self.assertEqual(invalid.exception.code, "slot_corrupt")
+
     def test_local_and_uncapped_placements_read_no_ledger(self) -> None:
         with config_test_dir() as td:
             root = Path(os.path.realpath(td))

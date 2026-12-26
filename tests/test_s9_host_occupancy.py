@@ -729,6 +729,20 @@ class SeatProbeTest(unittest.TestCase):
     def _codes(self, cfg, lanes, kind="heavy", key="fixture-probe"):
         return {lane: (exc.code, exc.cap_kind) for lane, exc in slots.probe(key, lanes, kind=kind, config_dir=cfg).items()}
 
+    def test_mapped_placement_can_fill_while_the_host_still_has_room(self):
+        limits = dict(_limits(_host(total=4, heavy=4)), max_inflight_dispatches_by_placement={REMOTE: 1})
+        with _cfg(limits) as cfg:
+            state = _write_ledger(cfg.parent / "other-state", [_submit_row("other-node", REMOTE)])
+            _register_state(cfg, state)
+            lanes = {"lane-a": REMOTE, "lane-b": REMOTE, "lane-c": "local"}
+            self.assertEqual(self._codes(cfg, lanes), {
+                "lane-a": ("placement_cap_reached", "placement"),
+                "lane-b": ("placement_cap_reached", "placement"),
+            })
+            with self.assertRaises(SlotRefused) as refused:
+                take("writer", placement=REMOTE, lane="lane-a", config_dir=cfg)
+            self.assertEqual((refused.exception.code, refused.exception.current), ("placement_cap_reached", 1))
+
     def test_probe_reports_the_refusal_take_raises_for_every_cap(self) -> None:
         cases = {
             "total": (dict(max_inflight_dispatches=1), "total_cap_reached"),
@@ -877,6 +891,39 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         other.append(_submit_row("other-node", placement, sample_ref="ctx_other", type="receipt",
                                  state="completed", status="completed", exit_code=0))
         self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+
+    def test_unrelated_capped_lane_does_not_read_another_ledger_for_a_writer(self):
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+        self._edit("lanes.json", lambda doc: doc["lanes"][0].update(placement="claude_cloud"))
+        self._edit("lanes.json", lambda doc: doc["lanes"][1].update(placement="agy_cloud"))
+        self._limit(max_inflight_dispatches_by_placement={"agy_cloud": 1})
+        node = self.intake_plan_claim()["node"]
+        other = Ledger(str(self.root / "other-state"))
+        other.append(_submit_row("other-node", "agy_cloud"))
+        host_reservations.register_state_dir(other.state_dir, config_dir=self.config_dir)
+        Path(other.path).write_text("{\n", encoding="utf-8")
+
+        with patch.object(cli.readings, "snapshot", return_value=self.fresh_snapshot()):
+            for pin, expected in (("local_only", "local"), ("host:claude_cloud", "claude_cloud"),
+                                  ("lane:writer_b", "local"), ("any", "claude_cloud")):
+                with self.subTest(pin=pin), patch.object(
+                    slots, "unsettled_submissions_locked", wraps=slots.unsettled_submissions_locked,
+                ) as read:
+                    code, rows, err = self.invoke("route", node, "--placement", pin)
+                    self.assertEqual(code, 0, (rows, err))
+                    self.assertEqual(rows[0]["decision"]["placement"], expected)
+                    read.assert_not_called()
+
+            self._limit(max_inflight_dispatches_by_placement={"claude_cloud": 1})
+            code, rows, err = self.invoke("route", node, "--placement", "local_only")
+            self.assertEqual(code, 0, (rows, err))
+            self.assertEqual(rows[0]["decision"]["lane_id"], "writer_b")
+            code, rows, _ = self.invoke("route", node, "--placement", "host:claude_cloud")
+            self.assertEqual((code, rows[0]["reason"]), (1, "seats_unreadable"))
+            write_synthetic_repo_policy(self.config_dir, self.REPO, entry={"local_only": True, "repo_class": "normal"})
+            code, rows, err = self.invoke("route", node)
+            self.assertEqual(code, 0, (rows, err))
+            self.assertEqual(rows[0]["decision"]["placement"], "local")
 
     def test_wait_writes_one_line_then_takes_the_first_free_lane(self):
         self._cap_lanes(*self.WRITER_LANES)

@@ -180,14 +180,18 @@ def review_route_step(events, writer, node):
     return f"route {node}"
 
 
+def _submitted_family(event):
+    return (accept_policy.normalize_family(event.get("family"))
+            or accept_policy.infer_family_from_model(event.get("model")))
+
+
 def _has_submitted_family(events, node, family):
     return any(
         event.get("node") == node
         and event.get("type") == "submit"
         and event.get("status") in (None, "submitted")
         and event.get("state") in (None, "submitted")
-        and (accept_policy.normalize_family(event.get("family"))
-             or accept_policy.infer_family_from_model(event.get("model"))) == family
+        and _submitted_family(event) == family
         for event in events
     )
 
@@ -246,9 +250,9 @@ def _review_round(events, node):
 
 def _rejected_families(events, node):
     """Families of this node's writers already rejected for rework, oldest first."""
-    submitted = {event.get("fence"): event.get("family") for event in events
+    submitted = {event.get("fence"): _submitted_family(event) for event in events
                  if event.get("node") == node and event.get("type") == "submit"}
-    families = (accept_policy.normalize_family(submitted.get(event.get("fence"))) for event in events
+    families = (submitted.get(event.get("fence")) for event in events
                 if event.get("node") == node and event.get("type") == "reject"
                 and event.get("reason") == "review_rework")
     return list(dict.fromkeys(family for family in families if family))
