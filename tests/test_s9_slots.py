@@ -1561,6 +1561,28 @@ class TestPlacementCapAcrossRuns(unittest.TestCase):
                 take("run-l", placement="local", lane="lane-l", caps=SlotCaps(total=1, placement={"cloud-a": 2}),
                      config_dir=cfg).close()
 
+    def test_inflight_loads_require_the_existing_lock_for_registered_ledgers(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            self._run_with_submit(root, cfg, "run-a", "cloud-a", lane="lane-a")
+            lock = host_reservations.lock_path(cfg)
+            with host_reservations._host_lock(cfg, 0.0), patch.object(slots, "DEFAULT_LOCK_TIMEOUT_S", 0.0):
+                with self.assertRaises(SlotError) as busy:
+                    slots.inflight_loads(config_dir=cfg)
+                self.assertEqual(busy.exception.code, "reservation_lock_timeout")
+            lock.chmod(0o400)
+            self.assertEqual(slots.inflight_loads(config_dir=cfg), ({"lane-a": 1}, {"cloud": 1}))
+            lock.chmod(0o644)
+            with self.assertRaises(SlotError) as invalid:
+                slots.inflight_loads(config_dir=cfg)
+            self.assertEqual(invalid.exception.code, "reservation_lock_invalid")
+            lock.unlink()
+            with self.assertRaises(SlotError) as missing:
+                slots.inflight_loads(config_dir=cfg)
+            self.assertEqual(missing.exception.code, "reservation_lock_invalid")
+            self.assertFalse(lock.exists())
+
     def test_inflight_loads_count_every_attempt_of_all_runs_once(self) -> None:
         with config_test_dir() as td:
             root = Path(os.path.realpath(td))

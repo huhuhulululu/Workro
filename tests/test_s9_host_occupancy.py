@@ -758,6 +758,23 @@ class SeatProbeTest(unittest.TestCase):
     def _codes(self, cfg, lanes, kind="heavy", key="fixture-probe"):
         return {lane: (exc.code, exc.cap_kind) for lane, exc in slots.probe(key, lanes, kind=kind, config_dir=cfg).items()}
 
+    def test_inflight_loads_preserve_a_limits_only_directory(self) -> None:
+        with _cfg(_limits(include_hosts=False)) as cfg:
+            before = {path.name: path.read_bytes() for path in cfg.iterdir()}
+            self.assertEqual(slots.inflight_loads(config_dir=cfg), ({}, {}))
+            self.assertEqual({path.name: path.read_bytes() for path in cfg.iterdir()}, before)
+
+    def test_uncapped_cloud_route_creates_no_reservation_files(self) -> None:
+        node, config, readings = _backup_review_env()
+        lanes = config["lanes"]["lanes"]
+        config["lanes"]["lanes"] = [lane for lane in lanes if lane["placement"] == "claude_cloud"]
+        with _cfg(config["limits"]) as cfg:
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg), "WORKRO_STATE_DIR": str(cfg.parent / "state")}):
+                decision = dispatch.route_after_dispatch_failures(
+                    route.route, node, config, readings, _NOW_ISO, events=[], fence=1, attempt=1)
+            self.assertEqual(decision["placement"], "claude_cloud", decision)
+            self.assertEqual(list(cfg.iterdir()), [cfg / "limits.json"])
+
     def test_mapped_placement_can_fill_while_the_host_still_has_room(self):
         limits = dict(_limits(_host(total=4, heavy=4)), max_inflight_dispatches_by_placement={REMOTE: 1})
         with _cfg(limits) as cfg:
