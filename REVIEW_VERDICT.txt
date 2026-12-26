@@ -1,0 +1,12 @@
+VERDICT: APPROVE
+NONCE: 0a5a0b317ed675faffe0e6ea
+SHA: 2c3533c273d5eada82391c722d6437e171c79fd5
+Task text and original goal match; no added requirement, omitted goal part, or changed condition.
+Diff stays in src/workro/remote_dispatch.py and tests/test_s9_vm_writer_shared.py.
+_execute_vm_free_writer holds the ledger lock through checks, prompt, tarball and write-ahead claim, suspends every held depth around writer.execute, lets on_submit take the lock for checks and the submit row, then records the unknown-submit read-back and outcome under the lock again.
+on_submit refuses with stale_fence_at_submit when rows after this claim close or replace the attempt; heartbeats and other-node rows still submit. A second start during the unlocked window is refused by _check_ledger_dispatch_allowed.
+Required cases are covered: another Ledger can lock and append while the writer runs; a second start of the same attempt starts no VM call; a close between claim and on_submit writes no submit row and releases the VM; an exception after submit records the same failed rows.
+Verify: tests.test_s9_vm_writer_shared (55), tests.test_s9_vm_lease_runtime (15), tests.test_s9_vm_suitability_runner (17) passed. tests.test_s358_data_level.S358DataLevelTests.test_m10_explicit_none_refused_missing_key_base_and_vm_free_writer_task_level also passed.
+NOTE: the revision is about 291 inserted lines, above the about-110 size estimate.
+NOTE: extra tests cover lock-file restore, pre-submit heartbeats, and a policy tighten during the last submit ledger read.
+NOTE: commit-message form is a note only.
