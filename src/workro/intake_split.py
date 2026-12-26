@@ -57,7 +57,8 @@ ORDER_TASK_ID = "order"
 PLAN_MARKER = ".plan-complete.json"
 _ORDER_FILES = (f"{ORDER_TASK_ID}.md", f"{ORDER_TASK_ID}.json", PLAN_MARKER)
 _ORDER_PREFIXES = ("Tier:", "Repo:", "Allowed files:", "Verify:", "Title:", "Size:")
-_ORDER_TIERS = ("normal", "high")
+_ORDER_TIERS = ("small", "normal", "high")
+_JS_TEST_EXTS = frozenset(("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"))
 _ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
 _ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
 # Keep the default Python JSON integer limit even on builds without one.
@@ -161,7 +162,7 @@ def parse_plan_reply(reply: Any) -> Dict[str, Any]:
     for text in candidates:
         try:
             doc = json.loads(text, object_pairs_hook=plan_check._no_dup_object_pairs)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
             return doc
@@ -282,6 +283,55 @@ def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
             raise SplitRefused(_finding_kind(message, exc), message) from exc
 
 
+def _collect_plan_check(plan: Mapping[str, Any], repo: str) -> Optional[SplitRefused]:
+    try:
+        _check_plan(plan, repo)
+    except SplitRefused as exc:
+        return exc
+    return None
+
+
+def _scope_eligible_task(task: Any) -> bool:
+    if not isinstance(task, dict):
+        return False
+    task_id = task.get("id")
+    if type(task_id) is not str or not task_id.strip() or ".." in task_id:
+        return False
+    prompt = task.get("task_prompt")
+    if type(prompt) is not str or not prompt.strip():
+        return False
+    allowed = task.get("allowed_files")
+    if not _is_str_list(allowed):
+        return False
+    try:
+        plan_check._validate_str_list(allowed, task_id, "allowed_files", allow_empty=False)
+        plan_check._allowed_batch_paths(allowed, task_id, None)
+    except ValueError:
+        return False
+    return True
+
+
+def _collect_scope_check(plan: Mapping[str, Any], repo: str, base_sha: str) -> Optional[SplitRefused]:
+    eligible = [task for task in plan["tasks"] if _scope_eligible_task(task)]
+    if not eligible:
+        return None
+    try:
+        _check_scope({"tasks": eligible}, repo, base_sha)
+    except SplitRefused as exc:
+        return exc
+    return None
+
+
+def _merge_plan_and_scope_refusals(
+    plan_exc: Optional[SplitRefused], scope_exc: Optional[SplitRefused],
+) -> Optional[SplitRefused]:
+    if plan_exc is None:
+        return scope_exc
+    if scope_exc is None:
+        return plan_exc
+    return SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
+
+
 def _check_candidate(
     plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
 ) -> tuple[Dict[str, Any], List[str]]:
@@ -289,8 +339,15 @@ def _check_candidate(
     tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
     candidate = {**plan, "tasks": tasks}
     notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
-    _check_plan(candidate, repo_path)
-    _check_scope(candidate, repo_path, base_sha)
+    plan_exc = _collect_plan_check(candidate, repo_path)
+    scope_exc = _collect_scope_check(candidate, repo_path, base_sha)
+    merged = _merge_plan_and_scope_refusals(plan_exc, scope_exc)
+    if merged is not None:
+        if merged.kind in _RAISED_AT_ONCE and plan_exc is None:
+            raise merged
+        if plan_exc is not None and scope_exc is not None and scope_exc.kind == "scope_unverified":
+            raise SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
+        raise merged
     return candidate, notices
 
 
@@ -398,7 +455,28 @@ def split_goal(
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
     for attempt in (1, 2):
-        plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+        try:
+            reply = reply_source(brief, dict(node), dict(decision))
+        except SplitRefused as exc:
+            if exc.kind != "invalid_plan_reply" or attempt == 2:
+                raise
+            print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
+            brief += (
+                "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
+                f"Finding ({exc.kind}): {exc.message}\n"
+            )
+            continue
+        try:
+            plan = parse_plan_reply(reply)
+        except SplitRefused as exc:
+            if exc.kind != "invalid_plan_reply" or attempt == 2:
+                raise
+            print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
+            brief += (
+                "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
+                f"Finding ({exc.kind}): {exc.message}\n"
+            )
+            continue
         # Preserve the model's plan before policy fills in fields. The brief keys the worker cache.
         original = json.dumps(plan, sort_keys=True)
         try:
@@ -444,7 +522,7 @@ def _keep_order_text(
     plan: Mapping[str, Any], goal: bytes, repo_path: str, base_sha: str, *, repo_id: str, risk: str, data_level: str,
 ) -> Optional[tuple[Dict[str, Any], List[str]]]:
     """Put a complete order into the accepted one-task plan of the model, or return None to keep that plan."""
-    order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True) if len(plan["tasks"]) == 1 else None
+    order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True, checkout=repo_path) if len(plan["tasks"]) == 1 else None
     if order is None:
         return None
     model_task, order_task = plan["tasks"][0], order["tasks"][0]
@@ -462,6 +540,42 @@ def _keep_order_text(
         return None
 
 
+def _is_colocated_test(path: str, allowed: Sequence[str]) -> bool:
+    """True when path is a test file paired with a listed source file in the same folder."""
+    allowed_set = set(allowed)
+    if "/" in path:
+        parent, name = path.rsplit("/", 1)
+        prefix = f"{parent}/"
+    else:
+        parent, name, prefix = "", path, ""
+    if name.startswith("test_") and name.endswith(".py"):
+        source = f"{prefix}{name[len('test_'):]}"
+        return source in allowed_set
+    for marker in (".test.", ".spec."):
+        idx = name.find(marker)
+        if idx <= 0:
+            continue
+        ext = name[idx + len(marker):]
+        if ext in _JS_TEST_EXTS:
+            source = f"{prefix}{name[:idx]}.{ext}"
+            if source in allowed_set:
+                return True
+    return False
+
+
+def _count_order_source_files(paths: Sequence[str]) -> int:
+    return sum(
+        1
+        for path in paths
+        if not path.startswith("tests/") and not path.endswith(".md") and not _is_colocated_test(path, paths)
+    )
+
+
+def _order_auto_derives_unittest(allowed_files: Sequence[str], checkout: Optional[str]) -> bool:
+    suggested = plan_check.suggest_targeted_verify(allowed_files, checkout)
+    return any("unittest" in command for command in suggested)
+
+
 def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
     """Derive task title from order lines when there is no ``Title:`` line."""
     if explicit is not None:
@@ -475,7 +589,14 @@ def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
     return nonempty[0]
 
 
-def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False) -> Optional[Dict[str, Any]]:
+def parse_order(
+    goal: bytes,
+    *,
+    repo_id: str,
+    risk: str,
+    any_size: bool = False,
+    checkout: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
     ``any_size`` skips only the rule on size, globs and the number of source files.
@@ -517,6 +638,8 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False)
             command = line[len("Verify: "):]
             if not command.strip() or command != command.strip(" ") or command in verify:
                 return None
+            if command == "auto" and verify:
+                return None
             verify.append(command)
             continue
         elif line.startswith("Title: "):
@@ -534,18 +657,26 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False)
         found.update(fields)
     if not verify or not {"tier", "repo", "allowed_files"} <= found.keys():
         return None
+    if "auto" in verify and verify != ["auto"]:
+        return None
     if not any_size and ("est_lines" not in found or found["est_lines"] > 100):
         paths = found["allowed_files"]
         if any(plan_check._has_glob(path) or path.endswith("/") for path in paths):
             return None
-        if sum(not path.startswith("tests/") and not path.endswith(".md") for path in paths) > 1:
+        if _count_order_source_files(paths) > 1:
             return None
+    if verify == ["auto"]:
+        if not _order_auto_derives_unittest(found["allowed_files"], checkout):
+            return None
+        verify_value: Any = "auto"
+    else:
+        verify_value = verify
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
         "title": _order_title(lines, found.get("title")),
         "task_prompt": text,
         "allowed_files": found["allowed_files"],
-        "verify": verify,
+        "verify": verify_value,
         "risk": risk,
         "depends_on": [],
     }

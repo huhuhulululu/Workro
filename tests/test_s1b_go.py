@@ -1715,8 +1715,9 @@ class GoOrderPassTests(GoEndToEndTests):
                 self._assert_model(self._start(*lines))
 
     def test_c_other_tier_or_repository_asks_the_model(self):
+        small_order = (self.ONE, f"Tier: small. Repo: {REPO}.", self.FILES, self.VERIFY)
+        self._assert_passed(self._start(*small_order, risk="small"))
         for lines, risk in ((self.ORDER, "high"), (self.ORDER, "small"),
-                            ((self.ONE, f"Tier: small. Repo: {REPO}.", self.FILES, self.VERIFY), "small"),
                             ((self.ONE, "Tier: normal. Repo: other/repo.", self.FILES, self.VERIFY), "normal")):
             with self.subTest(lines=lines[1], risk=risk):
                 self._assert_model(self._start(*lines, risk=risk))

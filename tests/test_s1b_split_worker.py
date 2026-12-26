@@ -117,7 +117,7 @@ class SplitWorkerTests(unittest.TestCase):
         g, out_d = self._case("one"); code, _, err = self._run(g, out_d); self.assertEqual(code, 0, err)
         self.assertEqual(sorted(p.name for p in out_d.iterdir()), ["alpha.json", "alpha.md", "beta.json", "beta.md"])
         starts = self._starts(); self.assertEqual((len(starts), starts[0]["seat"]), (1, True)); argv = starts[0]["argv"]
-        for k, v in (("--base-branch", self.base), ("--model", "synth-model"), ("--effort", "high"), ("--repo", "id:proj_synth_1"), ("--agent", "antigravity"), ("--worktree", "new-child")): self.assertEqual(argv[argv.index(k) + 1], v)
+        for k, v in (("--base-branch", self.base), ("--model", "synth-model"), ("--effort", "high"), ("--repo", "id:proj_synth_1"), ("--agent", "antigravity"), ("--worktree", "new-child"), ("--setup", "skip")): self.assertEqual(argv[argv.index(k) + 1], v)
         spec = Path(argv[argv.index("--spec-file") + 1]).read_text(encoding="utf-8")
         self.assertIn("Read only, no commit, no push", spec); self.assertIn(str(self.state), spec); self.assertEqual(self._seats(), {})
         subs = [e["argv"][:2] for e in self._log()]
@@ -176,8 +176,15 @@ class SplitWorkerTests(unittest.TestCase):
             with self.subTest(mode=mode, stop_ok=stop_ok):
                 g, out_d = self._case(f"{mode}-{stop_ok}"); self._set_orca(mode, stop_confirms=stop_ok); before = len(self._starts())
                 code, out, _ = self._run(g, out_d, reply_source=self._clock_src())
-                self.assertEqual((code, self._kind(out), len(self._starts()), out_d.exists()), (1, kind, before + 1, False))
-                if retries: self.assertEqual(self._seats(), {}); self._set_orca("ok"); self.assertEqual((self._run(g, out_d)[0], len(self._starts())), (0, before + 2))
+                expect_delta = 2 if mode in ("bad_json", "deep") else 1
+                delta = len(self._starts()) - before
+                self.assertEqual((code, self._kind(out), delta, out_d.exists()), (1, kind, expect_delta, False))
+                if retries:
+                    self.assertEqual(self._seats(), {})
+                    self._set_orca("ok")
+                    resume_before = len(self._starts())
+                    self.assertEqual(self._run(g, out_d)[0], 0)
+                    self.assertEqual(len(self._starts()) - resume_before, 1)
                 else:
                     self.assertEqual(self._seats(), {"local": {"local": 1}})
                     code2, out2, _ = self._run(g, out_d, reply_source=self._clock_src()); self.assertEqual((code2, self._kind(out2), len(self._starts())), (1, kind, before + 1))
