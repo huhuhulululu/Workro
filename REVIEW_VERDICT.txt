@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 318f28d10cab9f302b3bc7f9
+SHA: 95cddabbc41123c6a7f892afdb7da079f0522535
+Task text matches the original goal.
+The revision counts every non-local placement cap across registered ledgers and live seats, takes a dispatch seat for a capped placement with no host, refuses a full placement as workro_inflight_cap, and makes the post-rejection writer exclude every earlier rejected family before falling back.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_s9_slots tests.test_s9_host_occupancy -> 83 tests OK.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_s9_rework_writer_fallback -> 9 tests OK.
+Present tests tests.test_s9_rework_family and tests.test_rework_claude_first also passed.
+NOTE: the diff is about 330 inserted lines against the ~220 line estimate.
+NOTE: tests.test_s9_rework_family took about 342 seconds.
+NOTE: the new two-folder tests cover an unhosted capped placement; hosted placement caps use the same ledger count in slots.take and slots.probe.
