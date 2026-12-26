@@ -16,6 +16,7 @@ REMOTE_ACCEPT_REASONS = frozenset({
     "verify_failed", "verify_timeout", "invalid_timeout", "ledger_write_failed", "decision_write_failed",
     "invalid_repo", "invalid_branch", "already_accepted",
     "insufficient_high_risk_reviews", "duplicate_reviewer_family", "missing_passing_review", "review_not_passing",
+    "high_risk_path_below_high", "high_risk_paths_invalid",
 }) | GIT_NO_ANSWER_REASONS
 
 REMOTE_ACCEPT_DECISION_KEYS = (
@@ -81,11 +82,19 @@ def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
 
 def remote_review_diff_sha256(ledger, events, *, node, repo, base, tip):
     """The verified review report diff_sha256 for this writer revision (None when no review is bound to it)."""
+    digest, error, _ = _remote_review_context(ledger, events, node=node, repo=repo, base=base, tip=tip)
+    return digest, error
+
+def _remote_review_context(ledger, events, *, node, repo, base, tip):
+    """Resolve the review digest and writer tier from the same plan before verification."""
     scheduler, err = _remote_review_scheduler(ledger, events)
+    writer = scheduler.nodes.get(node) if scheduler else None
+    high_risk = _writer_requires_high_risk_reviews(events, node, writer)
     if err:
-        return None, err
+        return None, err, high_risk
     lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
-    return _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+    digest, err = _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+    return digest, err, high_risk
 
 def _review_diff_error(ledger, scheduler, lineage, *, node, repo, base, tip, diff):
     review_diff, err = _bound_review_diff(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
@@ -336,11 +345,13 @@ def guard_remote_snapshot(
     recorded_by_driver: bool = False,
     git_runner: Optional[RunnerFn] = None,
     output_cap_bytes: int = REMOTE_VERIFY_OUTPUT_CAP_BYTES,
+    high_risk_check: Optional[Callable[[Sequence[str]], Tuple[Optional[str], Optional[str]]]] = None,
 ) -> RemoteAcceptResult:
     """Guard a remote writer's receipt SHA using only objects fetched into ``scratch_repo`` by the driver.
 
     Never consumes a file list or diff hash reported by the remote side; any failure is a closed-set refusal.
     A git call without an answer, after its repeats, ends with one of ``GIT_NO_ANSWER_REASONS``.
+    ``high_risk_check`` maps the changed paths to (reason, listed path); a writer at tier high has none.
     """
     base, tip = _normalize_git_sha(base_sha), _normalize_git_sha(tip_sha)
     if base is None or tip is None:
@@ -384,6 +395,10 @@ def guard_remote_snapshot(
     fields["out_of_scope_files"] = outside
     if outside:
         return _remote_decision("out_of_scope_file", **fields)
+    path_reason, listed_path = high_risk_check(paths) if high_risk_check is not None else (None, None)
+    if path_reason is not None:
+        # The listed path comes from the policy of the operator, never from the branch.
+        return _remote_decision(path_reason, **fields, **({} if listed_path is None else {"high_risk_path": listed_path}))
     if recorded_by_driver and recorded_diff_sha256 is not None:
         fields["diff_sha256_compared"] = True
         if _normalize_sha256(recorded_diff_sha256) != fields["diff_sha256"]:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 import io
 import json
 import os
@@ -16,7 +16,7 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from workro import accept, cli, exec_local, ship
+from workro import accept, accept_policy, cli, exec_local, ship
 from workro.accept import accept_worker_result
 from workro.ledger import Ledger, validate_event
 from tests.test_accept import (
@@ -465,6 +465,74 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         res, _, ledger, _ = self._run_guard(rename_to="moved.txt", allowed=("moved.txt",))
         self._assert_refused(res, ledger, "out_of_scope_file")
         self.assertEqual((res.decision["changed_files"], res.decision["out_of_scope_files"]), (2, 1))
+
+    def _listed_setup(self, doc, *, risk="normal", **repo):
+        root, info, h, ledger = self._setup(**repo)
+        _high_risk_evidence(ledger, "run-impl", info, _REVIEWERS if risk == "high" else [_ANTHROPIC], risk=risk)
+        (h.env.config_dir / "accept-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+        ran = root / "verify-ran"
+        return root, info, h, ledger, ran, [_py(f"open({str(ran)!r}, 'w').close()")]
+
+    @staticmethod
+    def _listing(*paths):
+        return {"repos": {"owner/demo-repo": {"high_risk_paths": list(paths)}}}
+
+    def test_changed_high_risk_path_below_tier_high_is_refused_before_verify(self) -> None:
+        for case, listed, repo, allowed in (
+            ("file", "app.txt", {}, ("app.txt",)),
+            ("folder", "core/", {"extra_tip_files": {"core/new.txt": "x\n"}}, ("app.txt", "core/new.txt")),
+            ("renamed away", "app.txt", {"rename_to": "moved.txt"}, ("app.txt", "moved.txt")),
+            ("renamed into", "MOVED.txt", {"rename_to": "moved.txt"}, ("app.txt", "moved.txt")),
+        ):
+            with self.subTest(case=case):
+                root, info, h, ledger, ran, verify = self._listed_setup(self._listing("other.txt", listed), **repo)
+                res = self._call(root, info, h, ledger, allowed=allowed, verify=verify)
+                self._assert_refused(res, ledger, "high_risk_path_below_high")
+                self.assertEqual(json.loads((root / "decision.json").read_text(encoding="utf-8"))["high_risk_path"], listed)
+                reject = json.dumps(next(e for e in ledger.read_events() if e["type"] == "reject"))
+                for path in (*allowed, listed):
+                    self.assertNotIn(path, reject)
+                self.assertEqual(res.decision["verify_commands_run"], 0)
+                self.assertFalse(ran.exists())
+
+    def test_scope_refusal_precedes_high_risk_path_check(self) -> None:
+        root, info, h, ledger, ran, verify = self._listed_setup(self._listing("app.txt"))
+        res = self._call(root, info, h, ledger, allowed=("other.txt",), verify=verify)
+        self._assert_refused(res, ledger, "out_of_scope_file")
+        self.assertNotIn("high_risk_path", res.decision)
+        self.assertFalse(ran.exists())
+
+    def test_high_risk_list_accepts_tier_high_and_untouched_paths(self) -> None:
+        for case, doc, risk in (("tier high", self._listing("app.txt"), "high"), ("untouched", self._listing("core/"), "normal"),
+                                ("no entry", {"repos": {}}, "normal"), ("no list", {"repos": {"owner/demo-repo": {}}}, "normal")):
+            with self.subTest(case=case):
+                root, info, h, ledger, ran, verify = self._listed_setup(doc, risk=risk)
+                res = self._call(root, info, h, ledger, verify=verify)
+                self.assertTrue(res.accepted, res.decision)
+                self.assertNotIn("high_risk_path", res.decision)
+                self.assertTrue(ran.exists())
+
+    def test_malformed_high_risk_list_is_refused(self) -> None:
+        for doc in ({"repos": []}, {"repos": {"owner/demo-repo": 1}}, *(
+                {"repos": {"owner/demo-repo": {"high_risk_paths": bad}}} for bad in (None, "app.txt", ["core/", 1], [" "]))):
+            with self.subTest(doc=doc):
+                root, info, h, ledger, ran, verify = self._listed_setup(doc)
+                res = self._call(root, info, h, ledger, verify=verify)
+                self._assert_refused(res, ledger, "high_risk_paths_invalid")
+                self.assertNotIn("high_risk_path", res.decision)
+                self.assertFalse(ran.exists())
+
+    def test_driver_message_names_the_listed_path(self) -> None:
+        root, info, h, ledger, _, verify = self._listed_setup(self._listing("app.txt"))
+        with self.assertRaisesRegex(
+            accept.ReviewRejected, r"^remote accept guard refused run-impl: high_risk_path_below_high \(listed path 'app\.txt'\)$",
+        ):
+            accept_policy.accept_revision(
+                ledger, "run-impl", {}, info["tip"], info["branch"], root / "decision.json", False, remote=True, state={},
+                state_path=root / "state.json", verify_commands=verify, load_commands=lambda _: verify, check_pin=lambda: None,
+                scoped_config=lambda: nullcontext(str(h.env.config_dir)), repo_key="owner/demo-repo",
+                expected_base=info["base"], allowed_files=["app.txt"], timeout_s=30.0)
+        self.assertFalse(any(e.get("reason") == "review_rework" for e in ledger.read_events()))
 
     def test_pythonpath_and_lang_prefix_overrides_allowed_like_local_path(self) -> None:
         code = "__import__('sys').exit(0 if __import__('os').environ.get('PYTHONPATH') == 'src' and __import__('os').environ.get('LANG') == 'C' else 4)"

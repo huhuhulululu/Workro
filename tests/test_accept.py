@@ -37,6 +37,7 @@ from workro.accept import (
 )
 from workro.ledger import ALLOWED_KEYS, Ledger, validate_event
 from workro.scheduler import Scheduler
+from tests.cli_harness import CliFlowMixin
 from tests._helpers_accept_exec import (
     ACCEPT_FIXTURES_DIR as FIXTURES_DIR,
     BASE_SHA,
@@ -1967,6 +1968,45 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
         self.assertTrue(res_pass.ok, res_pass.detail)
         self.assertEqual(res_pass.event_type, "accept")
 
+    def test_changed_high_risk_path_needs_tier_high(self) -> None:
+        reviews = ["n-rev-1", "n-rev-3", "n-rev-4"]
+        _seed_review_split(self.ledger, REPO_NAME, "n-listed-high", reviews)
+        for node, model in zip(reviews, ("gpt-5.4", "grok-4", "gemini-3")):
+            _capture_and_accept_review(self.ledger, self.tmp, review_node=node, session=f"s-{node}", requested=model, served=model, ts=80.0)
+        path = "src/workro/accept.py"
+        for node, risk, entry, reason in (
+            ("n-listed", "normal", {"high_risk_paths": ["docs/", path]}, "high_risk_path_below_high"),
+            ("n-malformed", "normal", {"high_risk_paths": path}, "high_risk_paths_invalid"),
+            ("n-listed-high", "high", {"high_risk_paths": [path]}, None),
+            ("n-untouched", "normal", {"high_risk_paths": ["docs/"]}, None),
+            ("n-no-list", "normal", {}, None),
+        ):
+            with self.subTest(node=node):
+                res = awr(self.ledger, self.worker, FakeRunner(worker_dir=self.worker), owned_files=[path], node=node, risk=risk,
+                          repo_policy={**self.policy, "repos": {REPO_NAME: entry}}, writer_actual=self.writer_actual,
+                          review_nodes=reviews if risk == "high" else reviews[:1], now=200.0)
+                self.assertEqual((res.ok, res.reason), (reason is None, reason), res.detail)
+                if reason is None:
+                    continue
+                rejects = [e for e in self.ledger.read_events() if e["type"] == "reject" and e.get("node") == node]
+                self.assertEqual([e["reason"] for e in rejects], [reason])
+                self.assertEqual(res.reviews, ())
+                self.assertNotIn(path, json.dumps(rejects))
+                if reason == "high_risk_path_below_high":
+                    self.assertIn(repr(path), res.detail)
+
+    def test_malformed_high_risk_policy_takes_precedence_over_missing_commands(self) -> None:
+        _capture_and_accept_review(self.ledger, self.tmp, review_node="n-rev-1")
+        for index, repos in enumerate(([], {REPO_NAME: 1}, {REPO_NAME: {"high_risk_paths": None}})):
+            with self.subTest(repos=repos):
+                node = f"n-malformed-{index}"
+                result = awr(self.ledger, self.worker, FakeRunner(worker_dir=self.worker), node=node,
+                             owned_files=["src/workro/accept.py"], writer_actual=self.writer_actual,
+                             repo_policy={"repos": repos}, review_nodes=["n-rev-1"])
+                self.assertEqual((result.ok, result.reason), (False, "high_risk_paths_invalid"))
+                rows = [e for e in self.ledger.read_events() if e.get("node") == node]
+                self.assertEqual([(e["type"], e["reason"]) for e in rows], [("reject", result.reason)])
+
     def test_accept_readonly_review_node_pass_and_fail(self) -> None:
         (self.worker / "verdict.json").write_text(json.dumps(_make_verdict()), encoding="utf-8")
         audit_doc = _make_audit_record(node="n-rev-1", session="sess-ro-1")
@@ -2309,6 +2349,28 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
                 now=410.0 + i,
             )
         self.assertIn("feat-red", sched.shelved_features)
+
+
+class TestAcceptPathPolicyCli(CliFlowMixin, unittest.TestCase):
+    def test_malformed_path_policy_during_command_preflight(self) -> None:
+        _, _, runner, _ = self.run_to_accept()
+        for repos in ([], {self.REPO: 1}, {self.REPO: {"high_risk_paths": "src/"}}):
+            with self.subTest(repos=repos):
+                self.write_operator_configs(accept_policy={"repos": repos})
+                code, rows, _ = self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)
+                self.assertEqual((code, rows[0]["reason"]), (1, "high_risk_paths_invalid"))
+
+    def test_malformed_list_records_writer_refusal(self) -> None:
+        _, _, runner, _ = self.run_to_accept()
+        entry = {"verify_commands": [[sys.executable, "-c", "pass"]], "high_risk_paths": "src/"}
+        self.write_operator_configs(accept_policy={"repos": {self.REPO: entry}})
+        ledger = Ledger(self.state)
+        before = len(ledger.read_events())
+        code, rows, _ = self.invoke("accept", "impl-1", "--review-node", "rev-1", runner=runner)
+        self.assertEqual((code, rows[0]["reason"]), (1, "high_risk_paths_invalid"))
+        events = ledger.read_events()[before:]
+        self.assertEqual([(e["type"], e["node"], e["reason"]) for e in events],
+                         [("reject", "impl-1", "high_risk_paths_invalid")])
 
 
 class TestOpenPR(AcceptTmpCase):
