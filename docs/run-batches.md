@@ -11,7 +11,7 @@
 | `task_file` | 是 | 非空字符串。任务说明文件，相对本 JSON 的目录 |
 | `allowed_files` | 是 | 非空字符串列表。该任务允许改动的路径；批次内各任务不得重叠 |
 | `title` | 是 | 非空字符串。PR 标题 |
-| `verify` | 否 | 非空字符串列表。给出则只作为该任务的验收命令；批量模式不写回 `accept-policy.json`。省略时，该仓须已在 `accept-policy.json` 中配置 `verify_commands` |
+| `verify` | 否 | 非空字符串列表。先执行仓库命令，再按列表顺序执行该任务单的命令，相同命令只执行一次。合并结果仅保存在该任务的运行快照中。省略时，该仓须已在 `accept-policy.json` 中配置 `verify_commands`。 |
 | `data_level` | 否 | 仅 `normal`、`local_only`、`phi`。给出则覆盖命令行 `--data-level`，用于该任务的实现与审查交接 |
 | `placement_constraint` | 否 | 与下文 `--implement-placement` 同一套取值。给出则只覆盖该任务的写者钉扎 |
 

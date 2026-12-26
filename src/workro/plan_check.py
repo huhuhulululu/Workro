@@ -1539,6 +1539,30 @@ def resolve_remote_tip(git_cmd: str, push_url: str, push_cred, branch: str, repo
     return sha if (not err and sha) else fail(f"git ls-remote {branch} failed: {accept._redact_error_text(str(det or err))}", next_ls)
 
 
+def merge_order_commands(doc, repo, verify, *, fail):
+    """Merge checks in place, preserving the exact --verify list for resumes."""
+    from workro.accept_scope import _parse_command_sequence
+
+    if any(not cmd.strip() for cmd in verify):
+        fail("preflight: --verify command must not be empty")
+    repos = doc.setdefault("repos", {})
+    if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict):
+        fail("preflight: invalid accept-policy.json repository mapping")
+    required = doc.pop("verify_commands", entry.get("verify_commands", []))
+    if not isinstance(required, list) or _parse_command_sequence(required)[1] is not None:
+        fail("preflight: invalid accept-policy.json verify_commands")
+    merged = {}
+    for cmd in required + verify:
+        try:
+            key = tuple(cmd if isinstance(cmd, list) else shlex.split(cmd))
+        except ValueError:
+            key = cmd  # policy_commands refuses the unparseable text before the pin is written
+        merged.setdefault(key, cmd)
+    entry.setdefault("repo", repo)
+    entry["verify_commands"] = list(merged.values())
+    entry["order_commands"] = verify
+
+
 def check_policy_pin(path, digest):
     from workro import accept
 
