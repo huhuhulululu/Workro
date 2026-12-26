@@ -206,7 +206,7 @@ class WriterDecisionClaudeFirstUnitTests(unittest.TestCase):
                 events, lambda flags, _w: (0, {"routed": True, "decision": google}, ""),
             )
             self.assertEqual(chosen, google)
-            self.assertEqual(calls, [{"flags": [EXCLUDE, "openai"], "capacity_wait": 30.0}])
+            self.assertEqual(calls, [{"flags": [EXCLUDE, "anthropic", EXCLUDE, "openai"], "capacity_wait": 30.0}])
 
     def test_d_resume_keeps_recorded_anthropic_and_codex_routes_without_asking(self):
         events = _round_events("r-impl", 1, 1, "google", GEMINI)
