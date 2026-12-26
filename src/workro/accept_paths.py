@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .accept_core import *
+from .scheduler_graph import _tokenize_segment_glob
 
 def _raw_path_has_forbidden_git_component(raw_path: str) -> bool:
     if not isinstance(raw_path, str) or not raw_path:
@@ -153,31 +154,51 @@ def _literal_path_matches_pattern(lit_segs: Tuple[str, ...], pat_segs: Tuple[str
 
     return dp(0, 0)
 
+def _fold_owned_segment(segment: str, literal_chars: Set[str]) -> str:
+    if "[" not in segment:
+        return "".join(map(str.lower, segment))
+
+    # The scheduler expands ranges before lowercasing their members. Keep only
+    # characters that can occur in this path when spelling the class as a glob.
+    parts = []
+    for token in _tokenize_segment_glob(segment):
+        if token[0] == "class":
+            _, chars, negated = token
+            members = chars & literal_chars
+            # Put ] first and - last. A literal [ cannot occur in a folded path
+            # and keeps an empty class or a leading ! or ^ unambiguous.
+            body = ("]" if "]" in members else "") + "["
+            body += "".join(sorted(members - {"]", "-"}))
+            if "-" in members:
+                body += "-"
+            parts.append(("[!" if negated else "[") + body + "]")
+        elif token[0] == "lit":
+            parts.append(token[1])
+        else:
+            parts.append({"star": "*", "any": "?"}[token[0]])
+    return "".join(parts)
+
 def path_within_owned_files(changed_path: str, owned_patterns: Sequence[str]) -> bool:
     """Return True iff lossless git literal changed_path is covered by owned_patterns (P0-1)."""
     literal_path, err = _validate_git_literal_path(changed_path)
     if err is not None or literal_path is None:
         return False
+    # Letter case is ignored, except for a changed path that itself holds glob signs.
+    ignore_case = not any(ch in literal_path for ch in _GLOB_META_CHARS)
+    if ignore_case:
+        literal_path = "".join(map(str.lower, literal_path))
+        literal_chars = set(literal_path) - {"/"}
     changed_segs = tuple(literal_path.split("/"))
-    changed_has_meta = any(ch in literal_path for ch in _GLOB_META_CHARS)
 
     for pat in owned_patterns:
         norm_pat, perr = _validate_owned_pattern(pat)
         if perr is not None or norm_pat is None:
             continue
         pat_segs = tuple(norm_pat.split("/"))
-        if changed_has_meta:
-            if _literal_path_matches_pattern(changed_segs, pat_segs):
-                return True
-            continue
-        if not paths_overlap(literal_path, norm_pat):
-            continue
-        min_required = sum(1 for seg in pat_segs if seg != "**")
-        if len(changed_segs) < min_required:
-            continue
-        if pat_segs[-1] == "**" and len(pat_segs) > 1 and len(changed_segs) < len(pat_segs):
-            continue
-        return True
+        if ignore_case:
+            pat_segs = tuple(_fold_owned_segment(seg, literal_chars) for seg in pat_segs)
+        if _literal_path_matches_pattern(changed_segs, pat_segs):
+            return True
     return False
 
 _BATCH_GLOB_META_CHARS = frozenset({"*", "?", "[", "]"})
