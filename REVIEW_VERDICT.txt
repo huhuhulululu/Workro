@@ -1,0 +1,22 @@
+VERDICT: REJECT
+NONCE: 0f5435312b1e00c702a12bee
+SHA: 4e19331a6b5a5d2273a1a3a2ece02fa3893354da
+
+Task text against original goal: no difference found.
+
+BLOCK 1 - src/workro/dispatch.py:1178, the recorded refusal reason changes, also without a hosts key.
+Invariant (goal): "The reason of the refusal, the order of the checks and everything for a repository that denies nothing stay as they are." and "Without a hosts key the answer is that of today."
+Reproducer: limits.json has no hosts key; a vm_accept node is routed to vm_pro; the policy lists vm_pro itself as denied while the provider runs acquire, so on_submit refuses.
+  BASE and the first commit of this branch: receipt reason = placement_denied_by_policy
+  This revision: receipt reason = lane_paused:placement_denied_by_policy
+The refusal returned to the caller is unchanged; the ledger receipt is not. _vm_receipt_reason now relabels every policy denial, not only one caused by the machine widening. Because plane_status._local_refusal matches the lane_paused prefix, the trial cooldown behaviour for a directly listed placement changes too. The lane is not paused in this case. The goal does not order this change.
+
+BLOCK 2 - src/workro/dispatch.py, the source size limit is exceeded.
+Invariant (goal): "at most 10 added lines are source".
+Reproducer: git diff --numstat BASE SHA -- src/workro/dispatch.py gives 17 added, 7 deleted. The first commit alone gives 9 added by the same command, inside the limit; the excess comes from the _vm_receipt_reason change of BLOCK 1.
+Both findings go away if the _vm_receipt_reason change and its docstring are taken out. If the cooldown after a policy denial is unwanted, it already exists at BASE for directly listed placements and needs its own order.
+
+NOTES
+- The ordered core is right: _denied_placements serves both checks, passes the current hosts map to policy.deny_whole_hosts, keeps the answer of today without a hosts key, and treats unreadable limits.json as a wrong map. policy.py and route.py are unchanged, and only the two allowed files change.
+- The test file adds 154 lines, so the diff is well above the "about 90 lines" of the goal. test_vm_host_denial_during_acquire_keeps_trial_lane_open_for_another_repo pins the relabelled reason of BLOCK 1.
+- The Verify command passes (40 tests). tests.test_vm_lease_scenarios, tests.test_s9_vm_writer_shared, tests.test_m2_vm_free_breaker and tests.test_resume_after_backpressure pass too. The full suite was not run.
