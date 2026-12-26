@@ -1,0 +1,4 @@
+VERDICT: APPROVE
+NONCE: 6a2deec7e6794641c2172967
+SHA: 5fb97d73b6ec1085da6e31eefa4006ee98d1f911
+Task text matches the original goal. Without a caller-supplied runner, run_review starts the script in its own session and process group. On timeout or any exception while waiting, including KeyboardInterrupt, the group gets SIGTERM, then SIGKILL within five seconds if anyone still lives, the script is reaped, a missing group is ignored, and the exception is raised again. A normal end sends no signal. Results, reasons, exit codes, closed standard streams, and the runner path stay as they were. Verify passed: PYTHONPATH=src python3 -B -m unittest tests.test_s10_local_review_reap tests.test_review_entry. A live timeout of a child that ignores SIGTERM sent SIGKILL 4.9s after SIGTERM and left neither pid in the process table. Note: execute_local still passes a runner, so that path is unchanged, as the goal requires.
