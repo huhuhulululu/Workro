@@ -77,6 +77,13 @@ def _policy_doc(name: str) -> Tuple[Any, Optional[BaseException]]:
     except policy.ConfigFileError as exc: return None, exc
 
 
+def _denied_placements(repo: Any, repo_policy: Any) -> frozenset:
+    """Deny what route denies; limits.json that cannot be read may hold a hosts map, so it counts as a wrong one."""
+    limits, error = _policy_doc("limits.json")
+    hosts = None if error is not None else limits.get("hosts", policy.HOSTS_ABSENT)
+    return policy.deny_whole_hosts(policy.policy_denied_placements(repo, repo_policy), hosts)
+
+
 def _pick(ev: Mapping[str, Any], fields: Sequence[str]) -> Dict[str, Any]:
     return {key: ev.get(key) for key in fields}
 
@@ -1217,7 +1224,7 @@ def _vm_accept_egress(ctx, record, lane):
         return "invalid_vm_accept_lane"
     if error:
         return error
-    denied = policy.policy_denied_placements(projected.get("repo"), config.get("repo_policy"))
+    denied = _denied_placements(projected.get("repo"), config.get("repo_policy"))
     reason = route._placement_rule_reason(current_lane, restricted=False, constraint=stage,
                                           node_type="vm_accept", orca_remote_cfg=None,
                                           denied_placements=denied)
@@ -1582,7 +1589,7 @@ def dispatch_node(
                 if wrepo and wrepo not in repos_to_check:
                     repos_to_check.append(wrepo)
             for check_repo in repos_to_check:
-                if target_placement in policy.policy_denied_placements(check_repo, merged_policy):
+                if target_placement in _denied_placements(check_repo, merged_policy):
                     return policy.PLACEMENT_DENIED_BY_POLICY_REASON
         return None
 

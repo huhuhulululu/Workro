@@ -867,6 +867,107 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
         self.assertFalse(self.launch_log.exists())
         self.assertEqual(hist.read_events(), original_events)
 
+    def _set_hosts(self, hosts: object) -> None:
+        path = self.cfg_dir / "limits.json"
+        limits = json.loads(path.read_text(encoding="utf-8"))
+        limits.pop("hosts", None)
+        if hosts is not policy.HOSTS_ABSENT:
+            limits["hosts"] = hosts
+        path.write_text(json.dumps(limits), encoding="utf-8")
+
+    def _deny(self, *placements: str) -> None:
+        entry = {"local_only": False, "repo_class": "normal", **({"denied_placements": list(placements)} if placements else {})}
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry=entry)
+
+    def _dispatch_fresh(self, tag: str, change=lambda: None, *, during: tuple | None = None, **seed) -> tuple:
+        """Dispatch a new node; ``change`` runs after the route, or after the first policy read of ``during``."""
+        self.launch_log.unlink(missing_ok=True)
+        hist, node_id, spec = self._seed_routed_node(tag, **seed)
+        if during is None:
+            change()
+            return hist, *self._run_dispatch(hist, node_id, spec), 0
+        real = getattr(*during)
+
+        def change_after_first_read(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if read.call_count == 1:
+                change()
+            return result
+
+        with patch.object(*during, side_effect=change_after_first_read) as read:
+            rc, out = self._run_dispatch(hist, node_id, spec)
+        return hist, rc, out, read.call_count
+
+    def _assert_refused(self, hist: ledger.Ledger, rc: int, out: dict) -> None:
+        self.assertEqual((rc, out["dispatched"], out["reason"]), (1, False, policy.PLACEMENT_DENIED_BY_POLICY_REASON), out)
+        self.assertEqual([ev for ev in hist.read_events() if ev.get("type") == "submit"], [])
+        self.assertFalse(self.launch_log.exists())
+
+    def test_other_placement_of_the_machine_denied_after_route_is_refused(self) -> None:
+        self._set_hosts({"m1": _host("agy_cloud", "remote-a")})
+        hist, rc, out, _ = self._dispatch_fresh("host-before", lambda: self._deny("remote-a"))
+        self._assert_refused(hist, rc, out)
+
+        self._deny()
+        hist, rc, out, reads = self._dispatch_fresh(
+            "host-between", lambda: self._deny("remote-a"), during=(policy, "load_repo_policy_checked"))
+        self.assertEqual(reads, 2, "must pass the first check and refuse in the check under the ledger lock")
+        self._assert_refused(hist, rc, out)
+
+    def test_other_machine_or_no_map_still_launches(self) -> None:
+        for tag, hosts in (("apart", {"m1": _host("agy_cloud"), "m2": _host("remote-a")}), ("no-map", policy.HOSTS_ABSENT)):
+            with self.subTest(tag=tag):
+                self._set_hosts(hosts)
+                self._deny()
+                _, rc, out, _ = self._dispatch_fresh(tag, lambda: self._deny("remote-a"))
+                self.assertEqual((rc, out["dispatched"]), (0, True), out)
+                self.assertTrue(self.launch_log.exists())
+
+    def test_wrong_map_or_unreadable_limits_refuses_only_a_repo_that_denies(self) -> None:
+        # Limits change during the first policy read: the checks before it need limits.json themselves.
+        limits_file = self.cfg_dir / "limits.json"
+        good = limits_file.read_text(encoding="utf-8")
+        for tag, change in (("wrong-map", lambda: self._set_hosts([])),
+                            ("corrupt", lambda: limits_file.write_text("{", encoding="utf-8")),
+                            ("missing", limits_file.unlink)):
+            for during, seed in (((policy, "load_repo_policy_checked"), {}),
+                                 ((route, "load_repo_policy"), self.VM_SEED)):
+                with self.subTest(tag=tag, seed=seed):
+                    limits_file.write_text(good, encoding="utf-8")
+                    self._vm_entry()
+                    self._deny("remote-a")
+                    hist, rc, out, reads = self._dispatch_fresh(f"{tag}-{len(seed)}", change, during=during, **seed)
+                    self.assertEqual(reads, 1)
+                    self._assert_refused(hist, rc, out)
+            with self.subTest(tag=tag, denied=None):
+                limits_file.write_text(good, encoding="utf-8")
+                self._deny()
+                _, _, out, _ = self._dispatch_fresh(f"{tag}-free", change, during=(policy, "load_repo_policy_checked"))
+                self.assertNotEqual(out.get("reason"), policy.PLACEMENT_DENIED_BY_POLICY_REASON, out)
+
+    VM_SEED = {"kind": "vm_accept", "placement": "vm_pro", "lane": "instabox-vm"}
+
+    def _vm_entry(self) -> None:
+        (self.cfg_dir / "config.json").write_text(json.dumps({"vm_lease_entry": str(self.fake_launch)}), encoding="utf-8")
+
+    def test_vm_accept_other_placement_of_the_machine_denied_after_route_is_refused(self) -> None:
+        self._vm_entry()
+        self._set_hosts({"m1": _host("vm_pro", "remote-a")})
+        hist, rc, out, _ = self._dispatch_fresh("vm-before", lambda: self._deny("remote-a"), **self.VM_SEED)
+        self._assert_refused(hist, rc, out)
+
+        self._deny()
+        hist, rc, out, reads = self._dispatch_fresh(
+            "vm-between", lambda: self._deny("remote-a"), during=(route, "load_repo_policy"), **self.VM_SEED)
+        self.assertEqual(reads, 2)
+        self._assert_refused(hist, rc, out)
+
+        self._set_hosts({"m1": _host("vm_pro"), "m2": _host("remote-a")})
+        self._deny()
+        _, _, out, _ = self._dispatch_fresh("vm-apart", lambda: self._deny("remote-a"), **self.VM_SEED)
+        self.assertNotEqual(out.get("reason"), policy.PLACEMENT_DENIED_BY_POLICY_REASON, out)
+        self.assertTrue(self.launch_log.exists(), out)
+
 
 if __name__ == "__main__":
     unittest.main()
