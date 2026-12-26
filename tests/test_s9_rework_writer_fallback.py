@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
 from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
-from workro import ledger
+from workro import ledger, rework_writer
 
 
 class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
@@ -64,6 +66,18 @@ class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertEqual([(row["attempt"], row["agent"], row["family"]) for row in self._writer_events("route")],
                          [(1, "agy", "google"), (2, "codex", "openai"), (3, "agy", "google")])
         self.assertFalse(self._reroutes())
+
+    def test_openai_then_google_rejected_asks_for_no_codex_rewrite(self):
+        self._configure_rework()
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        next(row for row in routing["ratings"] if row["id"] == "impl-codex")["priority"] = -1
+        routing_path.write_text(json.dumps(routing))
+        proc = self._run_rework()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # No third family is configured, so round three falls back to any family but the last rejected one.
+        self.assertEqual([(row["attempt"], row["family"], row.get("step")) for row in self._writer_events("route")],
+                         [(1, "openai", None), (2, "google", "peer"), (3, "openai", "peer")])
 
     def test_w3_pin_conflict_names_the_pin(self):
         self._configure_rework()
@@ -124,3 +138,80 @@ class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
         self.assertIn("remote_host_load", proc.stderr)
         self.assertFalse(sleep_log.exists(), sleep_log.read_text() if sleep_log.exists() else "")
         self.assertFalse(self._writer_events("submit"))
+
+
+class RejectedFamilyChoiceTests(unittest.TestCase):
+    """Ask for the round-three writer after two rejections, with synthetic route answers."""
+
+    MODELS = {"openai": "gpt-6.2-astra", "google": "gemini-4-neon", "anthropic": "claude-fable-5-2"}
+    REFUSED = {"routed": False, "reason": "no_legal_candidate", "excluded": []}
+    CAPPED = dict(REFUSED, excluded=[{"cand": "fixture-writer/model", "reason": "lane_inflight_cap"}])
+
+    def _choose(self, families, answers, *, omit_first_family=False):
+        """Return the chosen family and the flags of each route call; a refusal is what the wait ended with."""
+        events, calls, answers = [], [], iter(answers)
+        for number, family in enumerate(families, 1):
+            row = dict(node="r-impl", attempt=number, fence=number)
+            writer = dict(row, family=family, model=self.MODELS[family], effort="high", placement="local")
+            submit = dict(writer, type="submit", state="submitted", status="submitted", sample_ref=f"ctx_{number}")
+            if omit_first_family and number == 1:
+                del submit["family"]
+            events += [dict(row, type="claim"), dict(writer, type="route"), submit,
+                       dict(row, type="receipt", state="completed", status="completed", exit_code=0,
+                            sample_ref=f"ctx_{number}"),
+                       dict(row, type="reject", reason="review_rework")]
+
+        def run_json(cmd, env, config_dir, step, status_cmd, *, capacity_wait, wait_lock):
+            calls.append((cmd[3:], capacity_wait))
+            answer = next(answers)
+            if isinstance(answer, dict):
+                rework_writer.check_route_failure(cmd, config_dir, answer, answer["reason"])
+            return {"decision": {"placement": "local", "family": answer,
+                                 "agent": "codex" if "--codex-rewrite" in cmd else "agy"}}
+
+        with tempfile.TemporaryDirectory() as td:
+            config_dir = os.path.realpath(td)
+            history = ledger.Ledger(config_dir)
+            history.append_many(events)
+            try:
+                decision = rework_writer.writer_decision(
+                    {}, ["workro"], "r-impl", None, True, {}, config_dir, [], run_json=run_json,
+                    capacity_wait=lambda: 30.0, wait_lock=None, events=history.read_events(), step="route r-impl")
+            except rework_writer.StrongerWriterUnavailable:
+                return None, calls
+        return decision["family"], calls
+
+    @staticmethod
+    def _exclude(*families):
+        return [flag for family in families for flag in (rework_writer.EXCLUDE_WRITER_FAMILY, family)], 30.0
+
+    def test_google_then_anthropic_takes_a_third_family_before_the_choice_of_today(self):
+        codex, both, last = (["--codex-rewrite"], 30.0), self._exclude("google", "anthropic"), self._exclude("anthropic")
+        rejected = ("google", "anthropic")
+        self.assertEqual(self._choose(rejected, ["openai"]), ("openai", [codex]))
+        self.assertEqual(self._choose(rejected, [self.REFUSED, "xai"]), ("xai", [codex, both]))
+        self.assertEqual(self._choose(rejected, [self.REFUSED, self.REFUSED, "google"]), ("google", [codex, both, last]))
+
+    def test_a_cap_or_an_unreadable_seat_does_not_lead_to_the_second_choice(self):
+        codex, both = (["--codex-rewrite"], 30.0), self._exclude("google", "anthropic")
+        for refusal in (self.CAPPED, {"routed": False, "reason": "seats_unreadable", "excluded": []}):
+            with self.subTest(reason=refusal["reason"]):
+                self.assertEqual(self._choose(("google", "anthropic"), [self.REFUSED, refusal]), (None, [codex, both]))
+
+    def test_openai_rejected_first_goes_to_a_peer(self):
+        claude = [flag for family in ("cursor", "google", "openai", "xai")
+                  for flag in (rework_writer.EXCLUDE_WRITER_FAMILY, family)], 0
+        both, last = self._exclude("openai", "google"), self._exclude("google")
+        self.assertEqual(self._choose(("openai", "google"), [self.REFUSED, "xai"]), ("xai", [claude, both]))
+        self.assertEqual(self._choose(("openai", "google"), [self.REFUSED, self.REFUSED, "openai"]),
+                         ("openai", [claude, both, last]))
+
+    def test_rejected_family_inferred_from_the_first_submitted_model(self):
+        for rejected in (("openai", "google"), ("google", "anthropic"), ("anthropic", "openai")):
+            with self.subTest(rejected=rejected):
+                answers = ["xai"] if rejected[0] == "anthropic" else [self.REFUSED, "xai"]
+                family, calls = self._choose(rejected, answers, omit_first_family=True)
+                self.assertEqual(family, "xai")
+                self.assertEqual(calls[-1], self._exclude(*rejected))
+                if "openai" in rejected:
+                    self.assertTrue(all("--codex-rewrite" not in flags for flags, _ in calls))

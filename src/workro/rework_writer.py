@@ -34,7 +34,9 @@ class _ReplayWriterStop(ReviewNeedsHuman):
 
 
 class _PeerRouteRefused(ReviewNeedsHuman):
-    pass
+    def __init__(self, reason, *, no_writer=False):
+        super().__init__(reason)
+        self.no_writer = no_writer  # No writer is legal, and no cap that can clear hides one.
 
 
 def _remote_load_can_clear(candidates, config_dir):
@@ -106,7 +108,10 @@ def _unavailable(placement, config_dir, detail=None):
 
 def check_route_failure(cmd, config_dir, doc, detail):
     if EXCLUDE_WRITER_FAMILY in cmd:
-        raise _PeerRouteRefused(f"no peer writer available: {detail}")
+        reason, excluded = doc.get("reason"), doc.get("excluded")
+        no_writer = (isinstance(reason, str) and reason in _NO_LEGAL_WRITER
+                     and not capacity_exclusion_can_clear(excluded if isinstance(excluded, list) else (), config_dir))
+        raise _PeerRouteRefused(f"no peer writer available: {detail}", no_writer=no_writer)
     if "--codex-rewrite" not in cmd:
         return
     reason = doc.get("reason")
@@ -175,14 +180,18 @@ def review_route_step(events, writer, node):
     return f"route {node}"
 
 
+def _submitted_family(event):
+    return (accept_policy.normalize_family(event.get("family"))
+            or accept_policy.infer_family_from_model(event.get("model")))
+
+
 def _has_submitted_family(events, node, family):
     return any(
         event.get("node") == node
         and event.get("type") == "submit"
         and event.get("status") in (None, "submitted")
         and event.get("state") in (None, "submitted")
-        and (accept_policy.normalize_family(event.get("family"))
-             or accept_policy.infer_family_from_model(event.get("model"))) == family
+        and _submitted_family(event) == family
         for event in events
     )
 
@@ -221,8 +230,8 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
         claude = _try_claude_first(request, events, node, rejected)
         if claude is not None:
             return claude
-    if rejected is not None and rejected["family"] == "openai":
-        # A codex rewrite would route the rejected family again, so go straight to a peer.
+    if (rejected is not None and rejected["family"] == "openai") or "openai" in _rejected_families(events, node):
+        # A codex rewrite would route a rejected family again, so go straight to a peer.
         return _peer_decision(request, events, node, rejected, placement, None)
     try:
         if not decision.get("placement"):
@@ -241,22 +250,19 @@ def _review_round(events, node):
 
 def _rejected_families(events, node):
     """Families of this node's writers already rejected for rework, oldest first."""
-    submitted = {event.get("fence"): event.get("family") for event in events
+    submitted = {event.get("fence"): _submitted_family(event) for event in events
                  if event.get("node") == node and event.get("type") == "submit"}
-    families = (accept_policy.normalize_family(submitted.get(event.get("fence"))) for event in events
+    families = (submitted.get(event.get("fence")) for event in events
                 if event.get("node") == node and event.get("type") == "reject"
                 and event.get("reason") == "review_rework")
     return list(dict.fromkeys(family for family in families if family))
 
 
 def _peer_exclusions(events, node, rejected):
-    excluded = [rejected["family"]]
-    if rejected["family"] == "openai":
-        # Prefer a family no earlier round used, then any family other than the rejected one.
-        prior = [family for family in _rejected_families(events, node) if family != "openai"]
-        if prior:
-            return [[*prior, "openai"], excluded]
-    return [excluded]
+    """Prefer a family no earlier round rejected, then any family other than the last rejected one."""
+    last = rejected["family"]
+    prior = [family for family in _rejected_families(events, node) if family != last]
+    return [[*prior, last], [last]] if prior else [[last]]
 
 
 def _peer_decision(request, events, node, rejected, placement, stronger):
@@ -274,8 +280,8 @@ def _peer_decision(request, events, node, rejected, placement, stronger):
                 # family never hands the round to a fallback; only a route without a legal writer
                 # in that choice falls through.
                 decision = request(*flags)
-            except _PeerRouteRefused:
-                if last:
+            except _PeerRouteRefused as refused:
+                if last or not refused.no_writer:
                     raise
                 continue
             if not decision.get("placement") or decision.get("family") in excluded:
