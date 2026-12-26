@@ -694,19 +694,23 @@ def _refuse_dispatch(reason: str, **extra: Any) -> Tuple[int, Dict[str, Any]]:
 def _dispatch_seat(locks, ledger, key, *, placement, lane, kind, driver_slot):
     """Acquire or verify a seat and make a non-local dispatch visible to host counts."""
     local = placement == "local"
-    mapped = slots.placement_has_host(placement)
-    needs_seat = local or mapped
-    if needs_seat:
-        if driver_slot is None:
-            locks.enter_context(slots.take(key, placement=placement, lane=lane, kind=kind))
-        elif mapped:
-            locks.enter_context(slots.share_driver_slot(key, placement=placement, lane=lane, kind=kind))
-        elif not slots.is_held(key, placement=placement, lane=lane, kind=kind):
-            raise slots.SlotError("the matching driver slot is absent", code="driver_slot_not_held")
+    # A limits replacement must not split the host and placement decisions across two versions.
+    caps = slots.load_caps()
+    mapped = slots.host_of(caps, placement) is not None
+    placement_only = slots.placement_takes_cap_seat(placement, caps=caps)
+    # The driver holds seats only for local and mapped placements.
+    owns_seat = placement_only or (driver_slot is None and (local or mapped))
+    if owns_seat:
+        locks.enter_context(slots.take(key, placement=placement, lane=lane, kind=kind,
+                                       caps=caps, placement_only=placement_only))
+    elif mapped:
+        locks.enter_context(slots.share_driver_slot(key, placement=placement, lane=lane, kind=kind))
+    elif local and not slots.is_held(key, placement=placement, lane=lane, kind=kind):
+        raise slots.SlotError("the matching driver slot is absent", code="driver_slot_not_held")
     if not local:
         # Local execution registers the ledger through its launch reservation.
         host_reservations.register_state_dir(ledger.state_dir)
-    return needs_seat and driver_slot is None
+    return owns_seat
 
 
 def _refuse_dispatch_seat(exc):
