@@ -15,15 +15,11 @@ _GIT_LIMIT_S = 60
 
 def _landed(journal):
     repo, children, merges = journal.get("repo"), journal.get("children"), journal.get("merges")
-    if repo in entry.GO_REPOS:
-        repo_ok = True
-    else:
-        bot_merged, refusal = entry_bot_repo.decide(repo)
-        repo_ok = bot_merged and refusal is None
-    return (repo_ok and journal.get("status") == "done"
+    return (journal.get("status") == "done"
             and isinstance(children, list) and bool(children) and isinstance(merges, dict)
             and all(type(child.get("pr")) is int and child["pr"] > 0 and str(child["pr"]) in merges
-                    for child in children))
+                    for child in children)
+            and (repo in entry.GO_REPOS or entry_bot_repo.decide(repo) == (True, None)))
 
 
 def _tips(directory):
@@ -109,7 +105,6 @@ def delete_branches(deps):
     what = "branches"
     try:
         folders = entry_sweep._run_folders(state_dirs, deps.default_entry_dir())
-        cfg = exec_local.load_local_exec_config()
         # In a fixed order, a run that always fails would hold up all others.
         slots = 0
         for directory in random.sample(folders, len(folders)):
@@ -123,16 +118,15 @@ def delete_branches(deps):
                 try:
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     journal = json.load(stream)
-                    repo = journal.get("repo")
-                    if repo not in entry.GO_REPOS:
-                        _, refusal = entry_bot_repo.decide(repo)
-                        if refusal is not None or not cfg.repo_push_urls.get(repo):
-                            continue
                     if (not _landed(journal) or (directory / "branches-deleted").exists()
                             or entry_parts.stopped(directory)):
                         continue
+                    # Only a landed product run needs the addresses here; without its own it is skipped silently.
+                    if (journal["repo"] not in entry.GO_REPOS
+                            and not exec_local.load_local_exec_config().repo_push_urls.get(journal["repo"])):
+                        continue
                 except entry_sweep._READ_ERRORS:
-                    continue  # Another scan cleans this run, or the journal is damaged.
+                    continue  # Another scan cleans this run, or a file is damaged.
                 what = f"{directory.name} branches"
                 slots += 1
                 try:
