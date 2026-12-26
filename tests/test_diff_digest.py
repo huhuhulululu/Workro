@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from workro import accept, accept_core, exec_local, orca_remote
+from workro import accept, accept_core, orca_remote
 from workro.ledger import Ledger
 
 
@@ -77,10 +77,6 @@ class DiffDigestTests(unittest.TestCase):
         self.assertNotEqual(patch, plain_patch)
         self.assertEqual(patch.encode(), self.git("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff",
                                                   f"{self.base}..{self.tip}"))
-        scratch, _, err = exec_local._compute_review_diff_sha256(
-            str(self.repo), self.base, self.tip, scratch_root=str(self.root), git_cmd="git",
-            runner=exec_local.default_runner, timeout=30)
-        self.assertEqual((scratch, err), (self.digest, None))
         # The guard records the digest before scope checks reject the newline in the path.
         result = self.guard()
         self.assertEqual(result.reason, "out_of_scope_file")

@@ -18,7 +18,6 @@ import shutil
 import signal
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
@@ -32,12 +31,9 @@ from workro.accept import (
     _push_git_env,
     _read_regular_bytes_nofollow,
     _symlink_ancestors,
-    compute_diff_sha256,
-    diff_digest_args,
     extract_and_verify_worktree_tip,
     parse_push_credential,
 )
-from workro import review_entry
 from workro.export import _parse_timestamp
 from workro.ledger import EVENT_TYPES, Ledger, LedgerError, resolve_state_dir
 from workro.model_lineage import infer_family_from_model

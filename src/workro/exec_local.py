@@ -2,8 +2,7 @@
 
 Supports operator-declared local lanes (``placement == "local"`` and
 ``status == "live"``) and derives execution mode from ``node_type``:
-  - ``implement``: Orca local worker via ``orca orchestration worker-start``
-  - ``review``: Orca ``worker-start`` or ``audit.sh review`` via ``review_entry``
+  - ``implement`` / ``review``: Orca local worker via ``orca orchestration worker-start``
   - ``diagnose`` / ``host_accept`` / ``replay``: local non-repo task entry
 
 All external commands go through one injectable runner function.
@@ -113,12 +112,7 @@ def resolve_dispatch_environment(
         return lane_cfg, None, None, None, exc.code
 
     is_non_repo = dispatch.node_type in NON_REPO_NODE_TYPES
-    script_review = (
-        not is_non_repo and dispatch.node_type == "review" and lane_cfg.lane_id == LANE_AUDIT
-        and lane_cfg.entry != "orca orchestration worker-start"
-    )
     target_repo_path: Optional[str] = None
-    entry_script_path: Optional[str] = None
 
     def _env(repo: Optional[str], prefix: Optional[List[str]], err: Optional[str]):
         return lane_cfg, cfg, repo, prefix, err
@@ -128,26 +122,19 @@ def resolve_dispatch_environment(
         target_repo_path = cfg.repos.get(dispatch.target_repo_key)
         if not target_repo_path or not _is_canonical_str(target_repo_path) or not os.path.isabs(target_repo_path):
             return _env(None, None, "target_repo_missing_from_config")
-        if not script_review:
-            if not orca_probe.is_valid_repo_selector(cfg.repo_selectors.get(dispatch.target_repo_key)):
-                return _env(target_repo_path, None, "missing_repo_selector")
-            try:
-                _resolve_orca_agent(dispatch, lane_cfg, cfg)
-            except ExecLocalError as exc:
-                return _env(target_repo_path, None, exc.code)
+        if not orca_probe.is_valid_repo_selector(cfg.repo_selectors.get(dispatch.target_repo_key)):
+            return _env(target_repo_path, None, "missing_repo_selector")
+        try:
+            _resolve_orca_agent(dispatch, lane_cfg, cfg)
+        except ExecLocalError as exc:
+            return _env(target_repo_path, None, exc.code)
+        entry_prefix = [cfg.orca_cmd, "orchestration", "worker-start"]
     elif not cfg.non_repo_entry or not _is_canonical_str(cfg.non_repo_entry) or not os.path.isabs(cfg.non_repo_entry):
         return _env(None, None, "non_repo_entry_missing_from_config")
     elif not os.path.isfile(cfg.non_repo_entry):
         return _env(None, None, "non_repo_entry_not_found")
     else:
-        entry_script_path = cfg.non_repo_entry
-    if script_review:
-        try:
-            entry_prefix = review_entry.script_lane_prefix(lane_cfg.entry, config_dir=eff_config_dir)
-        except ValueError as exc:
-            return _env(target_repo_path, None, str(exc))
-    else:
-        entry_prefix = [cfg.orca_cmd, "orchestration", "worker-start"] if not is_non_repo else [entry_script_path]  # type: ignore[list-item]
+        entry_prefix = [cfg.non_repo_entry]
     try:
         _verify_entry_binding(entry_prefix, lane_cfg)
     except ExecLocalError as exc:
@@ -185,14 +172,9 @@ def _execute_local_locked(
             ledger, dispatch, ts, status="before_submit_point", reason=env_err or "invalid_config",
             submit_point=(lane_cfg.submit_point if lane_cfg is not None else None),
         )
-    is_script_review = (
-        dispatch.node_type == "review"
-        and lane_cfg.lane_id == LANE_AUDIT
-        and lane_cfg.entry != "orca orchestration worker-start"
-    )
     default_timeout_s = (
         DEFAULT_LOCAL_WORKER_START_TIMEOUT_S
-        if dispatch.node_type not in NON_REPO_NODE_TYPES and not is_script_review
+        if dispatch.node_type not in NON_REPO_NODE_TYPES
         else DEFAULT_EXEC_TIMEOUT_S
     )
     eff_timeout_s = float(timeout_s) if timeout_s is not None else (lane_cfg.timeout_s if lane_cfg.timeout_s is not None else default_timeout_s)
@@ -220,84 +202,16 @@ def _execute_local_locked(
     receipt_fields = None
 
     def _run_reserved(launch_fd: int) -> ExecutionResult:
-        nonlocal dispatch
         # The legacy reservation guard can outlive dispatch. The capacity slot stays with its owner.
         guarded_runner = runner or partial(default_runner, pass_fds=(launch_fd,))
 
         def launch_runner(argv, *, env, **kwargs):
             worker_env = {k: v for k, v in env.items() if k != DRIVER_SLOT_ENV}
             return guarded_runner(argv, env=worker_env, **kwargs)
-        # 5. Dispatch by node_type: implement/review via Orca or script audit; non-repo via entry script.
+
         if dispatch.node_type not in NON_REPO_NODE_TYPES:
             assert target_repo_path is not None
-            if is_script_review:
-                forbidden_scratch = tuple(r for r in (target_repo_path, *cfg.repos.values()) if r)
-                _prune_stale_review_scratch(effective_state_dir, ts, forbidden_roots=forbidden_scratch)
-                evs = ledger.read_events()
-                tip_from_dispatch = dispatch.tip_sha
-                sub_w, rec_w = _bound_writer_completed_pair(evs, effective_state_dir, dispatch.node_id)
-                tip = rec_w["commit"].lower() if rec_w is not None else None
-                wid = resolve_writer_node_id(evs, dispatch.node_id, state_dir=effective_state_dir)
-                cwd = next((e.get("worktree_path") for e in reversed(evs) if wid and e.get("type") == "submit" and e.get("node") == wid
-                            and e.get("node_type") == "implement" and _is_canonical_str(e.get("worktree_path")) and os.path.isdir(e["worktree_path"])), None)
-                bsub = lambda r: _emit_before_submit(ledger, dispatch, ts, status="before_submit_point", reason=r,
-                    submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat)
-                if tip is None or (tip_from_dispatch is not None and tip_from_dispatch.lower() != tip):
-                    return bsub("missing_writer_tip" if tip is None else "review_tip_mismatch")
-                assert dispatch.base_sha is not None and dispatch.target_repo_key is not None
-                scratch_root: Optional[str] = None
-                try:
-                    if not (isinstance(cwd, str) and os.path.isabs(cwd) and not os.path.islink(cwd)):
-                        writer_branch = _remote_writer_branch(sub_w, rec_w)
-                        if writer_branch is None or (sub_w is not None and sub_w.get("repo") not in (None, dispatch.target_repo_key)): return bsub("missing_writer_worktree")
-                        scratch_root, cwd, scratch_err = _materialize_review_scratch(effective_state_dir, cfg, dispatch.target_repo_key, target_repo_path, writer_branch, tip, active_runner, eff_timeout_s)
-                        if scratch_err is not None or cwd is None: return bsub(scratch_err or "review_scratch_fetch_failed")
-                    diff_sha, _, diff_err = _compute_review_diff_sha256(
-                        cwd,
-                        dispatch.base_sha,
-                        tip,
-                        scratch_root=scratch_root,
-                        git_cmd=cfg.git_cmd,
-                        runner=active_runner,
-                        timeout=eff_timeout_s,
-                    )
-                    if diff_err is not None or diff_sha is None: return bsub(diff_err or "diff_compute_failed")
-                    ff, vf = _attempt_subpath(effective_state_dir, "review_findings", dispatch, "findings.json"), verdict_path_for(effective_state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
-                    review_env = None if scratch_root is None else _scratch_review_git_env(scratch_root)
-                    verified_audit_digest, recheck_rules_err = rule_bundle.verify_checkout_rules(cwd, dispatch.rules_digest)
-                    if recheck_rules_err is not None or verified_audit_digest is None:
-                        return _result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=recheck_rules_err or rule_bundle.RULES_UNREADABLE_REASON)
-                    dispatch = replace(dispatch, rules_digest=verified_audit_digest)
-                    if pre_submit_check is not None and (check_err := pre_submit_check()) is not None:
-                        return bsub(check_err)
-                    before_load = load_telemetry.sample_local_load()
-                    rr = review_entry.run_review(base=dispatch.base_sha, cwd=cwd, findings_file=ff, verdict_file=vf,
-                        repo=dispatch.target_repo_key, tip=tip, diff_sha256=diff_sha, config_dir=eff_config_dir,
-                        env=review_env, runner=launch_runner, timeout=eff_timeout_s, cmd_prefix=entry_prefix)
-                finally:
-                    if scratch_root is not None: _scratch_note(_rmtree_scratch(scratch_root, effective_state_dir, forbidden_roots=forbidden_scratch))
-                if rr.status == "refused":
-                    return bsub(rr.reason)
-                rec_ts = ts if now is not None else time.time()
-                out = "completed" if rr.status == "completed" else "failed"
-                rec_exit = rr.exit_code if isinstance(rr.exit_code, int) else 1
-                if out == "failed" and rec_exit == 0: rec_exit = 1
-                sub = _base_ledger_event("submit", dispatch, ts, include_fence=True)
-                sub.update(state="submitted", status="submitted", readings_state=sat["state"], local_load_before=before_load,
-                    **({} if scratch_root is not None else {"worktree_handle": _register_worktree_handle(effective_state_dir, cwd)}))
-                if tip_from_dispatch is None:
-                    sub["commit"] = tip
-                raw_usage = _read_findings_usage(ff, effective_state_dir) if out == "completed" else None
-                rec = _base_ledger_event("receipt", dispatch, rec_ts, include_fence=True)
-                rec.update(state=out, status=out, exit_code=rec_exit, readings_state=sat["state"],
-                    usage=_build_usage(raw_usage, duration_s=_compute_duration_s(ts, rec_ts), default_source="review_script"),
-                    local_load_delta=load_telemetry.local_load_delta(before_load, load_telemetry.sample_local_load()))
-                if out == "failed": rec["reason"] = rr.reason
-                if rr.verdict_path: rec["report_path"] = os.path.relpath(rr.verdict_path, effective_state_dir)
-                ledger.append_many([sub, rec])
-                return _result_from_dispatch(dispatch, status=out, submitted=True, retryable=rr.retryable, slot_kept=False,
-                    worktree_path=None if scratch_root is not None else cwd, verdict_file=rr.verdict_path, submit_point=lane_cfg.submit_point, saturation=sat,
-                    exit_code=rec_exit, reason=rr.reason if out == "failed" else None)
+
             def _capture_worker_start(argv, **kwargs):
                 nonlocal receipt_fields
                 try:
@@ -557,30 +471,6 @@ def _apply_scratch_git_isolation(env: Dict[str, str], scratch_root: str) -> Dict
     return env
 
 
-def _scratch_review_git_env(scratch_root: str) -> Optional[Dict[str, str]]:
-    env, _ = _push_git_env(os.path.join(scratch_root, "home"), None)
-    return None if env is None else _apply_scratch_git_isolation(env, scratch_root)
-
-
-def _compute_review_diff_sha256(
-    repo_path: str, base_sha: str, tip_sha: str, *, scratch_root: Optional[str], git_cmd: str, runner: RunnerFn, timeout: float,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    if scratch_root is None:
-        return compute_diff_sha256(repo_path, base_sha, tip_sha, runner=_adapt_accept_runner(runner, default_timeout=timeout))
-    norm_base, norm_tip = base_sha.lower(), tip_sha.lower()
-    if not (_HEX40_RE.match(norm_base) and _HEX40_RE.match(norm_tip)):
-        return None, None, "invalid_sha"
-    env = _scratch_review_git_env(scratch_root)
-    if env is None:
-        return None, None, "diff_compute_failed"
-    argv = [git_cmd, "-C", repo_path, "-c", f"core.hooksPath={os.devnull}", *diff_digest_args(norm_base, norm_tip)]
-    try:
-        res = _invoke_runner(runner, argv, cwd=os.path.join(scratch_root, "home"), env=env, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired, ExecLocalError):
-        return None, None, "diff_compute_failed"
-    return (None, None, "diff_compute_failed") if res.returncode != 0 else (hashlib.sha256(res.stdout.encode("utf-8")).hexdigest(), res.stdout, None)
-
-
 def _review_scratch_parent(state_dir: str, *, forbidden_roots: Sequence[str] = ()) -> Optional[Tuple[str, str]]:
     """Return (tmp_base, scratch_parent) outside state_dir and forbidden_roots for this uid."""
     sr = os.path.realpath(os.path.abspath(state_dir))
@@ -617,15 +507,6 @@ def _lstat_real_scratch_dir(path: str, parent: str, *, require_private: bool = F
     if require_private and (st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0): return None
     return st if (os.path.dirname(path) == pr and os.path.realpath(path) == path and _is_within_dir(path, pr)) else None
 
-def _scratch_note(reason: Optional[str]) -> None:
-    """Print a fixed cleanup reason to stderr only; a failing stderr never raises."""
-    if reason is None: return
-    try:
-        err = sys.stderr
-        if err is None: return
-        print(f"review scratch note: {reason}", file=err)
-    except Exception: pass
-
 def _rmtree_scratch(path: str, state_dir: str, *, forbidden_roots: Sequence[str] = ()) -> Optional[str]:
     """Remove one scratch dir via the stdlib symlink-safe rmtree; return a fixed reason on refusal or failure."""
     if not getattr(shutil.rmtree, "avoids_symlink_attacks", False): return "review_scratch_cleanup_unsupported"
@@ -643,18 +524,6 @@ def _rmtree_scratch(path: str, state_dir: str, *, forbidden_roots: Sequence[str]
     try: shutil.rmtree(path, ignore_errors=False, onerror=onerror)
     except Exception: failed = True
     return "review_scratch_cleanup_failed" if failed else None
-
-def _prune_stale_review_scratch(state_dir: str, now_ts: float, *, forbidden_roots: Sequence[str] = ()) -> None:
-    loc = _review_scratch_parent(state_dir, forbidden_roots=forbidden_roots)
-    if loc is None: return
-    base, sp = loc
-    if _lstat_real_scratch_dir(sp, base, require_private=True) is None: return
-    try: names = os.listdir(sp)
-    except OSError: return
-    for name in names:
-        p = os.path.join(sp, name)
-        if (st := _lstat_real_scratch_dir(p, sp)) is not None and (now_ts - st.st_mtime) > 86400.0:
-            _scratch_note(_rmtree_scratch(p, state_dir, forbidden_roots=forbidden_roots))
 
 def _scratch_objects_bytes(scratch_repo: str) -> Tuple[Optional[int], Optional[str]]:
     git_dir = os.path.join(scratch_repo, ".git")

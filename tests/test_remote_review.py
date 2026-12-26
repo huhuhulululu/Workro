@@ -888,7 +888,6 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             writer_sub, type="receipt", state="completed", status="completed",
             exit_code=0, commit=tip, branch=adopted_branch,
         )
-        self.assertEqual(exec_local._remote_writer_branch(writer_sub, writer_rec), adopted_branch)
         ledger.append_many([writer_sub, writer_rec, {"type": "graph_accepted", "node": "rev-claude", "writer_node_id": "writer-claude"}])
 
         def run(argv, **kwargs):
@@ -927,7 +926,6 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
         # Non-claude_cloud branch mismatch fails closed with writer_branch_mismatch.
         bad_sub = dict(writer_sub, node="writer-bad", placement="remote-a", branch="workro/locked")
         bad_rec = dict(bad_sub, type="receipt", state="completed", status="completed", exit_code=0, commit=tip, branch="workro/other")
-        self.assertIsNone(exec_local._remote_writer_branch(bad_sub, bad_rec))
         ledger.append_many([bad_sub, bad_rec, {"type": "graph_accepted", "node": "rev-bad-br", "writer_node_id": "writer-bad"}])
         rec_bad = dataclasses.replace(record, node_id="rev-bad-br")
         ex_bad = remote_dispatch.execute_remote(
