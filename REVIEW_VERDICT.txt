@@ -1,0 +1,17 @@
+VERDICT: APPROVE
+NONCE: 4f9a46d36180c0ea1f388685
+SHA: 6665e3d4e25b41bf0714cdf65d643d4b2ec10fc7
+No blocking findings. The task text and the original goal agree.
+
+Checks run (all passed):
+- Both Verify lines: 16 tests and 67 tests.
+- tests.test_workro_run_intake, test_workro_run_datalevel, test_workro_run_guardrails, test_s9_batch_task_risk, test_w4_regate, test_automerge, test_red_verify_rework, and the tests of tests.test_workro_run that concern resume, command, batch, preflight, happy path and the 380-line limit.
+- Direct probes of pin_run_policy: merge, resume, missing, empty and malformed lists.
+- A first combined run of datalevel, batch_task_risk and w4_regate hit the reviewer's own 180 s limit under parallel load; run separately, all three passed.
+- The full suite was not run.
+
+Notes (not reasons to reject):
+- NOTE src/workro/plan_check.py merge_order_commands: entry.setdefault("repo", repo) replaces the former overwrite of "repo". A repository entry whose own "repo" field names another repository was corrected with --verify before; it is now refused with policy_repo_mismatch. This only affects a contradictory policy, and matches what happens without --verify.
+- NOTE bin/workro-run policy_commands: a bad order command, for example --verify "true a; b", is refused as "invalid accept-policy.json for <repo>: invalid_verify_command", although the fault is in --verify. The refusal is right, the named source is misleading.
+- NOTE merge_order_commands: a repository command held as an argument list with shell metacharacters, for example ["sh", "-c", "a;b"], becomes text by shlex.join as ordered and is then refused by the text command parser. It fails closed at preflight, but every order with --verify for such a repository is refused.
+- NOTE merge_order_commands: an empty top-level verify_commands list takes precedence over a non-empty repository list, so with --verify only the order commands run. Without --verify the same policy is refused as missing commands.
