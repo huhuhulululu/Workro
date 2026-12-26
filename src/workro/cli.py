@@ -17,21 +17,16 @@ import tempfile
 import sys
 import time
 from datetime import datetime, timezone
+import importlib
 
-from . import delivery, deploy_hosts, engine_checkout, engine_pin, entry, entry_bot_repo, entry_handoff, entry_parts, entry_ship, entry_wait, host_busy, host_reservations, notify, plane_status, ship, signature_request
-from . import dispatch as workro_dispatch
-from . import entry_branches, entry_sweep
-from . import doctor as workro_doctor
+from . import deploy_hosts, engine_checkout, engine_pin, host_busy, host_reservations, notify
 from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
 from . import route as workro_route
 from .accept_core import _LedgerReadError, _LocalDecisionLedger
 from . import keyallow
 from . import gateway_usage
-from . import readings, rework_writer
-from . import cursor_cloud, orca_remote, remote_dispatch
-from . import vm_adapter
-from . import intake_split, split_worker
+from . import readings
 from .host_reservations import unknown_submitted_nodes
 from .ledger import Ledger, LedgerError
 from . import policy as workro_policy
@@ -41,6 +36,105 @@ from .model_lineage import infer_family_from_model
 from .types import VALID_FAMILIES
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage, review_exclusion_order
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
+
+_LAZY_SUBMODULE_ATTRS = {
+    "delivery": ".delivery",
+    "entry": ".entry",
+    "entry_bot_repo": ".entry_bot_repo",
+    "entry_handoff": ".entry_handoff",
+    "entry_parts": ".entry_parts",
+    "entry_ship": ".entry_ship",
+    "entry_wait": ".entry_wait",
+    "ship": ".ship",
+    "workro_dispatch": ".dispatch",
+    "entry_branches": ".entry_branches",
+    "entry_sweep": ".entry_sweep",
+    "workro_doctor": ".doctor",
+    "cursor_cloud": ".cursor_cloud",
+    "remote_dispatch": ".remote_dispatch",
+    "orca_remote": ".orca_remote",
+    "vm_adapter": ".vm_adapter",
+    "intake_split": ".intake_split",
+    "split_worker": ".split_worker",
+    "plane_status": ".plane_status",
+    "signature_request": ".signature_request",
+    "rework_writer": ".rework_writer",
+}
+_dispatch_failed_lanes_impl = None
+
+_START_CHECK_SUBMODULES = (
+    ".dispatch",
+    ".cursor_cloud",
+    ".remote_dispatch",
+    ".orca_remote",
+    ".vm_adapter",
+    ".delivery",
+    ".entry",
+    ".entry_ship",
+    ".entry_sweep",
+    ".ship",
+    ".intake_split",
+    ".split_worker",
+)
+
+
+class _LazySubmoduleProxy:
+    """Stand-in for a deferred ``from . import sub`` until a command touches the submodule."""
+
+    __slots__ = ("_attr_name", "_module")
+
+    def __init__(self, attr_name):
+        self._attr_name = attr_name
+        self._module = None
+
+    def _load(self):
+        global _dispatch_failed_lanes_impl
+        if self._module is None:
+            subpath = _LAZY_SUBMODULE_ATTRS[self._attr_name]
+            self._module = importlib.import_module(subpath, __package__)
+            globals()[self._attr_name] = self._module
+            if self._attr_name == "workro_dispatch" and _dispatch_failed_lanes_impl is None:
+                _dispatch_failed_lanes_impl = self._module.failed_lanes
+        return self._module
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+    def __repr__(self):
+        return f"<lazy workro.cli.{self._attr_name}>"
+
+
+def __getattr__(name):
+    if name not in _LAZY_SUBMODULE_ATTRS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    proxy = _LazySubmoduleProxy(name)
+    globals()[name] = proxy
+    return proxy
+
+
+for _lazy_attr_name in _LAZY_SUBMODULE_ATTRS:
+    globals()[_lazy_attr_name] = _LazySubmoduleProxy(_lazy_attr_name)
+
+
+def _import_start_check_command_modules():
+    for subpath in _START_CHECK_SUBMODULES:
+        importlib.import_module(subpath, __package__)
+
+
+class _LazyClassConstant:
+    """Resolve a submodule constant on first read without importing the submodule at cli import."""
+
+    def __init__(self, submodule_attr, constant_name):
+        self._submodule_attr = submodule_attr
+        self._constant_name = constant_name
+
+    def __get__(self, _obj, _owner):
+        package = sys.modules[__name__]
+        holder = getattr(package, self._submodule_attr)
+        if isinstance(holder, _LazySubmoduleProxy):
+            holder = holder._load()
+        return getattr(holder, self._constant_name)
+
 
 _TEXT_LIST = {"type": "list", "item": TEXT}
 _STAGE_LIST = {"type": "list", "item": NODE_STAGE, "min": 1}
@@ -275,12 +369,16 @@ def without_pre_submit_receipts(events, node_id):
                                         or _is_pool_cap_pre_submit_receipt(ev, node_id, submitted))]
 
 
-_lanes_burned_by_events = workro_dispatch.failed_lanes
+def _original_dispatch_failed_lanes():
+    if _dispatch_failed_lanes_impl is None:
+        workro_dispatch.failed_lanes  # noqa: B018 - load dispatch and capture its failed_lanes once
+    return _dispatch_failed_lanes_impl
 
 
 def failed_lanes_after_submit(events, node_id, attempt, *, fence=None):
     """dispatch.failed_lanes, except that attempts which never reached the submit point leave the lane retryable."""
-    return _lanes_burned_by_events(without_pre_submit_receipts(events, node_id), node_id, attempt, fence=fence)
+    impl = _original_dispatch_failed_lanes()
+    return impl(without_pre_submit_receipts(events, node_id), node_id, attempt, fence=fence)
 
 
 @contextlib.contextmanager
@@ -1633,7 +1731,7 @@ class _GoBaseShaTryFailed(Exception):
 
 
 class _GoDeps:
-    wait_poll_interval = entry_wait.DEFAULT_POLL_INTERVAL_S
+    wait_poll_interval = _LazyClassConstant("entry_wait", "DEFAULT_POLL_INTERVAL_S")
     parts_as_runs = True  # Each part of a split order is a run of its own.
     sweeping = False
     detached = False  # Nobody reads the output of a scan that _scan_soon started.
@@ -2307,6 +2405,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "doctor":
             if args.start_check:
                 report = workro_doctor.start_check_report()
+                if "reason" not in report:
+                    try:
+                        _import_start_check_command_modules()
+                    except Exception:
+                        report = dict(report)
+                        report["reason"] = "command_import_failed"
                 _emit(report)
                 return 1 if "reason" in report else 0
             return _emit_report(workro_doctor.run_doctor(
@@ -2331,7 +2435,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command in ("accept", "open-pr"):
             ledger = _LocalDecisionLedger(ledger)
-        if args.command not in ("collect", "stop"):
+        if args.command not in ("collect", "stop", "plan", "route"):
             remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
         if args.command == "intake-handover":
