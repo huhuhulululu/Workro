@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import fcntl
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -17,13 +18,12 @@ import tempfile
 import sys
 import time
 from datetime import datetime, timezone
-import importlib
 
 from . import deploy_hosts, engine_checkout, engine_pin, host_busy, host_reservations, notify
 from . import lane_probe as workro_lane_probe
 from . import plan_check as workro_plan_check
 from . import route as workro_route
-from .accept_core import _LedgerReadError, _LocalDecisionLedger
+from .accept_core import _LedgerReadError, _LocalDecisionLedger, _redact_error_text
 from . import keyallow
 from . import gateway_usage
 from . import readings
@@ -37,103 +37,34 @@ from .types import VALID_FAMILIES
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage, review_exclusion_order
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
 
-_LAZY_SUBMODULE_ATTRS = {
-    "delivery": ".delivery",
-    "entry": ".entry",
-    "entry_bot_repo": ".entry_bot_repo",
-    "entry_handoff": ".entry_handoff",
-    "entry_parts": ".entry_parts",
-    "entry_ship": ".entry_ship",
-    "entry_wait": ".entry_wait",
-    "ship": ".ship",
-    "workro_dispatch": ".dispatch",
-    "entry_branches": ".entry_branches",
-    "entry_sweep": ".entry_sweep",
-    "workro_doctor": ".doctor",
-    "cursor_cloud": ".cursor_cloud",
-    "remote_dispatch": ".remote_dispatch",
-    "orca_remote": ".orca_remote",
-    "vm_adapter": ".vm_adapter",
-    "intake_split": ".intake_split",
-    "split_worker": ".split_worker",
-    "plane_status": ".plane_status",
-    "signature_request": ".signature_request",
-    "rework_writer": ".rework_writer",
+# Modules that only some commands use, by their name in this module. Importing cli loads none of them.
+# __getattr__ serves readers of cli.<name>. It does not serve a plain name inside a function here:
+# each function imports what it uses.
+_COMMAND_MODULES = {
+    "delivery": "delivery", "entry": "entry", "entry_bot_repo": "entry_bot_repo", "entry_handoff": "entry_handoff",
+    "entry_parts": "entry_parts", "entry_ship": "entry_ship", "entry_wait": "entry_wait",
+    "plane_status": "plane_status", "ship": "ship", "signature_request": "signature_request",
+    "workro_dispatch": "dispatch", "entry_branches": "entry_branches", "entry_sweep": "entry_sweep",
+    "workro_doctor": "doctor", "rework_writer": "rework_writer", "cursor_cloud": "cursor_cloud",
+    "orca_remote": "orca_remote", "remote_dispatch": "remote_dispatch", "vm_adapter": "vm_adapter",
+    "intake_split": "intake_split", "split_worker": "split_worker",
 }
-_dispatch_failed_lanes_impl = None
-
-_START_CHECK_SUBMODULES = (
-    ".dispatch",
-    ".cursor_cloud",
-    ".remote_dispatch",
-    ".orca_remote",
-    ".vm_adapter",
-    ".delivery",
-    ".entry",
-    ".entry_ship",
-    ".entry_sweep",
-    ".ship",
-    ".intake_split",
-    ".split_worker",
-)
-
-
-class _LazySubmoduleProxy:
-    """Stand-in for a deferred ``from . import sub`` until a command touches the submodule."""
-
-    __slots__ = ("_attr_name", "_module")
-
-    def __init__(self, attr_name):
-        self._attr_name = attr_name
-        self._module = None
-
-    def _load(self):
-        global _dispatch_failed_lanes_impl
-        if self._module is None:
-            subpath = _LAZY_SUBMODULE_ATTRS[self._attr_name]
-            self._module = importlib.import_module(subpath, __package__)
-            globals()[self._attr_name] = self._module
-            if self._attr_name == "workro_dispatch" and _dispatch_failed_lanes_impl is None:
-                _dispatch_failed_lanes_impl = self._module.failed_lanes
-        return self._module
-
-    def __getattr__(self, name):
-        return getattr(self._load(), name)
-
-    def __repr__(self):
-        return f"<lazy workro.cli.{self._attr_name}>"
 
 
 def __getattr__(name):
-    if name not in _LAZY_SUBMODULE_ATTRS:
+    if name in _COMMAND_MODULES:
+        value = importlib.import_module(f".{_COMMAND_MODULES[name]}", __package__)
+    elif name == "_lanes_burned_by_events":
+        from .dispatch import failed_lanes as value
+    else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    proxy = _LazySubmoduleProxy(name)
-    globals()[name] = proxy
-    return proxy
+    globals()[name] = value
+    return value
 
 
-for _lazy_attr_name in _LAZY_SUBMODULE_ATTRS:
-    globals()[_lazy_attr_name] = _LazySubmoduleProxy(_lazy_attr_name)
-
-
-def _import_start_check_command_modules():
-    for subpath in _START_CHECK_SUBMODULES:
-        importlib.import_module(subpath, __package__)
-
-
-class _LazyClassConstant:
-    """Resolve a submodule constant on first read without importing the submodule at cli import."""
-
-    def __init__(self, submodule_attr, constant_name):
-        self._submodule_attr = submodule_attr
-        self._constant_name = constant_name
-
-    def __get__(self, _obj, _owner):
-        package = sys.modules[__name__]
-        holder = getattr(package, self._submodule_attr)
-        if isinstance(holder, _LazySubmoduleProxy):
-            holder = holder._load()
-        return getattr(holder, self._constant_name)
+def _load_command_modules():
+    for module in _COMMAND_MODULES.values():
+        importlib.import_module(f".{module}", __package__)
 
 
 _TEXT_LIST = {"type": "list", "item": TEXT}
@@ -203,12 +134,14 @@ def _id_set(raw_nodes):
 
 
 def _family_error_code(events, writer_id):
+    from . import dispatch as workro_dispatch
     state = workro_dispatch.replay_ledger_nodes(events).get(writer_id)
     if state and not state["unknown_submitted"]: return state.get("completed_family_error")
     return None
 
 
 def _collect_row(node_id, status, outcome, collected, reason, source=None, retryable=None):
+    from . import cursor_cloud
     keys = ("task_id", "terminal", "branch", "commit", "exit_code", "reason")
     if source is None: vals = (None, None, None, None, None, reason)
     else: vals = (source.task_id, getattr(source, "terminal", getattr(source, "dispatch_id", None)), source.branch, source.commit, source.exit_code, source.reason)
@@ -271,6 +204,7 @@ def orca_session_env_error(config_dir, environ):
     before worker-start with ``remote_a_orca_unconfigured``). Hermetic Python stubs that import Workro's test helpers
     do not need an Orca session; real binaries, shell/node wrappers, and unresolved commands fail closed.
     """
+    from . import orca_remote
     try:
         doc = read_optional_config_object(resolve_config_dir(config_dir) / "lanes.json")
     except ConfigFileError:
@@ -291,6 +225,7 @@ def orca_session_env_error(config_dir, environ):
 
 def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_factory, run_json, environ):
     """Validate batch task specs and refuse missing Orca session env before any state-dir or ledger write."""
+    from . import dispatch as workro_dispatch
     from pathlib import Path
     from . import exec_local, plan_check
 
@@ -331,6 +266,7 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
 
 def reusable_collected_receipt(events, node_id, dispatch_id=None):
     """Return the verified completed receipt already bound to node_id's latest submit, or None."""
+    from . import dispatch as workro_dispatch
     sub, rec, bad = workro_dispatch.latest_node(list(events), node_id)
     if not sub or not rec or bad or (dispatch_id is not None and sub.get("sample_ref") != dispatch_id): return None
     if any(rec.get(key) != sub.get(key) for key in ("attempt", "sample_ref", "fence")): return None
@@ -369,21 +305,21 @@ def without_pre_submit_receipts(events, node_id):
                                         or _is_pool_cap_pre_submit_receipt(ev, node_id, submitted))]
 
 
-def _original_dispatch_failed_lanes():
-    if _dispatch_failed_lanes_impl is None:
-        workro_dispatch.failed_lanes  # noqa: B018 - load dispatch and capture its failed_lanes once
-    return _dispatch_failed_lanes_impl
+def _original_failed_lanes():
+    """dispatch.failed_lanes as it was before _pre_submit_failures_keep_lane first replaced it."""
+    return globals().get("_lanes_burned_by_events") or __getattr__("_lanes_burned_by_events")
 
 
 def failed_lanes_after_submit(events, node_id, attempt, *, fence=None):
     """dispatch.failed_lanes, except that attempts which never reached the submit point leave the lane retryable."""
-    impl = _original_dispatch_failed_lanes()
-    return impl(without_pre_submit_receipts(events, node_id), node_id, attempt, fence=fence)
+    return _original_failed_lanes()(without_pre_submit_receipts(events, node_id), node_id, attempt, fence=fence)
 
 
 @contextlib.contextmanager
 def _pre_submit_failures_keep_lane():
     """Apply failed_lanes_after_submit to dispatch's own lane-burn checks for one CLI command."""
+    from . import dispatch as workro_dispatch
+    _original_failed_lanes()  # Keep it before the replacement, which calls it.
     saved, workro_dispatch.failed_lanes = workro_dispatch.failed_lanes, failed_lanes_after_submit
     try:
         yield
@@ -870,6 +806,7 @@ def _handover_item_refs_and_split_ids(events, state_dir):
 
 
 def _writer_receipt_family(events, writer_node_id):
+    from . import dispatch as workro_dispatch
     st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
     return st["completed_family"] if st and not st["unknown_submitted"] else None
 
@@ -896,6 +833,7 @@ def _validate_draft_split_reviews(nodes):
 
 
 def _writer_binding_mismatched(events, writer_node_id, bound_family):
+    from . import dispatch as workro_dispatch
     st = workro_dispatch.replay_ledger_nodes(events).get(writer_node_id)
     if st is None or st["unknown_submitted"] or st["completed_family"] != bound_family: return True
     c_att, c_fence = st["completed_attempt"], st["completed_fence"]
@@ -917,6 +855,7 @@ def _review_draft_count(events):
 
 
 def _scheduler_for(events, ledger, handover_id=None):
+    from . import dispatch as workro_dispatch
     handovers = _accepted_handovers(events)
     if not handovers or (handover_id and not any(h.get("node") == handover_id for h in handovers)): raise GraphError("handover not found")
     nodes, writer_bindings = [], {}
@@ -995,6 +934,7 @@ def _review_plan_from_route_result(result):
 
 
 def _parse_timeout_s(raw):
+    from . import vm_adapter
     try:
         val = float(raw)
     except ValueError as exc: raise argparse.ArgumentTypeError("timeout-s must be a positive finite number") from exc
@@ -1003,6 +943,7 @@ def _parse_timeout_s(raw):
 
 
 def _worktree_path_for(state_dir, task_id, node_id, attempt_id):
+    from . import dispatch as workro_dispatch
     return workro_dispatch.worktree_path_for(state_dir, task_id, node_id, attempt_id)
 
 
@@ -1050,7 +991,7 @@ def _build_parser():
     _add_args(sub.add_parser("stop", parents=[node, state_again]), ((("--reason",), {"required": True}), "--config-dir"))
     _add_args(sub.add_parser("route", parents=[node]), (
         "--placement", (("--codex-rewrite",), {"action": "store_true"}),
-        ((rework_writer.EXCLUDE_WRITER_FAMILY,), {"action": "append", "choices": sorted(VALID_FAMILIES),
+        (("--exclude-writer-family",), {"action": "append", "choices": sorted(VALID_FAMILIES),
                                                   "help": "Exclude this writer family for an implement node (repeatable)"}),
     ))
     _add_args(sub.add_parser("dispatch", parents=[node]), (
@@ -1135,6 +1076,7 @@ def _call_json(fn, ledger, **kwargs):
 
 
 def _timed_out_local_worker(events, ledger, node_id, find_context):
+    from . import dispatch as workro_dispatch
     _, node, scheduler = find_context(events, ledger, node_id)
     if node is None:
         return None
@@ -1186,6 +1128,7 @@ def _stopped_base_fields(sub_ev, node, entry, task_id):
 
 
 def _release_completed_cleanup(ledger, fresh, ctx, reason_text, *, runner=None, config_dir=None):
+    from . import dispatch as workro_dispatch
     cleanup = workro_dispatch.completed_local_cleanup(fresh, ctx)
     if cleanup is None:
         return 1, {"released": False, "reason": "node_already_done"}
@@ -1201,6 +1144,7 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
     The stop path supplies ``stop_detail`` to end the Orca task and collect the unconfirmed reason and
     receipt fields. The release path checks the existing task status and returns ``submission_live`` on refusal.
     """
+    from . import dispatch as workro_dispatch
     state, node_id = ctx["state"], ctx["node"]["id"]
     if len(node_inflight) != 1 or not state["active"] or state["fence"] < 1 or state["attempt"] < 1:
         return 1, {"released": False, "reason": "submission_live"}
@@ -1227,6 +1171,7 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
 
 
 def _confirm_and_release_worker(ledger, fresh, ctx, sub_ev, placement, reason_text, *, runner, config_dir, stop_detail=None):
+    from . import cursor_cloud, dispatch as workro_dispatch
     state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
     node_id = node["id"]
     if workro_dispatch.unresolved_write_ahead(fresh, node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, task_id, node_id):
@@ -1284,6 +1229,7 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
     Only the node's current attempt and fence are eligible, and only while its latest unknown row
     carries the dispatch id of the open submit. Without a dispatch id the row stays refused.
     """
+    from . import dispatch as workro_dispatch
     refused = (1, {"released": False, "reason": "unknown_submitted"})
     _, node, scheduler = _find_release_node_context(fresh, ledger, node_id)
     if node is None:
@@ -1338,6 +1284,7 @@ def _release_unknown_verified_stopped(ledger, fresh, node_id, reason_text, *, ru
 
 def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None):
     """Return a local argv or the recorded remote configuration for bound cleanup."""
+    from . import dispatch as workro_dispatch, orca_remote
     dispatch_id = sub_ev.get("sample_ref")
     if orca_remote.is_orca_submit_event(sub_ev):
         if resolved_placement not in (None, orca_remote.PLACEMENT):
@@ -1373,6 +1320,7 @@ def _resolve_stop_worker_cmd(sub_ev, *, resolved_placement=None, config_dir=None
 
 
 def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
+    from . import cursor_cloud, dispatch as workro_dispatch, orca_remote, remote_dispatch
     if not reason_text:
         return 2, {"stopped": False, "reason": "stop_reason_required"}
     workro_dispatch._ledger._scan_raw_string("reason", reason_text)
@@ -1480,6 +1428,7 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
 
 
 def _is_operator_stopped_review_receipt(events, node_id, *, execution=None):
+    from . import remote_dispatch
     if node_id in unknown_submitted_nodes(events):
         return False
     tail, _, sub_pair = remote_dispatch._latest_claim_submit(events, node_id)
@@ -1569,6 +1518,7 @@ def _persist_readings_snapshot(state_dir, snapshot):
 
 def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.sleep):
     """Route the decompose diagnose node, waiting while local capacity can clear; no ledger, no reservations."""
+    from . import rework_writer, split_worker
     policy_ref = []
 
     def route_once(node):
@@ -1620,6 +1570,7 @@ def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.
 
 
 def _run_split(args, reply_source, route_fn, runner, gateway_runner):
+    from . import intake_split, split_worker
     if route_fn is None:
         route_fn = _split_route_fn(runner, gateway_runner)
     if reply_source is None:
@@ -1646,6 +1597,7 @@ _PARSED_SPLIT_REFUSALS = frozenset({"scope", "plan_check", "data_level_policy_mi
 
 class _GoRunLock:
     def __init__(self, run_dir, *, create):
+        from . import entry
         self._fd, self.refusal, fd = None, None, None
         if not create and (run_dir.is_symlink() or not run_dir.is_dir()):
             self.refusal = entry._refused("handoff", "unknown_run"); return
@@ -1730,8 +1682,16 @@ class _GoBaseShaTryFailed(Exception):
     """One attempt to read remote main for go base_sha failed; the outer loop may retry."""
 
 
+class _DefaultPollInterval:
+    """Read the default of entry_wait on use, so that defining _GoDeps does not load that module."""
+
+    def __get__(self, _obj, _owner=None):
+        from .entry_wait import DEFAULT_POLL_INTERVAL_S
+        return DEFAULT_POLL_INTERVAL_S
+
+
 class _GoDeps:
-    wait_poll_interval = _LazyClassConstant("entry_wait", "DEFAULT_POLL_INTERVAL_S")
+    wait_poll_interval = _DefaultPollInterval()
     parts_as_runs = True  # Each part of a split order is a run of its own.
     sweeping = False
     detached = False  # Nobody reads the output of a scan that _scan_soon started.
@@ -1743,6 +1703,7 @@ class _GoDeps:
     known_stop = None  # Time of the stop file that a resume found.
 
     def __init__(self, args, state_root, split_reply_source, split_route_fn, runner, gateway_runner):
+        from . import entry_wait
         self.env, self._state_root = dict(os.environ), str(state_root)
         self.launch_session = {}
         self._auto = getattr(args, "auto_resume", None) is not None
@@ -1772,6 +1733,7 @@ class _GoDeps:
         self._peer_wait_duration = seconds
 
     def _observe_peer_registry(self, observe, *, announcing=False):
+        from . import entry
         if self._peer_wait_deadline_at is None:
             self._peer_wait_deadline_at = self.clock() + self.wait_deadline
         first = True
@@ -1870,11 +1832,13 @@ class _GoDeps:
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
     def _check_launch_config(self):
+        from . import entry
         if not self._config_checked:
             try: engine_checkout.check_launch_config(config_dir=resolve_config_dir(), environ=self.env)
             except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason) from exc
             self._config_checked = True
     def _resolve_pointer_commit(self, resume_cmd=""):
+        from . import entry
         cfg_dir = resolve_config_dir()
         try:
             droot = engine_checkout.deploy_root(cfg_dir, self.env)
@@ -1891,6 +1855,7 @@ class _GoDeps:
             raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
         return pointer
     def _wave_engine_json_commit(self, journal, resume_cmd=""):
+        from . import entry
         # Only the batch record pins an old go journal. Individual children can
         # already have PRs in the ledger even when the batch has no record.
         batch_dir = Path(journal["state_dir"]) / "runs" / entry._wave_batch_id(journal)
@@ -1904,6 +1869,7 @@ class _GoDeps:
         self._bind(journal)
         return self._resolve_pointer_commit(self.resume_command(journal))
     def _prepare_launch(self, *, commit=None, allow_create=True, resume_cmd="", refresh=False):
+        from . import entry
         if not refresh and self._launch is not None and commit is not None and self._launch[0].commit == commit:
             return self._launch
         cfg_dir = resolve_config_dir()
@@ -1937,6 +1903,7 @@ class _GoDeps:
         info, _ = self._prepare_launch(commit=pointer, allow_create=True, resume_cmd=resume_cmd, refresh=True)
         return info.commit, True
     def _handoff(self, run_dir, journal, *, deps):
+        from . import entry_handoff
         self._bind(journal)
         if entry_handoff._ready(self.env):
             commit = journal.get("engine_commit") or None
@@ -1951,6 +1918,7 @@ class _GoDeps:
         self._check_launch_config()
         return entry_handoff.run(run_dir, journal, deps=deps)
     def _ship(self, run_dir, journal, *, deps):
+        from . import entry_ship
         if not self._auto:
             _scan_soon(self.session_env())
         self._bind(journal)
@@ -1958,10 +1926,13 @@ class _GoDeps:
     def lock(self, run_dir): self._run = Path(run_dir).name; return _GoRunLock(Path(run_dir), create=not self._resuming)
     def part_lock(self, run_dir): return _GoRunLock(run_dir, create=True)
     def scan(self): _scan_soon(self.session_env())
-    def start_part(self, run_dir): return entry_sweep.spawn(run_dir, _workro_bin(), self.session_env(), "--part")
+    def start_part(self, run_dir):
+        from . import entry_sweep
+        return entry_sweep.spawn(run_dir, _workro_bin(), self.session_env(), "--part")
     def origin(self): return notify.origin_from_env(self.env)
 
     def checkout(self, repo):
+        from . import dispatch as workro_dispatch, entry
         try: path = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir()).repos.get(repo)
         except workro_dispatch.exec_local.ExecLocalError as exc: raise entry.PhaseRefused(exc.code) from exc
         if not path or not os.path.isdir(path): raise entry.PhaseRefused("missing_repo_checkout")
@@ -1969,6 +1940,7 @@ class _GoDeps:
         self._checkout = os.path.realpath(path); return self._checkout
     @property
     def agent(self):
+        from . import dispatch as workro_dispatch
         try: agents = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir()).agents
         except workro_dispatch.exec_local.ExecLocalError: agents = {}
         return agents.get("claude") or next(iter(agents.values()), "claude")
@@ -1983,6 +1955,7 @@ class _GoDeps:
     def manual_command(self, phase, journal): return self.go_command(journal["repo"], journal["risk"]) if phase == "go" else self.resume_command(journal)
 
     def _base_sha_try(self, cfg, repo_path, remote, push_url, resume):
+        from . import delivery, entry
         git, local_env = [cfg.git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"], delivery.accept._clean_git_env()
         run_g = lambda args, *, cwd=None, env=local_env, t=60: subprocess.run([*git, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=t)
         with tempfile.TemporaryDirectory(prefix="workro-go-base-") as tmp:
@@ -2006,6 +1979,7 @@ class _GoDeps:
         return sha
 
     def base_sha(self, repo):
+        from . import delivery, dispatch as workro_dispatch, entry
         resume = self.resume_command()
         try:
             cfg = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir())
@@ -2047,6 +2021,7 @@ class _GoDeps:
             raise entry.PhaseRefused("base_sha_unavailable", resume) from exc
 
     def base_contains(self, repo, base_sha, commits):
+        from . import delivery, dispatch as workro_dispatch, entry
         valid = lambda sha: isinstance(sha, str) and len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
         if not valid(base_sha) or any(not valid(c) for c in commits):
             return False
@@ -2069,9 +2044,11 @@ class _GoDeps:
             raise entry.PhaseRefused("base_sha_unavailable", self.resume_command()) from exc
 
     def _read_specs(self, plan_dir, names):
+        from . import entry
         return entry._read_specs(plan_dir, names)
 
     def split(self, goal_path, repo, checkout, base_sha, plan_dir, risk):
+        from . import entry, intake_split, split_worker
         plan_dir, run_dir = Path(plan_dir), Path(goal_path).parent
         marker = plan_dir / ".plan-complete.json"
         manifest = run_dir / "entry-plan.json"
@@ -2156,6 +2133,7 @@ class _GoDeps:
         return children
 
     def drive(self, run, specs, journal):
+        from . import entry, intake_split
         self._bind(journal)
         if (existing := self._children_from_ledger(run, specs, journal)) is not None: return existing
         cfg_dir = resolve_config_dir()
@@ -2184,19 +2162,25 @@ class _GoDeps:
         return children
 
     def pull(self, repo, pr):
+        from . import entry, ship
         try: return ship.Hosted(repo).api(f"pulls/{pr}", reason="pr_unverified")
         except ship.Refused as exc: raise entry.PhaseRefused(str(exc), self.resume_command()) from exc
     def landing(self, repo, head):
+        from . import entry, ship
         engine = self._checkout or os.environ.get("WORKRO_OPS_ENGINE", str(ship.ROOT))
         try: return ship.find_landing(ship.Hosted(repo), engine, head)
         except ship.Refused as exc: raise entry.PhaseRefused(str(exc), self.resume_command()) from exc
-    def close_landed(self, repo, pr, head, batch): entry_ship.close_landed(ship.Hosted(repo), pr, head, batch)
+    def close_landed(self, repo, pr, head, batch):
+        from . import entry_ship, ship
+        entry_ship.close_landed(ship.Hosted(repo), pr, head, batch)
     def request_signature(self, repo, pr, head, risk):
+        from . import ship, signature_request
         reply = signature_request.request_signature(repo, pr, head, risk, ship.Hosted(repo))
         if self.on_wait and reply.get("state") == "awaiting_signature":
             self.on_wait("awaiting_signature", pr)
         return reply
     def ship(self, argv):
+        from . import ship
         if self.before_phase: self.before_phase()
         buf, extra = io.StringIO(), []
         if "--engine" not in argv and self._checkout: extra.extend(["--engine", self._checkout])
@@ -2214,11 +2198,13 @@ class _GoDeps:
             except Exception as exc: print(getattr(exc, "reason", type(exc).__name__), file=sys.stderr)
         return answer
     def deploy_command(self, commit):
+        from . import entry
         root = engine_checkout.deploy_root(resolve_config_dir(), self.env)
         if root is None:
             raise entry.PhaseRefused("engine_deploy_root_unset", self.resume_command())
         return shlex.join([str(root / "scripts/deploy-host.sh"), "deploy", commit])
     def notify(self, run_dir, fields, origin, message_type):
+        from . import entry_parts
         if self.notified_wait and fields["state"] == "waiting" and fields["reason"] == self.notified_wait:
             return
         # A scan sends what the split order has not told for a while, even if that one still works.
@@ -2257,6 +2243,7 @@ SCAN_LOCK_FILENAME = "go-scan.lock"
 
 def _scan_soon(env):
     """Start a detached scan of all repos. A caller without a session or a registry starts none."""
+    from . import entry_sweep
     try:
         if (any(not str(env.get(name) or "").strip() for name in ORCA_SESSION_ENV)
                 or not host_reservations.registry_path(resolve_config_dir(env=env)).exists()):
@@ -2289,6 +2276,7 @@ def _end_scan(signum, frame):
 
 
 def _run_sweep(args, deps):
+    from . import entry_branches, entry_sweep
     if not host_reservations.registry_path().exists():
         _emit({})
         return 3 if args.check else 0
@@ -2318,6 +2306,9 @@ def _run_sweep(args, deps):
 
 
 def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
+    # A run can take hours and a deploy can change the files under it: load all code before the first step.
+    from . import delivery, entry, entry_bot_repo, entry_parts, entry_sweep
+    _load_command_modules()
     deps = None
     state_root = None
     try:
@@ -2393,8 +2384,11 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         print(str(exc), file=sys.stderr)
         _emit({"error": str(exc), "reason": "invalid_arguments"})
         return 2
+    if args.command == "doctor" and args.start_check:
+        _load_command_modules()  # A deploy must not go live with a command that cannot be imported.
     try:
         if args.command == "init":
+            from . import doctor as workro_doctor
             try:
                 dest = workro_doctor.install_config_templates(args.config_dir)
             except ConfigFileError as exc:
@@ -2403,14 +2397,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 return 2
             return _emit_report(workro_doctor.run_doctor(config_dir=dest))
         if args.command == "doctor":
+            from . import doctor as workro_doctor
             if args.start_check:
                 report = workro_doctor.start_check_report()
-                if "reason" not in report:
-                    try:
-                        _import_start_check_command_modules()
-                    except Exception:
-                        report = dict(report)
-                        report["reason"] = "command_import_failed"
                 _emit(report)
                 return 1 if "reason" in report else 0
             return _emit_report(workro_doctor.run_doctor(
@@ -2435,9 +2424,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command in ("accept", "open-pr"):
             ledger = _LocalDecisionLedger(ledger)
-        if args.command not in ("collect", "stop", "plan", "route"):
-            remote_dispatch.reconcile_released_orca_failures(ledger)
         events = ledger.read_events()
+        # Only a recorded worker_release can leave a failure to settle; without one there is no need for the module.
+        if args.command not in ("collect", "stop") and any(ev.get("type") == "worker_release" for ev in events):
+            from . import remote_dispatch
+            remote_dispatch.reconcile_released_orca_failures(ledger)
+            events = ledger.read_events()
         if args.command == "intake-handover":
             record = _load_json(args.file)
             if (not validate(record, HANDOVER)
@@ -2445,10 +2437,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     or (record["kind"] != "review" and ("risk_tier" not in record or "review_role" in record))
                     or any("review_role" in node and node["type"] != "review" for node in record.get("draft_split", ()))):
                 raise ValueError("invalid handover")
-            if record["kind"] == "vm_accept" and (not vm_adapter.vm_accept_sha(record.get("base_sha"))
-                    or not vm_adapter.valid_vm_verify_commands(record["acceptance"])
-                    or any(workro_dispatch.exec_local._contains_secret_shape(command) for command in record["acceptance"])):
-                raise ValueError("invalid vm_accept handover")
+            if record["kind"] == "vm_accept":
+                from . import dispatch as workro_dispatch, vm_adapter
+                if (not vm_adapter.vm_accept_sha(record.get("base_sha"))
+                        or not vm_adapter.valid_vm_verify_commands(record["acceptance"])
+                        or any(workro_dispatch.exec_local._contains_secret_shape(command) for command in record["acceptance"])):
+                    raise ValueError("invalid vm_accept handover")
             existing_item_refs, existing_split_ids = _handover_item_refs_and_split_ids(events, ledger.state_dir)
             new_item_ref = str(record["item_ref"])
             new_split_ids = _id_set(record.get("draft_split"))
@@ -2560,6 +2554,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             _emit({"claimable": True, **claim})
             return 0
         if args.command == "release":
+            from . import cursor_cloud, dispatch as workro_dispatch
             with ledger.exclusive_lock():
                 fresh = ledger.read_events()
                 ctx, reason = workro_dispatch.load_node_state(ledger, args.node_id, _find_release_node_context, reject_done=not args.verify_stopped)
@@ -2605,6 +2600,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 if not accepted: return _route_excluded("graph_not_accepted")
                 target_handover = next((handover for handover in reversed(accepted) if any(node.get("id") == args.node_id for node in _nodes_from_handover(handover, ledger.state_dir))), None)
                 if target_handover is None: return _route_excluded("unknown_node")
+                from . import dispatch as workro_dispatch, plane_status, rework_writer
                 scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
                 node = scheduler.nodes.get(args.node_id)
                 if node is None: return _route_excluded("unknown_node")
@@ -2795,6 +2791,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 _emit({"routed": True, "decision": result})
                 return 0
         if args.command == "dispatch":
+            from . import dispatch as workro_dispatch
             extra = {"placement_constraint": args.placement} if args.placement is not None else {}
             with _pre_submit_failures_keep_lane():
                 return _call_json(
@@ -2803,6 +2800,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     agent_override=args.agent, account_override=args.account, model_override=args.model, timeout_s=args.timeout_s, runner=runner, **extra,
                 )
         if args.command == "report":
+            from . import dispatch as workro_dispatch
             with ledger.exclusive_lock():
                 code, payload = workro_dispatch.report_node(
                     ledger=ledger, node_id=args.node_id, report_file=args.file, find_node_context=_find_node_context,
@@ -2815,6 +2813,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         )
             return _emit_result(code, payload)
         if args.command == "collect":
+            from . import cursor_cloud, dispatch as workro_dispatch, remote_dispatch
             execution, placement, err = remote_dispatch.load_submitted_remote_execution(events, args.node_id)
             if err or execution is None:
                 if err == "already_collected" and _is_operator_stopped_review_receipt(events, args.node_id):
@@ -2852,16 +2851,19 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             )
             return _emit_result(0 if status == "completed" else 1, _collect_row(args.node_id, status, cres.outcome, status == "completed", cres.reason, cres, retryable))
         if args.command == "accept":
+            from . import delivery
             return _call_json(
                 delivery.accept_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree, main_repo=args.main_repo,
                 base_sha=args.base_sha, expected_tip=args.expected_tip, review_nodes=args.review_nodes, verdict_file=args.verdict_file,
             )
         if args.command == "open-pr":
+            from . import delivery
             return _call_json(
                 delivery.open_pr_for_node, ledger, runner=runner, node_id=args.node_id, worktree=args.worktree, branch=args.branch,
                 base_branch=args.base_branch, title=args.title, body=args.body, body_file=args.body_file, remote=args.remote, required_checks=args.required_checks,
             )
         if args.command == "status":
+            from . import dispatch as workro_dispatch
             nodes = {}
             for nid, st in workro_dispatch.replay_ledger_nodes(events).items():
                 entry = {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")}
@@ -2869,15 +2871,18 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     entry["gateway_usage"] = gw_line
                 nodes[nid] = entry
             payload = {"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes}
-            if args.planes: payload["planes"] = plane_status.plane_counts(events)
+            if args.planes:
+                from . import plane_status
+                payload["planes"] = plane_status.plane_counts(events)
             _emit(payload)
             return 0
     except _LedgerReadError:
         if args.command == "open-pr":
+            from . import delivery
             return _emit_result(*delivery._refuse_pr("corrupt_ledger"))
         return _emit_result(1, {"accepted": False, "reason": "corrupt_ledger"})
     except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
-        safe_msg = delivery.accept._redact_error_text(str(exc))
+        safe_msg = _redact_error_text(str(exc))
         print(safe_msg, file=sys.stderr)
         _emit({"error": safe_msg})
         return 2

@@ -1,197 +1,170 @@
-"""CLI cold import must not load heavy command subpackages until a command needs them."""
+"""Importing the CLI loads no command module until a command uses it."""
 from __future__ import annotations
 
 import builtins
 import dis
-import importlib
-import contextlib
-import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
+from tests.cli_harness import CliFlowMixin
+from workro import cli, rework_writer
+from workro.ledger import Ledger
 
-_LAZY_SYS_MODULES = (
-    "workro.dispatch",
-    "workro.cursor_cloud",
-    "workro.remote_dispatch",
-    "workro.orca_remote",
-    "workro.vm_adapter",
-    "workro.delivery",
-    "workro.entry",
-    "workro.entry_ship",
-    "workro.entry_sweep",
-    "workro.ship",
-    "workro.intake_split",
-    "workro.split_worker",
-)
-
-_LAZY_CLI_ATTRS = (
-    "workro_dispatch",
-    "cursor_cloud",
-    "remote_dispatch",
-    "orca_remote",
-    "vm_adapter",
-    "delivery",
-    "entry",
-    "entry_ship",
-    "entry_sweep",
-    "ship",
-    "intake_split",
-    "split_worker",
-)
-
-_IMPORT_ONLY_SCRIPT = """
-import sys
-sys.path.insert(0, {src!r})
-import workro.cli  # noqa: F401
-missing = [name for name in {mods!r} if name in sys.modules]
-if missing:
-    raise SystemExit("loaded at import: " + ",".join(missing))
-"""
+SRC = Path(__file__).resolve().parents[1] / "src"
+LAZY = ("dispatch", "cursor_cloud", "remote_dispatch", "orca_remote", "vm_adapter", "delivery", "entry", "entry_ship",
+        "entry_sweep", "ship", "intake_split", "split_worker")
+# The names that cli.py bound at its top before the modules were deferred.
+COMMAND_MODULES = {
+    **{name: name for name in LAZY if name != "dispatch"},
+    **{name: name for name in ("entry_bot_repo", "entry_branches", "entry_handoff", "entry_parts", "entry_wait",
+                               "plane_status", "rework_writer", "signature_request")},
+    "workro_dispatch": "dispatch", "workro_doctor": "doctor",
+}
 
 
-def _cli_source_path() -> Path:
-    return SRC / "workro" / "cli.py"
+def run_python(script, *args, **env):
+    return subprocess.run([sys.executable, "-B", "-c", script, *args], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": str(SRC), **env})
 
 
-def _iter_code_objects(code: types.CodeType):
-    yield code
+def run_each(script, cases, **env):
+    """Yield each case with its finished process, a few processes at a time."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        yield from zip(cases, pool.map(lambda case: run_python(script, *case, **env), cases))
+
+
+def unresolved_globals(code, known):
+    """Names that a function in ``code`` reads as globals and that are not in ``known``."""
+    found = set()
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
-            yield from _iter_code_objects(const)
-
-
-def _unresolved_cli_globals() -> list[str]:
-    source = _cli_source_path().read_text(encoding="utf-8")
-    module_code = compile(source, str(_cli_source_path()), "exec")
-    cli = importlib.import_module("workro.cli")
-    lazy = set(getattr(cli, "_LAZY_SUBMODULE_ATTRS", {}))
-    allowed = set(vars(cli)) | set(dir(builtins)) | lazy
-    problems: list[str] = []
-    for co in _iter_code_objects(module_code):
-        if co.co_name == "<module>":
-            continue
-        for instr in dis.get_instructions(co):
-            if instr.opname != "LOAD_GLOBAL":
-                continue
-            name = instr.argval
-            if name not in allowed:
-                problems.append(f"{co.co_qualname}:{name}")
-    return sorted(set(problems))
+            found |= {(const.co_qualname, i.argval) for i in dis.get_instructions(const)
+                      if i.opname == "LOAD_GLOBAL" and i.argval not in known}
+            found |= unresolved_globals(const, known)
+    return found
 
 
 class CliLazyImportTests(unittest.TestCase):
     def test_fresh_import_leaves_command_modules_unloaded(self):
-        env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONDONTWRITEBYTECODE": "1"}
-        script = _IMPORT_ONLY_SCRIPT.format(src=str(SRC), mods=list(_LAZY_SYS_MODULES))
-        proc = subprocess.run(
-            [sys.executable, "-B", "-c", script],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc = run_python("import json, sys, workro.cli; print(json.dumps(sorted(sys.modules)))")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual({f"workro.{name}" for name in LAZY} & set(json.loads(proc.stdout)), set())
 
-    def test_lazy_attributes_resolve_to_real_submodules(self):
-        import workro.cli as cli
+    def test_each_command_module_is_read_as_the_module_itself(self):
+        # A process of its own for each name: any of them can be the first that is loaded.
+        script = ("import sys, workro.cli as cli; name, module = sys.argv[1:]; assert module not in sys.modules\n"
+                  "assert getattr(cli, name) is sys.modules[module]")
+        for (name, _), proc in run_each(script, [(name, f"workro.{module}") for name, module in COMMAND_MODULES.items()]):
+            with self.subTest(name=name):
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        for attr in _LAZY_CLI_ATTRS:
-            with self.subTest(attr=attr):
-                expected_name = "workro.dispatch" if attr == "workro_dispatch" else f"workro.{attr}"
-                holder = getattr(cli, attr)
-                load = getattr(holder, "_load", None)
-                if load is not None:
-                    load()
-                mod = getattr(cli, attr)
-                self.assertIsInstance(mod, types.ModuleType)
-                self.assertEqual(mod.__name__, expected_name)
-                self.assertIs(sys.modules[expected_name], mod)
+    def test_a_function_is_patched_through_a_module_that_is_not_loaded_yet(self):
+        proc = run_python(
+            "import sys, workro.cli\nfrom unittest.mock import patch\n"
+            "assert 'workro.remote_dispatch' not in sys.modules\n"
+            "with patch('workro.cli.remote_dispatch.reconcile_released_orca_failures') as fake:\n"
+            "    from workro import remote_dispatch\n"
+            "    assert remote_dispatch.reconcile_released_orca_failures is fake\n"
+            "assert remote_dispatch.reconcile_released_orca_failures is not fake\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_function_bodies_only_reference_resolvable_globals(self):
-        unresolved = _unresolved_cli_globals()
-        self.assertEqual([], unresolved)
+    def test_other_deferred_names_keep_their_values(self):
+        proc = run_python(
+            "import workro.cli as cli\n"
+            "with cli._pre_submit_failures_keep_lane():\n"
+            "    assert cli.failed_lanes_after_submit([], 'n', 1) == set()\n"
+            "from workro import dispatch, entry_wait\n"
+            "assert cli._lanes_burned_by_events is dispatch.failed_lanes\n"
+            "assert cli._GoDeps.wait_poll_interval == entry_wait.DEFAULT_POLL_INTERVAL_S\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        args = cli._build_parser().parse_args(["route", "n", rework_writer.EXCLUDE_WRITER_FAMILY, "openai"])
+        self.assertEqual(args.exclude_writer_family, ["openai"])
+        with self.assertRaises(AttributeError):
+            cli.no_such_name
 
-    def test_start_check_fails_when_command_module_import_raises(self):
-        import workro.cli as cli
+    def test_every_plain_name_in_a_function_resolves(self):
+        path = SRC / "workro" / "cli.py"
+        # A deferred name that some reader already loaded is in vars(cli), but a new process does not have it.
+        deferred = {*COMMAND_MODULES, "_lanes_burned_by_events"}
+        known = (set(vars(cli)) - deferred) | set(dir(builtins))
+        self.assertEqual(unresolved_globals(compile(path.read_text(encoding="utf-8"), str(path), "exec"), known), set())
+        self.assertEqual(unresolved_globals(compile("def f():\n    return entry.run\n", "x", "exec"), known), {("f", "entry")})
 
-        real_import = importlib.import_module
+    def test_start_check_fails_for_each_command_module_that_cannot_be_imported(self):
+        script = ("import sys\nfrom importlib.abc import MetaPathFinder\n"
+                  "class Broken(MetaPathFinder):\n"
+                  "    def find_spec(self, name, path, target=None):\n"
+                  "        if name == sys.argv[1]: raise ImportError('synthetic broken module')\n"
+                  "sys.meta_path.insert(0, Broken())\n"
+                  "from workro.cli import main\nsys.exit(main(['doctor', '--start-check']))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(WORKRO_CONFIG_DIR=tmp, WORKRO_DEPLOY_ROOT="")
+            proc = run_python(script, "none", **env)
+            self.assertIn("enforced", proc.stdout, proc.stderr)
+            self.assertNotIn("synthetic broken module", proc.stderr)
+            for (module,), proc in run_each(script, [(f"workro.{module}",) for module in COMMAND_MODULES.values()], **env):
+                with self.subTest(module=module):
+                    self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+                    self.assertIn("synthetic broken module", proc.stderr)
 
-        def boom(name, package=None):
-            if name == ".dispatch" and package == "workro":
-                raise ImportError("synthetic broken dispatch")
-            return real_import(name, package)
 
-        home = self._temp_home()
-        env = {
-            **os.environ,
-            "PYTHONPATH": str(SRC),
-            "HOME": str(home),
-            "WORKRO_CONFIG_DIR": str(home / "cfg"),
-        }
-        (home / "cfg").mkdir(parents=True)
-        with patch("workro.cli.importlib.import_module", side_effect=boom):
-            with contextlib.redirect_stdout(io.StringIO()):
-                code = cli.main(["doctor", "--start-check"])
-        self.assertEqual(1, code)
+class CliLazyCommandTests(CliFlowMixin, unittest.TestCase):
+    def _handover(self, item_ref):
+        self.handover_file.write_text(json.dumps({
+            "item_ref": item_ref, "repo": self.REPO, "acceptance": ["checks pass"], "data_level": "normal",
+            "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z", "kind": "implement",
+            "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "base_sha": self.base_sha,
+            "owned_files": ["src/other.py"],
+        }), encoding="utf-8")
+        self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
 
-    def test_start_check_import_failure_reason_in_payload(self):
-        real_import = importlib.import_module
+    def test_plan_and_route_load_no_command_module_that_they_do_not_use(self):
+        self._handover("impl-2")
+        script = ("import json, sys\nfrom workro.cli import main\ncode = main(sys.argv[1:])\n"
+                  "print(json.dumps([code, sorted(sys.modules)]))")
+        for command, node, expected in (("plan", "unknown", 2), ("route", "impl-2", 1)):
+            with self.subTest(command=command):
+                proc = run_python(script, "--state-dir", self.state, command, node)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                code, loaded = json.loads(proc.stdout.splitlines()[-1])
+                self.assertEqual(code, expected)
+                self.assertEqual({f"workro.{name}" for name in LAZY} & set(loaded), set())
 
-        def boom(name, package=None):
-            if name == ".entry" and package == "workro":
-                raise ImportError("synthetic broken entry")
-            return real_import(name, package)
+    def _crash_after_worker_release(self):
+        """impl-1 has a confirmed release of its worker without the two events that settle the failure."""
+        claim = self.intake_plan_claim()
+        self._handover("impl-2")
+        base = {"node": "impl-1", "graph": "impl-1", "node_type": "implement", "placement": "remote-a", "agent": "codex",
+                "attempt": claim["attempt"], "fence": claim["fence"], "sample_ref": "ctx_synth_0001", "repo": self.REPO}
+        now = datetime.now(timezone.utc).timestamp()
+        Ledger(self.state).append_many([
+            {**base, "type": "submit", "status": "submitted", "state": "submitted", "sha": self.base_sha, "timestamp": now},
+            {**base, "type": "worker_release", "state": "released", "status": "released", "reason": "released", "timestamp": now},
+        ])
+        return len(Ledger(self.state).read_events())
 
-        home = self._temp_home()
-        env = {
-            **os.environ,
-            "PYTHONPATH": str(SRC),
-            "HOME": str(home),
-            "WORKRO_CONFIG_DIR": str(home / "cfg"),
-        }
-        (home / "cfg").mkdir(parents=True)
-        script = """
-import io
-import json
-import os
-import sys
-from unittest.mock import patch
-import importlib
-sys.path.insert(0, {src!r})
-os.environ.setdefault("HOME", {home!r})
-os.environ.setdefault("WORKRO_CONFIG_DIR", {cfg!r})
-import workro.cli as cli
-real_import = importlib.import_module
-def boom(name, package=None):
-    if name == ".ship" and package == "workro":
-        raise ImportError("synthetic broken ship")
-    return real_import(name, package)
-buf = io.StringIO()
-with patch("workro.cli.importlib.import_module", side_effect=boom):
-    import contextlib
-    with contextlib.redirect_stdout(buf):
-        code = cli.main(["doctor", "--start-check"])
-payload = json.loads(buf.getvalue())
-if payload.get("reason") != "command_import_failed" or code != 1:
-    raise SystemExit((code, payload))
-""".format(src=str(SRC), home=str(home), cfg=str(home / "cfg"))
-        proc = subprocess.run([sys.executable, "-B", "-c", script], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+    def _settled(self, before):
+        return [(ev["type"], ev["status"]) for ev in Ledger(self.state).read_events()[before:] if ev["node"] == "impl-1"]
 
-    @staticmethod
-    def _temp_home() -> Path:
-        import tempfile
-
-        return Path(tempfile.mkdtemp(prefix="workro-cli-lazy-"))
+    def test_plan_and_route_settle_a_released_worker(self):
+        for command in ("plan", "route"):
+            with self.subTest(command=command):
+                self.state = str(self.root / f"state-{command}")
+                before = self._crash_after_worker_release()
+                if command == "plan":
+                    self.assertEqual(self.invoke("plan", "impl-2")[0], 0)
+                else:
+                    code, rows, _ = self.route_node("impl-1")
+                    self.assertEqual((code, rows[0]["reason"]), (1, "node_not_claimed"))
+                self.assertEqual(self._settled(before), [("receipt", "failed"), ("release", "attempt_failed")])
 
 
 if __name__ == "__main__":
