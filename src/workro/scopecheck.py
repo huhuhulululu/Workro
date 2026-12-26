@@ -248,9 +248,18 @@ def check_scope(
     files are read (legacy behaviour).
     """
     real_repo = os.path.realpath(os.fspath(repo_root))
-    allowed = _allowed_set(allowed_files, real_repo)
-    # Literal paths match exactly; only entries with glob signs go through the glob rules.
-    globs = sorted(entry for entry in allowed if any(ch in entry for ch in "*?["))
+    allowed: Set[str] = set()
+    globs: List[str] = []
+    for raw in map(str, allowed_files):
+        path = _normalize_path(raw, real_repo)
+        if path is None:
+            continue
+        if any(ch in path for ch in "*?["):
+            # Keep directory globs distinct from files: pkg/*/ means pkg/*/**.
+            if raw.endswith("/"):
+                path += "/"
+            globs.append(path if os.path.isabs(raw) else raw)
+        allowed.add(path)
     if base_sha is None:
         env: Dict[str, str] = {}
         tracked: Dict[str, Any] = dict.fromkeys(_git_tracked_files(real_repo, git_cmd=git_cmd))

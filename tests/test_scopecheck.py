@@ -175,6 +175,17 @@ class ScopeCheckUnitTests(unittest.TestCase):
         covered = check_scope(task, ["pkg/a/*.py", "pkg/b/other.py"], repo)
         self.assertEqual(covered, {"ok": True, "outside": {}})
 
+    def test_directory_glob_does_not_allow_a_literal_file_with_the_same_name(self) -> None:
+        repo = os.path.join(self.base, "glob_literal_repo")
+        _init_git_repo(repo, self.home, {
+            "pkg/a/file.py": "scoped_sym = 1\n",
+            "pkg/[ab]": "scoped_sym = 2\n",
+        })
+        for pattern in ("pkg/[ab]/", os.path.join(repo, "pkg/[ab]/")):
+            with self.subTest(pattern=pattern):
+                result = check_scope("Rename `scoped_sym`.", iter([pattern]), repo)
+                self.assertEqual(result, {"ok": False, "outside": {"scoped_sym": ["pkg/[ab]"]}})
+
     def test_check_scope_finds_each_whole_word_form_on_its_own(self) -> None:
         repo = os.path.join(self.base, "forms_repo")
         hits = {
@@ -1011,6 +1022,27 @@ class ScopeCheckCliTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, EXIT_OK, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), {"ok": True, "outside": {}})
+
+    def test_cli_directory_glob_covers_nested_files_only(self) -> None:
+        repo = os.path.join(self.base, "directory_glob_repo")
+        _init_git_repo(repo, self.home, {
+            "pkg/a/file.py": "nested_use = 1\n",
+            "pkg/top.py": "top_use = 1\n",
+        })
+        for ident, code, outside in (
+            ("nested_use", EXIT_OK, {}),
+            ("top_use", EXIT_OUTSIDE, {"top_use": ["pkg/top.py"]}),
+        ):
+            Path(self.task_file).write_text(f"Rename `{ident}`.\n", encoding="utf-8")
+            for base_args in ((), ("--base-sha", "HEAD")):
+                with self.subTest(ident=ident, base_args=base_args):
+                    proc = self._run_cli(
+                        "--task-file", self.task_file,
+                        "--allowed-file", "pkg/*/",
+                        "--repo", repo, *base_args,
+                    )
+                    self.assertEqual(proc.returncode, code, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), {"ok": code == EXIT_OK, "outside": outside})
 
     def test_cli_error_exit_distinct_from_0_and_3(self) -> None:
         missing_task = os.path.join(self.base, "missing.md")
