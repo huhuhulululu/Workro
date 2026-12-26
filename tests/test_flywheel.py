@@ -266,8 +266,8 @@ class CauseTests(FlywheelCase):
 
     def test_rework_minutes_run_from_the_first_to_the_end_without_a_pull_request(self) -> None:
         self.add("one", status="refused", started=NOW - 2 * HOUR, ended=NOW - HOUR, rows=[
-            {"type": "reject", "node": "n", "reason": "review_rework", "timestamp": NOW - HOUR - 1800},
-            {"type": "reject", "node": "n", "reason": "review_rework", "timestamp": NOW - HOUR - 60}])
+            {"type": "reject", "reason": "review_rework", "timestamp": NOW - HOUR - 1800},
+            {"type": "reject", "reason": "review_rework", "timestamp": NOW - HOUR - 60}])
         self.assertIn("refused hits=1/1 last12=1 min_per_order=30.0", self.report()[1])
 
 
@@ -335,6 +335,32 @@ class RepairTests(FlywheelCase):
         self.add("undo", goal="Loop: undo refused in demo\n", repo="acme/engine")
         self.assert_repair("take back (undone)", 3)
 
+    def test_undo_counts_only_when_done_and_fully_merged(self) -> None:
+        pulls = dict(reason="prs_open", children=[{"pr": 8}, {"pr": 9}])
+        for name, extra, undone in (
+                ("refused", dict(status="refused", reason="scope"), False), ("running", dict(status="running"), False),
+                ("unmerged", dict(pulls, merges={"8": "a" * 40}), False),
+                ("merged", dict(pulls, merges={"8": "a" * 40, "9": "b" * 40}), True)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.repair("Loop: refused in demo, before 5 of 20")
+                self.judged("run", [True] * 3, start=NOW - 4 * DAY)
+                self.add("undo", goal="Loop: undo refused in demo\n", repo="acme/engine", **extra)
+                self.assert_repair("take back (undone)" if undone else "take back", 3 if undone else 0)
+
+    def test_stopped_order_does_not_count_after_a_repair(self) -> None:
+        self.repair("Loop: refused in demo, before 5 of 20")
+        self.judged("run", [False] * 19, start=NOW - 4 * DAY)
+        self.add("halt", status="refused", reason="stop_requested", rows=[{"type": "pr_opened"}])
+        self.assert_repair("wait", 3)
+        self.assertIn("hits=0/19", self.report()[1].split("REPAIRS")[1])
+
+    def test_loop_line_can_name_stuck(self) -> None:
+        self.repair("Loop: stuck in demo, before 9 of 60")
+        self.add("hang", status="waiting", marker="stuck")
+        self.assert_repair("take back", 0)
+        self.assertIn("take back: stuck in acme/demo, repair repair, hits=1/1", self.report()[1])
+
     def test_unfinished_repair_does_not_count(self) -> None:
         self.add("repair", goal="Loop: refused in demo, before 5 of 20\n", status="refused", reason="scope")
         self.assertTrue(self.report()[1].endswith("REPAIRS\n"))
@@ -352,27 +378,69 @@ class DeliveryTests(FlywheelCase):
         self.assertIn("acme/demo: 0 judged", out)
 
     def test_stopped_order_does_not_change_cause_hits(self) -> None:
-        self.judged("run", [True] * 6)
+        self.judged("run", [i % 2 == 0 for i in range(20)])
+        self.assertIn("REAL refused hits=10/20", self.report()[1])
+        self.add("reason", status="refused", reason="stop_requested", rows=[{"type": "pr_opened"}])
+        self.add("file", status="waiting", stop=True, marker="stuck", rows=[{"type": "pr_opened"}])
         out = self.report()[1]
-        self.assertIn("REAL refused hits=6/6", out)
-        self.add("halt", status="running", reason="stop_requested", rows=[{"type": "pr_opened"}])
-        out = self.report()[1]
-        self.assertIn("REAL refused hits=6/6", out)
+        self.assertIn("REAL refused hits=10/20", out)
+        self.assertNotIn("stuck hits=", out)
 
-    def test_stuck_run_adds_cause_with_elapsed_minutes(self) -> None:
-        begin, end = NOW - 2 * HOUR, NOW - HOUR
-        self.add("hang", status="running", started=begin, ended=end, marker="stuck",
-                 rows=[{"type": "pr_opened", "timestamp": begin + 60}])
-        self.assertIn("quiet stuck hits=1/1 last12=1 min_per_order=60.0", self.report()[1])
+    def test_finished_part_does_not_hide_the_stop_of_a_split_order(self) -> None:
+        self.add("order", status="waiting", stop=True, parts=("part",), started=NOW - 3 * HOUR)
+        self.add("part", parent="order", rows=[{"type": "pr_opened"}])
+        self.assert_orders("orders=1 delivered=0 no_hand=0 unmerged=0 stopped=1 open=0")
+        self.assertIn("acme/demo: 0 judged", self.report()[1])
+
+    def test_running_order_with_a_stop_reason_is_not_open(self) -> None:
+        self.add("halt", status="running", reason="stop_requested")
+        self.assert_orders("orders=1 delivered=0 no_hand=0 unmerged=0 stopped=1 open=0")
+
+    def test_stuck_run_without_ledger_rows_is_judged_with_elapsed_minutes(self) -> None:
+        for marker, status in (("stuck", "running"), ("sweep-notified", "waiting")):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.add("hang", status=status, started=NOW - 2 * HOUR, ended=NOW - HOUR, marker=marker)
+                out = self.report()[1]
+                self.assertIn("acme/demo: 1 judged", out)
+                self.assertIn("quiet stuck hits=1/1 last12=1 min_per_order=60.0", out)
 
     def test_stuck_marker_on_a_finished_run_is_ignored(self) -> None:
         self.add("done", marker="stuck", rows=[{"type": "pr_opened"}])
-        self.assertNotIn("stuck hits=", self.report()[1])
+        self.add("refused", status="refused", reason="scope", marker="sweep-notified")
+        out = self.report()[1]
+        self.assertIn("acme/demo: 2 judged", out)
+        self.assertNotIn("stuck hits=", out)
+
+    def test_only_the_last_run_decides_about_the_merge(self) -> None:
+        for first, last, counts in (({}, {"8": "a" * 40}, "delivered=1 no_hand=0 unmerged=0"),
+                                    ({"7": "a" * 40}, {}, "delivered=0 no_hand=0 unmerged=1")):
+            with self.subTest(counts=counts), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.add("aaaa1111", reason="prs_open", children=[{"pr": 7}], merges=first, started=NOW - 5 * HOUR)
+                self.add("bbbb2222", goal="Replaces: aaaa1111\n", reason="prs_open", children=[{"pr": 8}], merges=last)
+                self.assert_orders(f"orders=1 {counts}")
+
+    def test_children_decide_about_the_merge(self) -> None:
+        for children, unmerged in ((None, 1), ([], 1), ([{"task": "t"}], 0)):
+            with self.subTest(children=children), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.add("run", reason="prs_open: no checks", children=children)
+                self.assert_orders(f"orders=1 delivered={1 - unmerged} no_hand={1 - unmerged} unmerged={unmerged}")
 
     def test_split_part_with_open_pulls_counts_as_unmerged(self) -> None:
         self.add("order", parts=("part",), started=NOW - 3 * HOUR)
         self.add("part", parent="order", reason="prs_open", children=[{"pr": 3}], merges={})
         self.assert_orders("orders=1 delivered=0 no_hand=0 unmerged=1 stopped=0")
+
+    def test_rows_without_a_node_are_one_node_of_their_own(self) -> None:
+        end = NOW - HOUR
+        self.add("mixed", status="refused", started=NOW - 3 * HOUR, ended=end, rows=[
+            {"type": "reject", "reason": "review_rework", "timestamp": end - 1800},
+            {"type": "reject", "reason": "review_rework", "timestamp": end - 60},
+            {"type": "reject", "node": "a", "reason": "review_rework", "timestamp": end - 1200},
+            {"type": "pr_opened", "node": "a", "timestamp": end - 600}])
+        self.assertIn("refused hits=1/1 last12=1 min_per_order=40.0", self.report()[1])
 
     def test_rework_minutes_sum_across_two_nodes(self) -> None:
         end = NOW - HOUR
@@ -384,27 +452,13 @@ class DeliveryTests(FlywheelCase):
         self.assertIn("refused hits=1/1 last12=1 min_per_order=20.0", self.report()[1])
 
 
-class UndoRepairTests(RepairTests):
-    def test_undo_counts_only_when_done_and_fully_merged(self) -> None:
-        self.repair("Loop: refused in demo, before 5 of 20")
-        self.judged("run", [True] * 3, start=NOW - 4 * DAY)
-        base = "Loop: undo refused in demo\n"
-        cases = (
-            ("refused", dict(status="refused", reason="scope"), False),
-            ("running", dict(status="running"), False),
-            ("unmerged", dict(reason="prs_open", children=[{"pr": 9}], merges={}), False),
-            ("merged", dict(reason="prs_open", children=[{"pr": 9}], merges={"9": "a" * 40}), True),
-        )
-        for name, extra, undone in cases:
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
-                self.use_state_dir(tmp)
-                self.repair("Loop: refused in demo, before 5 of 20")
-                self.judged("run", [True] * 3, start=NOW - 4 * DAY)
-                self.add(f"undo-{name}", goal=base, **extra)
-                self.assert_repair("take back (undone)" if undone else "take back", 3 if undone else 0)
-
-
 class ReadTests(FlywheelCase):
+    def test_child_that_is_not_an_object_skips_only_its_folder(self) -> None:
+        self.add("bad", reason="prs_open", children=["x"])
+        self.add("good")
+        self.assert_orders("orders=1 delivered=1")
+        self.assertIn("skipped unreadable folders: 1\n", self.report()[1])
+
     def test_unreadable_folders_are_counted_and_skipped(self) -> None:
         for name, journal in (("cut", "{"), ("list", "[]"), ("empty", "{}")):
             (self.entry / name).mkdir()
