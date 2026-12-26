@@ -1,7 +1,7 @@
 {
   "algorithm": "sha256",
   "files": {
-    "vendor/legacy/MANIFEST.md": "a00964d46ba5640762055027bebfe94f7a20e0e04d816c69021d63452d76e256",
+    "vendor/legacy/MANIFEST.md": "56c0aa5047ab4f380ff39a8b6feaf188dc8f336bf0755a76361c35ed7179592f",
     "vendor/legacy/manifest.d/scripts__ci__decide-scope.sh.md": "31b781927df6bdde87a7082422c9c0a09889c1041ab0f9de2f55d9b052589e44",
     "vendor/legacy/manifest.d/scripts__ci__high-risk-paths.txt.md": "445b43a342c878110ac6ed3846abf99f1291c311dc6a2b85d7305a52c69f60d2",
     "vendor/legacy/manifest.d/scripts__cloud__agy-dispatch.sh.md": "2baff4d6904085e3d76e24267eee7e33314d3e801a2de0a70054cb172001493a",
@@ -21,7 +21,6 @@
     "vendor/legacy/manifest.d/scripts__vm__lease.sh.md": "80260b42292a5b040dbc39d42557d1d7deb178e381ece73f7a9232794dfc5184",
     "vendor/legacy/manifest.d/scripts__vm__provider.sh.md": "3b56a37943c3d05a4fe612e478c6eb5b50a278da3e4fc6bbedebfc7dc98b97a3",
     "vendor/legacy/manifest.d/scripts__vm__providers__instabox.sh.md": "123d5cde7df2db6f14ae1ba6e80202ee84c0c25f938b2487b371c0a5c1e7d9f7",
-    "vendor/legacy/manifest.d/scripts__vm__suite-entry.sh.md": "86bd2175fae2224c5df4f43ae9339b43b209b39aad8da442cc5e2cb7f121b346",
     "vendor/legacy/scripts/ci/decide-scope.sh": "61cb73565c1e844cab7599083183afb6f17c66dc23225e4121d1f861983c7c02",
     "vendor/legacy/scripts/ci/high-risk-paths.txt": "ab6427f82f949da9efda0e41def476badf5a22dc1ea1f4facba0a85281299fe0",
     "vendor/legacy/scripts/cloud/agy-dispatch.sh": "7e5722dcfee339d320ac2f2b964d8895b7a7f351199368b63e8e1e42d4670efe",
@@ -36,7 +35,6 @@
     "vendor/legacy/scripts/vm/instabox-api.sh": "dc733d594b135e6a0f39b30e6964ac3c8c21ee65a962ed03370da265a5051305",
     "vendor/legacy/scripts/vm/lease.sh": "1ae7ba7d0b2c810b9e215da9a22e45623cece09688eece456a24f3c52788185a",
     "vendor/legacy/scripts/vm/provider.sh": "39d1a230d1bed007965cff15eed81e8965b3f6aa5cfd866d099a00227c3f4d02",
-    "vendor/legacy/scripts/vm/providers/instabox.sh": "e16812b4d28d1f6cfe60fd5aafef0b2543f32f129efa5ea69ccf5ae01dbd3a05",
-    "vendor/legacy/scripts/vm/suite-entry.sh": "5eeea63518370fb0bfe398819084c603c6d412d78d7e1544921d78687b1af1c4"
+    "vendor/legacy/scripts/vm/providers/instabox.sh": "e16812b4d28d1f6cfe60fd5aafef0b2543f32f129efa5ea69ccf5ae01dbd3a05"
   }
 }
