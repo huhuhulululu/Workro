@@ -18,7 +18,7 @@ import selectors
 import subprocess
 import time
 from typing import (
-    Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union,
+    Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union,
 )
 
 from . import keyallow
@@ -43,14 +43,8 @@ _TIME_RE = re.compile(
 )
 _BALANCE_RE = re.compile(r"-?\$?\s*(-?[0-9][0-9,]*\.?[0-9]*)")
 _MODEL_LINE_RE = re.compile(r"^  ([a-z][A-Za-z0-9_.-]*)/(\S+)\s")
-_SECTION_FIELDS = {
-    "quota": ("channel", "account", "window"),
-    "models": ("provider", "model"),
-    "usage": ("id",),
-}
 _HEALTHY_STATES = {"ok", "active", "healthy"}
 _QUOTA_FLAGS = ("revoked", "unhealthy", "needssignin")
-_ROLL_FIELDS = ("calls", "ok_calls", "failed_calls", "auto_calls")
 _SOURCE_NAMES = ("quota", "models", "usage")
 
 RunnerFn = Callable[
@@ -330,19 +324,6 @@ def parse_usage(text: str) -> List[Dict[str, Any]]:
     except csv.Error as exc:
         raise RuntimeError("malformed usage CSV") from exc
     return out
-def usage_stats(usage_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    st: Dict[str, Dict[str, Any]] = {}
-    for rec in usage_rows:
-        bucket = st.setdefault(rec["p"], {"calls": 0, "cost": 0.0, "fail": 0, "last_ok": None})
-        bucket["calls"] += 1
-        cost = _finite(rec.get("c"))
-        if cost is not None:
-            bucket["cost"] += cost
-        if rec["ok"]:
-            bucket["last_ok"] = max(bucket["last_ok"] or "", rec["t"])
-        else:
-            bucket["fail"] += 1
-    return st
 def _matches(pattern: re.Pattern) -> Callable[[Any], bool]:
     return lambda value: type(value) is str and bool(pattern.fullmatch(value))
 
@@ -704,159 +685,3 @@ def fetch_snapshot(
         loaded_parts["quota"], loaded_parts["models"], loaded_parts["usage"], sources,
     )
     return scrub(body)
-def _usage_unknown(subs: List[str]) -> Dict[str, Any]:
-    return {
-        "status": "unknown", "subscription_providers": subs, "by_provider": {},
-        "subscription": None, "paid": None, "total": None, "zero_paid_calls": None,
-    }
-def _blank_roll() -> Dict[str, Any]:
-    roll: Dict[str, Any] = {name: 0 for name in _ROLL_FIELDS}
-    roll["cost"] = 0.0
-    roll["seen"] = set()
-    return roll
-def _bump(bucket: Dict[str, Any], cost: float, ok: bool, auto: bool) -> None:
-    bucket["calls"] += 1
-    bucket["cost"] += cost
-    bucket["ok_calls" if ok else "failed_calls"] += 1
-    if auto:
-        bucket["auto_calls"] += 1
-def _side(bucket: Dict[str, Any]) -> Dict[str, Any]:
-    out = {name: bucket[name] for name in _ROLL_FIELDS}
-    out["cost"] = round(bucket["cost"], 6)
-    out["providers"] = sorted(bucket["seen"])
-    return out
-def _usage_item_bad(item: Any) -> bool:
-    if not isinstance(item, Mapping):
-        return True
-    prov, cost_val = item.get("p"), item.get("c")
-    return (
-        type(prov) is not str or not prov or _finite(cost_val) is None
-    )
-def summarize_usage(
-    usage_rows: Optional[Sequence[Mapping[str, Any]]], *,
-    subscription_providers: Iterable[str] = (),
-) -> Dict[str, Any]:
-    subs = sorted({str(p) for p in subscription_providers})
-    if not isinstance(usage_rows, (list, tuple)):
-        return _usage_unknown(subs)
-    by_provider: Dict[str, Dict[str, Any]] = {}
-    rolls = {"subscription": _blank_roll(), "paid": _blank_roll()}
-    sub_set = set(subs)
-    for item in usage_rows:
-        if _usage_item_bad(item):
-            return _usage_unknown(subs)
-        prov, cost = item.get("p"), float(item.get("c"))
-        is_ok, is_auto = bool(item.get("ok")), bool(item.get("auto"))
-        ts = item.get("t") if isinstance(item.get("t"), str) else None
-        billing = "subscription" if prov in sub_set else "paid"
-        entry = by_provider.setdefault(prov, {
-            **{name: 0 for name in _ROLL_FIELDS}, "cost": 0.0, "last_ok": None, "billing": billing,
-        })
-        _bump(entry, cost, is_ok, is_auto)
-        if is_ok and ts is not None:
-            entry["last_ok"] = max(entry["last_ok"] or "", ts)
-        _bump(rolls[billing], cost, is_ok, is_auto)
-        rolls[billing]["seen"].add(prov)
-    ordered: Dict[str, Dict[str, Any]] = {}
-    for prov in sorted(by_provider):
-        entry = by_provider[prov]
-        entry["cost"] = round(entry["cost"], 6)
-        ordered[prov] = entry
-    sub, paid = rolls["subscription"], rolls["paid"]
-    total = {name: sub[name] + paid[name] for name in _ROLL_FIELDS}
-    total["cost"] = round(sub["cost"] + paid["cost"], 6)
-    return scrub({
-        "status": "ok", "subscription_providers": subs, "by_provider": ordered,
-        "subscription": _side(sub), "paid": _side(paid), "total": total,
-        "zero_paid_calls": paid["calls"] == 0,
-    })
-def _sort_key_tuple(key: Tuple[Any, ...]) -> Tuple[Tuple[bool, str], ...]:
-    return tuple((part is not None, "" if part is None else str(part)) for part in key)
-def _keyed(fields: Tuple[str, ...], key: Tuple[Any, ...]) -> Dict[str, Any]:
-    return {field: key[i] for i, field in enumerate(fields)}
-def _index_rows(
-    rows: Sequence[Mapping[str, Any]], fields: Tuple[str, ...],
-    channel_filter: Optional[Set[str]] = None, split_unknown: bool = False,
-) -> Tuple[Dict[Tuple[Any, ...], Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    indexed: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-    unknowns: List[Dict[str, Any]] = []
-    duplicates: List[Dict[str, Any]] = []
-    for item in rows:
-        if not isinstance(item, Mapping):
-            unknowns.append({"error": "malformed_row"})
-            continue
-        if channel_filter is not None and item.get("channel") not in channel_filter and item.get("channel") != "*":
-            continue
-        if split_unknown and item.get("source") == "unknown":
-            unknowns.append(dict(item))
-            continue
-        key = tuple(item.get(field) for field in fields)
-        if key in indexed:
-            duplicates.append(_keyed(fields, key))
-            continue
-        indexed[key] = dict(item)
-    return indexed, unknowns, duplicates
-def _snapshot_rows(snapshot: Any, section: str) -> Tuple[Any, List[Dict[str, Any]]]:
-    unknown: List[Dict[str, Any]] = []
-    if not isinstance(snapshot, Mapping):
-        unknown.append({"error": "invalid_snapshot"})
-        return None, unknown
-    raw = snapshot.get(section)
-    sources = snapshot.get("sources")
-    state = sources.get(section) if isinstance(sources, Mapping) else None
-    if isinstance(state, Mapping) and state.get("status") != "ok":
-        unknown.append({"source": section, "status": state.get("status"), "error": state.get("error")})
-    if not isinstance(raw, (list, tuple)) and not unknown:
-        unknown.append({"source": section, "error": "missing_snapshot_rows"})
-    return raw, unknown
-def _legacy_rows(legacy_rows: Any, section: str) -> Tuple[Sequence[Mapping[str, Any]], List[Dict[str, Any]]]:
-    if not isinstance(legacy_rows, (list, tuple)):
-        return (), [{"source": section, "error": "invalid_legacy_rows"}]
-    return legacy_rows, []
-def compare_with_legacy(
-    snapshot: Mapping[str, Any], legacy_rows: Sequence[Mapping[str, Any]], *,
-    section: str = "quota", ignore_fields: Iterable[str] = ("origin",),
-    channels: Optional[Iterable[str]] = None,
-) -> Dict[str, Any]:
-    if section not in _SECTION_FIELDS:
-        raise ValueError("section must be 'quota', 'models', or 'usage'")
-    ignored, channel_filter = set(ignore_fields), None if channels is None else {str(c) for c in channels}
-    snap_raw, snap_unknown = _snapshot_rows(snapshot, section)
-    leg_raw, legacy_unknown = _legacy_rows(legacy_rows, section)
-    fields = _SECTION_FIELDS[section]
-    filt, split = (channel_filter, True) if section == "quota" else (None, False)
-    snap_idx, s_unk, s_dup = _index_rows(snap_raw if isinstance(snap_raw, (list, tuple)) else (), fields, filt, split)
-    leg_idx, l_unk, l_dup = _index_rows(leg_raw, fields, filt, split)
-    snap_unknown.extend(s_unk)
-    legacy_unknown.extend(l_unk)
-    only_in_snapshot: List[Dict[str, Any]] = []
-    only_in_legacy: List[Dict[str, Any]] = []
-    value_diffs: List[Dict[str, Any]] = []
-    matched = 0
-    for key in sorted(set(snap_idx) | set(leg_idx), key=_sort_key_tuple):
-        formatted = _keyed(fields, key)
-        if key not in leg_idx:
-            only_in_snapshot.append({"key": formatted, "row": snap_idx[key]})
-            continue
-        if key not in snap_idx:
-            only_in_legacy.append({"key": formatted, "row": leg_idx[key]})
-            continue
-        s_row, l_row = snap_idx[key], leg_idx[key]
-        field_diffs = {
-            field: {"snapshot": s_row.get(field), "legacy": l_row.get(field)}
-            for field in sorted((set(s_row) | set(l_row)) - ignored)
-            if s_row.get(field) != l_row.get(field) or type(s_row.get(field)) is not type(l_row.get(field))
-        }
-        if field_diffs:
-            value_diffs.append({"key": formatted, "diffs": field_diffs})
-        else:
-            matched += 1
-    drift = only_in_snapshot or only_in_legacy or value_diffs or s_dup or l_dup
-    status = "unknown" if snap_unknown or legacy_unknown else ("diff" if drift else "match")
-    return scrub({
-        "section": section, "status": status, "matched": matched,
-        "snapshot_count": len(snap_idx), "legacy_count": len(leg_idx),
-        "only_in_snapshot": only_in_snapshot, "only_in_legacy": only_in_legacy,
-        "value_diffs": value_diffs, "snapshot_unknown": snap_unknown,
-        "legacy_unknown": legacy_unknown, "duplicates": {"snapshot": s_dup, "legacy": l_dup},
-    })
