@@ -1141,8 +1141,12 @@ def placement_has_host(placement: str, *, config_dir: Optional[Union[str, Path]]
     return any(placement in host.placements for host in parse_hosts(limits_doc[HOSTS_KEY]).values())
 
 
-def placement_takes_cap_seat(placement: str, *, config_dir: Optional[Union[str, Path]] = None) -> bool:
+def placement_takes_cap_seat(
+    placement: str, *, config_dir: Optional[Union[str, Path]] = None, caps: Optional[SlotCaps] = None,
+) -> bool:
     """Whether dispatch itself takes a seat because the placement has a cap and no mapped host."""
+    if caps is not None:
+        return _placement_seat_only(caps, placement)
     if placement == "local":
         return False
     with _open_config_dir(config_dir, create=False) as cfg_fd:

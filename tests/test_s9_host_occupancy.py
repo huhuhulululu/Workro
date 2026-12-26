@@ -689,6 +689,34 @@ class HostDispatchTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
         self.assertEqual(slots.probe("third-run", {"lane": REMOTE}, kind="heavy")["lane"].current, 1)
 
+    def test_adding_a_host_during_dispatch_cannot_skip_a_full_placement(self):
+        self._cap_remote()
+        self._other_run_submits()
+        self._route(self.intake_plan_claim())
+        before = self.ledger.read_events()
+        path = self.config_dir / "limits.json"
+        read_limits = slots._read_limits
+
+        def add_host_after_read(*args, **kwargs):
+            limits = read_limits(*args, **kwargs)
+            if "hosts" not in limits:
+                replacement = path.with_suffix(".tmp")
+                replacement.write_text(json.dumps(dict(limits, hosts=_host(4, 4))), encoding="utf-8")
+                replacement.replace(path)
+            return limits
+
+        with (
+            patch.object(slots, "_read_limits", side_effect=add_host_after_read),
+            patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit) as execute,
+        ):
+            code, result = self._dispatch()
+        self.assertIn("hosts", json.loads(path.read_text()))
+        self.assertEqual((code, result.get("reason"), result.get("slot_reason")),
+                         (1, "workro_inflight_cap", "placement_cap_reached"))
+        execute.assert_not_called()
+        self.assertEqual(self.ledger.read_events(), before)
+        self.assertEqual(slots.probe("third-run", {"lane": REMOTE}, kind="heavy")["lane"].current, 1)
+
     def test_capped_dispatch_holds_its_own_seat_under_a_driver_and_ignores_the_shared_total(self):
         self._cap_remote(max_inflight_dispatches=1)
         self._route(self.intake_plan_claim())
@@ -943,6 +971,58 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
             code, rows, err = self.invoke("route", node)
         self.assertEqual(code, 0, (rows, err))
         self.assertEqual(rows[0]["decision"]["lane_id"], "writer_b")
+
+    def _claim_with_unreadable_ledger(self, placement):
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+        self._limit(max_inflight_dispatches_by_placement={placement: 1})
+        node = self.intake_plan_claim()["node"]
+        other = Ledger(os.path.realpath(self.root / "other-state"))
+        other.append(_submit_row("other-node", placement))
+        _register_state(self.config_dir, other.state_dir)
+        Path(other.path).write_text("{\n", encoding="utf-8")
+        self.assertEqual(self._refused(node)["reason"], "seats_unreadable")
+        return node
+
+    def test_registered_stage_pin_skips_other_capped_placements(self):
+        def cloud_writers(doc):
+            doc["lanes"][0]["placement"] = "agy_cloud"
+            doc["lanes"][2]["placement"] = "cursor_cloud"
+
+        self._edit("lanes.json", cloud_writers)
+        node = self._claim_with_unreadable_ledger("cursor_cloud")
+        self._edit("lanes.json", lambda doc: doc["stages"][0].update(placement_constraint="host:agy_cloud"))
+        decision = self._routed(node)
+        self.assertEqual(decision["placement"], "agy_cloud")
+        self.assertEqual(self._rows(decision)["writer_b"], "placement_constraint")
+
+    def test_capped_placement_is_probed_only_if_a_writer_family_remains(self):
+        def writers(doc):
+            doc["lanes"] = doc["lanes"][:2]
+            doc["lanes"][0].update(placement="agy_cloud", agent="agy")
+
+        def ratings(doc):
+            doc["ratings"][0]["agent"] = "agy"
+            second = doc["ratings"][1]
+            second["task_type"] = "implement"
+            doc["model_tiers"][second["model"]] = "L"
+
+        self._edit("lanes.json", writers)
+        self._edit("routing.json", ratings)
+        node = self._claim_with_unreadable_ledger("agy_cloud")
+        with patch.object(cli.readings, "snapshot", return_value=self.fresh_snapshot()):
+            code, rows, err = self.invoke("route", node, "--exclude-writer-family", "openai")
+        self.assertEqual(code, 0, (rows, err))
+        decision = rows[0]["decision"]
+        self.assertEqual((decision["placement"], decision["family"]), ("local", "anthropic"))
+        self.assertEqual(self._rows(decision)["local_orca_worker"], "excluded_writer_family")
+
+        # A second model on the same cloud agent can still serve this request.
+        self._edit("routing.json", lambda doc: doc["ratings"].append(
+            dict(doc["ratings"][1], id="fixture-peer", agent="agy")))
+        self._edit("lanes.json", lambda doc: doc["lanes"][0].update(account_lane="claude"))
+        with patch.object(cli.readings, "snapshot", return_value=self.fresh_snapshot()):
+            code, rows, _ = self.invoke("route", node, "--exclude-writer-family", "openai")
+        self.assertEqual((code, rows[0]["reason"]), (1, "seats_unreadable"))
 
     def test_wait_writes_one_line_then_takes_the_first_free_lane(self):
         self._cap_lanes(*self.WRITER_LANES)
