@@ -1102,11 +1102,15 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 miss = self._collect_review(dres5, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
                 self.assertEqual((miss.outcome, miss.approved, miss.reason, miss.ledger_recorded), ("missing", False, "review_verdict_missing", True))
 
-    def _collect_with_status(self, answer, *, wait=900.0, poll_s=15.0, push_at=None, verdict="APPROVE", api_base=True, placement="cursor_cloud"):
+    def _configure_status_address(self):
+        script = self.fake_script.read_text(encoding="utf-8")
+        self.fake_script.write_text(script.replace("set -eu\n", 'set -eu\nC_API_BASE="http://127.0.0.1:1"\n'), encoding="utf-8")
+
+    def _collect_with_status(self, answer, *, wait=900.0, poll_s=15.0, push_at=None, verdict="APPROVE", api_base=True, placement="cursor_cloud", oversleep=0.0):
         """Collect one review on a fake clock. Return the result, its end, the times of the questions and the new rows."""
         self.tearDown(); self.setUp()
         if api_base:
-            self.fake_script.write_text(self.fake_script.read_text(encoding="utf-8").replace("set -eu\n", 'set -eu\nC_API_BASE="http://127.0.0.1:1"\n'), encoding="utf-8")
+            self._configure_status_address()
         self._configure_env(wait_timeout_s=wait)
         if placement == "claude_cloud":
             # The same script with a status address, so only the placement can stop the question.
@@ -1130,7 +1134,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             return value
 
         def slp(dt):
-            advance(dt)
+            advance(dt + oversleep)
             if push_at is not None and box[0] >= push_at and not pushed:
                 pushed.append(self._push_commit(dres.review_branch, parent_ref=self.receipt_sha, tag="grace",
                                                 files={dres.verdict_file: self._verdict_bytes(verdict, dres.nonce, self.receipt_sha)}))
@@ -1148,7 +1152,51 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
             with self.subTest(status=status):
                 res, end, asked, rows = self._collect_with_status(lambda now: status if now >= 30.0 else "RUNNING")
                 self._assert_missing(res, rows)
-                self.assertEqual((end, asked), (30.0 + cursor_cloud._CURSOR_FINISHED_GRACE_S, [0.0, 15.0, 30.0]))
+                self.assertEqual((end, asked), (30.0 + cursor_cloud._CURSOR_FINISHED_GRACE_S, [0.0, 15.0, 30.0, 45.0, 60.0, 75.0]))
+
+    def test_late_wake_only_collects_a_head_seen_within_grace(self) -> None:
+        for push_at in (51.0, 62.0):
+            with self.subTest(push_at=push_at):
+                res, end, asked, rows = self._collect_with_status(
+                    lambda now: "FINISHED" if now == 0 else "RUNNING", push_at=push_at, oversleep=2.0)
+                self.assertEqual(end, 62.0)
+                if push_at == 51.0:
+                    self.assertEqual((res.outcome, asked), ("approve", [0.0, 17.0, 34.0]))
+                else:
+                    self._assert_missing(res, rows)
+                    self.assertEqual(asked, [0.0, 17.0, 34.0, 51.0])
+
+    def test_status_read_uses_remaining_wait_and_cannot_trigger_a_late_git_poll(self) -> None:
+        self._configure_status_address()
+        ledger = Ledger(self.state)
+        sent = self._dispatch_review(ledger, wait_timeout_s=30.0)
+        before = len(ledger.read_events())
+        _, mono, advance = self._fake_clock()
+        polls = []
+        self._push_commit(sent.review_branch, parent_ref=self.receipt_sha, tag="late",
+                          files={sent.verdict_file: self._verdict_bytes("APPROVE", sent.nonce, self.receipt_sha)})
+
+        def git(argv, **kwargs):
+            if "ls-remote" in argv:
+                polls.append(mono())
+                if mono() == 0:
+                    return 0, f"{self.receipt_sha}\t{argv[-1]}\n".encode(), b""
+            return self._real_time_git(argv, **kwargs)
+
+        def slow_read(*args):
+            advance(1.5)
+            return json.dumps({"id": sent.dispatched_agent_id, "status": "FINISHED"}).encode()
+
+        with patch.object(cursor_cloud.urllib.request.OpenerDirector, "open") as request:
+            response = request.return_value.__enter__.return_value
+            response.headers = {}
+            response.read.side_effect = slow_read
+            res = cursor_cloud.collect_cursor_cloud_review(
+                sent, ledger=ledger, config_dir=self.config_dir, git_runner=git, timeout_s=1.0, poll_s=0.25,
+                now=1700000000.0, sleep_fn=advance, monotonic_fn=mono)
+        self._assert_missing(res, ledger.read_events()[before:])
+        self.assertEqual(request.call_args.kwargs["timeout"], 1.0)
+        self.assertEqual(polls, [0.0])
 
     def test_review_agent_not_known_to_be_ended_waits_the_full_time(self) -> None:
         for label, answer, api_base in (("running", "RUNNING", True), ("error", "error", True),

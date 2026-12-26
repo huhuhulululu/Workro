@@ -114,6 +114,19 @@ class CloudPollTests(FixtureCase):
                 self.assertEqual((out, s.now), ((None, None), timeout))
                 self.assertEqual((today, t.now), (out, s.now))
 
+    def test_review_retry_first_observing_a_head_after_grace_is_too_late(self):
+        s = Script("BBBF", "A")
+
+        def git(argv, **kwargs):
+            if s.now == 60.0:
+                s.now += 2.0
+            return s.runner(argv, **kwargs)
+
+        out = cursor_cloud._poll_until_stable(
+            "git", "url", "workro/x", git, 900.0, 15.0, (), s.mono, s.sleep,
+            start_sha=SHA["B"], status_fn=lambda remaining: "FINISHED")
+        self.assertEqual((out, s.now, s.reads), ((None, None), 62.0, 5))
+
     def test_d_failed_read_is_neither_stability_nor_absence(self):
         for kind in self.KINDS:
             with self.subTest(poll=kind):
