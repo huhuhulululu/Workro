@@ -162,8 +162,10 @@ def parse_plan_reply(reply: Any) -> Dict[str, Any]:
     for text in candidates:
         try:
             doc = json.loads(text, object_pairs_hook=plan_check._no_dup_object_pairs)
-        except (ValueError, RecursionError):
+        except ValueError:
             continue
+        except RecursionError as exc:
+            raise SplitRefused("invalid_plan_reply", "plan JSON is too deeply nested") from exc
         if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
             return doc
         raise SplitRefused("invalid_plan_reply", "decompose reply must be one JSON object with a 'tasks' list")
@@ -291,63 +293,41 @@ def _collect_plan_check(plan: Mapping[str, Any], repo: str) -> Optional[SplitRef
     return None
 
 
-def _scope_eligible_task(task: Any) -> bool:
+def _has_task_form(task: Any, repo: str) -> bool:
+    """Whether plan_check accepts the id, the prompt and the allowed files of this task alone."""
     if not isinstance(task, dict):
         return False
-    task_id = task.get("id")
-    if type(task_id) is not str or not task_id.strip() or ".." in task_id:
-        return False
-    prompt = task.get("task_prompt")
-    if type(prompt) is not str or not prompt.strip():
-        return False
-    allowed = task.get("allowed_files")
-    if not _is_str_list(allowed):
-        return False
-    try:
-        plan_check._validate_str_list(allowed, task_id, "allowed_files", allow_empty=False)
-        plan_check._allowed_batch_paths(allowed, task_id, None)
-    except ValueError:
-        return False
-    return True
+    own = {field: task.get(field) for field in ("id", "task_prompt", "allowed_files")}
+    # The other fields are neutral; plan_check runs no command check on a vm_accept task.
+    neutral = {"title": "form", "type": "vm_accept", "verify": ["form"], "risk": "small", "depends_on": []}
+    return _collect_plan_check({"tasks": [{**neutral, **own}]}, repo) is None
 
 
-def _collect_scope_check(plan: Mapping[str, Any], repo: str, base_sha: str) -> Optional[SplitRefused]:
-    eligible = [task for task in plan["tasks"] if _scope_eligible_task(task)]
-    if not eligible:
-        return None
+def _collect_scope_check(tasks: Sequence[Any], repo: str, base_sha: str) -> Optional[SplitRefused]:
     try:
-        _check_scope({"tasks": eligible}, repo, base_sha)
+        _check_scope({"tasks": tasks}, repo, base_sha)
     except SplitRefused as exc:
         return exc
     return None
 
 
-def _merge_plan_and_scope_refusals(
-    plan_exc: Optional[SplitRefused], scope_exc: Optional[SplitRefused],
-) -> Optional[SplitRefused]:
-    if plan_exc is None:
-        return scope_exc
-    if scope_exc is None:
-        return plan_exc
-    return SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
-
-
 def _check_candidate(
     plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
 ) -> tuple[Dict[str, Any], List[str]]:
+    """Run the plan check and the scope check; one refusal carries the findings of both."""
     # Keep the model's declared risk available when the order replaces its allowed files.
     tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
     candidate = {**plan, "tasks": tasks}
     notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
     plan_exc = _collect_plan_check(candidate, repo_path)
-    scope_exc = _collect_scope_check(candidate, repo_path, base_sha)
-    merged = _merge_plan_and_scope_refusals(plan_exc, scope_exc)
-    if merged is not None:
-        if merged.kind in _RAISED_AT_ONCE and plan_exc is None:
-            raise merged
-        if plan_exc is not None and scope_exc is not None and scope_exc.kind == "scope_unverified":
-            raise SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
-        raise merged
+    if plan_exc is not None:
+        tasks = [task for task in tasks if _has_task_form(task, repo_path)]
+    scope_exc = _collect_scope_check(tasks, repo_path, base_sha)
+    if plan_exc is not None and scope_exc is not None:
+        # The kind of the plan check keeps scope_unverified from hiding its finding.
+        raise SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
+    if plan_exc is not None or scope_exc is not None:
+        raise plan_exc or scope_exc
     return candidate, notices
 
 
@@ -456,18 +436,7 @@ def split_goal(
     decision = route_decompose(route_fn, node)
     for attempt in (1, 2):
         try:
-            reply = reply_source(brief, dict(node), dict(decision))
-        except SplitRefused as exc:
-            if exc.kind != "invalid_plan_reply" or attempt == 2:
-                raise
-            print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
-            brief += (
-                "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
-                f"Finding ({exc.kind}): {exc.message}\n"
-            )
-            continue
-        try:
-            plan = parse_plan_reply(reply)
+            plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
         except SplitRefused as exc:
             if exc.kind != "invalid_plan_reply" or attempt == 2:
                 raise
@@ -522,8 +491,8 @@ def _keep_order_text(
     plan: Mapping[str, Any], goal: bytes, repo_path: str, base_sha: str, *, repo_id: str, risk: str, data_level: str,
 ) -> Optional[tuple[Dict[str, Any], List[str]]]:
     """Put a complete order into the accepted one-task plan of the model, or return None to keep that plan."""
-    order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True, checkout=repo_path) if len(plan["tasks"]) == 1 else None
-    if order is None:
+    order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True) if len(plan["tasks"]) == 1 else None
+    if order is None or not _order_verify_derives(order["tasks"][0], repo_path):
         return None
     model_task, order_task = plan["tasks"][0], order["tasks"][0]
     # A resume reads the id of the model.
@@ -571,8 +540,14 @@ def _count_order_source_files(paths: Sequence[str]) -> int:
     )
 
 
-def _order_auto_derives_unittest(allowed_files: Sequence[str], checkout: Optional[str]) -> bool:
-    suggested = plan_check.suggest_targeted_verify(allowed_files, checkout)
+def _order_verify_derives(task: Mapping[str, Any], checkout: str) -> bool:
+    """False when the verify field is ``auto`` and plan_check derives no unittest command from it."""
+    if task["verify"] != "auto":
+        return True
+    try:
+        suggested = plan_check.suggest_targeted_verify(task["allowed_files"], checkout)
+    except ValueError:
+        return False
     return any("unittest" in command for command in suggested)
 
 
@@ -595,13 +570,13 @@ def parse_order(
     repo_id: str,
     risk: str,
     any_size: bool = False,
-    checkout: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
     ``any_size`` skips only the rule on size, globs and the number of source files.
     Only exact lines count. A line that starts like an order line but does not match is
-    another form, so the whole goal goes to the model. Nothing is guessed or refused here."""
+    another form, so the whole goal goes to the model. Nothing is guessed or refused here.
+    A single ``Verify: auto`` stays the text ``auto``; the caller with the checkout decides on it."""
     if risk not in _ORDER_TIERS or not _ORDER_REPO_RE.fullmatch(repo_id):
         return None
     try:
@@ -638,8 +613,6 @@ def parse_order(
             command = line[len("Verify: "):]
             if not command.strip() or command != command.strip(" ") or command in verify:
                 return None
-            if command == "auto" and verify:
-                return None
             verify.append(command)
             continue
         elif line.startswith("Title: "):
@@ -665,18 +638,12 @@ def parse_order(
             return None
         if _count_order_source_files(paths) > 1:
             return None
-    if verify == ["auto"]:
-        if not _order_auto_derives_unittest(found["allowed_files"], checkout):
-            return None
-        verify_value: Any = "auto"
-    else:
-        verify_value = verify
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
         "title": _order_title(lines, found.get("title")),
         "task_prompt": text,
         "allowed_files": found["allowed_files"],
-        "verify": verify_value,
+        "verify": "auto" if verify == ["auto"] else verify,
         "risk": risk,
         "depends_on": [],
     }
@@ -707,7 +674,8 @@ def publish_order(
 ) -> Optional[List[Path]]:
     """Check a ``parse_order`` plan like a model plan and publish it, with the marker last.
 
-    Return None, with nothing written, when a check fails. A policy that cannot be derived
+    Return None, with nothing written, when a check fails or when plan_check derives no unittest
+    command for ``Verify: auto``. A policy that cannot be derived
     raises SplitRefused, as it does before a model is asked. So does a list of high-risk paths
     that cannot be trusted, and a scope check without an answer: a resume can check the same order again."""
     tasks = plan.get("tasks") or []
@@ -716,6 +684,8 @@ def publish_order(
         if isinstance(prompt, str):
             _refuse_sensitive_verify_lines(prompt)
     repo_path, out = os.path.realpath(os.fspath(repo)), Path(out_dir)
+    if tasks and not _order_verify_derives(tasks[0], repo_path):
+        return None
     data_level, _ = _derive_split_data_level(repo_id)
     try:
         plan, notices = _check_candidate(plan, repo_id, data_level, repo_path, base_sha)

@@ -1722,6 +1722,19 @@ class GoOrderPassTests(GoEndToEndTests):
             with self.subTest(lines=lines[1], risk=risk):
                 self._assert_model(self._start(*lines, risk=risk))
 
+    def test_verify_auto_passes_when_the_checkout_gives_a_unittest_command(self):
+        order = (self.ONE, self.TIER, self.FILES, "Verify: auto")
+        self._assert_model(self._start(*order))  # Only the leak scan is derived.
+        test = self.target / "tests/test_alpha.py"
+        test.write_text("import unittest\nfrom pkg import alpha\n", encoding="utf-8")
+        self._git(self.target, "add", "."); self._git(self.target, "commit", "-q", "-m", "test")
+        self._git(self.target, "push", "-q", "origin", "main")
+        run_dir = self._start(*order)
+        self._assert_passed(run_dir)
+        self.assertEqual(json.loads(self._plan(run_dir)["order.json"])["verify"],
+                         ["PYTHONPATH=src python3 -B -m unittest tests.test_alpha", "python3 scripts/leak_scan.py"])
+        self._assert_model(self._start(*order, "Verify: echo two"))
+
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_d_goal_bytes_reach_the_task_file_the_writer_and_the_reviewer(self):
         # First, because the open PR of a driven run makes a later run wait for the same file.
