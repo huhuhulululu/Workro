@@ -667,6 +667,33 @@ class ModelLineageTests(unittest.TestCase):
             self.assertIsNone(err_model)
             self.assertEqual((fam_model, mod_model), ("openai", "gpt-5.4"))
 
+    def test_infer_family_routing_prefix_uses_tail_model(self) -> None:
+        """Slash paths use the last segment when it names a model; vendor/model mismatch -> None."""
+        model_lineage = importlib.import_module("workro.model_lineage")
+
+        routing_ok = (
+            ("cursor/gpt-6.2-sol", "openai"),
+            ("cursor/claude-opus-5-5", "anthropic"),
+            ("cursor/grok-4.7", "xai"),
+            ("cursor/composer-2.5", "cursor"),
+            ("gateway/pool/gpt-6.3-astra", "openai"),
+            ("gateway/plan/gpt-6.3-astra", "openai"),
+            ("cursor/unknown", "cursor"),
+            ("openai/foo", "openai"),
+        )
+        for model_id, expected in routing_ok:
+            with self.subTest(model=model_id):
+                self.assertEqual(model_lineage.infer_family_from_model(model_id), expected)
+
+        vendor_mismatch = (
+            "google/claude-fable-5-2",
+            "openai/gemini-4-neon",
+            "anthropic/gpt-6.2-sol",
+        )
+        for model_id in vendor_mismatch:
+            with self.subTest(model=model_id):
+                self.assertIsNone(model_lineage.infer_family_from_model(model_id))
+
     def test_lineage_equal_length_prefix_tie_returns_none(self) -> None:
         """Equal-length conflicting prefix tie in PREFIX_TO_FAMILY returns None; longer prefix wins."""
         model_lineage = importlib.import_module("workro.model_lineage")
