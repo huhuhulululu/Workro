@@ -712,12 +712,14 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
         kind: str = "implement",
         placement: str = "agy_cloud",
         lane: str = "agy-cloud-codex",
+        repo: str = REPO_KEY,
+        state_dir: Path | None = None,
     ) -> tuple[ledger.Ledger, str, Path]:
-        sd = self.tmp / f"state-{tag}"
+        sd = state_dir or self.tmp / f"state-{tag}"
         node_id = f"node-{tag}"
         ho: dict = {
             "item_ref": node_id,
-            "repo": REPO_KEY,
+            "repo": repo,
             "acceptance": ["true"],
             "handed_at": NOW_ISO,
             "kind": kind,
@@ -735,9 +737,10 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
             self.assertEqual(cli.main(["--state-dir", str(sd), "plan", node_id]), 0)
             self.assertEqual(cli.main(["--state-dir", str(sd), "next"]), 0)
         hist = ledger.Ledger(str(sd))
+        claim = next(ev for ev in hist.read_events() if ev["type"] == "claim" and ev["node"] == node_id)
         route_ev: dict = {
             "type": "route", "node": node_id, "timestamp": 1_700_000_000.0,
-            "attempt": 1, "fence": 1, "reason": "routed", "single_legal_candidate": False,
+            "attempt": claim["attempt"], "fence": claim["fence"], "reason": "routed", "single_legal_candidate": False,
             "placement": placement, "lane": lane,
             "agent": "vm" if kind == "vm_accept" else "codex",
         }
@@ -967,6 +970,53 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
         _, _, out, _ = self._dispatch_fresh("vm-apart", lambda: self._deny("remote-a"), **self.VM_SEED)
         self.assertNotEqual(out.get("reason"), policy.PLACEMENT_DENIED_BY_POLICY_REASON, out)
         self.assertTrue(self.launch_log.exists(), out)
+
+    def test_vm_host_denial_during_acquire_keeps_trial_lane_open_for_another_repo(self) -> None:
+        self._vm_entry()
+        self._set_hosts({"m1": _host("vm_pro", "remote-a")})
+        other_repo = "org-goplaces/second-repo"
+        allowed = {"local_only": False, "repo_class": "normal"}
+        extra_repos = {other_repo: allowed}
+        write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, extra_repos=extra_repos)
+        local_exec = self.cfg_dir / "local-exec.json"
+        config = json.loads(local_exec.read_text(encoding="utf-8"))
+        config["repos"][other_repo] = str(self.repo_dir)
+        local_exec.write_text(json.dumps(config), encoding="utf-8")
+
+        state = self.tmp / "shared-state"
+        hist, first, first_spec = self._seed_routed_node("first", state_dir=state, **self.VM_SEED)
+        _, second, second_spec = self._seed_routed_node("second", repo=other_repo, state_dir=state, **self.VM_SEED)
+        (state / "lane-activation.json").write_text(
+            json.dumps({"enabled": {self.VM_SEED["lane"]: 1_700_000_000.0}}), encoding="utf-8")
+
+        calls = []
+        result = {"sha": self.base_sha, "results": [{"exit_code": 0, "duration_ms": 1, "output_tail": ""}]}
+        responses = {
+            "acquire": {"status": "leased", "handle": "synthetic-lease"},
+            "run": {"status": "exited", "exit_code": 0, "stdout": json.dumps(result)},
+            "release": {"status": "released"},
+        }
+
+        def provider(argv, *_args):
+            calls.append(argv[1])
+            if calls == ["acquire"]:
+                write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, extra_repos=extra_repos,
+                                            entry=dict(allowed, denied_placements=["remote-a"]))
+            return 0, json.dumps(responses[argv[1]]).encode(), None
+
+        with patch.object(dispatch.vm_adapter, "_run_capped_detail", side_effect=provider):
+            rc, out = self._run_dispatch(hist, first, first_spec)
+            self._assert_refused(hist, rc, out)
+            self.assertEqual(calls, ["acquire", "release"])
+            self.assertEqual(out["receipt"]["status"], "submit_not_started")
+            self.assertEqual(out["receipt"]["reason"], f"lane_paused:{policy.PLACEMENT_DENIED_BY_POLICY_REASON}")
+            events = hist.read_events()
+            self.assertIn(out["receipt"], events)
+            self.assertFalse(dispatch.unresolved_write_ahead(events, first))
+
+            rc, out = self._run_dispatch(hist, second, second_spec)
+            self.assertEqual((rc, out["dispatched"], out.get("status")), (0, True, "completed"), out)
+            self.assertEqual(calls, ["acquire", "release", "acquire", "run", "release"])
 
 
 if __name__ == "__main__":

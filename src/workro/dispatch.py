@@ -79,9 +79,12 @@ def _policy_doc(name: str) -> Tuple[Any, Optional[BaseException]]:
 
 def _denied_placements(repo: Any, repo_policy: Any) -> frozenset:
     """Deny what route denies; limits.json that cannot be read may hold a hosts map, so it counts as a wrong one."""
+    denied = policy.policy_denied_placements(repo, repo_policy)
+    if not denied:
+        return denied
     limits, error = _policy_doc("limits.json")
     hosts = None if error is not None else limits.get("hosts", policy.HOSTS_ABSENT)
-    return policy.deny_whole_hosts(policy.policy_denied_placements(repo, repo_policy), hosts)
+    return policy.deny_whole_hosts(denied, hosts)
 
 
 def _pick(ev: Mapping[str, Any], fields: Sequence[str]) -> Dict[str, Any]:
@@ -1168,12 +1171,12 @@ _VM_BREAKER_OPEN = "vm_plane_breaker_open"
 def _vm_receipt_reason(reason, error):
     """Ledger reason for a pre-submit vm_accept receipt.
 
-    A breaker refusal happens before any VM is acquired. It is recorded under the
-    ``lane_paused`` local-refusal class (the whole VM plane is paused) so it clears the
-    write_ahead claim without starting a lane trial cooldown.
+    The plane breaker and repository placement policy can both stop a submit locally.
+    The ``lane_paused`` prefix lets the receipt clear the write_ahead claim without
+    starting a trial cooldown for other repositories on the lane.
     """
-    if reason == _VM_BREAKER_OPEN:
-        return f"lane_paused:{_VM_BREAKER_OPEN}"
+    if reason in (_VM_BREAKER_OPEN, policy.PLACEMENT_DENIED_BY_POLICY_REASON):
+        return f"lane_paused:{reason}"
     return _vm_accept_reason(reason, error)
 
 
