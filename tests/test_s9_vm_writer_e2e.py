@@ -729,7 +729,6 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             # Confirm the worktree file was UTF-32LE (so worktree-only scanning misses it, while tree-blob scanning hits).
             wt_bytes = (stage / "note.txt").read_bytes()
             self.assertNotIn(key, wt_bytes)
-            self.assertEqual(vm_keyscan.scan_worktree(str(stage), bytearray(key)).status, vm_keyscan.STATUS_CLEAN)
             self.assertEqual(
                 subprocess.check_output(["git", "-C", str(bare), "for-each-ref", "refs/heads/workro"], env=env, text=True),
                 "",

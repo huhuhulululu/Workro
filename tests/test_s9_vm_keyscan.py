@@ -1,22 +1,19 @@
-"""Tests for src/workro/vm_keyscan.py (VM writer minimal key leak scanner).
+"""Tests for src/workro/vm_keyscan.py (key reader and key matcher of the VM writer).
 
-All fixtures use synthetic data inside a test-owned temporary directory
-resolved with ``os.path.realpath``. Keys are planted fakes written to temp
-0600 files. No test reads any path under the user's home directory, touches
-the network, or starts a subprocess.
+Bodies up to 1 MiB go to ``_KeyMatcher.matches``; longer bodies go to a stream
+in pieces of ``CHUNK_SIZE``, as scripts/vm/keyless_entry.py feeds Git blobs.
+Keys are planted fakes in temporary files. No test reads any path under the
+user's home directory, touches the network, or starts a subprocess.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
-import contextlib
-import copy
-import hashlib
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import pickle
 import re
 import subprocess
 import sys
@@ -25,25 +22,58 @@ import unittest
 from unittest import mock
 
 from workro import vm_keyscan
-from workro.vm_keyscan import (
-    CHUNK_SIZE,
-    RESULT_FIELDS,
-    STATUS_CLEAN,
-    STATUS_ERROR,
-    STATUS_HIT,
-    ErrorClass,
-    KeyScanError,
-    KeyScanResult,
-    audit_record,
-    scan_for_key,
-)
+from workro.vm_keyscan import CHUNK_SIZE, ErrorClass, KeyScanError
 
-EXPECTED_FIELDS = ("status", "hit_count", "file_count", "error_class")
-# Values from the module under test; read as attributes so that the N1-N4
-# regressions still import (and fail for their own reason) on round 2.
 MIN_KEY = 48
 WINDOW = 24
-WITHHELD = "KeyScanResult(withheld)"
+
+# M1 also uses each word to select windows from the old result texts. Keep the
+# words found only in the removed scanner so both kinds of key stay covered.
+_REMOVED_SCANNER_WORDS = """
+ASCII An Any BLE001 Counts Directory Each Every Exceptions For Frame Git Immutable
+Inclusive Intermediate Iterable JSON KeyScanResult Leaving MAX_COUNT MiB Mutable No Not
+NotADirectoryError NotImplemented O_CLOEXEC O_DIRECTORY O_NOFOLLOW O_NONBLOCK O_PATH
+O_RDONLY Open Outcome Output PathLike PathLikeStr RESULT_FIELDS Reads Relative Rendering
+Resolve Results Return Returns STATUS_CLEAN STATUS_ERROR STATUS_HIT S_IMODE S_IRUSR
+S_ISDIR S_ISLNK S_ISREG Same Scan Split Symlinks Takes This TypeError Uses VALID_STATUSES
+ValueError WITHHELD_RENDERING Walk When Whenever Where Withhold _ERROR_CLASS_BY_VALUE
+_Fields _KIND_DIR _KIND_LEAF _KIND_SYMLINK _OWNER_RW_MASK _Resolved _Tally
+_WithheldKeyScanResult __delattr__ __eq__ __hash__ __reduce__ __setattr__ _cloexec
+_coerce_count _coerce_error_class _coerce_path_str _coerce_scan_paths _enter _error_result
+_fields _invalid_result _load_key_bytes _name_contains_key _open_dir_nofollow
+_open_readonly_nofollow _open_search_nofollow _render_audit _render_repr _resolve_nofollow
+_scan _scan_link _scan_regular_file _scan_target _split_path_parts _walk _withheld
+_withhold_if_rendered abc adds against already altsep always ancestor another anything
+anywhere are argv ascii atomic attribute audit audit_record available back backslash
+backslashes badly base_fd base_hit below bound bounded built but by carrying channels
+check checked child child_fd chunks clean closed coerced collections component components
+constant contain contents context correct counters current current_uid descriptors detect
+dfst dir dir_fd dir_has_key dir_name dir_st directly directory does dot dropped drops
+dumps either elsewhere empty ends ends_with_dot ends_with_sep endswith ensure_ascii entry
+enumerate environment errors escape escaped est even every exactly expected fail failing
+fails falls fields file_count fileno files final first_error fixed flags follow
+follow_symlinks followed following forcing form four frame frames frozenset fsencode
+fspath fst fstat fully function getattr geteuid git given gives had_dir_suffix has has_key
+has_non_dot hasattr hash held hit_count hits holding holds id index inspecting instances
+instead intermediate internal ints is_abs item itself json kept key_err key_file kind land
+last_index lead leaf leaf_st leak leave leaves let listdir listing live lmode loaded
+lookup lookups lst lstat made makes material may missing must name name_hit names needs
+non noqa normalized nothing o444 o600 o_path occur occurs offers once opened opened_st
+other otherwise outcome outranks outside overlapping own owned ownership parent parent_fd
+parent_st part part_st parts pass passed paths pending permission permits placed platform
+pop private protected pure raises rather raw_parts raw_path raw_target read readable
+reading readlink real record reference refused regular rel_dir rel_path relative rendered
+renderings reopen replacement reports resolution resolve_err resolved result returns root
+root_fd root_has_key same samestat scan scan_for_key scan_worktree scanned scanner scans
+search seen sep separator separators short single sort_keys sorted spans split st st_mode
+st_size st_uid stack startswith stat stat_result status stay step steps stops stores
+stricter subdirectories subdirectory subdirs succeed such suffix swapped symlink symlinks
+takes tally target_base target_paths targets their them then there these they those
+through time to too top_fd traceback traversed tree trees unconditionally under unless
+unlistable unreadable unverifiable up_fd up_st user using validate validation via views
+violation walk walked was way when where whether whole whose withheld withhold without
+worktree zero
+""".split()
 
 
 def _synthetic_fake_key() -> str:
@@ -72,17 +102,6 @@ def _escape_name_key() -> bytes:
     return b"\x01synth\x1b\\esc'\"\x7f\t\xc3\xbf\xc2\x80tail-padding" + b"-more-padding-for-scan"
 
 
-def _fs_accepts_name(directory: str, name: bytes) -> bool:
-    probe = os.path.join(os.fsencode(directory), b"probe-" + name)
-    try:
-        with open(probe, "wb"):
-            pass
-    except OSError:
-        return False
-    os.unlink(probe)
-    return True
-
-
 def _key_forms(key_bytes: bytes):
     """Every byte form in which the key could surface in rendered text."""
     forms = {key_bytes, repr(key_bytes)[2:-1].encode("ascii")}
@@ -96,262 +115,122 @@ def _key_forms(key_bytes: bytes):
     return forms
 
 
+def _error_texts():
+    """Every text an ErrorClass member or a KeyScanError can render."""
+    texts = set()
+    for member in ErrorClass:
+        error = KeyScanError(member)
+        for value in (member, error, error.args):
+            texts.update((str(value), repr(value), ascii(value), format(value)))
+        texts.add(json.dumps(member))
+    return texts
+
+
+def _result_texts(status: str, hit_count: int, file_count: int, error_class=None):
+    """Two fixed ASCII texts around the module's words, used to build keys."""
+    return (
+        f"KeyScanResult(status={status!r}, hit_count={hit_count}, "
+        f"file_count={file_count}, error_class={error_class!r})",
+        json.dumps(
+            {
+                "error_class": error_class,
+                "file_count": file_count,
+                "hit_count": hit_count,
+                "status": status,
+            },
+            separators=(",", ":"),
+        ),
+    )
+
+
 class _KeyscanTestBase(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory(prefix="workro-s9-keyscan-")
-        # Register tempdir cleanup first so LIFO addCleanup restores chmods
-        # before TemporaryDirectory.cleanup() runs (critical on Python 3.9).
-        self.addCleanup(self._td.cleanup)
-        self.root = os.path.realpath(self._td.name)
-        self.home_dir = os.path.join(self.root, "home")
-        self.tmp_dir = os.path.join(self.root, "tmp")
-        self.key_dir = os.path.join(self.root, "keys")
-        self.scan_root = os.path.join(self.root, "artifacts")
-        self.outside_dir = os.path.join(self.root, "outside")
-        for directory in (
-            self.home_dir,
-            self.tmp_dir,
-            self.key_dir,
-            self.scan_root,
-            self.outside_dir,
-        ):
-            os.makedirs(directory, mode=0o700)
-
-        env_patch = mock.patch.dict(
-            os.environ,
-            {"HOME": self.home_dir, "TMPDIR": self.tmp_dir},
-        )
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
-
+        temp_dir = tempfile.TemporaryDirectory(prefix="workro-s9-keyscan-")
+        self.addCleanup(temp_dir.cleanup)
+        self.root = os.path.realpath(temp_dir.name)
         self.fake_key = _synthetic_fake_key()
         self.fake_key_bytes = self.fake_key.encode("utf-8")
-        self.key_file = self._write_key_file(
-            "gateway.key", self.fake_key_bytes + b"\n", 0o600
-        )
 
-    def _restore_mode(self, path, mode: int) -> None:
-        try:
-            if os.path.lexists(path):
-                os.chmod(path, mode)
-        except OSError:
-            pass
-
-    def _write_key_file(self, name, data: bytes, mode: int = 0o600) -> str:
-        path = os.path.join(os.fsencode(self.key_dir), os.fsencode(name))
-        with open(path, "wb") as fh:
+    def _read_key(self, data: bytes):
+        """Return what _read_key_fd makes of a key file holding ``data``."""
+        with tempfile.TemporaryFile(dir=self.root) as fh:
             fh.write(data)
-        os.chmod(path, mode)
-        self.addCleanup(self._restore_mode, path, 0o600)
-        return os.fsdecode(path)
+            fh.flush()
+            fh.seek(0)
+            key, error = vm_keyscan._read_key_fd(os.dup(fh.fileno()))
+        self.assertNotEqual(key is None, error is None)
+        return key, error
 
-    def _write_file(self, base_dir, rel_path, data: bytes) -> str:
-        full_path = os.path.join(os.fsencode(base_dir), os.fsencode(rel_path))
-        os.makedirs(os.path.dirname(full_path), exist_ok=True)
-        with open(full_path, "wb") as fh:
-            fh.write(data)
-        return os.fsdecode(full_path)
+    def _matcher(self, key: bytes):
+        """A matcher for ``key`` as read from a key file with a final newline."""
+        loaded, _ = self._read_key(key + b"\n")
+        self.assertEqual(loaded, key)
+        matcher = vm_keyscan._KeyMatcher(loaded)
+        self.addCleanup(matcher.close)
+        return matcher
 
-    def _lock_file(self, path: str) -> None:
-        os.chmod(path, 0o000)
-        self.addCleanup(self._restore_mode, path, 0o600)
-
-    def _assert_fixed_result(self, res: KeyScanResult) -> None:
-        self.assertIsInstance(res, KeyScanResult)
-        renderings = {repr(res), str(res), audit_record(res)}
-        if renderings != {WITHHELD}:
-            self.assertEqual(str(res), repr(res))
-            self.assertTrue(repr(res).startswith("KeyScanResult(status="))
-            self.assertEqual(set(json.loads(audit_record(res))), set(EXPECTED_FIELDS))
-        self.assertIn(res.status, (STATUS_CLEAN, STATUS_HIT, STATUS_ERROR))
-        self.assertIs(type(res.hit_count), int)
-        self.assertIs(type(res.file_count), int)
-        if res.status == STATUS_ERROR:
-            self.assertIsInstance(res.error_class, ErrorClass)
-        else:
-            self.assertIsNone(res.error_class)
-
-    def _assert_no_key_anywhere(self, res: KeyScanResult, key_bytes: bytes) -> None:
-        self._assert_fixed_result(res)
-        renderings = (repr(res), str(res), ascii(res), audit_record(res))
-        for text in renderings:
-            encoded = text.encode("utf-8", "surrogateescape")
-            for form in _key_forms(key_bytes):
-                self.assertNotIn(form, encoded)
-        for name in EXPECTED_FIELDS:
-            value = getattr(res, name)
-            for text in (str(value), repr(value)):
-                for form in _key_forms(key_bytes):
-                    self.assertNotIn(form, text.encode("utf-8", "surrogateescape"))
+    def _stream_hit(self, matcher, body: bytes) -> bool:
+        """Feed a body over 1 MiB as keyless_entry feeds a Git blob."""
+        self.assertGreater(len(body), CHUNK_SIZE)
+        stream = matcher.stream()
+        for pos in range(0, len(body), CHUNK_SIZE):
+            if stream.feed(body[pos : pos + CHUNK_SIZE]):
+                self.assertTrue(stream.hit)
+                return True
+        self.assertFalse(stream.hit)
+        return False
 
 
 class TestVmKeyscanAcceptance(_KeyscanTestBase):
-    # M1: for every status and every error_class, repr, str and the audit
-    # helper output never contain the planted key, for letter, hex and
-    # escaped-byte keys, with the key also planted in file names, directory
-    # names and as the key file path's basename.
-    def test_m1_no_rendering_carries_key(self) -> None:
-        keys = [
+    # M1: letter, hex and escaped-byte keys are found in contents and in names.
+    def test_m1_letter_hex_and_escape_keys_hit_in_contents_and_names(self) -> None:
+        for label, key in (
             ("letters", _letters_key()),
             ("hex", _hex_key()),
             ("escape", _escape_name_key()),
-        ]
-        # Raw non-UTF-8 bytes go into names only where the filesystem allows
-        # it (Linux); they are always planted in contents below.
-        if _fs_accepts_name(self.tmp_dir, _escape_key()):
-            keys.append(("escape-raw", _escape_key()))
-        for label, key_bytes in keys:
-            with self.subTest(key=label):
-                self._check_key_never_rendered(label, key_bytes)
-        with self.subTest(key="escape-raw-contents"):
-            self._check_contents_only_key_never_rendered(_escape_key())
+            ("escape-raw", _escape_key()),
+        ):
+            matcher = self._matcher(key)
+            for payload in (
+                b"x=" + key + b"\n",
+                b"f-" + key + b".log",
+                b"d-" + key,
+                b"d-" + key + b"/inner.txt",
+                b"direct-" + key,
+                b"zz-" + key + b"-locked",
+            ):
+                with self.subTest(key=label, payload=payload):
+                    self.assertTrue(matcher.matches(payload))
+            for payload in (b"clean\n", b"clean name body\n", b"ok\n", b"clean.txt", b"body.log"):
+                with self.subTest(key=label, payload=payload):
+                    self.assertFalse(matcher.matches(payload))
 
-    def _check_contents_only_key_never_rendered(self, key_bytes: bytes) -> None:
-        case = os.path.join(self.root, "m1-raw-contents")
-        key_path = self._write_key_file("raw-contents.key", key_bytes + b"\n")
-        tree = os.path.join(case, "tree")
-        self._write_file(tree, "clean.txt", b"clean\n")
-        self._write_file(tree, "body.log", b"x=" + key_bytes + b"\n")
-        hit_res = scan_for_key(key_path, [tree])
-        self.assertEqual(hit_res.status, STATUS_HIT)
-        self.assertEqual((hit_res.hit_count, hit_res.file_count), (1, 2))
-        clean_dir = os.path.join(case, "clean")
-        self._write_file(clean_dir, "ok.txt", b"ok\n")
-        clean_res = scan_for_key(key_path, [clean_dir])
-        self.assertEqual(clean_res.status, STATUS_CLEAN)
-        self._lock_file(self._write_file(tree, "zz-locked", b"clean\n"))
-        err_res = scan_for_key(key_path, [tree])
-        self.assertEqual(err_res.error_class, ErrorClass.UNREADABLE_FILE)
-        self.assertEqual(err_res.hit_count, 1)
-        loose = self._write_key_file("raw-loose.key", key_bytes, 0o644)
-        link = os.path.join(self.key_dir, "raw-link.key")
-        os.symlink(key_path, link)
-        key_errs = (
-            (scan_for_key(loose, [clean_dir]), ErrorClass.KEY_FILE_PERMISSIONS),
-            (scan_for_key(link, [clean_dir]), ErrorClass.KEY_FILE_SYMLINK),
-        )
-        for res, expected in key_errs:
-            self.assertEqual(res.error_class, expected)
-        for res in (hit_res, clean_res, err_res) + tuple(r for r, _ in key_errs):
-            self._assert_no_key_anywhere(res, key_bytes)
+    # M1: no text of an ErrorClass member or a KeyScanError carries the key.
+    def test_m1_error_text_carries_no_key(self) -> None:
+        texts = [text.encode("utf-8", "surrogateescape") for text in _error_texts()]
+        for key in (_letters_key(), _hex_key(), _escape_name_key(), _escape_key()):
+            for form in _key_forms(key):
+                for text in texts:
+                    self.assertNotIn(form, text)
+            # A value that is not a member is replaced, never rendered.
+            error = KeyScanError(key)  # type: ignore[arg-type]
+            self.assertIs(error.error_class, ErrorClass.INTERNAL_ERROR)
+            self.assertEqual(error.args, ("internal_error",))
+            self.assertEqual(str(error), "internal_error")
+            self.assertEqual(repr(error), "KeyScanError('internal_error')")
         for member in ErrorClass:
-            self._assert_no_key_anywhere(
-                KeyScanResult(STATUS_ERROR, 1, 7, member), key_bytes
-            )
+            self.assertEqual(str(member), member.value)
+            self.assertEqual(repr(member), repr(member.value))
+            self.assertEqual(format(member), member.value)
+            self.assertEqual(KeyScanError(member).args, (member.value,))
+        self.assertLess(max(len(text) for text in texts), MIN_KEY)
 
-    def _check_key_never_rendered(self, label: str, key_bytes: bytes) -> None:
-        case = os.path.join(self.root, f"m1-{label}")
-        os.makedirs(case)
-        # Key file whose basename holds the key.
-        key_name = key_bytes + b".key"
-        key_path = self._write_key_file(key_name, key_bytes + b"\n", 0o600)
-
-        tree = os.path.join(case, "tree")
-        self._write_file(tree, "clean.txt", b"clean\n")
-        self._write_file(tree, b"body.log", b"x=" + key_bytes + b"\n")
-        self._write_file(tree, b"f-" + key_bytes + b".log", b"clean name body\n")
-        self._write_file(
-            tree, os.path.join(b"d-" + key_bytes, b"inner.txt"), b"clean\n"
-        )
-        seen_status = set()
-
-        hit_res = scan_for_key(key_path, [tree])
-        self.assertEqual(hit_res.status, STATUS_HIT)
-        self.assertEqual(hit_res.hit_count, 3)
-        self.assertEqual(hit_res.file_count, 4)
-        direct = self._write_file(case, b"direct-" + key_bytes, b"clean\n")
-        direct_res = scan_for_key(key_path, [direct])
-        self.assertEqual(direct_res.status, STATUS_HIT)
-        self.assertEqual(direct_res.hit_count, 1)
-
-        clean_dir = os.path.join(case, "clean")
-        self._write_file(clean_dir, "ok.txt", b"ok\n")
-        clean_res = scan_for_key(key_path, [clean_dir])
-        self.assertEqual(clean_res.status, STATUS_CLEAN)
-
-        locked = self._write_file(tree, b"zz-" + key_bytes + b"-locked", b"clean\n")
-        self._lock_file(locked)
-        err_res = scan_for_key(key_path, [tree])
-        self.assertEqual(err_res.status, STATUS_ERROR)
-        self.assertEqual(err_res.error_class, ErrorClass.UNREADABLE_FILE)
-        self.assertEqual(err_res.hit_count, 4)
-
-        loose = self._write_key_file(
-            b"loose-" + key_bytes, key_bytes + b"\n", 0o644
-        )
-        empty = self._write_key_file(b"empty-" + key_bytes, b"", 0o600)
-        link = os.path.join(self.key_dir, os.fsdecode(b"link-" + key_bytes))
-        os.symlink(key_path, link)
-        key_err_results = (
-            (scan_for_key(loose, [clean_dir]), ErrorClass.KEY_FILE_PERMISSIONS),
-            (scan_for_key(empty, [clean_dir]), ErrorClass.KEY_FILE_EMPTY),
-            (scan_for_key(link, [clean_dir]), ErrorClass.KEY_FILE_SYMLINK),
-            (
-                scan_for_key(os.path.join(case, os.fsdecode(key_bytes)), [clean_dir]),
-                ErrorClass.KEY_FILE_UNREADABLE,
-            ),
-        )
-        missing_target = os.path.join(case, os.fsdecode(b"missing-" + key_bytes))
-        walk_res = scan_for_key(key_path, [missing_target])
-        self.assertEqual(walk_res.error_class, ErrorClass.WALK_ERROR)
-
-        scanned = [hit_res, direct_res, clean_res, err_res, walk_res]
-        for res, expected in key_err_results:
-            self.assertEqual(res.status, STATUS_ERROR)
-            self.assertEqual(res.error_class, expected)
-            scanned.append(res)
-        for res in scanned:
-            seen_status.add(res.status)
-            self._assert_no_key_anywhere(res, key_bytes)
-        self.assertEqual(seen_status, {STATUS_CLEAN, STATUS_HIT, STATUS_ERROR})
-
-        # Every error_class (and every status) rendered via a direct result.
-        constructed = [
-            KeyScanResult(STATUS_CLEAN, 0, 7),
-            KeyScanResult(STATUS_HIT, 2, 7),
-        ]
-        constructed.extend(
-            KeyScanResult(STATUS_ERROR, 1, 7, member) for member in ErrorClass
-        )
-        self.assertEqual(
-            {res.error_class for res in constructed if res.error_class},
-            set(ErrorClass),
-        )
-        for res in constructed:
-            self._assert_no_key_anywhere(res, key_bytes)
-
-        # Exceptions raised out of the module carry only an error_class.
-        with self.assertRaises(KeyScanError) as ctx:
-            audit_record(key_bytes)  # type: ignore[arg-type]
-        self.assertEqual(ctx.exception.error_class, ErrorClass.INVALID_RESULT)
-        self.assertEqual(ctx.exception.args, ("invalid_result",))
-        self.assertIsNone(ctx.exception.__context__)
-
-    # Too-short keys: a key shorter than MIN_KEY_BYTES is refused before any
-    # target is read, whatever its content; the scan never raises.
-    def test_m1_too_short_key_is_refused_before_scanning(self) -> None:
+    # keyless_entry refuses keys under MIN_KEY_BYTES; the value is fixed here.
+    def test_m1_min_key_bytes_is_48_and_exact_length_key_hits(self) -> None:
         self.assertEqual(vm_keyscan.MIN_KEY_BYTES, MIN_KEY)
-        self.assertEqual(vm_keyscan.WITHHELD_RENDERING, WITHHELD)
-        self.assertLess(len(WITHHELD), MIN_KEY)
         self.assertFalse(hasattr(ErrorClass, "KEY_IN_OUTPUT_VOCABULARY"))
-        tree = os.path.join(self.root, "m1-short")
-        self._lock_file(self._write_file(tree, "zz-locked", b"clean\n"))
-        for short in (b"Q", b"o", b"1234", b"symlink", b"x" * (WINDOW - 1), b"x" * (MIN_KEY - 1)):
-            with self.subTest(key=short):
-                self._write_file(tree, "a-hit.log", b"k=" + short + b"\n")
-                key_path = self._write_key_file(b"short-key", short + b"\n")
-                res = scan_for_key(key_path, [tree])
-                self.assertIsInstance(res, KeyScanResult)
-                self.assertEqual(res.status, STATUS_ERROR)
-                self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT)
-                self.assertEqual((res.hit_count, res.file_count), (0, 0))
-        # Exactly MIN_KEY_BYTES is accepted.
         exact = b"y" * MIN_KEY
-        key_path = self._write_key_file(b"exact-key", exact + b"\n")
-        hit_dir = os.path.join(self.root, "m1-exact")
-        self._write_file(hit_dir, "a.log", b"k=" + exact + b"\n")
-        res = scan_for_key(key_path, [hit_dir])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
+        self.assertTrue(self._matcher(exact).matches(b"k=" + exact + b"\n"))
 
     # E1: keep the leading space in the first 24-byte window of an accepted key.
     def test_e1_leading_space_24_byte_key_hits(self) -> None:
@@ -360,273 +239,100 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         with vm_keyscan._KeyMatcher(raw_key) as matcher:
             self.assertTrue(matcher.matches(raw_key[:WINDOW]))
             self.assertFalse(matcher.matches(raw_key[1:WINDOW]))
-        key_path = self._write_key_file("e1-leading-space.key", raw_key, 0o600)
-        tree = os.path.join(self.root, "e1-tree")
-        self._write_file(tree, "artifact.bin", raw_key)
-        res = scan_for_key(key_path, [tree])
-        self.assertEqual(
-            (res.status, res.hit_count, res.file_count, res.error_class),
-            (STATUS_HIT, 1, 1, None),
-        )
         self.assertFalse(hasattr(vm_keyscan, "_KEY_WHITESPACE"))
-        # Leading space is part of the key: 23 Z bytes alone must not hit.
-        no_space_tree = os.path.join(self.root, "e1-no-space")
-        self._write_file(no_space_tree, "artifact.bin", b"Z" * 23)
-        clean_res = scan_for_key(key_path, [no_space_tree])
-        self.assertEqual(
-            (clean_res.status, clean_res.hit_count, clean_res.file_count, clean_res.error_class),
-            (STATUS_CLEAN, 0, 1, None),
-        )
-        # Only a single trailing LF or CRLF is removed; trailing spaces and
-        # extra newlines stay part of the key.
-        crlf_key_path = self._write_key_file("e1-crlf.key", raw_key + b"\r\n", 0o600)
-        crlf_res = scan_for_key(crlf_key_path, [tree])
-        self.assertEqual(
-            (crlf_res.status, crlf_res.hit_count, crlf_res.file_count, crlf_res.error_class),
-            (STATUS_HIT, 1, 1, None),
-        )
-        trailing_space_key = (b"Z" * (MIN_KEY - 1)) + b" "
-        ts_key_path = self._write_key_file("e1-trailing-space.key", trailing_space_key, 0o600)
-        ts_tree = os.path.join(self.root, "e1-trailing-space")
-        self._write_file(ts_tree, "artifact.bin", trailing_space_key)
-        ts_res = scan_for_key(ts_key_path, [ts_tree])
-        self.assertEqual(
-            (ts_res.status, ts_res.hit_count, ts_res.file_count, ts_res.error_class),
-            (STATUS_HIT, 1, 1, None),
-        )
-        bare_cr_key = (b"Z" * (MIN_KEY - 1)) + b"\r"
-        cr_key_path = self._write_key_file("e1-bare-cr.key", bare_cr_key, 0o600)
-        cr_tree = os.path.join(self.root, "e1-bare-cr")
-        self._write_file(cr_tree, "artifact.bin", bare_cr_key)
-        cr_res = scan_for_key(cr_key_path, [cr_tree])
-        self.assertEqual(
-            (cr_res.status, cr_res.hit_count, cr_res.file_count, cr_res.error_class),
-            (STATUS_HIT, 1, 1, None),
-        )
-        double_nl_path = self._write_key_file("e1-double-nl.key", b"\n\n", 0o600)
-        double_nl_res = scan_for_key(double_nl_path, [tree])
-        self.assertEqual(double_nl_res.error_class, ErrorClass.KEY_TOO_SHORT)
-        crlf_empty_path = self._write_key_file("e1-crlf-empty.key", b"\r\n", 0o600)
-        crlf_empty_res = scan_for_key(crlf_empty_path, [tree])
-        self.assertEqual(crlf_empty_res.error_class, ErrorClass.KEY_FILE_EMPTY)
+        # Only a single trailing LF or CRLF is removed.
+        for ending in (b"", b"\n", b"\r\n"):
+            with self.subTest(ending=ending):
+                key, _ = self._read_key(raw_key + ending)
+                self.assertEqual(key, raw_key)
+                with vm_keyscan._KeyMatcher(key) as matcher:
+                    self.assertTrue(matcher.matches(raw_key))
+                    self.assertTrue(matcher.matches(raw_key[:WINDOW]))
+                    # Leading space is part of the key: 23 Z bytes alone must not hit.
+                    self.assertFalse(matcher.matches(raw_key[1:WINDOW]))
+                    self.assertFalse(matcher.matches(b"Z" * 23))
 
-    # E2: two different refused short keys give byte-identical repr, str and
-    # audit_record, and the KEY_TOO_SHORT path reads no key bytes into any
-    # rendering.
-    def test_e2_refused_short_keys_identical_output_without_reading_key(self) -> None:
-        self._write_file(self.scan_root, "ok.txt", b"ok\n")
-        short_keys = (
-            b"Q",
-            b"zzzzzz",
-            b"status",
-            b"error",
-            b"key_too_short",
-            b"KeyScanResult",
-            b"x" * (WINDOW - 1),
-            b"x" * (MIN_KEY - 1),
-        )
-        rendered = []
-        with mock.patch.object(
-            vm_keyscan,
-            "_withhold_if_rendered",
-            wraps=vm_keyscan._withhold_if_rendered,
-        ) as withhold_spy:
-            for idx, short in enumerate(short_keys):
-                key_path = self._write_key_file(f"e2-short-{idx}.key", short, 0o600)
-                res = scan_for_key(key_path, [self.scan_root])
-                self.assertEqual(res.status, STATUS_ERROR)
-                self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT)
-                self.assertEqual((res.hit_count, res.file_count), (0, 0))
-                rendered.append(
-                    (
-                        repr(res).encode("utf-8"),
-                        str(res).encode("utf-8"),
-                        audit_record(res).encode("utf-8"),
-                    )
-                )
-            withhold_spy.assert_not_called()
-        expected = KeyScanResult(STATUS_ERROR, 0, 0, ErrorClass.KEY_TOO_SHORT)
-        expected_bytes = (
-            repr(expected).encode("utf-8"),
-            str(expected).encode("utf-8"),
-            audit_record(expected).encode("utf-8"),
-        )
-        for short, output in zip(short_keys, rendered):
-            self.assertEqual(output, rendered[0], msg=short)
-            self.assertEqual(output, expected_bytes, msg=short)
+    # E1: a trailing space, a bare CR and an extra newline stay in the key.
+    def test_e1_trailing_space_bare_cr_and_extra_newline_stay_in_key(self) -> None:
+        for raw_key in ((b"Z" * (MIN_KEY - 1)) + b" ", (b"Z" * (MIN_KEY - 1)) + b"\r"):
+            with self.subTest(key=raw_key):
+                key, _ = self._read_key(raw_key)
+                self.assertEqual(key, raw_key)
+                with vm_keyscan._KeyMatcher(key) as matcher:
+                    self.assertTrue(matcher.matches(raw_key))
+        self.assertEqual(self._read_key(b"\n\n"), (bytearray(b"\n"), None))
+        self.assertEqual(self._read_key(b"\r\n"), (None, ErrorClass.KEY_FILE_EMPTY))
 
-    # N1 (round 2 review): a key equal to an error class value, or to the
-    # fixed text around one, is scanned and never rendered.
-    def test_n1_key_equal_to_error_class_text_is_never_rendered(self) -> None:
-        tree = os.path.join(self.root, "n1")
-        fifo_dir = os.path.join(tree, "fifo")
-        os.makedirs(fifo_dir)
-        os.mkfifo(os.path.join(fifo_dir, "pipe.fifo"), 0o600)
+    # N1: a key equal to an error class value, or to the text around one, hits.
+    def test_n1_key_equal_to_error_class_text_hits(self) -> None:
         keys = [b"hit_count=1, file_count=1, error_class='key_in_output_vocabulary')"]
         for member in ErrorClass:
             count = 1 if member == ErrorClass.NON_REGULAR_ENTRY else 0
-            rendered = KeyScanResult(STATUS_ERROR, count, count, member)
-            keys.append(repr(rendered).encode("ascii")[-MIN_KEY:])
-            keys.append(audit_record(rendered).encode("ascii")[1:1 + MIN_KEY])
+            text, record = _result_texts("error", count, count, member.value)
+            keys.append(text.encode("ascii")[-MIN_KEY:])
+            keys.append(record.encode("ascii")[1:1 + MIN_KEY])
+        texts = _error_texts()
         for key in keys:
             with self.subTest(key=key):
                 self.assertGreaterEqual(len(key), MIN_KEY)
-                key_path = self._write_key_file(b"n1-key", key + b"\n")
-                hit_dir = os.path.join(tree, "hit")
-                self._write_file(hit_dir, "a.log", b"k=" + key + b"\n")
-                self._write_file(fifo_dir, "a.log", b"k=" + key + b"\n")
-                hit = scan_for_key(key_path, [hit_dir])
-                self._assert_no_key_anywhere(hit, key)
-                self.assertEqual((hit.status, hit.hit_count), (STATUS_HIT, 1))
-                results = [
-                    hit,
-                    scan_for_key(key_path, [os.path.join(tree, "absent")]),
-                    scan_for_key(key_path, [fifo_dir]),
-                    scan_for_key(key_path, []),
-                ]
-                self.assertEqual(
-                    [r.error_class for r in results],
-                    [
-                        None,
-                        ErrorClass.WALK_ERROR,
-                        ErrorClass.NON_REGULAR_ENTRY,
-                        ErrorClass.INVALID_PATHS,
-                    ],
-                )
-                for res in results:
-                    self._assert_no_key_anywhere(res, key)
+                self.assertTrue(self._matcher(key).matches(b"k=" + key + b"\n"))
+                for text in texts:
+                    self.assertNotIn(key, text.encode("ascii"))
 
-    # N2 (round 2 review): a group readable key file whose key equals the
-    # KEY_FILE_PERMISSIONS value gives that class without rendering the key.
-    def test_n2_permissions_value_key_in_0640_file_is_not_rendered(self) -> None:
-        self._write_file(self.scan_root, "ok.txt", b"ok\n")
-        for key in (
-            ErrorClass.KEY_FILE_PERMISSIONS.value.encode("ascii"),
-            b"error_class='key_file_permissions')",
-        ):
-            for mode in (0o640, 0o604, 0o644):
-                with self.subTest(key=key, mode=oct(mode)):
-                    key_path = self._write_key_file(b"n2-key", key + b"\n", mode)
-                    res = scan_for_key(key_path, [self.scan_root])
-                    self.assertEqual(res.status, STATUS_ERROR)
-                    self.assertEqual(res.error_class, ErrorClass.KEY_FILE_PERMISSIONS)
-                    self.assertEqual((res.hit_count, res.file_count), (0, 0))
-                    for text in (repr(res), str(res), ascii(res), audit_record(res)):
-                        self.assertNotIn(key, text.encode("ascii"))
-                    if len(key) >= WINDOW:
-                        # A shorter key equals the error_class value itself,
-                        # which the field must still hold.
-                        self._assert_no_key_anywhere(res, key)
-
-    # N3 (round 2 review): a digit-only key of adequate length scans as is.
-    def test_n3_digit_only_key_scans_normally(self) -> None:
+    # N3: a digit-only key of adequate length matches as is.
+    def test_n3_digit_only_key_matches_normally(self) -> None:
         key = "".join(str(index % 10) for index in range(MIN_KEY)).encode("ascii")
-        key_path = self._write_key_file(b"n3-key", key + b"\n")
-        hit_dir = os.path.join(self.root, "n3-hit")
-        self._write_file(hit_dir, "a.log", b"k=" + key + b"\n")
-        self._write_file(hit_dir, "b.log", b"k=0\n")
-        res = scan_for_key(key_path, [hit_dir])
-        self.assertEqual(res.status, STATUS_HIT)
-        self.assertEqual((res.hit_count, res.file_count), (1, 2))
-        self.assertIsNone(res.error_class)
-        clean_dir = os.path.join(self.root, "n3-clean")
-        self._write_file(clean_dir, "a.log", b"k=" + key[:WINDOW - 1] + b"\n")
-        res = scan_for_key(key_path, [clean_dir])
-        self.assertEqual((res.status, res.file_count), (STATUS_CLEAN, 1))
-        self._assert_no_key_anywhere(res, key)
+        matcher = self._matcher(key)
+        self.assertTrue(matcher.matches(b"k=" + key + b"\n"))
+        self.assertFalse(matcher.matches(b"k=0\n"))
+        self.assertFalse(matcher.matches(b"k=" + key[:WINDOW - 1] + b"\n"))
         # F1: a 24-byte-or-longer contiguous prefix hits.
-        window_dir = os.path.join(self.root, "n3-window-hit")
-        self._write_file(window_dir, "a.log", b"k=" + key[:31] + b"\n")
-        win_res = scan_for_key(key_path, [window_dir])
-        self.assertEqual((win_res.status, win_res.hit_count), (STATUS_HIT, 1))
-        self._assert_no_key_anywhere(win_res, key)
-
-    # N4 (round 2 review): out-of-range counts are refused in the constructor
-    # with the module's own error; rendering a valid result never raises.
-    def test_n4_out_of_range_counts_refused_by_constructor(self) -> None:
-        for label, bad in (("huge", 10**5000), ("max+1", 10**12 + 1), ("neg", -1)):
-            for field in ("hit_count", "file_count"):
-                with self.subTest(field=field, value=label):
-                    kwargs = {"status": STATUS_HIT, "hit_count": 1, field: bad}
-                    with self.assertRaises(KeyScanError) as ctx:
-                        KeyScanResult(**kwargs)
-                    self.assertEqual(ctx.exception.error_class, ErrorClass.INVALID_RESULT)
-                    self.assertEqual(ctx.exception.args, ("invalid_result",))
-                    self.assertIsNone(ctx.exception.__context__)
-        top = vm_keyscan.MAX_COUNT
-        self.assertEqual(top, 10**12)
-        res = KeyScanResult(STATUS_ERROR, top, top, ErrorClass.WALK_ERROR)
-        self.assertIn(str(top), repr(res))
-        self.assertEqual(json.loads(audit_record(res))["file_count"], top)
+        self.assertTrue(matcher.matches(b"k=" + key[:31] + b"\n"))
 
     # Property: every fixed word of the module (identifiers, literals and the
-    # rendered text around them) used as an accepted key - padded to
-    # MIN_KEY_BYTES or as a MIN_KEY_BYTES window of the rendering holding it -
-    # never appears in repr, str or audit output; shorter words are refused as
-    # KEY_TOO_SHORT with byte-identical repr, str and audit_record.
-    def test_m1_property_module_words_as_key_never_rendered(self) -> None:
+    # text around them) works as a key - padded to MIN_KEY_BYTES or as a
+    # MIN_KEY_BYTES window of the text holding it - and is in no error text.
+    def test_m1_property_module_words_as_key_hit(self) -> None:
         source = Path(vm_keyscan.__file__).read_text(encoding="utf-8")
         words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", source))
+        words.update(_REMOVED_SCANNER_WORDS)
         words.update(member.value for member in ErrorClass)
         words.update(member.name for member in ErrorClass)
-        words.update((STATUS_CLEAN, STATUS_HIT, STATUS_ERROR, WITHHELD))
-
-        cases = self._property_cases()
-        renderings = set()
-        for _, expected, _ in cases:
-            if expected is not None:
-                renderings.update((repr(expected), audit_record(expected)))
-        renderings.add(WITHHELD)
-        for text in list(renderings):
+        words.update(("clean", "hit", "error", "KeyScanResult(withheld)"))
+        texts = {"KeyScanResult(withheld)"}
+        for fields in (
+            ("hit", 1, 1),
+            ("clean", 0, 1),
+            ("error", 0, 0, "walk_error"),
+            ("error", 1, 2, "unreadable_file"),
+            ("error", 1, 1, "non_regular_entry"),
+            ("error", 0, 0, "invalid_paths"),
+            ("error", 0, 0, "key_too_short"),
+        ):
+            texts.update(_result_texts(*fields))
+        for text in texts:
             words.update(re.findall(r"\w+|[^\w\s]+", text))
 
+        windows = set()
         keys = set()
-        padded = set()
-        short_words = set()
-        for word in sorted(words):
+        for word in words:
             raw = word.encode("ascii")
-            if len(raw) < MIN_KEY:
-                short_words.add(raw)
-                padded.add(raw + b"#" * (MIN_KEY - len(raw)))
-            else:
-                keys.add(raw)
-            for text in renderings:
-                keys.update(self._windows(text.encode("ascii"), raw))
-        windows_in_output = [k for k in keys if any(k in t.encode() for t in renderings)]
-        self.assertGreater(len(windows_in_output), 100)
-
-        # Keys that occur in some rendering, and long words, go through every
-        # case; '#'-padded short words (no rendering holds '#') go through a
-        # hit, an error and a refused key file.
-        padded -= keys
-        padded_cases = [c for c in cases if c[0] in ("hit", "walk", "loose")]
+            keys.add(raw + b"#" * (MIN_KEY - len(raw)))
+            for text in texts:
+                windows.update(self._windows(text.encode("ascii"), raw))
+        self.assertGreater(len(windows), 100)
+        keys.update(windows)
+        self.assertGreaterEqual(len(keys), 1220)  # Distinct keys before removing the scanner.
+        error_texts = [text.encode("ascii") for text in _error_texts()]
         for key in sorted(keys):
             self.assertGreaterEqual(len(key), MIN_KEY)
-            self._check_property_key(key, cases)
-        for key in sorted(padded):
-            self.assertEqual(len(key), MIN_KEY)
-            self._check_property_key(key, padded_cases)
-        normal = KeyScanResult(STATUS_ERROR, 0, 0, ErrorClass.KEY_TOO_SHORT)
-        expected_short_bytes = (
-            repr(normal).encode("utf-8"),
-            str(normal).encode("utf-8"),
-            audit_record(normal).encode("utf-8"),
-        )
-        first_short_bytes = None
-        for key in sorted(short_words):
-            key_path = self._write_key_file(b"prop-key", key + b"\n")
-            res = scan_for_key(key_path, [self._prop_hit])
-            self.assertEqual(res.error_class, ErrorClass.KEY_TOO_SHORT, msg=key)
-            self.assertEqual((res.hit_count, res.file_count), (0, 0))
-            actual_bytes = (
-                repr(res).encode("utf-8"),
-                str(res).encode("utf-8"),
-                audit_record(res).encode("utf-8"),
-            )
-            if first_short_bytes is None:
-                first_short_bytes = actual_bytes
-            self.assertEqual(actual_bytes, first_short_bytes, msg=key)
-            self.assertEqual(actual_bytes, expected_short_bytes, msg=key)
+            loaded, _ = self._read_key(key + b"\n")
+            self.assertEqual(loaded, key)
+            with vm_keyscan._KeyMatcher(loaded) as matcher:
+                self.assertTrue(matcher.matches(b"k=" + key + b"\n"), msg=key)
+                self.assertFalse(matcher.matches(b"ok\n"), msg=key)
+            for text in error_texts:
+                self.assertNotIn(key, text)
 
     @staticmethod
     def _windows(text: bytes, word: bytes):
@@ -644,825 +350,127 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
             start = text.find(word, start + 1)
         return found
 
-    def _property_cases(self):
-        base = os.path.join(self.root, "prop")
-        self._prop_hit = os.path.join(base, "hit")
-        self._prop_clean = os.path.join(base, "clean")
-        self._prop_locked = os.path.join(base, "locked")
-        self._prop_fifo = os.path.join(base, "fifo")
-        self._write_file(self._prop_clean, "ok.txt", b"ok\n")
-        self._lock_file(self._write_file(self._prop_locked, "zz-locked", b"x\n"))
-        os.makedirs(self._prop_fifo)
-        os.mkfifo(os.path.join(self._prop_fifo, "pipe.fifo"), 0o600)
-        err = STATUS_ERROR
-        return [
-            ("hit", KeyScanResult(STATUS_HIT, 1, 1), [self._prop_hit]),
-            ("clean", KeyScanResult(STATUS_CLEAN, 0, 1), [self._prop_clean]),
-            (
-                "walk",
-                KeyScanResult(err, 0, 0, ErrorClass.WALK_ERROR),
-                [os.path.join(base, "absent")],
-            ),
-            (
-                "unreadable",
-                KeyScanResult(err, 1, 2, ErrorClass.UNREADABLE_FILE),
-                [self._prop_locked],
-            ),
-            (
-                "fifo",
-                KeyScanResult(err, 1, 1, ErrorClass.NON_REGULAR_ENTRY),
-                [self._prop_fifo],
-            ),
-            ("paths", KeyScanResult(err, 0, 0, ErrorClass.INVALID_PATHS), []),
-            ("loose", None, [self._prop_clean]),
-            ("internal", None, [self._prop_clean]),
-            ("too-short", KeyScanResult(err, 0, 0, ErrorClass.KEY_TOO_SHORT), None),
-        ]
-
-    def _check_property_key(self, key: bytes, cases) -> None:
-        body = b"k=" + key + b"\n"
-        for directory in (self._prop_hit, self._prop_locked, self._prop_fifo):
-            self._write_file(directory, "a-hit.log", body)
-        key_path = self._write_key_file(b"prop-key", key + b"\n")
-        for label, expected, targets in cases:
-            if targets is None:
-                continue
-            if label == "loose":
-                loose = self._write_key_file(b"prop-loose", key + b"\n", 0o640)
-                res = scan_for_key(loose, targets)
-                expected_class = ErrorClass.KEY_FILE_PERMISSIONS
-            elif label == "internal":
-                with mock.patch.object(
-                    vm_keyscan, "_scan_target", side_effect=OSError(5, key)
-                ):
-                    res = scan_for_key(key_path, targets)
-                expected_class = ErrorClass.INTERNAL_ERROR
-            else:
-                res = scan_for_key(key_path, targets)
-                expected_class = None
-            if expected is None:
-                self.assertEqual(res.error_class, expected_class, msg=(label, key))
-                self.assertEqual((res.hit_count, res.file_count), (0, 0))
-                self.assertEqual(repr(res), WITHHELD)
-            else:
-                self.assertEqual(res, expected, msg=(label, key))
-                normal = (repr(expected), audit_record(expected))
-                if any(key in text.encode("ascii") for text in normal):
-                    self.assertEqual(
-                        {repr(res), str(res), audit_record(res)}, {WITHHELD}
-                    )
-                else:
-                    self.assertEqual(
-                        (repr(res), audit_record(res)), normal, msg=(label, key)
-                    )
-            for text in (repr(res), str(res), audit_record(res)):
-                self.assertNotIn(key, text.encode("ascii"), msg=(label, key))
-            self._assert_no_key_anywhere(res, key)
-
-    # M1 (internal failure): an unexpected exception inside the scan whose
-    # text carries the key never escapes; the result is a fixed error.
-    def test_m1_internal_exception_is_fixed_error(self) -> None:
-        self._write_file(self.scan_root, "ok.txt", b"ok\n")
-
-        def _boom(*args, **kwargs):
-            raise OSError(5, self.fake_key, self.fake_key)
-
-        with mock.patch.object(vm_keyscan, "_scan_target", side_effect=_boom):
-            res = scan_for_key(self.key_file, [self.scan_root])
-        self.assertEqual(res.status, STATUS_ERROR)
-        self.assertEqual(res.error_class, ErrorClass.INTERNAL_ERROR)
-        self._assert_no_key_anywhere(res, self.fake_key_bytes)
-
-    # M2: the result exposes exactly the fixed fields.
-    def test_m2_result_exposes_only_fixed_fields(self) -> None:
-        self.assertEqual(RESULT_FIELDS, EXPECTED_FIELDS)
-        self.assertEqual(KeyScanResult.__slots__, EXPECTED_FIELDS)
-        hit_dir = os.path.join(self.root, "m2-hit")
-        self._write_file(hit_dir, "a.log", b"k=" + self.fake_key_bytes + b"\n")
-        self._write_file(self.scan_root, "ok.txt", b"ok\n")
-        results = (
-            scan_for_key(self.key_file, [self.scan_root]),
-            scan_for_key(self.key_file, [hit_dir]),
-            scan_for_key(self.key_file, [os.path.join(self.root, "absent")]),
-            scan_for_key(os.path.join(self.key_dir, "absent.key"), [hit_dir]),
-        )
-        self.assertEqual(
-            [res.status for res in results],
-            [STATUS_CLEAN, STATUS_HIT, STATUS_ERROR, STATUS_ERROR],
-        )
-        for res in results:
-            self.assertFalse(hasattr(res, "__dict__"))
-            public = {name for name in dir(res) if not name.startswith("_")}
-            self.assertEqual(public, set(EXPECTED_FIELDS))
-            for name in ("hits", "error", "names", "paths", "run_id"):
-                self.assertFalse(hasattr(res, name), msg=name)
-            with self.assertRaises(KeyScanError):
-                res.extra = "x"  # type: ignore[attr-defined]
-            with self.assertRaises(KeyScanError):
-                res.status = STATUS_CLEAN  # type: ignore[misc]
-            with self.assertRaises(KeyScanError):
-                del res.hit_count
-            self.assertEqual(copy.copy(res), res)
-            self.assertEqual(pickle.loads(pickle.dumps(res)), res)
-            self.assertEqual(repr(copy.copy(res)), repr(res))
-            self.assertEqual(repr(pickle.loads(pickle.dumps(res))), repr(res))
-            if res is results[3]:
-                # Key file refused before its key was read: always withheld.
-                self.assertEqual(
-                    {repr(res), str(res), audit_record(res)}, {WITHHELD}
-                )
-                continue
-            self.assertIs(type(res), KeyScanResult)
-            self.assertEqual(
-                repr(res),
-                "KeyScanResult(status={!r}, hit_count={}, file_count={}, "
-                "error_class={!r})".format(
-                    res.status,
-                    res.hit_count,
-                    res.file_count,
-                    res.error_class.value if res.error_class else None,
-                ),
-            )
-            self.assertEqual(str(res), repr(res))
-            parsed = json.loads(audit_record(res))
-            self.assertEqual(set(parsed), set(EXPECTED_FIELDS))
-            self.assertEqual(parsed["status"], res.status)
-            self.assertEqual(parsed["hit_count"], res.hit_count)
-            self.assertEqual(parsed["file_count"], res.file_count)
-        self.assertEqual(results[0].file_count, 1)
-        self.assertEqual(results[1].hit_count, 1)
-        self.assertEqual(results[2].error_class, ErrorClass.WALK_ERROR)
-        self.assertEqual(results[3].error_class, ErrorClass.KEY_FILE_UNREADABLE)
-        self.assertEqual(
-            json.loads(audit_record(results[2]))["error_class"], "walk_error"
-        )
-
-        # The constructor accepts only fixed-vocabulary, consistent values.
-        for bad in (
-            dict(status="bogus"),
-            dict(status=STATUS_CLEAN, hit_count=1),
-            dict(status=STATUS_HIT, hit_count=0),
-            dict(status=STATUS_HIT, hit_count=True),
-            dict(status=STATUS_CLEAN, file_count=-1),
-            dict(status=STATUS_CLEAN, file_count=10**12 + 1),
-            dict(status=STATUS_HIT, hit_count=10**5000),
-            dict(status=STATUS_ERROR),
-            dict(status=STATUS_CLEAN, error_class=ErrorClass.WALK_ERROR),
-            dict(status=STATUS_ERROR, error_class="free text"),
-        ):
-            with self.assertRaises(KeyScanError) as ctx:
-                KeyScanResult(**bad)  # type: ignore[arg-type]
-            self.assertEqual(ctx.exception.error_class, ErrorClass.INVALID_RESULT)
-        self.assertEqual(
-            KeyScanResult(STATUS_ERROR, error_class="walk_error").error_class,
-            ErrorClass.WALK_ERROR,
-        )
-        for module_name in (
-            "format_zero_hit_record",
-            "REDACTED_PATH_PLACEHOLDER",
-            "MAX_REPORTED_HITS",
-        ):
-            self.assertFalse(hasattr(vm_keyscan, module_name), msg=module_name)
-
-    # M3: a read error on one file plus a hit on another gives error; an
-    # inaccessible step gives error, never clean.
-    def test_m3_read_error_beats_hit_and_inaccessible_step_is_error(self) -> None:
-        for order, (hit_name, locked_name) in enumerate(
-            (("z-leaked.log", "a-locked.txt"), ("00-leaked.log", "zz-locked.txt"))
-        ):
-            tree = os.path.join(self.root, f"m3-mixed-{order}")
-            self._write_file(tree, hit_name, b"token=" + self.fake_key_bytes + b"\n")
-            self._lock_file(self._write_file(tree, locked_name, b"clean\n"))
-            res = scan_for_key(self.key_file, [tree])
-            self.assertEqual(res.status, STATUS_ERROR)
-            self.assertEqual(res.error_class, ErrorClass.UNREADABLE_FILE)
-            self.assertEqual(res.hit_count, 1)
-            self.assertEqual(res.file_count, 2)
-            # Same with the two files given as separate direct targets.
-            res = scan_for_key(
-                self.key_file,
-                [os.path.join(tree, hit_name), os.path.join(tree, locked_name)],
-            )
-            self.assertEqual(res.status, STATUS_ERROR)
-            self.assertEqual(res.error_class, ErrorClass.UNREADABLE_FILE)
-
-        # Read error part way through a file (after its first chunk).
-        tree = os.path.join(self.root, "m3-io")
-        self._write_file(tree, "a-hit.log", b"k=" + self.fake_key_bytes + b"\n")
-        failing = self._write_file(
-            tree, "b-big.bin", self.fake_key_bytes + (b"C" * (CHUNK_SIZE + 64))
-        )
-        failing_st = os.stat(failing)
-        real_fdopen = os.fdopen
-
-        class _FailOnSecondRead:
-            def __init__(self, fh) -> None:
-                self._fh = fh
-                self._reads = 0
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc) -> None:
-                self._fh.close()
-
-            def fileno(self) -> int:
-                return self._fh.fileno()
-
-            def read(self, *args):
-                self._reads += 1
-                if self._reads >= 2:
-                    raise OSError(5, "Input/output error")
-                return self._fh.read(*args)
-
-        def _fdopen(fd, *args, **kwargs):
-            fh = real_fdopen(fd, *args, **kwargs)
-            if os.path.samestat(os.fstat(fd), failing_st):
-                return _FailOnSecondRead(fh)
-            return fh
-
-        with mock.patch("workro.vm_keyscan.os.fdopen", side_effect=_fdopen):
-            res = scan_for_key(self.key_file, [tree])
-        self.assertEqual(res.status, STATUS_ERROR, msg="read error masked by hit")
-        self.assertEqual(res.error_class, ErrorClass.UNREADABLE_FILE)
-        self.assertEqual(res.file_count, 2)
-
-        # FIFO entry next to a hit.
-        fifo_tree = os.path.join(self.root, "m3-fifo")
-        os.makedirs(fifo_tree)
-        os.mkfifo(os.path.join(fifo_tree, "pipe.fifo"), 0o600)
-        self._write_file(fifo_tree, "leaked.log", b"t=" + self.fake_key_bytes + b"\n")
-        res = scan_for_key(self.key_file, [fifo_tree])
-        self.assertEqual(res.status, STATUS_ERROR)
-        self.assertEqual(res.error_class, ErrorClass.NON_REGULAR_ENTRY)
-        self.assertEqual(res.hit_count, 1)
-
-        # Inaccessible dot-dot step (no search permission) is an error.
-        self._assert_inaccessible_dotdot_is_error("m3-step")
-
-        # Unlistable subdirectory next to a hit is an error.
-        walk_tree = os.path.join(self.root, "m3-walk")
-        locked_sub = os.path.join(walk_tree, "locked-sub")
-        os.makedirs(locked_sub)
-        self._write_file(walk_tree, "leaked.log", b"t=" + self.fake_key_bytes + b"\n")
-        os.chmod(locked_sub, 0o000)
-        self.addCleanup(self._restore_mode, locked_sub, 0o700)
-        res = scan_for_key(self.key_file, [walk_tree])
-        self.assertEqual(res.status, STATUS_ERROR)
-        self.assertEqual(res.error_class, ErrorClass.WALK_ERROR)
-        self.assertEqual(res.hit_count, 1)
-
-    def _assert_inaccessible_dotdot_is_error(self, label: str) -> None:
-        tree = os.path.join(self.root, label)
-        locked = os.path.join(tree, "locked")
-        os.makedirs(locked)
-        self._write_file(tree, "clean", b"clean\n")
-        os.chmod(locked, 0o600)  # readable, but no search permission
-        self.addCleanup(self._restore_mode, locked, 0o700)
-        target = os.path.join(locked, "..", "clean")
-
-        with contextlib.ExitStack() as stack:
-            if os.geteuid() == 0:
-                # Root bypasses permission bits: emulate the kernel's refusal
-                # of any lookup that has to search inside ``locked``.
-                locked_st = os.lstat(locked)
-                real_open, real_stat, real_lstat = os.open, os.stat, os.lstat
-
-                def _denied(path, dir_fd) -> bool:
-                    if dir_fd is not None:
-                        return os.path.samestat(os.fstat(dir_fd), locked_st)
-                    return isinstance(path, str) and path.startswith(locked + os.sep)
-
-                def _wrap(real):
-                    def _inner(path, *args, **kwargs):
-                        if _denied(path, kwargs.get("dir_fd")):
-                            raise PermissionError(13, "Permission denied")
-                        return real(path, *args, **kwargs)
-
-                    return _inner
-
-                for name, real in (
-                    ("open", real_open),
-                    ("stat", real_stat),
-                    ("lstat", real_lstat),
-                ):
-                    stack.enter_context(
-                        mock.patch(f"workro.vm_keyscan.os.{name}", side_effect=_wrap(real))
-                    )
-            res = scan_for_key(self.key_file, [target])
-
-        self.assertEqual(res.status, STATUS_ERROR, msg="unchecked step dropped")
-        self.assertEqual(res.error_class, ErrorClass.WALK_ERROR)
-        self.assertEqual(res.hit_count, 0)
-
-    # M4: traversal - intermediate symlink, multi-level dot-dot through a
-    # symlink, and a search-only parent with a directly addressed file.
-    def test_m4_intermediate_symlink_component_not_followed(self) -> None:
-        self._write_file(
-            self.outside_dir, "record", b"leaked=" + self.fake_key_bytes + b"\n"
-        )
-        self._write_file(
-            self.outside_dir,
-            os.path.join("sub", "deep.log"),
-            b"leaked=" + self.fake_key_bytes + b"\n",
-        )
-        tree = os.path.join(self.root, "f1-tree")
-        os.makedirs(tree)
-        os.symlink(self.outside_dir, os.path.join(tree, "link"))
-
-        # Sanity: the outside file really holds the key.
-        direct = scan_for_key(self.key_file, [os.path.join(self.outside_dir, "record")])
-        self.assertEqual(direct.status, STATUS_HIT)
-
-        for target in (
-            os.path.join(tree, "link", "record"),
-            os.path.join(tree, "link", "sub"),
-            os.path.join(tree, "link", "sub", "deep.log"),
-        ):
-            res = scan_for_key(self.key_file, [target])
-            self.assertEqual(res.status, STATUS_CLEAN, msg="symlink component followed")
-            self.assertEqual(res.hit_count, 0)
-            self.assertEqual(res.file_count, 0)
-            self.assertIsNone(res.error_class)
-
-        # Key file reached through a symlinked directory: never read.
-        key_dir_link = os.path.join(self.root, "keys-link")
-        os.symlink(self.key_dir, key_dir_link)
-        self._write_file(self.scan_root, "ok.txt", b"clean\n")
-        kres = scan_for_key(
-            os.path.join(key_dir_link, os.path.basename(self.key_file)),
-            [self.scan_root],
-        )
-        self.assertEqual(kres.status, STATUS_ERROR)
-        self.assertEqual(kres.error_class, ErrorClass.KEY_FILE_SYMLINK)
-
-    def test_m4_multilevel_dotdot_through_symlink_not_followed(self) -> None:
-        self._write_file(
-            self.outside_dir,
-            os.path.join("sub", "record.log"),
-            b"leaked=" + self.fake_key_bytes + b"\n",
-        )
-        os.makedirs(os.path.join(self.outside_dir, "sub", "x", "y"))
-        tree = os.path.join(self.root, "f2-tree")
-        os.makedirs(tree)
-        link = os.path.join(tree, "link")
-        os.symlink(self.outside_dir, link)
-
-        for target in (
-            os.path.join(link, "sub", "x", ".."),
-            os.path.join(link, "sub", "x", "y", "..", ".."),
-            os.path.join(link, "sub", "x", "..", "record.log"),
-        ):
-            res = scan_for_key(self.key_file, [target])
-            self.assertEqual(res.status, STATUS_CLEAN, msg="dot-dot followed symlink")
-            self.assertEqual(res.hit_count, 0)
-            self.assertEqual(res.file_count, 0)
-
-        # Positive control: multi-level dot-dot over real directories works.
-        real = os.path.join(tree, "real")
-        os.makedirs(os.path.join(real, "a", "b"))
-        self._write_file(real, "hit.log", b"k=" + self.fake_key_bytes + b"\n")
-        res = scan_for_key(self.key_file, [os.path.join(real, "a", "b", "..", "..")])
-        self.assertEqual(res.status, STATUS_HIT)
-        self.assertEqual(res.hit_count, 1)
-        self.assertEqual(res.file_count, 1)
-
-    def test_m4_search_only_parent_directly_addressed_file_is_scanned(self) -> None:
-        search_only = os.path.join(self.root, "r2-search-only")
-        artifact = self._write_file(
-            search_only, "artifact.log", b"k=" + self.fake_key_bytes + b"\n"
-        )
-        os.chmod(search_only, 0o100)
-        self.addCleanup(self._restore_mode, search_only, 0o700)
-
-        with contextlib.ExitStack() as stack:
-            if os.geteuid() == 0:
-                # Root ignores mode bits: refuse what a 0100 directory refuses
-                # a non-root owner, i.e. opening it for reading (listing).
-                dir_st = os.lstat(search_only)
-                real_open = os.open
-                o_path = getattr(os, "O_PATH", 0)
-
-                def _open(path, flags, *args, **kwargs):
-                    fd = real_open(path, flags, *args, **kwargs)
-                    if not (flags & o_path) and os.path.samestat(
-                        os.fstat(fd), dir_st
-                    ):
-                        os.close(fd)
-                        raise PermissionError(13, "Permission denied")
-                    return fd
-
-                stack.enter_context(
-                    mock.patch("workro.vm_keyscan.os.open", side_effect=_open)
-                )
-            res = scan_for_key(self.key_file, [artifact])
-
-        if not hasattr(os, "O_PATH"):
-            # Without a search-only open the step cannot be checked: fail closed.
-            self.assertEqual(res.status, STATUS_ERROR)
-            return
-        self.assertEqual(res.status, STATUS_HIT)
-        self.assertEqual(res.hit_count, 1)
-        self.assertEqual(res.file_count, 1)
-        self.assertIsNone(res.error_class)
-
-    def test_m4_walk_ancestor_swapped_for_symlink_stays_inside(self) -> None:
-        tree = os.path.join(self.root, "f3-tree")
-        self._write_file(tree, os.path.join("a", "b", "clean.txt"), b"clean\n")
-        decoy = os.path.join(self.root, "f3-outside")
-        self._write_file(
-            decoy,
-            os.path.join("b", "secret.log"),
-            b"leaked=" + self.fake_key_bytes + b"\n",
-        )
-        ancestor = os.path.join(tree, "a")
-        moved = os.path.join(self.root, "f3-moved")
-        real_stat = os.stat
-        fired = []
-
-        def _swapping_stat(path, *args, **kwargs):
-            result = real_stat(path, *args, **kwargs)
-            if not fired and path == "b" and kwargs.get("dir_fd") is not None:
-                fired.append(True)
-                os.rename(ancestor, moved)
-                os.symlink(decoy, ancestor)
-            return result
-
-        with mock.patch("workro.vm_keyscan.os.stat", side_effect=_swapping_stat):
-            res = scan_for_key(self.key_file, [tree])
-        self.assertEqual(fired, [True])
-        self.assertEqual(res.status, STATUS_CLEAN, msg="walk left the tree")
-        self.assertEqual(res.hit_count, 0)
-        self.assertEqual(res.file_count, 1)
-
-    # M5: key file empty, unreadable, a symlink, or group/world readable gives
-    # error with the matching error_class and no key bytes in the result.
-    def test_m5_key_file_failures_have_matching_error_class(self) -> None:
-        self._write_file(self.scan_root, "leaked.log", b"k=" + self.fake_key_bytes + b"\n")
-        key = self.fake_key_bytes
-        cases = [
-            ("empty", self._write_key_file(b"empty-" + key, b""), ErrorClass.KEY_FILE_EMPTY),
-            (
-                "newline-only",
-                self._write_key_file(b"nl-" + key, b"\n"),
-                ErrorClass.KEY_FILE_EMPTY,
-            ),
-            (
-                "whitespace",
-                self._write_key_file(b"ws-" + key, b"   \r\n\t\n"),
-                ErrorClass.KEY_TOO_SHORT,
-            ),
-            (
-                "unreadable-000",
-                self._write_key_file(b"locked-" + key, key, 0o000),
-                ErrorClass.KEY_FILE_UNREADABLE,
-            ),
-            (
-                "unreadable-200",
-                self._write_key_file(b"wo-" + key, key, 0o200),
-                ErrorClass.KEY_FILE_UNREADABLE,
-            ),
-            (
-                "missing",
-                os.path.join(self.key_dir, "absent-" + self.fake_key),
-                ErrorClass.KEY_FILE_UNREADABLE,
-            ),
-        ]
-        leaf_link = os.path.join(self.key_dir, "link-" + self.fake_key)
-        os.symlink(self.key_file, leaf_link)
-        cases.append(("symlink-leaf", leaf_link, ErrorClass.KEY_FILE_SYMLINK))
-        cases.append(("symlink-leaf-dot", leaf_link + "/.", ErrorClass.KEY_FILE_SYMLINK))
-        dir_link = os.path.join(self.root, "keys-link-" + self.fake_key)
-        os.symlink(self.key_dir, dir_link)
-        cases.append(
-            (
-                "symlink-dir",
-                os.path.join(dir_link, os.path.basename(self.key_file)),
-                ErrorClass.KEY_FILE_SYMLINK,
-            )
-        )
-        for bad_mode in (0o640, 0o604, 0o644, 0o660, 0o666, 0o700, 0o601, 0o610):
-            cases.append(
-                (
-                    f"mode-{bad_mode:04o}",
-                    self._write_key_file(f"bad-{bad_mode:04o}-{self.fake_key}", key, bad_mode),
-                    ErrorClass.KEY_FILE_PERMISSIONS,
-                )
-            )
-
-        for label, key_path, expected in cases:
-            with self.subTest(case=label):
-                res = scan_for_key(key_path, [self.scan_root])
-                self.assertEqual(res.status, STATUS_ERROR)
-                self.assertEqual(res.error_class, expected)
-                self.assertEqual(res.hit_count, 0)
-                self.assertEqual(res.file_count, 0)
-                self._assert_no_key_anywhere(res, key)
-                if expected in (ErrorClass.KEY_FILE_EMPTY, ErrorClass.KEY_TOO_SHORT):
-                    # Empty or too-short key file: rendered directly without withholding.
-                    self.assertEqual(
-                        json.loads(audit_record(res))["error_class"], expected.value
-                    )
-                else:
-                    # Refused before the key was read: always withheld.
-                    self.assertEqual(
-                        {repr(res), str(res), audit_record(res)}, {WITHHELD}
-                    )
-
-        # Open refused after the mode checks pass is also unreadable.
-        real_open = os.open
-        key_st = os.lstat(self.key_file)
-
-        def _open(path, flags, *args, **kwargs):
-            fd = real_open(path, flags, *args, **kwargs)
-            if os.path.samestat(os.fstat(fd), key_st):
-                os.close(fd)
-                raise PermissionError(13, "Permission denied")
-            return fd
-
-        with mock.patch("workro.vm_keyscan.os.open", side_effect=_open):
-            res = scan_for_key(self.key_file, [self.scan_root])
-        self.assertEqual(res.error_class, ErrorClass.KEY_FILE_UNREADABLE)
-
-        # Control: 0400 key file works.
-        strict = self._write_key_file("strict-0400.key", key, 0o400)
-        res = scan_for_key(strict, [self.scan_root])
-        self.assertEqual(res.status, STATUS_HIT)
+    # M5: what _read_key_fd itself decides about a key file.
+    def test_m5_read_key_fd_failures_have_matching_error_class(self) -> None:
+        self.assertEqual(self._read_key(b""), (None, ErrorClass.KEY_FILE_EMPTY))
+        self.assertEqual(self._read_key(b"\n"), (None, ErrorClass.KEY_FILE_EMPTY))
+        # Whitespace is kept; the minimum length is the caller's check.
+        self.assertEqual(self._read_key(b"   \r\n\t\n"), (bytearray(b"   \r\n\t"), None))
+        path = os.path.join(self.root, "gateway.key")
+        Path(path).write_bytes(self.fake_key_bytes)
+        fd = os.open(path, os.O_WRONLY)
+        self.assertEqual(vm_keyscan._read_key_fd(fd), (None, ErrorClass.KEY_FILE_UNREADABLE))
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        # Control: a 0400 key file works.
+        os.chmod(path, 0o400)
+        key, error = vm_keyscan._read_key_fd(os.open(path, os.O_RDONLY))
+        self.assertIsNone(error)
+        with vm_keyscan._KeyMatcher(key) as matcher:
+            self.assertTrue(matcher.matches(b"k=" + self.fake_key_bytes + b"\n"))
 
 
 class TestVmKeyscanBehaviour(_KeyscanTestBase):
-    # K1: planted fake key in one file of a temp tree -> hit, counted.
-    def test_k1_planted_key_hit_counted(self) -> None:
-        self._write_file(self.scan_root, "spec.json", b'{"task":"k1"}\n')
-        self._write_file(
-            self.scan_root,
-            os.path.join("logs", "writer.log"),
-            b"start\ntoken=" + self.fake_key_bytes + b"\nend\n",
-        )
-        self._write_file(self.scan_root, "patch.diff", b"diff --git a/x b/x\n")
-
-        res = scan_for_key(self.key_file, [self.scan_root])
-        self.assertEqual(res.status, STATUS_HIT)
-        self.assertEqual(res.hit_count, 1)
-        self.assertEqual(res.file_count, 3)
-        self.assertIsNone(res.error_class)
-        self._assert_no_key_anywhere(res, self.fake_key_bytes)
-
-        many_root = os.path.join(self.root, "many-hits")
-        for idx in range(7):
-            self._write_file(
-                many_root,
-                os.path.join("sub", f"hit-{idx:02d}.log"),
-                b"leaked:" + self.fake_key_bytes + b"\n",
-            )
-        many_res = scan_for_key(self.key_file, [many_root])
-        self.assertEqual(many_res.status, STATUS_HIT)
-        self.assertEqual(many_res.hit_count, 7)
-        self.assertEqual(many_res.file_count, 7)
+    # K1: a planted fake key is found whatever text surrounds it.
+    def test_k1_planted_key_hits(self) -> None:
+        key = self.fake_key_bytes
+        matcher = self._matcher(key)
+        for payload in (
+            b"start\ntoken=" + key + b"\nend\n",
+            b"leaked:" + key + b"\n",
+            b"token=" + key + b"\n",
+            b"leaked=" + key + b"\n",
+            b"external=" + key + b"\n",
+            b"k=" + key + b"\n",
+            b"t=" + key + b"\n",
+        ):
+            with self.subTest(payload=payload):
+                self.assertTrue(matcher.matches(payload))
+        self.assertTrue(self._stream_hit(matcher, key + (b"C" * (CHUNK_SIZE + 64))))
+        for payload in (
+            b'{"task":"k1"}\n',
+            b"diff --git a/x b/x\n",
+            b"safe content\n",
+            b"clean\n",
+            b"ok\n",
+        ):
+            with self.subTest(payload=payload):
+                self.assertFalse(matcher.matches(payload))
 
     # K2: key split across a 1 MiB chunk boundary is found.
     def test_k2_key_split_across_1mib_chunk_boundary(self) -> None:
-        offsets = (
-            CHUNK_SIZE - 5,
-            CHUNK_SIZE - 1,
-            CHUNK_SIZE - (len(self.fake_key_bytes) - 1),
-        )
-        for idx, offset in enumerate(offsets):
-            case_dir = os.path.join(self.root, f"boundary-{idx}")
-            payload = (b"A" * offset) + self.fake_key_bytes + (b"B" * 256)
-            self._write_file(case_dir, "big.bin", payload)
-
-            res = scan_for_key(self.key_file, [case_dir])
-            self.assertEqual(res.status, STATUS_HIT, msg=f"missed split at offset={offset}")
-            self.assertEqual(res.hit_count, 1)
-            self.assertEqual(res.file_count, 1)
+        key = self.fake_key_bytes
+        matcher = self._matcher(key)
+        for offset in (CHUNK_SIZE - 5, CHUNK_SIZE - 1, CHUNK_SIZE - (len(key) - 1)):
+            with self.subTest(offset=offset):
+                self.assertTrue(
+                    self._stream_hit(matcher, (b"A" * offset) + key + (b"B" * 256))
+                )
 
         # Negative control: partial key prefix shorter than 24 bytes straddling 1 MiB stays clean.
-        clean_big_dir = os.path.join(self.root, "boundary-clean")
-        partial = self.fake_key_bytes[:WINDOW - 1]
-        self._write_file(
-            clean_big_dir,
-            "clean.bin",
-            (b"A" * (CHUNK_SIZE - 4)) + partial + (b"Z" * 128),
-        )
-        clean_res = scan_for_key(self.key_file, [clean_big_dir])
-        self.assertEqual(clean_res.status, STATUS_CLEAN)
-        self.assertEqual(clean_res.hit_count, 0)
-        self.assertEqual(clean_res.file_count, 1)
-
+        lead = b"A" * (CHUNK_SIZE - 4)
+        self.assertFalse(self._stream_hit(matcher, lead + key[:WINDOW - 1] + (b"Z" * 128)))
         # F1: a 24-byte prefix straddling 1 MiB hits.
-        window_big_dir = os.path.join(self.root, "boundary-window-hit")
-        self._write_file(
-            window_big_dir,
-            "hit.bin",
-            (b"A" * (CHUNK_SIZE - 4)) + self.fake_key_bytes[:WINDOW] + (b"Z" * 128),
-        )
-        window_res = scan_for_key(self.key_file, [window_big_dir])
-        self.assertEqual((window_res.status, window_res.hit_count), (STATUS_HIT, 1))
+        self.assertTrue(self._stream_hit(matcher, lead + key[:WINDOW] + (b"Z" * 128)))
 
         # Edge case: shortest accepted key split at every offset around 1 MiB.
         min_key = b"Q" * (MIN_KEY - 1) + b"R"
-        min_key_file = self._write_key_file("min.key", min_key + b"\n", 0o600)
+        min_matcher = self._matcher(min_key)
         for split in range(1, MIN_KEY):
-            min_dir = os.path.join(self.root, f"min-key-{split}")
-            self._write_file(
-                min_dir, "split.bin", (b"x" * (CHUNK_SIZE - split)) + min_key + b"x"
-            )
-            min_res = scan_for_key(min_key_file, [min_dir])
-            self.assertEqual((min_res.status, min_res.hit_count), (STATUS_HIT, 1))
+            with self.subTest(split=split):
+                self.assertTrue(
+                    self._stream_hit(
+                        min_matcher, (b"x" * (CHUNK_SIZE - split)) + min_key + b"x"
+                    )
+                )
 
-    # K3: a file or directory name holding the key is a hit, counted once per
-    # entry, and the name itself is never reported.
-    def test_k3_name_containing_key_is_counted_hit(self) -> None:
-        file_dir = os.path.join(self.root, "k3-file")
-        self._write_file(file_dir, f"trace-{self.fake_key}.log", b"clean body\n")
-        res = scan_for_key(self.key_file, [file_dir])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
-
-        dir_case = os.path.join(self.root, "k3-dir")
-        self._write_file(
-            dir_case, os.path.join(f"dir-{self.fake_key}", "clean.txt"), b"clean\n"
-        )
-        res = scan_for_key(self.key_file, [dir_case])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
-
-        both_case = os.path.join(self.root, "k3-both")
-        self._write_file(
-            both_case,
-            os.path.join(f"dir-{self.fake_key}", "leaked.txt"),
-            b"body=" + self.fake_key_bytes + b"\n",
-        )
-        res = scan_for_key(self.key_file, [both_case])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 2))
-
-        named_both = os.path.join(self.root, "k3-named-both")
-        self._write_file(
-            named_both, f"n-{self.fake_key}", b"body=" + self.fake_key_bytes
-        )
-        res = scan_for_key(self.key_file, [named_both])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
-
-        direct_path = self._write_file(self.root, f"direct-{self.fake_key}.json", b"{}\n")
-        res = scan_for_key(self.key_file, [direct_path])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
-
-        # Key containing '/' spanned across a dir/file relative path.
+    # K3: a path holding the key is a hit, also when the key spans separators.
+    def test_k3_path_containing_key_hits(self) -> None:
+        key = self.fake_key_bytes
+        matcher = self._matcher(key)
+        for path in (
+            b"trace-" + key + b".log",
+            b"dir-" + key,
+            b"dir-" + key + b"/clean.txt",
+            b"dir-" + key + b"/leaked.txt",
+            b"n-" + key,
+            b"direct-" + key + b".json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(matcher.matches(path))
+        for payload in (b"body=" + key + b"\n", b"body=" + key):
+            self.assertTrue(matcher.matches(payload))
+        for payload in (b"clean body\n", b"clean\n", b"{}\n"):
+            self.assertFalse(matcher.matches(payload))
         slash_key = b"synth-dir-name/synth-middle-dir-name/synth-leaf-name"
-        slash_key_file = self._write_key_file("slash.key", slash_key + b"\n")
-        slash_root = os.path.join(self.root, "k3-slash")
-        self._write_file(
-            slash_root, os.fsdecode(slash_key), b"clean\n"
+        slash_matcher = self._matcher(slash_key)
+        self.assertTrue(slash_matcher.matches(slash_key))
+        self.assertFalse(slash_matcher.matches(b"clean\n"))
+
+    # A Git blob of a symlink holds the target bytes.
+    def test_link_target_bytes_hit(self) -> None:
+        matcher = self._matcher(self.fake_key_bytes)
+        self.assertTrue(matcher.matches(b"missing/" + self.fake_key_bytes + b"/other"))
+
+    # K5: too large a key, and descriptors that are not regular files.
+    def test_k5_key_too_large_or_not_regular_gives_no_key(self) -> None:
+        self.assertEqual(
+            self._read_key(b"k" * (CHUNK_SIZE + 1)), (None, ErrorClass.KEY_FILE_TOO_LARGE)
         )
-        res = scan_for_key(slash_key_file, [slash_root])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
-        self._assert_no_key_anywhere(res, slash_key)
-
-    # K4: symlinks are not followed.
-    def test_k4_symlinks_not_followed(self) -> None:
-        outside_secret = self._write_file(
-            self.outside_dir, "secret.txt", b"external=" + self.fake_key_bytes + b"\n"
-        )
-        outside_res = scan_for_key(self.key_file, [self.outside_dir])
-        self.assertEqual(outside_res.status, STATUS_HIT)
-
-        self._write_file(self.scan_root, "clean.txt", b"safe content\n")
-        file_link = os.path.join(self.scan_root, "link-to-secret.txt")
-        dir_link = os.path.join(self.scan_root, "link-to-outside-dir")
-        dangling_link = os.path.join(self.scan_root, "dangling.txt")
-        os.symlink(outside_secret, file_link)
-        os.symlink(self.outside_dir, dir_link)
-        os.symlink(os.path.join(self.outside_dir, "missing.txt"), dangling_link)
-
-        res = scan_for_key(self.key_file, [self.scan_root])
-        self.assertEqual(res.status, STATUS_CLEAN)
-        self.assertEqual(res.hit_count, 0)
-        self.assertEqual(res.file_count, 1)
-        self.assertIsNone(res.error_class)
-
-        top_res = scan_for_key(self.key_file, [file_link, dir_link, dir_link + os.sep])
-        self.assertEqual(top_res.status, STATUS_CLEAN)
-        self.assertEqual(top_res.file_count, 0)
-
-    def test_link_target_bytes_nested_and_direct(self) -> None:
-        nested = Path(self.scan_root, "inside")
-        nested.mkdir()
-        link = nested / "link"
-        link.symlink_to("missing/" + self.fake_key + "/other")
-        for target in (self.scan_root, link):
-            result = scan_for_key(self.key_file, [target])
-            self.assertEqual((result.status, result.hit_count, result.file_count), (STATUS_HIT, 1, 0))
-            self._assert_no_key_anywhere(result, self.fake_key_bytes)
-        with mock.patch.object(os, "readlink", side_effect=OSError()):
-            for target in (self.scan_root, link):
-                self.assertEqual(scan_for_key(self.key_file, [target]).status, STATUS_ERROR)
-
-    # K4: dot and dot-dot spellings through a symlink are not followed.
-    def test_k4_symlink_dot_and_dotdot_targets_not_followed(self) -> None:
-        self._write_file(
-            self.outside_dir, "outside.log", b"leaked=" + self.fake_key_bytes + b"\n"
-        )
-        os.makedirs(os.path.join(self.outside_dir, "sub"))
-
-        tree = os.path.join(self.root, "k4-tree")
-        os.makedirs(tree)
-        link_path = os.path.join(tree, "link")
-        os.symlink(self.outside_dir, link_path)
-
-        tree_res = scan_for_key(self.key_file, [tree])
-        self.assertEqual(tree_res.status, STATUS_CLEAN)
-        self.assertEqual(tree_res.file_count, 0)
-
-        for sym_target in (
-            link_path + "/.",
-            link_path + "/./",
-            link_path + "/./.",
-            link_path + "///.///",
-            link_path + "/..",
-            link_path + "/sub/..",
-            os.path.join(tree, ".", "link", "."),
+        fifo = os.path.join(self.root, "fifo.key")
+        os.mkfifo(fifo, 0o600)
+        for path, expected in (
+            (self.root, ErrorClass.KEY_FILE_UNREADABLE),
+            (fifo, ErrorClass.KEY_FILE_EMPTY),
         ):
-            res = scan_for_key(self.key_file, [sym_target])
-            self.assertEqual(
-                res.status, STATUS_CLEAN, msg=f"symlink target {sym_target!r} followed"
-            )
-            self.assertEqual(res.hit_count, 0)
-            self.assertEqual(res.file_count, 0)
-            self.assertIsNone(res.error_class)
+            with self.subTest(expected=expected):
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                self.assertEqual(vm_keyscan._read_key_fd(fd), (None, expected))
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
 
-        regular_file = self._write_file(tree, "regular.txt", b"clean\n")
-        for bad_reg in (regular_file + "/", regular_file + "/."):
-            bad_res = scan_for_key(self.key_file, [bad_reg])
-            self.assertEqual(bad_res.status, STATUS_ERROR)
-            self.assertEqual(bad_res.error_class, ErrorClass.WALK_ERROR)
-
-        key_link = os.path.join(self.key_dir, "key-link")
-        os.symlink(self.key_file, key_link)
-        for bad_key, expected in (
-            (self.key_file + "/.", ErrorClass.KEY_FILE_NOT_REGULAR),
-            (self.key_file + "/", ErrorClass.KEY_FILE_NOT_REGULAR),
-            (key_link + "/.", ErrorClass.KEY_FILE_SYMLINK),
-        ):
-            kres = scan_for_key(bad_key, [tree])
-            self.assertEqual(kres.status, STATUS_ERROR)
-            self.assertEqual(kres.error_class, expected)
-
-    # K5: other fail-closed conditions.
-    def test_k5_fail_closed_error_conditions(self) -> None:
-        self._write_file(self.scan_root, "ok.txt", b"clean\n")
-
-        res_missing = scan_for_key(self.key_file, [os.path.join(self.root, "nope")])
-        self.assertEqual(res_missing.error_class, ErrorClass.WALK_ERROR)
-        for bad_paths in ([], self.scan_root, [b"bytes-path"], [""], ["a\x00b"]):
-            res = scan_for_key(self.key_file, bad_paths)  # type: ignore[arg-type]
-            self.assertEqual(res.status, STATUS_ERROR)
-            self.assertEqual(res.error_class, ErrorClass.INVALID_PATHS)
-        for bad_key in (b"bytes-key", "", 123):
-            res = scan_for_key(bad_key, [self.scan_root])  # type: ignore[arg-type]
-            self.assertEqual(res.error_class, ErrorClass.KEY_FILE_INVALID)
-
-        dir_as_key = os.path.join(self.key_dir, "dir-key")
-        os.makedirs(dir_as_key, mode=0o700)
-        res = scan_for_key(dir_as_key, [self.scan_root])
-        self.assertEqual(res.error_class, ErrorClass.KEY_FILE_NOT_REGULAR)
-
-        fifo_key = os.path.join(self.key_dir, "fifo.key")
-        os.mkfifo(fifo_key, 0o600)
-        res = scan_for_key(fifo_key, [self.scan_root])
-        self.assertEqual(res.error_class, ErrorClass.KEY_FILE_NOT_REGULAR)
-
-        too_big = self._write_key_file("big.key", b"k" * (CHUNK_SIZE + 1))
-        res = scan_for_key(too_big, [self.scan_root])
-        self.assertEqual(res.error_class, ErrorClass.KEY_FILE_TOO_LARGE)
-
-        # Key file not owned by current user (mocked uid mismatch).
-        real_st = os.lstat(self.key_file)
-        fake_st = os.stat_result(
-            (
-                real_st.st_mode,
-                real_st.st_ino,
-                real_st.st_dev,
-                real_st.st_nlink,
-                os.geteuid() + 1,
-                real_st.st_gid,
-                real_st.st_size,
-                real_st.st_atime,
-                real_st.st_mtime,
-                real_st.st_ctime,
-            )
-        )
-        with mock.patch("workro.vm_keyscan.os.lstat", return_value=fake_st):
-            owner_res = scan_for_key(self.key_file, [self.scan_root])
-        self.assertEqual(owner_res.error_class, ErrorClass.KEY_FILE_OWNER)
-
-        fifo_tree = os.path.join(self.root, "k5-fifo-tree")
-        os.makedirs(fifo_tree)
-        os.mkfifo(os.path.join(fifo_tree, "pipe.fifo"), 0o600)
-        fifo_res = scan_for_key(self.key_file, [fifo_tree])
-        self.assertEqual(fifo_res.error_class, ErrorClass.NON_REGULAR_ENTRY)
-
-    # K6: clean artifact tree -> clean; the audit helper holds only the fixed
-    # fields and no artifact contents.
-    def test_k6_clean_tree_and_audit_record(self) -> None:
+    # K6: ordinary artifact names and bodies stay clean.
+    def test_k6_clean_artifacts_stay_clean(self) -> None:
         sentinel_body = "SENTINEL_ARTIFACT_CONTENT_NEVER_ECHO"
         artifact_files = {
             "patch.diff": f"diff --git a/a b/a\n+{sentinel_body}\n",
@@ -1473,64 +481,27 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
             "tarball_staged.tar.gz": f"tarball-staged-{sentinel_body}",
             os.path.join("logs", "writer.log"): f"writer-log-{sentinel_body}\n",
         }
+        matcher = self._matcher(self.fake_key_bytes)
         for rel_path, body in artifact_files.items():
-            self._write_file(self.scan_root, rel_path, body.encode("utf-8"))
+            with self.subTest(path=rel_path):
+                self.assertFalse(matcher.matches(os.fsencode(rel_path)))
+                self.assertFalse(matcher.matches(body.encode("utf-8")))
 
-        res = scan_for_key(Path(self.key_file), [Path(self.scan_root)])
-        self.assertEqual(res.status, STATUS_CLEAN)
-        self.assertEqual(res.hit_count, 0)
-        self.assertEqual(res.file_count, len(artifact_files))
-        self.assertIsNone(res.error_class)
-
-        line = audit_record(res)
-        self.assertNotIn("\n", line)
-        self.assertNotIn(sentinel_body, line)
-        self.assertNotIn("artifacts", line)
-        self.assertEqual(
-            json.loads(line),
-            {"error_class": None, "file_count": 7, "hit_count": 0, "status": "clean"},
-        )
-        self._assert_no_key_anywhere(res, self.fake_key_bytes)
-
-    # K7: the key never enters argv: the module runs in process and starts no
-    # subprocess.
+    # K7: reading and matching run in process; the key never enters argv or env.
     def test_k7_in_process_no_subprocess_and_key_never_in_argv_or_env(self) -> None:
-        self._write_file(self.scan_root, "clean.txt", b"safe\n")
-        hit_dir = os.path.join(self.root, "k7-hit")
-        self._write_file(hit_dir, "leaked.txt", b"val=" + self.fake_key_bytes + b"\n")
-
-        recorded_calls = []
-
-        def _record(name: str):
-            def _wrapper(*args, **kwargs):
-                recorded_calls.append(name)
-                raise AssertionError(f"unexpected subprocess call: {name}")
-
-            return _wrapper
-
         argv_before = list(sys.argv)
         env_before = dict(os.environ)
-
-        with contextlib.ExitStack() as stack:
+        spawn = mock.Mock(side_effect=AssertionError("unexpected subprocess call"))
+        with ExitStack() as stack:
             for name in ("Popen", "run", "call", "check_call", "check_output"):
-                stack.enter_context(
-                    mock.patch.object(subprocess, name, side_effect=_record(name))
-                )
-            stack.enter_context(
-                mock.patch.object(os, "system", side_effect=_record("os.system"))
-            )
-            clean_res = scan_for_key(self.key_file, [self.scan_root])
-            hit_res = scan_for_key(self.key_file, [hit_dir])
-            err_res = scan_for_key(
-                os.path.join(self.key_dir, "missing.key"), [self.scan_root]
-            )
-            for res in (clean_res, hit_res, err_res):
-                audit_record(res)
-
-        self.assertEqual(recorded_calls, [])
-        self.assertEqual(clean_res.status, STATUS_CLEAN)
-        self.assertEqual(hit_res.status, STATUS_HIT)
-        self.assertEqual(err_res.status, STATUS_ERROR)
+                stack.enter_context(mock.patch.object(subprocess, name, spawn))
+            stack.enter_context(mock.patch.object(os, "system", spawn))
+            key, _ = self._read_key(self.fake_key_bytes + b"\n")
+            self.assertEqual(key, self.fake_key_bytes)
+            with vm_keyscan._KeyMatcher(key) as matcher:
+                self.assertFalse(matcher.matches(b"safe\n"))
+                self.assertTrue(matcher.matches(b"val=" + self.fake_key_bytes + b"\n"))
+        spawn.assert_not_called()
         self.assertEqual(sys.argv, argv_before)
         self.assertEqual(dict(os.environ), env_before)
         self.assertFalse(any(self.fake_key in arg for arg in sys.argv))
@@ -1541,7 +512,7 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
 
 
 class TestVmKeyscanVariants(_KeyscanTestBase):
-    """F1/A2: deterministic variant matching over files, names, symlink targets and worktrees."""
+    """F1/A2: deterministic variant matching over contents, names and symlink targets."""
 
     @staticmethod
     def _variant_key() -> bytes:
@@ -1549,22 +520,10 @@ class TestVmKeyscanVariants(_KeyscanTestBase):
         # whose hex contains a-f, and which splits cleanly into two >= 24-byte disjoint pieces.
         return b"synth-f1-fixture-01-~?~?~?-middle-piece-~?~?~?-end"
 
-    def _assert_no_variant_or_hash_rendered(self, res: KeyScanResult, key: bytes, variant: bytes) -> None:
-        self._assert_no_key_anywhere(res, key)
-        forbidden = [
-            variant,
-            hashlib.sha256(key).hexdigest().encode("ascii"),
-            hashlib.sha256(variant).hexdigest().encode("ascii"),
-        ]
-        for text in (repr(res), str(res), ascii(res), audit_record(res)):
-            raw = text.encode("utf-8", "surrogateescape")
-            for item in forbidden:
-                self.assertNotIn(item, raw)
-
-    def test_f1_all_variants_and_alignments_in_files_and_worktree(self) -> None:
+    def test_f1_all_variants_and_alignments_hit(self) -> None:
         key = self._variant_key()
         self.assertEqual(len(key), 50)
-        key_path = self._write_key_file("variant.key", key + b"\n", 0o600)
+        matcher = self._matcher(key)
 
         cases = []
         for align in (0, 1, 2):
@@ -1592,81 +551,45 @@ class TestVmKeyscanVariants(_KeyscanTestBase):
 
         for label, payload in cases:
             with self.subTest(variant=label):
-                case_dir = os.path.join(self.root, f"var-{label}")
-                self._write_file(case_dir, "artifact.bin", b"hdr:" + payload + b":ftr")
-                res = scan_for_key(key_path, [case_dir])
-                self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 1, 1))
-                self._assert_no_variant_or_hash_rendered(res, key, payload)
-                wt_res = vm_keyscan.scan_worktree(case_dir, bytearray(key))
-                self.assertEqual((wt_res.status, wt_res.hit_count, wt_res.file_count), (STATUS_HIT, 1, 1))
-                self._assert_no_variant_or_hash_rendered(wt_res, key, payload)
+                self.assertTrue(matcher.matches(b"hdr:" + payload + b":ftr"))
 
-    def test_f1_split_copy_across_two_files_hits_each_piece(self) -> None:
+    def test_f1_split_copy_hits_each_piece(self) -> None:
         key = self._variant_key()
-        key_path = self._write_key_file("split.key", key + b"\n", 0o600)
-        tree = os.path.join(self.root, "split-two-files")
+        matcher = self._matcher(key)
         part_a, part_b = key[:25], key[25:]
         self.assertGreaterEqual(len(part_a), WINDOW)
         self.assertGreaterEqual(len(part_b), WINDOW)
-        self._write_file(tree, "part_a.txt", b"a=" + part_a + b"\n")
-        self._write_file(tree, "part_b.txt", b"b=" + part_b + b"\n")
-        res = scan_for_key(key_path, [tree])
-        self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 2, 2))
-        wt = vm_keyscan.scan_worktree(tree, bytearray(key))
-        self.assertEqual((wt.status, wt.hit_count, wt.file_count), (STATUS_HIT, 2, 2))
+        self.assertTrue(matcher.matches(b"a=" + part_a + b"\n"))
+        self.assertTrue(matcher.matches(b"b=" + part_b + b"\n"))
 
     def test_f1_negative_unrelated_base64_and_short_substring_stay_clean(self) -> None:
         key = self._variant_key()
-        key_path = self._write_key_file("neg.key", key + b"\n", 0o600)
-        tree = os.path.join(self.root, "neg-clean")
+        matcher = self._matcher(key)
         unrelated_b64 = base64.b64encode(b"completely-unrelated-payload-bytes-for-negative-control-1234567890")
         short_sub = key[4 : 4 + WINDOW - 1]
         self.assertEqual(len(short_sub), WINDOW - 1)
-        self._write_file(tree, "unrelated.txt", unrelated_b64 + b"\n" + unrelated_b64.rstrip(b"=") + b"\n")
-        self._write_file(tree, "short.txt", b"prefix:" + short_sub + b":suffix\n")
-        res = scan_for_key(key_path, [tree])
-        self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_CLEAN, 0, 2))
-        wt = vm_keyscan.scan_worktree(tree, bytearray(key))
-        self.assertEqual((wt.status, wt.hit_count, wt.file_count), (STATUS_CLEAN, 0, 2))
+        self.assertFalse(matcher.matches(unrelated_b64 + b"\n" + unrelated_b64.rstrip(b"=") + b"\n"))
+        self.assertFalse(matcher.matches(b"prefix:" + short_sub + b":suffix\n"))
 
     def test_f1_variants_in_filename_and_symlink_target_hit(self) -> None:
         key = self._variant_key()
-        key_path = self._write_key_file("name-link.key", key + b"\n", 0o600)
-        hex_name = binascii.hexlify(key).decode("ascii")
-        b64_url = base64.urlsafe_b64encode(key).rstrip(b"=").decode("ascii")
-
-        name_tree = os.path.join(self.root, "var-name")
-        self._write_file(name_tree, f"f-{hex_name}.txt", b"clean body\n")
-        name_res = scan_for_key(key_path, [name_tree])
-        self.assertEqual((name_res.status, name_res.hit_count), (STATUS_HIT, 1))
-
-        link_tree = os.path.join(self.root, "var-link")
-        os.makedirs(link_tree)
-        os.symlink("missing/" + b64_url + "/end", os.path.join(link_tree, "ref"))
-        link_res = scan_for_key(key_path, [link_tree])
-        self.assertEqual((link_res.status, link_res.hit_count), (STATUS_HIT, 1))
+        matcher = self._matcher(key)
+        b64_url = base64.urlsafe_b64encode(key).rstrip(b"=")
+        self.assertTrue(matcher.matches(b"f-" + binascii.hexlify(key) + b".txt"))
+        self.assertFalse(matcher.matches(b"clean body\n"))
+        self.assertTrue(matcher.matches(b"missing/" + b64_url + b"/end"))
 
     def test_f1_variant_straddling_1mib_boundary_and_large_key_sliding_window(self) -> None:
         key = self._variant_key()
-        key_path = self._write_key_file("boundary-var.key", key + b"\n", 0o600)
-        hex_payload = binascii.hexlify(key)
-        tree = os.path.join(self.root, "var-1mib")
         # Place hex (100 bytes > len(key)) across the 1 MiB chunk boundary.
-        self._write_file(tree, "big.bin", (b"A" * (CHUNK_SIZE - 50)) + hex_payload + b"B")
-        res = scan_for_key(key_path, [tree])
-        self.assertEqual((res.status, res.hit_count), (STATUS_HIT, 1))
+        body = (b"A" * (CHUNK_SIZE - 50)) + binascii.hexlify(key) + b"B"
+        self.assertTrue(self._stream_hit(self._matcher(key), body))
 
         # Large key (> 512 bytes) exercises the anchor-indexed sliding window path.
         big_key = bytes(65 + ((i * 17 + i // 26) % 26) for i in range(700))
-        big_key_path = self._write_key_file("large-700.key", big_key + b"\n", 0o600)
-        hit_dir = os.path.join(self.root, "large-hit")
-        self._write_file(hit_dir, "piece.bin", b"0123456" + big_key[333:357] + b"789")
-        big_hit = scan_for_key(big_key_path, [hit_dir])
-        self.assertEqual((big_hit.status, big_hit.hit_count), (STATUS_HIT, 1))
-        clean_dir = os.path.join(self.root, "large-clean")
-        self._write_file(clean_dir, "piece.bin", b"0123456" + big_key[333:356] + b"789")
-        big_clean = scan_for_key(big_key_path, [clean_dir])
-        self.assertEqual((big_clean.status, big_clean.hit_count), (STATUS_CLEAN, 0))
+        big_matcher = self._matcher(big_key)
+        self.assertTrue(big_matcher.matches(b"0123456" + big_key[333:357] + b"789"))
+        self.assertFalse(big_matcher.matches(b"0123456" + big_key[333:356] + b"789"))
 
 
 def _synthetic_long_key(length: int = 108) -> bytes:
@@ -1686,9 +609,9 @@ def _wrap_bytes(data: bytes, width: int, sep: bytes = b"\n") -> bytes:
 class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
     """H1/A2/A4: wrapped encodings, encoded >=24-byte fragments, chunk overlap and negative controls."""
 
-    def test_keyscan_encoded_windows_across_file_chunk_boundary(self) -> None:
+    def test_keyscan_encoded_windows_across_chunk_boundary(self) -> None:
         key = _synthetic_long_key(108)
-        key_path = self._write_key_file("windows.key", key + b"\n")
+        matcher = self._matcher(key)
         wide = key[33:45].decode("ascii").encode("utf-16-le")
         wrapped = _wrap_bytes(base64.b64encode(key[6:30]), 16, b" " * 4096).rstrip()
         payloads = (
@@ -1701,15 +624,13 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
         for index, payload in enumerate(payloads):
             with self.subTest(index=index):
                 prefix = b"!" * (CHUNK_SIZE - len(payload) // 2)
-                path = self._write_file(self.scan_root, "artifact.bin", prefix + payload)
-                result = scan_for_key(key_path, [path])
-                self.assertEqual((result.status, result.hit_count, result.file_count), (STATUS_HIT, 1, 1))
+                self.assertTrue(self._stream_hit(matcher, prefix + payload))
 
     def test_h1_wrapped_and_fragment_variants_on_107_and_108_byte_keys(self) -> None:
         for key_len in (107, 108):
             key = _synthetic_long_key(key_len)
             self.assertEqual(len(key), key_len)
-            key_path = self._write_key_file(f"h1-{key_len}.key", key + b"\n", 0o600)
+            matcher = self._matcher(key)
             hex_full = binascii.hexlify(key)
             hex_30 = binascii.hexlify(key[10:40])
             b64_40 = base64.b64encode(key[10:50])
@@ -1734,20 +655,16 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
                 ("b64-60b-slice", b64_60),
                 ("hex-60b-slice", hex_60),
             ]
-            with vm_keyscan._KeyMatcher(key) as matcher:
+            with vm_keyscan._KeyMatcher(key) as direct:
                 for label, payload in cases:
                     with self.subTest(key_len=key_len, case=label):
+                        self.assertTrue(direct.matches(payload))
                         self.assertTrue(matcher.matches(payload))
-                        case_dir = os.path.join(self.root, f"h1-{key_len}-{label}")
-                        self._write_file(case_dir, "artifact.txt", b"hdr\n" + payload + b"\nftr\n")
-                        res = scan_for_key(key_path, [case_dir])
-                        self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 1, 1))
-                        wt = vm_keyscan.scan_worktree(case_dir, bytearray(key))
-                        self.assertEqual((wt.status, wt.hit_count, wt.file_count), (STATUS_HIT, 1, 1))
+                        self.assertTrue(matcher.matches(b"hdr\n" + payload + b"\nftr\n"))
 
     def test_h1_whitespace_stripped_chunk_overlap_across_1mib_boundary(self) -> None:
         key = _synthetic_long_key(108)
-        key_path = self._write_key_file("h1-chunk.key", key + b"\n", 0o600)
+        matcher = self._matcher(key)
         hex_24 = binascii.hexlify(key[10:34])
         # Split a 48-char hex window right across the 1 MiB chunk boundary with 4096 spaces in between.
         hex_spaced = (
@@ -1767,14 +684,11 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
         )
         for label, body in (("hex-spaced-1mib", hex_spaced), ("b64-wrapped-1mib", b64_wrapped)):
             with self.subTest(case=label):
-                case_dir = os.path.join(self.root, f"h1-boundary-{label}")
-                self._write_file(case_dir, "stream.bin", body)
-                res = scan_for_key(key_path, [case_dir])
-                self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_HIT, 1, 1))
+                self.assertTrue(self._stream_hit(matcher, body))
 
     def test_h1_a4_negative_controls_stay_clean(self) -> None:
         key = _synthetic_long_key(108)
-        key_path = self._write_key_file("h1-neg.key", key + b"\n", 0o600)
+        matcher = self._matcher(key)
         unrelated = b"unrelated-synthetic-corpus-payload-for-wrapped-base64-negative-control-" * 3
         short_23 = key[10:33]
         self.assertEqual(len(short_23), WINDOW - 1)
@@ -1794,14 +708,12 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
             ("short-23-b64-url-al2", base64.urlsafe_b64encode(b"!!" + short_23).rstrip(b"=")),
             ("random-23-raw-and-b64", rand_23 + b"\n" + base64.encodebytes(rand_23)),
         ]
-        with vm_keyscan._KeyMatcher(key) as matcher:
+        with vm_keyscan._KeyMatcher(key) as direct:
             for label, payload in controls:
                 with self.subTest(control=label):
+                    self.assertFalse(direct.matches(payload))
                     self.assertFalse(matcher.matches(payload))
-                    case_dir = os.path.join(self.root, f"h1-neg-{label}")
-                    self._write_file(case_dir, "clean.txt", b"hdr:\n" + payload + b"\n:ftr\n")
-                    res = scan_for_key(key_path, [case_dir])
-                    self.assertEqual((res.status, res.hit_count, res.file_count), (STATUS_CLEAN, 0, 1))
+                    self.assertFalse(matcher.matches(b"hdr:\n" + payload + b"\n:ftr\n"))
 
 
 if __name__ == "__main__":
