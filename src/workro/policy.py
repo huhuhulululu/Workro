@@ -302,6 +302,34 @@ def policy_denied_placements(repo, repo_policy, legacy_policy=None):
     return frozenset(denied)
 
 
+class _EveryPlacementOffMachine(frozenset):
+    """Denies any placement name but ``local``; lane placement names are not a closed set."""
+
+    def __contains__(self, placement):
+        return placement != "local"
+
+
+HOSTS_ABSENT = object()
+
+
+def deny_whole_hosts(denied, hosts=HOSTS_ABSENT):
+    """Widen a repository's denied placements to every placement of the same machine, never to ``local``.
+
+    ``hosts`` is the raw hosts map of limits.json. When it has a wrong form nobody can tell which placements
+    share a machine, so a repository with denied placements is denied every placement off this machine.
+    """
+    denied = frozenset(denied)
+    if not denied or hosts is HOSTS_ABSENT:
+        return denied
+    from .slots import SlotError, parse_hosts  # slots imports this module
+
+    try:
+        machines = [frozenset(host.placements) for host in parse_hosts(hosts).values()]
+    except SlotError:
+        return _EveryPlacementOffMachine(denied)
+    return denied.union(*(machine for machine in machines if machine & denied)) - {"local"}
+
+
 def _valid_workro_policy(policies):
     if not _valid_repo_policy_schema(policies):
         return False
