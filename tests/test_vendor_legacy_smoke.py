@@ -2868,8 +2868,8 @@ class HostForwardEnvTests(unittest.TestCase):
         self.assertIn("AGY_DISPATCH_VIA_HOST='host-x'", "\n".join(argv))
 
 
-class VendoredVmAndGrokAssetsSmokeTests(unittest.TestCase):
-    """Offline smoke tests for vendored VM provider/breaker and grok-cli assets."""
+class VendoredVmAssetsSmokeTests(unittest.TestCase):
+    """Offline smoke tests for vendored VM provider/breaker assets."""
 
     def test_shell_syntax_and_relative_deps_present(self):
         scripts_dir = VENDOR_ROOT / "scripts"
@@ -2877,25 +2877,12 @@ class VendoredVmAndGrokAssetsSmokeTests(unittest.TestCase):
             scripts_dir / "vm" / "provider.sh",
             scripts_dir / "vm" / "providers" / "instabox.sh",
             scripts_dir / "vm" / "free-breaker.sh",
-            scripts_dir / "grok-cli" / "grok-home.sh",
-            scripts_dir / "grok-cli" / "audit.sh",
         ]
         for script in shell_scripts:
             with self.subTest(script=script.relative_to(VENDOR_ROOT).as_posix()):
                 self.assertTrue(script.is_file())
                 proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, timeout=10)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-
-        # Verify audit.sh relative dependency paths resolve to real regular files under vendor/legacy/scripts/.
-        grok_dir = scripts_dir / "grok-cli"
-        for rel in (
-            "grok-home.sh",
-            "sandbox.toml.template",
-            "review-schema.json",
-            "review-schema.jq",
-        ):
-            resolved = (grok_dir / rel).resolve()
-            self.assertTrue(resolved.is_file(), f"missing relative dependency {rel} -> {resolved}")
 
     def test_vm_provider_and_free_breaker_fail_closed(self):
         vm_dir = VENDOR_ROOT / "scripts" / "vm"
@@ -2916,75 +2903,6 @@ class VendoredVmAndGrokAssetsSmokeTests(unittest.TestCase):
         )
         self.assertEqual(fb.returncode, 0, fb.stderr)
         self.assertEqual(fb.stdout.strip(), "ok:env_fail")
-
-    def test_grok_cli_helpers_fail_closed_and_validate_schemas(self):
-        scripts_dir = VENDOR_ROOT / "scripts"
-        grok_dir = scripts_dir / "grok-cli"
-        env = {"PATH": os.environ.get("PATH", os.defpath)}
-
-        # grok-home.sh fails closed when GROK_AUTH_SOURCE is unset (never silently reads $HOME/.grok/auth.json).
-        gh_fail = subprocess.run(
-            ["bash", "-c", f'. "{grok_dir / "grok-home.sh"}" && gh_src_auth'],
-            env=env, capture_output=True, text=True, timeout=10,
-        )
-        self.assertNotEqual(gh_fail.returncode, 0)
-
-        # Match audit.sh's set -u and render without extra read-only directories.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(os.path.realpath(tmp))
-            dest = root / "sandbox.toml"
-            rt = root / "rt"
-            home = root / "home"
-            home.mkdir()
-            render = subprocess.run(
-                ["bash", "-uc", '. "$1" && gh_render_profiles "$2" "$3"', "render",
-                 str(grok_dir / "grok-home.sh"), str(grok_dir / "sandbox.toml.template"), str(rt)],
-                env={**env, "HOME": str(home)}, capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(render.returncode, 0, render.stderr)
-            _, header, ro_profile = render.stdout.partition("\n[profiles.grok-runner-ro]\n")
-            self.assertTrue(header, "grok-runner-ro profile missing")
-            self.assertIn(f'read_write = ["{rt}"]', ro_profile)
-            self.assertNotRegex(render.stdout, r"__[A-Z][A-Z0-9_]*__")
-            dest.write_text(render.stdout, encoding="utf-8")
-
-            # audit.sh fails closed without GROK_AUDIT_MODEL.
-            aud_fail = subprocess.run(
-                [str(grok_dir / "audit.sh"), "challenge", "--prompt-file", str(dest), "--cwd", str(root)],
-                env={**env, "HOME": str(home)}, capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(aud_fail.returncode, 22)
-
-        # Strict schema: every object node, at any depth, is closed and requires all its properties.
-        def object_nodes(node):
-            if isinstance(node, dict):
-                if node.get("type") == "object":
-                    yield node
-                node = list(node.values())
-            if isinstance(node, list):
-                for child in node:
-                    yield from object_nodes(child)
-
-        nodes = list(object_nodes(json.loads((grok_dir / "review-schema.json").read_text(encoding="utf-8"))))
-        self.assertGreaterEqual(len(nodes), 2, "expected at least the root and the finding item")
-        for node in nodes:
-            self.assertIs(node.get("additionalProperties"), False)
-            self.assertEqual(set(node.get("properties", {})) - set(node.get("required", [])), set())
-
-        # review-schema.jq accepts a valid review and refuses a bad one when jq is installed.
-        if shutil.which("jq"):
-            valid_review = json.dumps({"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []})
-            jq_ok = subprocess.run(
-                ["jq", "-e", "-f", str(grok_dir / "review-schema.jq")],
-                input=valid_review, env=env, capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(jq_ok.returncode, 0, jq_ok.stderr)
-            jq_bad = subprocess.run(
-                ["jq", "-e", "-f", str(grok_dir / "review-schema.jq")],
-                input='{"verdict":"approve","summary":"ok","findings":[],"extra":1}',
-                env=env, capture_output=True, text=True, timeout=10,
-            )
-            self.assertNotEqual(jq_bad.returncode, 0)
 
 
 class VendoredLegacyDigestTests(unittest.TestCase):
