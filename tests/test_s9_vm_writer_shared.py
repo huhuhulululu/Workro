@@ -1410,6 +1410,45 @@ class LockFreeWhileVmWorksTests(Round3Base):
                 self.assertEqual(self.verbs(), ["acquire", "run", "release"])
                 self.assertEqual(len(ledger.read_events()), 4)
 
+    def test_on_submit_holds_the_ledger_lock_across_checks_and_submit_row(self) -> None:
+        ledger = self.new_ledger()
+        seen: List[Any] = []
+        in_vm = False
+
+        def on_acquire() -> None:
+            nonlocal in_vm
+            in_vm = True
+            seen.append(("acquire", self.lock_is_free(ledger)))
+
+        def pre_submit() -> None:
+            if in_vm:
+                seen.append(("pre_submit_check", self.lock_is_free(ledger)))
+
+        real_recheck = remote_dispatch._recheck_remote_egress_policy
+        real_append_submit = remote_dispatch._append_submit
+
+        def checked_recheck(*a: Any, **k: Any) -> Any:
+            if in_vm:
+                seen.append(("final_gate", self.lock_is_free(ledger)))
+            return real_recheck(*a, **k)
+
+        def checked_append_submit(*a: Any, **k: Any) -> Any:
+            if in_vm:
+                seen.append(("append_submit", self.lock_is_free(ledger)))
+            return real_append_submit(*a, **k)
+
+        with self.during("acquire", on_acquire), \
+                self.during("run", lambda: seen.append(("run", self.lock_is_free(ledger)))), \
+                patch.object(remote_dispatch, "_recheck_remote_egress_policy", side_effect=checked_recheck), \
+                patch.object(remote_dispatch, "_append_submit", side_effect=checked_append_submit), \
+                ledger.exclusive_lock():
+            res = self.run_lane(VM, self.record(VM), ledger, pre_submit_check=pre_submit)
+        self.assert_ok(VM, res)
+        self.assertEqual(seen, [
+            ("acquire", True), ("pre_submit_check", False), ("final_gate", False),
+            ("append_submit", False), ("run", True),
+        ])
+
     def test_attempt_closed_before_submit_gets_no_submit_row(self) -> None:
         mine = {"node": "impl-1", "graph": "task-1", "attempt": 1, "fence": 1, "timestamp": NOW}
         cases = (
