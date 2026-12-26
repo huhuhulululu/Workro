@@ -57,7 +57,8 @@ ORDER_TASK_ID = "order"
 PLAN_MARKER = ".plan-complete.json"
 _ORDER_FILES = (f"{ORDER_TASK_ID}.md", f"{ORDER_TASK_ID}.json", PLAN_MARKER)
 _ORDER_PREFIXES = ("Tier:", "Repo:", "Allowed files:", "Verify:", "Title:", "Size:")
-_ORDER_TIERS = ("normal", "high")
+_ORDER_TIERS = _VALID_RISKS
+_JS_SOURCE_EXTS = ("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts")
 _ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
 _ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
 # Keep the default Python JSON integer limit even on builds without one.
@@ -272,35 +273,43 @@ def _apply_repo_policy(
     return notices
 
 
-def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
+def _check_plan(plan: Mapping[str, Any], repo: str) -> Optional[SplitRefused]:
     """Run plan_check's emit validation into a throwaway directory."""
     with tempfile.TemporaryDirectory(prefix="workro-split-check-") as staging:
         try:
             plan_check.emit_task_specs(plan, staging, checkout=repo)
         except ValueError as exc:
             message = f"plan_check: {exc}"
-            raise SplitRefused(_finding_kind(message, exc), message) from exc
+            return SplitRefused(_finding_kind(message, exc), message)
+    return None
 
 
-def _check_candidate(
-    plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
-) -> tuple[Dict[str, Any], List[str]]:
-    # Keep the model's declared risk available when the order replaces its allowed files.
-    tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
-    candidate = {**plan, "tasks": tasks}
-    notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
-    _check_plan(candidate, repo_path)
-    _check_scope(candidate, repo_path, base_sha)
-    return candidate, notices
+def _scope_eligible_task(task: Any) -> bool:
+    if not isinstance(task, Mapping):
+        return False
+    task_id = task.get("id")
+    if type(task_id) is not str or not task_id.strip() or ".." in task_id:
+        return False
+    if not plan_check._EMIT_TASK_ID_RE.fullmatch(task_id):
+        return False
+    prompt = task.get("task_prompt")
+    if type(prompt) is not str or not prompt.strip():
+        return False
+    allowed = task.get("allowed_files")
+    if not isinstance(allowed, list) or not allowed or not all(isinstance(path, str) and path.strip() for path in allowed):
+        return False
+    return True
 
 
-def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> None:
+def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> Optional[SplitRefused]:
     """Refuse with ``scope`` on a clear finding, or ``scope_unverified`` when git kept failing."""
     for tries_left in reversed(range(_SCOPE_TRIES)):
         findings: List[str] = []
         unverified: List[str] = []
         has_outside = False
         for task in plan["tasks"]:
+            if not _scope_eligible_task(task):
+                continue
             refusal = scopecheck.check_intake_scope(task["task_prompt"], task["allowed_files"], repo,
                                                     base_sha=base_sha, git_failed_code=_GIT_FAILED)
             if refusal is not None:
@@ -310,12 +319,38 @@ def _check_scope(plan: Mapping[str, Any], repo: str, base_sha: str) -> None:
         if findings:
             if has_outside:
                 findings.append(_SCOPE_REFUSAL_REMEDIATION)
-            raise SplitRefused("scope", "\n".join(findings))
+            return SplitRefused("scope", "\n".join(findings))
         if not unverified:
-            return
+            return None
         if tries_left:
             _sleep(_SCOPE_PAUSE_S)
-    raise SplitRefused("scope_unverified", "\n".join(unverified))
+    return SplitRefused("scope_unverified", "\n".join(unverified))
+
+
+def _raise_combined_findings(plan_exc: Optional[SplitRefused], scope_exc: Optional[SplitRefused]) -> None:
+    if plan_exc is None and scope_exc is None:
+        return
+    if plan_exc is not None and scope_exc is not None:
+        raise SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
+    raise (plan_exc if plan_exc is not None else scope_exc)  # type: ignore[misc]
+
+
+def _check_candidate(
+    plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
+) -> tuple[Dict[str, Any], List[str]]:
+    # Keep the model's declared risk available when the order replaces its allowed files.
+    tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
+    candidate = {**plan, "tasks": tasks}
+    notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
+    plan_exc = _check_plan(candidate, repo_path)
+    scope_exc = _check_scope(candidate, repo_path, base_sha)
+    if plan_exc is not None and scope_exc is not None:
+        _raise_combined_findings(plan_exc, scope_exc)
+    if plan_exc is not None:
+        raise plan_exc
+    if scope_exc is not None:
+        raise scope_exc
+    return candidate, notices
 
 
 _SENSITIVE_VERIFY_REMEDIATION = (
@@ -398,7 +433,17 @@ def split_goal(
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
     for attempt in (1, 2):
-        plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+        try:
+            plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+        except SplitRefused as exc:
+            if attempt == 2 or exc.kind != "invalid_plan_reply":
+                raise
+            print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
+            brief += (
+                "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
+                f"Finding ({exc.kind}): {exc.message}\n"
+            )
+            continue
         # Preserve the model's plan before policy fills in fields. The brief keys the worker cache.
         original = json.dumps(plan, sort_keys=True)
         try:
@@ -444,7 +489,10 @@ def _keep_order_text(
     plan: Mapping[str, Any], goal: bytes, repo_path: str, base_sha: str, *, repo_id: str, risk: str, data_level: str,
 ) -> Optional[tuple[Dict[str, Any], List[str]]]:
     """Put a complete order into the accepted one-task plan of the model, or return None to keep that plan."""
-    order = parse_order(goal, repo_id=repo_id, risk=risk, any_size=True) if len(plan["tasks"]) == 1 else None
+    order = (
+        parse_order(goal, repo_id=repo_id, risk=risk, any_size=True, checkout=repo_path)
+        if len(plan["tasks"]) == 1 else None
+    )
     if order is None:
         return None
     model_task, order_task = plan["tasks"][0], order["tasks"][0]
@@ -475,7 +523,40 @@ def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
     return nonempty[0]
 
 
-def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False) -> Optional[Dict[str, Any]]:
+def _auto_verify_has_unittest(allowed_files: Sequence[str], checkout: str) -> bool:
+    commands = plan_check.suggest_targeted_verify(allowed_files, checkout)
+    return any(" -m unittest " in cmd or cmd.endswith(" -m unittest") for cmd in commands)
+
+
+def _same_dir_allowed_names(path: str, allowed: Sequence[str]) -> set[str]:
+    parent = Path(path).parent.as_posix()
+    return {Path(entry).name for entry in allowed if Path(entry).parent.as_posix() == parent}
+
+
+def _colocated_test_of_listed_source(path: str, allowed: Sequence[str]) -> bool:
+    names = _same_dir_allowed_names(path, allowed)
+    name = Path(path).name
+    if name.startswith("test_") and name.endswith(".py"):
+        return f"{name[5:]}" in names
+    for ext in _JS_SOURCE_EXTS:
+        for kind in ("test", "spec"):
+            suffix = f".{kind}.{ext}"
+            if name.endswith(suffix):
+                return f"{name[: -len(suffix)]}.{ext}" in names
+    return False
+
+
+def _counts_as_order_source_path(path: str, allowed: Sequence[str]) -> bool:
+    if path.startswith("tests/") or path.endswith(".md"):
+        return False
+    if _colocated_test_of_listed_source(path, allowed):
+        return False
+    return True
+
+
+def parse_order(
+    goal: bytes, *, repo_id: str, risk: str, any_size: bool = False, checkout: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
     ``any_size`` skips only the rule on size, globs and the number of source files.
@@ -517,6 +598,13 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False)
             command = line[len("Verify: "):]
             if not command.strip() or command != command.strip(" ") or command in verify:
                 return None
+            if command == "auto":
+                if verify:
+                    return None
+                verify.append(command)
+                continue
+            if verify == ["auto"]:
+                return None
             verify.append(command)
             continue
         elif line.startswith("Title: "):
@@ -538,14 +626,20 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False)
         paths = found["allowed_files"]
         if any(plan_check._has_glob(path) or path.endswith("/") for path in paths):
             return None
-        if sum(not path.startswith("tests/") and not path.endswith(".md") for path in paths) > 1:
+        if sum(_counts_as_order_source_path(path, paths) for path in paths) > 1:
             return None
+    if verify == ["auto"]:
+        if checkout is None or not _auto_verify_has_unittest(found["allowed_files"], checkout):
+            return None
+        verify_field: List[str] = ["auto"]
+    else:
+        verify_field = verify
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
         "title": _order_title(lines, found.get("title")),
         "task_prompt": text,
         "allowed_files": found["allowed_files"],
-        "verify": verify,
+        "verify": verify_field,
         "risk": risk,
         "depends_on": [],
     }

@@ -248,6 +248,7 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
             model=decision.get("launch_model") or decision.get("model"), effort=decision.get("effort"),
             spec_file=str(spec_path), base_sha=base_sha,
             worktree_mode=cfg.worktree_selectors.get(repo, orca_probe.DEFAULT_WORKTREE_MODE))
+        argv.extend(["--setup", "skip"])
     except ValueError as exc:
         raise SplitRefused("invalid_split_config", str(exc)) from exc
     spec = (f"{brief.rstrip()}\n\n# Read-only worker contract\n\nRead only, no commit, no push. Do not edit repository files.\n"

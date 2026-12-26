@@ -395,6 +395,26 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertEqual(json.loads(refused), bad)
         self.assertEqual(json.loads((self.out / "alpha.json").read_bytes())["verify"], task["verify"])
 
+    def test_plan_and_scope_findings_merge_into_one_revision(self) -> None:
+        overlap = {"tasks": [
+            _task("alpha", ["src/pkg/alpha.py", "src/pkg/shared.py"], prompt="Update alpha."),
+            _task("beta", ["src/pkg/beta.py", "src/pkg/shared.py"], prompt="Reuse `alpha` inside beta."),
+        ]}
+        fixed = {"tasks": [
+            {**overlap["tasks"][0], "allowed_files": ["src/pkg/alpha.py", "tests/test_alpha.py"]},
+            {**overlap["tasks"][1], "allowed_files": ["src/pkg/beta.py", "tests/test_beta.py", "src/pkg/shared.py"],
+             "task_prompt": "Update beta only."},
+        ]}
+        code, _, err = self._split(overlap, revision=fixed)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.calls), 2)
+        first, second = (call[0] for call in self.calls)
+        self.assertIn("split plan refused (file_overlap), asking for one revision", err.splitlines())
+        finding, _refused = second[len(first):].split("Refused plan:\n")
+        self.assertIn("file_overlap", finding)
+        self.assertIn("scope check refused task", finding)
+        self.assertIn("ref alpha: src/pkg/alpha.py", finding)
+
     def test_second_refusal_reports_only_the_revised_plan_finding(self) -> None:
         task = _task("alpha", ["src/pkg/alpha.py"])
         bad = {"tasks": [dict(task, data_level="normal")]}
@@ -729,9 +749,14 @@ class IntakeSplitTests(unittest.TestCase):
 
         self.calls.clear()
         code_ip, out_ip, err_ip = self._split("not plan json")
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(code_ip, 0)
-        self.assertEqual(err_ip.strip(), "split refused (invalid_plan_reply): decompose reply is not one plan JSON object")
+        self.assertEqual(err_ip.splitlines()[:2], [
+            "split plan refused (invalid_plan_reply), asking for one revision",
+            "split refused (invalid_plan_reply): decompose reply is not one plan JSON object",
+        ])
+        self.assertIn("Fix the finding and return the complete corrected plan JSON.", self.calls[1][0])
+        self.assertIn("Finding (invalid_plan_reply):", self.calls[1][0])
         payload_ip = json.loads(out_ip.strip().splitlines()[-1])
         self.assertEqual(payload_ip["kind"], "invalid_plan_reply")
         self.assertEqual(sorted(payload_ip.keys()), ["finding", "kind", "ok"])
@@ -1092,7 +1117,7 @@ class ParseOrderTests(unittest.TestCase):
             "doubled size": (*self.LINES, "Size: about 1 lines", "Size: about 1 lines"),
         }
         others = {
-            tier: (tier + "\r", "Tier: small. Repo: example/repo.", "Tier: Normal. Repo: example/repo.",
+            tier: (tier + "\r", "Tier: Normal. Repo: example/repo.",
                    "Tier: high. Repo: example/repo.", "Tier: normal. Repo: example/other.", "Tier:normal. Repo: example/repo."),
             files: ("Allowed files:", "Allowed files: ", "Allowed files: a,b", "Allowed files: a, ", "Allowed files: a, , b",
                     "Allowed files: a,  b", "Allowed files:  a", "Allowed files: a ", "Allowed files: a\r"),
@@ -1106,7 +1131,7 @@ class ParseOrderTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(self._parse(*lines))
         self.assertIsNone(self._parse(*self.LINES, risk="high"))
-        self.assertIsNone(self._parse(*self._swap(tier, "Tier: small. Repo: example/repo."), risk="small"))
+        self.assertIsNotNone(self._parse(*self._swap(tier, "Tier: small. Repo: example/repo."), risk="small"))
         for repo_id in ("repo", "a/b/c", "/b", "a/", "a b/c"):
             with self.subTest(repo_id=repo_id):
                 self.assertIsNone(self._parse(*self._swap(tier, f"Tier: normal. Repo: {repo_id}."), repo_id=repo_id))
@@ -1137,6 +1162,42 @@ class ParseOrderTests(unittest.TestCase):
         self.assertIsNone(self._parse(*base, "Tier: normal"))
         self.assertIsNone(self._parse(*base, "Repo: example/repo"))
         self.assertIsNone(self._parse(*base, "Tier: normal work goes on."))
+
+    def test_small_tier_matches_order_line(self):
+        one, tier, files, verify_a, verify_b, body = self.LINES
+        lines = self._swap(tier, "Tier: small. Repo: example/repo.")
+        task, = self._parse(*lines, risk="small")["tasks"]
+        self.assertEqual(task["risk"], "small")
+
+    def test_only_auto_verify_derives_unittest_or_returns_none(self):
+        one, tier, files = self.LINES[0], self.LINES[1], "Allowed files: src/pkg/alpha.py, tests/test_alpha.py"
+        verify_auto = "Verify: auto"
+        lines = (one, tier, files, verify_auto, "Body.")
+        checkout = str(REPO_ROOT)
+        order = intake_split.parse_order("\n".join(lines).encode(), repo_id=self.REPO_ID, risk="normal", checkout=checkout)
+        self.assertEqual(order["tasks"][0]["verify"], ["auto"])
+        no_derive = intake_split.parse_order(
+            "\n".join((one, tier, "Allowed files: README.md", verify_auto)).encode(),
+            repo_id=self.REPO_ID, risk="normal", checkout=checkout,
+        )
+        self.assertIsNone(no_derive)
+        self.assertIsNone(intake_split.parse_order(
+            "\n".join((one, tier, files, verify_auto, "Verify: make")).encode(),
+            repo_id=self.REPO_ID, risk="normal", checkout=checkout,
+        ))
+
+    def test_colocated_test_files_do_not_count_toward_source_limit(self):
+        tier, verify = self.LINES[1], self.LINES[3]
+        cases = (
+            ("Allowed files: src/mod/a.ts, src/mod/a.test.ts", True),
+            ("Allowed files: src/mod/a.jsx, src/mod/a.spec.jsx", True),
+            ("Allowed files: pkg/a.py, pkg/test_a.py", True),
+            ("Allowed files: src/mod/a.ts, src/mod/orphan.test.ts", False),
+        )
+        for files, expect_complete in cases:
+            with self.subTest(files=files):
+                order = self._parse("One task.", tier, files, verify, "Size: about 200 lines")
+                self.assertEqual(order is not None, expect_complete)
 
     def test_title_without_title_line(self):
         tier, files, verify_a, verify_b = self.LINES[1:5]
