@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -17,7 +18,13 @@ from . import orca_remote
 from . import readings
 from . import route
 from .policy import (
-    ConfigFileError, default_example_dir, load_json_config, load_repo_policy, read_config_object, resolve_config_dir,
+    ConfigFileError,
+    default_example_dir,
+    load_json_config,
+    load_repo_policy,
+    read_config_object,
+    read_optional_config_object,
+    resolve_config_dir,
 )
 from .types import parse_qualified_launch_model, valid_launch_model
 
@@ -585,6 +592,125 @@ def _check_paid_config(
     return findings
 
 
+_AGENT_SEAT_COMMANDS = {
+    "codex": "codex",
+    "claude": "claude",
+    "grok": "grok",
+    "cursor": "cursor-agent",
+    "agy": "agy",
+}
+
+
+def _command_bare_label(command: str) -> str:
+    return os.path.basename(command) if os.path.isabs(command) else command
+
+
+def _path_for_command_lookup(env: Optional[Mapping[str, str]]) -> str:
+    if env is None:
+        return os.environ.get("PATH", os.defpath)
+    path_val = env.get("PATH")
+    return path_val if type(path_val) is str else os.environ.get("PATH", os.defpath)
+
+
+def _seat_command_is_runnable(command: str, *, env: Optional[Mapping[str, str]]) -> bool:
+    """True when command resolves to a regular executable file (symlinks followed)."""
+    if not command or "\x00" in command:
+        return False
+    path_env = _path_for_command_lookup(env)
+    if os.path.isabs(command):
+        candidate = command
+    else:
+        resolved = shutil.which(command, path=path_env)
+        if not resolved:
+            return False
+        candidate = resolved
+    try:
+        final = os.path.realpath(candidate)
+        st = os.stat(final)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if not (st.st_mode & 0o111) or not os.access(final, os.X_OK):
+        return False
+    return True
+
+
+def _resolve_local_exec_orca_cmd(
+    doc: Mapping[str, Any],
+    env: Optional[Mapping[str, str]],
+) -> Optional[str]:
+    entries = doc.get("entries")
+    if entries is not None and not isinstance(entries, Mapping):
+        return None
+    if isinstance(entries, Mapping) and "orca_cmd" in entries:
+        raw = entries.get("orca_cmd")
+        if type(raw) is not str or raw != raw.strip() or not raw:
+            return None
+        return raw
+    probe = os.environ if env is None else env
+    fallback = (probe.get("ORCA_CLI_COMMAND") or "").strip()
+    return fallback or "orca"
+
+
+def _local_exec_doc_for_agent_commands(
+    local_dir: Path,
+) -> Optional[Mapping[str, Any]]:
+    path = local_dir / "local-exec.json"
+    if not path.is_file():
+        return None
+    try:
+        doc = read_optional_config_object(path)
+    except ConfigFileError:
+        return None
+    return doc if isinstance(doc, Mapping) else None
+
+
+def _check_agent_commands(
+    lanes_cfg: Mapping[str, Any],
+    *,
+    config_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, str]]:
+    doc = _local_exec_doc_for_agent_commands(config_dir)
+    if doc is None or "repos" not in doc or not isinstance(doc.get("repos"), Mapping):
+        return []
+
+    live_local_agents: set[str] = set()
+    for entry in lanes_cfg.get("lanes", ()):
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("status") != "live":
+            continue
+        if route._norm_str(entry.get("placement")) != "local":
+            continue
+        agent = route._norm_str(entry.get("agent"))
+        if agent in _AGENT_SEAT_COMMANDS:
+            live_local_agents.add(agent)
+
+    if not live_local_agents:
+        return []
+
+    orca_cmd = _resolve_local_exec_orca_cmd(doc, env)
+    if orca_cmd is None:
+        return []
+
+    findings: List[Dict[str, str]] = []
+    targets: List[Tuple[str, str]] = [(agent, _AGENT_SEAT_COMMANDS[agent]) for agent in sorted(live_local_agents)]
+    targets.append(("orca", orca_cmd))
+
+    for subject, command in targets:
+        if _seat_command_is_runnable(command, env=env):
+            continue
+        label = _command_bare_label(command)
+        if subject == "orca":
+            detail = f"orca missing {label}"
+        else:
+            detail = f"agent {subject} missing {label}"
+        findings.append(_finding("agent_command_missing", "error", detail))
+    return findings
+
+
 def _check_cloud_table(
     routing: Mapping[str, Any], lanes_cfg: Mapping[str, Any], *, config_dir: Path,
 ) -> List[Dict[str, str]]:
@@ -665,6 +791,7 @@ def run_doctor(
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
     findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
     findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
+    findings.extend(_check_agent_commands(lanes_cfg, config_dir=local_dir, env=env))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
