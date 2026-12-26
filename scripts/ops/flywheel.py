@@ -316,6 +316,32 @@ def _verdict(cause: str, hit: Sequence[bool], before: Tuple[int, int], age: floa
     return "too few orders" if age >= 14 * DAY else "wait"
 
 
+def _order_failed(order: Run) -> bool:
+    return bool(_order_causes(order))
+
+
+def _overall_failure_take_back(run: Run, name: str, cause: str,
+                               judged_orders: Sequence[Run]) -> Optional[Tuple[int, int]]:
+    """If failed orders rose enough after the repair, return the before and after counts."""
+    need = 20 if cause == "refused" else 40
+    margin = 3 if need == 20 else 5
+    # Loop names omit the owner. Keep each repository's judged orders in start order.
+    by_repo: Dict[str, List[Run]] = {}
+    for order in judged_orders:
+        if order.repo.split("/")[-1] == name:
+            by_repo.setdefault(order.repo, []).append(order)
+    for same in by_repo.values():
+        before = [o for o in same if o.started < run.started][-need:]
+        if len(before) < need:
+            continue
+        after = [o for o in same if o.started > run.ended][:need]
+        failed_before = sum(map(_order_failed, before))
+        failed_after = sum(map(_order_failed, after))
+        if failed_after - failed_before >= margin:
+            return failed_before, failed_after
+    return None
+
+
 def repairs(orders: Sequence[Run], now: float,
             judged_orders: Optional[Sequence[Run]] = None) -> Tuple[List[str], bool, bool]:
     """Return the lines of the block, if a repair is in wait, and if one has to be taken back."""
@@ -329,15 +355,22 @@ def repairs(orders: Sequence[Run], now: float,
         cause, name = _loop_cause(loop.group(1)), loop.group(2)
         # The repair may stand in another repository than the orders that it helps.
         after = [o for o in judged_orders if o.repo.split("/")[-1] == name and o.started > run.ended]
-        hit = [cause in _order_causes(o) for o in after][:20 if cause == "refused" else 40]
+        need = 20 if cause == "refused" else 40
+        hit = [cause in _order_causes(o) for o in after][:need]
         verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - run.ended)
         undone = any((_loop_cause(c), n) == (cause, name) and o.status == "done" and not _unmerged(o)
                      for o in orders if o.started > run.ended for c, n in _UNDO.findall(o.goal))
+        overall = _overall_failure_take_back(run, name, cause, judged_orders)
+        overall_take_back = overall is not None and verdict != "take back"
+        if overall_take_back:
+            verdict = "take back"
         waits = waits or verdict == "wait"
         take_back = take_back or (verdict == "take back" and not undone)
         repo = ", ".join(sorted({o.repo for o in orders if o.repo.split("/")[-1] == name})) or "unknown repository"
+        failed_note = (f", failed_before={overall[0]} failed_after={overall[1]}"
+                       if overall_take_back and not undone else "")
         out.append(f"{verdict}{' (undone)' if verdict == 'take back' and undone else ''}: {cause} in {repo}, "
-                   f"repair {run.id}, hits={sum(hit)}/{len(hit)}")
+                   f"repair {run.id}, hits={sum(hit)}/{len(hit)}{failed_note}")
     return out, waits, take_back
 
 

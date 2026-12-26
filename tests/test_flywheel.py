@@ -375,6 +375,130 @@ class RepairTests(FlywheelCase):
         self.add("repair", goal="Loop: refused in demo, before 5 of 20\n", status="refused", reason="scope")
         self.assertTrue(self.report()[1].endswith("REPAIRS\n"))
 
+    def _window_before(self, prefix, hits, **kwargs) -> None:
+        self.judged(prefix, hits, start=NOW - 30 * DAY, step=HOUR, **kwargs)
+
+    def test_overall_failure_below_margin_keeps_own_cause_verdict(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 20)
+        self.judged("run", [i in (3, 8) for i in range(20)], start=NOW - 4 * DAY)
+        self.assert_repair("keep", 3)
+
+    def test_overall_failure_at_margin_is_take_back_for_twenty(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 20)
+        self.judged("run", [i < 3 for i in range(20)], start=NOW - 4 * DAY)
+        code, out = self.report()
+        line = out.split("REPAIRS")[1].strip()
+        self.assertIn("take back: refused in acme/demo", line)
+        self.assertIn("failed_before=0 failed_after=3", line)
+        self.assertEqual(code, 0)
+
+    def test_overall_failure_reaches_margin_before_window_is_full(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 20)
+        self.judged("run", [True, True, True], start=NOW - 4 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertIn("failed_before=0 failed_after=3", self.report()[1])
+
+    def test_overall_failure_take_back_does_not_end_with_age(self) -> None:
+        for line, need, margin in (("refused in demo, before 10 of 20", 20, 3),
+                                   ("stop scope in demo, before 0 of 60", 40, 5)):
+            for days in (13.9, 14.1):
+                for failed in (margin - 1, margin):
+                    with self.subTest(line=line, days=days, failed=failed), \
+                            tempfile.TemporaryDirectory() as directory:
+                        self.use_state_dir(directory)
+                        self.repair("Loop: " + line, days=days)
+                        self._window_before("old", [False] * need)
+                        self.judged("run", [True] * failed, start=NOW - 13 * DAY)
+                        if failed == margin:
+                            self.assert_repair("take back", 0)
+                            self.assertIn(f"failed_before=0 failed_after={margin}", self.report()[1])
+                        else:
+                            self.assert_repair("wait" if days < 14 else "too few orders", 3)
+                            self.assertNotIn("failed_before=", self.report()[1])
+
+    def test_overall_failure_other_cause_rises_when_own_cause_is_gone(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 20)
+        for i in range(3):
+            begin = NOW - 4 * DAY + i * 600
+            self.add(f"st{i}", status="waiting", marker="stuck", started=begin, ended=begin + 2 * HOUR,
+                     rows=[{"type": "pr_opened", "node": "n", "timestamp": begin + 2 * HOUR - 60}])
+        self.assert_repair("take back", 0)
+        self.assertIn("failed_before=0 failed_after=3", self.report()[1])
+
+    def test_overall_failure_needs_enough_orders_before_the_repair(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 19)
+        self.judged("run", [True] * 20, start=NOW - 4 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertNotIn("failed_before=", self.report()[1])
+
+    def test_overall_failure_ignores_another_repository(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self.judged("other", [True] * 30, repo="acme/other", start=NOW - 30 * DAY, step=HOUR)
+        self._window_before("old", [False] * 20)
+        self.judged("run", [True, True, True], start=NOW - 4 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertIn("failed_before=0 failed_after=3", self.report()[1])
+
+    def test_overall_failure_needs_a_full_history_in_one_repository(self) -> None:
+        for cause, need, margin in (("refused", 20, 3), ("stop scope", 40, 5)):
+            with self.subTest(cause=cause), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.repair(f"Loop: {cause} in demo, before 0 of {need}")
+                self.judged("other", [False], repo="other/demo", start=NOW - 31 * DAY)
+                self._window_before("old", [False] * (need - 1))
+                self.judged("run", [True] * margin, cause="other", start=NOW - 4 * DAY)
+                self.assert_repair("wait", 3)
+                # This order starts before the repair but finishes during it.
+                self.judged("last", [False], start=NOW - 5 * DAY - 2.5 * HOUR)
+                self.assert_repair("take back", 0)
+                self.assertIn(f"failed_before=0 failed_after={margin}", self.report()[1])
+
+    def test_overall_failure_uses_the_latest_starts_even_when_finishes_overlap(self) -> None:
+        self.repair("Loop: refused in demo, before 0 of 20")
+        self.add("earlier", status="refused", reason="other", started=NOW - 31 * DAY, ended=NOW - 29 * DAY)
+        self._window_before("old", [False] * 20)
+        self.judged("run", [True] * 3, cause="other", start=NOW - 4 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertIn("hits=0/3, failed_before=0 failed_after=3", self.report()[1])
+
+    def test_overall_failure_limits_the_after_window_to_the_same_repository(self) -> None:
+        for cause, need, margin in (("refused", 20, 3), ("stop scope", 40, 5)):
+            with self.subTest(cause=cause), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.repair(f"Loop: {cause} in demo, before 1 of {need}")
+                self._window_before("old", [True] + [False] * (need - 1))
+                self.judged("other", [True], repo="other/demo", cause="other", start=NOW - 4 * DAY)
+                self.judged("run", [i < margin for i in range(need)], cause="other", start=NOW - 3 * DAY)
+                self.judged("late", [True], cause="other", start=NOW - DAY)
+                self.assert_repair("keep", 3)
+                self.assertNotIn("failed_before=", self.report()[1])
+                self.judged("early", [True], cause="other", start=NOW - 4 * DAY)
+                self.assert_repair("take back", 0)
+                self.assertIn(f"failed_before=1 failed_after={margin + 1}", self.report()[1])
+
+    def test_overall_failure_forty_window_margin(self) -> None:
+        self.repair("Loop: stop scope in demo, before 0 of 60")
+        self._window_before("old", [False] * 40)
+        self.judged("run", [True] * 4, start=NOW - 4 * DAY)
+        self.assert_repair("wait", 3)
+        self.judged("one", [True], start=NOW - 3 * DAY)
+        line = self.report()[1].split("REPAIRS")[1].strip()
+        self.assertIn("take back: stop scope", line)
+        self.assertIn("failed_before=0 failed_after=5", line)
+
+    def test_overall_failure_take_back_still_shows_undo(self) -> None:
+        self.repair("Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 20)
+        self.judged("run", [True] * 3, start=NOW - 4 * DAY)
+        self.add("undo", goal="Loop: undo refused in demo\n", repo="acme/engine")
+        self.assert_repair("take back (undone)", 3)
+        self.assertNotIn("failed_before=", self.report()[1])
+
 
 class DeliveryTests(FlywheelCase):
     def test_unmerged_open_pull_request_is_not_delivered(self) -> None:
