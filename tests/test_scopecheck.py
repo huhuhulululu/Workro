@@ -136,6 +136,113 @@ class ScopeCheckUnitTests(unittest.TestCase):
         extracted_without_makefile = extract_identifiers(task, ["src/workro/export.py"])
         self.assertIn("Makefile", extracted_without_makefile)
 
+    def test_check_scope_whole_identifier_boundaries(self) -> None:
+        repo = os.path.join(self.base, "boundary_repo")
+        _init_git_repo(
+            repo,
+            self.home,
+            {
+                "src/allowed.py": "def is_ready_for_x():\n    return _ready\n",
+                "src/outside.py": "def is_ready_for_x():\n    pass\n",
+                "src/hit.py": (
+                    '_ready = 1\nobj._ready = 2\nx = "_ready"\n'
+                    '# _ready at line start\nend _ready\n'
+                ),
+            },
+        )
+        task = "Rename `_ready` in `src/allowed.py`."
+        result = check_scope(task, ["src/allowed.py"], repo)
+        self.assertEqual(result, {"ok": False, "outside": {"_ready": ["src/hit.py"]}})
+
+        longer_only = check_scope("Touch `ready`.", ["src/allowed.py"], repo)
+        self.assertEqual(longer_only, {"ok": True, "outside": {}})
+
+    def test_check_scope_allowed_glob_covers_tracked_files(self) -> None:
+        repo = os.path.join(self.base, "glob_repo")
+        _init_git_repo(
+            repo,
+            self.home,
+            {
+                "pkg/a/scoped_sym.py": "scoped_sym = 1\n",
+                "pkg/b/other.py": "scoped_sym = 2\n",
+                "pkg/a/neighbor.py": "scoped_sym = 3\n",
+            },
+        )
+        task = "Update `scoped_sym` under pkg/a/."
+        result = check_scope(task, ["pkg/a/*.py"], repo)
+        self.assertEqual(result, {"ok": False, "outside": {"scoped_sym": ["pkg/b/other.py"]}})
+
+        covered = check_scope(task, ["pkg/a/*.py", "pkg/b/other.py"], repo)
+        self.assertEqual(covered, {"ok": True, "outside": {}})
+
+    def test_directory_glob_does_not_allow_a_literal_file_with_the_same_name(self) -> None:
+        repo = os.path.join(self.base, "glob_literal_repo")
+        _init_git_repo(repo, self.home, {
+            "pkg/a/file.py": "scoped_sym = 1\n",
+            "pkg/[ab]": "scoped_sym = 2\n",
+        })
+        for pattern in ("pkg/[ab]/", os.path.join(repo, "pkg/[ab]/")):
+            with self.subTest(pattern=pattern):
+                result = check_scope("Rename `scoped_sym`.", iter([pattern]), repo)
+                self.assertEqual(result, {"ok": False, "outside": {"scoped_sym": ["pkg/[ab]"]}})
+
+    def test_check_scope_finds_each_whole_word_form_on_its_own(self) -> None:
+        repo = os.path.join(self.base, "forms_repo")
+        hits = {
+            "src/bracket.txt": "x[_ready]\n",
+            "src/dot.txt": "obj._ready = 2\n",
+            "src/end.txt": "x = _ready",
+            "src/quotes.txt": 'x = "_ready"\n',
+            "src/start.txt": "_ready = 1\n",
+            "src/word.txt": "x = _ready + 1\n",
+        }
+        misses = {
+            "src/digit_after.txt": "x = _ready2\n",
+            "src/letter_before.txt": "x = is_ready\n",
+            "src/underscore_after.txt": "x = _ready_\n",
+            "src/underscore_before.txt": "x = __ready\n",
+        }
+        _init_git_repo(repo, self.home, {**hits, **misses})
+        for base_sha in (None, "HEAD"):
+            with self.subTest(base_sha=base_sha):
+                result = check_scope("Rename `_ready`.", ["src/new.txt"], repo, base_sha=base_sha)
+                self.assertEqual(result, {"ok": False, "outside": {"_ready": sorted(hits)}})
+
+    def test_check_scope_literal_allowed_paths_match_exactly(self) -> None:
+        repo = os.path.join(self.base, "literal_repo")
+        files = ("app/[id].tsx", "app/tab\tname.txt", "app/foo.py", "lib/Foo.py", "lib/sub/x.py")
+        _init_git_repo(repo, self.home, {rel: "foo_x = 1\n" for rel in files})
+        for base_sha in (None, "HEAD"):
+            with self.subTest(base_sha=base_sha):
+                self.assertEqual(
+                    check_scope("Change `foo_x`.", files, repo, base_sha=base_sha),
+                    {"ok": True, "outside": {}},
+                )
+                # No case folding and no directory cover for paths without glob signs.
+                self.assertEqual(
+                    check_scope("Change `foo_x`.", [*files[:3], "lib/foo.py", "lib/sub"], repo, base_sha=base_sha),
+                    {"ok": False, "outside": {"foo_x": ["lib/Foo.py", "lib/sub/x.py"]}},
+                )
+
+    def test_companion_test_advice_for_untracked_literal_module(self) -> None:
+        repo = os.path.join(self.base, "new_module_repo")
+        _init_git_repo(repo, self.home, {
+            "src/workro/__init__.py": "",
+            "tests/test_bad.py": "def (",
+            "tests/test_new.py": "from workro import newmod\n",
+        })
+        for base_sha in (None, "HEAD"):
+            with self.subTest(base_sha=base_sha):
+                self.assertEqual(
+                    check_scope("Create newmod", ["src/workro/newmod.py"], repo, base_sha=base_sha),
+                    {
+                        "ok": True,
+                        "outside": {},
+                        "companion_tests": {"workro.newmod": ["tests/test_new.py"]},
+                        "not_parseable_tests": ["tests/test_bad.py"],
+                    },
+                )
+
     def test_check_scope_ok_when_references_confined_to_allowed_files(self) -> None:
         repo = os.path.join(self.base, "repo")
         _init_git_repo(
@@ -209,11 +316,7 @@ class ScopeCheckUnitTests(unittest.TestCase):
             result["outside"],
             {
                 "worktree_path": [
-                    "src/workro/accept.py",
-                    "src/workro/cli.py",
                     "src/workro/delivery.py",
-                    "src/workro/dispatch.py",
-                    "tests/test_accept.py",
                     "tests/test_delivery_entry.py",
                 ]
             },
@@ -242,11 +345,11 @@ class ScopeCheckUnitTests(unittest.TestCase):
         outside_paths = set(result["outside"]["worktree_path"])
         for required in (
             "src/workro/delivery.py",
-            "src/workro/accept.py",
-            "src/workro/cli.py",
             "src/workro/dispatch.py",
         ):
             self.assertIn(required, outside_paths)
+        for dropped in ("src/workro/accept.py", "src/workro/cli.py"):
+            self.assertNotIn(dropped, outside_paths)
         for allowed_path in allowed:
             self.assertNotIn(allowed_path, outside_paths)
         outside_tests = [p for p in outside_paths if p.startswith("tests/test_")]
@@ -919,6 +1022,27 @@ class ScopeCheckCliTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, EXIT_OK, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), {"ok": True, "outside": {}})
+
+    def test_cli_directory_glob_covers_nested_files_only(self) -> None:
+        repo = os.path.join(self.base, "directory_glob_repo")
+        _init_git_repo(repo, self.home, {
+            "pkg/a/file.py": "nested_use = 1\n",
+            "pkg/top.py": "top_use = 1\n",
+        })
+        for ident, code, outside in (
+            ("nested_use", EXIT_OK, {}),
+            ("top_use", EXIT_OUTSIDE, {"top_use": ["pkg/top.py"]}),
+        ):
+            Path(self.task_file).write_text(f"Rename `{ident}`.\n", encoding="utf-8")
+            for base_args in ((), ("--base-sha", "HEAD")):
+                with self.subTest(ident=ident, base_args=base_args):
+                    proc = self._run_cli(
+                        "--task-file", self.task_file,
+                        "--allowed-file", "pkg/*/",
+                        "--repo", repo, *base_args,
+                    )
+                    self.assertEqual(proc.returncode, code, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), {"ok": code == EXIT_OK, "outside": outside})
 
     def test_cli_error_exit_distinct_from_0_and_3(self) -> None:
         missing_task = os.path.join(self.base, "missing.md")
