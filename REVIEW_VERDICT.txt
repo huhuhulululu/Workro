@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 63168cd515d58c46ba2b2144
+SHA: 04ad6ed7eeff5e9673087252e1b2a6349faaa112
+Task text and original goal match; no departure.
+Placement caps except local count live seats plus unsettled submissions of registered ledgers, each attempt once. A capped placement without a host takes a dispatch seat, refuses a full place as workro_inflight_cap, and probe names the lane so the router skips or waits. Uncapped placements take no seat and read no other ledger. After a rejection the first writer choice excludes every earlier rejected family, skips the codex rewrite when openai is among them, waits on a cap that can clear, and falls back to excluding only the last rejected family when no writer is legal.
+Verify commands passed: tests.test_s9_slots tests.test_s9_host_occupancy (93 tests) and tests.test_s9_rework_writer_fallback tests.test_rework_claude_first (20 tests). tests.test_s9_rework_family also passed.
+Note: tests.test_s9_slots.test_two_dispatches_at_once_cannot_both_take_the_last_place races ordinary take() rather than placement_only seats; take() still serializes on the host lock.
+Note: later commits omit Workro-Attempt-UUID; commit-message form is not a reject reason.
