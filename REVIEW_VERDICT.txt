@@ -1,0 +1,22 @@
+VERDICT: REJECT
+NONCE: 32936345e6dd0c3b1944212d
+SHA: 2c3533c273d5eada82391c722d6437e171c79fd5
+BLOCK 1 - ordered behaviour that no test would miss: the lock around the on_submit checks and the submit row.
+Location: src/workro/remote_dispatch.py:2593 (with ledger.exclusive_lock() in on_submit); gap in tests/test_s9_vm_writer_shared.py, class LockFreeWhileVmWorksTests.
+Invariant (goal): "on_submit takes the lock for its checks and the submit row." and "on_submit must not write a submit row when, in between, the attempt was closed or replaced in the ledger." Rule (goal): "ordered behaviour that no test would miss are reasons to reject".
+The code at this revision is right. The missing part is a test that fails when this lock is lost.
+Reproducer: in a scratch copy replace line 2593 by "if True:". read_events and append then lock one by one, and other processes can write between the stale check and the submit row. These all still pass on that copy: test_s9_vm_writer_shared (all 55 tests), test_s9_vm_lease_runtime, test_s9_vm_suitability_runner, test_s9_vm_writer_e2e, test_s9_vm_writer_image, test_m2_vm_lock, test_denied_placements, and the other test modules that name both vm_free and implement.
+The effect is real: a second Ledger object appends a release (attempt_failed) of the same attempt when the final gate runs, after the stale check.
+  With the lock removed the rows are: claim write_ahead, release attempt_failed, submit submitted, receipt completed, worker_release released. The closed attempt gets a submit row and the VM runs.
+  At this revision the lock is held at that point and the second process cannot write.
+Why present tests miss it: test_attempt_closed_before_submit_gets_no_submit_row (line 1413) closes the attempt during acquire, before on_submit starts.
+Fix: one test that asserts from inside the last gate (or pre_submit_check) of on_submit that the ledger lock is not free to a second opener. No source change is needed.
+
+NOTES (not reasons to reject)
+- Task text and original goal are the same; no departure found.
+- The three Verify commands pass: 55, 15 and 17 tests. test_remote_dispatch, test_s9_vm_writer_e2e, test_s9_vm_writer_image, test_m2_vm_lock, test_s9_stop_verb, test_s9_confirmed_stop, test_entry_sweep, test_ledger, test_denied_placements and test_vm_adapter pass too. The full suite was not run.
+- Other mutations are caught by the new tests: no suspension of the lock, no closed-attempt check, no "since" in the late read-back.
+- _ledger_lock_suspended was stressed with a thread on the same Ledger object and one on a second object, 300 rounds at depth 2: no lost row, no write while the lock was held again, depth restored.
+- _ledger_lock_suspended and _InterruptedLedgerLock change private fields of Ledger from another module. A method on Ledger would be safer, but ledger.py is outside the allowed files.
+- The diff is 291 added lines against a stated size of about 110.
+- No host names, account ids or secrets were seen in the diff or in the two commit messages.
