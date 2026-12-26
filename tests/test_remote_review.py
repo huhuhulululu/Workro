@@ -807,16 +807,8 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
                 "GIT_COMMITTER_NAME": "Workro Bot", "GIT_COMMITTER_EMAIL": self.worker_email,
             }
 
-            def git_id_runner(argv, **kw):
-                merged = {**(kw.get("env") or os.environ), **git_env}
-                p = subprocess.run(argv, cwd=kw.get("cwd"), env=merged, capture_output=True, text=True, timeout=kw.get("timeout"))
-                return p.returncode, p.stdout, p.stderr
-
-            child_sha, push_err = orca_remote.write_and_push_review_verdict(
-                worker, repo=self.REPO, expected_repo=self.REPO, base_ref=self.base_sha, tip=tip,
-                diff_sha256=digest, verdict_branch=ex_ok.branch, verdict="approve", runner=git_id_runner,
-            )
-            self.assertIsNone(push_err)
+            self._push_review_verdict(worker, tip, ex_ok, digest=digest)
+            child_sha = self.git(worker, "rev-parse", "HEAD")
             code, (result,), _ = self.invoke("collect", "rev-wrap-ok")
             self.assertEqual((code, result["status"], result["commit"]), (0, "completed", child_sha), result)
 

@@ -33,7 +33,6 @@ from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
 ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
 COMPLEXITY_CLASSES = ("S", "M", "L")
 COMPLEXITY_ORDER = {"S": 0, "M": 1, "L": 2}
-_CLASS_BY_ORDER = {0: "S", 1: "M", 2: "L"}
 _ROUTE_RISK_TO_EFFORT = {
     "small": "small",
     "low": "small",
@@ -749,38 +748,6 @@ def _small_fix_task(node, risk, base_class):
     return (est_ok and est_lines is not None and est_lines <= _SMALL_FIX_MAX_LINES
             and 0 < source_count <= _SMALL_FIX_MAX_FILES)
 
-def model_tier_from_catalog(model, config=None, *, effort=None, task_type=None, rating=None, catalog_path=None):
-    """Return the tier for an effort, or the common tier if the model's efforts agree."""
-    norm_model = _norm_str(model)
-    if norm_model is None or (task_type is not None and _norm_str(task_type) is None):
-        return None
-    rating_override = None
-    if isinstance(rating, Mapping):
-        if effort is None:
-            effort = _norm_str(rating.get("effort"))
-        if task_type is None:
-            task_type = _norm_str(rating.get("task_type"))
-        for field in ("tier", "model_tier"):
-            if field in rating and rating[field] is not None:
-                parsed = _parse_tier(rating[field])
-                if parsed is None:
-                    return None
-                rating_override = parsed if rating_override is None else min(rating_override, parsed)
-    tier_map, configured_tiers, _ = _resolve_model_tiers_map(config, catalog_path=catalog_path)
-    if tier_map is None or (effort is not None and not validate(effort, EFFORT)):
-        return None
-    by_effort = tier_map.get(norm_model)
-    configured_tier = configured_tiers.get(norm_model)
-    efforts = by_effort if effort is None and by_effort is not None else (effort,)
-    tiers = set()
-    for selected_effort in efforts:
-        tier, avoided = _catalog_effort_tier(by_effort, selected_effort, task_type, configured_tier)
-        tiers.add(None if avoided else tier)
-    if len(tiers) != 1:
-        return None
-    tier = _effective_rating_tier(tiers.pop(), rating_override)
-    return _CLASS_BY_ORDER[tier] if tier is not None else None
-
 def _parse_writer_family_list(raw):
     if not isinstance(raw, (list, tuple, set, frozenset)):
         return None
@@ -814,62 +781,6 @@ def _parse_stickiness_obj(raw):
                 return None, False
             min_tier = parsed_t if min_tier is None else max(min_tier, parsed_t)
     return {"spec_revision": rev, "excluded_writer_families": excluded, "min_tier": min_tier}, True
-
-def update_writer_stickiness(
-    prior=None,
-    *,
-    spec_revision=None,
-    block_family=None,
-    substantive_block=False,
-    raised_min_tier=None,
-    excluded_writer_families=(),
-):
-    """Monotonically update writer family exclusions and raised min_tier within a spec revision."""
-    prior_parsed, ok = _parse_stickiness_obj(prior)
-    if not ok:
-        raise ValueError("invalid prior writer stickiness")
-    rev = None
-    if spec_revision is not None:
-        rev = _norm_str(spec_revision)
-        if rev is None:
-            raise ValueError("invalid spec_revision")
-    extra_fams = _parse_writer_family_list(excluded_writer_families)
-    if extra_fams is None:
-        raise ValueError("invalid excluded_writer_families")
-    inc_tier = None
-    if raised_min_tier is not None:
-        inc_tier = _parse_tier(raised_min_tier)
-        if inc_tier is None:
-            raise ValueError("invalid raised_min_tier")
-    if block_family is not None and not _valid_family(block_family):
-        raise ValueError("invalid block_family")
-    if type(substantive_block) is not bool:
-        raise ValueError("invalid substantive_block")
-
-    revision_changed = (
-        prior_parsed["spec_revision"] is not None
-        and rev is not None
-        and prior_parsed["spec_revision"] != rev
-    )
-    if revision_changed:
-        eff_rev, fams, eff_tier = rev, set(), None
-    else:
-        eff_rev = rev if rev is not None else prior_parsed["spec_revision"]
-        fams = set(prior_parsed["excluded_writer_families"])
-        eff_tier = prior_parsed["min_tier"]
-
-    fams.update(extra_fams)
-    if substantive_block and block_family is not None:
-        fams.add(block_family)
-    if inc_tier is not None:
-        eff_tier = inc_tier if eff_tier is None else max(eff_tier, inc_tier)
-
-    out = {"excluded_writer_families": sorted(fams)}
-    if eff_rev is not None:
-        out["spec_revision"] = eff_rev
-    if eff_tier is not None:
-        out["min_tier"] = _CLASS_BY_ORDER[eff_tier]
-    return out
 
 def _resolve_node_writer_stickiness(node, extra_stickiness=None):
     """Extract and monotonically merge writer stickiness from node and optional extra state."""

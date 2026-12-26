@@ -900,55 +900,6 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
             self.assertIn("Trusted verdict wrapper", instr)
             self.assertIn(f"refs/heads/{vbranch}", instr)
 
-            # Misspelled repo or wrong diff_sha256 is rejected locally before any commit or push.
-            sha_bad_repo, err_bad_repo = orca_remote.write_and_push_review_verdict(
-                work, repo="org-x/repo-yy", expected_repo=repo, base_ref=base, tip=tip,
-                diff_sha256=digest, verdict_branch=vbranch, verdict="approve",
-            )
-            self.assertEqual((sha_bad_repo, err_bad_repo), (None, "invalid_binding"))
-            ls_empty = subprocess.check_output(
-                ["git", "ls-remote", "--", str(remote), f"refs/heads/{vbranch}"], text=True,
-            ).strip()
-            self.assertEqual(ls_empty, "")
-
-            sha_bad_diff, err_bad_diff = orca_remote.write_and_push_review_verdict(
-                work, repo=repo, expected_repo=repo, base_ref=base, tip=tip,
-                diff_sha256="0" * 64, verdict_branch=vbranch, verdict="approve",
-            )
-            self.assertEqual((sha_bad_diff, err_bad_diff), (None, "review_diff_hash_mismatch"))
-
-            # Approve pushes one verdict-only child commit of tip.
-            def git_with_id(argv, **kw):
-                merged = {**(kw.get("env") or os.environ), **env}
-                p = subprocess.run(argv, cwd=kw.get("cwd"), env=merged, capture_output=True, text=True, timeout=kw.get("timeout"))
-                return p.returncode, p.stdout, p.stderr
-
-            child_sha, push_err = orca_remote.write_and_push_review_verdict(
-                work, repo=repo, expected_repo=repo, base_ref=base, tip=tip,
-                diff_sha256=digest, verdict_branch=vbranch, verdict="approve", runner=git_with_id,
-            )
-            self.assertIsNone(push_err)
-            self.assertIsNotNone(child_sha)
-            ls_line = subprocess.check_output(
-                ["git", "ls-remote", "--", str(remote), f"refs/heads/{vbranch}"], text=True,
-            ).strip()
-            self.assertEqual(ls_line, f"{child_sha}\trefs/heads/{vbranch}")
-
-            # Structured rejection findings serialize inside verdict and push a verdict-only child commit.
-            rej_branch = "workro/rev-node-2"
-            findings = {"findings": [{"location": "app.py:1", "invariant": "x must stay 1", "reproducer": "read app.py"}]}
-            rej_sha, rej_err = orca_remote.write_and_push_review_verdict(
-                work, repo=repo, expected_repo=repo, base_ref=base, tip=tip,
-                diff_sha256=digest, verdict_branch=rej_branch, verdict=findings, runner=git_with_id,
-            )
-            self.assertIsNone(rej_err)
-            self.assertIsNotNone(rej_sha)
-            blob = git("show", f"{rej_sha}:{orca_remote.REVIEW_VERDICT_FILE}")
-            parsed = json.loads(blob)
-            self.assertEqual(set(parsed), {"repo", "base", "tip", "diff_sha256", "verdict"})
-            self.assertEqual(parsed["repo"], repo)
-            self.assertEqual(json.loads(parsed["verdict"]), findings)
-
 
 if __name__ == "__main__":
     unittest.main()

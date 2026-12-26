@@ -18,18 +18,60 @@ from tests._helpers_route import (
 from workro.policy import merge_repo_policies, policy_digest
 from workro.route import (
     ALLOWED_RATING_SOURCES,
+    COMPLEXITY_ORDER,
+    _catalog_effort_tier,
+    _effective_rating_tier,
+    _norm_str,
+    _parse_tier,
+    _resolve_model_tiers_map,
     classify_complexity,
     is_allowed_rating_source,
     load_config,
     may_egress,
-    model_tier_from_catalog,
     parse_node_egress,
     parse_repo_policy,
     parse_run_placement_constraint,
     parse_stage_register,
     route,
-    update_writer_stickiness,
 )
+from workro.schema import EFFORT, validate
+
+_ORDER_TO_CLASS = {order: label for label, order in COMPLEXITY_ORDER.items()}
+
+
+def _catalog_model_tier(model, config=None, *, effort=None, task_type=None, rating=None):
+    """Mirror removed model_tier_from_catalog using live catalog tier helpers."""
+    norm_model = _norm_str(model)
+    if norm_model is None or (task_type is not None and _norm_str(task_type) is None):
+        return None
+    rating_override = None
+    selected_effort = effort
+    selected_task_type = task_type
+    if isinstance(rating, dict):
+        if selected_effort is None:
+            selected_effort = _norm_str(rating.get("effort"))
+        if selected_task_type is None:
+            selected_task_type = _norm_str(rating.get("task_type"))
+        for field in ("tier", "model_tier"):
+            if field in rating and rating[field] is not None:
+                parsed = _parse_tier(rating[field])
+                if parsed is None:
+                    return None
+                rating_override = parsed if rating_override is None else min(rating_override, parsed)
+    tier_map, configured_tiers, _ = _resolve_model_tiers_map(config)
+    if tier_map is None or (selected_effort is not None and not validate(selected_effort, EFFORT)):
+        return None
+    by_effort = tier_map.get(norm_model)
+    configured_tier = configured_tiers.get(norm_model)
+    efforts = by_effort if selected_effort is None and by_effort is not None else (selected_effort,)
+    tiers = set()
+    for one_effort in efforts:
+        tier, avoided = _catalog_effort_tier(by_effort, one_effort, selected_task_type, configured_tier)
+        tiers.add(None if avoided else tier)
+    if len(tiers) != 1:
+        return None
+    effective = _effective_rating_tier(tiers.pop(), rating_override)
+    return _ORDER_TO_CLASS[effective] if effective is not None else None
 
 
 VALID_FAMILIES = {"openai", "anthropic", "google", "xai", "cursor"}
@@ -4229,11 +4271,11 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertEqual(classify_complexity(node, state_machine_paths=["tests/gate.py"]), "M")
 
     def test_catalog_tier_helper_resolves_effort_and_task_type(self):
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "S")
-        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="medium", task_type="implement"))
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high", task_type="implement"), "M")
-        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="xhigh"))
-        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol"))
+        self.assertEqual(_catalog_model_tier("gpt-6.2-sol", effort="medium"), "S")
+        self.assertIsNone(_catalog_model_tier("gpt-6.2-sol", effort="medium", task_type="implement"))
+        self.assertEqual(_catalog_model_tier("gpt-6.2-sol", effort="high", task_type="implement"), "M")
+        self.assertIsNone(_catalog_model_tier("gpt-6.2-sol", effort="xhigh"))
+        self.assertIsNone(_catalog_model_tier("gpt-6.2-sol"))
 
     def test_catalog_avoid_for_disqualifies_matching_effort_even_at_class_s(self):
         config, snapshot = self._base_env()
@@ -4264,12 +4306,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
 
     def test_catalog_tiers_filter_and_tier_excess_routing_for_s_m_l(self):
         # Catalog tier derivation
-        self.assertEqual(model_tier_from_catalog("grok-4.7"), "S")
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high"), "M")
-        self.assertEqual(model_tier_from_catalog("composer-2.5"), "M")
-        self.assertEqual(model_tier_from_catalog("gemini-4-neon"), "L")
-        self.assertEqual(model_tier_from_catalog("gpt-6.3-astra", effort="xhigh"), "L")
-        self.assertEqual(model_tier_from_catalog("claude-fable-5-2", effort="xhigh"), "L")
+        self.assertEqual(_catalog_model_tier("grok-4.7"), "S")
+        self.assertEqual(_catalog_model_tier("gpt-6.2-sol", effort="high"), "M")
+        self.assertEqual(_catalog_model_tier("composer-2.5"), "M")
+        self.assertEqual(_catalog_model_tier("gemini-4-neon"), "L")
+        self.assertEqual(_catalog_model_tier("gpt-6.3-astra", effort="xhigh"), "L")
+        self.assertEqual(_catalog_model_tier("claude-fable-5-2", effort="xhigh"), "L")
 
         config, snapshot = self._base_env(state_machine_paths=["src/workro/route.py"])
 
@@ -4487,20 +4529,12 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_no_relax["excluded"])
         self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_no_relax["excluded"])
 
-        # 3. Monotonicity across updates within the same spec_revision via update_writer_stickiness and route().
-        s0 = update_writer_stickiness(None, spec_revision="rev-1", block_family="xai", substantive_block=False)
-        self.assertEqual(s0, {"spec_revision": "rev-1", "excluded_writer_families": []})
-
-        s1 = update_writer_stickiness(s0, spec_revision="rev-1", block_family="xai", substantive_block=True, raised_min_tier="M")
-        self.assertEqual(s1, {"spec_revision": "rev-1", "excluded_writer_families": ["xai"], "min_tier": "M"})
-
-        # Trying to relax exclusions to [] or lower min_tier to "S" in same rev-1 MUST keep xai excluded and tier >= M.
-        s2 = update_writer_stickiness(s1, spec_revision="rev-1", excluded_writer_families=[], raised_min_tier="S")
-        self.assertEqual(s2, {"spec_revision": "rev-1", "excluded_writer_families": ["xai"], "min_tier": "M"})
-
-        # Accumulating another substantive block and raising tier to L is monotone.
-        s3 = update_writer_stickiness(s2, spec_revision="rev-1", block_family="openai", substantive_block=True, raised_min_tier="L")
-        self.assertEqual(s3, {"spec_revision": "rev-1", "excluded_writer_families": ["openai", "xai"], "min_tier": "L"})
+        # 3. Monotonic writer stickiness within rev-1 exercised through route() with literal prior state.
+        s3 = {
+            "spec_revision": "rev-1",
+            "excluded_writer_families": ["openai", "xai"],
+            "min_tier": "L",
+        }
 
         # Passing a node in rev-1 that tries to relax to excluded=[] and min_tier="S" still enforces prior stickiness s3.
         relaxed_attempt = self._impl_node(
@@ -4512,8 +4546,6 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "excluded_writer_family"}, res_mono["excluded"])
 
         # New spec_revision rev-2 clears rev-1 stickiness.
-        s_new_rev = update_writer_stickiness(s3, spec_revision="rev-2")
-        self.assertEqual(s_new_rev, {"spec_revision": "rev-2", "excluded_writer_families": []})
         fresh_rev_node = self._impl_node(spec_revision="rev-2", prior_writer_stickiness=s3)
         res_rev2 = route(fresh_rev_node, config, snapshot, self.NOW)
         self.assertEqual((res_rev2["agent"], res_rev2["family"]), ("grok", "xai"))
@@ -4712,12 +4744,16 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertIn({"cand": "grok-local/grok-4.7", "reason": "below_min_tier"}, res_blocked["excluded"])
         self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, res_blocked["excluded"])
 
-        # Same for model_tier_from_catalog helper.
-        self.assertEqual(model_tier_from_catalog("grok-4.7", rating={"tier": "L"}), "S")
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", rating={"effort": "high", "model_tier": "L"}), "M")
-        self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "M"}), "M")
-        self.assertEqual(model_tier_from_catalog("gemini-4-neon", rating={"tier": "L", "model_tier": "S"}), "S")
-        self.assertIsNone(model_tier_from_catalog("gpt-unlisted-9.9", rating={"tier": "L"}))
+        # Rating override is applied only inside _effective_rating_tier (may lower, never raise catalog tier).
+        self.assertEqual(_effective_rating_tier(COMPLEXITY_ORDER["S"], COMPLEXITY_ORDER["L"]), COMPLEXITY_ORDER["S"])
+        self.assertEqual(_effective_rating_tier(COMPLEXITY_ORDER["M"], COMPLEXITY_ORDER["L"]), COMPLEXITY_ORDER["M"])
+        self.assertEqual(_effective_rating_tier(COMPLEXITY_ORDER["L"], COMPLEXITY_ORDER["M"]), COMPLEXITY_ORDER["M"])
+        self.assertEqual(_effective_rating_tier(COMPLEXITY_ORDER["L"], COMPLEXITY_ORDER["S"]), COMPLEXITY_ORDER["S"])
+        self.assertEqual(_catalog_model_tier("grok-4.7", rating={"tier": "L"}), "S")
+        self.assertEqual(_catalog_model_tier("gpt-6.2-sol", rating={"effort": "high", "model_tier": "L"}), "M")
+        self.assertEqual(_catalog_model_tier("gemini-4-neon", rating={"tier": "M"}), "M")
+        self.assertEqual(_catalog_model_tier("gemini-4-neon", rating={"tier": "L", "model_tier": "S"}), "S")
+        self.assertIsNone(_catalog_model_tier("gpt-unlisted-9.9", rating={"tier": "L"}))
 
         # Unlisted model claiming rating.tier=L also cannot satisfy a class L node.
         ratings_unlisted_forged = [
