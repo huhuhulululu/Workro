@@ -356,7 +356,7 @@ def repairs(orders: Sequence[Run], now: float,
         undone = any((_loop_cause(c), n) == (cause, name) and o.status == "done" and not _unmerged(o)
                      for o in orders if o.started > run.ended for c, n in _UNDO.findall(o.goal))
         overall = _overall_failure_take_back(run, name, cause, judged_orders)
-        overall_take_back = overall is not None and verdict in ("keep", "wait")
+        overall_take_back = overall is not None and verdict != "take back"
         if overall_take_back:
             verdict = "take back"
         waits = waits or verdict == "wait"

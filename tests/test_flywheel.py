@@ -401,6 +401,24 @@ class RepairTests(FlywheelCase):
         self.assert_repair("take back", 0)
         self.assertIn("failed_before=0 failed_after=3", self.report()[1])
 
+    def test_overall_failure_take_back_does_not_end_with_age(self) -> None:
+        for line, need, margin in (("refused in demo, before 10 of 20", 20, 3),
+                                   ("stop scope in demo, before 0 of 60", 40, 5)):
+            for days in (13.9, 14.1):
+                for failed in (margin - 1, margin):
+                    with self.subTest(line=line, days=days, failed=failed), \
+                            tempfile.TemporaryDirectory() as directory:
+                        self.use_state_dir(directory)
+                        self.repair("Loop: " + line, days=days)
+                        self._window_before("old", [False] * need)
+                        self.judged("run", [True] * failed, start=NOW - 13 * DAY)
+                        if failed == margin:
+                            self.assert_repair("take back", 0)
+                            self.assertIn(f"failed_before=0 failed_after={margin}", self.report()[1])
+                        else:
+                            self.assert_repair("wait" if days < 14 else "too few orders", 3)
+                            self.assertNotIn("failed_before=", self.report()[1])
+
     def test_overall_failure_other_cause_rises_when_own_cause_is_gone(self) -> None:
         self.repair("Loop: refused in demo, before 10 of 20")
         self._window_before("old", [False] * 20)
