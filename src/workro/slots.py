@@ -25,6 +25,11 @@ registered ledgers after a slot's last owner exits, plus manual holds recorded i
 engine. Each manual hold carries an expiry; expired holds stop counting and are
 pruned under the same host lock.
 
+The cap of every placement except ``local`` counts the same unsettled
+submissions, so it holds across all runs of this machine. A placement with a
+cap but no host takes a seat for its dispatch command only, checked against
+that cap alone and left out of the shared total and plane counts.
+
 NFS home directories are out of scope (``flock`` may degrade to ``fcntl``
 locks there). Fork without exec is unsupported. A child that forks without
 exec may keep a slot held until it exits.
@@ -375,6 +380,16 @@ def host_of(caps: SlotCaps, placement: str) -> Optional[str]:
         if placement in host.placements:
             return label
     return None
+
+
+def _counts_ledgers(caps: SlotCaps, placement: str) -> bool:
+    """Whether the placement's caps include unsettled submissions of the registered ledgers."""
+    return host_of(caps, placement) is not None or _placement_seat_only(caps, placement)
+
+
+def _placement_seat_only(caps: SlotCaps, placement: str) -> bool:
+    """Whether a dispatch seat of the placement counts toward the placement cap and nothing else."""
+    return placement != "local" and placement in caps.placement and host_of(caps, placement) is None
 
 
 def _validate_kind(kind: Any) -> str:
@@ -833,6 +848,26 @@ def _engine_seats_for_host(
     return rows
 
 
+def _check_placement_cap(
+    snap: SlotSnapshot, caps: SlotCaps, key: str, placement: str, ledger_seats: Tuple[Tuple[str, str], ...],
+) -> None:
+    if placement not in caps.placement:
+        return
+    cap = caps.placement[placement]
+    pending = 0 if placement == "local" else sum(1 for seat, _kind in ledger_seats if seat == placement)
+    current = snap.placement.get(placement, 0) + pending
+    if current >= cap:
+        raise SlotRefused(
+            f"placement cap reached for {placement!r} ({current}/{cap})",
+            code="placement_cap_reached",
+            key=key,
+            cap_kind="placement",
+            cap_target=placement,
+            cap=cap,
+            current=current,
+        )
+
+
 def _check_duplicate_and_caps(
     snap: SlotSnapshot,
     *,
@@ -845,6 +880,7 @@ def _check_duplicate_and_caps(
     kind: str = "heavy",
     holds: Tuple[Dict[str, Any], ...] = (),
     ledger_seats: Tuple[Tuple[str, str], ...] = (),
+    placement_only: bool = False,
 ) -> None:
     if key in snap.keys:
         raise SlotRefused(
@@ -852,20 +888,26 @@ def _check_duplicate_and_caps(
             code="slot_already_held",
             key=key,
         )
-    if caps.total is not None and snap.total >= caps.total:
+    if placement_only:
+        _check_placement_cap(snap, caps, key, placement, ledger_seats)
+        return
+    # Seats of capped placements without a host never counted toward the shared total and planes.
+    seat_only = {pl: count for pl, count in snap.placement.items() if _placement_seat_only(caps, pl)}
+    cur_total = snap.total - sum(seat_only.values())
+    if caps.total is not None and cur_total >= caps.total:
         raise SlotRefused(
-            f"total cap reached ({snap.total}/{caps.total})",
+            f"total cap reached ({cur_total}/{caps.total})",
             code="total_cap_reached",
             key=key,
             cap_kind="total",
             cap_target=None,
             cap=caps.total,
-            current=snap.total,
+            current=cur_total,
         )
     if require_plane_cap and plane not in caps.plane:
         raise SlotError(f"no configured plane cap for {plane!r}", code="plane_cap_unknown")
     if plane in caps.plane:
-        cur_plane = snap.plane.get(plane, 0)
+        cur_plane = snap.plane.get(plane, 0) - sum(n for pl, n in seat_only.items() if _plane_of(pl) == plane)
         if cur_plane >= caps.plane[plane]:
             raise SlotRefused(
                 f"plane cap reached for {plane!r} ({cur_plane}/{caps.plane[plane]})",
@@ -876,18 +918,7 @@ def _check_duplicate_and_caps(
                 cap=caps.plane[plane],
                 current=cur_plane,
             )
-    if placement in caps.placement:
-        cur_placement = snap.placement.get(placement, 0)
-        if cur_placement >= caps.placement[placement]:
-            raise SlotRefused(
-                f"placement cap reached for {placement!r} ({cur_placement}/{caps.placement[placement]})",
-                code="placement_cap_reached",
-                key=key,
-                cap_kind="placement",
-                cap_target=placement,
-                cap=caps.placement[placement],
-                current=cur_placement,
-            )
+    _check_placement_cap(snap, caps, key, placement, ledger_seats)
     if lane in caps.lane:
         cur_lane = snap.lane.get(lane, 0)
         if cur_lane >= caps.lane[lane]:
@@ -970,16 +1001,17 @@ def _ledger_seats_locked(
 
 
 def _read_seats_locked(
-    cfg_fd: int, cap_fd: Optional[int], *, mapped: bool, prune: bool, resuming: Optional[Tuple[str, str, str]] = None,
+    cfg_fd: int, cap_fd: Optional[int], *, mapped: bool, ledgers: bool, prune: bool,
+    resuming: Optional[Tuple[str, str, str]] = None,
 ) -> Tuple[SlotSnapshot, Tuple[Dict[str, Any], ...], Tuple[Tuple[str, str], ...]]:
-    """Read live slots, plus the holds and unsettled ledger seats that count toward a mapped host."""
+    """Read live slots, plus the holds of a mapped host and the unsettled ledger seats that its caps count."""
     snap = SlotSnapshot(total=0, placement={}, lane={}, plane={})
     holds: Tuple[Dict[str, Any], ...] = ()
     if cap_fd is not None:
         snap = _scan_slots_locked(cap_fd, prune_stale=prune)
         if mapped:
             holds = tuple(_live_holds_locked(cap_fd, time.time(), prune=prune))
-    ledger_seats = _ledger_seats_locked(cfg_fd, snap, resuming=resuming) if mapped else ()
+    ledger_seats = _ledger_seats_locked(cfg_fd, snap, resuming=resuming) if ledgers else ()
     return snap, holds, ledger_seats
 
 
@@ -1095,6 +1127,19 @@ def placement_has_host(placement: str, *, config_dir: Optional[Union[str, Path]]
     if HOSTS_KEY not in limits_doc:
         return False
     return any(placement in host.placements for host in parse_hosts(limits_doc[HOSTS_KEY]).values())
+
+
+def placement_takes_cap_seat(placement: str, *, config_dir: Optional[Union[str, Path]] = None) -> bool:
+    """Whether dispatch itself takes a seat because the placement has a cap and no mapped host."""
+    if placement == "local":
+        return False
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
+        limits_doc = _read_limits(cfg_fd, None, missing_ok=True)
+    placement_caps, valid = _parse_inflight_cap_map(limits_doc, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
+    if not valid or placement_caps is None:
+        raise SlotError("invalid inflight caps in limits.json", code="invalid_caps")
+    hosts = parse_hosts(limits_doc[HOSTS_KEY]) if HOSTS_KEY in limits_doc else {}
+    return _placement_seat_only(SlotCaps(placement=placement_caps, hosts=hosts), placement)
 
 
 def _read_limits(
@@ -1224,6 +1269,7 @@ def take(
     kind: str = "heavy",
     driver: bool = False,
     resuming: bool = False,
+    placement_only: bool = False,
 ) -> Slot:
     """Atomically read held slots, check all caps, and take a slot lock.
 
@@ -1238,6 +1284,9 @@ def take(
     host's heavy cap. When the placement is mapped to a host, the host total
     and heavy caps count live slots, unsettled ledger submissions and manual
     holds. A resuming driver can replace the seat already counted for its attempt.
+    The cap of a placement other than ``local`` counts live slots and unsettled
+    ledger submissions. ``placement_only`` checks no other cap for a placement
+    that has a cap and no host.
     """
     validated_key = _validate_token(key, "key")
     validated_placement = _validate_token(placement, "placement")
@@ -1279,7 +1328,8 @@ def take(
                     mapped = host_of(eff_caps, validated_placement) is not None
                     replacing = (validated_key, validated_placement, validated_kind) if resuming else None
                     snap, holds, ledger_seats = _read_seats_locked(
-                        cfg_fd, cap_fd, mapped=mapped, prune=True, resuming=replacing,
+                        cfg_fd, cap_fd, mapped=mapped, ledgers=_counts_ledgers(eff_caps, validated_placement),
+                        prune=True, resuming=replacing,
                     )
                     _check_duplicate_and_caps(
                         snap,
@@ -1292,6 +1342,7 @@ def take(
                         kind=validated_kind,
                         holds=holds,
                         ledger_seats=ledger_seats,
+                        placement_only=placement_only and _placement_seat_only(eff_caps, validated_placement),
                     )
                     try:
                         owned = _create_and_lock_slot(cap_fd, filename, payload, rollback,
@@ -1324,7 +1375,7 @@ def probe(
 
     ``lanes`` maps lane IDs to placements. All of them are checked against one
     reading of the seats under the host lock. Lanes whose dispatch takes no
-    shared seat (a non-local placement on no mapped host) and lanes that
+    shared seat (a non-local placement without a cap on no mapped host) and lanes that
     :func:`take` rejects as invalid input are never full. Neither is a lane
     refused only because ``key`` already holds its seat. Unreadable seats raise
     :class:`SlotError`.
@@ -1337,18 +1388,20 @@ def probe(
         seats = {
             lane: placement for lane, placement in lanes.items()
             if _is_canonical_token(lane) and _is_canonical_token(placement) and _plane_of(placement) in PLANES
-            and (placement == "local" or host_of(eff_caps, placement) is not None)
+            and (placement == "local" or _counts_ledgers(eff_caps, placement))
         }
         if cfg_fd is None or not seats:
             return refused
         mapped = any(host_of(eff_caps, placement) is not None for placement in seats.values())
+        ledgers = any(_counts_ledgers(eff_caps, placement) for placement in seats.values())
         with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S), _open_capacity_dir(cfg_fd, create=False) as cap_fd:
-            snap, holds, ledger_seats = _read_seats_locked(cfg_fd, cap_fd, mapped=mapped, prune=False)
+            snap, holds, ledger_seats = _read_seats_locked(cfg_fd, cap_fd, mapped=mapped, ledgers=ledgers, prune=False)
     for lane, placement in seats.items():
         try:
             _check_duplicate_and_caps(
                 snap, key=validated_key, placement=placement, lane=lane, plane=_plane_of(placement), caps=eff_caps,
                 require_plane_cap=caps is None, kind=validated_kind, holds=holds, ledger_seats=ledger_seats,
+                placement_only=_placement_seat_only(eff_caps, placement),
             )
         except SlotRefused as exc:
             if exc.cap_kind is not None:
@@ -1555,6 +1608,7 @@ __all__ = [
     "occupancy",
     "parse_hosts",
     "placement_has_host",
+    "placement_takes_cap_seat",
     "probe",
     "release_hold",
     "PLACEMENT_INFLIGHT_CAP_KEY",

@@ -703,10 +703,14 @@ def _dispatch_seat(locks, ledger, key, *, placement, lane, kind, driver_slot):
             locks.enter_context(slots.share_driver_slot(key, placement=placement, lane=lane, kind=kind))
         elif not slots.is_held(key, placement=placement, lane=lane, kind=kind):
             raise slots.SlotError("the matching driver slot is absent", code="driver_slot_not_held")
+    # The driver holds no seat for a capped placement without a host, so dispatch takes it in every case.
+    cap_seat = not needs_seat and slots.placement_takes_cap_seat(placement)
+    if cap_seat:
+        locks.enter_context(slots.take(key, placement=placement, lane=lane, kind=kind, placement_only=True))
     if not local:
         # Local execution registers the ledger through its launch reservation.
         host_reservations.register_state_dir(ledger.state_dir)
-    return needs_seat and driver_slot is None
+    return cap_seat or (needs_seat and driver_slot is None)
 
 
 def _refuse_dispatch_seat(exc):

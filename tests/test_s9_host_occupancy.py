@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterator, Optional
 from unittest.mock import patch
 
 from tests import config_test_dir
-from tests.cli_harness import CliFlowMixin
+from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.test_dispatch import VMAcceptFixtureMixin
 from workro import cli, dispatch, host_reservations, route, slot_hold, slots
 from workro.ledger import Ledger
@@ -659,6 +659,71 @@ class HostDispatchTest(CliFlowMixin, unittest.TestCase):
             code, result = self._dispatch()
         self.assertEqual((code, result["dispatched"]), (0, True), result)
 
+    def _cap_remote(self, **updates):
+        limits = dict(_limits(include_hosts=False), max_inflight_dispatches_by_placement={REMOTE: 1}, **updates)
+        (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
+
+    def _other_run_submits(self):
+        """Give another registered run one submission that fills the capped placement."""
+        other = Ledger(str(self.root / "other-state"))
+        other.append(_submit_row("other-node", REMOTE, sample_ref="ctx_other"))
+        host_reservations.register_state_dir(other.state_dir, config_dir=self.config_dir)
+        return other
+
+    def test_placement_cap_counts_the_submission_of_another_run_until_its_receipt(self):
+        self._cap_remote()
+        other = self._other_run_submits()
+        self._route(self.intake_plan_claim())
+        before = self.ledger.read_events()
+        with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit) as execute:
+            code, result = self._dispatch()
+            self.assertEqual((code, result["reason"], result.get("slot_reason")),
+                             (1, "workro_inflight_cap", "placement_cap_reached"))
+            execute.assert_not_called()
+            self.assertEqual(self.ledger.read_events(), before)
+            other.append(_submit_row("other-node", REMOTE, sample_ref="ctx_other", type="receipt",
+                                     state="completed", status="completed", exit_code=0))
+            code, result = self._dispatch()
+        self.assertEqual((code, result["dispatched"]), (0, True), result)
+        # The seat ended with the command, and the submit row now holds the place for every run.
+        self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
+        self.assertEqual(slots.probe("third-run", {"lane": REMOTE}, kind="heavy")["lane"].current, 1)
+
+    def test_capped_dispatch_holds_its_own_seat_under_a_driver_and_ignores_the_shared_total(self):
+        self._cap_remote(max_inflight_dispatches=1)
+        self._route(self.intake_plan_claim())
+
+        def submit(record, **kwargs):
+            self.assertEqual(snapshot(config_dir=self.config_dir).placement, {"local": 1, REMOTE: 1})
+            used = lambda: slots.probe("second-run", {"lane": REMOTE}, kind="heavy")["lane"].current
+            self.assertEqual(used(), 1)
+            result = self._submit(record, **kwargs)
+            self.assertEqual(used(), 1)  # The live seat and its own submit row are one attempt.
+            return result
+
+        with (
+            take("fixture-blocker", placement="local", lane="fixture-local", config_dir=self.config_dir),
+            patch.dict(os.environ, {slot_hold.DRIVER_SLOT_ENV: slot_hold.NONLOCAL_DISPATCH}),
+            patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=submit) as execute,
+        ):
+            code, result = self._dispatch()
+            self.assertEqual((code, result["dispatched"]), (0, True), result)
+            execute.assert_called_once()
+            self.assertEqual(snapshot(config_dir=self.config_dir).keys, {"fixture-blocker"})
+
+    def test_unreadable_other_ledger_refuses_only_a_capped_placement(self):
+        other = self._other_run_submits()
+        Path(other.path).write_text("{\n", encoding="utf-8")
+        self._cap_remote()
+        self._route(self.intake_plan_claim())
+        with patch.object(dispatch.remote_dispatch, "execute_remote", side_effect=self._submit) as execute:
+            code, result = self._dispatch()
+            self.assertEqual((code, result["reason"]), (1, "ledger_unreadable"))
+            execute.assert_not_called()
+            self._set_limits()
+            code, result = self._dispatch()
+            self.assertEqual((code, result["dispatched"]), (0, True), result)
+
 
 class SeatProbeTest(unittest.TestCase):
     def _codes(self, cfg, lanes, kind="heavy", key="fixture-probe"):
@@ -795,6 +860,23 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self._waits(), [])
         self.assertEqual({name: (self.config_dir / name).read_bytes() for name in before}, before)
         self.assertEqual(snapshot(config_dir=self.config_dir).total, 2)
+
+    def test_router_skips_the_lane_of_a_placement_that_another_run_filled(self):
+        placement = "claude_cloud"
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+        self._edit("lanes.json", lambda doc: doc["lanes"][0].update(placement=placement))
+        self._limit(max_inflight_dispatches_by_placement={placement: 1})
+        node = self.intake_plan_claim()["node"]
+        self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+        other = Ledger(str(self.root / "other-state"))
+        other.append(_submit_row("other-node", placement, sample_ref="ctx_other"))
+        host_reservations.register_state_dir(other.state_dir, config_dir=self.config_dir)
+        decision = self._routed(node)
+        self.assertEqual(decision["lane_id"], "writer_b")
+        self.assertEqual(self._rows(decision)["local_orca_worker"], "lane_inflight_cap")
+        other.append(_submit_row("other-node", placement, sample_ref="ctx_other", type="receipt",
+                                 state="completed", status="completed", exit_code=0))
+        self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
 
     def test_wait_writes_one_line_then_takes_the_first_free_lane(self):
         self._cap_lanes(*self.WRITER_LANES)
@@ -1115,6 +1197,24 @@ class VMHostDispatchTest(VMAcceptFixtureMixin, unittest.TestCase):
             self.assertEqual((code, result["dispatched"]), (0, True), result)
             execute.assert_called_once()
         self.assertEqual(snapshot(config_dir=self.config_dir).total, 0)
+
+    def test_vm_accept_holds_the_seat_of_a_capped_placement_without_a_host(self):
+        self._claim_accept()
+        self._update("limits.json", max_inflight_dispatches_by_placement={"vm_pro": 1})
+        run = dispatch.vm_adapter.run_vm_accept
+
+        def run_with_seat(*args, **kwargs):
+            self.assertIn("lane", slots.probe("second-run", {"lane": "vm_pro"}, kind="heavy"))
+            return run(*args, **kwargs)
+
+        with take("other-run", placement="vm_pro", lane="fixture-vm", config_dir=self.config_dir):
+            code, result = self._dispatch_accept()
+            self.assertEqual((code, result.get("slot_reason")), (1, "placement_cap_reached"))
+        with patch.object(dispatch.vm_adapter, "run_vm_accept", side_effect=run_with_seat) as execute:
+            code, result = self._dispatch_accept()
+            self.assertEqual((code, result["dispatched"]), (0, True), result)
+            execute.assert_called_once()
+        self.assertEqual(slots.probe("second-run", {"lane": "vm_pro"}, kind="heavy"), {})
 
 
 if __name__ == "__main__":

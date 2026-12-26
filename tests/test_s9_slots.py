@@ -1530,5 +1530,61 @@ class TestSlotsRoundFour(unittest.TestCase):
                 os.close(fd)
 
 
+class TestPlacementCapAcrossRuns(unittest.TestCase):
+    CAPS = SlotCaps(total=1, placement={"cloud-a": 2, "local": 2}, plane={"cloud": 1, "local": 2})
+
+    def _run_with_submit(self, root: Path, cfg: Path, name: str, placement: str) -> str:
+        """Register a state folder with one unsettled submission and return the key of its attempt."""
+        state = root / name
+        state.mkdir()
+        (state / "ledger.jsonl").write_text(json.dumps({
+            "type": "submit", "node": name, "graph": "task-fixture", "attempt": 1, "fence": 1, "placement": placement,
+            "state": "submitted", "status": "submitted", "timestamp": 1_700_000_000,
+        }) + "\n", encoding="utf-8")
+        host_reservations.register_state_dir(str(state), config_dir=cfg)
+        return slots.slot_key(state, "task-fixture", name, 1, 1)
+
+    def test_live_seats_and_submissions_share_the_cap_and_count_once(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            own = self._run_with_submit(root, cfg, "run-a", "cloud-a")
+            seat = dict(placement="cloud-a", caps=self.CAPS, config_dir=cfg, placement_only=True)
+            # The seat of run-a and its own submit row are one attempt, so a second place is free.
+            with take(own, lane="lane-a", resuming=True, **seat), take("run-b", lane="lane-b", **seat) as second:
+                with self.assertRaises(SlotRefused) as refused:
+                    take("run-c", lane="lane-c", **seat)
+                self.assertEqual((refused.exception.code, refused.exception.current), ("placement_cap_reached", 2))
+                second.close()
+                take("run-c", lane="lane-c", **seat).close()
+                # These seats count toward no shared total or plane cap.
+                take("run-l", placement="local", lane="lane-l", caps=SlotCaps(total=1, placement={"cloud-a": 2}),
+                     config_dir=cfg).close()
+
+    def test_local_and_uncapped_placements_read_no_ledger(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            for name in ("run-a", "run-b"):
+                self._run_with_submit(root, cfg, name, "local")
+            with patch.object(slots, "unsettled_submissions_locked", side_effect=AssertionError("ledger read")):
+                take("run-l", placement="local", lane="lane-l", caps=self.CAPS, config_dir=cfg).close()
+                take("run-v", placement="vm-a", lane="lane-v", caps=self.CAPS, config_dir=cfg).close()
+                lanes = {"lane-l": "local", "lane-v": "vm-a"}
+                self.assertEqual(slots.probe("run-p", lanes, kind="heavy", caps=self.CAPS, config_dir=cfg), {})
+
+    def test_two_dispatches_at_once_cannot_both_take_the_last_place(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            self._run_with_submit(root, cfg, "run-a", "cloud-a")
+            caps = {"total": 9, "placement": {"cloud-a": 2}, "lane": {}, "plane": {}}
+            results, _ = _run_concurrent_takers(cfg, [
+                {"key": f"run-{i}", "placement": "cloud-a", "lane": f"lane-{i}", "plane": "cloud", "caps": caps}
+                for i in range(2)
+            ])
+            self.assertEqual(sorted(row["status"] for row in results), ["refused", "taken"], results)
+
+
 if __name__ == "__main__":
     unittest.main()
