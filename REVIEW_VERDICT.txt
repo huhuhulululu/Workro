@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 07b093a2d1ebcff4307b14a1
+SHA: 0e92f4656fc61c0ea162b8deead8268af40ad320
+Task text matches the original goal.
+Both dispatch rechecks now widen listed denies with policy.deny_whole_hosts and the current limits.json hosts map, through one helper in dispatch.py. Missing hosts keeps the old listed-only answer. A wrong hosts map or unreadable limits.json denies every off-machine placement for a repo that denies any placement. Refusal reason and check order are unchanged. policy.py and route.py are untouched.
+Required cases are in DeniedPlacementsDispatchTests: sibling placement denied after route and between the two checks, the same for vm_accept on vm_pro, and launch when the two placements sit on different machines.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_denied_placements tests.test_dispatch_placement_cap tests.test_m2_vm_lock
+Ran 39 tests in 34.890s, OK.
+Note: the diff is 9 added source lines and 101 test lines, a bit over the about-90 size hint because the tests also cover a wrong hosts map and unreadable or missing limits.json.
