@@ -15,7 +15,7 @@ REMOTE_ACCEPT_REASONS = frozenset({
     "diff_sha_mismatch", "missing_verify_commands", "verify_command_invalid", "verify_launch_failed",
     "verify_failed", "verify_timeout", "invalid_timeout", "ledger_write_failed", "decision_write_failed",
     "invalid_repo", "invalid_branch", "already_accepted",
-    "insufficient_high_risk_reviews", "duplicate_reviewer_family",
+    "insufficient_high_risk_reviews", "duplicate_reviewer_family", "missing_passing_review", "review_not_passing",
 }) | GIT_NO_ANSWER_REASONS
 
 REMOTE_ACCEPT_DECISION_KEYS = (
@@ -49,14 +49,11 @@ REMOTE_ACCEPT_EVENT_KEYS = frozenset({
 
 REMOTE_REVIEW_PROOF_KEYS = frozenset({"review_nodes", "review_families"})
 
-def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
-    """Return the diff_sha256 every verified review of (repo, base, tip) for this writer reports, or None if none does.
-
-    Any risk tier: two bound reviews that disagree are a mismatch, never a pick.
-    """
+def _revision_reviews(ledger, scheduler, lineage, *, node, repo, base, tip):
+    """Return (family, verdict) of every completed review of (repo, base, tip) for this writer, whatever it concludes."""
     from workro import dispatch
 
-    digests = set()
+    reviews = []
     for review, upstreams in (scheduler.review_upstreams.items() if scheduler else ()):
         if node not in upstreams:
             continue
@@ -68,7 +65,16 @@ def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
             verdict, _ = dispatch.driver_review(ledger.state_dir, review, receipt, False, repo, base, tip)
         except (OSError, ValueError):
             continue
-        digests.add(verdict["diff_sha256"])
+        reviews.append((state.get("family"), verdict))
+    return reviews
+
+def _bound_review_diff(ledger, scheduler, lineage, *, node, repo, base, tip):
+    """Return the diff_sha256 every verified review of (repo, base, tip) for this writer reports, or None if none does.
+
+    Any risk tier: two bound reviews that disagree are a mismatch, never a pick.
+    """
+    digests = {verdict["diff_sha256"] for _, verdict in
+               _revision_reviews(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)}
     if len(digests) > 1:
         return None, "diff_sha_mismatch"
     return (digests.pop() if digests else None), None
@@ -87,6 +93,28 @@ def _review_diff_error(ledger, scheduler, lineage, *, node, repo, base, tip, dif
         return "diff_sha_mismatch"
     return None
 
+def _writer_tier(events, node, writer):
+    """The writer's tier from the plan, else from its latest handover or submit row with a risk, else normal."""
+    if writer and writer.get("risk"):
+        return writer["risk"]
+    return next((event["risk"] for event in reversed(events)
+                 if event.get("node") == node and event.get("type") in ("handover", "submit") and event.get("risk")), "normal")
+
+def _ordinary_review_error(ledger, scheduler, lineage, *, tier, node, repo, base, tip, diff):
+    """The review rule below tier high: no bound review may refuse, and only tier small may go without a passing one."""
+    reviews = _revision_reviews(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
+    if any(verdict["diff_sha256"] != _normalize_sha256(diff) for _, verdict in reviews):
+        return "diff_sha_mismatch"
+    if any(verdict["verdict"].lower() not in PASSING_VERDICTS for _, verdict in reviews):
+        return "review_not_passing"
+    if tier == "small":
+        return None
+    # Without a known writer family no review can be shown to come from another one.
+    writer_family = lineage.get(node, {}).get("family")
+    if not writer_family or not any(family and family != writer_family for family, _ in reviews):
+        return "missing_passing_review"
+    return None
+
 @dataclass(frozen=True)
 class _RemoteReview:
     node: str
@@ -100,6 +128,7 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     """Return (family, review) pairs in the same order at acceptance and PR creation.
 
     For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
+    Tiers small and normal yield no pairs, only the refusal of ``_ordinary_review_error``.
     """
     scheduler, err = _remote_review_scheduler(ledger, events)
     if err:
@@ -109,8 +138,8 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     writer_state = lineage.get(node, {})
     writer_submit = writer_state.get("submit", {})
     if not _writer_requires_high_risk_reviews(events, node, writer):
-        diff_err = _review_diff_error(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip, diff=diff)
-        return [], diff_err
+        return [], _ordinary_review_error(ledger, scheduler, lineage, tier=_writer_tier(events, node, writer),
+                                          node=node, repo=repo, base=base, tip=tip, diff=diff)
     writer_family = writer_state.get("family")
     writer_receipt = writer_state.get("receipt")
     if not writer or not writer_family or not writer_receipt or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:

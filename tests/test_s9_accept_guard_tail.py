@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tests.test_accept_remote_guard import _CloudReviewHarness, _py, _remote_repo
+from tests.test_accept_remote_guard import _CloudReviewHarness, _passing_review, _py, _remote_repo
 from workro import accept, exec_local
 from workro.ledger import Ledger
 
@@ -22,6 +22,7 @@ class RemoteVerifyTailTests(unittest.TestCase):
             "type": "submit", "node": "run-impl", "node_type": "implement", "attempt": 1, "fence": 1,
             "status": "submitted", "state": "submitted", "sha": info["base"], "timestamp": 1.0,
         })
+        _passing_review(ledger, "run-impl", info)
         path = root / "run-impl-accept-guard.json"
         result = exec_local.accept_remote_writer(
             state_dir=str(harness.env.state_dir), config_dir=harness.env.config_dir, repo_key="owner/demo-repo",
@@ -67,7 +68,7 @@ class RemoteVerifyTailTests(unittest.TestCase):
             "base_sha": info["base"],
             "tip_sha": info["tip"],
             "diff_sha256": info["diff_sha"],
-            "diff_sha256_compared": False,
+            "diff_sha256_compared": True,
             "changed_files": 1,
             "out_of_scope_files": 0,
             "verify_commands_run": 1,
