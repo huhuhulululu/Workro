@@ -1102,6 +1102,226 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 miss = self._collect_review(dres5, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
                 self.assertEqual((miss.outcome, miss.approved, miss.reason, miss.ledger_recorded), ("missing", False, "review_verdict_missing", True))
 
+    def _configure_status_address(self):
+        script = self.fake_script.read_text(encoding="utf-8")
+        self.fake_script.write_text(script.replace("set -eu\n", 'set -eu\nC_API_BASE="http://127.0.0.1:1"\n'), encoding="utf-8")
+
+    def _collect_with_status(self, answer, *, wait=900.0, poll_s=15.0, push_at=None, verdict="APPROVE", api_base=True, placement="cursor_cloud", oversleep=0.0):
+        """Collect one review on a fake clock. Return the result, its end, the times of the questions and the new rows."""
+        self.tearDown(); self.setUp()
+        if api_base:
+            self._configure_status_address()
+        self._configure_env(wait_timeout_s=wait)
+        if placement == "claude_cloud":
+            # The same script with a status address, so only the placement can stop the question.
+            config = self.config_dir / "local-exec.json"
+            doc = json.loads(config.read_text(encoding="utf-8"))
+            doc["claude_cloud"] = {key: doc["cursor_cloud"][key] for key in ("dispatch_script", "base", "wait_timeout_s", "poll_s")}
+            config.write_text(json.dumps(doc), encoding="utf-8")
+        ledger = Ledger(self.state)
+        dres = self._dispatch_review(ledger, wait_timeout_s=wait)
+        before = len(ledger.read_events())
+        box, mono, advance = self._fake_clock()
+        asked: List[float] = []
+        pushed: List[str] = []
+
+        def status(base, agent_id, **kw):
+            self.assertEqual((base, agent_id), ("http://127.0.0.1:1", dres.dispatched_agent_id))
+            asked.append(box[0])
+            value = answer(box[0]) if callable(answer) else answer
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def slp(dt):
+            advance(dt + oversleep)
+            if push_at is not None and box[0] >= push_at and not pushed:
+                pushed.append(self._push_commit(dres.review_branch, parent_ref=self.receipt_sha, tag="grace",
+                                                files={dres.verdict_file: self._verdict_bytes(verdict, dres.nonce, self.receipt_sha)}))
+
+        with patch.object(cursor_cloud, "_fetch_cursor_agent_status", status):
+            res = self._collect_review(dres, ledger=ledger, poll_s=poll_s, now=1700000000.0, sleep_fn=slp, monotonic_fn=mono, placement=placement)
+        return res, box[0], asked, ledger.read_events()[before:]
+
+    def _assert_missing(self, res, rows) -> None:
+        self.assertEqual((res.outcome, res.approved, res.reason, res.exit_code, res.ledger_recorded), ("missing", False, "review_verdict_missing", 124, True))
+        self.assertEqual([(r["type"], r["status"], r["reason"], r["review_verdict"]) for r in rows], [("receipt", "failed", "review_verdict_missing", "missing")])
+
+    def test_ended_review_agent_without_push_is_missing_after_the_grace_time(self) -> None:
+        for status in ("FINISHED", "ERROR", "CANCELLED", "EXPIRED"):
+            with self.subTest(status=status):
+                res, end, asked, rows = self._collect_with_status(lambda now: status if now >= 30.0 else "RUNNING")
+                self._assert_missing(res, rows)
+                self.assertEqual((end, asked), (30.0 + cursor_cloud._CURSOR_FINISHED_GRACE_S, [0.0, 15.0, 30.0, 45.0, 60.0, 75.0]))
+
+    def test_late_wake_keeps_the_two_poll_rule_and_the_expiry(self) -> None:
+        for push_at in (51.0, 62.0):
+            with self.subTest(push_at=push_at):
+                res, end, asked, rows = self._collect_with_status(
+                    lambda now: "FINISHED" if now == 0 else "RUNNING", push_at=push_at, oversleep=2.0)
+                self.assertEqual(end, 62.0)
+                if push_at == 51.0:
+                    self.assertEqual((res.outcome, asked), ("approve", [0.0, 17.0, 34.0]))
+                    self.assertEqual([(r["type"], r["review_verdict"]) for r in rows], [("receipt", "approve")])
+                else:
+                    # Only the last poll sees this head.
+                    self._assert_missing(res, rows)
+                    self.assertEqual(asked, [0.0, 17.0, 34.0, 51.0])
+        # At the review expiry too, a head that only the last poll sees is missing.
+        res, end, _, rows = self._collect_with_status(
+            lambda now: "FINISHED" if now == 0 else "RUNNING", wait=60.0, push_at=62.0, oversleep=2.0)
+        self._assert_missing(res, rows)
+        self.assertEqual(end, 62.0)
+        # Past the review expiry (rec_exp), an oversleep still cannot approve a verdict that two polls saw.
+        res_late, end_late, _, rows_late = self._collect_with_status(
+            lambda now: "FINISHED" if now == 0 else "RUNNING", wait=60.0, push_at=51.0, oversleep=2.0)
+        self.assertEqual((res_late.outcome, res_late.approved, res_late.reason, end_late), ("late", False, "review_verdict_late", 62.0))
+        self.assertEqual([(r["type"], r["review_verdict"]) for r in rows_late], [("receipt", "late")])
+
+    def test_real_git_final_poll_confirms_a_head_and_never_delivers_a_new_one(self) -> None:
+        # Exact fake clock (left == 0.0 on the final poll) with real git_runner=None must not pass timeout=0.0.
+        approved, missing = ("approve", True, "review_approved"), ("missing", False, "review_verdict_missing")
+        for label, answer, wait, push_at, expected in (
+            ("ended_prev_sha", "FINISHED", 900.0, 40.0, approved),
+            ("ended_last_interval", "FINISHED", 900.0, 50.0, missing),
+            ("running_prev_sha", "RUNNING", 60.0, 40.0, approved),
+            ("running_last_interval", "RUNNING", 60.0, 50.0, missing),
+            ("error_prev_sha", "error", 60.0, 40.0, approved),
+            ("raises_prev_sha", RuntimeError("synthetic"), 60.0, 40.0, approved),
+        ):
+            with self.subTest(fake_clock=label):
+                self.tearDown(); self.setUp()
+                self._configure_status_address()
+                self._configure_env(wait_timeout_s=wait)
+                ledger = Ledger(self.state)
+                dres = self._dispatch_review(ledger, wait_timeout_s=wait)
+                staged = self._push_commit(
+                    "workro/staged-verdict", parent_ref=self.receipt_sha, tag=label,
+                    files={dres.verdict_file: self._verdict_bytes("APPROVE", dres.nonce, self.receipt_sha)},
+                )
+                self.git(self.bare_remote, "update-ref", "-d", "refs/heads/workro/staged-verdict")
+                box, mono, advance = self._fake_clock()
+                published = [False]
+
+                def status(base, agent_id, **kw):
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                def slp(dt):
+                    advance(dt)
+                    if not published[0] and box[0] >= push_at:
+                        self.git(self.bare_remote, "update-ref", f"refs/heads/{dres.review_branch}", staged)
+                        published[0] = True
+
+                with patch.object(cursor_cloud, "_fetch_cursor_agent_status", status):
+                    res = cursor_cloud.collect_cursor_cloud_review(
+                        dres, ledger=ledger, config_dir=self.config_dir, git_runner=None,
+                        poll_s=15.0, now=1700000000.0, sleep_fn=slp, monotonic_fn=mono,
+                    )
+                self.assertEqual((res.outcome, res.approved, res.reason, box[0]), (*expected, 60.0))
+
+        # Real time.monotonic / time.sleep + git_runner=None: normal sleep overshoot past deadline still confirms.
+        for label, answer, grace_s, timeout_s, publish_on_call, expected in (
+            ("ended_confirm", "FINISHED", 3.0, 30.0, 1, approved),
+            ("ended_final_interval", "FINISHED", 3.0, 30.0, 2, missing),
+            ("running_confirm", "RUNNING", 60.0, 3.0, 1, approved),
+            ("error_confirm", "error", 60.0, 3.0, 1, approved),
+            ("raises_confirm", RuntimeError("synthetic"), 60.0, 3.0, 1, approved),
+        ):
+            with self.subTest(real_clock=label):
+                self.tearDown(); self.setUp()
+                self._configure_status_address()
+                self._configure_env(wait_timeout_s=30.0)
+                ledger = Ledger(self.state)
+                dres = self._dispatch_review(ledger, wait_timeout_s=30.0)
+                staged = self._push_commit(
+                    "workro/staged-verdict", parent_ref=self.receipt_sha, tag=label,
+                    files={dres.verdict_file: self._verdict_bytes("APPROVE", dres.nonce, self.receipt_sha)},
+                )
+                self.git(self.bare_remote, "update-ref", "-d", "refs/heads/workro/staged-verdict")
+                calls = [0]
+
+                def status(base, agent_id, **kw):
+                    calls[0] += 1
+                    if calls[0] == publish_on_call:
+                        self.git(self.bare_remote, "update-ref", f"refs/heads/{dres.review_branch}", staged)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                started = time.monotonic()
+                with patch.object(cursor_cloud, "_CURSOR_FINISHED_GRACE_S", grace_s), \
+                     patch.object(cursor_cloud, "_fetch_cursor_agent_status", status):
+                    res = cursor_cloud.collect_cursor_cloud_review(
+                        dres, ledger=ledger, config_dir=self.config_dir, git_runner=None,
+                        timeout_s=timeout_s, poll_s=1.5, now=1700000000.0,
+                    )
+                self.assertGreaterEqual(time.monotonic() - started, 3.0)
+                self.assertEqual(calls[0], publish_on_call)
+                self.assertEqual((res.outcome, res.approved, res.reason), expected)
+
+    def test_status_read_uses_remaining_wait_and_cannot_trigger_a_late_git_poll(self) -> None:
+        self._configure_status_address()
+        ledger = Ledger(self.state)
+        sent = self._dispatch_review(ledger, wait_timeout_s=30.0)
+        before = len(ledger.read_events())
+        _, mono, advance = self._fake_clock()
+        polls = []
+        self._push_commit(sent.review_branch, parent_ref=self.receipt_sha, tag="late",
+                          files={sent.verdict_file: self._verdict_bytes("APPROVE", sent.nonce, self.receipt_sha)})
+
+        def git(argv, **kwargs):
+            if "ls-remote" in argv:
+                polls.append(mono())
+                if mono() == 0:
+                    return 0, f"{self.receipt_sha}\t{argv[-1]}\n".encode(), b""
+            return self._real_time_git(argv, **kwargs)
+
+        def slow_read(*args):
+            advance(1.5)
+            return json.dumps({"id": sent.dispatched_agent_id, "status": "FINISHED"}).encode()
+
+        with patch.object(cursor_cloud.urllib.request.OpenerDirector, "open") as request:
+            response = request.return_value.__enter__.return_value
+            response.headers = {}
+            response.read.side_effect = slow_read
+            res = cursor_cloud.collect_cursor_cloud_review(
+                sent, ledger=ledger, config_dir=self.config_dir, git_runner=git, timeout_s=1.0, poll_s=0.25,
+                now=1700000000.0, sleep_fn=advance, monotonic_fn=mono)
+        self._assert_missing(res, ledger.read_events()[before:])
+        self.assertEqual(request.call_args.kwargs["timeout"], 1.0)
+        self.assertEqual(polls, [0.0])
+
+    def test_review_agent_not_known_to_be_ended_waits_the_full_time(self) -> None:
+        for label, answer, api_base in (("running", "RUNNING", True), ("error", "error", True),
+                                        ("raises", RuntimeError("synthetic"), True), ("no_address", "FINISHED", False)):
+            with self.subTest(case=label):
+                res, end, asked, rows = self._collect_with_status(answer, wait=120.0, api_base=api_base)
+                self._assert_missing(res, rows)
+                self.assertEqual((end, asked), (120.0, [15.0 * n for n in range(8)] if api_base else []))
+
+    def test_verdict_pushed_in_the_grace_time_needs_two_polls(self) -> None:
+        # The last two cases see the head for the first time on the last poll, so it is not delivered.
+        for verdict, outcome, push_at, poll_s, end_at in (("APPROVE", "approve", 20.0, 15.0, 45.0), ("REJECT", "reject", 20.0, 15.0, 45.0),
+                                                          ("APPROVE", "missing", 60.0, 15.0, 60.0), ("REJECT", "missing", 60.0, 90.0, 60.0)):
+            with self.subTest(verdict=verdict, push_at=push_at, poll_s=poll_s):
+                res, end, _, rows = self._collect_with_status("FINISHED", push_at=push_at, verdict=verdict, poll_s=poll_s)
+                self.assertEqual((res.outcome, res.approved, end), (outcome, outcome == "approve", end_at))
+                if outcome == "missing":
+                    self._assert_missing(res, rows)
+                self.assertEqual([(r["type"], r["review_verdict"]) for r in rows], [("receipt", outcome)])
+
+    def test_ended_answer_near_the_present_end_does_not_extend_the_wait(self) -> None:
+        res, end, _, rows = self._collect_with_status(lambda now: "FINISHED" if now >= 90.0 else "RUNNING", wait=100.0)
+        self._assert_missing(res, rows)
+        self.assertEqual(end, 100.0)
+
+    def test_claude_cloud_review_never_asks_for_the_agent_status(self) -> None:
+        with patch.object(cursor_cloud, "review_branch_name", lambda node, nonce, placement="", real=cursor_cloud.review_branch_name: real(node, nonce, "cursor_cloud")):
+            res, end, asked, rows = self._collect_with_status("FINISHED", wait=120.0, placement="claude_cloud")
+        self.assertEqual((res.outcome, end, asked, len(rows)), ("missing", 120.0, [], 1))
+
 
 class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
     """The agy-cloud reviewer is started on the writer tip, never on the base (synthetic fixtures)."""
