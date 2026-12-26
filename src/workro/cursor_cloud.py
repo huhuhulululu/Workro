@@ -833,6 +833,7 @@ _CURSOR_API_BASE_ASSIGN_RE = re.compile(
 _CURSOR_STATUS_TIMEOUT_S = 5.0
 _CURSOR_STATUS_MAX_BYTES = 1 << 20
 _CURSOR_FINISHED_GRACE_S = 60.0
+_CURSOR_ENDED_STATUSES = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED"})
 _CURSOR_FINISHED_WITHOUT_MARKER_REASON = "cursor_finished_without_marker"
 
 
@@ -1060,8 +1061,9 @@ def _fetch_cursor_agent_status(
     config_dir: Any,
     repo_roots: Sequence[str],
     state_roots: Sequence[str],
+    remaining: Optional[Callable[[], float]] = None,
 ) -> str:
-    """Send one fixed GET <api_base>/v0/agents/<agent_id>; return 'FINISHED', 'RUNNING', or 'error'."""
+    """Send one fixed GET <api_base>/v0/agents/<agent_id>; return an ended status, 'RUNNING', or 'error'."""
     if not _valid_agent_id(agent_id):
         return "error"
     key = _read_cursor_api_key_for_status(config_dir, repo_roots=repo_roots, state_roots=state_roots)
@@ -1077,7 +1079,10 @@ def _fetch_cursor_agent_status(
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
     try:
-        with opener.open(req, timeout=_CURSOR_STATUS_TIMEOUT_S) as resp:
+        timeout = _CURSOR_STATUS_TIMEOUT_S if remaining is None else min(_CURSOR_STATUS_TIMEOUT_S, remaining())
+        if timeout <= 0:
+            return "error"
+        with opener.open(req, timeout=timeout) as resp:
             length = resp.headers.get("Content-Length")
             expected = None
             if length is not None:
@@ -1114,11 +1119,42 @@ def _fetch_cursor_agent_status(
         return "error"
     if resp_id != agent_id:
         return "error"
-    if resp_status == "FINISHED":
-        return "FINISHED"
-    if resp_status == "RUNNING":
-        return "RUNNING"
+    if resp_status == "RUNNING" or resp_status in _CURSOR_ENDED_STATUSES:
+        return resp_status
     return "error"
+
+
+def _cursor_status_fn(cfg: Mapping[str, Any], agent_id: Optional[str], *, config_dir: Any, repo_roots: Sequence[str], state_dir: str) -> Optional[Callable[..., str]]:
+    """Return the status question for one recorded agent, or None without an address or agent id."""
+    api_base = _extract_cursor_api_base(cfg.get("dispatch_script")) if agent_id is not None else None
+    if api_base is None:
+        return None
+    state_roots = _state_dir_roots(state_dir)
+
+    def query(remaining: Optional[Callable[[], float]] = None) -> str:
+        return _fetch_cursor_agent_status(api_base, agent_id, config_dir=config_dir, repo_roots=repo_roots,
+                                          state_roots=state_roots, remaining=remaining)
+
+    return query
+
+
+def _review_agent_ended(status_fn, remaining: Callable[[], float]) -> bool:
+    # urllib's timeout applies to individual socket operations. Bound the whole
+    # question as well, even if headers and body each arrive within that timeout.
+    ended = False
+
+    def ask():
+        nonlocal ended
+        with contextlib.suppress(Exception):
+            ended = status_fn(remaining) in _CURSOR_ENDED_STATUSES
+
+    reader = threading.Thread(target=ask, daemon=True)
+    try:
+        reader.start()
+    except RuntimeError:
+        return False
+    reader.join(max(0.0, min(_CURSOR_STATUS_TIMEOUT_S, remaining())))
+    return False if reader.is_alive() else ended
 
 
 def _inspect_cursor_branch(
@@ -1248,20 +1284,48 @@ def _verify_rework_base(git_cmd: str, url: str, branch: str, receipt_sha: str, s
         if rules_err or not verified_digest:
             return None, None, (rules_err or rule_bundle.RULES_UNREADABLE_REASON)
         return tip_sha, verified_digest, None
-def _poll_until_stable(git_cmd: str, url: str, br: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str], mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None, start_sha: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Wait for two equal heads. A head at start_sha is only the published start commit, not a delivery."""
+
+
+def _poll_until_stable(
+    git_cmd: str, url: str, br: str, git_runner, timeout_s: float, poll_s: float, repo_roots: Sequence[str],
+    mono: Callable[[], float], slp: Callable[[float], None], *, push_credential=None,
+    start_sha: Optional[str] = None, status_fn: Optional[Callable[[Callable[[], float]], str]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Wait for two equal heads. A head at start_sha is only the published start commit, not a delivery.
+
+    While no new head is there, status_fn is asked at each poll. The first ended answer leaves at most the grace time.
+    It changes nothing else: a head that only the last poll sees is not delivered.
+    """
     deadline, prev_sha = mono() + timeout_s, None
+
+    def remaining():
+        return deadline - mono()
+
+    def read_head():
+        timeout = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, remaining()))
+        return _poll_ls_remote(git_cmd, url, br, git_runner, timeout, repo_roots, push_credential=push_credential)
+
     while True:
         sha, poll_err = remote_dispatch.read_past_missing(
-            lambda: _poll_ls_remote(git_cmd, url, br, git_runner, min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, deadline - mono())), repo_roots, push_credential=push_credential),
-            pause_s=poll_s, deadline=deadline, mono=mono, slp=slp,
+            read_head, pause_s=poll_s, deadline=deadline, mono=mono, slp=slp,
         )
         if poll_err == remote_dispatch.COLLECT_READ_EXPIRED: return None, None
         if poll_err: return None, poll_err
         if sha == start_sha: sha = None
         if sha is not None and sha == prev_sha: return sha, None
-        if (rem := deadline - mono()) <= 0: return None, None
-        prev_sha = sha; slp(min(poll_s, rem))
+        rem = remaining()
+        if rem <= 0: return None, None
+        if sha is None and status_fn is not None:
+            if _review_agent_ended(status_fn, remaining):
+                # A later ended answer cannot move this end: the clock only goes forward.
+                deadline = min(deadline, mono() + _CURSOR_FINISHED_GRACE_S)
+            rem = remaining()
+            if rem <= 0:
+                return None, None
+        prev_sha = sha
+        slp(min(poll_s, rem))
+
+
 def _poll_cursor_branch(
     git_cmd: str, url: str, br: str, base_sha: str, expected_task: str, stale_shas: Sequence[str],
     owned_files: Sequence[str], state_dir: str, repo_roots: Sequence[str], git_runner,
@@ -2113,19 +2177,8 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
     expected_task = br[len("workro/"):] if br.startswith("workro/") else ""
     if not expected_task: return refuse("invalid_collect_args")
     status_fn: Optional[Callable[[], str]] = None
-    if eff_pl == PLACEMENT and execution.node_type != "review" and status_aid is not None:
-        api_base = _extract_cursor_api_base(cfg.get("dispatch_script"))
-        if api_base is not None:
-            state_roots = _state_dir_roots(state_dir)
-            def _query_status() -> str:
-                return _fetch_cursor_agent_status(
-                    api_base,
-                    status_aid,
-                    config_dir=config_dir,
-                    repo_roots=repo_roots,
-                    state_roots=state_roots,
-                )
-            status_fn = _query_status
+    if eff_pl == PLACEMENT and execution.node_type != "review":
+        status_fn = _cursor_status_fn(cfg, status_aid, config_dir=config_dir, repo_roots=repo_roots, state_dir=state_dir)
     last_agent_status: List[Optional[str]] = []
     poll_status_fn = status_fn
     if status_fn is not None:
@@ -2540,7 +2593,7 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
     slp, mono = (time.sleep if sleep_fn is None else sleep_fn), (time.monotonic if monotonic_fn is None else monotonic_fn)
     prep, err = _prepare_collect(ex, ledger=ledger, timeout_s=timeout_s, poll_s=poll_s, placement=placement, config_dir=config_dir, now=now, branch_override=caller_br, aid_override=aid, status_ok=st_ok, require_submit=True)
     if err or prep is None: return refuse(err or "invalid_collect_args")
-    sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, caller_br, _ = prep
+    sub_ev, cfg, lcfg, state_dir, url, repo_roots, ts, eff_pl, submit_ts, aid, tid, caller_br, status_aid = prep
     claude = eff_pl == "claude_cloud"
     rec_branch, rec_nonce, rec_sha, rec_aid, rec_vf, raw_exp = sub_ev.get("branch"), sub_ev.get("review_nonce"), sub_ev.get("receipt_sha"), sub_ev.get("dispatched_agent_id"), (sub_ev.get("review_verdict_file") or DEFAULT_REVIEW_VERDICT_FILE), sub_ev.get("expires_at")
     rec_exp = float(raw_exp) if (type(raw_exp) in (int, float) and math.isfinite(raw_exp) and raw_exp >= 0) else None
@@ -2572,6 +2625,7 @@ def collect_cursor_cloud_review(dispatch_result: Any, *, ledger: _ledger.Ledger,
         commit_sha, poll_err = _poll_until_stable(
             lcfg.git_cmd, url, rec_branch, git_runner, wait, float(cfg["poll_s"] if poll_s is None else poll_s),
             repo_roots, mono, slp, push_credential=lcfg.push_credential, start_sha=None if claude else rec_sha,
+            status_fn=None if claude else _cursor_status_fn(cfg, status_aid, config_dir=config_dir, repo_roots=repo_roots, state_dir=state_dir),
         )
         if poll_err: return refuse(poll_err)
         rec_ts = (ts + max(0.0, mono() - start_m)) if now is not None else time.time()

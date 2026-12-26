@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse, ast, json, os, posixpath, re, subprocess, sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
+from workro.accept_paths import path_within_owned_files
+
 EXIT_OK = 0
 EXIT_OUTSIDE = 3
 _MAX_COMPANION_TEST_BYTES = 1024 * 1024
@@ -63,6 +65,10 @@ def _normalize_path(raw: str, real_repo: Optional[str] = None) -> Optional[str]:
 
 def _allowed_set(allowed_files: Iterable[str], real_repo: Optional[str] = None) -> Set[str]:
     return {norm for raw in allowed_files for norm in (_normalize_path(str(raw), real_repo),) if norm}
+
+
+def _text_contains_identifier(text: str, ident: str) -> bool:
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(ident) + r"(?![A-Za-z0-9_])", text) is not None
 
 
 def extract_identifiers(
@@ -242,7 +248,18 @@ def check_scope(
     files are read (legacy behaviour).
     """
     real_repo = os.path.realpath(os.fspath(repo_root))
-    allowed = _allowed_set(allowed_files, real_repo)
+    allowed: Set[str] = set()
+    globs: List[str] = []
+    for raw in map(str, allowed_files):
+        path = _normalize_path(raw, real_repo)
+        if path is None:
+            continue
+        if any(ch in path for ch in "*?["):
+            # Keep directory globs distinct from files: pkg/*/ means pkg/*/**.
+            if raw.endswith("/"):
+                path += "/"
+            globs.append(path if os.path.isabs(raw) else raw)
+        allowed.add(path)
     if base_sha is None:
         env: Dict[str, str] = {}
         tracked: Dict[str, Any] = dict.fromkeys(_git_tracked_files(real_repo, git_cmd=git_cmd))
@@ -258,7 +275,7 @@ def check_scope(
     not_parseable_tests: List[str] = []
     candidates: List[Tuple[str, Any, bool]] = []
     for rel in sorted(tracked):
-        if rel in allowed:
+        if rel in allowed or path_within_owned_files(rel, globs):
             continue
         under_tests = bool(modules) and rel.startswith("tests/")
         if identifiers or under_tests:
@@ -278,7 +295,7 @@ def check_scope(
             continue
         text = data.decode("utf-8", errors="replace")
         for ident in identifiers:
-            if ident in text:
+            if _text_contains_identifier(text, ident):
                 outside.setdefault(ident, []).append(rel)
         if not check_test:
             continue
