@@ -985,15 +985,52 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
 
     def test_registered_stage_pin_skips_other_capped_placements(self):
         def cloud_writers(doc):
-            doc["lanes"][0]["placement"] = "agy_cloud"
-            doc["lanes"][2]["placement"] = "cursor_cloud"
+            doc["lanes"][0]["placement"] = "cursor_cloud"
+            doc["lanes"][2]["placement"] = "agy_cloud"
 
         self._edit("lanes.json", cloud_writers)
         node = self._claim_with_unreadable_ledger("cursor_cloud")
         self._edit("lanes.json", lambda doc: doc["stages"][0].update(placement_constraint="host:agy_cloud"))
-        decision = self._routed(node)
+        with patch.object(
+            slots, "unsettled_submissions_locked", wraps=slots.unsettled_submissions_locked,
+        ) as read:
+            decision = self._routed(node)
         self.assertEqual(decision["placement"], "agy_cloud")
-        self.assertEqual(self._rows(decision)["writer_b"], "placement_constraint")
+        self.assertEqual(self._rows(decision)["local_orca_worker"], "placement_constraint")
+        read.assert_not_called()
+
+    def test_capped_placement_below_min_tier_does_not_read_another_ledger(self):
+        def writers(doc):
+            doc["lanes"] = doc["lanes"][:2]
+            doc["lanes"][0].update(placement="agy_cloud", agent="agy")
+
+        def ratings(doc):
+            doc["ratings"][0]["agent"] = "agy"
+            doc["ratings"][1]["task_type"] = "implement"
+            doc["model_tiers"][doc["ratings"][0]["model"]] = "S"
+            doc["model_tiers"][doc["ratings"][1]["model"]] = "L"
+
+        self._edit("lanes.json", writers)
+        self._edit("routing.json", ratings)
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+        self._limit(max_inflight_dispatches_by_placement={"agy_cloud": 1})
+        node = self.intake_plan_claim()["node"]
+        other = Ledger(os.path.realpath(self.root / "other-state"))
+        other.append(_submit_row("other-node", "agy_cloud"))
+        _register_state(self.config_dir, other.state_dir)
+        Path(other.path).write_text("{\n", encoding="utf-8")
+
+        with patch.object(
+            slots, "unsettled_submissions_locked", wraps=slots.unsettled_submissions_locked,
+        ) as read:
+            decision = self._routed(node)
+        self.assertEqual((decision["placement"], decision["family"]), ("local", "anthropic"))
+        self.assertEqual(self._rows(decision)["local_orca_worker"], "below_min_tier")
+        read.assert_not_called()
+
+        # Once the cloud rating meets the task's min tier, routing considers it and reads the ledger.
+        self._edit("routing.json", lambda doc: doc["model_tiers"].update({doc["ratings"][0]["model"]: "L"}))
+        self.assertEqual(self._refused(node)["reason"], "seats_unreadable")
 
     def test_capped_placement_is_probed_only_if_a_writer_family_remains(self):
         def writers(doc):

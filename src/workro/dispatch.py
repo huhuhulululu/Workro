@@ -756,93 +756,26 @@ def _record_cap_wait(events: Sequence[Mapping[str, Any]], state_dir: Optional[st
         os.fsync(out.fileno())
 
 
-def _probe_agents(node, routing, review_excluded_families):
-    """Keep an agent if any of its ratings can serve the requested family choice."""
-    node_type = node.get("type")
-    excluded = frozenset()
-    if node_type == "implement":
-        error, excluded, _ = route._resolve_node_writer_stickiness(node)
-        if error:
-            return set()
-    elif node_type == "review":
-        excluded = route._parse_writer_family_list(review_excluded_families)
-        if excluded is None:
-            return set()
-        if "writer" in node or not excluded:
-            error, forbidden = route._resolve_forbidden_families(node.get("writer"), routing)
-            if error:
-                return set()
-            excluded = excluded.union(forbidden)
-
-    agents = set()
-    disabled = route._disabled_model_set(routing)
-    if disabled is None:
-        return agents
-    for rating in routing["ratings"]:
-        if not isinstance(rating, Mapping) or rating.get("task_type") != node_type:
-            continue
-        agent, family = rating.get("agent"), rating.get("family")
-        model = route._normalize_model(rating.get("model"), disabled)
-        if not isinstance(agent, str) or not route._valid_family(family) or model is None:
-            continue
-        if route._is_last_resort(rating) and not route._high_risk_review_node(node):
-            continue
-        if family in excluded or (node_type == "implement" and route.infer_family_from_model(model) in excluded):
-            continue
-        agents.add(agent)
-    return agents
-
-
-def _live_lanes(config: Mapping[str, Any], node: Mapping[str, Any], constraint: Optional[str], *,
-                excluded_lanes=(), review_excluded_families=(), now=None) -> Dict[str, str]:
-    """Probe only lanes that can serve this task under both its run and stage constraints."""
+def _live_lanes(config: Mapping[str, Any]) -> Dict[str, str]:
+    """Map the config's live lane IDs to their placements."""
     doc = config.get("lanes") if isinstance(config, Mapping) else None
     rows = doc.get("lanes") if isinstance(doc, Mapping) else None
-    if not isinstance(rows, list):
-        return {}
-    if constraint is None:
-        constraint = node.get("placement_constraint")
-    if constraint is not None:
-        error, parsed = route.parse_run_placement_constraint(constraint)
-        if error:
-            return {}  # Leave invalid pins to the router.
-        if parsed[0] != "any":
-            error, rows = route._resolve_run_constraint_lanes(parsed, rows)
-            if error:
-                return {}
-    error, stage = route._resolve_stage_constraint(node, doc)
-    node_type = node.get("type")
-    if error or not isinstance(node_type, str):
-        return {}
-    repo_policy = route.parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy"))
-    if "legacy_repo_policy" in config and config["legacy_repo_policy"] is None:
-        repo_policy = None
-    restricted = not route.may_egress(route.parse_node_egress(node, doc), repo_policy, route.parse_stage_register(doc))
-    denied = route._denied_placements_for_repo(repo_policy, node.get("repo"), config.get("limits"))
-    remote = route._resolve_orca_remote_config(config)
-    routing = config.get("routing")
-    if node_type != "vm_accept":
-        if not isinstance(routing, Mapping) or not isinstance(routing.get("ratings"), list):
-            return {}
-        agents = _probe_agents(node, routing, review_excluded_families)
+    return {
+        row["id"]: row["placement"] for row in (rows if isinstance(rows, list) else ())
+        if isinstance(row, Mapping) and row.get("status") == "live"
+        and isinstance(row.get("id"), str) and isinstance(row.get("placement"), str)
+    }
 
-    lanes = {}
-    for row in rows:
-        if not isinstance(row, Mapping) or not isinstance(row.get("agent"), str):
-            continue
-        if route._placement_rule_reason(row, restricted=restricted, constraint=stage, node_type=node_type,
-                                        orca_remote_cfg=remote, denied_placements=denied,
-                                        cursor_environments=config.get("cursor_environments")):
-            continue
-        if row["id"] in excluded_lanes or route._lane_paused(row, now):
-            continue
-        if node_type == "vm_accept":
-            if not route._vm_accept_lane(row):
-                continue
-        elif row["agent"] not in agents or route._placement_banned(row["agent"], row["placement"], routing):
-            continue
-        lanes[row["id"]] = row["placement"]
-    return lanes
+
+def _decision_lanes(answer: Mapping[str, Any]) -> Dict[str, str]:
+    """Return the lane-to-placement pairs selected by one router decision."""
+    chosen: Dict[str, str] = {}
+    for item in (answer, answer.get("second_reviewer")):
+        if not isinstance(item, Mapping): continue
+        lane, placement = item.get("lane_id"), item.get("placement")
+        if isinstance(lane, str) and isinstance(placement, str) and placement:
+            chosen[lane] = placement
+    return chosen
 
 
 def _full_lane_reasons(key: str, lanes: Mapping[str, str], kind: str, caps: slots.SlotCaps) -> Dict[str, str]:
@@ -938,8 +871,7 @@ def route_after_dispatch_failures(
         held = (Attempt.from_event(target_id, events[claim_idx]) if claim_idx >= 0 else None) or Attempt(str(target_id), str(target_id), attempt, fence)
         key = slot_key(state_dir or "", held.task, held.node, held.number, held.fence)
         kind = "light" if node.get("type") == "review" else "heavy"
-        lanes = _live_lanes(config, node, placement_constraint, excluded_lanes=excluded | quota_lanes,
-                            review_excluded_families=review_excluded_families, now=now_dt)
+        lanes = _live_lanes(config)
 
         def ask_free(required):
             """Ask until the router names a lane with a free seat, or none."""
@@ -947,17 +879,20 @@ def route_after_dispatch_failures(
                 answer = ask(*_present_full_lanes(config, lanes, full, by_lane, by_plane), required)
                 lane, placement = answer.get("lane_id"), answer.get("placement")
                 if not placement or not isinstance(lane, str): return answer
-                now_full = _full_lane_reasons(key, {lane: placement}, kind, caps)
+                chosen = _decision_lanes(answer)
+                now_full = _full_lane_reasons(key, chosen, kind, caps)
                 if not now_full: return answer
-                if lane in refused_again:
-                    rows = [*(answer.get("excluded") or ()), {"cand": lane, "reason": now_full[lane]}]
+                stuck = [lid for lid in now_full if lid in refused_again]
+                if stuck:
+                    rows = [*(answer.get("excluded") or ()), *({"cand": lid, "reason": now_full[lid]} for lid in stuck)]
                     return blocked("no_legal_candidate", rows, answer.get("readings_at"), answer.get("task_id"))
-                lanes.setdefault(lane, placement)
-                full.update(now_full)
-                refused_again.add(lane)
+                for lid, reason in now_full.items():
+                    lanes.setdefault(lid, chosen[lid])
+                    if lid in full:
+                        refused_again.add(lid)
+                    full[lid] = reason
 
         try:
-            full.update(_full_lane_reasons(key, lanes, kind, caps))
             result = ask_free(required_reviewer_families)
             if full and not result.get("placement"):
                 refused_again.clear()
