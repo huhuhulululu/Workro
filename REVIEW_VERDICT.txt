@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: f14f35e54e356a8abbc9d3ef
+SHA: 3bf1e820a00f1666cba488c22c462ddae9c546e3
+Task text and original goal match.
+Diff stays in the allowed files. The vm_free writer holds the ledger lock through the write-ahead claim, releases it at every depth for writer.execute, lets on_submit take the lock for the submit row, then reacquires it to read back an unknown submit and record the outcome.
+on_submit refuses a closed or replaced attempt with stale_fence_at_submit and writes no submit row.
+Verify: tests.test_s9_vm_writer_shared (51), tests.test_s9_vm_lease_runtime (15), tests.test_s9_vm_suitability_runner (17) passed. Extra test naming _execute_vm_free_writer: tests.test_s358_data_level.S358DataLevelTests.test_m10_explicit_none_refused_missing_key_base_and_vm_free_writer_task_level passed.
+Note: the change is about 210 lines against an approximate size of 110; size is not a blocker.
