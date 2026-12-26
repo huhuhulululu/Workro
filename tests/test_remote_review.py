@@ -801,12 +801,6 @@ class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
             self.assertIn("Trusted verdict wrapper", spec)
             sub_ok = next(ev for ev in reversed(ledger.read_events()) if ev.get("node") == "rev-wrap-ok" and ev.get("type") == "submit")
             self.assertEqual(sub_ok.get("diff_sha256"), digest)
-            git_env = {
-                **os.environ,
-                "GIT_AUTHOR_NAME": "Workro Bot", "GIT_AUTHOR_EMAIL": self.worker_email,
-                "GIT_COMMITTER_NAME": "Workro Bot", "GIT_COMMITTER_EMAIL": self.worker_email,
-            }
-
             self._push_review_verdict(worker, tip, ex_ok, digest=digest)
             child_sha = self.git(worker, "rev-parse", "HEAD")
             code, (result,), _ = self.invoke("collect", "rev-wrap-ok")
