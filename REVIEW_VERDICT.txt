@@ -1,0 +1,5 @@
+VERDICT: REJECT
+NONCE: 09f302a9e70ff4bf9f9cae46
+SHA: 114026f7629fb0825010ce4c21e27e83bdbf7395
+Finding: src/workro/cursor_cloud.py:1318 returns a head first seen after the grace deadline when the review agent has ended (`if rem <= 0: return (sha if ended else None), None`). Goal invariant: "After the first ended answer the wait goes on for at most _CURSOR_FINISHED_GRACE_S more, never beyond the present end. A verdict that arrives in this time is collected as now. If none arrives, the result and the ledger row are the ones that the end of the wait writes today: missing, review_verdict_missing." Reproducer: FINISHED at t=0, grace 60s, poll 15s, each sleep overshoots by 2s, no new head through t=51, verdict pushed at t=62. Goal result is missing / review_verdict_missing. Observed collect_cursor_cloud_review result is approve / review_approved with one receipt, end 62.0. tests/test_cloud_review_delivery.py:1157 pins that approve.
+Note: task text and original goal are the same. PYTHONPATH=src python3 -B -m unittest tests.test_cloud_review_delivery and tests.test_s9_cursor_done both passed. tests.test_collect_read_retry also passed.
