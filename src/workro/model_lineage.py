@@ -18,6 +18,10 @@ _FAMILY_ALIASES: Dict[str, str] = {
     "cursor": "cursor",
 }
 
+_VENDOR_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {"anthropic", "openai", "google", "xai", "x-ai"},
+)
+
 PREFIX_TO_FAMILY: Tuple[Tuple[str, str], ...] = (
     ("anthropic/", "anthropic"),
     ("claude", "anthropic"),
@@ -64,6 +68,28 @@ def _scan_prefixes(text: str) -> Tuple[bool, Optional[str]]:
     return True, next(iter(best_families))
 
 
+def _vendor_family_for_segment(segment: str) -> Optional[str]:
+    key = segment.strip().lower()
+    if not key:
+        return None
+    if key == "x-ai":
+        return "xai"
+    if key in _VENDOR_PATH_SEGMENTS:
+        return _FAMILY_ALIASES.get(key)
+    return None
+
+
+def _vendor_prefix_conflicts_with(path: str, model_family: str) -> bool:
+    parts = path.split("/")
+    if len(parts) < 2:
+        return False
+    for segment in parts[:-1]:
+        vendor_family = _vendor_family_for_segment(segment)
+        if vendor_family is not None and vendor_family != model_family:
+            return True
+    return False
+
+
 def infer_family_from_model(model: Any) -> Optional[str]:
     """Infer canonical lowercase model family from a model identifier, or None.
 
@@ -71,8 +97,11 @@ def infer_family_from_model(model: Any) -> Optional[str]:
     1. Strip and lowercase; return None for non-strings or blank strings.
     2. Exact match in _FAMILY_ALIASES first.
     3. Longest matching prefix in PREFIX_TO_FAMILY wins; equal-length conflicting tie -> None.
-    4. Only when the full string matches nothing, retry the prefix scan on the segment
-       after the last '/' (prefix scan only; no alias step).
+    4. When the string contains '/', and the last segment names a known model, that segment
+       decides the family (routing segments before it are ignored unless a vendor segment
+       names a different family). Equal-length prefix tie on the full string still -> None.
+    5. When the last segment names no known model, behavior matches the pre-slash rules:
+       full-string prefix scan, then prefix scan on the last segment only (no alias step).
     """
     if not isinstance(model, str):
         return None
@@ -81,12 +110,24 @@ def infer_family_from_model(model: Any) -> Optional[str]:
         return None
     if cleaned in _FAMILY_ALIASES:
         return _FAMILY_ALIASES[cleaned]
-    matched, family = _scan_prefixes(cleaned)
-    if matched:
-        return family
     if "/" in cleaned:
+        matched_full, family_full = _scan_prefixes(cleaned)
+        if matched_full and family_full is None:
+            return None
         tail = cleaned.rsplit("/", 1)[-1]
+        if tail:
+            matched_tail, tail_family = _scan_prefixes(tail)
+            if matched_tail and tail_family is not None:
+                if _vendor_prefix_conflicts_with(cleaned, tail_family):
+                    return None
+                return tail_family
+        if matched_full:
+            return family_full
         if tail:
             _, tail_family = _scan_prefixes(tail)
             return tail_family
+        return None
+    matched, family = _scan_prefixes(cleaned)
+    if matched:
+        return family
     return None
