@@ -41,6 +41,12 @@ def pr_links(repo, children):
     return [child.get("pr_url") or f"https://{ship.Hosted(repo).host}/{repo}/pull/{child['pr']}" for child in children]
 
 
+def _keep_merge_time(child, info):
+    merged_at = info.get("merged_at")
+    if info.get("merged") is True and isinstance(merged_at, str) and merged_at.strip():
+        child["merged_at"] = merged_at
+
+
 def pull_child(repo, child, deps):
     info = deps.pull(repo, child["pr"])
     if not isinstance(info, dict):
@@ -48,6 +54,7 @@ def pull_child(repo, child, deps):
     url = info.get("html_url")
     if isinstance(url, str) and url.strip():
         child["pr_url"] = url
+    _keep_merge_time(child, info)
     return info
 
 
@@ -319,11 +326,20 @@ def _record_merges_updates(journal, pull):
     if not journal.get("children"):
         return None
     work = dict(journal, merges=dict(journal.get("merges") or {}))
-    commits, _ = entry_parts._landing(work, pull)
+    children = [dict(child) for child in journal["children"]]
+    answers = {}
+
+    def keep(repo, pr):
+        answers[pr] = pull(repo, pr)
+        return answers[pr]
+
+    commits, _ = entry_parts._landing(work, keep)
     if commits is None:
         return None
-    merges = {str(child["pr"]): commit for child, commit in zip(journal["children"], commits)}
-    return dict(merges=merges)
+    for child in children:
+        _keep_merge_time(child, answers.get(child["pr"], {}))
+    merges = {str(child["pr"]): commit for child, commit in zip(children, commits)}
+    return dict(merges=merges, children=children)
 
 
 def _write_merged_journal(deps, directory, journal, updates):
