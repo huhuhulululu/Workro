@@ -5,7 +5,9 @@ helper's own documented test transport: VM_TEST_API (loopback only) plus VM_TEST
 Only ssh/scp are fakes (shared with test_suite_entry_vm). No real pool, VM or remote host.
 """
 
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,7 @@ class _Stub:
         self.routes = {}
         self.delays = {}
         self.seen = threading.Event()
+        self.release = threading.Event()
 
     def set(self, method, path, *responses, delay=0.0):
         self.routes[(method, path)] = list(responses)
@@ -60,18 +63,21 @@ class _Stub:
 def _handler(stub):
     class H(BaseHTTPRequestHandler):
         def _do(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n:
-                self.rfile.read(n)
-            delay, code, body = stub.answer(self.command, self.path)
-            if delay:
-                time.sleep(delay)
-            data = body.encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                delay, code, body = stub.answer(self.command, self.path)
+                if delay:
+                    stub.release.wait(timeout=delay)
+                data = body.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         do_GET = do_POST = do_DELETE = _do
 
@@ -122,9 +128,10 @@ class SuiteEntryRealHelperTests(unittest.TestCase):
             (r / "bin" / name).chmod(0o755)
         self.tarball = r / "tree.tar"
         subprocess.run(["tar", "-cf", str(self.tarball), "-C", str(r / "repo"), "."], check=True)
+        self._stub_server_closed = False
         self.stub = _Stub()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self.stub))
-        self.server.daemon_threads = True
+        self.server.daemon_threads = False
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.env = {
@@ -143,9 +150,16 @@ class SuiteEntryRealHelperTests(unittest.TestCase):
             "WORKRO_VM_PRECREATE_WAIT_SECS": "0",
         }
 
-    def tearDown(self):
+    def _close_stub_server(self):
+        if self._stub_server_closed:
+            return
+        self.stub.release.set()
         self.server.shutdown()
         self.server.server_close()
+        self._stub_server_closed = True
+
+    def tearDown(self):
+        self._close_stub_server()
         self._td.cleanup()
 
     def happy_create(self):
@@ -273,6 +287,29 @@ class SuiteEntryRealHelperTests(unittest.TestCase):
                 self.assertIn(proc.returncode, (30, 33), proc.stderr)
                 self.assertEqual(self.stub.requests, ["POST /machines"], "no blind second POST")
                 self.assertTrue(self.marker.exists(), "create outcome unknown: marker must stay")
+
+    def test_delayed_request_disconnect_cleans_up_without_stderr(self):
+        host, port = self.server.server_address
+        self.stub.set("POST", "/machines", (202, OP_CREATE), delay=60.0)
+        stderr_capture = io.StringIO()
+        err_prev = sys.stderr
+        sys.stderr = stderr_capture
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.connect()
+            conn.sock.sendall(
+                b"POST /machines HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+            conn.sock.close()
+            t0 = time.monotonic()
+            self._close_stub_server()
+            self.assertLess(time.monotonic() - t0, 5.0, "stub server close must finish quickly")
+            tracked = getattr(self.server, "_threads", None)
+            if tracked is not None:
+                self.assertFalse(any(t.is_alive() for t in tracked),
+                                 "no stub request threads left after close")
+            self.assertEqual(stderr_capture.getvalue(), "")
+        finally:
+            sys.stderr = err_prev
 
     def test_post_timeout_keeps_marker(self):
         self.stub.set("POST", "/machines", (202, OP_CREATE), delay=60.0)
