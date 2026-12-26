@@ -7,6 +7,7 @@ answers acquire/run/release from a scenario file, and a fake Orca worker-start r
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,10 +21,12 @@ from unittest.mock import patch
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_remote_dispatch import git_stdio_tuple, ok_runner, write_repo_policy
 from tests.synthetic_shapes import mail_address
+from tests.test_scheduler import make_node
 from tests.test_vm_adapter import _write_writer_config
 from workro import cursor_cloud, exec_local, exec_local_support, remote_dispatch, rule_bundle, vm_adapter, vm_writer_cmd
 from workro.dispatch import count_inflight_dispatches
 from workro.ledger import Ledger, LedgerError, validate_event
+from workro.scheduler import Scheduler
 
 ORCA, VM = "remote-a", "vm_free"
 LANES = (ORCA, VM)
@@ -1278,6 +1281,286 @@ class Round5SingleReadVerifySourceTests(Round3Base):
             with self.subTest(case=label):
                 self.assertEqual(remote_dispatch._remote_verify_commands(handover, node), expected)
         self.assertIsNone(remote_dispatch._pick_node_then_handover({"acceptance": []}, {"acceptance": ""}, "acceptance"))
+
+
+class LockFreeWhileVmWorksTests(Round3Base):
+    OTHER = {"type": "claim", "node": "impl-9", "graph": "task-9", "attempt": 1, "fence": 9, "timestamp": NOW}
+
+    def lock_is_free(self, ledger: Ledger) -> bool:
+        with open(ledger.lock_path, "a+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def during(self, verb: str, hook: Callable[[], None]) -> Any:
+        """Call hook just before the lease adapter's real verb: acquire is before the submit row, run after it."""
+        real = getattr(remote_dispatch._VMWriterRunLease, verb)
+
+        def wrapped(lease, *a, **k):
+            hook()
+            return real(lease, *a, **k)
+        return patch.object(remote_dispatch._VMWriterRunLease, verb, wrapped)
+
+    def test_other_ledger_gets_the_lock_while_the_writer_runs(self) -> None:
+        for verb, at in (("acquire", 1), ("run", 2)):
+            with self.subTest(verb=verb):
+                ledger = self.new_ledger()
+                other, free = Ledger(ledger.state_dir), []
+
+                def hook() -> None:
+                    free.append(self.lock_is_free(ledger))
+                    if free[-1]:
+                        with other.exclusive_lock():
+                            other.append(self.OTHER)
+
+                # dispatch_node holds the lock around the lane: it is freed too, and held again on return.
+                with self.during(verb, hook), ledger.exclusive_lock():
+                    res = self.run_lane(VM, self.record(VM), ledger)
+                    self.assertFalse(self.lock_is_free(ledger))
+                self.assertEqual(free, [True])
+                self.assertTrue(self.lock_is_free(ledger))
+                self.assert_ok(VM, res)
+                rows = self.types(ledger)
+                self.assertEqual(rows.pop(at), ("claim", None))
+                self.assertEqual(rows, [("claim", "write_ahead"), ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released")])
+                self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_outer_lock_is_restored_when_lock_file_becomes_read_only(self) -> None:
+        ledger = self.new_ledger()
+        with ledger.exclusive_lock():
+            try:
+                with self.during("release", lambda: os.chmod(ledger.lock_path, 0o400)):
+                    res = self.run_lane(VM, self.record(VM), ledger)
+            finally:
+                os.chmod(ledger.lock_path, 0o600)
+            self.assertFalse(self.lock_is_free(ledger))
+            self.assert_ok(VM, res)
+            self.assertEqual(self.types(ledger)[-2:], [("receipt", "completed"), ("worker_release", "released")])
+        self.assertTrue(self.lock_is_free(ledger))
+
+    def test_lock_that_does_not_come_back_refuses_every_later_append(self) -> None:
+        def replace_lock_file(ledger: Ledger) -> None:
+            path = Path(ledger.lock_path)
+            path.unlink()
+            path.touch()
+
+        cases = (("failed_call", OSError("synthetic lock failure"), OSError),
+                 ("interrupt", KeyboardInterrupt(), KeyboardInterrupt),
+                 ("replaced_file", None, LedgerError))
+        for label, exc, raised in cases:
+            with self.subTest(case=label):
+                ledger = self.new_ledger()
+                other, held, real_flock = Ledger(ledger.state_dir), [], fcntl.flock
+
+                def flock(fd: int, op: int) -> None:
+                    # held is the descriptor of the outer level: only its lock call after the VM fails.
+                    if exc is not None and held == [fd] and op == fcntl.LOCK_EX:
+                        raise exc
+                    real_flock(fd, op)
+
+                def on_release() -> None:
+                    if exc is None:
+                        replace_lock_file(ledger)
+
+                # Three levels: two here, as in dispatch_node and a caller of it, and the lane's own.
+                with ledger.exclusive_lock():
+                    held.append(ledger._lock_file.fileno())
+                    with ledger.exclusive_lock():
+                        with self.during("release", on_release), patch.object(fcntl, "flock", side_effect=flock), \
+                                self.assertRaises(raised):
+                            self.run_lane(VM, self.record(VM), ledger)
+                        self.assertTrue(self.lock_is_free(ledger))
+                        with self.assertRaises(LedgerError):
+                            ledger.append(self.OTHER)
+                    with self.assertRaises(LedgerError):
+                        ledger.append_many([self.OTHER])
+                # Every level ended without an error of its own; the refusal outlives them for this object only.
+                with self.assertRaises(LedgerError):
+                    ledger.append(self.OTHER)
+                self.assertTrue(self.lock_is_free(ledger))
+                self.assertEqual(self.types(other), [("claim", "write_ahead"), ("submit", "submitted")])
+                self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+                other.append(self.OTHER)
+                self.assertEqual(other.read_events()[-1], self.OTHER)
+
+    def test_interrupted_writer_gives_the_lock_back_and_outer_levels_can_append(self) -> None:
+        ledger = self.new_ledger()
+        with ledger.exclusive_lock():
+            with patch.object(remote_dispatch._VMWriterRunLease, "run", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.run_lane(VM, self.record(VM), ledger)
+            self.assertFalse(self.lock_is_free(ledger))
+            ledger.append(self.OTHER)
+        self.assertTrue(self.lock_is_free(ledger))
+        self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("submit", "submitted"), ("claim", None)])
+        self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_undecodable_ledger_at_the_last_check_keeps_the_final_gate_result(self) -> None:
+        ledger = self.new_ledger()
+
+        def write_bad_bytes() -> None:
+            with open(ledger.path, "ab") as fh:
+                fh.write(b"\xff\xfe\n")
+
+        with self.during("acquire", write_bad_bytes):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.submitted, res.reason, res.slot_kept), ("rejected", False, "final_gate_unreadable", False))
+        self.assertEqual(self.verbs(), ["acquire", "release"])
+        rows = [json.loads(line) for line in Path(ledger.path).read_bytes().splitlines() if line != b"\xff\xfe"]
+        self.assertEqual([(e["type"], e["status"], e["reason"]) for e in rows[1:]],
+                         [("receipt", "submit_not_started", "before_submit_point:final_gate_unreadable"),
+                          ("worker_release", "released", "vm_released")])
+
+    def test_pre_submit_heartbeats_do_not_replace_the_writer_claim(self) -> None:
+        ledger, rec = self.new_ledger(), self.record(VM)
+        scheduler = Scheduler([make_node(rec.node_id, rec.owned_files, graph=rec.task_id)], ledger)
+        claim = scheduler.claim(rec.node_id, now=NOW)
+
+        def heartbeat() -> None:
+            self.assertTrue(scheduler.heartbeat(rec.node_id, now=NOW, fence=claim["fence"]))
+
+        res = self.run_lane(VM, rec, ledger, pre_submit_check=heartbeat)
+        self.assert_ok(VM, res)
+        self.assertEqual(self.types(ledger), [
+            ("claim", "claimed"), ("claim", "heartbeat"), ("claim", "write_ahead"), ("claim", "heartbeat"),
+            ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released"),
+        ])
+
+    def test_policy_tightened_during_last_submit_ledger_read_prevents_run(self) -> None:
+        ledger = self.new_ledger()
+        read = ledger.read_events
+        post_claim_reads = 0
+
+        def tighten_policy():
+            nonlocal post_claim_reads
+            rows = read()
+            if rows and rows[-1].get("status") == "write_ahead":
+                post_claim_reads += 1
+                if post_claim_reads == 2:
+                    self.set_policy(local_only=True)
+            return rows
+
+        with patch.object(ledger, "read_events", side_effect=tighten_policy):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "repo_policy_local_only"))
+        self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("receipt", "submit_not_started")])
+        self.assertEqual(self.verbs(), ["acquire", "release"])
+
+    def test_second_start_of_the_same_attempt_is_refused(self) -> None:
+        for verb, reason in (("acquire", "prior_attempt_pending_claim"), ("run", "prior_attempt_pending_submit")):
+            with self.subTest(verb=verb):
+                ledger, second = self.new_ledger(), []
+
+                def hook() -> None:
+                    if not second and self.lock_is_free(ledger):
+                        second.append(None)
+                        second[0] = self.run_lane(VM, self.record(VM), Ledger(ledger.state_dir))
+
+                with self.during(verb, hook):
+                    self.assert_ok(VM, self.run_lane(VM, self.record(VM), ledger))
+                self.assertEqual([(r.status, r.reason) for r in second], [("rejected", reason)])
+                self.assertEqual(self.verbs(), ["acquire", "run", "release"])
+                self.assertEqual(len(ledger.read_events()), 4)
+
+    def test_on_submit_holds_the_ledger_lock_across_checks_and_submit_row(self) -> None:
+        ledger = self.new_ledger()
+        seen: List[Any] = []
+        in_vm = False
+
+        def on_acquire() -> None:
+            nonlocal in_vm
+            in_vm = True
+            seen.append(("acquire", self.lock_is_free(ledger)))
+
+        def pre_submit() -> None:
+            if in_vm:
+                seen.append(("pre_submit_check", self.lock_is_free(ledger)))
+
+        real_recheck = remote_dispatch._recheck_remote_egress_policy
+        real_append_submit = remote_dispatch._append_submit
+
+        def checked_recheck(*a: Any, **k: Any) -> Any:
+            if in_vm:
+                seen.append(("final_gate", self.lock_is_free(ledger)))
+            return real_recheck(*a, **k)
+
+        def checked_append_submit(*a: Any, **k: Any) -> Any:
+            if in_vm:
+                seen.append(("append_submit", self.lock_is_free(ledger)))
+            return real_append_submit(*a, **k)
+
+        with self.during("acquire", on_acquire), \
+                self.during("run", lambda: seen.append(("run", self.lock_is_free(ledger)))), \
+                patch.object(remote_dispatch, "_recheck_remote_egress_policy", side_effect=checked_recheck), \
+                patch.object(remote_dispatch, "_append_submit", side_effect=checked_append_submit), \
+                ledger.exclusive_lock():
+            res = self.run_lane(VM, self.record(VM), ledger, pre_submit_check=pre_submit)
+        self.assert_ok(VM, res)
+        self.assertEqual(seen, [
+            ("acquire", True), ("pre_submit_check", False), ("final_gate", False),
+            ("append_submit", False), ("run", True),
+        ])
+
+    def test_attempt_closed_before_submit_gets_no_submit_row(self) -> None:
+        mine = {"node": "impl-1", "graph": "task-1", "attempt": 1, "fence": 1, "timestamp": NOW}
+        unfenced = {**mine, "type": "release", "status": "attempt_failed"}
+        cases = (
+            ("closed", {**mine, "type": "receipt", "placement": VM, "state": "before_submit_point", "status": "submit_not_started"}, False),
+            ("released", {**mine, "type": "release", "status": "attempt_failed"}, False),
+            ("replaced", {**mine, "type": "claim", "attempt": 2, "fence": 2}, False),
+            ("heartbeat", {**mine, "type": "claim", "status": "heartbeat", "lease_until": NOW + 60}, True),
+            ("other_node", {**self.OTHER, "type": "release", "status": "attempt_failed"}, True),
+            ("released_without_fence", unfenced, False),
+        )
+        for label, row, submits in cases:
+            with self.subTest(case=label):
+                ledger = self.new_ledger()
+                hook = lambda: self.lock_is_free(ledger) and Ledger(ledger.state_dir).append(row)
+                rec = self.record(VM)
+                if row is unfenced:
+                    rec = dataclasses.replace(rec, fence=None)
+                with self.during("acquire", hook):
+                    res = self.run_lane(VM, rec, ledger)
+                self.assertEqual(ledger.read_events()[1], row)
+                self.assertEqual(("submit", "submitted") in self.types(ledger), submits)
+                if submits:
+                    self.assert_ok(VM, res)
+                    continue
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "stale_fence_at_submit"))
+                self.assertEqual(self.verbs(), ["acquire", "release"])
+                self.assertEqual(ledger.read_events()[-1]["reason"], "before_submit_point:stale_fence_at_submit")
+                self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_exception_after_submit_records_the_failed_rows(self) -> None:
+        ledger = self.new_ledger()
+        with patch.object(remote_dispatch._VMWriterRunLease, "run", side_effect=OSError("synthetic run failure")):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.reason, res.slot_kept), ("failed", "vm_writer_failed", False))
+        self.assertEqual([(e["type"], e.get("status"), e.get("reason")) for e in ledger.read_events()][2:],
+                         [("receipt", "failed", "vm_writer_failed: vm_entry_failed"), ("worker_release", "released", "vm_released"),
+                          ("release", "attempt_failed", "vm_writer_failed: vm_entry_failed")])
+        self.assertEqual(self.verbs(), ["acquire", "release"])
+        self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_unknown_submit_row_is_found_behind_rows_of_other_nodes(self) -> None:
+        ledger = self.new_ledger()
+        patcher, state = self.fail_append(ledger, when=_submit_batch, exc=OSError("synthetic fsync failure"), write_first=True)
+        real_read, reads = ledger.read_events, []
+
+        def failing_read():
+            if state["hits"] and len(reads) < remote_dispatch._LEDGER_READ_TRIES:
+                reads.append(1)
+                raise OSError("synthetic read failure")
+            return real_read()
+
+        other = lambda: self.lock_is_free(ledger) and Ledger(ledger.state_dir).append(self.OTHER)
+        with patcher, patch.object(ledger, "read_events", side_effect=failing_read), self.during("release", other):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.submitted, res.reason), ("failed", True, "ledger_write_failed"))
+        self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("submit", "submitted"), ("claim", None), ("receipt", "failed"),
+                                              ("worker_release", "released"), ("release", "attempt_failed")])
 
 
 if __name__ == "__main__":
