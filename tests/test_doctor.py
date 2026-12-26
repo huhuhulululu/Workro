@@ -90,12 +90,24 @@ def _live_local_lanes() -> dict:
     }
 
 
+def _write_commands(bindir: Path, *names: str) -> None:
+    for name in names:
+        path = bindir / name
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+
+
 def _clean_lanes() -> dict:
-    """The same lanes with no live seat, for modules that test other checks and install no commands."""
-    lanes = _live_local_lanes()
-    for lane in lanes["lanes"]:
-        lane["status"] = "entry_present_unprobed"
-    return lanes
+    """Supply live seats and their commands to the standalone config test modules."""
+    tmp = config_test_dir()
+    unittest.addModuleCleanup(tmp.cleanup)
+    bindir = Path(os.path.realpath(tmp.name))
+    _write_commands(bindir, "codex", "claude", "orca")
+    # The capacity fixtures also run shell scripts using bash, cat and touch.
+    path_patch = patch.dict(os.environ, PATH=os.pathsep.join((str(bindir), os.defpath)))
+    path_patch.start()
+    unittest.addModuleCleanup(path_patch.stop)
+    return _live_local_lanes()
 
 
 def _clean_limits() -> dict:
@@ -243,10 +255,7 @@ class DoctorTestBase(unittest.TestCase):
     def _install_commands(self, *names: str) -> Path:
         """Make a folder of fake executables the whole PATH; no command of the machine is reachable."""
         self._cmd_bin.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            path = self._cmd_bin / name
-            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            path.chmod(0o755)
+        _write_commands(self._cmd_bin, *names)
         os.environ["PATH"] = str(self._cmd_bin)
         return self._cmd_bin
 

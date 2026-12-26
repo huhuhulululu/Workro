@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 import os
 import re
-import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -598,27 +597,21 @@ _AGENT_SEAT_COMMANDS = {
 
 def _command_is_runnable(command: str, env: Mapping[str, str]) -> bool:
     """True for an absolute path or a bare name on PATH that ends at a regular executable file."""
-    target: Optional[str] = command
-    try:
-        if not os.path.isabs(command):
-            if "/" in command:
-                return False
-            target = shutil.which(command, path=env.get("PATH", os.environ.get("PATH", os.defpath)))
-        return bool(target) and stat.S_ISREG(os.stat(target).st_mode) and os.access(target, os.X_OK)
-    except (OSError, ValueError):
+    def executable(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    if os.path.isabs(command):
+        return executable(command)
+    search_path = env.get("PATH")
+    if not search_path or os.path.dirname(command):
         return False
+    return any(executable(os.path.join(directory, command)) for directory in search_path.split(os.pathsep))
 
 
 def _check_agent_commands(
     lanes_cfg: Mapping[str, Any], *, config_dir: Path, env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, str]]:
     """Report commands that live local seats start but this machine lacks; details hold bare names only."""
-    env = os.environ if env is None else env
-    try:
-        doc = read_config_object(Path(config_dir) / "local-exec.json")
-        config = exec_local_config._parse_local_exec_config_doc(doc)
-    except (ConfigFileError, exec_local_config.ExecLocalError):
-        return []
     agents = {
         route._norm_str(lane.get("agent"))
         for lane in lanes_cfg.get("lanes", ())
@@ -627,10 +620,20 @@ def _check_agent_commands(
     }
     if not agents:
         return []
-    orca_cmd = config.orca_cmd
-    if doc.get("entries", {}).get("orca_cmd") is None:
-        # The loader falls back to the process environment; the doctor may have been given another one.
-        orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+
+    env = os.environ if env is None else env
+    try:
+        doc = read_config_object(config_dir / "local-exec.json")
+        config = exec_local_config._parse_local_exec_config_doc(doc)
+        orca_cmd = config.orca_cmd
+        if doc.get("entries", {}).get("orca_cmd") is None:
+            # The loader uses the process environment, which may differ from the doctor's.
+            orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+        # JSON accepts unpaired surrogates that cannot be written to the CLI report.
+        orca_cmd.encode("utf-8")
+    except (ConfigFileError, exec_local_config.ExecLocalError, UnicodeError):
+        return []
+
     targets = [(f"agent {agent}", command) for agent, command in _AGENT_SEAT_COMMANDS.items() if agent in agents]
     targets.append(("orca", orca_cmd))
     return [

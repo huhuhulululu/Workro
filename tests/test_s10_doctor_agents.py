@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from tests.test_doctor import (
     DoctorTestBase,
@@ -36,16 +37,32 @@ class DoctorAgentCommandsTest(DoctorTestBase):
         self._write_json("lanes.json", lanes)
         self._write_json("limits.json", _clean_limits())
 
+    def _all_live_local_lanes(self) -> None:
+        lanes = _live_local_lanes()
+        lanes["lanes"].extend(_lane(f"{agent}-local", agent, "local") for agent in ("grok", "cursor", "agy"))
+        self._write_json("routing.json", _clean_routing())
+        self._write_json("lanes.json", lanes)
+        self._write_json("limits.json", _clean_limits())
+
     def test_all_seat_commands_present_no_finding(self) -> None:
         self._install_commands("codex", "claude", "grok", "cursor-agent", "agy", "orca")
-        self._write_json("routing.json", _clean_routing())
-        self._write_json("lanes.json", _live_local_lanes())
-        self._write_json("limits.json", _clean_limits())
+        self._all_live_local_lanes()
         self._minimal_local_exec()
 
-        payload = doctor.run_doctor(config_dir=self.cfg_dir)
+        with patch("subprocess.Popen", side_effect=AssertionError("doctor started a command")):
+            payload = doctor.run_doctor(config_dir=self.cfg_dir)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["findings"], [])
+
+    def test_cli_names_missing_commands_even_when_orca_agent_alias_exists(self) -> None:
+        self._install_commands("grok", "cursor-agent", "antigravity", "orca")
+        self._all_live_local_lanes()
+        self._write_json("local-exec.json", {"agents": {"agy": "antigravity"}})
+        code, stdout, stderr = self._invoke()
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertEqual(json.loads(stdout), {
+            "ok": False, "findings": [_finding(agent, agent) for agent in ("agy", "claude", "codex")],
+        })
 
     def test_grok_broken_symlink_directory_not_executable(self) -> None:
         self._live_grok_local_lane()
@@ -81,7 +98,7 @@ class DoctorAgentCommandsTest(DoctorTestBase):
         self.assertEqual(payload["findings"], [_finding("grok", "grok")])
 
     def test_non_live_and_non_local_skipped(self) -> None:
-        self._install_commands("orca")
+        self._install_commands()
         lanes = {
             "lanes": [
                 _lane("grok-local", "grok", "local", status="stopped"),
@@ -175,6 +192,44 @@ class DoctorAgentCommandsTest(DoctorTestBase):
         empty.mkdir()
         payload = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(empty)))
         self.assertEqual(payload["findings"], [_finding("grok", "grok"), _finding("orca", "orca")])
+
+    def test_explicit_env_without_path_cannot_use_process_commands(self) -> None:
+        self._install_commands("grok", "custom-orca")
+        self._live_grok_local_lane()
+        self._minimal_local_exec()
+        env = self._plug_env(ORCA_CLI_COMMAND="custom-orca")
+        payload = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["findings"], [_finding("grok", "grok"), _finding("orca", "custom-orca")])
+
+    def test_executable_fifo_does_not_hide_later_regular_command(self) -> None:
+        bindir = self._install_commands("grok", "orca")
+        self._live_grok_local_lane()
+        self._minimal_local_exec()
+        first = self.cap_dir / "first"
+        first.mkdir()
+        os.mkfifo(first / "grok")
+        (first / "grok").chmod(0o755)
+        env = self._plug_env(PATH=os.pathsep.join((str(first), str(bindir))))
+        self.assertEqual(doctor.run_doctor(config_dir=self.cfg_dir, env=env), {"ok": True, "findings": []})
+        (bindir / "grok").unlink()
+        payload = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+        self.assertEqual(payload, {"ok": False, "findings": [_finding("grok", "grok")]})
+
+    def test_unpaired_surrogates_in_local_exec_preserve_cli_report(self) -> None:
+        self._install_commands("grok")
+        bad_repo = {
+            "repos": {"example/project": "/projects/\ud800"},
+            "push_credential": {"host": "example.invalid", "helper": "/bin/helper"},
+        }
+        bad_command = {"entries": {"orca_cmd": "or\ud800"}}
+        for status, doc in (("stopped", bad_repo), ("live", bad_repo), ("live", bad_command)):
+            with self.subTest(status=status, doc=doc):
+                self._live_grok_local_lane(status=status)
+                self._write_json("local-exec.json", doc)
+                code, stdout, stderr = self._invoke()
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertEqual(json.loads(stdout), {"ok": True, "findings": []})
 
     def test_unreadable_or_malformed_local_exec_gives_no_finding(self) -> None:
         self._install_commands()
