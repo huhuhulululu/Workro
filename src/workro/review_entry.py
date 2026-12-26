@@ -1,12 +1,13 @@
 from __future__ import annotations
 from dataclasses import dataclass
-import json, os, stat, subprocess, time
+import json, os, signal, stat, subprocess, time
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 from .keyallow import _is_strict_command
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .schema import unique_object
 
 _MAX_BYTES = 1_048_576
+_TERM_GRACE_S = 5.0
 _STOP, _RETRY = frozenset({3, 7, 8}), frozenset({4, 5, 22})
 _PASS = frozenset({"approve", "approved"})
 _STOP_R = {3: "review_already_reviewed", 7: "review_scope_drift", 8: "review_round_cap"}
@@ -37,6 +38,24 @@ def script_lane_prefix(lane_entry: str, *, config_dir=None, env=None) -> List[st
     if not tokens or tokens[0] != script: raise ValueError("entry_binding_mismatch")
     return tokens
 
+def _signal_group(pgid: int, sig: int) -> bool:
+    try: os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError): return False  # gone, or only zombies left (EPERM on some systems)
+    return True
+
+def _end_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the script's group, SIGKILL what outlives the grace period, reap the script."""
+    alive = True
+    try:
+        alive, deadline = _signal_group(proc.pid, signal.SIGTERM), time.monotonic() + _TERM_GRACE_S
+        while alive and time.monotonic() < deadline:
+            proc.poll()  # reap the script, or its zombie keeps the group in existence
+            alive = _signal_group(proc.pid, 0)
+            if alive: time.sleep(0.02)
+    finally:  # a second interrupt during the grace period must not leave the group alive
+        if alive: _signal_group(proc.pid, signal.SIGKILL)
+        proc.wait()
+
 def run_review(*, base, cwd, findings_file, verdict_file, repo, tip, diff_sha256, config_dir=None, env=None,
                focus=None, rereview=None, runner=None, timeout=3600.0, cmd_prefix=None) -> ReviewRunResult:
     try: script, reviewer = _load_cfg(config_dir, env)
@@ -48,9 +67,12 @@ def run_review(*, base, cwd, findings_file, verdict_file, repo, tip, diff_sha256
     if focus: argv += ["--focus", focus]
     if rereview: argv += ["--rereview", rereview]
     if runner is None:
-        try: rc = subprocess.run(list(argv), cwd=cwd, env=(dict(env) if env is not None else None),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, shell=False, timeout=timeout).returncode; err = None
+        try:
+            proc = subprocess.Popen(list(argv), cwd=cwd, env=(dict(env) if env is not None else None),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, shell=False, start_new_session=True)
+            try: rc, err = proc.wait(timeout=timeout), None
+            except BaseException: _end_group(proc); raise
         except subprocess.TimeoutExpired: rc, err = None, "timeout"
         except OSError: rc, err = None, "review_exec_failed"
     else:
