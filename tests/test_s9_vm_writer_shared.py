@@ -21,10 +21,12 @@ from unittest.mock import patch
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_remote_dispatch import git_stdio_tuple, ok_runner, write_repo_policy
 from tests.synthetic_shapes import mail_address
+from tests.test_scheduler import make_node
 from tests.test_vm_adapter import _write_writer_config
 from workro import cursor_cloud, exec_local, exec_local_support, remote_dispatch, rule_bundle, vm_adapter, vm_writer_cmd
 from workro.dispatch import count_inflight_dispatches
 from workro.ledger import Ledger, LedgerError, validate_event
+from workro.scheduler import Scheduler
 
 ORCA, VM = "remote-a", "vm_free"
 LANES = (ORCA, VM)
@@ -1324,6 +1326,73 @@ class LockFreeWhileVmWorksTests(Round3Base):
                 self.assertEqual(rows.pop(at), ("claim", None))
                 self.assertEqual(rows, [("claim", "write_ahead"), ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released")])
                 self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_outer_lock_is_restored_when_lock_file_becomes_read_only(self) -> None:
+        ledger = self.new_ledger()
+        with ledger.exclusive_lock():
+            try:
+                with self.during("release", lambda: os.chmod(ledger.lock_path, 0o400)):
+                    res = self.run_lane(VM, self.record(VM), ledger)
+            finally:
+                os.chmod(ledger.lock_path, 0o600)
+            self.assertFalse(self.lock_is_free(ledger))
+            self.assert_ok(VM, res)
+            self.assertEqual(self.types(ledger)[-2:], [("receipt", "completed"), ("worker_release", "released")])
+        self.assertTrue(self.lock_is_free(ledger))
+
+    def test_failed_lock_restore_refuses_nested_appends_until_outer_lock_exits(self) -> None:
+        ledger = self.new_ledger()
+        other = Ledger(ledger.state_dir)
+
+        def replace_lock_file() -> None:
+            path = Path(ledger.lock_path)
+            path.unlink()
+            path.touch()
+
+        with ledger.exclusive_lock():
+            with self.during("release", replace_lock_file), self.assertRaises(LedgerError):
+                self.run_lane(VM, self.record(VM), ledger)
+            self.assertTrue(self.lock_is_free(ledger))
+            with other.exclusive_lock(), self.assertRaises(LedgerError):
+                ledger.append(self.OTHER)
+        self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("submit", "submitted")])
+        ledger.append(self.OTHER)
+        self.assertEqual(ledger.read_events()[-1], self.OTHER)
+
+    def test_pre_submit_heartbeats_do_not_replace_the_writer_claim(self) -> None:
+        ledger, rec = self.new_ledger(), self.record(VM)
+        scheduler = Scheduler([make_node(rec.node_id, rec.owned_files, graph=rec.task_id)], ledger)
+        claim = scheduler.claim(rec.node_id, now=NOW)
+
+        def heartbeat() -> None:
+            self.assertTrue(scheduler.heartbeat(rec.node_id, now=NOW, fence=claim["fence"]))
+
+        res = self.run_lane(VM, rec, ledger, pre_submit_check=heartbeat)
+        self.assert_ok(VM, res)
+        self.assertEqual(self.types(ledger), [
+            ("claim", "claimed"), ("claim", "heartbeat"), ("claim", "write_ahead"), ("claim", "heartbeat"),
+            ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released"),
+        ])
+
+    def test_policy_tightened_during_last_submit_ledger_read_prevents_run(self) -> None:
+        ledger = self.new_ledger()
+        read = ledger.read_events
+        post_claim_reads = 0
+
+        def tighten_policy():
+            nonlocal post_claim_reads
+            rows = read()
+            if rows and rows[-1].get("status") == "write_ahead":
+                post_claim_reads += 1
+                if post_claim_reads == 2:
+                    self.set_policy(local_only=True)
+            return rows
+
+        with patch.object(ledger, "read_events", side_effect=tighten_policy):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "repo_policy_local_only"))
+        self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("receipt", "submit_not_started")])
+        self.assertEqual(self.verbs(), ["acquire", "release"])
 
     def test_second_start_of_the_same_attempt_is_refused(self) -> None:
         for verb, reason in (("acquire", "prior_attempt_pending_claim"), ("run", "prior_attempt_pending_submit")):

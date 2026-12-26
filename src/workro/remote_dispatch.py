@@ -2014,8 +2014,10 @@ def _write_ahead_claim_row(dispatch: exec_local.DispatchRecord, placement: str, 
     return _event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(entry))
 
 
-def _append_write_ahead_claim(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, placement: str, ts: float, entry: str) -> None:
-    ledger.append(_write_ahead_claim_row(dispatch, placement, ts, entry))
+def _append_write_ahead_claim(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, placement: str, ts: float, entry: str) -> Dict[str, Any]:
+    row = _write_ahead_claim_row(dispatch, placement, ts, entry)
+    ledger.append(row)
+    return row
 
 
 def _before_submit_receipt(dispatch: Any, placement: str, ts: float, reason: str, **extra: Any) -> Dict[str, Any]:
@@ -2400,32 +2402,52 @@ def _derived_vm_writer_data_level(
     return policy._stricter_data_level(*levels)
 
 
+class _InterruptedLedgerLock:
+    """Block re-entry into an outer exclusive_lock whose flock could not be restored."""
+
+    def __init__(self, ledger: _ledger.Ledger, held, thread_lock):
+        self.ledger, self.held, self.lock = ledger, held, thread_lock
+
+    def __enter__(self):
+        self.lock.acquire()
+        if self.ledger._lock_file is self.held:
+            self.lock.release()
+            raise _ledger.LedgerError("ledger lock interrupted")
+        # The outermost scope has unwound. Resume normal acquisition on this instance.
+        self.ledger._thread_lock = self.lock
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
 @contextmanager
 def _ledger_lock_suspended(ledger: _ledger.Ledger):
     """Free the ledger lock this thread holds, at every depth, and take it back to the same depth at the end.
 
     dispatch_node holds the lock around execute_remote, so leaving only this lane's own level frees nothing."""
-    depth, held = ledger._lock_depth, ledger._lock_file
+    depth, held, thread_lock = ledger._lock_depth, ledger._lock_file, ledger._thread_lock
+    # Keep the open descriptor so restoring the caller's lock needs neither a new fd nor write access to the path.
+    fcntl.flock(held.fileno(), fcntl.LOCK_UN)
     ledger._lock_depth, ledger._lock_file = 0, None
-    try:
-        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
-    finally:
-        held.close()
-        for _ in range(depth):
-            ledger._thread_lock.release()
+    for _ in range(depth):
+        thread_lock.release()
     try:
         yield
     finally:
         for _ in range(depth):
-            ledger._thread_lock.acquire()
-        ledger._lock_depth = depth
-        fh = open(ledger.lock_path, "a+", encoding="utf-8")
+            thread_lock.acquire()
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            if not os.path.samefile(held.fileno(), ledger.lock_path):
+                raise _ledger.LedgerError("ledger lock file changed")
         except BaseException:
-            fh.close()
+            # Existing exclusive_lock scopes still unwind their original depth. Until then,
+            # a caller catching this error must not be able to append under an unlocked fd.
+            if depth > 1:
+                ledger._thread_lock = _InterruptedLedgerLock(ledger, held, thread_lock)
             raise
-        ledger._lock_file = fh
+        finally:
+            ledger._lock_file, ledger._lock_depth = held, depth
 
 
 def _vm_attempt_closed(later: Sequence[Mapping[str, Any]], dispatch: exec_local.DispatchRecord) -> bool:
@@ -2548,7 +2570,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         if pre_claim_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
             return _reject_unlinking(dispatch, pre_claim_err, spec_file, tarball)
         try:
-            _append_write_ahead_claim(ledger, dispatch, placement, ts, lease.entry)
+            claim = _append_write_ahead_claim(ledger, dispatch, placement, ts, lease.entry)
         except (_ledger.LedgerError, OSError):
             # No VM call is made. A claim that landed before the error is closed durably so a retry of
             # this attempt is not blocked by its own write-ahead claim; if that cannot be recorded
@@ -2575,15 +2597,21 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 return _FINAL_GATE_IO_REASON
 
         def submit_locked() -> Optional[str]:
-            # The last gate before the VM runs: engine recheck, the shared final policy gate, then the attempt itself.
+            # The final policy check must follow every ledger read and precede the submit row.
             try:
                 if pre_submit_check is not None and (gate_err := pre_submit_check()):
                     return gate_err
+                # The first pre_submit_check can append heartbeats before our write-ahead claim.
+                current = ledger.read_events()
+                try:
+                    after_claim = current.index(claim, len(events)) + 1
+                except ValueError:
+                    return "stale_fence_at_submit"
+                closed = _vm_attempt_closed(current[after_claim:], dispatch)
                 if gate_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
                     state["ledger_fault"] = gate_err == _FINAL_GATE_IO_REASON
                     return gate_err
-                # events was read under the lock that also wrote the claim, so the claim is row len(events).
-                if _vm_attempt_closed(ledger.read_events()[len(events) + 1:], dispatch):
+                if closed:
                     return "stale_fence_at_submit"
             except (_ledger.LedgerError, OSError):
                 state["ledger_fault"] = True
