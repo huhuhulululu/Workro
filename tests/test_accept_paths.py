@@ -42,6 +42,30 @@ class PathWithinOwnedFilesTest(unittest.TestCase):
             (".github/workflows/release/_build/ci.yml", ".GITHUB/*/release/[^a-z0-9]*/**", True),
         ))
 
+    def test_case_insensitive_ranges_keep_their_original_bounds(self) -> None:
+        self.check((
+            ("docs/_.md", "docs/[A-z].md", True),
+            ("docs/_.md", "docs/[!A-z].md", False),
+            ("docs/_.md", "docs/**/[^A-z].md", False),
+            ("docs/Z.md", "docs/[A-c].md", True),
+            ("docs/a.md", "docs/[a-Z].md", False),
+        ))
+
+    def test_case_is_ignored_per_character_across_glob_boundaries(self) -> None:
+        self.check((
+            ("docs/ΟΣ/file.md", "docs/*Σ/file.md", True),
+            ("docs/Οσ/file.md", "docs/*Σ/file.md", True),
+            ("docs/Οσ/file.md", "docs/ΟΣ/file.md", True),
+        ))
+
+    def test_class_punctuation_stays_literal_when_case_is_ignored(self) -> None:
+        self.check((
+            ("docs/]-!.md", "docs/[]A][B-][C!].MD", True),
+            ("docs/^.md", "docs/[!D^].MD", False),
+            ("docs/xA.md", "docs/*[!A-Z].md", False),
+            ("docs/xA.md", "docs/?[a-z].md", True),
+        ))
+
     def test_path_that_holds_a_star_is_matched_by_its_exact_letters(self) -> None:
         self.check((
             ("src/*", "src/a.py", False),
@@ -49,6 +73,7 @@ class PathWithinOwnedFilesTest(unittest.TestCase):
             ("src/*.py", "src/*.py", True),
             ("src/a*.py", "src", True),
             ("src/A*.py", "src/a*.py", False),
+            ("docs/A*.md", "docs/[a-z]*.md", False),
         ))
 
     def test_any_one_pattern_is_enough_and_an_invalid_one_covers_nothing(self) -> None:
