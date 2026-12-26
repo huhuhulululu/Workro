@@ -703,10 +703,14 @@ def _dispatch_seat(locks, ledger, key, *, placement, lane, kind, driver_slot):
             locks.enter_context(slots.share_driver_slot(key, placement=placement, lane=lane, kind=kind))
         elif not slots.is_held(key, placement=placement, lane=lane, kind=kind):
             raise slots.SlotError("the matching driver slot is absent", code="driver_slot_not_held")
+    # The driver holds no seat for a capped placement without a host, so dispatch takes it in every case.
+    cap_seat = not needs_seat and slots.placement_takes_cap_seat(placement)
+    if cap_seat:
+        locks.enter_context(slots.take(key, placement=placement, lane=lane, kind=kind, placement_only=True))
     if not local:
         # Local execution registers the ledger through its launch reservation.
         host_reservations.register_state_dir(ledger.state_dir)
-    return needs_seat and driver_slot is None
+    return cap_seat or (needs_seat and driver_slot is None)
 
 
 def _refuse_dispatch_seat(exc):
@@ -752,14 +756,41 @@ def _record_cap_wait(events: Sequence[Mapping[str, Any]], state_dir: Optional[st
         os.fsync(out.fileno())
 
 
-def _live_lanes(config: Mapping[str, Any]) -> Dict[str, str]:
-    """Map the config's live lane IDs to their placements."""
+def _live_lanes(config: Mapping[str, Any], node: Mapping[str, Any], constraint: Optional[str]) -> Dict[str, str]:
+    """Probe only live lanes the router can pair with this task and placement pin."""
     doc = config.get("lanes") if isinstance(config, Mapping) else None
     rows = doc.get("lanes") if isinstance(doc, Mapping) else None
+    if not isinstance(rows, list):
+        return {}
+    if constraint is None:
+        constraint = node.get("placement_constraint")
+    if constraint is not None:
+        error, parsed = route.parse_run_placement_constraint(constraint)
+        if error:
+            return {}  # Leave invalid pins to the router.
+        if parsed[0] != "any":
+            error, rows = route._resolve_run_constraint_lanes(parsed, rows)
+            if error:
+                return {}
+    rows = [row for row in rows if isinstance(row, Mapping) and row.get("status") == "live"]
+    if policy.local_only(node, config.get("repo_policy"), config.get("legacy_repo_policy"), doc):
+        rows = [row for row in rows if row.get("placement") == "local"]
+    else:
+        denied = route._denied_placements_for_repo(
+            route.parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy")),
+            node.get("repo"), config.get("limits"))
+        rows = [row for row in rows if isinstance(row.get("placement"), str) and row["placement"] not in denied]
+    routing = config.get("routing")
+    ratings = routing.get("ratings") if isinstance(routing, Mapping) else None
+    if node.get("type") == "vm_accept":
+        rows = [row for row in rows if route._vm_accept_lane(row)]
+    elif isinstance(ratings, list):
+        agents = {rating["agent"] for rating in ratings if isinstance(rating, Mapping)
+                  and rating.get("task_type") == node.get("type") and isinstance(rating.get("agent"), str)}
+        rows = [row for row in rows if isinstance(row.get("agent"), str) and row["agent"] in agents]
     return {
-        row["id"]: row["placement"] for row in (rows if isinstance(rows, list) else ())
-        if isinstance(row, Mapping) and row.get("status") == "live"
-        and isinstance(row.get("id"), str) and isinstance(row.get("placement"), str)
+        row["id"]: row["placement"] for row in rows
+        if isinstance(row.get("id"), str) and isinstance(row.get("placement"), str)
     }
 
 
@@ -856,7 +887,7 @@ def route_after_dispatch_failures(
         held = (Attempt.from_event(target_id, events[claim_idx]) if claim_idx >= 0 else None) or Attempt(str(target_id), str(target_id), attempt, fence)
         key = slot_key(state_dir or "", held.task, held.node, held.number, held.fence)
         kind = "light" if node.get("type") == "review" else "heavy"
-        lanes = _live_lanes(config)
+        lanes = _live_lanes(config, node, placement_constraint)
 
         def ask_free(required):
             """Ask until the router names a lane with a free seat, or none."""
