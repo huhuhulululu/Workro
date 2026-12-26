@@ -79,6 +79,26 @@ class LocalReviewReapTests(unittest.TestCase):
         self.assertLessEqual(review_entry._TERM_GRACE_S, 5.0)
         self.assertEqual(self._time_out('trap "" TERM;'), [signal.SIGTERM, signal.SIGKILL])
 
+    def test_sigkill_within_five_seconds_even_with_late_wakeups(self) -> None:
+        sent = {}
+        with patch.object(review_entry, "time") as clock, patch.object(os, "killpg") as killpg, \
+                patch.object(subprocess, "Popen") as popen:
+            clock.monotonic.return_value = 0.0
+
+            def sleep(delay: float) -> None:
+                clock.monotonic.return_value += delay + 0.001  # wake one millisecond late
+
+            def record_signal(pgid: int, sig: int) -> None:
+                if sig:
+                    sent[sig] = clock.monotonic()
+
+            clock.sleep.side_effect = sleep
+            killpg.side_effect = record_signal  # group survives every probe
+            popen.return_value.wait.side_effect = [subprocess.TimeoutExpired("review", 1), 0]
+            self._review("wait\n", 1)
+            popen.return_value.wait.assert_called_with()
+        self.assertLessEqual(sent[signal.SIGKILL] - sent[signal.SIGTERM], 5.0)
+
     def test_keyboard_interrupt_ends_script_and_child_and_is_raised_again(self) -> None:
         sessions = []
 

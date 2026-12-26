@@ -7,7 +7,7 @@ from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .schema import unique_object
 
 _MAX_BYTES = 1_048_576
-_TERM_GRACE_S = 5.0
+_TERM_GRACE_S = 4.9  # Reserve 100 ms of the five seconds for wakeup, the last probe and SIGKILL.
 _STOP, _RETRY = frozenset({3, 7, 8}), frozenset({4, 5, 22})
 _PASS = frozenset({"approve", "approved"})
 _STOP_R = {3: "review_already_reviewed", 7: "review_scope_drift", 8: "review_round_cap"}
@@ -47,11 +47,15 @@ def _end_group(proc: subprocess.Popen) -> None:
     """SIGTERM the script's group, SIGKILL what outlives the grace period, reap the script."""
     alive = True
     try:
-        alive, deadline = _signal_group(proc.pid, signal.SIGTERM), time.monotonic() + _TERM_GRACE_S
-        while alive and time.monotonic() < deadline:
+        deadline = time.monotonic() + _TERM_GRACE_S
+        alive = _signal_group(proc.pid, signal.SIGTERM)
+        while alive:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.02, remaining))
             proc.poll()  # reap the script, or its zombie keeps the group in existence
             alive = _signal_group(proc.pid, 0)
-            if alive: time.sleep(0.02)
     finally:  # a second interrupt during the grace period must not leave the group alive
         if alive: _signal_group(proc.pid, signal.SIGKILL)
         proc.wait()
