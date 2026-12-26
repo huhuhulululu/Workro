@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: ed84e9ddf35ac1ebe35e1974
+SHA: 114026f7629fb0825010ce4c21e27e83bdbf7395
+Scope: the task text and the original goal state the same conditions, limits and order; no departure found. Only the four allowed files change.
+Checked by reading: the three new status texts are returned only on an exact match; writers act only on FINISHED, so the new texts take the same path as error; claude_cloud reviews get no status question; the first ended answer sets the deadline once, with min() against the present end; a missing verdict still reaches the same missing / review_verdict_missing row.
+Checked by running: tests.test_cloud_review_delivery (30 OK), tests.test_s9_cursor_done (37 OK), tests.test_collect_read_retry (36 OK). The new real-clock test passed 12 of 12 runs alone, 16 of 16 with 4 copies at once and 16 of 16 with 8 copies at once on 4 cores.
+NOTE src/workro/cursor_cloud.py _poll_until_stable: when a status question uses up the rest of the wait (at most 5 s), the function returns without a last head read. A head pushed in that last window is not collected. The old code also did not collect a head first seen at the end of the wait, so this is not a regression.
+NOTE src/workro/cursor_cloud.py _poll_until_stable: a slow status question (up to 5 s) is added to the poll interval, so a head may need to arrive slightly earlier before the present end to be seen twice. Only slow or hanging status reads are affected.
+NOTE src/workro/cursor_cloud.py _poll_until_stable: after an ended answer, a head seen once on the last poll is accepted without a second equal read, and a late wake can read slightly past the grace deadline. The verdict checks and the review expiry still apply.
+NOTE tests/test_cloud_review_delivery.py test_real_git_collects_on_final_poll_for_ended_and_active_review_agent: the real-clock cases leave about 0.25 s for git work (0.6 s wait, 0.35 s poll). No failure was seen under load, but a very slow host could exceed it.
+NOTE size: the change is larger than the stated estimate of about 110 lines (342 insertions, mostly tests).
