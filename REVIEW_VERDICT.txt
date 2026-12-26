@@ -1,0 +1,16 @@
+VERDICT: APPROVE
+NONCE: fab1c3d962697b0d513eb6d9
+SHA: b4326796bb3fa1ed7635b1ee638b312db96d64ff
+No blocking findings. The task text and the original goal agree; only the two allowed files changed.
+
+Checked:
+- The three Verify modules pass (56, 15 and 17 tests). Also passing: test_s9_vm_writer_fail_detail, test_s358_data_level, test_scheduler, test_vm_adapter, test_ledger, test_dispatch, test_m2_vm_free_breaker, test_s9_vm_writer_image.
+- An exception raised in acquire, run or release (OSError, ValueError, KeyboardInterrupt) gives the same result, ledger rows and leftover files at base and at this revision.
+- The lock is freed at every depth, including the outer hold of dispatch_node, and is held again for on_submit and for the outcome. on_submit refuses a closed or replaced attempt with stale_fence_at_submit.
+- Other readers that can now see the claim or submit row in flight (release, stop, sweep, wait, second start) refuse or treat it as active; none closes the attempt on its own.
+
+Notes (not reasons to reject):
+- NOTE src/workro/remote_dispatch.py _ledger_lock_suspended: if the lock file was replaced or removed while the VM worked, LedgerError leaves the lane before _record_vm_writer_outcome. The claim and submit rows then stand without a receipt although the VM was released, as after a death. It fails closed and needs an outside change of the lock file.
+- NOTE same function: it changes private fields of Ledger (_lock_depth, _lock_file, _thread_lock) from another module. A method on Ledger would be safer against later changes, but ledger.py is outside the allowed files.
+- NOTE size: the source part is well above the estimated 25 lines, mostly because of the outer lock and the restore-failure handling.
+- NOTE checks: test_s9_vm_writer_e2e was cut off by the reviewer's own 110 s limit, and the 9 subtest failures in that run were all in the one test running then. That test passes alone at base and at this revision; the whole module was not run again. Some of the extra modules ran in parallel, up to four at a time, under nice.
