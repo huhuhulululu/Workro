@@ -1154,17 +1154,99 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 self._assert_missing(res, rows)
                 self.assertEqual((end, asked), (30.0 + cursor_cloud._CURSOR_FINISHED_GRACE_S, [0.0, 15.0, 30.0, 45.0, 60.0, 75.0]))
 
-    def test_late_wake_only_collects_a_head_seen_within_grace(self) -> None:
+    def test_late_wake_collects_within_expiry_and_rejects_past_expiry(self) -> None:
         for push_at in (51.0, 62.0):
             with self.subTest(push_at=push_at):
                 res, end, asked, rows = self._collect_with_status(
                     lambda now: "FINISHED" if now == 0 else "RUNNING", push_at=push_at, oversleep=2.0)
-                self.assertEqual(end, 62.0)
-                if push_at == 51.0:
-                    self.assertEqual((res.outcome, asked), ("approve", [0.0, 17.0, 34.0]))
-                else:
-                    self._assert_missing(res, rows)
-                    self.assertEqual(asked, [0.0, 17.0, 34.0, 51.0])
+                self.assertEqual((res.outcome, end), ("approve", 62.0))
+                self.assertEqual(asked, [0.0, 17.0, 34.0] if push_at == 51.0 else [0.0, 17.0, 34.0, 51.0])
+                self.assertEqual([(r["type"], r["review_verdict"]) for r in rows], [("receipt", "approve")])
+        # Past the review expiry (rec_exp), an oversleep still cannot approve a late verdict.
+        res_late, end_late, _, rows_late = self._collect_with_status(
+            lambda now: "FINISHED" if now == 0 else "RUNNING", wait=60.0, push_at=62.0, oversleep=2.0)
+        self.assertEqual((res_late.outcome, res_late.approved, res_late.reason, end_late), ("late", False, "review_verdict_late", 62.0))
+        self.assertEqual([(r["type"], r["review_verdict"]) for r in rows_late], [("receipt", "late")])
+
+    def test_real_git_collects_on_final_poll_for_ended_and_active_review_agent(self) -> None:
+        # Exact fake clock (left == 0.0 on the final poll) with real git_runner=None must not pass timeout=0.0.
+        for label, answer, wait, push_at in (
+            ("ended_prev_sha", "FINISHED", 900.0, 40.0),
+            ("ended_last_interval", "FINISHED", 900.0, 50.0),
+            ("running_prev_sha", "RUNNING", 60.0, 40.0),
+            ("error_prev_sha", "error", 60.0, 40.0),
+            ("raises_prev_sha", RuntimeError("synthetic"), 60.0, 40.0),
+        ):
+            with self.subTest(fake_clock=label):
+                self.tearDown(); self.setUp()
+                self._configure_status_address()
+                self._configure_env(wait_timeout_s=wait)
+                ledger = Ledger(self.state)
+                dres = self._dispatch_review(ledger, wait_timeout_s=wait)
+                staged = self._push_commit(
+                    "workro/staged-verdict", parent_ref=self.receipt_sha, tag=label,
+                    files={dres.verdict_file: self._verdict_bytes("APPROVE", dres.nonce, self.receipt_sha)},
+                )
+                self.git(self.bare_remote, "update-ref", "-d", "refs/heads/workro/staged-verdict")
+                box, mono, advance = self._fake_clock()
+                published = [False]
+
+                def status(base, agent_id, **kw):
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                def slp(dt):
+                    advance(dt)
+                    if not published[0] and box[0] >= push_at:
+                        self.git(self.bare_remote, "update-ref", f"refs/heads/{dres.review_branch}", staged)
+                        published[0] = True
+
+                with patch.object(cursor_cloud, "_fetch_cursor_agent_status", status):
+                    res = cursor_cloud.collect_cursor_cloud_review(
+                        dres, ledger=ledger, config_dir=self.config_dir, git_runner=None,
+                        poll_s=15.0, now=1700000000.0, sleep_fn=slp, monotonic_fn=mono,
+                    )
+                self.assertEqual((res.outcome, res.approved, res.reason, box[0]), ("approve", True, "review_approved", 60.0))
+
+        # Real time.monotonic / time.sleep + git_runner=None: normal sleep overshoot past deadline still collects.
+        for label, answer, grace_s, timeout_s, publish_on_call in (
+            ("ended_final_interval", "FINISHED", 0.6, 30.0, 2),
+            ("running_confirm", "RUNNING", 60.0, 0.6, 1),
+            ("error_confirm", "error", 60.0, 0.6, 1),
+            ("raises_confirm", RuntimeError("synthetic"), 60.0, 0.6, 1),
+        ):
+            with self.subTest(real_clock=label):
+                self.tearDown(); self.setUp()
+                self._configure_status_address()
+                self._configure_env(wait_timeout_s=30.0)
+                ledger = Ledger(self.state)
+                dres = self._dispatch_review(ledger, wait_timeout_s=30.0)
+                staged = self._push_commit(
+                    "workro/staged-verdict", parent_ref=self.receipt_sha, tag=label,
+                    files={dres.verdict_file: self._verdict_bytes("APPROVE", dres.nonce, self.receipt_sha)},
+                )
+                self.git(self.bare_remote, "update-ref", "-d", "refs/heads/workro/staged-verdict")
+                calls = [0]
+
+                def status(base, agent_id, **kw):
+                    calls[0] += 1
+                    if calls[0] == publish_on_call:
+                        self.git(self.bare_remote, "update-ref", f"refs/heads/{dres.review_branch}", staged)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                started = time.monotonic()
+                with patch.object(cursor_cloud, "_CURSOR_FINISHED_GRACE_S", grace_s), \
+                     patch.object(cursor_cloud, "_fetch_cursor_agent_status", status):
+                    res = cursor_cloud.collect_cursor_cloud_review(
+                        dres, ledger=ledger, config_dir=self.config_dir, git_runner=None,
+                        timeout_s=timeout_s, poll_s=0.35, now=1700000000.0,
+                    )
+                self.assertGreaterEqual(time.monotonic() - started, 0.6)
+                self.assertEqual(calls[0], publish_on_call)
+                self.assertEqual((res.outcome, res.approved, res.reason), ("approve", True, "review_approved"))
 
     def test_status_read_uses_remaining_wait_and_cannot_trigger_a_late_git_poll(self) -> None:
         self._configure_status_address()

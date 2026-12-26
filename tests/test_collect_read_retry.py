@@ -114,10 +114,12 @@ class CloudPollTests(FixtureCase):
                 self.assertEqual((out, s.now), ((None, None), timeout))
                 self.assertEqual((today, t.now), (out, s.now))
 
-    def test_review_retry_first_observing_a_head_after_grace_is_too_late(self):
-        s = Script("BBBF", "A")
+    def test_review_final_poll_keeps_positive_timeout_and_collects_head(self):
+        # Ended agent: a retry started at the grace deadline still gets >=1s and collects the head.
+        s, timeouts = Script("BBBF", "A"), []
 
         def git(argv, **kwargs):
+            timeouts.append(kwargs["timeout"])
             if s.now == 60.0:
                 s.now += 2.0
             return s.runner(argv, **kwargs)
@@ -125,7 +127,32 @@ class CloudPollTests(FixtureCase):
         out = cursor_cloud._poll_until_stable(
             "git", "url", "workro/x", git, 900.0, 15.0, (), s.mono, s.sleep,
             start_sha=SHA["B"], status_fn=lambda remaining: "FINISHED")
-        self.assertEqual((out, s.now, s.reads), ((None, None), 62.0, 5))
+        self.assertEqual((out, s.now, s.reads), ((SHA["A"], None), 62.0, 5))
+        self.assertGreaterEqual(min(timeouts), 1.0)
+
+        # Active agent: a confirming final poll that finishes past the deadline still collects.
+        s2, timeouts2 = Script("BBBAA", "A"), []
+
+        def git2(argv, **kwargs):
+            timeouts2.append(kwargs["timeout"])
+            if s2.now == 60.0:
+                s2.now += 2.0
+            return s2.runner(argv, **kwargs)
+
+        out2 = cursor_cloud._poll_until_stable(
+            "git", "url", "workro/x", git2, 60.0, 15.0, (), s2.mono, s2.sleep,
+            start_sha=SHA["B"], status_fn=lambda remaining: "RUNNING")
+        self.assertEqual((out2, s2.now, s2.reads), ((SHA["A"], None), 62.0, 5))
+        self.assertGreaterEqual(min(timeouts2), 1.0)
+
+        # Final-poll transient read failure: ended agent preserves prev_sha, active agent does not.
+        for answer, expected in (("FINISHED", (SHA["A"], None)), ("RUNNING", (None, None))):
+            with self.subTest(status=answer):
+                s3 = Script("BBBAF", "F")
+                out3 = cursor_cloud._poll_until_stable(
+                    "git", "url", "workro/x", s3.runner, 60.0, 15.0, (), s3.mono, s3.sleep,
+                    start_sha=SHA["B"], status_fn=lambda remaining, a=answer: a)
+                self.assertEqual(out3, expected)
 
     def test_d_failed_read_is_neither_stability_nor_absence(self):
         for kind in self.KINDS:

@@ -1153,8 +1153,8 @@ def _review_agent_ended(status_fn, remaining: Callable[[], float]) -> bool:
         reader.start()
     except RuntimeError:
         return False
-    reader.join(max(0.0, remaining()))
-    return ended
+    reader.join(max(0.0, min(_CURSOR_STATUS_TIMEOUT_S, remaining())))
+    return False if reader.is_alive() else ended
 
 
 def _inspect_cursor_branch(
@@ -1301,26 +1301,19 @@ def _poll_until_stable(
         return deadline - mono()
 
     def read_head():
-        left = remaining()
-        if status_fn is None:
-            left = max(1.0, left)
-        elif left < 0:
-            return None, None
-        timeout = min(accept.DEFAULT_CMD_TIMEOUT_S, left)
+        timeout = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, remaining()))
         return _poll_ls_remote(git_cmd, url, br, git_runner, timeout, repo_roots, push_credential=push_credential)
 
     while True:
         sha, poll_err = remote_dispatch.read_past_missing(
             read_head, pause_s=poll_s, deadline=deadline, mono=mono, slp=slp,
         )
-        if poll_err == remote_dispatch.COLLECT_READ_EXPIRED: return None, None
-        if poll_err: return None, poll_err
-        rem = remaining()
-        if status_fn is not None and rem < 0:
-            # Only a head already seen on time can go to the fetch that verifies its SHA.
+        if poll_err == remote_dispatch.COLLECT_READ_EXPIRED:
             return (prev_sha if ended else None), None
+        if poll_err: return None, poll_err
         if sha == start_sha: sha = None
         if sha is not None and sha == prev_sha: return sha, None
+        rem = remaining()
         # An ended agent pushes no more, so the last poll may be the first to see its head.
         if rem <= 0: return (sha if ended else None), None
         if sha is None and status_fn is not None:

@@ -696,7 +696,7 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
             ("out_of_scope", "FINISHED", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
             ("running", "RUNNING", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
             ("error", "error", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
-            *((text, text, "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,))
+            *((f"ended-{text.lower()}", text, "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,))
               for text in ("ERROR", "CANCELLED", "EXPIRED")),
         ):
             with self.subTest(case=label):
