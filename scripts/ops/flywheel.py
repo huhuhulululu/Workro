@@ -325,15 +325,20 @@ def _overall_failure_take_back(run: Run, name: str, cause: str,
     """If failed orders rose enough after the repair, return the before and after counts."""
     need = 20 if cause == "refused" else 40
     margin = 3 if need == 20 else 5
-    same = [o for o in judged_orders if o.repo.split("/")[-1] == name]
-    before = sorted([o for o in same if o.started < run.started], key=lambda o: (o.ended, o.id), reverse=True)[:need]
-    if len(before) < need:
-        return None
-    after = [o for o in same if o.started > run.ended][:need]
-    failed_before = sum(map(_order_failed, before))
-    failed_after = sum(map(_order_failed, after))
-    if failed_after - failed_before >= margin:
-        return failed_before, failed_after
+    # Loop names omit the owner. Keep each repository's judged orders in start order.
+    by_repo: Dict[str, List[Run]] = {}
+    for order in judged_orders:
+        if order.repo.split("/")[-1] == name:
+            by_repo.setdefault(order.repo, []).append(order)
+    for same in by_repo.values():
+        before = [o for o in same if o.started < run.started][-need:]
+        if len(before) < need:
+            continue
+        after = [o for o in same if o.started > run.ended][:need]
+        failed_before = sum(map(_order_failed, before))
+        failed_after = sum(map(_order_failed, after))
+        if failed_after - failed_before >= margin:
+            return failed_before, failed_after
     return None
 
 
