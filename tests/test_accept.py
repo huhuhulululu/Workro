@@ -3832,6 +3832,66 @@ class TestLocalGitIntegrationNoNetwork(AcceptTmpCase):
         self.assertFalse(acc_b.ok, "accept must refuse after worker branch deletion (requires fetch --prune)")
         self.assertEqual(acc_b.reason, "shared_git_dir")
 
+    def _fetch_clean(self, repo: Path) -> Path:
+        clean, self.clean_home, err, detail = workro_accept._ensure_and_fetch_clean_repo(
+            repo, state_dir=self.state_dir, runner=self._local_only_runner, snapshot_roots=[],
+        )
+        self.assertIsNone(err, detail)
+        assert clean is not None
+        return clean
+
+    def _reach_error(self, clean: Path, sha: str) -> Optional[str]:
+        return workro_accept._verify_tip_in_clean_repo(clean, sha, clean_home=self.clean_home, runner=self._local_only_runner)[0]
+
+    def _commit_without_ref(self, repo: Path, message: str) -> str:
+        return self._git(repo, "commit-tree", "-p", "HEAD", "-m", message, "HEAD^{tree}")
+
+    def test_tags_of_every_kind_do_not_break_the_clean_repo_fetch(self) -> None:
+        repo, tip = self._init_base_repo("main_tag_kinds")
+
+        def add_tags(suffix: str) -> None:
+            self._git(repo, "tag", "-a", "-m", "annotated", f"note{suffix}", "HEAD")
+            self._git(repo, "tag", "-a", "-m", "nested", f"nested{suffix}", f"note{suffix}")
+            self._git(repo, "tag", f"tree{suffix}", "HEAD^{tree}")
+            self._git(repo, "tag", "-a", "-m", "tree", f"note-tree{suffix}", "HEAD^{tree}")
+
+        add_tags("-1")
+        self.assertIsNone(self._reach_error(self._fetch_clean(repo), tip))
+        add_tags("-2")
+        self._git(repo, "tag", "-f", "-a", "-m", "moved", "note-1", "HEAD^{tree}")
+        clean = self._fetch_clean(repo)
+        self.assertIsNone(self._reach_error(clean, tip))
+        self.assertEqual(self._git(clean, "rev-parse", "refs/tags/src/note-1"), self._git(repo, "rev-parse", "refs/tags/note-1"))
+
+    def test_commit_only_a_tag_reaches_is_reachable_until_the_tag_is_deleted(self) -> None:
+        repo, tip = self._init_base_repo("main_tag_only")
+        for kind, options in (("annotated", ("-a", "-m", "note")), ("lightweight", ())):
+            with self.subTest(kind=kind):
+                tagged = self._commit_without_ref(repo, kind)
+                self._git(repo, "tag", *options, kind, tagged)
+                clean = self._fetch_clean(repo)
+                self.assertIsNone(self._reach_error(clean, tagged))
+                # --no-local sends only what the refs reach, so the clone shows that a cloned ref holds the commit.
+                copy = self.tmp / f"copy-{kind}"
+                self._git(self.tmp, "clone", "--no-local", "--no-checkout", str(clean), str(copy))
+                self.assertEqual(self._git(copy, "rev-parse", "--verify", f"{tagged}^{{commit}}"), tagged)
+                self._git(repo, "tag", "-d", kind)
+                self.assertEqual(self._reach_error(self._fetch_clean(repo), tagged), "unreachable_tip")
+                self.assertEqual(self._git(clean, "for-each-ref", "refs/tags"), "")
+                self.assertIsNone(self._reach_error(clean, tip))
+
+    def test_tag_ref_left_by_an_older_engine_does_not_make_a_commit_reachable(self) -> None:
+        repo, tip = self._init_base_repo("main_left_tag")
+        left = self._commit_without_ref(repo, "left")
+        self._git(repo, "tag", "old", left)
+        clean = self._fetch_clean(repo)
+        self._git(clean, "update-ref", "refs/heads/src/tags/old", left)
+        self._git(repo, "tag", "-d", "old")
+        clean = self._fetch_clean(repo)
+        self.assertEqual(self._git(clean, "rev-parse", "refs/heads/src/tags/old"), left)
+        self.assertEqual(self._reach_error(clean, left), "unreachable_tip")
+        self.assertIsNone(self._reach_error(clean, tip))
+
     def test_t3_commit_from_other_source_repo_rejected_guards_clean_repo_key_and_prune(self) -> None:
         """T3: a commit from a different source repo sharing state_dir cannot satisfy this repo's reachability (guards clean-repo key accept.py:1663 and fetch --prune accept.py:1687)."""
         repo_a = self.tmp / "repo_a_t3"

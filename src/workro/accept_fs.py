@@ -442,7 +442,7 @@ def _ensure_and_fetch_clean_repo(
                 if ierr is not None or ires is None or ires.returncode != 0:
                     return None, None, "git_error", ierr or (ires.stderr.strip() if ires else "git init --bare failed")
                 shutil.rmtree(clean_dir / "hooks", ignore_errors=True)
-            refspecs = ["+refs/heads/*:refs/heads/src/heads/*", "+refs/tags/*:refs/heads/src/tags/*"]
+            refspecs = ["+refs/heads/*:refs/heads/src/heads/*", "+refs/tags/*:refs/tags/src/*"]  # Git takes only commits below refs/heads.
             if include_source_head:
                 refspecs.append("+HEAD:refs/heads/src/HEAD")
             elif (clean_dir / "refs" / "heads" / "src" / "HEAD").is_file() or (clean_dir / "packed-refs").is_file():
@@ -468,7 +468,9 @@ def _verify_tip_in_clean_repo(
     vres, verr = _invoke_runner(runner, [git_cmd, "-C", str(clean_repo_dir), "rev-parse", "--verify", f"{tip_sha}^{{commit}}"], env=git_env)
     if verr is not None or vres is None or vres.returncode != 0 or vres.stdout.strip().lower() != tip_sha:
         return "unreachable_tip", "tip SHA is not a valid commit in the engine clean repo"
-    rres, rerr = _invoke_runner(runner, [git_cmd, "-C", str(clean_repo_dir), "for-each-ref", "--contains", tip_sha, "--count=1", "refs/heads/src"], env=git_env)
+    # Not all of refs/heads/src: an older engine left tags below refs/heads/src/tags, and no fetch prunes them.
+    fetched = ("refs/heads/src/heads", "refs/heads/src/HEAD", "refs/tags/src")
+    rres, rerr = _invoke_runner(runner, [git_cmd, "-C", str(clean_repo_dir), "for-each-ref", "--contains", tip_sha, "--count=1", *fetched], env=git_env)
     if rerr is not None or rres is None or rres.returncode != 0 or not rres.stdout.strip():
         return "unreachable_tip", "tip SHA is not reachable from any fetched ref in the engine clean repo"
     return None, None
