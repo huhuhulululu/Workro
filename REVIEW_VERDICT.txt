@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 6a3bc8916ebdb25964b855c6
+SHA: ad6050aea55f9892b56be04d8e4e84f5dc7602c2
+Task text matches the original goal.
+Repository commands stay first, order commands follow, equal commands run once, and a repository command held as a list stays that list in the pin.
+A list whose argument holds a semicolon is accepted with --verify, remains a list in the pinned policy, and reaches the handover as text.
+The old refusal for a list argument with a line break was dropped; the list parser still accepts that argument.
+Resume compares --verify with order_commands, and a pin without that key still compares with the whole command list.
+Every listed Verify command passed. Extra checks of the happy-path pin and the rework pin of verify_commands also passed.
