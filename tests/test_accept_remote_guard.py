@@ -16,7 +16,7 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from workro import accept, exec_local, ship
+from workro import accept, cli, exec_local, ship
 from workro.accept import accept_worker_result
 from workro.ledger import Ledger, validate_event
 from tests.test_accept import (
@@ -169,6 +169,15 @@ def _passing_review(ledger, writer, info, **options):
     _high_risk_evidence(ledger, writer, info, [_ANTHROPIC], risk="normal", **options)
 
 
+def _route_writer_retry(ledger, writer, model, family):
+    scheduler = cli._scheduler_for(ledger.read_events(), ledger)
+    claim = scheduler.claim(writer, now=10)
+    route = dict(type="route", node=writer, attempt=claim["attempt"], fence=claim["fence"],
+                 repo="owner/demo-repo", model=model, family=family)
+    ledger.append(route)
+    return route
+
+
 class RemoteAcceptGuardTests(unittest.TestCase):
     def _setup(self, *, extra_tip_files=None, rebased=False, rename_to=None, submit_ids=True):
         root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-rguard-")))
@@ -271,6 +280,26 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         _high_risk_evidence(ledger, "run-impl", info, [_ANTHROPIC, _GOOGLE], risk="normal",
                             verdict_override={**_REJECT, "diff_sha256": "f" * 64})
         self._assert_refused(self._call(root, info, harness, ledger), ledger, "diff_sha_mismatch")
+
+    def test_cross_family_approval_survives_routing_but_cannot_prove_a_new_submission(self):
+        root, info, harness, ledger = self._reviewed_setup()
+        failed = self._call(root, info, harness, ledger, verify=[_py("raise SystemExit(1)")])
+        self.assertEqual(failed.reason, "verify_failed")
+        route = _route_writer_retry(ledger, "run-impl", *_ANTHROPIC)
+        self.assertEqual(route["attempt"], 2)
+        result = self._call(root, info, harness, ledger)
+        self.assertTrue(result.accepted, result.decision)
+        accepted = ledger.read_events()[-1]
+        self.assertEqual((accepted["attempt"], accepted["fence"]), (1, 1))
+
+        ledger.append({**route, "type": "submit", "status": "submitted", "sha": info["tip"], "sample_ref": "ctx_retry"})
+        result = self._call(root, info, harness, ledger)
+        self.assertEqual((result.accepted, result.reason), (False, "missing_passing_review"))
+
+    def test_writer_receipt_for_another_tip_cannot_supply_the_writer_family(self):
+        root, info, harness, ledger = self._setup()
+        _passing_review(ledger, "run-impl", info, dispatch_overrides={"run-impl": {"receipt": {"commit": "f" * 40}}})
+        self._assert_refused(self._call(root, info, harness, ledger), ledger, "missing_passing_review")
 
     def test_tier_without_a_plan_comes_from_the_latest_row_with_a_risk(self):
         handover, submit = {"type": "handover", "node": "writer"}, {"type": "submit", "node": "writer", "status": "submitted"}
@@ -900,6 +929,33 @@ class OpenRemotePRTests(unittest.TestCase):
         opened = self._open()
         self.assertEqual((opened.ok, opened.reason), (False, "review_not_passing"))
         self.assertEqual(self.gh, [])
+
+    def test_routing_a_retry_cannot_turn_a_same_family_review_into_an_approval(self):
+        harness = _CloudReviewHarness(self.root / "env", push_url=self.info["bare_url"], reg_repo=self.info["reg_repo"])
+        self.ledger = Ledger(str(harness.env.state_dir))
+        self.ledger.append({"type": "claim", "node": "n-impl", "attempt": 1, "fence": 1})
+        _high_risk_evidence(self.ledger, "n-impl", self.info, [_OPENAI], risk="normal")
+
+        def check_writer():
+            return exec_local.accept_remote_writer(
+                state_dir=self.ledger.state_dir, config_dir=harness.env.config_dir, repo_key="owner/demo-repo",
+                branch=self.info["branch"], expected_base=self.info["base"], tip_sha=self.info["tip"],
+                allowed_files=["app.txt"], verify_commands=[_py("pass")], timeout_s=30.0, ledger=self.ledger, node="n-impl")
+
+        self.assertEqual(check_writer().reason, "missing_passing_review")
+        route = _route_writer_retry(self.ledger, "n-impl", *_GOOGLE)
+        self.assertEqual(route["attempt"], 2)
+        with self.subTest(step="accept"):
+            result = check_writer()
+            self.assertEqual((result.accepted, result.reason), (False, "missing_passing_review"))
+            self.assertFalse(any(e["type"] == "accept" for e in self.ledger.read_events()))
+
+        # Recheck an accept recorded by an earlier version of the guard for attempt 1.
+        with self.subTest(step="open"):
+            self._record_accept()
+            opened = self._open()
+            self.assertEqual((opened.ok, opened.reason), (False, "missing_passing_review"))
+            self.assertEqual(self.gh, [])
 
     def test_opens_once_and_rerun_does_not_create_again(self) -> None:
         r1 = self._open()

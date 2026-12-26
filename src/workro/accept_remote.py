@@ -100,8 +100,26 @@ def _writer_tier(events, node, writer):
     return next((event["risk"] for event in reversed(events)
                  if event.get("node") == node and event.get("type") in ("handover", "submit") and event.get("risk")), "normal")
 
-def _ordinary_review_error(ledger, scheduler, lineage, *, tier, node, repo, base, tip, diff):
+def _submitted_writer_family(events, completed, current, *, node, repo, tip):
+    """Resolve the writer of the submission whose attempt and fence the remote guard records."""
+    submit = next((event for event in reversed(events) if event.get("node") == node
+                   and event.get("type") == "submit" and event.get("status") == "submitted"), None)
+    if not submit or submit.get("repo") != repo or current.get("unknown"):
+        return None
+    # A later claim replaces the live lineage even before the new writer submits.
+    # Keep the completed identity, and never carry it across a newer submission.
+    writer = next((row for nid, row in reversed(completed) if nid == node), current)
+    if writer.get("submit") is not submit:
+        return None
+    recorded_tip = (writer.get("receipt") or {}).get("commit") or submit.get("commit")
+    if recorded_tip is not None and _normalize_git_sha(recorded_tip) != tip:
+        return None
+    return writer.get("family")
+
+def _ordinary_review_error(ledger, scheduler, events, *, tier, node, repo, base, tip, diff):
     """The review rule below tier high: no bound review may refuse, and only tier small may go without a passing one."""
+    completed = []
+    lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None, completed=completed)
     reviews = _revision_reviews(ledger, scheduler, lineage, node=node, repo=repo, base=base, tip=tip)
     if any(verdict["diff_sha256"] != _normalize_sha256(diff) for _, verdict in reviews):
         return "diff_sha_mismatch"
@@ -110,7 +128,7 @@ def _ordinary_review_error(ledger, scheduler, lineage, *, tier, node, repo, base
     if tier == "small":
         return None
     # Without a known writer family no review can be shown to come from another one.
-    writer_family = lineage.get(node, {}).get("family")
+    writer_family = _submitted_writer_family(events, completed, lineage.get(node, {}), node=node, repo=repo, tip=tip)
     if not writer_family or not any(family and family != writer_family for family, _ in reviews):
         return "missing_passing_review"
     return None
@@ -134,12 +152,12 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     if err:
         return [], err
     writer = scheduler.nodes.get(node) if scheduler else None
+    if not _writer_requires_high_risk_reviews(events, node, writer):
+        return [], _ordinary_review_error(ledger, scheduler, events, tier=_writer_tier(events, node, writer),
+                                          node=node, repo=repo, base=base, tip=tip, diff=diff)
     lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
     writer_state = lineage.get(node, {})
     writer_submit = writer_state.get("submit", {})
-    if not _writer_requires_high_risk_reviews(events, node, writer):
-        return [], _ordinary_review_error(ledger, scheduler, lineage, tier=_writer_tier(events, node, writer),
-                                          node=node, repo=repo, base=base, tip=tip, diff=diff)
     writer_family = writer_state.get("family")
     writer_receipt = writer_state.get("receipt")
     if not writer or not writer_family or not writer_receipt or writer_submit.get("repo") != repo or _normalize_sha256(diff) is None:
