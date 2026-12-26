@@ -57,7 +57,8 @@ ORDER_TASK_ID = "order"
 PLAN_MARKER = ".plan-complete.json"
 _ORDER_FILES = (f"{ORDER_TASK_ID}.md", f"{ORDER_TASK_ID}.json", PLAN_MARKER)
 _ORDER_PREFIXES = ("Tier:", "Repo:", "Allowed files:", "Verify:", "Title:", "Size:")
-_ORDER_TIERS = ("normal", "high")
+_ORDER_TIERS = ("small", "normal", "high")
+_JS_TEST_EXTS = frozenset(("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"))
 _ORDER_REPO_RE = re.compile(r"[^\s/]+/[^\s/]+")
 _ORDER_SIZE_RE = re.compile(r"Size: about (0|[1-9][0-9]*) lines.*", re.DOTALL)
 # Keep the default Python JSON integer limit even on builds without one.
@@ -79,6 +80,19 @@ class SplitRefused(Exception):
 
     def as_dict(self) -> Dict[str, Any]:
         return {"ok": False, "kind": self.kind, "finding": self.message}
+
+
+class RevisionBrief(str):
+    """Identify the second request to reply sources even when the goal quotes a revision heading."""
+
+
+def _revision_brief(brief: str, refusal: SplitRefused, original: Optional[str] = None) -> RevisionBrief:
+    print(f"split plan refused ({refusal.kind}), asking for one revision", file=sys.stderr)
+    return RevisionBrief(
+        f"{brief}\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
+        f"Finding ({refusal.kind}): {refusal.message}\n"
+        + (f"\nRefused plan:\n{original}\n" if original is not None else "")
+    )
 
 
 def default_skill_path() -> Path:
@@ -163,6 +177,8 @@ def parse_plan_reply(reply: Any) -> Dict[str, Any]:
             doc = json.loads(text, object_pairs_hook=plan_check._no_dup_object_pairs)
         except ValueError:
             continue
+        except RecursionError as exc:
+            raise SplitRefused("invalid_plan_reply", "plan JSON is too deeply nested") from exc
         if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
             return doc
         raise SplitRefused("invalid_plan_reply", "decompose reply must be one JSON object with a 'tasks' list")
@@ -272,25 +288,80 @@ def _apply_repo_policy(
     return notices
 
 
-def _check_plan(plan: Mapping[str, Any], repo: str) -> None:
+def _check_order_verify(tasks: Sequence[Dict[str, Any]], paths: Sequence[Path]) -> None:
+    """Pin the validated commands on the candidate before a later checkout edit can change them."""
+    from workro.accept_scope import _parse_policy_command
+
+    specs = {path.stem: path for path in paths}  # Emission follows dependency order.
+    for task in tasks:
+        if task["verify"] == "auto":
+            spec = json.loads(specs[task["id"]].read_bytes())
+            if not any("-m unittest " in command for command in spec["verify"]):
+                raise SplitRefused("auto_verify_unavailable", f"plan_check: {task['id']}: auto derived no unittest command")
+            task["verify"] = spec["verify"]
+            continue
+        for command in task["verify"]:
+            argv, _, _ = _parse_policy_command(command)
+            if argv and argv[0] == "auto":
+                raise ValueError(f"{task['id']}: supply a verify command instead of the word auto")
+
+
+def _check_plan(plan: Mapping[str, Any], repo: str, *, auto_order: bool = False) -> None:
     """Run plan_check's emit validation into a throwaway directory."""
     with tempfile.TemporaryDirectory(prefix="workro-split-check-") as staging:
         try:
-            plan_check.emit_task_specs(plan, staging, checkout=repo)
+            paths = plan_check.emit_task_specs(plan, staging, checkout=repo)
+            if auto_order:
+                _check_order_verify(plan["tasks"], paths)
         except ValueError as exc:
             message = f"plan_check: {exc}"
             raise SplitRefused(_finding_kind(message, exc), message) from exc
 
 
+def _collect_plan_check(plan: Mapping[str, Any], repo: str, *, auto_order: bool = False) -> Optional[SplitRefused]:
+    try:
+        _check_plan(plan, repo, auto_order=auto_order)
+    except SplitRefused as exc:
+        return exc
+    return None
+
+
+def _has_task_form(task: Any, repo: str) -> bool:
+    """Whether plan_check accepts the id, the prompt and the allowed files of this task alone."""
+    if not isinstance(task, dict):
+        return False
+    own = {field: task.get(field) for field in ("id", "task_prompt", "allowed_files")}
+    # The other fields are neutral; plan_check runs no command check on a vm_accept task.
+    neutral = {"title": "form", "type": "vm_accept", "verify": ["form"], "risk": "small", "depends_on": []}
+    return _collect_plan_check({"tasks": [{**neutral, **own}]}, repo) is None
+
+
+def _collect_scope_check(tasks: Sequence[Any], repo: str, base_sha: str) -> Optional[SplitRefused]:
+    try:
+        _check_scope({"tasks": tasks}, repo, base_sha)
+    except SplitRefused as exc:
+        return exc
+    return None
+
+
 def _check_candidate(
     plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
+    *, auto_order: bool = False,
 ) -> tuple[Dict[str, Any], List[str]]:
+    """Run the plan check and the scope check; one refusal carries the findings of both."""
     # Keep the model's declared risk available when the order replaces its allowed files.
     tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
     candidate = {**plan, "tasks": tasks}
     notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
-    _check_plan(candidate, repo_path)
-    _check_scope(candidate, repo_path, base_sha)
+    plan_exc = _collect_plan_check(candidate, repo_path, auto_order=auto_order)
+    if plan_exc is not None:
+        tasks = [task for task in tasks if _has_task_form(task, repo_path)]
+    scope_exc = _collect_scope_check(tasks, repo_path, base_sha)
+    if plan_exc is not None and scope_exc is not None:
+        # The kind of the plan check keeps scope_unverified from hiding its finding.
+        raise SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
+    if plan_exc is not None or scope_exc is not None:
+        raise plan_exc or scope_exc
     return candidate, notices
 
 
@@ -388,6 +459,7 @@ def split_goal(
 
     # Match parse_order's LF boundaries before normalizing newlines for the cached brief.
     _refuse_sensitive_verify_lines(goal_text)
+    auto_order = "Verify: auto" in goal_text.split("\n")
     goal_text = goal_text.replace("\r\n", "\n").replace("\r", "\n")
 
     node = decompose_node(repo_id if repo_id is not None else repo_path, risk=risk)
@@ -398,20 +470,22 @@ def split_goal(
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
     decision = route_decompose(route_fn, node)
     for attempt in (1, 2):
-        plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+        try:
+            plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+        except SplitRefused as exc:
+            if exc.kind != "invalid_plan_reply" or attempt == 2:
+                raise
+            brief = _revision_brief(brief, exc)
+            continue
         # Preserve the model's plan before policy fills in fields. The brief keys the worker cache.
         original = json.dumps(plan, sort_keys=True)
         try:
-            model_plan, notices = _check_candidate(plan, node["repo"], data_level, repo_path, base_sha)
+            model_plan, notices = _check_candidate(plan, node["repo"], data_level, repo_path, base_sha, auto_order=auto_order)
             break
         except SplitRefused as exc:
             if attempt == 2 or exc.kind in _RAISED_AT_ONCE:
                 raise
-            print(f"split plan refused ({exc.kind}), asking for one revision", file=sys.stderr)
-            brief += (
-                "\n# Revise the plan\n\nFix the finding and return the complete corrected plan JSON.\n\n"
-                f"Finding ({exc.kind}): {exc.message}\n\nRefused plan:\n{original}\n"
-            )
+            brief = _revision_brief(brief, exc, original)
     kept = _keep_order_text(plan, goal, repo_path, base_sha, repo_id=node["repo"], risk=risk, data_level=data_level)
     if kept is None:
         plan = _with_goal(model_plan, goal_text)
@@ -453,13 +527,36 @@ def _keep_order_text(
             "risk": max(model_task["risk"], order_task["risk"], key=_VALID_RISKS.index)}
     kept = {**plan, "tasks": [task]}
     try:
-        return _check_candidate(kept, repo_id, data_level, repo_path, base_sha)
+        return _check_candidate(kept, repo_id, data_level, repo_path, base_sha, auto_order=order_task["verify"] == "auto")
     except SplitRefused as exc:
         if exc.kind in _RAISED_AT_ONCE:
             raise
+        if exc.kind == "auto_verify_unavailable":
+            return None
         reason = " ".join(exc.message.split())
         print(f"order text not kept ({exc.kind}): {reason}; using the plan of the model", file=sys.stderr)
         return None
+
+
+def _is_colocated_test(path: str, allowed: set[str]) -> bool:
+    """True when path is a test file paired with a listed source file in the same folder."""
+    parent, sep, name = path.rpartition("/")
+    if name.startswith("test_") and name.endswith(".py"):
+        return f"{parent}{sep}{name[len('test_'):]}" in allowed
+    stem, _, ext = name.rpartition(".")
+    source, _, marker = stem.rpartition(".")
+    if not source or marker not in ("test", "spec") or ext not in _JS_TEST_EXTS:
+        return False
+    return f"{parent}{sep}{source}.{ext}" in allowed
+
+
+def _count_order_source_files(paths: Sequence[str]) -> int:
+    allowed = set(paths)
+    return sum(
+        1
+        for path in paths
+        if not path.startswith("tests/") and not path.endswith(".md") and not _is_colocated_test(path, allowed)
+    )
 
 
 def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
@@ -475,12 +572,19 @@ def _order_title(lines: Sequence[str], explicit: Optional[str]) -> str:
     return nonempty[0]
 
 
-def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False) -> Optional[Dict[str, Any]]:
+def parse_order(
+    goal: bytes,
+    *,
+    repo_id: str,
+    risk: str,
+    any_size: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
     ``any_size`` skips only the rule on size, globs and the number of source files.
     Only exact lines count. A line that starts like an order line but does not match is
-    another form, so the whole goal goes to the model. Nothing is guessed or refused here."""
+    another form, so the whole goal goes to the model. Nothing is guessed or refused here.
+    A single ``Verify: auto`` stays the text ``auto``; the caller with the checkout decides on it."""
     if risk not in _ORDER_TIERS or not _ORDER_REPO_RE.fullmatch(repo_id):
         return None
     try:
@@ -534,18 +638,20 @@ def parse_order(goal: bytes, *, repo_id: str, risk: str, any_size: bool = False)
         found.update(fields)
     if not verify or not {"tier", "repo", "allowed_files"} <= found.keys():
         return None
+    if "auto" in verify and verify != ["auto"]:
+        return None
     if not any_size and ("est_lines" not in found or found["est_lines"] > 100):
         paths = found["allowed_files"]
         if any(plan_check._has_glob(path) or path.endswith("/") for path in paths):
             return None
-        if sum(not path.startswith("tests/") and not path.endswith(".md") for path in paths) > 1:
+        if _count_order_source_files(paths) > 1:
             return None
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
         "title": _order_title(lines, found.get("title")),
         "task_prompt": text,
         "allowed_files": found["allowed_files"],
-        "verify": verify,
+        "verify": "auto" if verify == ["auto"] else verify,
         "risk": risk,
         "depends_on": [],
     }
@@ -576,21 +682,24 @@ def publish_order(
 ) -> Optional[List[Path]]:
     """Check a ``parse_order`` plan like a model plan and publish it, with the marker last.
 
-    Return None, with nothing written, when a check fails. A policy that cannot be derived
+    Return None, with nothing written, when a check fails or when plan_check derives no unittest
+    command for ``Verify: auto``. A policy that cannot be derived
     raises SplitRefused, as it does before a model is asked. So does a list of high-risk paths
     that cannot be trusted, and a scope check without an answer: a resume can check the same order again."""
     tasks = plan.get("tasks") or []
-    if tasks and isinstance(tasks[0], dict):
-        prompt = tasks[0].get("task_prompt")
-        if isinstance(prompt, str):
-            _refuse_sensitive_verify_lines(prompt)
+    order = tasks[0] if tasks and isinstance(tasks[0], dict) else {}
+    prompt = order.get("task_prompt")
+    if isinstance(prompt, str):
+        _refuse_sensitive_verify_lines(prompt)
     repo_path, out = os.path.realpath(os.fspath(repo)), Path(out_dir)
     data_level, _ = _derive_split_data_level(repo_id)
     try:
-        plan, notices = _check_candidate(plan, repo_id, data_level, repo_path, base_sha)
+        plan, notices = _check_candidate(plan, repo_id, data_level, repo_path, base_sha, auto_order=order.get("verify") == "auto")
     except SplitRefused as exc:
         if exc.kind in _RAISED_AT_ONCE:
             raise
+        if exc.kind == "auto_verify_unavailable":
+            return None
         print(f"order not passed through ({exc.kind}): {exc.message}; asking the model", file=sys.stderr)
         return None
     try:

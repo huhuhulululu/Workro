@@ -70,6 +70,21 @@ class OrderTextKeptTests(IntakeSplitTests):
                 self._run(*lines, tasks=[self._model_task(risk=model)], risk=order)
                 self.assertEqual(self._spec()["risk"], expected)
 
+    def test_kept_order_uses_the_auto_commands_it_checked(self):
+        test = self.repo / "tests/test_beta.py"
+        test.write_text("from pkg import beta\n", encoding="utf-8")
+        check = intake_split._check_scope
+
+        def edit_after_order_check(plan, repo, base):
+            check(plan, repo, base)
+            if plan["tasks"][0]["task_prompt"].startswith(self.TIER):
+                test.write_text("import unittest\n", encoding="utf-8")
+
+        with mock.patch.object(intake_split, "_check_scope", side_effect=edit_after_order_check):
+            self._run(self.TIER, "Allowed files: src/pkg/alpha.py, src/pkg/beta.py", "Verify: auto")
+        self.assertEqual((self.out / "alpha.md").read_bytes(), self.goal.read_bytes())
+        self.assertEqual(self._spec()["verify"], ["PYTHONPATH=src python3 -B -m unittest tests.test_beta"])
+
     def test_two_tasks_get_the_goal_below_the_words_of_the_model(self):
         tasks = [self._model_task(), _task("beta", ["src/pkg/beta.py"])]
         self._run(*self.ORDER, tasks=tasks)

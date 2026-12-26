@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests._helpers_cli_run import any_stages, ensure_bare, git_identity_env, plane_limits, policy_docs, readings_without_valid, write_exec, write_json_docs
+from tests.cli_harness import write_synthetic_repo_policy
 from tests.test_s1b_entry import pause_after_drive
 from tests.test_s9_intake_split import _task
 from tests.test_workro_run import FAKE_CAPACITY_SCRIPT
@@ -1715,11 +1716,47 @@ class GoOrderPassTests(GoEndToEndTests):
                 self._assert_model(self._start(*lines))
 
     def test_c_other_tier_or_repository_asks_the_model(self):
-        for lines, risk in ((self.ORDER, "high"), (self.ORDER, "small"),
-                            ((self.ONE, f"Tier: small. Repo: {REPO}.", self.FILES, self.VERIFY), "small"),
+        small_order = (self.ONE, f"Tier: small. Repo: {REPO}.", self.FILES, self.VERIFY)
+        self._assert_passed(self._start(*small_order, risk="small"))
+        for lines, risk in ((self.ORDER, "high"), (self.ORDER, "small"), (small_order, "normal"),
                             ((self.ONE, "Tier: normal. Repo: other/repo.", self.FILES, self.VERIFY), "normal")):
             with self.subTest(lines=lines[1], risk=risk):
                 self._assert_model(self._start(*lines, risk=risk))
+
+    def test_verify_auto_passes_when_the_checkout_gives_a_unittest_command(self):
+        order = (self.ONE, self.TIER, self.FILES, "Verify: auto")
+        self._assert_model(self._start(*order))  # Only the leak scan is derived.
+        test = self.target / "tests/test_alpha.py"
+        test.write_text("import unittest\nfrom pkg import alpha\n", encoding="utf-8")
+        self._git(self.target, "add", "."); self._git(self.target, "commit", "-q", "-m", "test")
+        self._git(self.target, "push", "-q", "origin", "main")
+        run_dir = self._start(*order)
+        self._assert_passed(run_dir)
+        self.assertEqual(json.loads(self._plan(run_dir)["order.json"])["verify"],
+                         ["PYTHONPATH=src python3 -B -m unittest tests.test_alpha", "python3 scripts/leak_scan.py"])
+        self._assert_model(self._start(*order, "Verify: echo two"))
+
+    @mock.patch.object(entry, "GO_REPOS", ())
+    def test_verify_auto_publishes_the_checked_commands_to_drive(self):
+        write_synthetic_repo_policy(self.cfg, REPO, entry={"repo_class": "normal", "local_only": True, "no_self_merge": True})
+        (self.target / "scripts/leak_scan.py").unlink()
+        test = self.target / "tests/test_alpha.py"
+        test.write_text("from pkg import alpha\n", encoding="utf-8")
+        self._git(self.target, "add", ".")
+        self._git(self.target, "commit", "-q", "-m", "test imports alpha")
+        self._git(self.target, "push", "-q", "origin", "main")
+        check = intake_split._check_scope
+
+        def edit_after_check(plan, repo, base):
+            check(plan, repo, base)
+            (Path(repo) / "tests/test_alpha.py").write_text("import unittest\n", encoding="utf-8")
+
+        with mock.patch.object(intake_split, "_check_scope", side_effect=edit_after_check):
+            run_dir = self._start(self.ONE, self.TIER, self.FILES, "Verify: auto")
+        self._assert_passed(run_dir)
+        expected = ["PYTHONPATH=src python3 -B -m unittest tests.test_alpha"]
+        self.assertEqual(json.loads(self._plan(run_dir)["order.json"])["verify"], expected)
+        self.assertEqual(json.loads((run_dir / "order.spec.json").read_bytes())["verify"], expected)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_d_goal_bytes_reach_the_task_file_the_writer_and_the_reviewer(self):

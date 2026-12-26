@@ -380,6 +380,100 @@ class IntakeSplitTests(unittest.TestCase):
         self.assertIn("ref shared_helper: src/pkg/shared.py", self.calls[1][0])
         self.assertFalse(self.out.exists())
 
+    def test_overlap_and_scope_findings_share_one_revision(self) -> None:
+        bad = {"tasks": [
+            _task("alpha", ["src/pkg/alpha.py", "src/pkg/shared.py"], prompt="Update `beta` only."),
+            _task("beta", ["src/pkg/beta.py", "src/pkg/shared.py"]),
+        ]}
+        fixed = {"tasks": [
+            _task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"]),
+            _task("beta", ["src/pkg/beta.py", "tests/test_beta.py"]),
+        ]}
+        code, _, err = self._split(bad, revision=fixed)
+        self.assertEqual((code, len(self.calls)), (0, 2), err)
+        revision_brief = self.calls[1][0]
+        self.assertIn("file_overlap", revision_brief)
+        self.assertIn("ref beta", revision_brief)
+        self.assertEqual(err.splitlines()[0], "split plan refused (file_overlap), asking for one revision")
+
+    def test_scope_check_skips_tasks_without_the_right_form(self) -> None:
+        good = _task("alpha", ["src/pkg/alpha.py"], prompt="Update `beta` only.")
+        malformed = [dict(good, id=task_id) for task_id in ("bad id", "a/b", " alpha ", "a..b", "", 7)]
+        malformed += [dict(good, task_prompt=f"{good['task_prompt']}{tail}") for tail in ("\x00", "\ud800")]
+        malformed += [dict(good, allowed_files=files) for files in ([], "src", ["../a.py"], ["src/pkg/alpha.py", 1])]
+        for task in malformed:
+            with self.subTest(task=task):
+                self.calls.clear()
+                code, out, _ = self._split({"tasks": [task]})
+                refusal = json.loads(out.splitlines()[-1])
+                self.assertEqual((code, refusal["kind"], len(self.calls)), (1, "plan_check", 2))
+                self.assertNotIn("ref beta", refusal["finding"])
+                # A well-formed neighbour is still checked.
+                self.calls.clear()
+                _, out, _ = self._split({"tasks": [task, dict(good, id="other", allowed_files=["src/pkg/shared.py"])]})
+                refusal = json.loads(out.splitlines()[-1])
+                self.assertEqual((refusal["kind"], refusal["finding"].count("ref beta")), ("plan_check", 1))
+
+    def test_an_unverified_scope_does_not_hide_the_plan_check(self) -> None:
+        bad = {"tasks": [dict(_task("alpha", ["src/pkg/alpha.py"]), verify=[])]}
+        unverified = intake_split.SplitRefused("scope_unverified", "git failed")
+        with mock.patch.object(intake_split, "_check_scope", side_effect=[unverified, None, None]):
+            code, _, err = self._split(bad, revision={"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
+        self.assertEqual((code, len(self.calls)), (0, 2), err)
+        self.assertIn("Finding (plan_check): plan_check: alpha: verify", self.calls[1][0])
+        self.assertIn("git failed", self.calls[1][0])
+
+    def test_a_reply_without_plan_json_is_repaired_by_the_revision(self) -> None:
+        good = {"tasks": [_task("alpha", ["src/pkg/alpha.py"])]}
+        for reply, finding in (("not plan json", "decompose reply is not one plan JSON object"),
+                               ("[" * 100000 + "]" * 100000, "plan JSON is too deeply nested")):
+            with self.subTest(finding=finding):
+                self.calls.clear()
+                self.out = self.root / f"out-{len(finding)}"
+                code, _, err = self._split(reply, revision=good)
+                self.assertEqual((code, len(self.calls)), (0, 2), err)
+                self.assertIn(f"Finding (invalid_plan_reply): {finding}\n", self.calls[1][0])
+                self.assertIn("return the complete corrected plan JSON", self.calls[1][0])
+
+    def test_a_kept_order_with_verify_auto_needs_a_unittest_command(self) -> None:
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/leak_scan.py").write_text("", encoding="utf-8")
+        for files, kept in (("src/pkg/alpha.py, tests/test_alpha.py", True), ("src/pkg/alpha.py", False)):
+            with self.subTest(files=files):
+                self.out = self.root / f"out-{kept}"
+                self.goal.write_text(f"Tier: normal. Repo: example/repo.\nAllowed files: {files}\nVerify: auto", encoding="utf-8")
+                task = _task("alpha", ["src/pkg/alpha.py"])
+                code, _, err = self._split({"tasks": [task]}, extra=["--repo-id", "example/repo"])
+                self.assertEqual((code, err), (0, ""))
+                spec = json.loads((self.out / "alpha.json").read_text(encoding="utf-8"))
+                derived = ["PYTHONPATH=src python3 -B -m unittest tests.test_alpha", "python3 scripts/leak_scan.py"]
+                self.assertEqual(spec["verify"], derived if kept else task["verify"])
+
+    def test_a_listed_path_raises_a_small_order(self) -> None:
+        self._write_high_risk_paths(["src/pkg/alpha.py"])
+        order = intake_split.parse_order(
+            b"Tier: small. Repo: example/repo.\nAllowed files: src/pkg/alpha.py\nVerify: make a",
+            repo_id="example/repo", risk="small")
+        paths, _ = self._publish_order(order)
+        self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["risk"], "high")
+
+    def test_model_must_supply_commands_when_the_auto_order_has_no_tests(self) -> None:
+        self.goal.write_text("Tier: normal. Repo: example/repo.\nAllowed files: src/pkg/alpha.py\nVerify: auto", encoding="utf-8")
+        task = _task("alpha", ["src/pkg/alpha.py"])
+        # Even an executable named auto on PATH cannot turn the sentinel into a command.
+        program = self.root / "auto"
+        program.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        program.chmod(0o700)
+        for index, verify in enumerate(("auto", ["auto"], ["echo ok", "MODE=test 'auto'"])):
+            with self.subTest(verify=verify):
+                self.calls.clear()
+                self.out = self.root / f"out-{index}"
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join((str(self.root), os.environ["PATH"]))}):
+                    code, _, err = self._split({"tasks": [dict(task, verify=verify)]}, revision={"tasks": [task]},
+                                               extra=["--repo-id", "example/repo"])
+                self.assertEqual((code, len(self.calls)), (0, 2), err)
+                self.assertEqual(json.loads((self.out / "alpha.json").read_bytes())["verify"], task["verify"])
+
     def test_revise_rejected_verify_command_on_the_same_route(self) -> None:
         task = _task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])
         bad = {"tasks": [dict(task, verify=["make test | cat"])]}
@@ -729,9 +823,12 @@ class IntakeSplitTests(unittest.TestCase):
 
         self.calls.clear()
         code_ip, out_ip, err_ip = self._split("not plan json")
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)
         self.assertNotEqual(code_ip, 0)
-        self.assertEqual(err_ip.strip(), "split refused (invalid_plan_reply): decompose reply is not one plan JSON object")
+        self.assertEqual(err_ip.strip().splitlines(), [
+            "split plan refused (invalid_plan_reply), asking for one revision",
+            "split refused (invalid_plan_reply): decompose reply is not one plan JSON object",
+        ])
         payload_ip = json.loads(out_ip.strip().splitlines()[-1])
         self.assertEqual(payload_ip["kind"], "invalid_plan_reply")
         self.assertEqual(sorted(payload_ip.keys()), ["finding", "kind", "ok"])
@@ -1038,6 +1135,8 @@ class ParseOrderTests(unittest.TestCase):
         self.assertEqual(self._parse(*two)["tasks"][0]["risk"], "normal")
         high = self._swap(self.LINES[1], "Tier: high. Repo: example/repo.")
         self.assertEqual(self._parse(*high, risk="high")["tasks"][0]["risk"], "high")
+        small = self._swap(self.LINES[1], "Tier: small. Repo: example/repo.")
+        self.assertEqual(self._parse(*small, risk="small")["tasks"][0]["risk"], "small")
         self.assertEqual(self._parse("", "  First line\t", *self.LINES)["tasks"][0]["title"], "First line")
         self.assertEqual(self._parse(*self.LINES, "Title:  New name ")["tasks"][0]["title"], "New name")
         for size, lines in (("0", ""), ("40", ""), ("40", ", tests included.")):
@@ -1073,6 +1172,16 @@ class ParseOrderTests(unittest.TestCase):
                 self.assertIsNone(self._parse(*lines, two))
         large = "Size: about 1000 lines"
         self.assertIsNotNone(self._parse(tier, verify, "Allowed files: a.py, tests/a.py, tests/sub/b.py, guide.md", large))
+        for ext in ("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"):
+            for kind in ("test", "spec"):
+                with self.subTest(ext=ext, kind=kind):
+                    self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: src/a.{ext}, src/a.{kind}.{ext}", large))
+                    self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/a.{ext}, lib/a.{kind}.{ext}", large))
+                    stem = f"src/api.{kind}.config"
+                    self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: {stem}.{ext}, {stem}.{kind}.{ext}"))
+                    self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/api.config.{ext}, {stem}.{ext}"))
+        self.assertIsNotNone(self._parse(tier, verify, "Allowed files: pkg/a.py, pkg/test_a.py", large))
+        self.assertIsNone(self._parse(tier, verify, "Allowed files: src/a.test.ts, src/b.py", large))
         for pattern in ("src/*.py", "src/?.py", "src/[ab].py", "src/"):
             with self.subTest(pattern=pattern):
                 order = (tier, verify, f"Allowed files: {pattern}")
@@ -1106,11 +1215,18 @@ class ParseOrderTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(self._parse(*lines))
         self.assertIsNone(self._parse(*self.LINES, risk="high"))
-        self.assertIsNone(self._parse(*self._swap(tier, "Tier: small. Repo: example/repo."), risk="small"))
+        self.assertIsNone(self._parse(*self._swap(tier, "Tier: normal. Repo: example/repo."), risk="small"))
         for repo_id in ("repo", "a/b/c", "/b", "a/", "a b/c"):
             with self.subTest(repo_id=repo_id):
                 self.assertIsNone(self._parse(*self._swap(tier, f"Tier: normal. Repo: {repo_id}."), repo_id=repo_id))
         self.assertIsNone(intake_split.parse_order(b"\xff\n" + "\n".join(self.LINES).encode(), repo_id=self.REPO_ID, risk="normal"))
+
+    def test_a_single_verify_auto_stays_a_text(self):
+        head = self.LINES[:3]
+        self.assertEqual(self._parse(*head, "Verify: auto")["tasks"][0]["verify"], "auto")
+        for lines in (("Verify: auto", "Verify: make a"), ("Verify: make a", "Verify: auto"), ("Verify: auto", "Verify: auto")):
+            with self.subTest(lines=lines):
+                self.assertIsNone(self._parse(*head, *lines))
 
     def test_tier_and_repo_period_optional(self):
         one, _, files, verify_a, verify_b, body = self.LINES
