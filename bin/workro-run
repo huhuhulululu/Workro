@@ -135,22 +135,19 @@ def preflight(cfg_dir, repo, verify, env, **kwargs):
 def run_policy_document(cfg_dir, repo, verify):
     ap = policy.read_optional_config_object(Path(cfg_dir, "accept-policy.json"))
     if verify:
-        if any(not cmd.strip() for cmd in verify):
-            fail("preflight: --verify command must not be empty")
-        ap.pop("verify_commands", None)
-        repos = ap.setdefault("repos", {})
-        if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict):
-            fail("preflight: invalid accept-policy.json repository mapping")
-        entry.update(repo=repo, verify_commands=verify)
+        plan_check.merge_order_commands(ap, repo, verify, fail=fail)
     return ap
-def policy_commands(doc, repo):
+def policy_commands(doc, repo, *, verify=None):
     _, error, _ = accept._extract_trusted_verify_commands(doc, expected_repo=repo)
     if error == "missing_verify_commands" or error == "missing_repo_policy":
         fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
     if error:
-        fail(f"preflight: invalid accept policy for {repo}: {error}")
+        fail(f"preflight: invalid accept-policy.json for {repo}: {error}")
     entry = doc if "verify_commands" in doc else doc["repos"][repo]
-    return entry["verify_commands"]
+    commands = entry["verify_commands"]
+    if verify and entry.get("order_commands", commands) != verify:
+        raise ValueError("--verify disagrees with the pinned accept policy for this run")
+    return commands
 def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
     directory = run_dir / "accept"
     path, digest_path = directory / "accept-policy.json", directory / "sha256"
@@ -173,9 +170,7 @@ def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
             if accept._has_symlink_component(digest_path):
                 raise ValueError("accept policy digest path contains a symlink")
             digest = dispatch.read_regular_text(str(digest_path)).strip()
-        commands = policy_commands(plan_check.check_policy_pin(path, digest), repo)
-        if verify and commands != verify:
-            raise ValueError("--verify disagrees with the pinned accept policy for this run")
+        commands = policy_commands(plan_check.check_policy_pin(path, digest), repo, verify=verify)
     return path, digest, commands
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
     return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]

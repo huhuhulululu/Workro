@@ -909,6 +909,69 @@ raise SystemExit(2)
         self.assertEqual([args[1] for args in self._read_log(self.workro_log) if args[0] == "accept"],
                          ["planner-1-rev"])
 
+    def test_policy_runs_repository_commands_before_order_once(self):
+        required = ["true first", ["python3", "-c", "print(1)"], "true last", "true first"]
+        policy = {"repos": {REPO_KEY: {"verify_commands": required, "verify_timeout_s": 30}}}
+        (self.cfg_dir / "accept-policy.json").write_text(json.dumps(policy))
+        (self.tmp / "continue").touch()
+        proc = self._run_driver(["--verify", "true last", "--verify", "true extra", "--verify", "true extra"],
+                                extra_env={"FIXTURE_POLICY_CAPTURE": str(self.tmp)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        order = ["python3 -c 'print(1)'", "true last", "true extra", "true extra"]
+        expected = ["true first", order[0], "true last", "true extra"]
+        pinned = json.loads((self.state_dir / "runs/t1/accept/accept-policy.json").read_text())
+        self.assertEqual(pinned["repos"][REPO_KEY], {
+            "repo": REPO_KEY, "verify_timeout_s": 30, "verify_commands": expected, "order_commands": order,
+        })
+        db = json.loads((self.state_dir / "stub-db.json").read_text())
+        self.assertEqual(db["handovers"]["t1-impl"]["acceptance"], expected)
+        captured = json.loads((self.tmp / "t1-impl").read_text())
+        self.assertEqual(json.loads(captured["content"]), pinned)
+
+    def _pin_policy(self, verify):
+        pin = runpy.run_path(str(DRIVER))["pin_run_policy"]
+        return pin(ledger.Ledger(str(self.state_dir)), self.state_dir / "runs/t1", self.cfg_dir, REPO_KEY, verify)
+
+    def test_policy_resume_compares_original_order_with_top_level_defaults(self):
+        policy = {"verify_commands": ["true global"], "required_checks": ["lint"],
+                  "repos": {REPO_KEY: {"verify_commands": ["true local"]}}}
+        (self.cfg_dir / "accept-policy.json").write_text(json.dumps(policy))
+        order = ["true extra", "true extra"]
+        path, digest, commands = self._pin_policy(order)
+        self.assertEqual(commands, ["true global", "true extra"])
+        pinned = json.loads(path.read_text())
+        self.assertNotIn("verify_commands", pinned)
+        self.assertEqual(pinned["required_checks"], ["lint"])
+        self.assertEqual(self._pin_policy(order), (path, digest, commands))
+        self.assertEqual(self._pin_policy([]), (path, digest, commands))
+        with self.assertRaisesRegex(ValueError, "--verify disagrees with the pinned accept policy for this run"):
+            self._pin_policy(["true extra"])
+
+    def test_policy_without_verify_preserves_document_and_legacy_resume(self):
+        commands = ["true first", "true first", "true last"]
+        policy = {"repos": {REPO_KEY: {"verify_commands": commands, "required_checks": ["lint"]}}}
+        (self.cfg_dir / "accept-policy.json").write_text(json.dumps(policy))
+        path, digest, pinned = self._pin_policy([])
+        self.assertEqual(json.loads(path.read_text()), policy)
+        self.assertEqual(pinned, commands)
+        self.assertEqual(self._pin_policy(commands), (path, digest, commands))
+        with self.assertRaisesRegex(ValueError, "--verify disagrees"):
+            self._pin_policy(["true last"])
+
+    def test_policy_refuses_malformed_repository_commands_and_blank_verify(self):
+        proc = self._run_driver(["--verify", " "])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("preflight: --verify command must not be empty", proc.stderr)
+        for required in ("true", None, [42], [[]], [["true", 1]], [" "], [["true", "two\nlines"]]):
+            with self.subTest(required=required):
+                policy = {"repos": {REPO_KEY: {"verify_commands": required}}}
+                (self.cfg_dir / "accept-policy.json").write_text(json.dumps(policy))
+                proc = self._run_driver()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("preflight: invalid accept-policy.json", proc.stderr)
+        self.assertFalse((self.state_dir / "runs/t1/accept").exists())
+        self.assertFalse(self.workro_log.exists())
+
     def test_concurrent_accept_policies_survive_an_aborted_run(self):
         for a_batch in (False, True):
             with self.subTest(aborted_batch=a_batch):
@@ -956,7 +1019,7 @@ raise SystemExit(2)
             self.assertEqual((global_path.stat().st_ino, global_path.stat().st_mtime_ns),
                              (global_stat.st_ino, global_stat.st_mtime_ns))
             for (_, _, snapshot, _), (_, _, verify) in zip(captures, modes):
-                self.assertEqual(json.loads(snapshot["content"])["repos"][REPO_KEY]["verify_commands"], [verify])
+                self.assertEqual(json.loads(snapshot["content"])["repos"][REPO_KEY]["verify_commands"], ["true global", verify])
                 self.assertEqual(snapshot["mode"], 0o400)
                 self.assertEqual(snapshot["digest"], snapshot["pin"])
             self.assertNotEqual(captures[0][2]["path"], captures[1][2]["path"])
