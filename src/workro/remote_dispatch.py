@@ -1,9 +1,9 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
 import collections, dataclasses, datetime, fcntl, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, threading, time, uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, readings, remote_adapter, rule_bundle, vm_adapter
 from .host_reservations import unknown_submitted_nodes
@@ -1987,8 +1987,9 @@ def _spec_setup_reason(exc: BaseException) -> str:
     return "spec_setup_failed"
 
 
-def _write_remote_spec(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, spec_text: str, *, readonly_review: bool = False) -> Tuple[Optional[str], Optional[str]]:
-    """Write the attempt spec with exclusive create; a failed write removes the file it created.
+def _write_remote_spec(ledger: _ledger.Ledger, dispatch: exec_local.DispatchRecord, spec_text: str, *,
+                       readonly_review: bool = False, staged: Optional[ExitStack] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Write the attempt spec with exclusive create. A VM stages it only for the duration of the run.
 
     Returns (spec_file, None) or (None, reason)."""
     rec = dataclasses.replace(dispatch, spec_text=spec_text)
@@ -1997,9 +1998,12 @@ def _write_remote_spec(ledger: _ledger.Ledger, dispatch: exec_local.DispatchReco
         state_dir = _ledger.resolve_state_dir(ledger.state_dir)
         path = exec_local._attempt_subpath(state_dir, "specs", rec, exec_local._spec_leaf(rec))
         created = None if os.path.lexists(path) else path
+        if created is not None and staged is not None:
+            # Register before the write so interruption after exclusive creation is covered too.
+            staged.callback(_unlink_quiet, created)
         return exec_local._write_spec_file(state_dir, rec, readonly_review=readonly_review), None
     except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
-        if created is not None:
+        if created is not None and staged is None:
             _unlink_quiet(created)
         return None, _spec_setup_reason(exc)
 
@@ -2402,42 +2406,39 @@ def _derived_vm_writer_data_level(
     return policy._stricter_data_level(*levels)
 
 
-def _refuse_unlocked_append(_events: Any) -> None:
+def _refuse_ledger_reentry() -> NoReturn:
     raise _ledger.LedgerError("ledger lock was not taken back after the VM writer")
 
 
 def _without_ledger_lock(ledger: _ledger.Ledger, work: Callable[[], Any]) -> Any:
     """Run work with the ledger file lock freed at every depth, then take it back to the same depth.
 
-    dispatch_node holds the lock around execute_remote, so leaving only this lane's own level frees nothing.
-    The object's thread lock stays with this thread: only other processes and other Ledger objects get in.
-    When the lock does not come back, the error goes up and this ledger object refuses every later append;
-    the outer exclusive_lock levels then only count down, because there is no lock file left to unlock."""
+    dispatch_node can hold outer levels around execute_remote. This thread keeps the object's
+    thread lock while other Ledger instances can take the file lock. If restoration fails, only
+    the existing lock contexts can unwind. All future lock entries on this instance fail."""
     depth, held = ledger._lock_depth, ledger._lock_file
-    own_append = vars(ledger).get("append_many")
     try:
-        ledger._lock_depth, ledger._lock_file = 0, None
-        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
-        return work()
-    finally:
-        # Refuse first and allow last, so that an interrupt anywhere in between leaves the refusal in place.
-        ledger.append_many = _refuse_unlocked_append
-        lock_file = None
         try:
+            ledger._lock_file = None
+            ledger._lock_depth = 0
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            return work()
+        finally:
             # The descriptor stayed open: this needs neither a new one nor write access to the path.
             fcntl.flock(held.fileno(), fcntl.LOCK_EX)
             if not os.path.samefile(held.fileno(), ledger.lock_path):
                 raise _ledger.LedgerError("ledger lock file changed")
-            lock_file = held
-        finally:
-            ledger._lock_depth, ledger._lock_file = depth, lock_file
-            if lock_file is None:
-                with suppress(OSError):
-                    held.close()
-        if own_append is None:
-            del ledger.append_many
-        else:
-            ledger.append_many = own_append
+            ledger._lock_depth = depth
+            ledger._lock_file = held  # Publish the original descriptor last, once restoration is complete.
+    except BaseException:
+        # Cover even an interrupt on entry to finally. A writer error with a restored lock is safe.
+        if ledger._lock_file is not held:
+            # Even a previously bound append_many looks up exclusive_lock at write time.
+            ledger.exclusive_lock = _refuse_ledger_reentry
+            ledger._lock_depth, ledger._lock_file = depth, None
+            with suppress(OSError):
+                held.close()
+        raise
 
 
 def _vm_attempt_closed(later: Sequence[Mapping[str, Any]], dispatch: exec_local.DispatchRecord) -> bool:
@@ -2450,6 +2451,8 @@ def _vm_attempt_closed(later: Sequence[Mapping[str, Any]], dispatch: exec_local.
             continue
         if ev.get("type") == "claim" and ev.get("status") != "heartbeat":
             return True
+        if ev.get("type") == "release" and ev.get("status") == "ownership_released":
+            continue  # Scheduler replay treats this as an audit marker.
         if (ev.get("type") in ("submit", "receipt", "release", "reject", "cancel", "unknown_submitted")
                 and ev.get("attempt") in (None, dispatch.attempt_id) and ev.get("fence") in (None, fence)):
             return True
@@ -2465,7 +2468,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         return _done(dispatch, "rejected", lm)
     eff_timeout = vm_adapter.VM_WRITER_DEFAULT_DEADLINE_S if timeout_s is None else timeout_s
     eff_purpose = purpose if purpose is not None else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
-    with ledger.exclusive_lock():
+    with ledger.exclusive_lock(), ExitStack() as staged:
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events = [] if block == "ledger_unreadable" else ledger.read_events()
         eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or dispatch.base_sha
@@ -2545,23 +2548,36 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             prompt = _compose_remote_prompt(dispatch, handover, node, events, float(eff_timeout), now=ts, verify_commands=verify)
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
             return _done(dispatch, "rejected", _spec_setup_reason(exc))
-        spec_file, spec_err = _write_remote_spec(ledger, dispatch, prompt)
+        # The staged spec used to reserve this attempt and lane even after completion. Keep the
+        # same refusal for a submitted attempt, using its durable row after the file is gone.
+        if any(ev.get("type") == "submit" and ev.get("status") == "submitted"
+               and ev.get("node") == dispatch.node_id and ev.get("attempt") == dispatch.attempt_id
+               and ev.get("lane") == dispatch.lane and exec_local_config._event_matches_task(ev, dispatch)
+               for ev in events):
+            return _done(dispatch, "rejected", "spec_file_already_exists")
+        spec_file, spec_err = _write_remote_spec(ledger, dispatch, prompt, staged=staged)
         if spec_err or spec_file is None:
             return _done(dispatch, "rejected", spec_err or "spec_setup_failed")
-        tarball: Optional[str] = None
         try:
             tarball = exec_local._attempt_subpath(state_dir, "vm_tarballs", dispatch, f"attempt-{dispatch.attempt_id}.tar.gz")
             os.makedirs(os.path.dirname(tarball), mode=0o700, exist_ok=True)
+            if os.path.lexists(tarball):
+                return _done(dispatch, "rejected", "vm_missing_pinned_base")
+            staged.callback(_unlink_quiet, tarball)
             # A pinned (rework) base that exists only on the remote is fetched into the checkout the builder reads.
-            built = (not os.path.lexists(tarball)) and _ensure_vm_pinned_base(lcfg, repo_path, push_url, eff_base, state_dir=state_dir, git_runner=git_runner, timeout_s=min(float(eff_timeout), float(accept.DEFAULT_CMD_TIMEOUT_S))) and vm_writer_cmd.build_vm_writer_tarball(repo_path, eff_base, tarball, timeout_s=min(float(eff_timeout), vm_writer_cmd.DEFAULT_TARBALL_TIMEOUT_S))
+            built = _ensure_vm_pinned_base(
+                lcfg, repo_path, push_url, eff_base, state_dir=state_dir, git_runner=git_runner,
+                timeout_s=min(float(eff_timeout), float(accept.DEFAULT_CMD_TIMEOUT_S)),
+            ) and vm_writer_cmd.build_vm_writer_tarball(
+                repo_path, eff_base, tarball, timeout_s=min(float(eff_timeout), vm_writer_cmd.DEFAULT_TARBALL_TIMEOUT_S),
+            )
         except (exec_local.ExecLocalError, OSError, ValueError):
             built = False
         if not built:
-            # The builder never leaves a partial tarball, and a pre-existing one is not this call's to remove.
-            return _reject_unlinking(dispatch, "vm_missing_pinned_base", spec_file)
+            return _done(dispatch, "rejected", "vm_missing_pinned_base")
         before_load = load_telemetry.sample_local_load()
         if pre_claim_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
-            return _reject_unlinking(dispatch, pre_claim_err, spec_file, tarball)
+            return _done(dispatch, "rejected", pre_claim_err)
         try:
             claim = _append_write_ahead_claim(ledger, dispatch, placement, ts, lease.entry)
         except (_ledger.LedgerError, OSError):
@@ -2573,9 +2589,8 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 try:
                     _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, "ledger_write_failed")])
                 except (_ledger.LedgerError, OSError):
-                    _unlink_quiet(spec_file, tarball)
                     return _done(dispatch, "rejected", "ledger_write_failed", slot_kept=True)
-            return _reject_unlinking(dispatch, "ledger_write_failed", spec_file, tarball)
+            return _done(dispatch, "rejected", "ledger_write_failed")
 
         submit_kw = dict(sample_ref=vm_task_id, branch=branch_out, binding=f"vm_writer:{VM_FREE_PLACEMENT}", before_load=before_load)
         # submitted: True (submit row durable), False (not written) or None (written state unknown).
@@ -2585,35 +2600,30 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             try:
                 with ledger.exclusive_lock():
                     return submit_locked()
-            except (_ledger.LedgerError, OSError):
+            except (_ledger.LedgerError, OSError, UnicodeDecodeError):
                 state["ledger_fault"] = True
                 return _FINAL_GATE_IO_REASON
 
         def submit_locked() -> Optional[str]:
             # The final policy check must follow every ledger read and precede the submit row.
+            if pre_submit_check is not None and (gate_err := pre_submit_check()):
+                return gate_err
             try:
-                if pre_submit_check is not None and (gate_err := pre_submit_check()):
-                    return gate_err
-                try:
-                    current = ledger.read_events()
-                except _FINAL_GATE_ERRORS:
-                    # Undecodable bytes too: the answer the final gate gives for a ledger it cannot read.
-                    state["ledger_fault"] = True
-                    return _FINAL_GATE_IO_REASON
-                # The first pre_submit_check can append heartbeats before our write-ahead claim.
-                try:
-                    after_claim = current.index(claim, len(events)) + 1
-                except ValueError:
-                    return "stale_fence_at_submit"
-                closed = _vm_attempt_closed(current[after_claim:], dispatch)
-                if gate_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
-                    state["ledger_fault"] = gate_err == _FINAL_GATE_IO_REASON
-                    return gate_err
-                if closed:
-                    return "stale_fence_at_submit"
-            except (_ledger.LedgerError, OSError):
+                current = ledger.read_events()
+            except _FINAL_GATE_ERRORS:
                 state["ledger_fault"] = True
                 return _FINAL_GATE_IO_REASON
+            # The first pre_submit_check can append heartbeats before our write-ahead claim.
+            try:
+                after_claim = current.index(claim, len(events)) + 1
+            except ValueError:
+                return "stale_fence_at_submit"
+            closed = _vm_attempt_closed(current[after_claim:], dispatch)
+            if gate_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
+                state["ledger_fault"] = gate_err == _FINAL_GATE_IO_REASON
+                return gate_err
+            if closed:
+                return "stale_fence_at_submit"
             try:
                 state["sub"] = _append_submit(ledger, dispatch, placement, ts, **submit_kw)
             except (_ledger.LedgerError, OSError):
@@ -2643,10 +2653,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
                 return vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
 
-        try:
-            res = _without_ledger_lock(ledger, run_writer)
-        finally:
-            _unlink_quiet(tarball)
+        res = _without_ledger_lock(ledger, run_writer)
         if state["submitted"] is None:
             # The submit append raised and the ledger could not be read back then: read it again now.
             state["submitted"] = _rows_landed_state(ledger, [_submit_row(dispatch, placement, ts, **submit_kw)[1]], since=len(events))

@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_remote_dispatch import git_stdio_tuple, ok_runner, write_repo_policy
+from tests._helpers_route import make_lane
 from tests.synthetic_shapes import mail_address
 from tests.test_scheduler import make_node
 from tests.test_vm_adapter import _write_writer_config
@@ -46,6 +47,8 @@ row = {{"argv": argv}}
 if argv and argv[0] == "run" and "--tarball" in argv:
     tar = argv[argv.index("--tarball") + 1]
     row["tarball_gzip"] = os.path.isfile(tar) and open(tar, "rb").read(2) == b"\\x1f\\x8b"
+    with open(argv[argv.index("--writer-spec") + 1], encoding="utf-8") as spec:
+        row["prompt"] = spec.read()
 with open(os.path.join(here, "calls.jsonl"), "a") as fh:
     fh.write(json.dumps(row) + "\\n")
 with open(os.path.join(here, "scenario.json")) as fh:
@@ -178,6 +181,11 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
         base = Path(ledger.state_dir) / category
         return [p for p in base.rglob("*") if p.is_file()] if base.exists() else []
 
+    def writer_prompt(self, ledger: Ledger, lane: str) -> str:
+        if lane == VM:
+            return next(c["prompt"] for c in self.vm_calls() if c["argv"][0] == "run")
+        return self.files_under(ledger, "specs")[0].read_text(encoding="utf-8")
+
     def assert_clean_reject(self, ledger: Ledger, res: exec_local.ExecutionResult, reason: str, *, seeded: int = 0) -> None:
         self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, reason))
         self.assertEqual(self.files_under(ledger, "specs"), [])
@@ -222,7 +230,8 @@ class SharedStructureTests(VMWriterSharedTestBase):
         self.assertEqual(count_inflight_dispatches(events), 0)
         self.assertEqual(self.verbs(), ["acquire", "run", "release"])
         self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
-        self.assertEqual(len(self.files_under(ledger, "specs")), 1)
+        self.assertIn(self.record(VM).spec_text, self.writer_prompt(ledger, VM))
+        self.assertEqual(self.files_under(ledger, "specs"), [])
 
     def test_vm_lane_calls_the_shared_orca_lane_functions(self) -> None:
         shared = ("_remote_pre_gate", "_resolve_remote_base_and_rules", "_resolve_remote_rework_base", "_verify_orca_base_rules_digest",
@@ -607,7 +616,9 @@ class Item7DeliveryCredentialTests(VMWriterSharedTestBase):
 class Item8RunArgumentsAndUnchangedPathsTests(VMWriterSharedTestBase):
     def test_item8_run_arguments_are_exactly_handle_tarball_suite_cmd_timeout(self) -> None:
         ledger = self.new_ledger()
-        self.assert_ok(VM, self.run_lane(VM, self.record(VM), ledger))
+        rec = self.record(VM)
+        spec = exec_local._attempt_subpath(ledger.state_dir, "specs", rec, exec_local._spec_leaf(rec))
+        self.assert_ok(VM, self.run_lane(VM, rec, ledger))
         run = next(c for c in self.vm_calls() if c["argv"][0] == "run")
         argv = run["argv"]
         stage = argv[argv.index("--writer-stage") + 1]
@@ -617,7 +628,7 @@ class Item8RunArgumentsAndUnchangedPathsTests(VMWriterSharedTestBase):
         self.assertEqual(Path(tarball).name, "attempt-1.tar.gz")
         self.assertEqual(argv, ["run", HANDLE, "--task-id", "task-1-a1-f1", "--max-turns", "40", "--tarball", tarball,
                                 "--suite-cmd", vm_writer_cmd.build_vm_writer_suite_cmd(VERIFY),
-                                "--vm-writer", "--writer-spec", str(self.files_under(ledger, "specs")[0]),
+                                "--vm-writer", "--writer-spec", spec,
                                 "--writer-stage", stage, "--timeout", "600"])
         self.assertTrue(run["tarball_gzip"])
         acquire = next(c for c in self.vm_calls() if c["argv"][0] == "acquire")["argv"]
@@ -972,7 +983,7 @@ class Round3Item7VerifySourceTests(Round3Base):
                 self.assert_ok(VM, self.run_lane(VM, self.record(VM), ledger, handover=handover, node=node))
                 run = next(c for c in self.vm_calls() if c["argv"][0] == "run")["argv"]
                 self.assertEqual(run[run.index("--suite-cmd") + 1], vm_writer_cmd.build_vm_writer_suite_cmd(expected))
-                spec = self.files_under(ledger, "specs")[0].read_text(encoding="utf-8")
+                spec = self.writer_prompt(ledger, VM)
                 self.assertIn(f"验收命令：{'; '.join(expected)}\n", spec)
 
 
@@ -1190,7 +1201,7 @@ class Round4Item7OneVerifySourceTests(Round3Base):
                 with patch.object(remote_dispatch, "_resolve_remote_base_and_rules", side_effect=mutate_then_resolve):
                     self.assert_ok(lane, self.run_lane(lane, self.record(lane), ledger, handover=handover))
                 self.assertEqual(handover["acceptance"], changed)
-                spec = self.files_under(ledger, "specs")[0].read_text(encoding="utf-8")
+                spec = self.writer_prompt(ledger, lane)
                 self.assertIn(f"验收命令：{'; '.join(VERIFY)}\n", spec)
                 self.assertNotIn(changed[0], spec)
                 if lane == VM:
@@ -1262,7 +1273,7 @@ class Round5SingleReadVerifySourceTests(Round3Base):
                 ledger = self.new_ledger()
                 handover = _FlipOnGet({"node": "impl-1", "data_level": "normal", "acceptance": list(FIRST)}, watch=("acceptance",))
                 self.assert_ok(lane, self.run_lane(lane, self.record(lane), ledger, handover=handover))
-                spec = self.files_under(ledger, "specs")[0].read_text(encoding="utf-8")
+                spec = self.writer_prompt(ledger, lane)
                 self.assertIn(FIRST[0], spec)
                 self.assertNotIn(SECOND[0], spec)
                 if lane == VM:
@@ -1285,6 +1296,13 @@ class Round5SingleReadVerifySourceTests(Round3Base):
 
 class LockFreeWhileVmWorksTests(Round3Base):
     OTHER = {"type": "claim", "node": "impl-9", "graph": "task-9", "attempt": 1, "fence": 9, "timestamp": NOW}
+
+    def setUp(self) -> None:
+        super().setUp()
+        sample = {"loadavg": [0.25, 0.5, 0.75], "writer_processes": 0}
+        load = patch.object(remote_dispatch.load_telemetry, "sample_local_load", return_value=sample)
+        load.start()
+        self.addCleanup(load.stop)
 
     def lock_is_free(self, ledger: Ledger) -> bool:
         with open(ledger.lock_path, "a+", encoding="utf-8") as fh:
@@ -1367,6 +1385,7 @@ class LockFreeWhileVmWorksTests(Round3Base):
                 # Three levels: two here, as in dispatch_node and a caller of it, and the lane's own.
                 with ledger.exclusive_lock():
                     held.append(ledger._lock_file.fileno())
+                    write_batch = ledger.append_many
                     with ledger.exclusive_lock():
                         with self.during("release", on_release), patch.object(fcntl, "flock", side_effect=flock), \
                                 self.assertRaises(raised):
@@ -1374,16 +1393,58 @@ class LockFreeWhileVmWorksTests(Round3Base):
                         self.assertTrue(self.lock_is_free(ledger))
                         with self.assertRaises(LedgerError):
                             ledger.append(self.OTHER)
+                        self.assertEqual(ledger._lock_depth, 2)
+                        with other.exclusive_lock():
+                            with self.assertRaises(LedgerError):
+                                write_batch([self.OTHER])
+                            with self.assertRaises(LedgerError):
+                                ledger.append_many(events=[self.OTHER])
                     with self.assertRaises(LedgerError):
                         ledger.append_many([self.OTHER])
                 # Every level ended without an error of its own; the refusal outlives them for this object only.
+                self.assertEqual(ledger._lock_depth, 0)
                 with self.assertRaises(LedgerError):
                     ledger.append(self.OTHER)
+                with self.assertRaises(LedgerError):
+                    write_batch([self.OTHER])
                 self.assertTrue(self.lock_is_free(ledger))
                 self.assertEqual(self.types(other), [("claim", "write_ahead"), ("submit", "submitted")])
                 self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+                self.assertEqual(self.files_under(ledger, "specs"), [])
                 other.append(self.OTHER)
                 self.assertEqual(other.read_events()[-1], self.OTHER)
+
+    def test_interrupt_on_first_line_of_lock_restore_blocks_outer_append(self) -> None:
+        ledger = self.new_ledger()
+        other = Ledger(ledger.state_dir)
+        releasing = False
+
+        def on_release() -> None:
+            nonlocal releasing
+            releasing = True
+
+        def interrupt(frame, event, arg):
+            if frame.f_code is remote_dispatch._without_ledger_lock.__code__:
+                if releasing and event == "line":
+                    raise KeyboardInterrupt
+                return interrupt
+
+        with ledger.exclusive_lock():
+            previous = sys.gettrace()
+            try:
+                sys.settrace(interrupt)
+                with self.during("release", on_release), self.assertRaises(KeyboardInterrupt):
+                    self.run_lane(VM, self.record(VM), ledger)
+            finally:
+                sys.settrace(previous)
+            self.assertEqual(ledger._lock_depth, 1)
+            self.assertTrue(self.lock_is_free(ledger))
+            with other.exclusive_lock(), self.assertRaises(LedgerError):
+                ledger.append(self.OTHER)
+        self.assertEqual(ledger._lock_depth, 0)
+        self.assertEqual(self.types(other), [("claim", "write_ahead"), ("submit", "submitted")])
+        self.assertEqual(self.files_under(ledger, "specs"), [])
+        self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
 
     def test_interrupted_writer_gives_the_lock_back_and_outer_levels_can_append(self) -> None:
         ledger = self.new_ledger()
@@ -1396,22 +1457,27 @@ class LockFreeWhileVmWorksTests(Round3Base):
         self.assertTrue(self.lock_is_free(ledger))
         self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("submit", "submitted"), ("claim", None)])
         self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+        self.assertEqual(self.files_under(ledger, "specs"), [])
 
     def test_undecodable_ledger_at_the_last_check_keeps_the_final_gate_result(self) -> None:
-        ledger = self.new_ledger()
-
         def write_bad_bytes() -> None:
             with open(ledger.path, "ab") as fh:
                 fh.write(b"\xff\xfe\n")
 
-        with self.during("acquire", write_bad_bytes):
-            res = self.run_lane(VM, self.record(VM), ledger)
-        self.assertEqual((res.status, res.submitted, res.reason, res.slot_kept), ("rejected", False, "final_gate_unreadable", False))
-        self.assertEqual(self.verbs(), ["acquire", "release"])
-        rows = [json.loads(line) for line in Path(ledger.path).read_bytes().splitlines() if line != b"\xff\xfe"]
-        self.assertEqual([(e["type"], e["status"], e["reason"]) for e in rows[1:]],
-                         [("receipt", "submit_not_started", "before_submit_point:final_gate_unreadable"),
-                          ("worker_release", "released", "vm_released")])
+        def engine_recheck() -> None:
+            ledger.read_events()
+
+        for check in (None, engine_recheck):
+            with self.subTest(engine_recheck=check is not None):
+                ledger = self.new_ledger()
+                with self.during("acquire", write_bad_bytes):
+                    res = self.run_lane(VM, self.record(VM), ledger, pre_submit_check=check)
+                self.assertEqual((res.status, res.submitted, res.reason, res.slot_kept), ("rejected", False, "final_gate_unreadable", False))
+                self.assertEqual(self.verbs(), ["acquire", "release"])
+                rows = [json.loads(line) for line in Path(ledger.path).read_bytes().splitlines() if line != b"\xff\xfe"]
+                self.assertEqual([(e["type"], e["status"], e["reason"]) for e in rows[1:]],
+                                 [("receipt", "submit_not_started", "before_submit_point:final_gate_unreadable"),
+                                  ("worker_release", "released", "vm_released")])
 
     def test_pre_submit_heartbeats_do_not_replace_the_writer_claim(self) -> None:
         ledger, rec = self.new_ledger(), self.record(VM)
@@ -1427,6 +1493,67 @@ class LockFreeWhileVmWorksTests(Round3Base):
             ("claim", "claimed"), ("claim", "heartbeat"), ("claim", "write_ahead"), ("claim", "heartbeat"),
             ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released"),
         ])
+
+    def test_ownership_release_keeps_the_scheduler_claim_live(self) -> None:
+        ledger, rec = self.new_ledger(), self.record(VM)
+        scheduler = Scheduler([make_node(rec.node_id, rec.owned_files, graph=rec.task_id)], ledger)
+        claim = scheduler.claim(rec.node_id, now=NOW)
+        checks = []
+
+        def mark_ownership_release() -> None:
+            self.assertTrue(self.lock_is_free(ledger))
+            Ledger(ledger.state_dir).append({
+                "type": "release", "status": "ownership_released", "node": rec.node_id,
+                "graph": rec.task_id, "attempt": rec.attempt_id, "fence": claim["fence"], "timestamp": NOW,
+            })
+
+        def recheck() -> None:
+            checks.append(scheduler.accept_receipt(rec.node_id, claim["fence"]))
+
+        with self.during("acquire", mark_ownership_release):
+            res = self.run_lane(VM, rec, ledger, pre_submit_check=recheck)
+        self.assertEqual(checks, [True, True])
+        self.assert_ok(VM, res)
+        self.assertEqual(self.types(ledger), [
+            ("claim", "claimed"), ("claim", "write_ahead"), ("release", "ownership_released"),
+            ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released"),
+        ])
+
+    def test_dispatch_retries_same_route_when_capacity_returns(self) -> None:
+        lanes_file = self.config_dir / "lanes.json"
+        lanes = json.loads(lanes_file.read_text())
+        lanes["lanes"].insert(0, make_lane("vm-writer", agent="codex", placement=VM))
+        lanes_file.write_text(json.dumps(lanes))
+        limits_file = self.config_dir / "limits.json"
+        limits = json.loads(limits_file.read_text())
+        limits["max_inflight_dispatches"] = {"value": 1}
+        limits_file.write_text(json.dumps(limits))
+        other = Ledger(os.path.realpath(self.state))
+        job = {**self.OTHER, "placement": "local", "sample_ref": "other-job"}
+
+        def occupy_slot() -> None:
+            self.assertTrue(self.lock_is_free(other))
+            other.append({**job, "type": "submit", "status": "submitted"})
+
+        args = ("dispatch", "impl-1", "--spec-file", str(self.spec_file))
+        with patch.dict(os.environ, {"WORKRO_STATE_DIR": other.state_dir}):
+            self.intake_plan_claim()
+            code, route, _ = self.route_node()
+            self.assertEqual(code, 0, route)
+            self.assertEqual(route[0]["decision"]["placement"], VM)
+            with self.during("acquire", occupy_slot):
+                code, rows, _ = self.invoke(*args)
+            self.assertEqual((code, rows[0]["reason"], rows[0]["submitted"]), (1, "workro_inflight_cap", False))
+            self.assertEqual(self.verbs(), ["acquire", "release"])
+            self.assertEqual(other.read_events()[-1]["reason"], "before_submit_point:workro_inflight_cap")
+            self.assertEqual(self.files_under(other, "specs"), [])
+            self.assertEqual(self.files_under(other, "vm_tarballs"), [])
+            other.append({**job, "type": "receipt", "status": "completed", "exit_code": 0})
+            self.assertEqual(count_inflight_dispatches(other.read_events()), 0)
+            code, rows, _ = self.invoke(*args)
+        self.assertEqual(code, 0, rows)
+        self.assertEqual((rows[0]["status"], rows[0]["attempt_id"]), ("completed", 1))
+        self.assertEqual(self.verbs(), ["acquire", "release", "acquire", "run", "release"])
 
     def test_policy_tightened_during_last_submit_ledger_read_prevents_run(self) -> None:
         ledger = self.new_ledger()
@@ -1463,6 +1590,47 @@ class LockFreeWhileVmWorksTests(Round3Base):
                 self.assertEqual([(r.status, r.reason) for r in second], [("rejected", reason)])
                 self.assertEqual(self.verbs(), ["acquire", "run", "release"])
                 self.assertEqual(len(ledger.read_events()), 4)
+
+    def test_spec_cleanup_keeps_completed_attempt_from_running_again(self) -> None:
+        ledger, rec = self.new_ledger(), self.record(VM)
+        self.assert_ok(VM, self.run_lane(VM, rec, ledger))
+        events = ledger.read_events()
+        again = self.run_lane(VM, rec, ledger)
+        self.assertEqual((again.status, again.submitted, again.reason), ("rejected", False, "spec_file_already_exists"))
+        self.assertEqual(self.verbs(), ["acquire", "run", "release"])
+        self.assertEqual(ledger.read_events(), events)
+
+    def test_interrupted_spec_write_cleans_up_before_retry(self) -> None:
+        ledger, rec = self.new_ledger(), self.record(VM)
+        write_spec = exec_local._write_spec_file
+
+        def interrupted_write(*args, **kwargs):
+            write_spec(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.object(exec_local, "_write_spec_file", side_effect=interrupted_write), self.assertRaises(KeyboardInterrupt):
+            self.run_lane(VM, rec, ledger)
+        self.assertEqual(ledger.read_events(), [])
+        self.assertEqual(self.files_under(ledger, "specs"), [])
+        self.assert_ok(VM, self.run_lane(VM, rec, ledger))
+
+    def test_vm_cleanup_preserves_existing_files(self) -> None:
+        rec = self.record(VM)
+        for category, leaf, reason in (
+            ("specs", exec_local._spec_leaf(rec), "spec_file_already_exists"),
+            ("vm_tarballs", "attempt-1.tar.gz", "vm_missing_pinned_base"),
+        ):
+            with self.subTest(category=category):
+                ledger = self.new_ledger()
+                existing = Path(exec_local._attempt_subpath(ledger.state_dir, category, rec, leaf))
+                existing.parent.mkdir(parents=True)
+                existing.write_bytes(b"existing")
+                result = self.run_lane(VM, rec, ledger)
+                self.assertEqual(result.reason, reason)
+                self.assertEqual(existing.read_bytes(), b"existing")
+                self.assertEqual(self.files_under(ledger, "specs") + self.files_under(ledger, "vm_tarballs"), [existing])
+                self.assertEqual(ledger.read_events(), [])
+                self.assertEqual(self.verbs(), [])
 
     def test_on_submit_holds_the_ledger_lock_across_checks_and_submit_row(self) -> None:
         ledger = self.new_ledger()
@@ -1532,6 +1700,7 @@ class LockFreeWhileVmWorksTests(Round3Base):
                 self.assertEqual(self.verbs(), ["acquire", "release"])
                 self.assertEqual(ledger.read_events()[-1]["reason"], "before_submit_point:stale_fence_at_submit")
                 self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+                self.assertEqual(self.files_under(ledger, "specs"), [])
 
     def test_exception_after_submit_records_the_failed_rows(self) -> None:
         ledger = self.new_ledger()
