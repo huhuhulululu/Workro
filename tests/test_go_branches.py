@@ -6,7 +6,7 @@ import sys
 from unittest import mock
 
 from tests import test_go_scan
-from workro import cli, entry, entry_branches, ship
+from workro import cli, entry, entry_branches, entry_sweep, ship
 from workro.ledger import Ledger
 
 REPO = test_go_scan.REPO
@@ -35,10 +35,11 @@ class BranchTests(test_go_scan.ScanFixture):
                 run_free = True
             except BlockingIOError:
                 run_free = False
-        self.reads.append((hosted.repo, endpoint, sys.stdout.getvalue(), scan_lock_free, run_free))
+        scan_out = sys.stdout.getvalue() if hasattr(sys.stdout, "getvalue") else ""
+        self.reads.append((hosted.repo, endpoint, scan_out, scan_lock_free, run_free))
         return self.pulls
 
-    def check(self, *, reads, lines, deleted=(), **changes):
+    def check(self, *, reads, lines, deleted=(), hosted_repo=REPO, **changes):
         self.case.save(**changes)
         self.command("go", "--sweep")  # The first scan of all makes its lock file.
         before, present, self.reads = self.files(), self.branches(), []
@@ -46,7 +47,7 @@ class BranchTests(test_go_scan.ScanFixture):
         self.assertEqual(self.files(), before)
         rc, results, err = self.command("go", "--sweep", "--detached")
         self.assertEqual((rc, results, len(err.splitlines())), (0, {}, lines), err)
-        self.assertEqual(self.reads, [(REPO, "pulls?state=open", "{}\n", True, False)] * reads)
+        self.assertEqual(self.reads, [(hosted_repo, "pulls?state=open", "{}\n", True, False)] * reads)
         self.assertEqual(present - self.branches(), set(deleted))
         if reads:
             self.assertFalse(self.folder.exists())
@@ -91,7 +92,9 @@ class BranchTests(test_go_scan.ScanFixture):
         self.case.doc.update(status="done", reason="ok", auto_resume=False, merges=merges, children=[dict(pr=7), dict(pr=8)])
         for name, changes in (("refused", dict(status="refused")), ("one is not merged", dict(merges={"7": "a" * 40})),
                               ("merges is a string", dict(merges="178")), ("merges is a list", dict(merges=["7", "8"])),
-                              ("no pull request", dict(children=[])), ("product", dict(repo=test_go_scan.OTHER))):
+                              ("no pull request", dict(children=[])),
+                              ("product without push url", dict(repo=test_go_scan.OTHER)),
+                              ("refused repository", dict(repo="example/refused"))):
             with self.subTest(name), mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls):
                 self.check(reads=0, lines=0, **changes)
                 self.assertTrue(self.folder.exists())
@@ -147,9 +150,93 @@ class BranchTests(test_go_scan.ScanFixture):
                 self.reads = []
                 self.assertEqual(self.command("go", "--sweep", "--detached"), (0, {}, ""))
                 self.assertEqual(self.reads, [])
-            with self.subTest("one run for each scan"):
-                for name in ("third", "fourth"):
+            with self.subTest("five landed runs per scan"):
+                for name in ("third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"):
                     self.add(name)
-                for count in (2, 3, 3):
-                    self.assertEqual(self.command("go", "--sweep", "--detached"), (0, {}, ""))
-                    self.assertEqual(len(list(self.case.state.glob("entry/*/branches-deleted"))), count)
+                self.assertEqual(self.command("go", "--sweep", "--detached"), (0, {}, ""))
+                self.assertEqual(len(list(self.case.state.glob("entry/*/branches-deleted"))), 6)
+                self.assertEqual(self.command("go", "--sweep", "--detached"), (0, {}, ""))
+                self.assertEqual(len(list(self.case.state.glob("entry/*/branches-deleted"))), 8)
+
+    def test_product_repository_with_merges_recorded_loses_branches(self):
+        self.launch.side_effect = self.case.popen
+        self.remote, self.folder, self.pulls = self.case.root / "remote-product.git", None, []
+        self.remote.mkdir()
+        subprocess.run(["git", "-C", str(self.remote), "init", "-q", "--bare"], check=True, stdin=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True,
+                       stdin=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(self.remote), "config", "uploadpack.allowFilter", "true"], check=True,
+                       stdin=subprocess.DEVNULL)
+        base = self.git("hash-object", "-w", "-t", "tree", os.devnull)
+        head = self.git("commit-tree", base, "-m", "head")
+        self.git("update-ref", "refs/pull/7/head", head)
+        self.git("update-ref", "refs/pull/8/head", head)
+        self.git("update-ref", "refs/heads/workro/one", head)
+        self.git("update-ref", "refs/heads/claude/one-again", head)
+        entry._write_json(
+            self.cfg / "local-exec.json",
+            dict(repos={test_go_scan.OTHER: str(self.case.root)},
+                 repo_push_urls={test_go_scan.OTHER: self.remote.as_uri()}),
+        )
+        product = self.add("product", repo=test_go_scan.OTHER, register=True, status="done", reason="ok",
+                           auto_resume=False, merges={"7": "a" * 40, "8": "b" * 40},
+                           children=[dict(pr=7), dict(pr=8)], phase="ship")
+        Ledger(str(product / "engine")).append(
+            dict(type="receipt", node="task", attempt=1, fence=1, status="completed", state="completed",
+                 branch="workro/one", commit=head))
+        Ledger(str(product / "engine")).append(
+            dict(type="receipt", node="task", attempt=1, fence=1, status="completed", state="completed",
+                 branch="claude/one-again", commit=head))
+        self.folder = product / "branches-git"
+        self.reads = []
+        with mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=self.read_pulls):
+            with mock.patch.object(cli.entry_sweep, "sweep", return_value={}), mock.patch.object(cli.entry_sweep, "delete_scratch"):
+                rc, results, err = self.command("go", "--sweep", "--detached")
+        self.assertEqual((rc, results, err), (0, {}, ""))
+        self.assertEqual(len(self.reads), 1)
+        self.assertEqual(self.reads[0][:3], (test_go_scan.OTHER, "pulls?state=open", "{}\n"))
+        self.assertEqual(self.branches(), set())
+        self.assertTrue((product / "branches-deleted").exists())
+
+    def test_one_failing_landed_run_does_not_stop_cleanup_of_the_rest(self):
+        self.launch.side_effect = self.case.popen
+        self.remote, self.pulls = self.case.root / "remote-six.git", []
+        self.remote.mkdir()
+        subprocess.run(["git", "-C", str(self.remote), "init", "-q", "--bare"], check=True, stdin=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True,
+                       stdin=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(self.remote), "config", "uploadpack.allowFilter", "true"], check=True,
+                       stdin=subprocess.DEVNULL)
+        base = self.git("hash-object", "-w", "-t", "tree", os.devnull)
+        head = self.git("commit-tree", base, "-m", "head")
+        self.git("update-ref", "refs/pull/7/head", head)
+        self.git("update-ref", "refs/pull/8/head", head)
+        entry._write_json(self.cfg / "local-exec.json",
+                          dict(repos={REPO: str(self.case.root)}, repo_push_urls={REPO: self.remote.as_uri()}))
+        merges = {"7": "a" * 40, "8": "b" * 40, "9": "c" * 40}
+        done = dict(status="done", reason="ok", auto_resume=False, merges=merges, children=[dict(pr=7), dict(pr=8)])
+        self.case.save(**done, phase="ship")
+        fail = self.add("fail", register=True, status="done", reason="ok", auto_resume=False, phase="ship",
+                        children=[dict(pr=7), dict(pr=9)], merges={"7": merges["7"], "9": merges["9"]})
+        goods = [self.add(f"good-{label}", register=True, **done) for label in "abcde"]
+        order = [fail, *goods]
+        self.folder, self.reads = fail / "branches-git", []
+
+        def pull_pages(hosted, endpoint, reason):
+            self.reads.append((hosted.repo, endpoint, "", True, True))
+            return list(self.pulls)
+
+        with mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=pull_pages):
+            with mock.patch.object(entry_branches.random, "sample", side_effect=lambda seq, k: order):
+                with mock.patch.object(cli.entry_sweep, "sweep", return_value={}), mock.patch.object(cli.entry_sweep, "delete_scratch"):
+                    rc, results, err = self.command("go", "--sweep", "--detached")
+        self.assertEqual((rc, results), (0, {}))
+        branch_lines = [line for line in err.splitlines() if " branches not deleted" in line]
+        self.assertEqual(len(branch_lines), 1)
+        self.assertEqual(len(list(self.case.state.glob("entry/*/branches-deleted"))), 4)
+        with mock.patch.object(ship.Hosted, "pages", autospec=True, side_effect=pull_pages):
+            with mock.patch.object(entry_branches.random, "sample", side_effect=lambda seq, k: order):
+                with mock.patch.object(cli.entry_sweep, "sweep", return_value={}), mock.patch.object(cli.entry_sweep, "delete_scratch"):
+                    rc, results, err2 = self.command("go", "--sweep", "--detached")
+        self.assertEqual((rc, results), (0, {}))
+        self.assertEqual(len(list(self.case.state.glob("entry/*/branches-deleted"))), 5)

@@ -7,15 +7,20 @@ import json
 import os
 import random
 
-from . import dispatch, entry, entry_parts, entry_sweep, exec_local, host_reservations, plan_check, ship
+from . import dispatch, entry, entry_bot_repo, entry_parts, entry_sweep, exec_local, host_reservations, plan_check, ship
 from .accept_core import _normalize_git_sha, default_runner
 
 _GIT_LIMIT_S = 60
 
 
 def _landed(journal):
-    children, merges = journal.get("children"), journal.get("merges")
-    return (journal.get("repo") in entry.GO_REPOS and journal.get("status") == "done"
+    repo, children, merges = journal.get("repo"), journal.get("children"), journal.get("merges")
+    if repo in entry.GO_REPOS:
+        repo_ok = True
+    else:
+        bot_merged, refusal = entry_bot_repo.decide(repo)
+        repo_ok = bot_merged and refusal is None
+    return (repo_ok and journal.get("status") == "done"
             and isinstance(children, list) and bool(children) and isinstance(merges, dict)
             and all(type(child.get("pr")) is int and child["pr"] > 0 and str(child["pr"]) in merges
                     for child in children))
@@ -96,7 +101,7 @@ def _clean(directory, journal):
 
 
 def delete_branches(deps):
-    """Clean at most one landed run. Never raise."""
+    """Clean at most five landed runs. Never raise."""
     try:
         state_dirs = deps.read_state_dirs()
     except Exception:
@@ -104,8 +109,12 @@ def delete_branches(deps):
     what = "branches"
     try:
         folders = entry_sweep._run_folders(state_dirs, deps.default_entry_dir())
+        cfg = exec_local.load_local_exec_config()
         # In a fixed order, a run that always fails would hold up all others.
+        slots = 0
         for directory in random.sample(folders, len(folders)):
+            if slots >= 5:
+                break
             try:
                 stream = open(directory / "journal.json", encoding="utf-8")
             except OSError:
@@ -114,12 +123,21 @@ def delete_branches(deps):
                 try:
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     journal = json.load(stream)
+                    repo = journal.get("repo")
+                    if repo not in entry.GO_REPOS:
+                        _, refusal = entry_bot_repo.decide(repo)
+                        if refusal is not None or not cfg.repo_push_urls.get(repo):
+                            continue
                     if (not _landed(journal) or (directory / "branches-deleted").exists()
                             or entry_parts.stopped(directory)):
                         continue
                 except entry_sweep._READ_ERRORS:
                     continue  # Another scan cleans this run, or the journal is damaged.
                 what = f"{directory.name} branches"
-                return _clean(directory, journal)
+                slots += 1
+                try:
+                    _clean(directory, journal)
+                except Exception as exc:
+                    entry_sweep._scratch_kept(what, exc)
     except Exception as exc:
         entry_sweep._scratch_kept(what, exc)
