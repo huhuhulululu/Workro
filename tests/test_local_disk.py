@@ -272,6 +272,8 @@ class LocalDiskRouteTests(unittest.TestCase):
                 "allow_single_seat_last_resort",
                 "review_excluded_accounts",
                 "static_preflight",
+                "load_by_lane",
+                "load_by_plane",
             ],
         )
 

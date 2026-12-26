@@ -2348,18 +2348,21 @@ _INFLIGHT_CAP_REASONS = frozenset({"lane_inflight_cap", "plane_inflight_cap"})
 def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
-          allow_single_seat_last_resort=False, review_excluded_accounts=(), static_preflight=False):
+          allow_single_seat_last_resort=False, review_excluded_accounts=(), static_preflight=False,
+          load_by_lane=None, load_by_plane=None):
     """Route a node. A rating with last_resort true is used only to fill the second seat of a
     high-risk review when the result without last_resort ratings (R0) is
     two_reviewer_families_unavailable, or when R0 is no_legal_candidate for a single high-risk
     seat routed alone: either a blind review seat whose non-last_resort sibling seat is live, or
     the security seat once both blind receipts are in and no blind seat took last_resort (at most
     one seat of a revision may take last_resort); every other result is exactly R0. Static writer
-    preflight checks placement eligibility without live readings."""
+    preflight checks placement eligibility without live readings. load_by_lane and load_by_plane
+    are the dispatches in flight of all runs. They only order candidates and never count toward a cap."""
     kwargs = {"excluded_lanes": excluded_lanes, "review_excluded_families": review_excluded_families,
               "required_reviewer_families": required_reviewer_families,
               "placement_constraint": placement_constraint, "inflight_by_plane": inflight_by_plane,
-              "writer_stickiness": writer_stickiness}
+              "writer_stickiness": writer_stickiness,
+              "load_by_lane": load_by_lane, "load_by_plane": load_by_plane}
     if static_preflight is True and isinstance(node, dict) and node.get("type") == "implement":
         # Preflight must never return a dispatchable writer, even if passed live accounts.
         snapshot = {}
@@ -2408,7 +2411,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
 def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=(),
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
-          _last_resort=False, _excluded_accounts=frozenset(), _capped_only=False, static_preflight=False):
+          _last_resort=False, _excluded_accounts=frozenset(), _capped_only=False, static_preflight=False,
+          load_by_lane=None, load_by_plane=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -2868,10 +2872,14 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         raw = plane_loads.get(plane, 0)
         if type(raw) is not int or raw < 0:
             return math.inf
+        raw = max(raw, _positive_count(load_by_plane, plane))
         cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
         if cap is None:
             return raw / 1
         return raw / cap if type(cap) is int and cap > 0 else math.inf
+
+    def _ranked_lane_count(lid):
+        return max(_positive_count(lane_inflight, lid), _positive_count(load_by_lane, lid))
 
     def _lane_load_ratio(lid, plane):
         cap = lane_caps.get(lid) if lid in lane_caps else (
@@ -2881,11 +2889,11 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             cap = 1
         if type(cap) is not int or cap <= 0:
             return math.inf
-        in_lane = _positive_count(lane_inflight, lid)
+        in_lane = _ranked_lane_count(lid)
         if not lane_inflight and isinstance(inflight_by_plane, Mapping):
             raw_plane = inflight_by_plane.get(plane, 0)
             if type(raw_plane) is int and raw_plane > 0:
-                return raw_plane / cap
+                return max(raw_plane, in_lane) / cap
         return in_lane / cap
 
     def _rank_key(cand):
@@ -2957,7 +2965,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             unknown_in_band,
             neg_rem,
             account.get("account", ""),
-            _positive_count(lane_inflight, lid),
+            _ranked_lane_count(lid),
             lid,
             rating.get("id", ""),
         )

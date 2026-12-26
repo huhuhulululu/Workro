@@ -777,6 +777,17 @@ def _full_lane_reasons(key: str, lanes: Mapping[str, str], kind: str, caps: slot
     }
 
 
+def _load_arguments() -> Dict[str, Dict[str, int]]:
+    """Return the router arguments for the load of all runs, or none without a load.
+
+    The load only orders candidates, so an unreadable one leaves the counts of this run.
+    The probe of the seats is what refuses a route over unreadable seats.
+    """
+    try: by_lane, by_plane = slots.inflight_loads()
+    except (slots.SlotError, OSError): return {}
+    return {"load_by_lane": by_lane, "load_by_plane": by_plane} if by_lane or by_plane else {}
+
+
 def _present_full_lanes(config, lanes, full, by_lane, by_plane):
     """Return a config and counts for one router call whose cap comparisons exclude the full lanes."""
     limits = config.get("limits")
@@ -828,7 +839,7 @@ def route_after_dispatch_failures(
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
-    extra = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
+    extra: Dict[str, Any] = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
     by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
     full: Dict[str, str] = {}
     refused_again: set[str] = set()
@@ -852,6 +863,7 @@ def route_after_dispatch_failures(
         # The router and dispatch already name invalid limits.
         caps = None
         if exc.code == "config_dir_invalid": return blocked("seats_unreadable", task_id=target_id)
+    extra.update(_load_arguments())
     state_dir = _held_ledger_dir(events)
     if caps is None:
         result = ask(config, by_lane, by_plane, required_reviewer_families)

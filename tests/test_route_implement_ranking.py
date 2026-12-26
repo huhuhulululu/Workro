@@ -12,6 +12,8 @@ from tests._helpers_route import (
     make_account,
     make_lane,
     make_node,
+    make_rating,
+    orca_remote,
     repo_policy,
     verified_writer,
 )
@@ -87,6 +89,71 @@ def _impl_node(repo="example/repo", *, risk="normal", est_lines=120, owned_files
     if work_kinds is not None:
         node["work_kinds"] = list(work_kinds)
     return node
+
+
+class LoadOfAllRunsTests(unittest.TestCase):
+    """The loads of all runs order candidates and exclude none."""
+
+    def _env(self, lanes, *, task_type="implement", lane_caps=None):
+        agent = {"agent": "codex", "family": "openai", "group": "openai"}
+        lanes = [make_lane(lane_id, agent="codex", placement=placement, priority=priority)
+                 for lane_id, placement, priority in lanes]
+        config, snapshot = build_env(
+            [make_rating("rating-a", task_type=task_type, model="gpt-6.2-sol", **agent)],
+            lanes, [make_account("acct-a", lane="codex", family="openai", group="openai")])
+        config["limits"]["local_workers"]["value"] = [1, 2]
+        config["limits"]["plane_caps"]["value"] = {"cloud": 4, "remote": 4, "vm": 2, "local": 2}
+        config["limits"]["max_inflight_dispatches_by_lane"] = lane_caps or {}
+        config["orca_remote"] = orca_remote(agents=("codex",), repo="org-a/repo-open")
+        writer = {"writer": verified_writer("xai")} if task_type == "review" else {}
+        node = {**make_node(task_type=task_type, **writer), "est_lines": 40, "owned_files": ["src/app.py"]}
+        return node, config, snapshot
+
+    def _lane(self, env, **counts):
+        result = route(*env, NOW, **counts)
+        self.assertFalse([row for row in result["excluded"] if row["reason"].endswith("_inflight_cap")], result)
+        return result["lane_id"]
+
+    def test_the_larger_of_run_count_and_load_orders_writer_lanes(self):
+        env = self._env([("lane-a", "agy_cloud", 0), ("lane-b", "agy_cloud", 1)],
+                        lane_caps={"lane-a": 4, "lane-b": 4})
+        for run, load, expected in (
+            ({}, {}, "lane-a"),
+            ({}, {"lane-a": 1}, "lane-b"),
+            ({"lane-b": 2}, {"lane-a": 1}, "lane-a"),
+            ({"lane-a": 1}, {"lane-b": 2}, "lane-a"),
+            # The two counts are not added: 2 against 2 leaves the priority to decide.
+            ({"lane-a": 1}, {"lane-a": 2, "lane-b": 2}, "lane-a"),
+        ):
+            with self.subTest(run=run, load=load):
+                self.assertEqual(self._lane(env, inflight_by_lane=run, load_by_lane=load), expected)
+        # Without lane counts of the run, its plane count still stands in for them.
+        self.assertEqual(self._lane(env, inflight_by_plane={"cloud": 1}, load_by_lane={"lane-a": 2}), "lane-b")
+
+    def test_loads_above_the_caps_leave_the_only_candidate(self):
+        for task_type in ("implement", "review"):
+            with self.subTest(task_type=task_type):
+                env = self._env([("lane-a", "agy_cloud", 0)], task_type=task_type, lane_caps={"lane-a": 1})
+                without = route(*env, NOW)
+                self.assertEqual(without["lane_id"], "lane-a", without)
+                self.assertEqual(route(*env, NOW, load_by_lane={"lane-a": 9}, load_by_plane={"cloud": 9}), without)
+
+    def test_reviewer_follows_the_load_of_the_planes_then_of_the_lanes(self):
+        planes = self._env([("lane-a", "remote-a", 0), ("lane-b", "agy_cloud", 0)],
+                           task_type="review")
+        for run, load, expected in (
+            ({}, {}, "lane-a"),
+            ({}, {"remote": 1}, "lane-b"),
+            ({}, {"cloud": 1}, "lane-a"),
+            ({"cloud": 1}, {"remote": 2}, "lane-b"),
+            ({"remote": 1}, {"cloud": 2}, "lane-a"),
+        ):
+            with self.subTest(run=run, load=load):
+                self.assertEqual(self._lane(planes, inflight_by_plane=run, load_by_plane=load), expected)
+        lanes = self._env([("lane-a", "remote-a", 0), ("lane-b", "remote-a", 0)],
+                          task_type="review")
+        self.assertEqual(self._lane(lanes), "lane-a")
+        self.assertEqual(self._lane(lanes, load_by_lane={"lane-a": 1}, load_by_plane={"remote": 1}), "lane-b")
 
 
 class ImplementRankingAndVmFreeTests(unittest.TestCase):

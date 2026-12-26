@@ -758,6 +758,23 @@ class SeatProbeTest(unittest.TestCase):
     def _codes(self, cfg, lanes, kind="heavy", key="fixture-probe"):
         return {lane: (exc.code, exc.cap_kind) for lane, exc in slots.probe(key, lanes, kind=kind, config_dir=cfg).items()}
 
+    def test_inflight_loads_preserve_a_limits_only_directory(self) -> None:
+        with _cfg(_limits(include_hosts=False)) as cfg:
+            before = {path.name: path.read_bytes() for path in cfg.iterdir()}
+            self.assertEqual(slots.inflight_loads(config_dir=cfg), ({}, {}))
+            self.assertEqual({path.name: path.read_bytes() for path in cfg.iterdir()}, before)
+
+    def test_uncapped_cloud_route_creates_no_reservation_files(self) -> None:
+        node, config, readings = _backup_review_env()
+        lanes = config["lanes"]["lanes"]
+        config["lanes"]["lanes"] = [lane for lane in lanes if lane["placement"] == "claude_cloud"]
+        with _cfg(config["limits"]) as cfg:
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg), "WORKRO_STATE_DIR": str(cfg.parent / "state")}):
+                decision = dispatch.route_after_dispatch_failures(
+                    route.route, node, config, readings, _NOW_ISO, events=[], fence=1, attempt=1)
+            self.assertEqual(decision["placement"], "claude_cloud", decision)
+            self.assertEqual(list(cfg.iterdir()), [cfg / "limits.json"])
+
     def test_mapped_placement_can_fill_while_the_host_still_has_room(self):
         limits = dict(_limits(_host(total=4, heavy=4)), max_inflight_dispatches_by_placement={REMOTE: 1})
         with _cfg(limits) as cfg:
@@ -920,6 +937,48 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         other.append(_submit_row("other-node", placement, sample_ref="ctx_other", type="receipt",
                                  state="completed", status="completed", exit_code=0))
         self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+
+    def test_writer_takes_the_lane_that_no_other_run_loads(self):
+        node = self.intake_plan_claim()["node"]
+        self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+        other = Ledger(str(self.root / "other-state"))
+        row = dict(lane="local_orca_worker", sample_ref="ctx_other")
+        other.append(_submit_row("other-node", "local", **row))
+        host_reservations.register_state_dir(other.state_dir, config_dir=self.config_dir)
+        decision = self._routed(node)
+        self.assertEqual(decision["lane_id"], "writer_b")
+        self.assertNotIn("local_orca_worker", self._rows(decision))
+        other.append(_submit_row("other-node", "local", type="receipt", state="completed", status="completed",
+                                 exit_code=0, **row))
+        self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+        with self._other_run("local_orca_worker"):
+            self.assertEqual(self._routed(node)["lane_id"], "writer_b")
+        self.assertEqual(self._routed(node)["lane_id"], "local_orca_worker")
+
+    def test_every_router_call_gets_the_loads_unless_they_are_empty_or_unreadable(self):
+        self._cap_lanes("local_orca_worker")
+        calls = []
+
+        def router(*args, excluded_lanes, **kwargs):
+            calls.append({name: kwargs[name] for name in kwargs if name.startswith("load_")})
+            # Name the full lane first, then none, so that every kind of call is made.
+            free = "local_orca_worker" not in excluded_lanes
+            return {"placement": "local" if free else None, "lane_id": "local_orca_worker"}
+
+        self._helper_route(router)
+        self.assertEqual(calls, [{}])
+        calls.clear()
+        self._other_run("local_orca_worker")
+        self._helper_route(router)
+        self.assertGreater(len(calls), 2)
+        loads = {"load_by_lane": {"local_orca_worker": 1}, "load_by_plane": {"local": 1}}
+        self.assertEqual(calls, [loads] * len(calls))
+        for error in (SlotError("fixture"), OSError("fixture")):
+            calls.clear()
+            with patch.object(slots, "inflight_loads", side_effect=error):
+                self._helper_route(router)
+            self.assertEqual(calls, [{}] * len(calls))
+            self.assertTrue(calls)
 
     def test_unreadable_ledger_refuses_a_route_with_a_capped_live_lane(self):
         write_synthetic_repo_policy(self.config_dir, self.REPO)

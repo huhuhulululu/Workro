@@ -54,6 +54,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Opti
 from .host_reservations import (
     DEFAULT_LOCK_TIMEOUT_S,
     LOCK_FILENAME,
+    REGISTRY_FILENAME,
     HostReservationError,
     _LOCK_POLL_INTERVAL_S,
     _resolve_validated_config_dir,
@@ -490,16 +491,18 @@ def _open_config_dir(config_dir: Optional[Union[str, Path]], *, create: bool) ->
 
 
 @contextmanager
-def _host_lock(cfg_fd: int, lock_timeout_s: float) -> Iterator[None]:
+def _host_lock(cfg_fd: int, lock_timeout_s: float, *, create: bool = True) -> Iterator[None]:
     """Take the reservations flock relative to the already validated config directory."""
     code = "reservation_lock_invalid"
     deadline = time.monotonic() + lock_timeout_s
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = (os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK
     created = False
     try:
         try:
             owned = _OwnedFD(LOCK_FILENAME, flags, dir_fd=cfg_fd)
         except FileNotFoundError:
+            if not create:
+                raise
             try:
                 with _private_creation_mask():
                     owned = _OwnedFD(LOCK_FILENAME, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=cfg_fd)
@@ -814,6 +817,7 @@ def _ledger_detail_row(
         "kind": kind,
         "submit_time": _submit_time_from_event(event),
         "state_dir": state_dir,
+        "lane": event.get("lane"),
     }
 
 
@@ -1222,6 +1226,43 @@ def snapshot(*, config_dir: Optional[Union[str, Path]] = None) -> SlotSnapshot:
     return SlotSnapshot(total=0, placement={}, lane={}, plane={}, keys=frozenset())
 
 
+def _has_reservation_state(cfg_fd: int) -> bool:
+    """Writers create the lock before publishing slots or registering any ledger."""
+    for name in (LOCK_FILENAME, CAPACITY_DIRNAME, REGISTRY_FILENAME):
+        try:
+            os.lstat(name, dir_fd=cfg_fd)
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SlotError("cannot inspect reservation state", code="reservation_lock_invalid") from exc
+    return False
+
+
+def inflight_loads(*, config_dir: Optional[Union[str, Path]] = None) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Count the dispatches in flight of all runs by lane and by plane, each fenced attempt once.
+
+    These are the live slots, those left out of the shared caps included, plus the unsettled
+    submissions of the registered ledgers. A submission without a lane counts only for its plane.
+    Nothing is pruned or written. Unreadable seats raise :class:`SlotError`.
+    """
+    snap = SlotSnapshot(total=0, placement={}, lane={}, plane={})
+    with _open_config_dir(config_dir, create=False) as cfg_fd:
+        if cfg_fd is None or not _has_reservation_state(cfg_fd):
+            return {}, {}
+        with _host_lock(cfg_fd, DEFAULT_LOCK_TIMEOUT_S, create=False), _open_capacity_dir(cfg_fd, create=False) as cap_fd:
+            if cap_fd is not None:
+                snap = _scan_slots_locked(cap_fd, prune_stale=False)
+            _seats, rows, _by_key = _ledger_seats_locked(cfg_fd, snap, detail=True)
+    by_lane, by_plane = dict(snap.lane), dict(snap.plane)
+    for row in rows:
+        lane, plane = row["lane"], _plane_of(row["placement"])
+        if _is_canonical_token(lane):
+            by_lane[lane] = by_lane.get(lane, 0) + 1
+        by_plane[plane] = by_plane.get(plane, 0) + 1
+    return by_lane, by_plane
+
+
 def is_held(
     key: str,
     *,
@@ -1617,6 +1658,7 @@ __all__ = [
     "SLOT_KINDS",
     "add_hold",
     "host_of",
+    "inflight_loads",
     "is_held",
     "occupancy",
     "parse_hosts",
