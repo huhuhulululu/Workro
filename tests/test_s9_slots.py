@@ -1530,5 +1530,98 @@ class TestSlotsRoundFour(unittest.TestCase):
                 os.close(fd)
 
 
+class TestPlacementCapAcrossRuns(unittest.TestCase):
+    CAPS = SlotCaps(total=1, placement={"cloud-a": 2, "local": 2}, plane={"cloud": 1, "local": 2})
+
+    def _run_with_submit(self, root: Path, cfg: Path, name: str, placement: str) -> str:
+        """Register a state folder with one unsettled submission and return the key of its attempt."""
+        state = root / name
+        state.mkdir()
+        (state / "ledger.jsonl").write_text(json.dumps({
+            "type": "submit", "node": name, "graph": "task-fixture", "attempt": 1, "fence": 1, "placement": placement,
+            "state": "submitted", "status": "submitted", "timestamp": 1_700_000_000,
+        }) + "\n", encoding="utf-8")
+        host_reservations.register_state_dir(str(state), config_dir=cfg)
+        return slots.slot_key(state, "task-fixture", name, 1, 1)
+
+    def test_live_seats_and_submissions_share_the_cap_and_count_once(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            own = self._run_with_submit(root, cfg, "run-a", "cloud-a")
+            seat = dict(placement="cloud-a", caps=self.CAPS, config_dir=cfg, placement_only=True)
+            # The seat of run-a and its own submit row are one attempt, so a second place is free.
+            with take(own, lane="lane-a", resuming=True, **seat), take("run-b", lane="lane-b", **seat) as second:
+                with self.assertRaises(SlotRefused) as refused:
+                    take("run-c", lane="lane-c", **seat)
+                self.assertEqual((refused.exception.code, refused.exception.current), ("placement_cap_reached", 2))
+                second.close()
+                take("run-c", lane="lane-c", **seat).close()
+                # These seats count toward no shared total or plane cap.
+                take("run-l", placement="local", lane="lane-l", caps=SlotCaps(total=1, placement={"cloud-a": 2}),
+                     config_dir=cfg).close()
+
+    def test_ordinary_seats_on_a_capped_placement_enforce_shared_caps(self) -> None:
+        for limits, reason in (({"total": 1}, "total_cap_reached"),
+                               ({"plane": {"cloud": 1}}, "plane_cap_reached")):
+            with self.subTest(reason=reason), config_test_dir() as td:
+                cfg = Path(os.path.realpath(td)) / "cfg"
+                caps = SlotCaps(placement={"claude_cloud": 3}, **limits)
+                seat = dict(placement="claude_cloud", caps=caps, config_dir=cfg)
+                with take("first", lane="lane-a", **seat):
+                    with self.assertRaises(SlotRefused) as refused:
+                        take("second", lane="lane-b", **seat)
+                    self.assertEqual((refused.exception.code, refused.exception.current), (reason, 1))
+                    self.assertEqual(snapshot(config_dir=cfg).total, 1)
+                    with take("dispatch", lane="lane-c", placement_only=True, **seat):
+                        with self.assertRaises(SlotRefused) as mixed:
+                            take("second", lane="lane-b", **seat)
+                        self.assertEqual((mixed.exception.code, mixed.exception.current), (reason, 1))
+
+    def test_dispatch_seat_is_exempt_even_if_the_next_take_has_different_limits(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            with take("dispatch", placement="cloud-a", lane="lane-a", caps=self.CAPS,
+                      placement_only=True, config_dir=cfg):
+                caps = SlotCaps(total=1, plane={"cloud": 1}, lane={"lane-a": 1})
+                with take("ordinary", placement="cloud-a", lane="lane-a", caps=caps, config_dir=cfg):
+                    self.assertEqual(snapshot(config_dir=cfg).keys, {"dispatch", "ordinary"})
+
+    def test_invalid_accounting_scope_fails_closed(self) -> None:
+        with config_test_dir() as td:
+            cfg = Path(os.path.realpath(td)) / "cfg"
+            with take("run-a", placement="cloud-a", lane="lane-a", caps=self.CAPS,
+                      placement_only=True, config_dir=cfg) as held:
+                meta = json.loads(held.path.read_text())
+                held.path.write_text(json.dumps(dict(meta, scope="unknown")))
+                with self.assertRaises(SlotError) as invalid:
+                    take("run-b", placement="local", lane="lane-b", caps=self.CAPS, config_dir=cfg)
+                self.assertEqual(invalid.exception.code, "slot_corrupt")
+
+    def test_local_and_uncapped_placements_read_no_ledger(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            for name in ("run-a", "run-b"):
+                self._run_with_submit(root, cfg, name, "local")
+            with patch.object(slots, "unsettled_submissions_locked", side_effect=AssertionError("ledger read")):
+                take("run-l", placement="local", lane="lane-l", caps=self.CAPS, config_dir=cfg).close()
+                take("run-v", placement="vm-a", lane="lane-v", caps=self.CAPS, config_dir=cfg).close()
+                lanes = {"lane-l": "local", "lane-v": "vm-a"}
+                self.assertEqual(slots.probe("run-p", lanes, kind="heavy", caps=self.CAPS, config_dir=cfg), {})
+
+    def test_two_dispatches_at_once_cannot_both_take_the_last_place(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            self._run_with_submit(root, cfg, "run-a", "cloud-a")
+            caps = {"total": 9, "placement": {"cloud-a": 2}, "lane": {}, "plane": {}}
+            results, _ = _run_concurrent_takers(cfg, [
+                {"key": f"run-{i}", "placement": "cloud-a", "lane": f"lane-{i}", "plane": "cloud", "caps": caps}
+                for i in range(2)
+            ])
+            self.assertEqual(sorted(row["status"] for row in results), ["refused", "taken"], results)
+
+
 if __name__ == "__main__":
     unittest.main()
