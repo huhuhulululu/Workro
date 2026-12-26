@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: c5cefa37aeb6c31b88f70ebc
+SHA: 4f9a40c5806fc241e8a65926c05749346e040e79
+Task text matches the original goal; no added, omitted, or changed requirement.
+run_doctor now reports agent_command_missing when local-exec.json is present and a live local seat command or the Orca command is not a runnable regular file after following links. Missing local-exec.json, unreadable or wrong-form files, and lanes that are not live local seats add no new finding. doctor --start-check is unchanged.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_s10_doctor_agents tests.test_doctor — 44 tests, OK.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_s9_doctor_paid_config tests.test_s9_capacity_script_config — 20 tests, OK.
+Notes: the diff is larger than the size estimate (about 160 lines / 45 source). Extra tests beyond the required cases are present. _clean_lanes now creates a command folder and patches PATH so the s9 modules keep their live local seats without editing files outside the allow list. Commit-message form is a note only.
