@@ -70,7 +70,7 @@ def _delete(directory, folder, journal):
     kept = set(checked("rev-list", *heads.values()).split())
     # Only workflow repositories allow review branches outside the run's PR history.
     ready = {branch: commit for branch, commit in tips.items()
-             if commit in kept or (repo in entry.GO_REPOS and branch.startswith(("workro/rev-", "workro/revu-")))}
+             if commit in kept or (repo in entry.GO_REPOS and branch.startswith(("workro/rev-", "workro/revu-", "workro/rv-")))}
     refs = {f"refs/heads/{branch}": commit for branch, commit in ready.items() if branch not in used}
     # A stop can arrive while the scan reads pull requests and fetches their heads.
     if entry_parts.stopped(directory):

@@ -76,16 +76,17 @@ class BranchTests(test_go_scan.ScanFixture):
                 (1, "workro/two", second, "completed"), (0, "workro/rev-one", verdicts[0], "completed"),
                 (1, "workro/revu-two", verdicts[1], "completed"), (0, "workro/rv-one", verdicts[2], "completed"),
                 (0, "workro/stray", stray, "completed"), (1, "main", base, "completed"),
-                (0, "workro/moved", early, "completed"), (0, "workro/gone", early, "completed"),
+                (0, "workro/moved", early, "completed"), (0, "workro/rv-moved", verdicts[2], "completed"),
+                (0, "workro/gone", early, "completed"),
                 (1, "workro/failed", early, "failed")):
             engines[engine].append(dict(type="receipt", node="task", attempt=1, fence=1, status=status, state=status,
                                         branch=branch, commit=commit))
             if branch != "workro/gone":
-                self.git("update-ref", f"refs/heads/{branch}", first if branch == "workro/moved" else commit)
+                self.git("update-ref", f"refs/heads/{branch}", first if branch.endswith("moved") else commit)
         engines[1].append(dict(type="pr_opened", node="two", status="opened", sha=second, pr_number=8))
         self.git("update-ref", "refs/heads/workro/two-pr", second)
         self.git("update-ref", "refs/heads/workro/person", early)
-        kept = {"main", "workro/rv-one", "workro/stray", "workro/moved", "workro/failed", "workro/person"}
+        kept = {"main", "workro/rv-moved", "workro/stray", "workro/moved", "workro/failed", "workro/person"}
 
         merges = {"7": "a" * 40, "8": "b" * 40}
         self.case.doc.update(status="done", reason="ok", auto_resume=False, merges=merges, children=[dict(pr=7), dict(pr=8)])
@@ -139,7 +140,8 @@ class BranchTests(test_go_scan.ScanFixture):
             with self.subTest("open pull requests"):
                 self.pulls = [dict(head=dict(ref="workro/one"), base=dict(ref="claude/one-again")),
                               dict(head=dict(ref="workro/stray"), base=dict(ref="main"))]
-                self.check(reads=1, lines=1, deleted={"workro/two", "workro/two-pr", "workro/rev-one", "workro/revu-two"})
+                self.check(reads=1, lines=1, deleted={"workro/two", "workro/two-pr", "workro/rev-one", "workro/revu-two",
+                                                      "workro/rv-one"})
             with self.subTest("success"):
                 # Neither main nor a branch that never landed would go, so their pull request holds nothing up.
                 del self.pulls[0]
@@ -215,7 +217,7 @@ class BranchTests(test_go_scan.ScanFixture):
 
     def test_product_review_branches_require_a_commit_kept_by_a_run_pull_request(self):
         self.landed_remote()
-        runs = [self.add_landed(f"{prefix}-product", repo=OTHER) for prefix in ("rev", "revu")]
+        runs = [self.add_landed(f"{prefix}-product", repo=OTHER) for prefix in ("rev", "revu", "rv")]
         retained = {}
         for run in runs:
             # The original branch points at a PR head. Only this review branch keeps its child.
