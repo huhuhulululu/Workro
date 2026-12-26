@@ -26,11 +26,9 @@ PART_COUNT=8
 # weight tests/test_entry_sweep.py 99
 # weight tests/test_ci_select.py 95
 # weight tests/test_remote_dispatch.py 94
-# weight tests/test_suite_entry_vm.py 83
 # weight tests/test_merge_gate.py 79
 # weight tests/test_s1a_run_lock.py 77
 # weight tests/test_s358_data_level.py 76
-# weight tests/test_suite_entry_vm_real_helper.py 75
 # weight tests/test_automerge.py 67
 # weight tests/test_s9_agy_cloud_ask.py 56
 # weight tests/test_s9_rework_writer_fallback.py 55
