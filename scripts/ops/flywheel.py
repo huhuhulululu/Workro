@@ -43,6 +43,9 @@ class Run:
     ended: float
     stop: bool
     rows: List[dict]
+    folder: Path
+    children: List[dict]
+    merges: Dict[str, str]
     parts: List["Run"] = field(default_factory=list)
 
     @property
@@ -88,12 +91,16 @@ def _read_run(folder: Path) -> Run:
     if not isinstance(journal, dict) or not isinstance(journal.get("repo"), str) or not journal["repo"]:
         raise ValueError("invalid journal")
     ended, started, parent = path.stat().st_mtime, journal.get("started_at"), journal.get("parent")
+    children = journal.get("children")
+    merges = journal.get("merges")
     return Run(
         id=folder.name, repo=journal["repo"], goal=(folder / "goal.md").read_text(encoding="utf-8", errors="replace"),
         status=str(journal.get("status") or ""), reason=str(journal.get("reason") or ""),
         parent=parent if isinstance(parent, str) and parent else None,
         started=float(started) if _is_time(started) else ended, ended=ended,
-        stop=(folder / "stop").exists(), rows=_read_rows(folder))
+        stop=(folder / "stop").exists(), rows=_read_rows(folder), folder=folder,
+        children=children if isinstance(children, list) else [],
+        merges={str(key): str(value) for key, value in merges.items()} if isinstance(merges, dict) else {})
 
 
 def read(entry: Path) -> Tuple[List[Run], int]:
@@ -170,22 +177,59 @@ def _hand(run: Run) -> bool:
                            or row.get("reason") == "operator_stopped" for row in run.rows)
 
 
+def _run_unmerged(run: Run) -> bool:
+    if run.status != "done" or not run.reason.startswith("prs_open"):
+        return False
+    if not run.children:
+        return True
+    prs = [child.get("pr") for child in run.children if child.get("pr") is not None]
+    return not prs or any(str(pr) not in run.merges for pr in prs)
+
+
+def _family_unmerged(order: Run) -> bool:
+    return any(_run_unmerged(run) for run in order.family)
+
+
+def _chain_unmerged(chain: Sequence[Run]) -> bool:
+    return any(_family_unmerged(head) for head in chain)
+
+
+def _run_stopped_by_hand(run: Run) -> bool:
+    return run.status != "done" and (run.stop or run.reason == "stop_requested")
+
+
+def _order_stopped(order: Run) -> bool:
+    last = max(order.family, key=lambda run: (run.ended, run.id))
+    return _run_stopped_by_hand(last)
+
+
+def _run_stuck(run: Run) -> bool:
+    if run.status not in ("running", "waiting") or _run_stopped_by_hand(run):
+        return False
+    folder = run.folder
+    return (folder / "stuck").exists() or (folder / "sweep-notified").exists()
+
+
 def original_orders(chains: Sequence[List[Run]], now: float, days: int) -> List[str]:
     out = ["ORIGINAL ORDERS"]
     for repo in sorted({c[0].repo for c in chains}):
         for label, low, high in (("recent", now - days * DAY, math.inf), ("prior", now - 2 * days * DAY, now - days * DAY)):
             chosen = [c for c in chains if c[0].repo == repo and low <= c[0].started < high]
-            delivered = [c for c in chosen if c[-1].status == "done"]
+            unmerged = [c for c in chosen if _chain_unmerged(c)]
+            stopped = [c for c in chosen if _run_stopped_by_hand(c[-1])]
+            delivered = [c for c in chosen if c[-1].status == "done" and c not in unmerged]
             alone = [c for c in delivered if len(c) == 1 and not any(map(_hand, c[0].family))]
             still_open = [c for c in chosen if c[-1].status in ("running", "waiting") and not c[-1].stop]
             minutes = [(c[-1].ended - c[0].started) / 60 for c in delivered]
             median = f"{statistics.median(minutes):.1f}" if minutes else "-"
             out.append(f"{repo} {label}: orders={len(chosen)} delivered={len(delivered)} no_hand={len(alone)} "
-                       f"open={len(still_open)} median_min={median}")
+                       f"unmerged={len(unmerged)} stopped={len(stopped)} open={len(still_open)} median_min={median}")
     return out
 
 
 def _judged(order: Run) -> bool:
+    if _order_stopped(order):
+        return False
     return any(run.status == "refused" or any(
         row.get("type") == "pr_opened" or row.get("reason") == "review_rework"
         or row.get("review_verdict") in ("approve", "reject")
@@ -197,18 +241,40 @@ def _plain(text: str) -> str:
     return _NUMBER.sub("#", _HEX.sub("#", " ".join(text.split())))
 
 
-def _rework_minutes(run: Run) -> Optional[float]:
-    """Minutes from the first review_rework to the pull request of the same node, else to the end of the run."""
-    reworks = [row for row in run.rows if row.get("reason") == "review_rework"]
+def _row_groups(rows: List[dict]) -> List[List[dict]]:
+    by_node: Dict[str, List[dict]] = {}
+    groups: List[List[dict]] = []
+    for row in rows:
+        node = row.get("node")
+        if isinstance(node, str) and node:
+            by_node.setdefault(node, []).append(row)
+        else:
+            groups.append([row])
+    groups.extend(by_node.values())
+    return groups
+
+
+def _node_rework_minutes(rows: List[dict], all_rows: List[dict], ended: float) -> Optional[float]:
+    reworks = [row for row in rows if row.get("reason") == "review_rework"]
     if not reworks:
         return None
     first = min(reworks, key=lambda row: _row_time(row) or math.inf)
     start = _row_time(first)
     if start is None:
         return 0.0
-    opened = [_row_time(row) for row in run.rows if row.get("type") == "pr_opened"
-              and (not row.get("node") or not first.get("node") or row["node"] == first["node"])]
-    return max(0.0, min((t for t in opened if t is not None and t >= start), default=run.ended) - start) / 60
+    node = first.get("node")
+    opened = [_row_time(row) for row in all_rows if row.get("type") == "pr_opened"
+              and (not node or row.get("node") == node)]
+    return max(0.0, min((t for t in opened if t is not None and t >= start), default=ended) - start) / 60
+
+
+def _rework_minutes(run: Run) -> Optional[float]:
+    total, found = 0.0, False
+    for group in _row_groups(run.rows):
+        minutes = _node_rework_minutes(group, run.rows, run.ended)
+        if minutes is not None:
+            found, total = True, total + minutes
+    return total if found else None
 
 
 def _order_causes(order: Run) -> Dict[str, float]:
@@ -218,6 +284,8 @@ def _order_causes(order: Run) -> Dict[str, float]:
         rework = _rework_minutes(run)
         if rework is not None:
             found["refused"] = found.get("refused", 0.0) + rework
+        if _run_stuck(run):
+            found["stuck"] = found.get("stuck", 0.0) + max(0.0, run.ended - run.started) / 60
         if run.status == "refused" and run.reason and run.reason != "stop_requested":
             cause = "stop " + _plain(run.reason)
             found[cause] = found.get(cause, 0.0) + max(0.0, run.ended - run.started) / 60
@@ -254,7 +322,9 @@ def causes(orders: Sequence[Run]) -> Tuple[List[str], bool]:
 
 def _loop_cause(text: str) -> str:
     cause = _plain(text)
-    return cause if cause == "refused" or cause.startswith("stop ") else "stop " + cause
+    if cause in ("refused", "stuck") or cause.startswith("stop "):
+        return cause
+    return "stop " + cause
 
 
 def _verdict(cause: str, hit: Sequence[bool], before: Tuple[int, int], age: float) -> str:
@@ -281,7 +351,7 @@ def repairs(orders: Sequence[Run], now: float) -> Tuple[List[str], bool, bool]:
         after = [o for o in orders if o.repo.split("/")[-1] == name and o.started > run.ended and _judged(o)]
         hit = [cause in _order_causes(o) for o in after][:20 if cause == "refused" else 40]
         verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - run.ended)
-        undone = any((_loop_cause(c), n) == (cause, name)
+        undone = any((_loop_cause(c), n) == (cause, name) and o.status == "done" and not _family_unmerged(o)
                      for o in orders if o.started > run.ended for c, n in _UNDO.findall(o.goal))
         waits = waits or verdict == "wait"
         take_back = take_back or (verdict == "take back" and not undone)
