@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from . import engine_pin
+from . import exec_local_config
 from . import keyallow
 from . import lane_probe
 from . import orca_remote
@@ -585,6 +586,63 @@ def _check_paid_config(
     return findings
 
 
+_AGENT_SEAT_COMMANDS = {
+    "codex": "codex",
+    "claude": "claude",
+    "grok": "grok",
+    "cursor": "cursor-agent",
+    "agy": "agy",
+}
+
+
+def _command_is_runnable(command: str, env: Mapping[str, str]) -> bool:
+    """True for an absolute path or a bare name on PATH that ends at a regular executable file."""
+    def executable(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    if os.path.isabs(command):
+        return executable(command)
+    search_path = env.get("PATH")
+    if not search_path or os.path.dirname(command):
+        return False
+    return any(executable(os.path.join(directory, command)) for directory in search_path.split(os.pathsep))
+
+
+def _check_agent_commands(
+    lanes_cfg: Mapping[str, Any], *, config_dir: Path, env: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, str]]:
+    """Report commands that live local seats start but this machine lacks; details hold bare names only."""
+    agents = {
+        route._norm_str(lane.get("agent"))
+        for lane in lanes_cfg.get("lanes", ())
+        if isinstance(lane, Mapping) and lane.get("status") == "live"
+        and route._norm_str(lane.get("placement")) == "local"
+    }
+    if not agents:
+        return []
+
+    env = os.environ if env is None else env
+    try:
+        doc = read_config_object(config_dir / "local-exec.json")
+        config = exec_local_config._parse_local_exec_config_doc(doc)
+        orca_cmd = config.orca_cmd
+        if doc.get("entries", {}).get("orca_cmd") is None:
+            # The loader uses the process environment, which may differ from the doctor's.
+            orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+        # JSON accepts unpaired surrogates that cannot be written to the CLI report.
+        orca_cmd.encode("utf-8")
+    except (ConfigFileError, exec_local_config.ExecLocalError, UnicodeError):
+        return []
+
+    targets = [(f"agent {agent}", command) for agent, command in _AGENT_SEAT_COMMANDS.items() if agent in agents]
+    targets.append(("orca", orca_cmd))
+    return [
+        _finding("agent_command_missing", "error", f"{subject} missing {Path(command).name or '(no name)'}")
+        for subject, command in targets
+        if not _command_is_runnable(command, env)
+    ]
+
+
 def _check_cloud_table(
     routing: Mapping[str, Any], lanes_cfg: Mapping[str, Any], *, config_dir: Path,
 ) -> List[Dict[str, str]]:
@@ -665,6 +723,7 @@ def run_doctor(
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
     findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
     findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
+    findings.extend(_check_agent_commands(lanes_cfg, config_dir=local_dir, env=env))
     if check_gateway:
         findings.extend(
             _check_gateway_catalog(
