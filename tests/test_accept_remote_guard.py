@@ -301,14 +301,14 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         _passing_review(ledger, "run-impl", info, dispatch_overrides={"run-impl": {"receipt": {"commit": "f" * 40}}})
         self._assert_refused(self._call(root, info, harness, ledger), ledger, "missing_passing_review")
 
-    def test_tier_without_a_plan_comes_from_the_latest_row_with_a_risk(self):
+    def test_tier_without_a_plan_is_the_strictest_risk_of_all_rows(self):
         handover, submit = {"type": "handover", "node": "writer"}, {"type": "submit", "node": "writer", "status": "submitted"}
         for case, rows, reason in (
             ("none", [handover, submit], "missing_passing_review"),
             ("handover", [{**handover, "risk": "small"}, submit], None),
             ("submit", [handover, {**submit, "risk": "small"}], None),
             ("latest-normal", [{**handover, "risk": "small"}, {**submit, "risk": "normal"}], "missing_passing_review"),
-            ("latest-small", [{**handover, "risk": "normal"}, {**submit, "risk": "small"}], None),
+            ("strictest-normal", [{**handover, "risk": "normal"}, {**submit, "risk": "small"}], "missing_passing_review"),
             ("other-node", [submit, {**submit, "node": "other", "risk": "small"}], "missing_passing_review"),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as state_dir:

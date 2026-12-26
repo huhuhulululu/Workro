@@ -831,6 +831,7 @@ def accept_remote_writer(
     last = subs[-1] if subs else {}
     base = _accept._normalize_git_sha(subs[0].get("sha")) if subs else None
     tip = _accept._normalize_git_sha(tip_sha)
+    high_risk = False
 
     def _write_decision(res: Any) -> bool:
         if decision_path is None:
@@ -856,6 +857,7 @@ def accept_remote_writer(
                 return _decision_keeping(res, "ledger_write_failed")
             proof, review_error = _accept.remote_high_risk_review_proof(
                 ledger, now_evs, node=node, repo=repo_key, base=base, tip=tip, diff=res.decision.get("diff_sha256"),
+                high_risk=high_risk,
             )
             if review_error:
                 res = _decision_keeping(res, review_error)
@@ -914,6 +916,10 @@ def accept_remote_writer(
         verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
         if to_reason is not None:
             return _no("invalid_timeout")
+    try:
+        high_risk_paths = _accept.read_high_risk_paths(accept_pol or {}, repo_key)
+    except ValueError:
+        return _no("high_risk_paths_invalid")
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
         return _no("scratch_unavailable")
@@ -940,7 +946,9 @@ def accept_remote_writer(
                                             env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining,
                                             verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
                                             recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
-                                            git_runner=_adapt_accept_runner(runner) if runner is not None else None)
+                                            git_runner=_adapt_accept_runner(runner) if runner is not None else None,
+                                            high_risk_paths=high_risk_paths)
+        high_risk = res.high_risk
     finally:
         if scratch_root is not None:
             _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)

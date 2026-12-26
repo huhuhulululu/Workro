@@ -16,6 +16,7 @@ REMOTE_ACCEPT_REASONS = frozenset({
     "verify_failed", "verify_timeout", "invalid_timeout", "ledger_write_failed", "decision_write_failed",
     "invalid_repo", "invalid_branch", "already_accepted",
     "insufficient_high_risk_reviews", "duplicate_reviewer_family", "missing_passing_review", "review_not_passing",
+    "high_risk_paths_invalid",
 }) | GIT_NO_ANSWER_REASONS
 
 REMOTE_ACCEPT_DECISION_KEYS = (
@@ -94,11 +95,12 @@ def _review_diff_error(ledger, scheduler, lineage, *, node, repo, base, tip, dif
     return None
 
 def _writer_tier(events, node, writer):
-    """The writer's tier from the plan, else from its latest handover or submit row with a risk, else normal."""
+    """The writer's tier from the plan, else the strictest risk of all its handover and submit rows, else normal."""
     if writer and writer.get("risk"):
         return writer["risk"]
-    return next((event["risk"] for event in reversed(events)
-                 if event.get("node") == node and event.get("type") in ("handover", "submit") and event.get("risk")), "normal")
+    risks = {event.get("risk") for event in events
+             if event.get("node") == node and event.get("type") in ("handover", "submit")}
+    return next((tier for tier in ("high", "normal", "small") if tier in risks), "normal")
 
 def _submitted_writer_family(events, completed, current, *, node, repo, tip):
     """Resolve the writer of the submission whose attempt and fence the remote guard records."""
@@ -142,18 +144,20 @@ class _RemoteReview:
     route_model: Optional[str]
 
 
-def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
+def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff, high_risk=False):
     """Return (family, review) pairs in the same order at acceptance and PR creation.
 
     For every risk tier the accepted diff_sha256 must equal the digest the bound review reports.
     Tiers small and normal yield no pairs, only the refusal of ``_ordinary_review_error``.
+    ``high_risk`` asks for the reviews of tier high whatever the recorded tier is.
     """
     scheduler, err = _remote_review_scheduler(ledger, events)
     if err:
         return [], err
     writer = scheduler.nodes.get(node) if scheduler else None
-    if not _writer_requires_high_risk_reviews(events, node, writer):
-        return [], _ordinary_review_error(ledger, scheduler, events, tier=_writer_tier(events, node, writer),
+    tier = _writer_tier(events, node, writer)
+    if not (high_risk or tier == "high" or _writer_requires_high_risk_reviews(events, node, writer)):
+        return [], _ordinary_review_error(ledger, scheduler, events, tier=tier,
                                           node=node, repo=repo, base=base, tip=tip, diff=diff)
     lineage = replay_lineage(events, scheduler.review_upstreams if scheduler else None)
     writer_state = lineage.get(node, {})
@@ -181,9 +185,10 @@ def _proving_remote_reviews(ledger, events, *, node, repo, base, tip, diff):
     return proof, None
 
 
-def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff):
+def remote_high_risk_review_proof(ledger, events, *, node, repo, base, tip, diff, high_risk=False):
     """Return only the public node and family lists for the remote writer decision."""
-    proof, error = _proving_remote_reviews(ledger, events, node=node, repo=repo, base=base, tip=tip, diff=diff)
+    proof, error = _proving_remote_reviews(ledger, events, node=node, repo=repo, base=base, tip=tip, diff=diff,
+                                           high_risk=high_risk)
     if not proof:
         return {}, error
     return {"review_nodes": [review.node for _, review in proof], "review_families": [family for family, _ in proof]}, None
@@ -198,6 +203,7 @@ class RemoteAcceptResult:
     decision: Dict[str, Any]
     verify_output: bytes = b""
     failed_command: Optional[str] = None  # For the ledger row only: the decision file keeps scrubbed text.
+    high_risk: bool = False  # A changed file is a high-risk path. Set on an accepted snapshot only.
 
 def _scrub_verify_failure_line(line: str) -> str:
     cleaned = _VERIFY_CTRL_RE.sub(" ", _ANSI_ESCAPE_RE.sub("", line)).strip()
@@ -254,11 +260,13 @@ def _verify_failure_tail(output: bytes) -> str:
 def _remote_decision(reason: str, **fields: Any) -> RemoteAcceptResult:
     assert reason in REMOTE_ACCEPT_REASONS
     out, failed_command = fields.pop("verify_output", b""), fields.pop("failed_command", None)
+    high_risk = fields.pop("high_risk", False)
     doc: Dict[str, Any] = {k: None for k in REMOTE_ACCEPT_DECISION_KEYS}
     doc.update({"diff_sha256_compared": False, "changed_files": 0, "out_of_scope_files": 0, "verify_commands_run": 0, "verify_output_bytes": len(out)})
     doc.update(fields)
     doc.update(accepted=reason == "ok", reason=reason)
-    return RemoteAcceptResult(accepted=reason == "ok", reason=reason, decision=doc, verify_output=out, failed_command=failed_command)
+    return RemoteAcceptResult(accepted=reason == "ok", reason=reason, decision=doc, verify_output=out, failed_command=failed_command,
+                              high_risk=high_risk)
 
 def run_isolated_capped(
     argv: Sequence[str], *, cwd: str, env: Mapping[str, str], timeout_s: float, cap_bytes: int = REMOTE_VERIFY_OUTPUT_CAP_BYTES,
@@ -336,6 +344,7 @@ def guard_remote_snapshot(
     recorded_by_driver: bool = False,
     git_runner: Optional[RunnerFn] = None,
     output_cap_bytes: int = REMOTE_VERIFY_OUTPUT_CAP_BYTES,
+    high_risk_paths: Sequence[str] = (),
 ) -> RemoteAcceptResult:
     """Guard a remote writer's receipt SHA using only objects fetched into ``scratch_repo`` by the driver.
 
@@ -467,7 +476,8 @@ def guard_remote_snapshot(
                 verify_output_tail=_verify_failure_tail(failure_output),
                 **fields,
             )
-    return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out, **fields)
+    return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out,
+                            high_risk=any(is_high_risk_path(path, high_risk_paths) for path in paths), **fields)
 
 def record_remote_accept_decision(
     ledger: Ledger, *, node: str, repo: Optional[str], attempt: Any, fence: Any, result: RemoteAcceptResult, timestamp: float,

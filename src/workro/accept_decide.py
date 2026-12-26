@@ -871,7 +871,9 @@ def _open_remote_pr_locked(
     acc_idx = max(i for i, e in enumerate(events) if e is acc)
     diff = acc.get("diff_sha256")
     revision = dict(node=node, repo=repo, base=norm_base, tip=norm_tip, diff=diff)
-    reviews, review_error = _proving_remote_reviews(ledger, events, **revision)
+    # The guard records the proving reviews on the accept row exactly when it asked for the reviews of tier high.
+    # That also covers a writer of a lower tier that changed a high-risk path.
+    reviews, review_error = _proving_remote_reviews(ledger, events, **revision, high_risk=REMOTE_REVIEW_PROOF_KEYS <= set(acc))
     # Only high-risk reviews require blind roles and come directly from the guard.
     review_risk = "high"
     if not review_error and not reviews:

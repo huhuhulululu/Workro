@@ -1,11 +1,13 @@
 """Record validation, blind review policy, and push-credential parsing."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
 from contextlib import suppress
 import dataclasses
+import fnmatch
 import math
 import signal
+import sys
 from threading import Event, local
 import unicodedata
 
@@ -212,6 +214,63 @@ def _review_scheduler(ledger, events):
         return cli._scheduler_for(events, ledger) if cli._accepted_handovers(events) else None, None
     except (GraphError, LedgerError, OSError, ValueError, KeyError, TypeError):
         return None, "insufficient_high_risk_reviews"
+
+
+# High-risk in every repository, whether or not its accept policy lists them.
+BUILTIN_HIGH_RISK_PATHS = (".github/workflows/**", "scripts/deploy*")
+
+
+def read_high_risk_paths(doc: Mapping[str, Any], repo: str) -> Tuple[str, ...]:
+    """The normalized high-risk entries of this repository: the built-in ones and its accept-policy list.
+
+    An entry is valid by the rule of the merge gate. A malformed list raises ValueError; it never counts as empty.
+    """
+    from . import automerge
+
+    repos = doc.get("repos", {})
+    entry = repos.get(repo, {}) if isinstance(repos, dict) else None
+    listed = entry.get("high_risk_paths", []) if isinstance(entry, dict) else None
+    if not isinstance(listed, list):
+        raise ValueError("accept-policy.json: repos and the repository entry must be objects, and high_risk_paths a list")
+    paths = []
+    for item in (*BUILTIN_HIGH_RISK_PATHS, *listed):
+        if not isinstance(item, str) or item != item.strip() or "\x00" in item:
+            raise ValueError("accept-policy.json: invalid high_risk_paths entry")
+        path = re.sub(r"^(?:\./)+", "", re.sub(r"/+", "/", automerge._norm_nfc(item).replace("\\", "/"))).rstrip("/")
+        if not path or path.startswith("/") or ".." in path.split("/"):
+            raise ValueError("accept-policy.json: invalid high_risk_paths entry")
+        paths.append(path)
+    return tuple(paths)
+
+
+def is_high_risk_path(changed: str, high_risk_paths: Sequence[str]) -> bool:
+    """True when a changed file is a normalized high-risk entry or lies below one."""
+    from . import automerge
+
+    path = automerge._norm_nfc(changed)
+    return any(path == entry or path.startswith(entry + "/")
+               or (("*" in entry or "?" in entry)
+                   and (fnmatch.fnmatchcase(path, entry) or fnmatch.fnmatchcase(path, entry + "/*")))
+               for entry in high_risk_paths)
+
+
+def _may_touch_high_risk_path(state_path: Path, repo: str, allowed_files: Sequence[str]) -> bool:
+    """True when an allowed file can touch a high-risk path, by the rule of the split.
+
+    A run pins its accept policy beside the review state, and acceptance reads that copy, so it comes first.
+    """
+    from . import automerge, plan_check, policy
+
+    pinned = Path(state_path).parent / "accept"
+    try:
+        if os.path.lexists(pinned):
+            doc = policy.read_config_object(pinned / "accept-policy.json")
+        else:
+            doc = policy.read_optional_config_object(policy.resolve_config_dir() / "accept-policy.json")
+        listed = read_high_risk_paths(doc, repo)
+    except (OSError, ValueError) as exc:
+        raise ReviewRejected(_redact_error_text(f"high_risk_paths_invalid: {exc}")) from exc
+    return any(plan_check.paths_conflict(automerge._norm_nfc(own), path) for own in allowed_files for path in listed)
 
 
 def _writer_requires_high_risk_reviews(events, node, writer):
@@ -1450,6 +1509,23 @@ def load_review_task_text(state_dir: str, review: str, attempt: int, spec_text: 
     return task_text if isinstance(task_text, str) else None
 
 
+def _report_seat_error(review: str, seat) -> None:
+    """Say at once on stderr why a blind seat ended with an error while the other one still runs."""
+    exc = seat.exception()
+    if isinstance(exc, SystemExit):
+        reason = f"exit code {exc.code}"  # The driver has already printed its own reason.
+    elif exc is not None:
+        reason = str(exc) or type(exc).__name__
+    else:
+        _, _, error, detail = seat.result()
+        if not error:
+            return
+        reason = f"{error}: {detail}"
+    line = " ".join(_redact_error_text(reason).split())
+    with suppress(OSError, ValueError):
+        print(f"workro: review seat {review} failed: {line}; waiting for the other blind seat", file=sys.stderr, flush=True)
+
+
 def review_revision(history, state_path, state, stem, binding, target, *, writer, writer_worktree,
                     handed_at, data_level,
                     goal, allowed_files, verify_commands, drive, budget,
@@ -1459,8 +1535,10 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     """Drive and evaluate the current revision's review slots against a shared binding."""
     from . import dispatch, exec_local
 
-    impl_id, risk, family = writer
+    impl_id, writer_risk, family = writer
     repo, base, tip = binding
+    # Acceptance asks for the reviews of tier high when such a file really changed, whatever the writer's tier.
+    risk = "high" if writer_risk == "high" or _may_touch_high_risk_path(state_path, repo, allowed_files) else writer_risk
     state_dir = history.state_dir
     goal_comparison = review_go_goal_block(state_dir)
     roles = HIGH_RISK_REVIEW_ROLES if risk == "high" else (None,)
@@ -1490,7 +1568,7 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
         handover = {
             "item_ref": review, "repo": repo, "acceptance": [f"Review {impl_id} ({target}) and emit 5-key verdict json."],
             "risk_tier": risk, "handed_at": handed_at, "kind": "review", "data_level": data_level, "base_sha": base,
-            "writer_node": {"id": impl_id, "type": "implement", "risk": risk, "actual_family": family, "mainline": impl_id},
+            "writer_node": {"id": impl_id, "type": "implement", "risk": writer_risk, "actual_family": family, "mainline": impl_id},
         }
         if role is not None:
             handover["review_role"] = role
@@ -1547,7 +1625,13 @@ def review_revision(history, state_path, state, stem, binding, target, *, writer
     stale = False
     if len(slots) > 1:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(review_one, slots[:2]))
+            seats = {pool.submit(review_one, slot): slot[0] for slot in slots[:2]}
+            ended, running = _wait_futures(seats, return_when=FIRST_COMPLETED)
+            if running:
+                for seat in ended:
+                    _report_seat_error(seats[seat], seat)
+            # The first error in seat order ends the run, but only after the pool has collected both seats.
+            outcomes = [seat.result() for seat in seats]
         stale = binding_moved(outcomes)
         # Wait for both blind reviews to pass before trying a third family for security.
         if not stale and all(verdict and not error and verdict["verdict"].lower() in PASSING_VERDICTS
