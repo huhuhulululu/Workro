@@ -43,6 +43,9 @@ class Run:
     ended: float
     stop: bool
     rows: List[dict]
+    stuck: bool
+    children: List[dict]
+    merges: Dict[str, str]
     parts: List["Run"] = field(default_factory=list)
 
     @property
@@ -88,12 +91,18 @@ def _read_run(folder: Path) -> Run:
     if not isinstance(journal, dict) or not isinstance(journal.get("repo"), str) or not journal["repo"]:
         raise ValueError("invalid journal")
     ended, started, parent = path.stat().st_mtime, journal.get("started_at"), journal.get("parent")
+    children, merges = journal.get("children"), journal.get("merges")
+    children = children if isinstance(children, list) else []
+    if not all(isinstance(child, dict) for child in children):
+        raise ValueError("child is not an object")
     return Run(
         id=folder.name, repo=journal["repo"], goal=(folder / "goal.md").read_text(encoding="utf-8", errors="replace"),
         status=str(journal.get("status") or ""), reason=str(journal.get("reason") or ""),
         parent=parent if isinstance(parent, str) and parent else None,
         started=float(started) if _is_time(started) else ended, ended=ended,
-        stop=(folder / "stop").exists(), rows=_read_rows(folder))
+        stop=(folder / "stop").exists(), rows=_read_rows(folder),
+        stuck=(folder / "stuck").exists() or (folder / "sweep-notified").exists(), children=children,
+        merges={str(key): str(value) for key, value in merges.items()} if isinstance(merges, dict) else {})
 
 
 def read(entry: Path) -> Tuple[List[Run], int]:
@@ -170,45 +179,77 @@ def _hand(run: Run) -> bool:
                            or row.get("reason") == "operator_stopped" for row in run.rows)
 
 
+def _unmerged(order: Run) -> bool:
+    """The reason prs_open stays after the merge, so only the merge commits tell. One open part is enough."""
+    return any(run.status == "done" and run.reason.startswith("prs_open")
+               and (not run.children or any(child.get("pr") and str(child["pr"]) not in run.merges
+                                            for child in run.children))
+               for run in order.family)
+
+
+def _stopped_by_hand(run: Run) -> bool:
+    return run.status != "done" and (run.stop or run.reason == "stop_requested")
+
+
+def _hangs(run: Run) -> bool:
+    return run.stuck and run.status in ("running", "waiting") and not _stopped_by_hand(run)
+
+
 def original_orders(chains: Sequence[List[Run]], now: float, days: int) -> List[str]:
     out = ["ORIGINAL ORDERS"]
     for repo in sorted({c[0].repo for c in chains}):
         for label, low, high in (("recent", now - days * DAY, math.inf), ("prior", now - 2 * days * DAY, now - days * DAY)):
             chosen = [c for c in chains if c[0].repo == repo and low <= c[0].started < high]
-            delivered = [c for c in chosen if c[-1].status == "done"]
+            unmerged = [c for c in chosen if _unmerged(c[-1])]
+            stopped = [c for c in chosen if _stopped_by_hand(c[-1])]
+            delivered = [c for c in chosen if c[-1].status == "done" and not _unmerged(c[-1])]
             alone = [c for c in delivered if len(c) == 1 and not any(map(_hand, c[0].family))]
-            still_open = [c for c in chosen if c[-1].status in ("running", "waiting") and not c[-1].stop]
+            still_open = [c for c in chosen if c[-1].status in ("running", "waiting") and not _stopped_by_hand(c[-1])]
             minutes = [(c[-1].ended - c[0].started) / 60 for c in delivered]
             median = f"{statistics.median(minutes):.1f}" if minutes else "-"
             out.append(f"{repo} {label}: orders={len(chosen)} delivered={len(delivered)} no_hand={len(alone)} "
-                       f"open={len(still_open)} median_min={median}")
+                       f"unmerged={len(unmerged)} stopped={len(stopped)} open={len(still_open)} median_min={median}")
     return out
 
 
 def _judged(order: Run) -> bool:
-    return any(run.status == "refused" or any(
+    # The order's own run decides about a stop: a part that ended later does not hide it.
+    return not _stopped_by_hand(order) and any(run.status == "refused" or _hangs(run) or any(
         row.get("type") == "pr_opened" or row.get("reason") == "review_rework"
         or row.get("review_verdict") in ("approve", "reject")
         or (row.get("type") in ("accept", "reject") and row.get("node_type") == "review")
         for row in run.rows) for run in order.family)
 
 
+def _judged_orders(orders: Sequence[Run], chains: Sequence[List[Run]]) -> List[Run]:
+    """Exclude the whole chain if its last run was stopped, keeping start order for repair verdicts."""
+    stopped = {run.id for c in chains if _stopped_by_hand(c[-1]) for run in c}
+    return [o for o in orders if o.id not in stopped and _judged(o)]
+
+
 def _plain(text: str) -> str:
     return _NUMBER.sub("#", _HEX.sub("#", " ".join(text.split())))
 
 
-def _rework_minutes(run: Run) -> Optional[float]:
-    """Minutes from the first review_rework to the pull request of the same node, else to the end of the run."""
-    reworks = [row for row in run.rows if row.get("reason") == "review_rework"]
+def _node_rework_minutes(rows: Sequence[dict], ended: float) -> Optional[float]:
+    """Minutes from the first review_rework of one node to its pull request, else to the end of the run."""
+    reworks = [row for row in rows if row.get("reason") == "review_rework"]
     if not reworks:
         return None
-    first = min(reworks, key=lambda row: _row_time(row) or math.inf)
-    start = _row_time(first)
+    start = _row_time(min(reworks, key=lambda row: _row_time(row) or math.inf))
     if start is None:
         return 0.0
-    opened = [_row_time(row) for row in run.rows if row.get("type") == "pr_opened"
-              and (not row.get("node") or not first.get("node") or row["node"] == first["node"])]
-    return max(0.0, min((t for t in opened if t is not None and t >= start), default=run.ended) - start) / 60
+    opened = [_row_time(row) for row in rows if row.get("type") == "pr_opened"]
+    return max(0.0, min((t for t in opened if t is not None and t >= start), default=ended) - start) / 60
+
+
+def _rework_minutes(run: Run) -> Optional[float]:
+    """The sum over the nodes of the run. All rows without a node are one node of their own."""
+    nodes: Dict[str, List[dict]] = {}
+    for row in run.rows:
+        nodes.setdefault(str(row.get("node") or ""), []).append(row)
+    minutes = [m for m in (_node_rework_minutes(rows, run.ended) for rows in nodes.values()) if m is not None]
+    return sum(minutes) if minutes else None
 
 
 def _order_causes(order: Run) -> Dict[str, float]:
@@ -218,6 +259,8 @@ def _order_causes(order: Run) -> Dict[str, float]:
         rework = _rework_minutes(run)
         if rework is not None:
             found["refused"] = found.get("refused", 0.0) + rework
+        if _hangs(run):
+            found["stuck"] = found.get("stuck", 0.0) + max(0.0, run.ended - run.started) / 60
         if run.status == "refused" and run.reason and run.reason != "stop_requested":
             cause = "stop " + _plain(run.reason)
             found[cause] = found.get(cause, 0.0) + max(0.0, run.ended - run.started) / 60
@@ -232,11 +275,13 @@ def _is_real(cause: str, hit: Sequence[bool], minutes: float) -> bool:
             and (minutes >= 10 if cause == "refused" else total * 12 > len(hit)))
 
 
-def causes(orders: Sequence[Run]) -> Tuple[List[str], bool]:
+def causes(orders: Sequence[Run], judged_orders: Optional[Sequence[Run]] = None) -> Tuple[List[str], bool]:
     """Return the lines of the block, and if a cause is REAL. Minutes are the mean over all judged orders."""
+    if judged_orders is None:
+        judged_orders = _judged_orders(orders, chain(orders))
     out, any_real = ["CAUSES"], False
     for repo in sorted({o.repo for o in orders}):
-        judged = [o for o in orders if o.repo == repo and _judged(o)]
+        judged = [o for o in judged_orders if o.repo == repo]
         judged = sorted(judged, key=lambda o: (o.ended, o.id), reverse=True)[:JUDGED_ORDERS]
         found = [_order_causes(o) for o in judged]
         out.append(f"{repo}: {len(judged)} judged")
@@ -254,7 +299,9 @@ def causes(orders: Sequence[Run]) -> Tuple[List[str], bool]:
 
 def _loop_cause(text: str) -> str:
     cause = _plain(text)
-    return cause if cause == "refused" or cause.startswith("stop ") else "stop " + cause
+    if cause in ("refused", "stuck") or cause.startswith("stop "):
+        return cause
+    return "stop " + cause
 
 
 def _verdict(cause: str, hit: Sequence[bool], before: Tuple[int, int], age: float) -> str:
@@ -269,8 +316,11 @@ def _verdict(cause: str, hit: Sequence[bool], before: Tuple[int, int], age: floa
     return "too few orders" if age >= 14 * DAY else "wait"
 
 
-def repairs(orders: Sequence[Run], now: float) -> Tuple[List[str], bool, bool]:
+def repairs(orders: Sequence[Run], now: float,
+            judged_orders: Optional[Sequence[Run]] = None) -> Tuple[List[str], bool, bool]:
     """Return the lines of the block, if a repair is in wait, and if one has to be taken back."""
+    if judged_orders is None:
+        judged_orders = _judged_orders(orders, chain(orders))
     out, waits, take_back = ["REPAIRS"], False, False
     for run in orders:
         loop = _LOOP.search(run.goal) if run.status == "done" else None
@@ -278,10 +328,10 @@ def repairs(orders: Sequence[Run], now: float) -> Tuple[List[str], bool, bool]:
             continue
         cause, name = _loop_cause(loop.group(1)), loop.group(2)
         # The repair may stand in another repository than the orders that it helps.
-        after = [o for o in orders if o.repo.split("/")[-1] == name and o.started > run.ended and _judged(o)]
+        after = [o for o in judged_orders if o.repo.split("/")[-1] == name and o.started > run.ended]
         hit = [cause in _order_causes(o) for o in after][:20 if cause == "refused" else 40]
         verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - run.ended)
-        undone = any((_loop_cause(c), n) == (cause, name)
+        undone = any((_loop_cause(c), n) == (cause, name) and o.status == "done" and not _unmerged(o)
                      for o in orders if o.started > run.ended for c, n in _UNDO.findall(o.goal))
         waits = waits or verdict == "wait"
         take_back = take_back or (verdict == "take back" and not undone)
@@ -302,9 +352,11 @@ def main(argv: Optional[Sequence[str]] = None, *, now: Optional[float] = None) -
         parser.error("--state-dir is not a folder")
     now = time.time() if now is None else now
     orders, skipped = read(Path(args.state_dir or default_state_dir()) / "entry")
-    cause_lines, real = causes(orders)
-    repair_lines, waits, take_back = repairs(orders, now)
-    print("\n".join([f"skipped unreadable folders: {skipped}"] + original_orders(chain(orders), now, args.days)
+    chains = chain(orders)
+    judged = _judged_orders(orders, chains)
+    cause_lines, real = causes(orders, judged)
+    repair_lines, waits, take_back = repairs(orders, now, judged)
+    print("\n".join([f"skipped unreadable folders: {skipped}"] + original_orders(chains, now, args.days)
                     + cause_lines + repair_lines))
     return 0 if (real or take_back) and not waits else 3
 
