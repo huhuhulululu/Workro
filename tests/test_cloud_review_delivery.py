@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from tests import synthetic_shapes
 from tests.cli_harness import CliFlowMixin
-from workro import accept_policy, cursor_cloud, dispatch, exec_local, review_entry
+from workro import accept_policy, cursor_cloud, dispatch, exec_local
 from workro.ledger import Ledger
 from workro.policy import policy_digest
 
@@ -1030,7 +1030,7 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual((ok_ag.outcome, ok_ag.approved, ok_ag.reason), ("approve", True, "review_approved"))
 
         # 2) Late verdict past expires_at -> NEVER APPROVE, records ledger receipt, no silent local fallback.
-        with patch.object(exec_local, "execute_local", side_effect=AssertionError("no silent local fallback")), patch.object(review_entry, "run_review", side_effect=AssertionError("no silent local review fallback")):
+        with patch.object(exec_local, "execute_local", side_effect=AssertionError("no silent local fallback")):
             self.tearDown(); self.setUp()
             ledger = Ledger(self.state)
             dres3 = self._dispatch_review(ledger, now=1700000000.0, wait_timeout_s=30.0)

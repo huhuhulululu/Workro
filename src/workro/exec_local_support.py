@@ -571,12 +571,6 @@ def _build_usage(raw_usage: Any, *, duration_s: Optional[float] = None, default_
     out["source"] = (raw_src if (raw_src and raw_src != "unavailable") else default_source) if has_tokens else "unavailable"
     return out
 
-def _read_findings_usage(findings_file: str, state_dir: str) -> Any:
-    data, err = _read_regular_bytes_nofollow(Path(os.path.realpath(findings_file)), max_bytes=MAX_REPORT_ARTIFACT_BYTES, anchor_dir=Path(os.path.realpath(state_dir)))
-    doc = _try_parse_json_obj(data.decode("utf-8", "replace")) if (err is None and data is not None) else None
-    return doc.get("usage") if doc is not None else None
-
-
 _LEDGER_COPY_FIELDS = (
     "lane", "node_id", "task_id", "attempt_id", "base_sha", "target_repo_key", "node_type", "agent", "model",
     "launch_model", "effort", "account_handle", "family", "fence", "branch", "rules_digest",
@@ -804,17 +798,6 @@ def _is_adopted_claude_branch(sub_ev: Mapping[str, Any], rec_ev: Mapping[str, An
         and _is_valid_branch_name(branch)
         and not _contains_sensitive_ledger_value(branch)
     )
-
-
-def _remote_writer_branch(sub_ev: Optional[Mapping[str, Any]], rec_ev: Optional[Mapping[str, Any]]) -> Optional[str]:
-    if sub_ev is None or rec_ev is None or sub_ev.get("worktree_path") is not None or sub_ev.get("placement") in LOCAL_LANES or sub_ev.get("placement") == "local":
-        return None
-    sub_b, rec_b = sub_ev.get("branch"), rec_ev.get("branch")
-    if sub_b is not None and rec_b is not None and sub_b != rec_b:
-        branch = rec_b if _is_adopted_claude_branch(sub_ev, rec_ev, rec_b) else None
-    else:
-        branch = rec_b if rec_b is not None else sub_b
-    return branch if (_is_valid_branch_name(branch) and not _contains_sensitive_ledger_value(branch)) else None
 
 
 _STOPPED_WORKER_STATES: FrozenSet[str] = frozenset({

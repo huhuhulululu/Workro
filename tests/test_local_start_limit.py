@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
-import subprocess
 import unittest
 from typing import List, Optional
 
@@ -18,7 +16,7 @@ from tests._helpers_accept_exec import (
     run_exec,
     write_limits,
 )
-from workro import exec_local, host_reservations, orca_probe
+from workro import host_reservations, orca_probe
 from workro.exec_local import (
     CommandResult,
     DEFAULT_EXEC_TIMEOUT_S,
@@ -166,7 +164,7 @@ class TestLocalStartLimit(unittest.TestCase):
                 [["orca", "terminal", "close", "--terminal", "term_unbound_01", "--tab", "--json", "--environment", "local"]],
             )
 
-    def test_worker_start_timeout_defaults_to_180_respects_overrides_and_script_review_stays_60(self) -> None:
+    def test_worker_start_timeout_defaults_to_180_respects_overrides(self) -> None:
         self.assertEqual(DEFAULT_EXEC_TIMEOUT_S, 60.0)
         self.assertEqual(DEFAULT_LOCAL_WORKER_START_TIMEOUT_S, 180.0)
 
@@ -232,75 +230,7 @@ class TestLocalStartLimit(unittest.TestCase):
             self.assertEqual(timeout_caller, 95.0)
             self.assertEqual(deadline_caller, _iso_utc(t0 + 95.0))
 
-        # 5. Direct review command (script review) still gets 60s.
-        with config_test_dir() as td:
-            h = _FakeEnv(Path(td))
-            script = h.root / "fake_audit.sh"
-            script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(script, 0o755)
-            lanes = json.loads((h.config_dir / "lanes.json").read_text(encoding="utf-8"))
-            for lane in lanes["lanes"]:
-                if lane["id"] == LANE_AUDIT:
-                    lane["entry"] = f"{script} review"
-                    lane["submit_point"] = "audit_entry_invoked"
-            (h.config_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
-            h.write_exec_config(entries={"review_script": str(script), "review_reviewer": "rev-bot", "orca_cmd": "orca", "git_cmd": "git"})
-
-            writer_wt = h.root / "writer-wt"
-            writer_wt.mkdir()
-            git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t.invalid")
-            subprocess.run(["git", "init", "-q", str(writer_wt)], check=True)
-            (writer_wt / "f.txt").write_text("a\n", encoding="utf-8")
-            (writer_wt / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt", "AGENTS.md"], check=True)
-            subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "base"], check=True, env=git_env)
-            base_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
-            (writer_wt / "f.txt").write_text("b\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt"], check=True)
-            subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "tip"], check=True, env=git_env)
-            tip_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
-
-            h.ledger.append({"type": "graph_accepted", "node": "n-srev-1", "writer_node_id": "n-w-1", "graph": "t-srev-1"})
-            h.ledger.append({
-                "type": "submit", "node": "n-w-1", "node_type": "implement", "graph": "t-w-1", "feature": "t-w-1",
-                "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
-                "sha": base_s, "sample_ref": "ctx_w_1", "state": "submitted", "status": "submitted",
-                "worktree_path": str(writer_wt),
-            })
-            h.ledger.append({
-                "type": "receipt", "node": "n-w-1", "node_type": "implement", "graph": "t-w-1", "feature": "t-w-1",
-                "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
-                "sha": base_s, "commit": tip_s, "sample_ref": "ctx_w_1", "state": "completed", "status": "completed",
-                "exit_code": 0, "timestamp": t0 - 10.0,
-            })
-
-            infra = _make_fake_runner(h, local_active_workers=0, external_procs=0)
-            review_timeouts: List[Optional[float]] = []
-            review_deadlines: List[Optional[str]] = []
-
-            def sr_runner(argv, *, cwd=None, env=None, timeout=None):
-                if argv[0] == str(script):
-                    review_timeouts.append(timeout)
-                    entries = json.loads(registry_path(h.config_dir).read_text(encoding="utf-8"))["entries"]
-                    review_deadlines.append(next(iter(entries.values())).get("deadline_utc"))
-                    ff = argv[argv.index("--findings-file") + 1]
-                    Path(ff).write_text(json.dumps({"verdict": "approve"}), encoding="utf-8")
-                    return CommandResult(0, "", "")
-                if argv[0] == "git":
-                    return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
-                return infra(argv, cwd=cwd, env=env, timeout=timeout)
-
-            sr_res = run_exec(
-                h, sr_runner, LANE_AUDIT,
-                now=t0, node_id="n-srev-1", task_id="t-srev-1", base_sha=base_s,
-            )
-            self.assertEqual(sr_res.status, "completed", sr_res)
-            self.assertEqual(review_timeouts, [60.0])
-            self.assertEqual(review_deadlines, [_iso_utc(t0 + 60.0)])
-
-        # 6. Local non-repo command also stays at 60s.
+        # 5. Local non-repo command stays at 60s.
         with config_test_dir() as td:
             h = _FakeEnv(Path(td))
             base = _make_fake_runner(h, local_active_workers=0, external_procs=0)

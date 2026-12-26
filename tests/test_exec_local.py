@@ -2227,63 +2227,16 @@ class TestLocalAuditAndNonRepoLanes(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertEqual(reserve("local", "local", "competitor", 1, other.state_dir, config_dir=h.config_dir), (True, None))
 
-    def test_script_audit_keeps_reservation_after_deadline_and_parent_exit(self) -> None:
-        from workro.host_reservations import counts, reserve
-
+    def test_script_audit_refused_before_launch(self) -> None:
         with fake_env() as h:
-            script = h.root / "audit.sh"
-            ready = h.root / "audit-ready"
-            gate = h.root / "audit-gate"
-            os.mkfifo(gate)
-            script.write_text(f'#!/bin/sh\n: > "{ready}"\nread -r line < "{gate}"\nexit 4\n', encoding="utf-8")
-            script.chmod(0o700)
-            lanes_path = h.config_dir / "lanes.json"
-            lanes = json.loads(lanes_path.read_text(encoding="utf-8"))
-            lane = next(lane for lane in lanes["lanes"] if lane["id"] == LANE_AUDIT)
-            lane.update(entry=f"{script} review", submit_point="audit_entry_invoked")
-            lanes_path.write_text(json.dumps(lanes), encoding="utf-8")
-            h.write_exec_config(entries={"review_script": str(script), "review_reviewer": "rev-bot", "orca_cmd": "orca", "git_cmd": "git"})
-            h.ledger.append({"type": "submit", "node": "writer", "node_type": "implement", "placement": "remote-a",
-                             "worktree_path": str(h.repo_dir), "status": "submitted"})
-
-            def dispatch_audit():
-                with (
-                    patch.object(exec_local, "check_local_saturation", return_value={"ok": True, "state": "enough"}),
-                    patch.object(exec_local, "_bound_writer_completed_pair", return_value=(None, {"commit": TIP_SHA})),
-                    patch.object(exec_local, "resolve_writer_node_id", return_value="writer"),
-                    patch.object(exec_local, "_compute_review_diff_sha256", return_value=(DIFF_SHA256, None, None)),
-                    patch.object(exec_local.rule_bundle, "verify_checkout_rules", return_value=("a" * 64, None)),
-                ):
-                    run_exec(h, None, LANE_AUDIT, node_id="review", task_id="review", fence=1,
-                             now=1700000000.0, timeout_s=10)
-
-            gate_fd = os.open(gate, os.O_RDWR)
-            parent = multiprocessing.get_context("fork").Process(target=dispatch_audit)
-            parent.start()
-            try:
-                deadline = time.monotonic() + 5
-                while not ready.exists() and parent.is_alive() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertTrue(ready.exists(), f"audit did not start, dispatcher exit {parent.exitcode}")
-                future = 1700010000.0
-                other = Ledger(str(h.root / "other"))
-                self.assertEqual(reserve("local", "local", "competitor", 1, other.state_dir,
-                                         cap=1, config_dir=h.config_dir, now=future), (False, "pool_cap_reached"))
-                parent.kill()
-                parent.join(timeout=5)
-                self.assertEqual(parent.exitcode, -signal.SIGKILL)
-                self.assertEqual(reserve("local", "local", "competitor", 1, other.state_dir,
-                                         cap=1, config_dir=h.config_dir, now=future), (False, "pool_cap_reached"))
-            finally:
-                if parent.is_alive():
-                    parent.kill()
-                    parent.join(timeout=5)
-                os.write(gate_fd, b"done\n")
-                os.close(gate_fd)
-            deadline = time.monotonic() + 5
-            while counts("local", config_dir=h.config_dir, now=future) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertEqual(counts("local", config_dir=h.config_dir, now=future), {})
+            h.non_repo_script.chmod(0o700)
+            h.write_exec_config(entries={"orca_cmd": "orca", "review_script": str(h.non_repo_script), "review_reviewer": "reviewer"})
+            h.write_lanes([orca_lane(LANE_AUDIT, entry=f"{h.non_repo_script} review", submit_point="audit_entry_invoked")])
+            runner = _make_fake_runner(h)
+            res = run_exec(h, runner, LANE_AUDIT, now=1700000000.0)
+            self.assertEqual((res.status, res.submitted, res.reason), ("before_submit_point", False, "entry_binding_mismatch"))
+            self.assertEqual(runner.calls, [])
+            self.assertFalse(any(e["type"] == "submit" for e in h.ledger.read_events()))
 
     def test_negative_audit_worker_start_failures_and_probe_block(self) -> None:
         # 1. Missing project registration in Orca probe => fail closed before submit.
@@ -2920,66 +2873,6 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             rec_p = next(e for e in h.ledger.read_events() if e["type"] == "receipt" and e["node"] == "n-nr-p")
             self.assertEqual(rec_p["usage"], {"input_tokens": 300, "output_tokens": 80, "cost_usd": 0.002, "duration_s": 0.0, "source": "non_repo"})
 
-        # 4. Script review drops worktree_path from ledger submit and records usage (present from findings or unavailable).
-        with fake_env() as h:
-            script = h.root / "fake_audit.sh"
-            script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(script, 0o755)
-            lanes = json.loads((h.config_dir / "lanes.json").read_text(encoding="utf-8"))
-            for lane in lanes["lanes"]:
-                if lane["id"] == LANE_AUDIT:
-                    lane["entry"] = f"{script} review"
-                    lane["submit_point"] = "audit_entry_invoked"
-            (h.config_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
-            h.write_exec_config(entries={"review_script": str(script), "review_reviewer": "rev-bot", "orca_cmd": "orca", "git_cmd": "git"})
-            writer_wt = h.root / "writer-wt"
-            writer_wt.mkdir()
-            git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t.invalid")
-            subprocess.run(["git", "init", "-q", str(writer_wt)], check=True)
-            (writer_wt / "f.txt").write_text("a\n", encoding="utf-8")
-            (writer_wt / "AGENTS.md").write_text("# Synthetic Repo Rules\nFollow task scope.\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt", "AGENTS.md"], check=True)
-            subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "base"], check=True, env=git_env)
-            base_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
-            (writer_wt / "f.txt").write_text("b\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt"], check=True)
-            subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "tip"], check=True, env=git_env)
-            tip_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
-            h.ledger.append({"type": "graph_accepted", "node": "n-srev-1", "writer_node_id": "n-w-1", "graph": "t-srev-1"})
-            h.ledger.append({"type": "submit", "node": "n-w-1", "node_type": "implement", "graph": "t-w-1", "feature": "t-w-1",
-                             "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                             "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
-                             "sha": base_s, "sample_ref": "ctx_w_1", "state": "submitted", "status": "submitted", "worktree_path": str(writer_wt)})
-            h.ledger.append({"type": "receipt", "node": "n-w-1", "node_type": "implement", "graph": "t-w-1", "feature": "t-w-1",
-                             "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                             "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
-                             "sha": base_s, "commit": tip_s, "sample_ref": "ctx_w_1", "state": "completed", "status": "completed",
-                             "exit_code": 0, "timestamp": 1700000500.0})
-            infra = _make_fake_runner(h)
-            def sr_runner(argv, *, cwd=None, env=None, timeout=None):
-                if argv[0] == str(script):
-                    ff = argv[argv.index("--findings-file") + 1]
-                    Path(ff).write_text(json.dumps({"verdict": "approve", "usage": {"input_tokens": 900, "output_tokens": 150, "cost_usd": 0.008}}), encoding="utf-8")
-                    return CommandResult(0, "", "")
-                if argv[0] == "git":
-                    return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
-                return infra(argv, cwd=cwd, env=env, timeout=timeout)
-            sr_res = run_exec(
-                h,
-                sr_runner,
-                LANE_AUDIT,
-                now=1700000510.0,
-                node_id="n-srev-1",
-                task_id="t-srev-1",
-                base_sha=base_s,
-            )
-            self.assertEqual(sr_res.status, "completed")
-            sr_sub = next(e for e in h.ledger.read_events() if e["type"] == "submit" and e["node"] == "n-srev-1")
-            self.assertNotIn("worktree_path", sr_sub)
-            self.assertRegex(sr_sub["worktree_handle"], r"^wt_[0-9a-f]{16}$")
-            sr_rec = next(e for e in h.ledger.read_events() if e["type"] == "receipt" and e["node"] == "n-srev-1")
-            self.assertEqual(sr_rec["usage"], {"input_tokens": 900, "output_tokens": 150, "cost_usd": 0.008, "duration_s": 0.0, "source": "review_script"})
-
     def test_rules_binding_refuses_missing_agents_md_and_digest_mismatch_zero_launches(self) -> None:
         from workro import rule_bundle
 
@@ -3029,80 +2922,6 @@ class TestRound1SecurityNegatives(unittest.TestCase):
             self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, rule_bundle.RULES_MISMATCH_REASON))
             self.assertEqual(worker_start_calls, [])
             self.assertEqual(h.ledger.read_events(), [])
-
-        # 4. Script audit path verifies the launched cwd checkout (not target_repo_path) right before launch.
-        for case, expected_reason in (
-            ("audit_cwd_missing_agents", rule_bundle.RULES_UNREADABLE_REASON),
-            ("audit_cwd_divergent_agents", rule_bundle.RULES_MISMATCH_REASON),
-            ("audit_cwd_mutated_before_launch", rule_bundle.RULES_MISMATCH_REASON),
-        ):
-            with self.subTest(case=case), config_test_dir() as td:
-                h = _FakeEnv(Path(td))
-                target_digest = rule_bundle.rules_digest(h.repo_dir)
-                script = h.root / "fake_audit.sh"
-                script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                os.chmod(script, 0o755)
-                lanes = json.loads((h.config_dir / "lanes.json").read_text(encoding="utf-8"))
-                for lane in lanes["lanes"]:
-                    if lane["id"] == LANE_AUDIT:
-                        lane["entry"] = f"{script} review"
-                        lane["submit_point"] = "audit_entry_invoked"
-                (h.config_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
-                h.write_exec_config(entries={"review_script": str(script), "review_reviewer": "rev-bot", "orca_cmd": "orca", "git_cmd": "git"})
-                writer_wt = h.root / "writer-wt"
-                writer_wt.mkdir()
-                git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t.invalid")
-                subprocess.run(["git", "init", "-q", str(writer_wt)], check=True)
-                (writer_wt / "f.txt").write_text("a\n", encoding="utf-8")
-                if case == "audit_cwd_divergent_agents":
-                    (writer_wt / "AGENTS.md").write_text("# Divergent writer checkout rules\n", encoding="utf-8")
-                elif case == "audit_cwd_mutated_before_launch":
-                    (writer_wt / "AGENTS.md").write_bytes((h.repo_dir / "AGENTS.md").read_bytes())
-                subprocess.run(["git", "-C", str(writer_wt), "add", "."], check=True)
-                subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "base"], check=True, env=git_env)
-                base_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
-                (writer_wt / "f.txt").write_text("b\n", encoding="utf-8")
-                subprocess.run(["git", "-C", str(writer_wt), "add", "f.txt"], check=True)
-                subprocess.run(["git", "-C", str(writer_wt), "commit", "-q", "-m", "tip"], check=True, env=git_env)
-                tip_s = subprocess.check_output(["git", "-C", str(writer_wt), "rev-parse", "HEAD"], text=True).strip()
-                h.ledger.append({"type": "graph_accepted", "node": "n-srev-neg", "writer_node_id": "n-w-neg", "graph": "t-srev-neg"})
-                h.ledger.append({"type": "submit", "node": "n-w-neg", "node_type": "implement", "graph": "t-w-neg", "feature": "t-w-neg",
-                                 "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                                 "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
-                                 "sha": base_s, "sample_ref": "ctx_w_neg", "state": "submitted", "status": "submitted", "worktree_path": str(writer_wt)})
-                h.ledger.append({"type": "receipt", "node": "n-w-neg", "node_type": "implement", "graph": "t-w-neg", "feature": "t-w-neg",
-                                 "placement": LANE_IMPLEMENT, "agent": "codex", "model": "gpt-5.4", "effort": "high",
-                                 "account": "acct-a1", "family": "openai", "attempt": 1, "fence": 1, "repo": "owner/demo-repo",
-                                 "sha": base_s, "commit": tip_s, "sample_ref": "ctx_w_neg", "state": "completed", "status": "completed",
-                                 "exit_code": 0, "timestamp": 1700000500.0})
-                before_events = h.ledger.read_events()
-                infra = _make_fake_runner(h)
-                audit_launches: List[List[str]] = []
-
-                def sr_runner(argv, *, cwd=None, env=None, timeout=None):
-                    if argv[0] == str(script):
-                        audit_launches.append(list(argv))
-                        return CommandResult(0, "", "")
-                    if argv[0] == "git":
-                        res_g = exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
-                        if case == "audit_cwd_mutated_before_launch" and "diff" in argv:
-                            (writer_wt / "AGENTS.md").write_text("# Mutated in cwd before review launch\n", encoding="utf-8")
-                        return res_g
-                    return infra(argv, cwd=cwd, env=env, timeout=timeout)
-
-                sr_res = run_exec(
-                    h,
-                    sr_runner,
-                    LANE_AUDIT,
-                    now=1700000510.0,
-                    node_id="n-srev-neg",
-                    task_id="t-srev-neg",
-                    base_sha=base_s,
-                    rules_digest=target_digest,
-                )
-                self.assertEqual((sr_res.status, sr_res.submitted, sr_res.reason), ("rejected", False, expected_reason))
-                self.assertEqual(audit_launches, [])
-                self.assertEqual(h.ledger.read_events(), before_events)
 
     def test_local_load_delta_and_rules_digest_recorded_and_old_ledger_supported(self) -> None:
         from workro import load_telemetry, rule_bundle

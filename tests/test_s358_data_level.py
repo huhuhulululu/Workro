@@ -76,7 +76,7 @@ import json, sys
 from pathlib import Path
 
 sys.path.insert(0, {src_dir!r})
-from workro import exec_local, orca_probe
+from workro import orca_probe
 
 cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
 with Path({log_file!r}).open("a", encoding="utf-8") as fh:
@@ -92,9 +92,15 @@ if args[:2] == ["repo", "list"]:
 if args[:2] == ["orchestration", "worker-list"]:
     print(json.dumps({{"ok": True, "result": {{"workers": []}}}}))
     raise SystemExit(0)
+if args[:2] == ["orchestration", "worker-release"]:
+    raise SystemExit(0)
 if args[:2] == ["orchestration", "worker-start"]:
     with Path({launch_log!r}).open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(args) + "\\n")
+    if "review_workspace" in cfg and "mode: read-only" in Path(args[args.index("--spec-file") + 1]).read_text():
+        print(orca_probe.format_receipt_line("ctx_review", workspace=cfg["review_workspace"],
+              agent=args[args.index("--agent") + 1], model=args[args.index("--model") + 1]))
+        raise SystemExit(0)
     print(json.dumps({{"ok": False, "error": "REJECTED_PREFLIGHT"}}))
     raise SystemExit(17)
 print(f"unexpected orca args: {{args}}", file=sys.stderr)
@@ -325,47 +331,35 @@ class _S358Harness(unittest.TestCase):
         spec_file.write_text(f"Synthetic spec for {node_id}\n", encoding="utf-8")
         return spec_file
 
-    def _setup_local_audit_lane(self) -> Path:
-        """Configure a live local_audit script lane whose fake launcher logs and writes a valid approve verdict."""
-        audit_log = self.tmp / "audit-launch.log"
-        audit_script = self.stub_bin / "fake_audit.sh"
-        _write_exec(
-            audit_script,
-            (
-                "#!/bin/sh\n"
-                f'echo "AUDIT_LAUNCH" >> "{audit_log}"\n'
-                'ff=""\n'
-                'while [ "$#" -gt 0 ]; do\n'
-                '  if [ "$1" = "--findings-file" ]; then\n'
-                '    ff="$2"\n'
-                '    shift 2\n'
-                '    continue\n'
-                '  fi\n'
-                '  shift\n'
-                'done\n'
-                'if [ -n "$ff" ]; then\n'
-                '  printf \'{"verdict":"approve","findings":[]}\\n\' > "$ff"\n'
-                'fi\n'
-                "exit 0\n"
-            ),
-        )
-        local_exec_path = self.cfg_dir / "local-exec.json"
-        le_doc = json.loads(local_exec_path.read_text(encoding="utf-8"))
-        le_doc["entries"]["review_script"] = str(audit_script)
-        le_doc["entries"]["review_reviewer"] = "claude"
-        local_exec_path.write_text(json.dumps(le_doc), encoding="utf-8")
-
+    def _setup_local_audit_lane(self) -> None:
+        workspace = self.tmp / "review-workspace"
+        workspace.mkdir()
+        cfg = json.loads(self.orca_state.read_text(encoding="utf-8"))
+        cfg["review_workspace"] = str(workspace)
+        self.orca_state.write_text(json.dumps(cfg), encoding="utf-8")
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
         if not any(ln.get("id") == "local_audit" for ln in lanes_doc["lanes"]):
             lanes_doc["lanes"].append({
                 "id": "local_audit", "agent": "claude", "account_lane": "claude", "placement": "local",
                 "priority": 4, "key": "direct", "status": "live",
-                "entry": f"{audit_script} review", "submit_point": "audit_review_invoked",
+                "entry": "orca orchestration worker-start", "submit_point": "orca_worker_start_invoked",
                 "reject_codes": [17, "REJECTED_PREFLIGHT"], "probe": "fixture", "source": "plan",
             })
             lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
-        return audit_log
+
+    def _complete_local_review(self, sd: Path, node: str, tip: str, result: dict) -> None:
+        self.assertEqual(len(self.orca_launch_log.read_text(encoding="utf-8").splitlines()), 1)
+        verdict = Path(result["worktree_path"]) / "verdict.json"
+        digest, _, error = accept.compute_diff_sha256(self.repo_dir, self.base_sha, tip)
+        self.assertIsNone(error)
+        verdict.write_text(json.dumps({"repo": REPO_KEY, "base": self.base_sha, "tip": tip,
+                                       "diff_sha256": digest, "verdict": "approve"}), encoding="utf-8")
+        report = self.tmp / "worker-done.json"
+        report.write_text(json.dumps({"taskId": node, "dispatchId": result["dispatch_id"],
+                                      "outcome": "succeeded", "reportPath": str(verdict)}), encoding="utf-8")
+        rc, out, err = self._run_workro(["report", node, "--file", str(report)], state_dir=sd)
+        self.assertEqual((rc, out.get("reported"), out.get("status")), (0, True, "completed"), f"{out} {err}")
 
     def _seed_completed_remote_writer(
         self,
@@ -1127,14 +1121,14 @@ class S358DataLevelTests(_S358Harness):
 
     def test_m14_policy_tightened_during_seat_wait_refuses_and_frees_seat(self) -> None:
         # Configure a host cap for agy_cloud so remote placement also takes a real seat in slots.take,
-        # plus the shared live local_audit review script lane.
+        # plus the shared live local_audit review lane.
         limits_path = self.cfg_dir / "limits.json"
         limits_doc = json.loads(limits_path.read_text(encoding="utf-8"))
         limits_doc["hosts"] = {
             "synth-remote": {"placements": ["agy_cloud"], "max_total": 2, "max_heavy": 2},
         }
         limits_path.write_text(json.dumps(limits_doc), encoding="utf-8")
-        audit_log = self._setup_local_audit_lane()
+        self._setup_local_audit_lane()
 
         def run_with_seat_wait(
             sd: Path, node_id: str, spec_file: Path, new_entry: dict,
@@ -1189,6 +1183,7 @@ class S358DataLevelTests(_S358Harness):
             rc_l, out_l = run_with_seat_wait(sd_local, "m14-loc", spec_local, {"local_only": True, "repo_class": "phi"})
             self.assertEqual((rc_l, out_l["dispatched"], out_l["reason"]), (1, False, "data_level_phi_no_model"))
             self.assertEqual(self._launches(), 0)
+            self.assertFalse(any(e["type"] == "submit" for e in self._events(sd_local)))
             self.assertNotIn("status", out_l, f"must refuse directly after seat wait, got {out_l}")
             self.assertNotIn("slot_holder", out_l, f"must refuse directly after seat wait, got {out_l}")
             orca_calls = [json.loads(ln) for ln in self.orca_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if self.orca_log.exists() else []
@@ -1200,22 +1195,20 @@ class S358DataLevelTests(_S358Harness):
             "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
         }
 
-        # 2a. Control row (G4): normal level without tightening -> live fake audit launcher really starts.
+        # 2a. Control row (G4): at normal level the review worker starts and reports success.
         with self.subTest(case="local_audit_normal_control"):
             write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
             sd_ctrl = self.tmp / "state-m14-audit-ctrl"
-            self._seed_completed_remote_writer("m14-w-ctrl", sd=sd_ctrl, run_id="m14c", commit_tag="m14 audit control")
+            tip, _ = self._seed_completed_remote_writer("m14-w-ctrl", sd=sd_ctrl, run_id="m14c", commit_tag="m14 audit control")
             writer_meta_ctrl = {"id": "m14-w-ctrl", "type": "implement", "risk": "small", "actual_family": "openai", "mainline": "m14-w-ctrl"}
             spec_ctrl = self._seed_claimed_node(
                 "m14-rev-ctrl", kind="review", approval=None, writer_node=writer_meta_ctrl,
                 review_role="blind_primary", recorded_route=audit_route, state_dir=sd_ctrl,
             )
             self._clear_logs()
-            audit_log.unlink(missing_ok=True)
             rc_c, out_c = run_with_seat_wait(sd_ctrl, "m14-rev-ctrl", spec_ctrl, {"local_only": False, "repo_class": "normal"})
-            self.assertEqual((rc_c, out_c["dispatched"], out_c.get("status")), (0, True, "completed"), out_c)
-            self.assertTrue(audit_log.exists(), "control row must launch fake audit script")
-            self.assertIn("AUDIT_LAUNCH", audit_log.read_text(encoding="utf-8"))
+            self.assertEqual((rc_c, out_c["dispatched"], out_c.get("status")), (0, True, "submitted"), out_c)
+            self._complete_local_review(sd_ctrl, "m14-rev-ctrl", tip, out_c)
             self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
 
         # 2b. Local audit review lane: policy flips to phi during seat wait -> zero launches, seat free.
@@ -1229,12 +1222,12 @@ class S358DataLevelTests(_S358Harness):
                 review_role="blind_primary", recorded_route=audit_route, state_dir=sd_audit,
             )
             self._clear_logs()
-            audit_log.unlink(missing_ok=True)
             rc_a, out_a = run_with_seat_wait(sd_audit, "m14-rev", spec_audit, {"local_only": True, "repo_class": "phi"})
             self.assertEqual((rc_a, out_a["dispatched"], out_a["reason"]), (1, False, "data_level_phi_no_model"))
             self.assertNotIn("status", out_a, f"must refuse directly after seat wait, got {out_a}")
             self.assertNotIn("slot_holder", out_a, f"must refuse directly after seat wait, got {out_a}")
-            self.assertFalse(audit_log.exists(), "local audit worker must not launch after seat wait")
+            self.assertFalse(any(e["type"] == "submit" and e.get("node") == "m14-rev" for e in self._events(sd_audit)))
+            self.assertFalse(self.orca_launch_log.exists())
             self.assertEqual(self._launches(), 0)
             self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
 
@@ -1358,7 +1351,7 @@ class S358DataLevelTests(_S358Harness):
 
     def test_m16_review_takes_sibling_review_handover_levels(self) -> None:
         """G1: high-risk blind_primary with recorded remote route inherits local_only from blind_secondary."""
-        audit_log = self._setup_local_audit_lane()
+        self._setup_local_audit_lane()
         lanes_path = self.cfg_dir / "lanes.json"
         lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
         lanes_doc["lanes"].append({
@@ -1372,14 +1365,14 @@ class S358DataLevelTests(_S358Harness):
         sd = self.tmp / "state-m16"
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
         # 1. High-risk run starts at normal with a completed remote writer.
-        self._seed_completed_remote_writer("m16-impl", sd=sd, run_id="m16", risk_tier="high", commit_tag="m16 remote writer")
+        tip, _ = self._seed_completed_remote_writer("m16-impl", sd=sd, run_id="m16", risk_tier="high", commit_tag="m16 remote writer")
         writer_meta = {"id": "m16-impl", "type": "implement", "risk": "high", "actual_family": "openai", "mainline": "m16-impl"}
         # First blind review has a normal handover and a recorded remote route, not dispatched yet.
         remote_rev_route = {
             "placement": "agy_cloud", "lane": "agy-cloud-claude", "agent": "claude",
             "model": "claude-fable-5-2", "effort": "high", "account": "acct-d1", "family": "anthropic",
         }
-        self._seed_claimed_node(
+        spec_primary = self._seed_claimed_node(
             "m16-rev-blind_primary", kind="review", data_level="normal", approval=None,
             recorded_route=remote_rev_route, writer_node=writer_meta,
             review_role="blind_primary", risk_tier="high", state_dir=sd,
@@ -1396,16 +1389,18 @@ class S358DataLevelTests(_S358Harness):
             recorded_route=audit_route, writer_node=writer_meta,
             review_role="blind_secondary", risk_tier="high", state_dir=sd,
         )
-        audit_log.unlink(missing_ok=True)
+        self._clear_logs()
         rc_sec, out_sec, err_sec = self._run_workro(
             ["dispatch", "m16-rev-blind_secondary", "--spec-file", str(spec_sec)], state_dir=sd,
         )
-        self.assertEqual((rc_sec, out_sec.get("dispatched"), out_sec.get("status")), (0, True, "completed"), f"{out_sec} {err_sec}")
-        self.assertTrue(audit_log.exists(), "blind_secondary must complete through live local_audit launcher")
+        self.assertEqual((rc_sec, out_sec.get("dispatched"), out_sec.get("status")), (0, True, "submitted"), f"{out_sec} {err_sec}")
+        self._complete_local_review(sd, "m16-rev-blind_secondary", tip, out_sec)
 
-        # 3. Policy is loosened back to normal and run is resumed with --data-level local_only.
+        # 3. At normal policy, direct dispatch still inherits the sibling's local_only handover.
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY, entry={"local_only": False, "repo_class": "normal"})
         self._clear_logs()
+        rc, out, err = self._run_workro(["dispatch", "m16-rev-blind_primary", "--spec-file", str(spec_primary)], state_dir=sd)
+        self.assertEqual((rc, out.get("dispatched"), out.get("reason")), (1, False, "data_level_local_only"), f"{out} {err}")
         proc = self._run_driver(
             ["--task-file", str(self.task_file), "--allowed-file", "note.txt", "--verify", "true",
              "--risk", "high", "--data-level", "local_only", "--title", "m16 high risk", "--run-id", "m16"],
@@ -1423,8 +1418,8 @@ class S358DataLevelTests(_S358Harness):
         self.assertEqual(remote_rev_submits, [], f"unexpected remote submit: {remote_rev_submits}")
 
     def test_m17_local_audit_rechecks_after_host_reservation_lock_wait(self) -> None:
-        """G2: policy flips to phi while host_reservations.reserve waits for its lock; script path refuses and cleans up."""
-        audit_log = self._setup_local_audit_lane()
+        """G2: policy flips to phi while host_reservations.reserve waits for its lock."""
+        self._setup_local_audit_lane()
         sd = self.tmp / "state-m17"
         write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
         self._seed_completed_remote_writer("m17-w", sd=sd, run_id="m17", commit_tag="m17 remote writer")
@@ -1439,18 +1434,15 @@ class S358DataLevelTests(_S358Harness):
             review_role="blind_primary", state_dir=sd,
         )
         self._clear_logs()
-        audit_log.unlink(missing_ok=True)
 
         entered_reserve = threading.Event()
         lock_held = threading.Event()
         waiting_in_reserve = threading.Event()
         observed_lock_wait = threading.Event()
-        created_scratches: list[str] = []
         result_box: dict = {}
 
         real_reserve = host_reservations.reserve
         real_flock = host_reservations.fcntl.flock
-        real_materialize = exec_local._materialize_review_scratch
 
         def observing_reserve(*args, **kwargs):
             entered_reserve.set()
@@ -1470,19 +1462,12 @@ class S358DataLevelTests(_S358Harness):
                     observed_lock_wait.set()
                 raise
 
-        def observing_materialize(*args, **kwargs):
-            scratch_root, cwd, err = real_materialize(*args, **kwargs)
-            if scratch_root is not None:
-                created_scratches.append(scratch_root)
-            return scratch_root, cwd, err
-
         def worker() -> None:
             buf = io.StringIO()
             err_buf = io.StringIO()
             with patch.dict(os.environ, self._env(), clear=True), \
                  patch.object(host_reservations, "reserve", side_effect=observing_reserve), \
                  patch.object(host_reservations.fcntl, "flock", side_effect=observing_flock), \
-                 patch.object(exec_local, "_materialize_review_scratch", side_effect=observing_materialize), \
                  patch.object(sys, "stdout", buf), \
                  patch.object(sys, "stderr", err_buf):
                 rc = cli.main(["--state-dir", str(sd), "dispatch", "m17-rev", "--spec-file", str(spec_rev)])
@@ -1513,15 +1498,14 @@ class S358DataLevelTests(_S358Harness):
 
         rc, out = result_box["rc"], result_box["out"]
         self.assertEqual((rc, out.get("dispatched"), out.get("reason")), (1, False, "data_level_phi_no_model"), out)
-        self.assertFalse(audit_log.exists(), "fake audit launcher must not run when policy flipped to phi")
+        self.assertFalse(self.orca_launch_log.exists())
+        self.assertEqual(self._launches(), 0)
         self.assertEqual(
             [ev for ev in self._events(sd) if ev.get("type") == "submit" and ev.get("node") == "m17-rev"],
             [],
             f"unexpected submit event: {self._events(sd)}",
         )
         self.assertEqual(slots.snapshot(config_dir=self.cfg_dir).total, 0)
-        self.assertEqual(len(created_scratches), 1, "expected temporary scratch checkout to be materialized before pre_submit_check")
-        self.assertFalse(Path(created_scratches[0]).exists(), f"temporary checkout was not removed: {created_scratches[0]}")
 
 
 if __name__ == "__main__":
