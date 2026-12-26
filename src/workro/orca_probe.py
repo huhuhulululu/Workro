@@ -280,11 +280,13 @@ def parse_receipt_line(output: str) -> Optional[Dict[str, str]]:
     """Parse the authoritative stdout `key=value` receipt line containing `dispatchId=...`.
 
     Only a line carrying a canonical `dispatchId=<id>` token counts as submit
-    proof. Returns the parsed key-value dict (guaranteed to contain
-    ``dispatchId``), or ``None`` if no valid receipt line exists.
+    proof. Returns the first line holding all ``RECEIPT_KEYS``; when no line is
+    complete, the first valid line, which still proves a started worker. The dict
+    always contains ``dispatchId``; ``None`` means no valid receipt line exists.
     """
     if not isinstance(output, str) or not output:
         return None
+    first_valid: Optional[Dict[str, str]] = None
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line or "dispatchId=" not in line:
@@ -309,8 +311,11 @@ def parse_receipt_line(output: str) -> Optional[Dict[str, str]]:
                 break
             parsed[key] = val
         if valid_line and "dispatchId" in parsed and is_valid_dispatch_id(parsed["dispatchId"]):
-            return parsed
-    return None
+            if all(key in parsed for key in RECEIPT_KEYS):
+                return parsed
+            if first_valid is None:
+                first_valid = parsed
+    return first_valid
 
 
 def build_fake_worker_start_help(
