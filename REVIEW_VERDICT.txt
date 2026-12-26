@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 574fb9acba0793dc8aa5391b
+SHA: 73e2ec41e0e13eb55744cb1189a55304cc2fa0f8
+Task text matches the original goal.
+Verify passed: PYTHONPATH=src python3 -B -m unittest tests.test_s10_local_review_reap tests.test_review_entry (9 tests).
+Without a caller runner, the script starts in its own session; timeout or another wait exception, including KeyboardInterrupt, sends SIGTERM to the group, SIGKILL after at most five seconds if needed, reaps the script, and re-raises. A normal end sends no signal. Results, reasons, exit codes, closed streams, and the runner path stay as they were.
+Note: execute_local always passes a runner, so that dispatch path still uses the unchanged runner; the goal keeps the runner path as it is.
+Note: tests do not cover a wait exception other than timeout and KeyboardInterrupt, and they check the five-second grace by the constant rather than by elapsed time.
