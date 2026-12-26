@@ -397,6 +397,11 @@ def accept_worker_result(
         ledger_events = ledger.read_events()
         if risk != "high" and _recorded_high_risk(ledger, ledger_events, clean_node):
             risk = "high"
+        if risk != "high":
+            path_reason, listed_path = high_risk_path_refusal(repo_policy, norm_repo, intake.changed_files)
+            if path_reason is not None:
+                return _reject(path_reason, "repos, the repository entry or high_risk_paths has a wrong form" if listed_path is None
+                               else f"a changed path conflicts with the listed high-risk path {listed_path!r}")
 
         review_results: List[ReviewEvidenceResult] = []
         reviewer_families = {}

@@ -1967,6 +1967,33 @@ class TestAcceptWorkerResultAndTrustedStore(AcceptTmpCase):
         self.assertTrue(res_pass.ok, res_pass.detail)
         self.assertEqual(res_pass.event_type, "accept")
 
+    def test_changed_high_risk_path_needs_tier_high(self) -> None:
+        reviews = ["n-rev-1", "n-rev-3", "n-rev-4"]
+        _seed_review_split(self.ledger, REPO_NAME, "n-listed-high", reviews)
+        for node, model in zip(reviews, ("gpt-5.4", "grok-4", "gemini-3")):
+            _capture_and_accept_review(self.ledger, self.tmp, review_node=node, session=f"s-{node}", requested=model, served=model, ts=80.0)
+        path = "src/workro/accept.py"
+        for node, risk, entry, reason in (
+            ("n-listed", "normal", {"high_risk_paths": ["docs/", path]}, "high_risk_path_below_high"),
+            ("n-malformed", "normal", {"high_risk_paths": path}, "high_risk_paths_invalid"),
+            ("n-listed-high", "high", {"high_risk_paths": [path]}, None),
+            ("n-untouched", "normal", {"high_risk_paths": ["docs/"]}, None),
+            ("n-no-list", "normal", {}, None),
+        ):
+            with self.subTest(node=node):
+                res = awr(self.ledger, self.worker, FakeRunner(worker_dir=self.worker), owned_files=[path], node=node, risk=risk,
+                          repo_policy={**self.policy, "repos": {REPO_NAME: entry}}, writer_actual=self.writer_actual,
+                          review_nodes=reviews if risk == "high" else reviews[:1], now=200.0)
+                self.assertEqual((res.ok, res.reason), (reason is None, reason), res.detail)
+                if reason is None:
+                    continue
+                rejects = [e for e in self.ledger.read_events() if e["type"] == "reject" and e.get("node") == node]
+                self.assertEqual([e["reason"] for e in rejects], [reason])
+                self.assertEqual(res.reviews, ())
+                self.assertNotIn(path, json.dumps(rejects))
+                if reason == "high_risk_path_below_high":
+                    self.assertIn(repr(path), res.detail)
+
     def test_accept_readonly_review_node_pass_and_fail(self) -> None:
         (self.worker / "verdict.json").write_text(json.dumps(_make_verdict()), encoding="utf-8")
         audit_doc = _make_audit_record(node="n-rev-1", session="sess-ro-1")

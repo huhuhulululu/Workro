@@ -910,9 +910,11 @@ def accept_remote_writer(
         if exc.kind != "missing":
             return _no("invalid_timeout")
         accept_pol = None
+    below_high = not _accept._recorded_high_risk(ledger, evs, node)
     if accept_pol is not None:
         verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
-        if to_reason is not None:
+        # Below tier high the guard itself refuses a malformed repository entry, as high_risk_paths_invalid.
+        if to_reason is not None and not (below_high and to_reason == "missing_repo_policy"):
             return _no("invalid_timeout")
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
@@ -940,7 +942,8 @@ def accept_remote_writer(
                                             env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining,
                                             verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
                                             recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
-                                            git_runner=_adapt_accept_runner(runner) if runner is not None else None)
+                                            git_runner=_adapt_accept_runner(runner) if runner is not None else None,
+                                            high_risk_check=partial(_accept.high_risk_path_refusal, accept_pol, repo_key) if below_high else None)
     finally:
         if scratch_root is not None:
             _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)

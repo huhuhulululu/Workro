@@ -584,6 +584,23 @@ def _extract_trusted_verify_commands(
         return None, "invalid_verify_command", err
     return parsed, None, None
 
+def high_risk_path_refusal(accept_policy: Any, repo: str, changed: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Compare the changed paths of a writer below tier high with the listed high-risk paths of ``repo``.
+
+    Returns (reason, listed path), or (None, None) when nothing conflicts. The list is read as at the split.
+    """
+    repos = accept_policy.get("repos", {}) if isinstance(accept_policy, Mapping) else {}
+    entry = repos.get(repo, {}) if isinstance(repos, Mapping) else None
+    listed = entry.get("high_risk_paths", []) if isinstance(entry, Mapping) else None
+    if not isinstance(listed, list) or not all(isinstance(item, str) and item.strip() for item in listed):
+        return "high_risk_paths_invalid", None
+    if not listed:
+        return None, None
+    from .plan_check import paths_conflict
+
+    hit = next((path for path in listed if any(paths_conflict(own, path) for own in changed)), None)
+    return (None, None) if hit is None else ("high_risk_path_below_high", hit)
+
 def _create_pinned_snapshot(
     clean_repo_path: Union[str, Path],
     tip_sha: str,

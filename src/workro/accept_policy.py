@@ -1807,7 +1807,9 @@ def rework_verify_failure(
 
     reason = result.reason if result is not None else "verify_failed"
     if no_rework or reason != "verify_failed":
-        raise ReviewRejected(f"remote accept guard refused {writer}: {reason}")
+        listed_path = result.decision.get("high_risk_path") if result is not None else None
+        named = "" if listed_path is None else f" (listed path {listed_path!r})"
+        raise ReviewRejected(f"remote accept guard refused {writer}: {reason}{named}")
     decision = read_verify_guard_decision(history.state_dir, decision_path, tip)
     if decision is None or (result is not None and result.decision.get("verify_exit_code") != decision["verify_exit_code"]):
         raise ReviewRejected(f"remote accept guard refused {writer}: {reason}")
