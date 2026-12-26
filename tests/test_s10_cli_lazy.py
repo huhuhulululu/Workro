@@ -13,6 +13,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
 from workro import cli, rework_writer
@@ -46,7 +47,8 @@ def unresolved_globals(code, known):
     found = set()
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
-            found |= {(const.co_qualname, i.argval) for i in dis.get_instructions(const)
+            name = getattr(const, "co_qualname", const.co_name)
+            found |= {(name, i.argval) for i in dis.get_instructions(const)
                       if i.opname == "LOAD_GLOBAL" and i.argval not in known}
             found |= unresolved_globals(const, known)
     return found
@@ -106,7 +108,7 @@ class CliLazyImportTests(unittest.TestCase):
                   "sys.meta_path.insert(0, Broken())\n"
                   "from workro.cli import main\nsys.exit(main(['doctor', '--start-check']))\n")
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(WORKRO_CONFIG_DIR=tmp, WORKRO_DEPLOY_ROOT="")
+            env = dict(WORKRO_CONFIG_DIR=os.path.realpath(tmp), WORKRO_DEPLOY_ROOT="")
             proc = run_python(script, "none", **env)
             self.assertIn("enforced", proc.stdout, proc.stderr)
             self.assertNotIn("synthetic broken module", proc.stderr)
@@ -117,26 +119,50 @@ class CliLazyImportTests(unittest.TestCase):
 
 
 class CliLazyCommandTests(CliFlowMixin, unittest.TestCase):
-    def _handover(self, item_ref):
+    def _handover(self, item_ref, **fields):
         self.handover_file.write_text(json.dumps({
             "item_ref": item_ref, "repo": self.REPO, "acceptance": ["checks pass"], "data_level": "normal",
             "risk_tier": "small", "handed_at": "2026-12-09T10:00:00Z", "kind": "implement",
             "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"}, "base_sha": self.base_sha,
-            "owned_files": ["src/other.py"],
+            "owned_files": ["src/other.py"], **fields,
         }), encoding="utf-8")
         self.assertEqual(self.invoke("intake-handover", str(self.handover_file))[0], 0)
 
-    def test_plan_and_route_load_no_command_module_that_they_do_not_use(self):
-        self._handover("impl-2")
+    def _assert_light_command(self, command, node, expected):
         script = ("import json, sys\nfrom workro.cli import main\ncode = main(sys.argv[1:])\n"
                   "print(json.dumps([code, sorted(sys.modules)]))")
-        for command, node, expected in (("plan", "unknown", 2), ("route", "impl-2", 1)):
+        with self.subTest(command=command, node=node):
+            proc = run_python(script, "--state-dir", self.state, command, node)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            code, loaded = json.loads(proc.stdout.splitlines()[-1])
+            self.assertEqual(code, expected)
+            self.assertEqual({f"workro.{name}" for name in LAZY} & set(loaded), set())
+
+    def test_plan_and_route_load_no_command_module_that_they_do_not_use(self):
+        self._handover("impl-2")
+        self._assert_light_command("plan", "unknown", 2)
+        self._assert_light_command("route", "impl-2", 1)
+
+    def test_replaying_a_plan_with_an_unreleased_submit_stays_light(self):
+        split = [{"id": "part", "type": "diagnose", "hard_deps": [], "owned_files": [], "data": {}}]
+        self._handover("batch", draft_split=split)
+        self.assertEqual(self.invoke("plan", "batch")[0], 0)
+        Ledger(self.state).append({"type": "submit", "node": "other", "status": "submitted",
+                                   "placement": "remote-a", "agent": "codex"})
+        self._assert_light_command("plan", "batch", 0)
+        self._assert_light_command("route", "unknown", 1)
+
+    def test_plan_and_route_stop_on_corrupt_submit_without_worker_release(self):
+        self._handover("impl-2")
+        corrupt = {"type": "submit", "node": "other", "status": "submitted", "placement": "remote-a", "agent": []}
+        with Path(self.state, "ledger.jsonl").open("a", encoding="utf-8") as ledger:
+            ledger.write(json.dumps(corrupt) + "\n")
+        before = self.ledger_bytes()
+        message = "unhashable type: 'list'"
+        for command in ("plan", "route"):
             with self.subTest(command=command):
-                proc = run_python(script, "--state-dir", self.state, command, node)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                code, loaded = json.loads(proc.stdout.splitlines()[-1])
-                self.assertEqual(code, expected)
-                self.assertEqual({f"workro.{name}" for name in LAZY} & set(loaded), set())
+                self.assertEqual(self.invoke(command, "impl-2"), (2, [{"error": message}], message + "\n"))
+                self.assertEqual(self.ledger_bytes(), before)
 
     def _crash_after_worker_release(self):
         """impl-1 has a confirmed release of its worker without the two events that settle the failure."""
@@ -153,6 +179,20 @@ class CliLazyCommandTests(CliFlowMixin, unittest.TestCase):
 
     def _settled(self, before):
         return [(ev["type"], ev["status"]) for ev in Ledger(self.state).read_events()[before:] if ev["node"] == "impl-1"]
+
+    def test_plan_rechecks_a_worker_settled_after_the_first_read(self):
+        before = self._crash_after_worker_release()
+
+        class SettledAfterRead(Ledger):
+            def read_events(self):
+                snapshot = super().read_events()
+                if len(snapshot) == before:
+                    cli.remote_dispatch.reconcile_released_orca_failures(Ledger(self.state_dir))
+                return snapshot
+
+        with patch.object(cli, "Ledger", SettledAfterRead):
+            self.assertEqual(self.invoke("plan", "impl-2")[0], 0)
+        self.assertEqual(self._settled(before), [("receipt", "failed"), ("release", "attempt_failed")])
 
     def test_plan_and_route_settle_a_released_worker(self):
         for command in ("plan", "route"):

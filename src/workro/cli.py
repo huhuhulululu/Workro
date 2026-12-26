@@ -2348,6 +2348,44 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     return entry.exit_code(result)
 
 
+class _ReconciliationLedger:
+    """Give reconciliation the snapshot already read by the CLI, then forward all reads."""
+
+    def __init__(self, ledger, events):
+        self._ledger = ledger
+        self._initial_events = events
+
+    def __getattr__(self, name):
+        return getattr(self._ledger, name)
+
+    def read_events(self):
+        if self._initial_events is None:
+            return self._ledger.read_events()
+        events = self._initial_events
+        self._initial_events = None
+        return events
+
+    def exclusive_lock(self):
+        # A concurrent collector may have settled the attempt since the initial read.
+        self._initial_events = None
+        return self._ledger.exclusive_lock()
+
+
+def _reconcile_released_workers(ledger):
+    if not os.path.exists(ledger.path):
+        return
+    events = ledger.read_events()
+    # Reconciliation checks the submit's agent before looking for its release.
+    # Let it handle malformed submits even when there is no release to settle.
+    if any(
+        event.get("type") == "worker_release"
+        or (event.get("type") == "submit" and not isinstance(event.get("agent"), str))
+        for event in events
+    ):
+        from . import remote_dispatch
+        remote_dispatch.reconcile_released_orca_failures(_ReconciliationLedger(ledger, events))
+
+
 def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, split_route_fn=None):
     parser = _build_parser()
     try:
@@ -2424,12 +2462,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command in ("accept", "open-pr"):
             ledger = _LocalDecisionLedger(ledger)
+        if args.command not in ("collect", "stop"):
+            _reconcile_released_workers(ledger)
         events = ledger.read_events()
-        # Only a recorded worker_release can leave a failure to settle; without one there is no need for the module.
-        if args.command not in ("collect", "stop") and any(ev.get("type") == "worker_release" for ev in events):
-            from . import remote_dispatch
-            remote_dispatch.reconcile_released_orca_failures(ledger)
-            events = ledger.read_events()
         if args.command == "intake-handover":
             record = _load_json(args.file)
             if (not validate(record, HANDOVER)
