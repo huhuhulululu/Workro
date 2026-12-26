@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: adfb6dff58a328a558aab381
+SHA: 370998e74a370fad21aeb9622bb6b32752ca6183
+Task text matches the original goal. No added requirement, omitted goal part, or changed condition.
+The revision counts every non-local placement cap across this machine's live seats and unsettled registered ledger submissions, each attempt once. A capped placement with no host takes a dispatch seat before submit and releases it when the command ends. A full placement is refused as workro_inflight_cap, and probe names its lanes. Uncapped placements take no seat and read no other ledger. After a rejection the first writer choice excludes every family this node already rejected, skips a codex rewrite when openai is among them, waits on a cap that can clear, and falls back to excluding only the last rejected family when no writer is legal.
+Both Verify commands passed. Present tests tests.test_s9_rework_family and tests.test_dispatch_placement_cap also passed.
+Note: probe reports a full placement lane as lane_inflight_cap, the same exclusion a full machine uses, while dispatch itself refuses as workro_inflight_cap.
+Note: tests/test_s9_slots.py test_two_dispatches_at_once_cannot_both_take_the_last_place races ordinary take() rather than placement_only dispatch seats; take() still serializes on the host lock and applies the same placement cap.
