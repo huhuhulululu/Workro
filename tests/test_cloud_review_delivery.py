@@ -1102,6 +1102,81 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
                 miss = self._collect_review(dres5, ledger=ledger, timeout_s=3.0, poll_s=1.0, now=1700000010.0, sleep_fn=slp, monotonic_fn=mono)
                 self.assertEqual((miss.outcome, miss.approved, miss.reason, miss.ledger_recorded), ("missing", False, "review_verdict_missing", True))
 
+    def _collect_with_status(self, answer, *, wait=900.0, poll_s=15.0, push_at=None, verdict="APPROVE", api_base=True, placement="cursor_cloud"):
+        """Collect one review on a fake clock. Return the result, its end, the times of the questions and the new rows."""
+        self.tearDown(); self.setUp()
+        if api_base:
+            self.fake_script.write_text(self.fake_script.read_text(encoding="utf-8").replace("set -eu\n", 'set -eu\nC_API_BASE="http://127.0.0.1:1"\n'), encoding="utf-8")
+        self._configure_env(wait_timeout_s=wait)
+        if placement == "claude_cloud":
+            # The same script with a status address, so only the placement can stop the question.
+            config = self.config_dir / "local-exec.json"
+            doc = json.loads(config.read_text(encoding="utf-8"))
+            doc["claude_cloud"] = {key: doc["cursor_cloud"][key] for key in ("dispatch_script", "base", "wait_timeout_s", "poll_s")}
+            config.write_text(json.dumps(doc), encoding="utf-8")
+        ledger = Ledger(self.state)
+        dres = self._dispatch_review(ledger, wait_timeout_s=wait)
+        before = len(ledger.read_events())
+        box, mono, advance = self._fake_clock()
+        asked: List[float] = []
+        pushed: List[str] = []
+
+        def status(base, agent_id, **kw):
+            self.assertEqual((base, agent_id), ("http://127.0.0.1:1", dres.dispatched_agent_id))
+            asked.append(box[0])
+            value = answer(box[0]) if callable(answer) else answer
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def slp(dt):
+            advance(dt)
+            if push_at is not None and box[0] >= push_at and not pushed:
+                pushed.append(self._push_commit(dres.review_branch, parent_ref=self.receipt_sha, tag="grace",
+                                                files={dres.verdict_file: self._verdict_bytes(verdict, dres.nonce, self.receipt_sha)}))
+
+        with patch.object(cursor_cloud, "_fetch_cursor_agent_status", status):
+            res = self._collect_review(dres, ledger=ledger, poll_s=poll_s, now=1700000000.0, sleep_fn=slp, monotonic_fn=mono, placement=placement)
+        return res, box[0], asked, ledger.read_events()[before:]
+
+    def _assert_missing(self, res, rows) -> None:
+        self.assertEqual((res.outcome, res.approved, res.reason, res.exit_code, res.ledger_recorded), ("missing", False, "review_verdict_missing", 124, True))
+        self.assertEqual([(r["type"], r["status"], r["reason"], r["review_verdict"]) for r in rows], [("receipt", "failed", "review_verdict_missing", "missing")])
+
+    def test_ended_review_agent_without_push_is_missing_after_the_grace_time(self) -> None:
+        for status in ("FINISHED", "ERROR", "CANCELLED", "EXPIRED"):
+            with self.subTest(status=status):
+                res, end, asked, rows = self._collect_with_status(lambda now: status if now >= 30.0 else "RUNNING")
+                self._assert_missing(res, rows)
+                self.assertEqual((end, asked), (30.0 + cursor_cloud._CURSOR_FINISHED_GRACE_S, [0.0, 15.0, 30.0]))
+
+    def test_review_agent_not_known_to_be_ended_waits_the_full_time(self) -> None:
+        for label, answer, api_base in (("running", "RUNNING", True), ("error", "error", True),
+                                        ("raises", RuntimeError("synthetic"), True), ("no_address", "FINISHED", False)):
+            with self.subTest(case=label):
+                res, end, asked, rows = self._collect_with_status(answer, wait=120.0, api_base=api_base)
+                self._assert_missing(res, rows)
+                self.assertEqual((end, asked), (120.0, [15.0 * n for n in range(8)] if api_base else []))
+
+    def test_verdict_pushed_in_the_grace_time_is_collected(self) -> None:
+        # The last two cases see the head for the first time on the last poll.
+        for verdict, outcome, push_at, poll_s, end_at in (("APPROVE", "approve", 20.0, 15.0, 45.0), ("REJECT", "reject", 20.0, 15.0, 45.0),
+                                                          ("APPROVE", "approve", 60.0, 15.0, 60.0), ("REJECT", "reject", 60.0, 90.0, 60.0)):
+            with self.subTest(verdict=verdict, push_at=push_at, poll_s=poll_s):
+                res, end, _, rows = self._collect_with_status("FINISHED", push_at=push_at, verdict=verdict, poll_s=poll_s)
+                self.assertEqual((res.outcome, res.approved, end), (outcome, outcome == "approve", end_at))
+                self.assertEqual([(r["type"], r["review_verdict"]) for r in rows], [("receipt", outcome)])
+
+    def test_ended_answer_near_the_present_end_does_not_extend_the_wait(self) -> None:
+        res, end, _, rows = self._collect_with_status(lambda now: "FINISHED" if now >= 90.0 else "RUNNING", wait=100.0)
+        self._assert_missing(res, rows)
+        self.assertEqual(end, 100.0)
+
+    def test_claude_cloud_review_never_asks_for_the_agent_status(self) -> None:
+        with patch.object(cursor_cloud, "review_branch_name", lambda node, nonce, placement="", real=cursor_cloud.review_branch_name: real(node, nonce, "cursor_cloud")):
+            res, end, asked, rows = self._collect_with_status("FINISHED", wait=120.0, placement="claude_cloud")
+        self.assertEqual((res.outcome, end, asked, len(rows)), ("missing", 120.0, [], 1))
+
 
 class AgyCloudReviewStartsAtWriterTipTests(CliFlowMixin, unittest.TestCase):
     """The agy-cloud reviewer is started on the writer tip, never on the base (synthetic fixtures)."""

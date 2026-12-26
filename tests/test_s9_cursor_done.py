@@ -696,6 +696,8 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
             ("out_of_scope", "FINISHED", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
             ("running", "RUNNING", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
             ("error", "error", "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,)),
+            *((text, text, "cursor_out_of_scope", (("100644", "100644", "M", "README.md"),), True, (_SHA_A,))
+              for text in ("ERROR", "CANCELLED", "EXPIRED")),
         ):
             with self.subTest(case=label):
                 port, requests = self._start_status_standin(
@@ -843,6 +845,17 @@ class CursorDoneMarkerTests(tc.CursorCloudAdapterTests):
                 rows = [ev for ev in ledger.read_events() if ev.get("type") in ("receipt", "worker_release", "release")]
                 self.assertEqual([ev["type"] for ev in rows], ["receipt"])
                 self.assertEqual(rows[0]["state"], "retryable_failed")
+
+    def test_status_read_returns_the_ended_texts_and_error_for_any_other(self) -> None:
+        agent_id = "ag_status_texts"
+        texts = ("FINISHED", "RUNNING", "ERROR", "CANCELLED", "EXPIRED", "PAUSED", "error", "expired", "ERROR ", "")
+        port, _ = self._start_status_standin(
+            lambda path, auth, idx: (200, {"Content-Type": "application/json"}, json.dumps({"id": agent_id, "status": texts[idx]}).encode())
+        )
+        self._configure_status_dispatch("status-texts", api_base=f"http://127.0.0.1:{port}", agent_id=agent_id)
+        seen = [cursor_cloud._fetch_cursor_agent_status(f"http://127.0.0.1:{port}", agent_id, config_dir=self.config_dir, repo_roots=(), state_roots=())
+                for _ in texts]
+        self.assertEqual(seen, [*texts[:5], *["error"] * 5])
 
     def test_cursor_failed_head_read_after_finished_does_not_release(self) -> None:
         agent_id = "ag_head_read_failure"
