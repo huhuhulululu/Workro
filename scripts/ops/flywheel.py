@@ -62,9 +62,9 @@ def _is_time(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _row_time(row: dict) -> Optional[float]:
+def _row_time(row: dict, key: str = "timestamp") -> Optional[float]:
     """The ledger allows a number or a text as the time of a row."""
-    value = row.get("timestamp")
+    value = row.get(key)
     if isinstance(value, str):
         try:
             value = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
@@ -320,9 +320,20 @@ def _order_failed(order: Run) -> bool:
     return bool(_order_causes(order))
 
 
-def _overall_failure_take_back(run: Run, name: str, cause: str,
+def _repair_time(order: Run) -> float:
+    """The latest merge of the pull requests. One without a readable time counts from the end of its run."""
+    times = []
+    for run in order.family:
+        for child in run.children:
+            if child.get("pr"):
+                merged = _row_time(child, "merged_at")
+                times.append(run.ended if merged is None else merged)
+    return max(times, default=order.ended)
+
+
+def _overall_failure_take_back(run: Run, since: float, name: str, cause: str,
                                judged_orders: Sequence[Run]) -> Optional[Tuple[int, int]]:
-    """If failed orders rose enough after the repair, return the before and after counts."""
+    """If failed orders rose enough after the time since of the repair, return the before and after counts."""
     need = 20 if cause == "refused" else 40
     margin = 3 if need == 20 else 5
     # Loop names omit the owner. Keep each repository's judged orders in start order.
@@ -334,7 +345,7 @@ def _overall_failure_take_back(run: Run, name: str, cause: str,
         before = [o for o in same if o.started < run.started][-need:]
         if len(before) < need:
             continue
-        after = [o for o in same if o.started > run.ended][:need]
+        after = [o for o in same if o.started > since][:need]
         failed_before = sum(map(_order_failed, before))
         failed_after = sum(map(_order_failed, after))
         if failed_after - failed_before >= margin:
@@ -349,18 +360,18 @@ def repairs(orders: Sequence[Run], now: float,
         judged_orders = _judged_orders(orders, chain(orders))
     out, waits, take_back = ["REPAIRS"], False, False
     for run in orders:
-        loop = _LOOP.search(run.goal) if run.status == "done" else None
+        loop = _LOOP.search(run.goal) if run.status == "done" and not _unmerged(run) else None
         if not loop or int(loop.group(4)) == 0:
             continue
-        cause, name = _loop_cause(loop.group(1)), loop.group(2)
+        cause, name, since = _loop_cause(loop.group(1)), loop.group(2), _repair_time(run)
         # The repair may stand in another repository than the orders that it helps.
-        after = [o for o in judged_orders if o.repo.split("/")[-1] == name and o.started > run.ended]
+        after = [o for o in judged_orders if o.repo.split("/")[-1] == name and o.started > since]
         need = 20 if cause == "refused" else 40
         hit = [cause in _order_causes(o) for o in after][:need]
-        verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - run.ended)
+        verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - since)
         undone = any((_loop_cause(c), n) == (cause, name) and o.status == "done" and not _unmerged(o)
-                     for o in orders if o.started > run.ended for c, n in _UNDO.findall(o.goal))
-        overall = _overall_failure_take_back(run, name, cause, judged_orders)
+                     for o in orders if o.started > since for c, n in _UNDO.findall(o.goal))
+        overall = _overall_failure_take_back(run, since, name, cause, judged_orders)
         overall_take_back = overall is not None and verdict != "take back"
         if overall_take_back:
             verdict = "take back"

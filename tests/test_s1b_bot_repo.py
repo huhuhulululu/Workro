@@ -755,6 +755,36 @@ class BotRepoTests(unittest.TestCase):
         self.assertEqual((self.run_dir / "report.md").read_bytes(), report_bytes)
 
     @mock.patch.object(entry, "_drive", pause_after_drive)
+    def test_sweep_keeps_merge_time_in_child_rows_and_age_of_journal(self):
+        self.begin()
+        self.resume("ship", "done", "prs_open")
+        path, before = self.run_dir / "journal.json", self.journal()
+        old = real_time.time() - 3600
+        os.utime(path, (old, old))
+        age = path.stat().st_mtime_ns
+        self.merge(7, merged_at="2026-01-02T03:04:05Z")
+        self.merge(8)  # This answer has no merged_at.
+        reads = self.api.call_count
+        self.sweep()
+        self.assertEqual(self.api.call_count - reads, 2)
+        after = self.journal()
+        first, second = before["children"]
+        self.assertEqual(after["children"], [dict(first, merged_at="2026-01-02T03:04:05Z"), second])
+        self.assertEqual(after["merges"], {"7": self.main, "8": self.main})
+        self.assertEqual(set(after), set(before))
+        self.assertEqual(path.stat().st_mtime_ns, age)
+
+    def test_pull_child_keeps_only_the_time_of_a_merge(self):
+        text = "2026-01-02T03:04:05Z"
+        for info, kept in ((dict(merged=True, merged_at=text), {"merged_at": text}), (dict(merged=True), {}),
+                           (dict(merged=True, merged_at=None), {}), (dict(merged=False, merged_at=None), {}),
+                           (dict(merged=False, merged_at=text), {})):
+            with self.subTest(info=info):
+                child = dict(pr=7)
+                entry_bot_repo.pull_child(REPO, child, mock.Mock(pull=mock.Mock(return_value=info)))
+                self.assertEqual(child, dict(pr=7, **kept))
+
+    @mock.patch.object(entry, "_drive", pause_after_drive)
     def test_sweep_keeps_journal_when_landing_is_incomplete_or_unreadable(self):
         self.begin()
         self.resume("ship", "done", "prs_open")

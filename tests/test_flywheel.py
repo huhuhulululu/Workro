@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -374,6 +375,75 @@ class RepairTests(FlywheelCase):
     def test_unfinished_repair_does_not_count(self) -> None:
         self.add("repair", goal="Loop: refused in demo, before 5 of 20\n", status="refused", reason="scope")
         self.assertTrue(self.report()[1].endswith("REPAIRS\n"))
+
+    def merged_repair(self, *days, ended=5, line="Loop: refused in demo, before 5 of 20", **extra) -> None:
+        """A handed-in repair with one merged pull request for each age in days. A text is kept as it is."""
+        children = [{"pr": i, "merged_at": day if isinstance(day, str) else datetime.fromtimestamp(
+            NOW - day * DAY, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")} for i, day in enumerate(days, 1)]
+        self.add("repair", **{**dict(
+            goal=line + "\n", repo="acme/engine", reason="prs_open", children=children,
+            merges={str(child["pr"]): "a" * 40 for child in children},
+            started=NOW - ended * DAY - HOUR, ended=NOW - ended * DAY), **extra})
+
+    def test_repair_with_an_open_pull_request_gives_no_line(self) -> None:
+        self.judged("run", [True] * 3, start=NOW - 2 * DAY)
+        self.merged_repair(3, merges={})
+        code, out = self.report()
+        self.assertTrue(out.endswith("REPAIRS\n"), out)
+        self.assertEqual(code, 3)
+        path = self.entry / "repair" / "journal.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), merges={"1": "a" * 40})), encoding="utf-8")
+        self.assert_repair("take back", 0)
+
+    def test_orders_count_from_the_merge(self) -> None:
+        self.merged_repair(3)
+        self.judged("between", [True] * 3, start=NOW - 4 * DAY)
+        self.assert_repair("wait", 3)
+        self.assertIn("hits=0/0", self.report()[1].split("REPAIRS")[1])
+        self.judged("after", [True] * 3, start=NOW - 2 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertIn("hits=3/3", self.report()[1].split("REPAIRS")[1])
+
+    def test_fourteen_days_run_from_the_merge(self) -> None:
+        for merged, verdict in ((13.9, "wait"), (14.1, "too few orders")):
+            with self.subTest(merged=merged), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                self.merged_repair(merged, ended=merged + 2)
+                self.assert_repair(verdict, 3)
+
+    def test_latest_merge_of_the_order_and_its_parts_decides(self) -> None:
+        for split in (False, True):
+            with self.subTest(split=split), tempfile.TemporaryDirectory() as tmp:
+                self.use_state_dir(tmp)
+                if split:
+                    self.merged_repair(parts=("part",), reason="parts_done")
+                    (self.entry / "repair").rename(self.entry / "order")
+                    self.merged_repair(2, 4, parent="order")
+                else:
+                    self.merged_repair(2, 4)
+                self.judged("between", [True] * 3, start=NOW - 3 * DAY)
+                self.assertIn("hits=0/0", self.report()[1].split("REPAIRS")[1])
+                self.judged("after", [True], start=NOW - DAY)
+                self.assertIn("hits=1/1", self.report()[1].split("REPAIRS")[1])
+
+    def test_unreadable_merge_time_counts_from_the_end_of_the_run(self) -> None:
+        self.merged_repair("no time")
+        self.judged("early", [True] * 3, start=NOW - 6 * DAY)
+        self.judged("run", [True] * 3, start=NOW - 4 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertIn("hits=3/3", self.report()[1].split("REPAIRS")[1])
+
+    def test_undo_and_overall_failure_count_from_the_merge(self) -> None:
+        self.merged_repair(3, line="Loop: refused in demo, before 10 of 20")
+        self._window_before("old", [False] * 20)
+        self.judged("between", [True] * 3, cause="other", start=NOW - 4 * DAY)
+        self.assert_repair("wait", 3)
+        self.judged("after", [True] * 3, cause="other", start=NOW - 2 * DAY)
+        self.add("undo-early", goal="Loop: undo refused in demo\n", repo="acme/engine", started=NOW - 4 * DAY)
+        self.assert_repair("take back", 0)
+        self.assertIn("failed_before=0 failed_after=3", self.report()[1])
+        self.add("undo", goal="Loop: undo refused in demo\n", repo="acme/engine")
+        self.assert_repair("take back (undone)", 3)
 
     def _window_before(self, prefix, hits, **kwargs) -> None:
         self.judged(prefix, hits, start=NOW - 30 * DAY, step=HOUR, **kwargs)
