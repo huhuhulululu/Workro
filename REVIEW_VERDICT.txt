@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 805e0254343fea1685058e31
+SHA: 7307b9d194fc4bb628a5530750affc4d2464e3be
+The task text matches the original goal. The change stays in the allowed files.
+_fetch_cursor_agent_status now returns ERROR, CANCELLED and EXPIRED on an exact provider answer; any other text and every failed read still become error.
+collect_cursor_cloud_review asks the recorded cursor_cloud agent while the review branch has no new head. FINISHED, ERROR, CANCELLED and EXPIRED start a grace wait of at most _CURSOR_FINISHED_GRACE_S, never past the present end. RUNNING, error, a raising question, or a missing address or agent id keep the old wait. A missing verdict still writes missing / review_verdict_missing. claude_cloud reviews do not ask. Writers still treat the three new texts as they treated error.
+Notes: no dedicated test for a missing agent id; writer timeout without a head still lists only FINISHED, RUNNING and error, while the out-of-scope writer case covers the three new texts. After an ended answer, a head first seen on the last grace poll is collected, which keeps a verdict that arrives in that window.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_cloud_review_delivery — 27 tests, OK.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_s9_cursor_done — 37 tests, OK.
+Also ran tests.test_collect_read_retry — 35 tests, OK.
