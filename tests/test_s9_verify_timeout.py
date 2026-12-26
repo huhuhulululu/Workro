@@ -36,7 +36,7 @@ from tests._helpers_accept_exec import (
     _make_audit_record,
     _make_verdict,
 )
-from tests.test_accept_remote_guard import _remote_repo
+from tests.test_accept_remote_guard import _passing_review, _remote_repo
 from tests.test_review_cloud_branch import _CloudReviewHarness
 
 
@@ -202,6 +202,7 @@ class VerifyTimeoutAcceptanceTests(unittest.TestCase):
                 "timestamp": 1.0,
             }
         )
+        _passing_review(ledger, "run-impl", info)
         return root, info, harness, ledger
 
     def test_t1_local_accept_verify_timeout_receipt(self) -> None:

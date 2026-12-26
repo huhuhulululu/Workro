@@ -15,6 +15,7 @@ from tests._helpers_accept_exec import (
     TIP_SHA,
     _seed_writer_accept,
 )
+from tests.test_accept_remote_guard import _passing_review
 from workro import accept
 from workro.ledger import Ledger
 
@@ -37,6 +38,9 @@ class TestExistingOpenPR(unittest.TestCase):
     def _open(self, remote, pages, *, remote_tip=TIP_SHA, lookup_rc=0):
         ledger = Ledger(tempfile.mkdtemp(dir=self.root))
         if remote:
+            # Without a receipt model the review counts, but no audit of it is captured with git.
+            _passing_review(ledger, NODE, {"base": BASE_SHA, "tip": TIP_SHA, "diff_sha": SAMPLE_DIFF_SHA256}, repo=REPO_NAME,
+                            dispatch_overrides={"review-0": {"receipt": {"model": None}}})
             decision = accept._remote_decision(
                 "ok", base_sha=BASE_SHA, tip_sha=TIP_SHA, diff_sha256=SAMPLE_DIFF_SHA256, changed_files=1,
             )

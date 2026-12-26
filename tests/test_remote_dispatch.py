@@ -70,7 +70,8 @@ from tests._helpers_remote_dispatch import (
     write_launch_then_sleep_dispatch_script,
     write_repo_policy,
 )
-from workro import exec_local, orca_probe, remote_dispatch
+from tests.test_accept_remote_guard import _passing_review
+from workro import accept, exec_local, orca_probe, remote_dispatch
 from workro.ledger import Ledger, validate_event
 
 
@@ -6411,6 +6412,9 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
         run_git(worker_clone, "commit", "-q", "-m", "orca in-scope fix")
         tip_sha = run_git(worker_clone, "rev-parse", "HEAD")
         run_git(worker_clone, "push", "-q", "origin", "HEAD:refs/heads/workro/t-orca-pin")
+        diff_sha, _, diff_err = accept.compute_diff_sha256(worker_clone, recorded_base, tip_sha)
+        self.assertIsNone(diff_err)
+        _passing_review(ledger, "n-orca-pin", {"base": recorded_base, "tip": tip_sha, "diff_sha": diff_sha}, repo=self.REPO)
 
         acc = exec_local.accept_remote_writer(
             state_dir=str(self.root / "state-orca-pin"),

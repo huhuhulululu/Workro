@@ -16,7 +16,7 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from workro import accept, exec_local, ship
+from workro import accept, cli, exec_local, ship
 from workro.accept import accept_worker_result
 from workro.ledger import Ledger, validate_event
 from tests.test_accept import (
@@ -85,8 +85,7 @@ def _py(code: str) -> List[str]:
 
 
 def _high_risk_evidence(ledger, writer, info, models, *, verdict_override=None, unrelated=False, secondary_role="blind_secondary",
-                        risk="high", review_diff=None, dispatch_overrides=None):
-    repo = "owner/demo-repo"
+                        risk="high", review_diff=None, dispatch_overrides=None, repo="owner/demo-repo"):
     writer_model = "gpt-5.4"
     ledger.append_many([
         {"type": "handover", "node": writer, "node_type": "implement", "repo": repo, "risk": risk,
@@ -128,6 +127,7 @@ _XAI = ("grok-4", "xai")
 _REVIEWERS = (_ANTHROPIC, _GOOGLE, _XAI)
 _SHARED_REVIEWERS = (_ANTHROPIC, _GOOGLE, ("claude-opus-4-6", "anthropic"))
 _REVIEW_NODES = ["review-0", "review-1", "review-2"]
+_REJECT = {"verdict": "reject"}
 _HIGH_RISK_CASES = (
     ("one", [_ANTHROPIC], {}, "insufficient_high_risk_reviews"),
     ("two", [_ANTHROPIC, _GOOGLE], {}, "insufficient_high_risk_reviews"),
@@ -146,6 +146,36 @@ _HIGH_RISK_CASES = (
     ("reject", _REVIEWERS, {"verdict_override": {"verdict": "reject"}}, "insufficient_high_risk_reviews"),
     ("distinct", _REVIEWERS, {}, None),
 )
+# Below tier high: (case, tier, reviews, options, reason)
+_ORDINARY_CASES = (
+    ("normal-none", "normal", [], {}, "missing_passing_review"),
+    ("normal-same-family", "normal", [_OPENAI], {}, "missing_passing_review"),
+    ("normal-unknown-family", "normal", [("unmapped-model", "google")], {}, "missing_passing_review"),
+    ("normal-old-tip", "normal", [_ANTHROPIC], {"verdict_override": {"tip": "f" * 40}}, "missing_passing_review"),
+    ("normal-reject", "normal", [_ANTHROPIC], {"verdict_override": _REJECT}, "review_not_passing"),
+    ("normal-pass-and-reject", "normal", [_ANTHROPIC, _GOOGLE], {"verdict_override": _REJECT}, "review_not_passing"),
+    ("normal-pass-and-old-reject", "normal", [_ANTHROPIC, _GOOGLE],
+     {"verdict_override": {**_REJECT, "tip": "f" * 40}}, None),
+    ("normal-pass", "normal", [_ANTHROPIC], {}, None),
+    ("small-none", "small", [], {}, None),
+    ("small-reject", "small", [_ANTHROPIC], {"verdict_override": _REJECT}, "review_not_passing"),
+    ("small-pass", "small", [_ANTHROPIC], {}, None),
+    ("small-other-diff", "small", [_ANTHROPIC], {"review_diff": "f" * 64}, "diff_sha_mismatch"),
+)
+
+
+def _passing_review(ledger, writer, info, **options):
+    """Give a writer of tier normal one bound passing review of another family."""
+    _high_risk_evidence(ledger, writer, info, [_ANTHROPIC], risk="normal", **options)
+
+
+def _route_writer_retry(ledger, writer, model, family):
+    scheduler = cli._scheduler_for(ledger.read_events(), ledger)
+    claim = scheduler.claim(writer, now=10)
+    route = dict(type="route", node=writer, attempt=claim["attempt"], fence=claim["fence"],
+                 repo="owner/demo-repo", model=model, family=family)
+    ledger.append(route)
+    return route
 
 
 class RemoteAcceptGuardTests(unittest.TestCase):
@@ -160,6 +190,12 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                        "repo": "owner/demo-repo", "placement": "agy_cloud", "timestamp": 1.0})
         return root, info, h, ledger
 
+    def _reviewed_setup(self, *, submit_ids=True, **repo):
+        root, info, h, ledger = self._setup(submit_ids=submit_ids, **repo)
+        _passing_review(ledger, "run-impl", info, dispatch_overrides=None if submit_ids else {
+            "run-impl": {"submit": {"attempt": None, "fence": None}}})
+        return root, info, h, ledger
+
     def _call(self, root, info, h, ledger, *, allowed=("app.txt",), verify=None, timeout_s=30.0, override_expected_base=None,
               override_tip=None, decision_path="default", runner=None):
         return exec_local.accept_remote_writer(
@@ -171,7 +207,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             decision_path=root / "decision.json" if decision_path == "default" else decision_path)
 
     def _run_guard(self, *, extra_tip_files=None, rebased=False, rename_to=None, **kw):
-        root, info, h, ledger = self._setup(extra_tip_files=extra_tip_files, rebased=rebased, rename_to=rename_to)
+        root, info, h, ledger = self._reviewed_setup(extra_tip_files=extra_tip_files, rebased=rebased, rename_to=rename_to)
         res = self._call(root, info, h, ledger, **kw)
         self.assertEqual(json.loads((root / "decision.json").read_text(encoding="utf-8")), res.decision)
         scratch_loc = exec_local._review_scratch_parent(str(h.env.state_dir))
@@ -225,6 +261,70 @@ class RemoteAcceptGuardTests(unittest.TestCase):
                     self.assertTrue(result.accepted, result)
                     self.assertEqual(ledger.read_events()[-1]["diff_sha256"], info["diff_sha"])
 
+    def test_small_and_normal_accept_follow_the_bound_reviews(self):
+        for case, risk, models, options, reason in _ORDINARY_CASES:
+            with self.subTest(case=case):
+                root, info, harness, ledger = self._setup()
+                _high_risk_evidence(ledger, "run-impl", info, models, risk=risk, **options)
+                result = self._call(root, info, harness, ledger)
+                if reason:
+                    self._assert_refused(result, ledger, reason)
+                else:
+                    self.assertTrue(result.accepted, result.decision)
+                    self.assertEqual(set(ledger.read_events()[-1]), accept.REMOTE_ACCEPT_EVENT_KEYS)
+                    if not models:
+                        self.assertFalse(result.decision["diff_sha256_compared"])
+
+    def test_disagreeing_diff_hashes_refuse_before_a_reject_is_read(self):
+        root, info, harness, ledger = self._setup()
+        _high_risk_evidence(ledger, "run-impl", info, [_ANTHROPIC, _GOOGLE], risk="normal",
+                            verdict_override={**_REJECT, "diff_sha256": "f" * 64})
+        self._assert_refused(self._call(root, info, harness, ledger), ledger, "diff_sha_mismatch")
+
+    def test_cross_family_approval_survives_routing_but_cannot_prove_a_new_submission(self):
+        root, info, harness, ledger = self._reviewed_setup()
+        failed = self._call(root, info, harness, ledger, verify=[_py("raise SystemExit(1)")])
+        self.assertEqual(failed.reason, "verify_failed")
+        route = _route_writer_retry(ledger, "run-impl", *_ANTHROPIC)
+        self.assertEqual(route["attempt"], 2)
+        result = self._call(root, info, harness, ledger)
+        self.assertTrue(result.accepted, result.decision)
+        accepted = ledger.read_events()[-1]
+        self.assertEqual((accepted["attempt"], accepted["fence"]), (1, 1))
+
+        ledger.append({**route, "type": "submit", "status": "submitted", "sha": info["tip"], "sample_ref": "ctx_retry"})
+        result = self._call(root, info, harness, ledger)
+        self.assertEqual((result.accepted, result.reason), (False, "missing_passing_review"))
+
+    def test_writer_receipt_for_another_tip_cannot_supply_the_writer_family(self):
+        root, info, harness, ledger = self._setup()
+        _passing_review(ledger, "run-impl", info, dispatch_overrides={"run-impl": {"receipt": {"commit": "f" * 40}}})
+        self._assert_refused(self._call(root, info, harness, ledger), ledger, "missing_passing_review")
+
+    def test_tier_without_a_plan_comes_from_the_latest_row_with_a_risk(self):
+        handover, submit = {"type": "handover", "node": "writer"}, {"type": "submit", "node": "writer", "status": "submitted"}
+        for case, rows, reason in (
+            ("none", [handover, submit], "missing_passing_review"),
+            ("handover", [{**handover, "risk": "small"}, submit], None),
+            ("submit", [handover, {**submit, "risk": "small"}], None),
+            ("latest-normal", [{**handover, "risk": "small"}, {**submit, "risk": "normal"}], "missing_passing_review"),
+            ("latest-small", [{**handover, "risk": "normal"}, {**submit, "risk": "small"}], None),
+            ("other-node", [submit, {**submit, "node": "other", "risk": "small"}], "missing_passing_review"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as state_dir:
+                ledger = Ledger(os.path.realpath(state_dir))
+                ledger.append_many(rows)
+                self.assertEqual(accept.remote_high_risk_review_proof(
+                    ledger, ledger.read_events(), node="writer", repo="owner/demo-repo",
+                    base="a" * 40, tip="b" * 40, diff="c" * 64,
+                ), ({}, reason))
+
+    def test_tier_of_the_plan_wins_over_a_later_row(self):
+        root, info, harness, ledger = self._setup()
+        _high_risk_evidence(ledger, "run-impl", info, [], risk="normal",
+                            dispatch_overrides={"run-impl": {"submit": {"risk": "small"}}})
+        self._assert_refused(self._call(root, info, harness, ledger), ledger, "missing_passing_review")
+
     def test_high_risk_handover_takes_precedence_over_submit_risk(self):
         with tempfile.TemporaryDirectory() as state_dir:
             ledger = Ledger(os.path.realpath(state_dir))
@@ -257,7 +357,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         self.assertTrue(res.accepted, res.decision)
         self.assertEqual(res.reason, "ok")
         self.assertEqual(res.decision["diff_sha256"], info["diff_sha"])
-        self.assertFalse(res.decision["diff_sha256_compared"])
+        self.assertTrue(res.decision["diff_sha256_compared"])
         self.assertEqual(res.decision["changed_files"], 1)
         self.assertEqual(res.decision["base_sha"], info["base"])
         self.assertEqual(left, [])
@@ -376,7 +476,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             self._assert_refused(r, ledger, "verify_command_invalid")
 
     def test_ledger_append_failure_is_not_accepted(self) -> None:
-        root, info, h, ledger = self._setup()
+        root, info, h, ledger = self._reviewed_setup()
         real_append = Ledger.append
 
         def flaky(self_, ev):
@@ -394,7 +494,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             self.assertNotIn(leaked, blob)
 
     def test_accept_event_requires_fixed_key_set(self) -> None:
-        root, info, h, ledger = self._setup(submit_ids=False)
+        root, info, h, ledger = self._reviewed_setup(submit_ids=False)
         res = self._call(root, info, h, ledger)
         self.assertEqual((res.accepted, res.reason), (False, "ledger_write_failed"))
         self.assertFalse(any(e["type"] == "accept" for e in ledger.read_events()))
@@ -402,7 +502,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         self.assertIsNone(accept.record_remote_accept_decision(ledger, node="run-impl", repo="owner/demo-repo", attempt=1, fence=1, result=bogus, timestamp=2.0))
 
     def test_unwritable_decision_path_gives_fixed_reason_and_voids_accept(self) -> None:
-        root, info, h, ledger = self._setup()
+        root, info, h, ledger = self._reviewed_setup()
         ro = root / "ro"
         ro.mkdir()
         ro.chmod(0o500)
@@ -415,7 +515,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         self.assertIsNone(accept.find_remote_accept(ledger.read_events(), node="run-impl", repo="owner/demo-repo", base_sha=info["base"], tip_sha=info["tip"]))
 
     def test_rerun_with_bound_accept_reverifies_and_never_appends_second(self) -> None:
-        root, info, h, ledger = self._setup()
+        root, info, h, ledger = self._reviewed_setup()
         first = self._call(root, info, h, ledger)
         self.assertTrue(first.accepted)
         real = exec_local._materialize_review_scratch
@@ -426,7 +526,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         self.assertEqual(sum(e["type"] == "accept" for e in ledger.read_events()), 1)
 
     def test_tightened_allowed_files_on_resume_refuses(self) -> None:
-        root, info, h, ledger = self._setup(extra_tip_files={"extra.txt": "x\n"})
+        root, info, h, ledger = self._reviewed_setup(extra_tip_files={"extra.txt": "x\n"})
         self.assertTrue(self._call(root, info, h, ledger, allowed=("app.txt", "extra.txt")).accepted)
         again = self._call(root, info, h, ledger, allowed=("app.txt",))
         self.assertEqual((again.accepted, again.reason), (False, "out_of_scope_file"))
@@ -437,7 +537,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             self.assertFalse(r.accepted)
 
     def test_invalid_inputs_refused_before_any_prior_accept(self) -> None:
-        root, info, h, ledger = self._setup()
+        root, info, h, ledger = self._reviewed_setup()
         self.assertTrue(self._call(root, info, h, ledger).accepted)
         with mock.patch.object(exec_local, "_materialize_review_scratch", side_effect=AssertionError("must not fetch")):
             for kw, code in (({"timeout_s": -5.0}, "invalid_timeout"), ({"allowed": "app.txt"}, "missing_allowed_files"),
@@ -450,7 +550,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             self.assertEqual((r.accepted, r.reason), (False, "invalid_repo"))
 
     def test_wrong_repo_or_key_set_is_not_a_bound_accept(self) -> None:
-        root, info, h, ledger = self._setup()
+        root, info, h, ledger = self._reviewed_setup()
         self.assertTrue(self._call(root, info, h, ledger).accepted)
         evs = ledger.read_events()
         kw = dict(node="run-impl", base_sha=info["base"], tip_sha=info["tip"])
@@ -462,7 +562,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
             self.assertIsNone(accept.find_remote_accept([*evs[:-1], mutated], repo="owner/demo-repo", **kw))
 
     def test_injected_runner_reaches_guard_git_and_one_deadline(self) -> None:
-        root, info, h, ledger = self._setup()
+        root, info, h, ledger = self._reviewed_setup()
         seen: List[str] = []
 
         def runner(argv, *, cwd=None, env=None, timeout=None):
@@ -482,7 +582,7 @@ class RemoteAcceptGuardTests(unittest.TestCase):
         self.assertTrue(any("merge-base --is-ancestor" in c for c in seen))
         self.assertTrue(any("--name-only" in c for c in seen))
         self.assertLess(budgets[0], 20.0)
-        r2 = self._call(*self._setup(), timeout_s=float("nan"))
+        r2 = self._call(*self._reviewed_setup(), timeout_s=float("nan"))
         self.assertEqual(r2.reason, "invalid_timeout")
 
     def test_verify_home_separate_from_fetch_home_and_no_fetch_head(self) -> None:
@@ -509,6 +609,7 @@ class OpenRemotePRTests(unittest.TestCase):
         self.ledger = Ledger(str(self.root / "state"))
         self.ledger.append({"type": "submit", "node": "n-impl", "node_type": "implement", "attempt": 1, "fence": 1, "status": "submitted",
                             "state": "submitted", "sha": self.info["base"], "timestamp": 1.0})
+        _passing_review(self.ledger, "n-impl", self.info)
         res = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"], diff_sha256=self.info["diff_sha"], changed_files=1)
         self.assertIsNotNone(accept.record_remote_accept_decision(self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=res, timestamp=2.0))
         self.body = self.root / "body.md"
@@ -789,6 +890,72 @@ class OpenRemotePRTests(unittest.TestCase):
                 result = self._open()
                 self.assertEqual((result.ok, result.reason), (reason is None, reason))
                 self.assertEqual(sum(call[:3] == ["gh", "pr", "create"] for call in self.gh), int(reason is None))
+
+    def _record_accept(self):
+        accepted = accept._remote_decision("ok", base_sha=self.info["base"], tip_sha=self.info["tip"],
+                                           diff_sha256=self.info["diff_sha"], changed_files=1)
+        self.assertIsNotNone(accept.record_remote_accept_decision(
+            self.ledger, node="n-impl", repo="owner/demo-repo", attempt=1, fence=1, result=accepted, timestamp=2))
+
+    def test_small_and_normal_open_pr_recheck_the_bound_reviews(self):
+        for case, risk, models, options, reason in _ORDINARY_CASES:
+            with self.subTest(case=case):
+                self.ledger = Ledger(str(self.root / case))
+                self.gh.clear()
+                _high_risk_evidence(self.ledger, "n-impl", self.info, models, risk=risk, **options)
+                self._record_accept()
+                result = self._open()
+                self.assertEqual((result.ok, result.reason), (reason is None, reason))
+                self.assertEqual(sum(call[:3] == ["gh", "pr", "create"] for call in self.gh), int(reason is None))
+                if reason:
+                    self.assertEqual(self.gh, [])
+
+    def test_reject_that_arrives_after_the_accept_stops_the_pull_request(self):
+        harness = _CloudReviewHarness(self.root / "env", push_url=self.info["bare_url"], reg_repo=self.info["reg_repo"])
+        full = Ledger(str(harness.env.state_dir))
+        _high_risk_evidence(full, "n-impl", self.info, [_ANTHROPIC, _GOOGLE], risk="normal", verdict_override=_REJECT)
+        rows = full.read_events()
+        late = [row for row in rows if row["node"] == "review-1"]
+        # The same state directory first holds the ledger without the rows of the later review.
+        Path(full.path).unlink()
+        self.ledger = Ledger(str(harness.env.state_dir))
+        self.ledger.append_many([row for row in rows if row not in late])
+        result = exec_local.accept_remote_writer(
+            state_dir=self.ledger.state_dir, config_dir=harness.env.config_dir, repo_key="owner/demo-repo",
+            branch=self.info["branch"], expected_base=self.info["base"], tip_sha=self.info["tip"],
+            allowed_files=["app.txt"], verify_commands=[_py("pass")], timeout_s=30.0, ledger=self.ledger, node="n-impl")
+        self.assertTrue(result.accepted, result.decision)
+        self.ledger.append_many(late)
+        opened = self._open()
+        self.assertEqual((opened.ok, opened.reason), (False, "review_not_passing"))
+        self.assertEqual(self.gh, [])
+
+    def test_routing_a_retry_cannot_turn_a_same_family_review_into_an_approval(self):
+        harness = _CloudReviewHarness(self.root / "env", push_url=self.info["bare_url"], reg_repo=self.info["reg_repo"])
+        self.ledger = Ledger(str(harness.env.state_dir))
+        self.ledger.append({"type": "claim", "node": "n-impl", "attempt": 1, "fence": 1})
+        _high_risk_evidence(self.ledger, "n-impl", self.info, [_OPENAI], risk="normal")
+
+        def check_writer():
+            return exec_local.accept_remote_writer(
+                state_dir=self.ledger.state_dir, config_dir=harness.env.config_dir, repo_key="owner/demo-repo",
+                branch=self.info["branch"], expected_base=self.info["base"], tip_sha=self.info["tip"],
+                allowed_files=["app.txt"], verify_commands=[_py("pass")], timeout_s=30.0, ledger=self.ledger, node="n-impl")
+
+        self.assertEqual(check_writer().reason, "missing_passing_review")
+        route = _route_writer_retry(self.ledger, "n-impl", *_GOOGLE)
+        self.assertEqual(route["attempt"], 2)
+        with self.subTest(step="accept"):
+            result = check_writer()
+            self.assertEqual((result.accepted, result.reason), (False, "missing_passing_review"))
+            self.assertFalse(any(e["type"] == "accept" for e in self.ledger.read_events()))
+
+        # Recheck an accept recorded by an earlier version of the guard for attempt 1.
+        with self.subTest(step="open"):
+            self._record_accept()
+            opened = self._open()
+            self.assertEqual((opened.ok, opened.reason), (False, "missing_passing_review"))
+            self.assertEqual(self.gh, [])
 
     def test_opens_once_and_rerun_does_not_create_again(self) -> None:
         r1 = self._open()

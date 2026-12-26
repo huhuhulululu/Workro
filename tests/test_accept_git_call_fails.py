@@ -265,7 +265,7 @@ class LocalAcceptTests(_Case):
 
 
 class RemoteAcceptTests(_Case):
-    def _fresh(self, **repo):
+    def _fresh(self, *, reviewed=True, **repo):
         root = self.root / f"case-{len(list(self.root.iterdir()))}"
         root.mkdir()
         self.info = remote_guard._remote_repo(root, **repo)
@@ -275,6 +275,8 @@ class RemoteAcceptTests(_Case):
         self.ledger = Ledger(str(self.env.state_dir))
         self.ledger.append({"type": "submit", "node": "run-impl", "node_type": "implement", "attempt": 1, "fence": 1,
                             "status": "submitted", "state": "submitted", "sha": self.info["base"], "repo": REPO, "timestamp": 1.0})
+        if reviewed:
+            remote_guard._passing_review(self.ledger, "run-impl", self.info)
 
     def _accept(self, git=None, **changes):
         args = dict(state_dir=str(self.env.state_dir), config_dir=str(self.env.config_dir), repo_key=REPO,
@@ -341,7 +343,7 @@ class RemoteAcceptTests(_Case):
                 self.assertEqual((git.count("fetch"), self.pauses), (1, []))
 
     def test_other_diff_hash_is_a_reject_after_one_try(self):
-        self._fresh()
+        self._fresh(reviewed=False)
         remote_guard._high_risk_evidence(self.ledger, "run-impl", self.info, [("claude-sonnet-4-6", "anthropic")],
                                          risk="normal", review_diff="f" * 64)
         self.assertEqual((self._accept().reason, self.pauses), ("diff_sha_mismatch", []))
