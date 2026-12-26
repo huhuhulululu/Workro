@@ -7,18 +7,19 @@ import json
 import os
 import random
 
-from . import dispatch, entry, entry_parts, entry_sweep, exec_local, host_reservations, plan_check, ship
+from . import dispatch, entry, entry_bot_repo, entry_parts, entry_sweep, exec_local, host_reservations, plan_check, ship
 from .accept_core import _normalize_git_sha, default_runner
 
 _GIT_LIMIT_S = 60
 
 
 def _landed(journal):
-    children, merges = journal.get("children"), journal.get("merges")
-    return (journal.get("repo") in entry.GO_REPOS and journal.get("status") == "done"
+    repo, children, merges = journal.get("repo"), journal.get("children"), journal.get("merges")
+    return (journal.get("status") == "done"
             and isinstance(children, list) and bool(children) and isinstance(merges, dict)
             and all(type(child.get("pr")) is int and child["pr"] > 0 and str(child["pr"]) in merges
-                    for child in children))
+                    for child in children)
+            and (repo in entry.GO_REPOS or entry_bot_repo.decide(repo) == (True, None)))
 
 
 def _tips(directory):
@@ -67,8 +68,9 @@ def _delete(directory, folder, journal):
     checked("fetch", "-q", "--no-tags", "--filter=tree:0", "--no-write-fetch-head", "--no-recurse-submodules",
             "--no-auto-maintenance", "--", url, *(f"+{head}:{ref}" for head, ref in heads.items()))
     kept = set(checked("rev-list", *heads.values()).split())
+    # Only workflow repositories allow review branches outside the run's PR history.
     ready = {branch: commit for branch, commit in tips.items()
-             if branch.startswith(("workro/rev-", "workro/revu-")) or commit in kept}
+             if commit in kept or (repo in entry.GO_REPOS and branch.startswith(("workro/rev-", "workro/revu-")))}
     refs = {f"refs/heads/{branch}": commit for branch, commit in ready.items() if branch not in used}
     # A stop can arrive while the scan reads pull requests and fetches their heads.
     if entry_parts.stopped(directory):
@@ -96,7 +98,7 @@ def _clean(directory, journal):
 
 
 def delete_branches(deps):
-    """Clean at most one landed run. Never raise."""
+    """Clean at most five landed runs. Never raise."""
     try:
         state_dirs = deps.read_state_dirs()
     except Exception:
@@ -105,7 +107,10 @@ def delete_branches(deps):
     try:
         folders = entry_sweep._run_folders(state_dirs, deps.default_entry_dir())
         # In a fixed order, a run that always fails would hold up all others.
+        slots = 0
         for directory in random.sample(folders, len(folders)):
+            if slots >= 5:
+                break
             try:
                 stream = open(directory / "journal.json", encoding="utf-8")
             except OSError:
@@ -117,9 +122,17 @@ def delete_branches(deps):
                     if (not _landed(journal) or (directory / "branches-deleted").exists()
                             or entry_parts.stopped(directory)):
                         continue
+                    # Only a landed product run needs the addresses here; without its own it is skipped silently.
+                    if (journal["repo"] not in entry.GO_REPOS
+                            and not exec_local.load_local_exec_config().repo_push_urls.get(journal["repo"])):
+                        continue
                 except entry_sweep._READ_ERRORS:
-                    continue  # Another scan cleans this run, or the journal is damaged.
+                    continue  # Another scan cleans this run, or a file is damaged.
                 what = f"{directory.name} branches"
-                return _clean(directory, journal)
+                slots += 1
+                try:
+                    _clean(directory, journal)
+                except Exception as exc:
+                    entry_sweep._scratch_kept(what, exc)
     except Exception as exc:
         entry_sweep._scratch_kept(what, exc)
