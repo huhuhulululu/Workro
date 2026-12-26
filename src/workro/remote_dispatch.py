@@ -1,6 +1,6 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, threading, time, uuid
+import collections, dataclasses, datetime, fcntl, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, threading, time, uuid
 from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -2037,9 +2037,10 @@ _LEDGER_READ_TRIES = 2
 _TERMINAL_WRITE_TRIES = 4
 
 
-def _rows_landed_state(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]]) -> Optional[bool]:
+def _rows_landed_state(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]], *, since: Optional[int] = None) -> Optional[bool]:
     """Whether rows are the ledger's last committed events (an append that wrote and then raised).
 
+    With since, the lock was free after the append and other rows may follow: rows count anywhere from that index on.
     None when the ledger could not be read back: the caller must not treat that as "not written"."""
     if not rows:
         return True
@@ -2052,7 +2053,7 @@ def _rows_landed_state(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]]
             events = ledger.read_events()
         except (_ledger.LedgerError, OSError, ValueError, TypeError):
             continue
-        return events[-len(want):] == want
+        return events[-len(want):] == want if since is None else all(row in events[since:] for row in want)
     return None
 
 
@@ -2399,8 +2400,51 @@ def _derived_vm_writer_data_level(
     return policy._stricter_data_level(*levels)
 
 
+@contextmanager
+def _ledger_lock_suspended(ledger: _ledger.Ledger):
+    """Free the ledger lock this thread holds, at every depth, and take it back to the same depth at the end.
+
+    dispatch_node holds the lock around execute_remote, so leaving only this lane's own level frees nothing."""
+    depth, held = ledger._lock_depth, ledger._lock_file
+    ledger._lock_depth, ledger._lock_file = 0, None
+    try:
+        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+    finally:
+        held.close()
+        for _ in range(depth):
+            ledger._thread_lock.release()
+    try:
+        yield
+    finally:
+        for _ in range(depth):
+            ledger._thread_lock.acquire()
+        ledger._lock_depth = depth
+        fh = open(ledger.lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except BaseException:
+            fh.close()
+            raise
+        ledger._lock_file = fh
+
+
+def _vm_attempt_closed(later: Sequence[Mapping[str, Any]], dispatch: exec_local.DispatchRecord) -> bool:
+    """Whether a row after this run's write-ahead claim closed the attempt or claimed the node again."""
+    for ev in later:
+        if ev.get("node") != dispatch.node_id or not exec_local_config._event_matches_task(ev, dispatch):
+            continue
+        if ev.get("type") == "claim" and ev.get("status") != "heartbeat":
+            return True
+        if (ev.get("type") in ("submit", "receipt", "release", "reject", "cancel", "unknown_submitted")
+                and ev.get("attempt") in (None, dispatch.attempt_id) and ev.get("fence") in (None, dispatch.fence)):
+            return True
+    return False
+
+
 def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
-    """vm_free implement writer: the orca-remote lane steps, with a leased free VM as the worker."""
+    """vm_free implement writer: the orca-remote lane steps, with a leased free VM as the worker.
+
+    The ledger lock is held up to the write-ahead claim and again for the outcome, not while the VM works."""
     from . import vm_writer_cmd
     if (lm := _launch_model_err(dispatch, config_dir)):
         return _done(dispatch, "rejected", lm)
@@ -2523,13 +2567,24 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         state: Dict[str, Any] = {"submitted": False, "sub": dispatch, "ledger_error": None, "ledger_fault": False}
 
         def on_submit() -> Optional[str]:
-            # The last gate before the VM runs: engine recheck, then the shared final policy gate.
+            try:
+                with ledger.exclusive_lock():
+                    return submit_locked()
+            except (_ledger.LedgerError, OSError):
+                state["ledger_fault"] = True
+                return _FINAL_GATE_IO_REASON
+
+        def submit_locked() -> Optional[str]:
+            # The last gate before the VM runs: engine recheck, the shared final policy gate, then the attempt itself.
             try:
                 if pre_submit_check is not None and (gate_err := pre_submit_check()):
                     return gate_err
                 if gate_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
                     state["ledger_fault"] = gate_err == _FINAL_GATE_IO_REASON
                     return gate_err
+                # events was read under the lock that also wrote the claim, so the claim is row len(events).
+                if _vm_attempt_closed(ledger.read_events()[len(events) + 1:], dispatch):
+                    return "stale_fence_at_submit"
             except (_ledger.LedgerError, OSError):
                 state["ledger_fault"] = True
                 return _FINAL_GATE_IO_REASON
@@ -2548,22 +2603,23 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
 
         started = _resolve_clock_ts(now, clock)
         attempt = vm_adapter.Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=eff_base, deadline=started + float(eff_timeout), started_at=started)
-        try:
-            res = writer.execute(
-                attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
-                fence=dispatch.fence or 1, writer_spec=spec_file, image=writer_config.image,
-                extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
-                owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
-                on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
-            )
-        except (OSError, ValueError):
-            # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
-            res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
-        finally:
-            _unlink_quiet(tarball)
+        with _ledger_lock_suspended(ledger):
+            try:
+                res = writer.execute(
+                    attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
+                    fence=dispatch.fence or 1, writer_spec=spec_file, image=writer_config.image,
+                    extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
+                    owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
+                    on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
+                )
+            except (OSError, ValueError):
+                # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
+                res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
+            finally:
+                _unlink_quiet(tarball)
         if state["submitted"] is None:
             # The submit append raised and the ledger could not be read back then: read it again now.
-            state["submitted"] = _rows_landed_state(ledger, [_submit_row(dispatch, placement, ts, **submit_kw)[1]])
+            state["submitted"] = _rows_landed_state(ledger, [_submit_row(dispatch, placement, ts, **submit_kw)[1]], since=len(events))
         return _record_vm_writer_outcome(res, lease=lease, dispatch=dispatch, sub=state["sub"], submitted=state["submitted"], ledger_error=state["ledger_error"], ledger_fault=state["ledger_fault"], ledger=ledger, placement=placement, ts=ts, vm_task_id=vm_task_id, branch_out=branch_out, spec_file=spec_file)
 
 

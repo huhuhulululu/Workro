@@ -7,6 +7,7 @@ answers acquire/run/release from a scenario file, and a fake Orca worker-start r
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -1278,6 +1279,121 @@ class Round5SingleReadVerifySourceTests(Round3Base):
             with self.subTest(case=label):
                 self.assertEqual(remote_dispatch._remote_verify_commands(handover, node), expected)
         self.assertIsNone(remote_dispatch._pick_node_then_handover({"acceptance": []}, {"acceptance": ""}, "acceptance"))
+
+
+class LockFreeWhileVmWorksTests(Round3Base):
+    OTHER = {"type": "claim", "node": "impl-9", "graph": "task-9", "attempt": 1, "fence": 9, "timestamp": NOW}
+
+    def lock_is_free(self, ledger: Ledger) -> bool:
+        with open(ledger.lock_path, "a+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def during(self, verb: str, hook: Callable[[], None]) -> Any:
+        """Call hook just before the lease adapter's real verb: acquire is before the submit row, run after it."""
+        real = getattr(remote_dispatch._VMWriterRunLease, verb)
+
+        def wrapped(lease, *a, **k):
+            hook()
+            return real(lease, *a, **k)
+        return patch.object(remote_dispatch._VMWriterRunLease, verb, wrapped)
+
+    def test_other_ledger_gets_the_lock_while_the_writer_runs(self) -> None:
+        for verb, at in (("acquire", 1), ("run", 2)):
+            with self.subTest(verb=verb):
+                ledger = self.new_ledger()
+                other, free = Ledger(ledger.state_dir), []
+
+                def hook() -> None:
+                    free.append(self.lock_is_free(ledger))
+                    if free[-1]:
+                        with other.exclusive_lock():
+                            other.append(self.OTHER)
+
+                # dispatch_node holds the lock around the lane: it is freed too, and held again on return.
+                with self.during(verb, hook), ledger.exclusive_lock():
+                    res = self.run_lane(VM, self.record(VM), ledger)
+                    self.assertFalse(self.lock_is_free(ledger))
+                self.assertEqual(free, [True])
+                self.assertTrue(self.lock_is_free(ledger))
+                self.assert_ok(VM, res)
+                rows = self.types(ledger)
+                self.assertEqual(rows.pop(at), ("claim", None))
+                self.assertEqual(rows, [("claim", "write_ahead"), ("submit", "submitted"), ("receipt", "completed"), ("worker_release", "released")])
+                self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_second_start_of_the_same_attempt_is_refused(self) -> None:
+        for verb, reason in (("acquire", "prior_attempt_pending_claim"), ("run", "prior_attempt_pending_submit")):
+            with self.subTest(verb=verb):
+                ledger, second = self.new_ledger(), []
+
+                def hook() -> None:
+                    if not second and self.lock_is_free(ledger):
+                        second.append(None)
+                        second[0] = self.run_lane(VM, self.record(VM), Ledger(ledger.state_dir))
+
+                with self.during(verb, hook):
+                    self.assert_ok(VM, self.run_lane(VM, self.record(VM), ledger))
+                self.assertEqual([(r.status, r.reason) for r in second], [("rejected", reason)])
+                self.assertEqual(self.verbs(), ["acquire", "run", "release"])
+                self.assertEqual(len(ledger.read_events()), 4)
+
+    def test_attempt_closed_before_submit_gets_no_submit_row(self) -> None:
+        mine = {"node": "impl-1", "graph": "task-1", "attempt": 1, "fence": 1, "timestamp": NOW}
+        cases = (
+            ("closed", {**mine, "type": "receipt", "placement": VM, "state": "before_submit_point", "status": "submit_not_started"}, False),
+            ("released", {**mine, "type": "release", "status": "attempt_failed"}, False),
+            ("replaced", {**mine, "type": "claim", "attempt": 2, "fence": 2}, False),
+            ("heartbeat", {**mine, "type": "claim", "status": "heartbeat", "lease_until": NOW + 60}, True),
+            ("other_node", {**self.OTHER, "type": "release", "status": "attempt_failed"}, True),
+        )
+        for label, row, submits in cases:
+            with self.subTest(case=label):
+                ledger = self.new_ledger()
+                hook = lambda: self.lock_is_free(ledger) and Ledger(ledger.state_dir).append(row)
+                with self.during("acquire", hook):
+                    res = self.run_lane(VM, self.record(VM), ledger)
+                self.assertEqual(ledger.read_events()[1], row)
+                self.assertEqual(("submit", "submitted") in self.types(ledger), submits)
+                if submits:
+                    self.assert_ok(VM, res)
+                    continue
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "stale_fence_at_submit"))
+                self.assertEqual(self.verbs(), ["acquire", "release"])
+                self.assertEqual(ledger.read_events()[-1]["reason"], "before_submit_point:stale_fence_at_submit")
+                self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_exception_after_submit_records_the_failed_rows(self) -> None:
+        ledger = self.new_ledger()
+        with patch.object(remote_dispatch._VMWriterRunLease, "run", side_effect=OSError("synthetic run failure")):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.reason, res.slot_kept), ("failed", "vm_writer_failed", False))
+        self.assertEqual([(e["type"], e.get("status"), e.get("reason")) for e in ledger.read_events()][2:],
+                         [("receipt", "failed", "vm_writer_failed: vm_entry_failed"), ("worker_release", "released", "vm_released"),
+                          ("release", "attempt_failed", "vm_writer_failed: vm_entry_failed")])
+        self.assertEqual(self.verbs(), ["acquire", "release"])
+        self.assertEqual(self.files_under(ledger, "vm_tarballs"), [])
+
+    def test_unknown_submit_row_is_found_behind_rows_of_other_nodes(self) -> None:
+        ledger = self.new_ledger()
+        patcher, state = self.fail_append(ledger, when=_submit_batch, exc=OSError("synthetic fsync failure"), write_first=True)
+        real_read, reads = ledger.read_events, []
+
+        def failing_read():
+            if state["hits"] and len(reads) < remote_dispatch._LEDGER_READ_TRIES:
+                reads.append(1)
+                raise OSError("synthetic read failure")
+            return real_read()
+
+        other = lambda: self.lock_is_free(ledger) and Ledger(ledger.state_dir).append(self.OTHER)
+        with patcher, patch.object(ledger, "read_events", side_effect=failing_read), self.during("release", other):
+            res = self.run_lane(VM, self.record(VM), ledger)
+        self.assertEqual((res.status, res.submitted, res.reason), ("failed", True, "ledger_write_failed"))
+        self.assertEqual(self.types(ledger), [("claim", "write_ahead"), ("submit", "submitted"), ("claim", None), ("receipt", "failed"),
+                                              ("worker_release", "released"), ("release", "attempt_failed")])
 
 
 if __name__ == "__main__":
