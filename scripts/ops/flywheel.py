@@ -221,6 +221,12 @@ def _judged(order: Run) -> bool:
         for row in run.rows) for run in order.family)
 
 
+def _judged_orders(orders: Sequence[Run], chains: Sequence[List[Run]]) -> List[Run]:
+    """Exclude the whole chain if its last run was stopped, keeping start order for repair verdicts."""
+    stopped = {run.id for c in chains if _stopped_by_hand(c[-1]) for run in c}
+    return [o for o in orders if o.id not in stopped and _judged(o)]
+
+
 def _plain(text: str) -> str:
     return _NUMBER.sub("#", _HEX.sub("#", " ".join(text.split())))
 
@@ -269,11 +275,13 @@ def _is_real(cause: str, hit: Sequence[bool], minutes: float) -> bool:
             and (minutes >= 10 if cause == "refused" else total * 12 > len(hit)))
 
 
-def causes(orders: Sequence[Run]) -> Tuple[List[str], bool]:
+def causes(orders: Sequence[Run], judged_orders: Optional[Sequence[Run]] = None) -> Tuple[List[str], bool]:
     """Return the lines of the block, and if a cause is REAL. Minutes are the mean over all judged orders."""
+    if judged_orders is None:
+        judged_orders = _judged_orders(orders, chain(orders))
     out, any_real = ["CAUSES"], False
     for repo in sorted({o.repo for o in orders}):
-        judged = [o for o in orders if o.repo == repo and _judged(o)]
+        judged = [o for o in judged_orders if o.repo == repo]
         judged = sorted(judged, key=lambda o: (o.ended, o.id), reverse=True)[:JUDGED_ORDERS]
         found = [_order_causes(o) for o in judged]
         out.append(f"{repo}: {len(judged)} judged")
@@ -308,8 +316,11 @@ def _verdict(cause: str, hit: Sequence[bool], before: Tuple[int, int], age: floa
     return "too few orders" if age >= 14 * DAY else "wait"
 
 
-def repairs(orders: Sequence[Run], now: float) -> Tuple[List[str], bool, bool]:
+def repairs(orders: Sequence[Run], now: float,
+            judged_orders: Optional[Sequence[Run]] = None) -> Tuple[List[str], bool, bool]:
     """Return the lines of the block, if a repair is in wait, and if one has to be taken back."""
+    if judged_orders is None:
+        judged_orders = _judged_orders(orders, chain(orders))
     out, waits, take_back = ["REPAIRS"], False, False
     for run in orders:
         loop = _LOOP.search(run.goal) if run.status == "done" else None
@@ -317,7 +328,7 @@ def repairs(orders: Sequence[Run], now: float) -> Tuple[List[str], bool, bool]:
             continue
         cause, name = _loop_cause(loop.group(1)), loop.group(2)
         # The repair may stand in another repository than the orders that it helps.
-        after = [o for o in orders if o.repo.split("/")[-1] == name and o.started > run.ended and _judged(o)]
+        after = [o for o in judged_orders if o.repo.split("/")[-1] == name and o.started > run.ended]
         hit = [cause in _order_causes(o) for o in after][:20 if cause == "refused" else 40]
         verdict = _verdict(cause, hit, (int(loop.group(3)), int(loop.group(4))), now - run.ended)
         undone = any((_loop_cause(c), n) == (cause, name) and o.status == "done" and not _unmerged(o)
@@ -341,9 +352,11 @@ def main(argv: Optional[Sequence[str]] = None, *, now: Optional[float] = None) -
         parser.error("--state-dir is not a folder")
     now = time.time() if now is None else now
     orders, skipped = read(Path(args.state_dir or default_state_dir()) / "entry")
-    cause_lines, real = causes(orders)
-    repair_lines, waits, take_back = repairs(orders, now)
-    print("\n".join([f"skipped unreadable folders: {skipped}"] + original_orders(chain(orders), now, args.days)
+    chains = chain(orders)
+    judged = _judged_orders(orders, chains)
+    cause_lines, real = causes(orders, judged)
+    repair_lines, waits, take_back = repairs(orders, now, judged)
+    print("\n".join([f"skipped unreadable folders: {skipped}"] + original_orders(chains, now, args.days)
                     + cause_lines + repair_lines))
     return 0 if (real or take_back) and not waits else 3
 

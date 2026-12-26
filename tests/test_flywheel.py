@@ -355,6 +355,16 @@ class RepairTests(FlywheelCase):
         self.assert_repair("wait", 3)
         self.assertIn("hits=0/19", self.report()[1].split("REPAIRS")[1])
 
+    def test_stopped_replacement_excludes_the_earlier_stuck_run(self) -> None:
+        self.repair("Loop: stuck in demo, before 5 of 20", days=1)
+        self.add("aaaa1111", status="waiting", marker="stuck", started=NOW - 2 * HOUR)
+        self.add("bbbb2222", goal="Replaces: aaaa1111\n", status="waiting", stop=True)
+        code, out = self.report()
+        self.assertIn("acme/demo recent: orders=1 delivered=0 no_hand=0 unmerged=0 stopped=1", out)
+        self.assertIn("acme/demo: 0 judged", out)
+        self.assertIn("wait: stuck in acme/demo, repair repair, hits=0/0", out)
+        self.assertEqual(code, 3)
+
     def test_loop_line_can_name_stuck(self) -> None:
         self.repair("Loop: stuck in demo, before 9 of 60")
         self.add("hang", status="waiting", marker="stuck")
@@ -385,6 +395,14 @@ class DeliveryTests(FlywheelCase):
         out = self.report()[1]
         self.assertIn("REAL refused hits=10/20", out)
         self.assertNotIn("stuck hits=", out)
+
+    def test_stop_requested_excludes_a_rewrite_matched_by_text(self) -> None:
+        self.judged("run", [True, False])
+        self.add("first", goal=text("rewrite"), status="refused", reason="scope", started=NOW - 2 * HOUR)
+        self.add("second", goal=text("rewrite"), status="waiting", reason="stop_requested")
+        out = self.report()[1]
+        self.assertIn("quiet refused hits=1/2", out)
+        self.assertNotIn("stop scope hits=", out)
 
     def test_finished_part_does_not_hide_the_stop_of_a_split_order(self) -> None:
         self.add("order", status="waiting", stop=True, parts=("part",), started=NOW - 3 * HOUR)
