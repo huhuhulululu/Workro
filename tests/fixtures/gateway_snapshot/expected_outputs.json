@@ -650,25 +650,5 @@
       "c": 0.0,
       "auto": false
     }
-  ],
-  "usage_stats": {
-    "sub-alpha": {
-      "calls": 3,
-      "cost": 0.0,
-      "fail": 1,
-      "last_ok": "2026-11-23T10:00:00Z"
-    },
-    "pay-beta": {
-      "calls": 3,
-      "cost": 0.623457,
-      "fail": 1,
-      "last_ok": "2026-11-23T16:45:00Z"
-    },
-    "?": {
-      "calls": 1,
-      "cost": 0.0,
-      "fail": 0,
-      "last_ok": "2026-11-23T11:55:00Z"
-    }
-  }
+  ]
 }
