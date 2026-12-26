@@ -77,7 +77,7 @@ def _clean_routing() -> dict:
     }
 
 
-def _clean_lanes() -> dict:
+def _live_local_lanes() -> dict:
     return {
         "stages": [
             {"name": "build", "placement_constraint": "any"},
@@ -88,6 +88,14 @@ def _clean_lanes() -> dict:
             _lane("claude-local", "claude", "local", status="live"),
         ],
     }
+
+
+def _clean_lanes() -> dict:
+    """The same lanes with no live seat, for modules that test other checks and install no commands."""
+    lanes = _live_local_lanes()
+    for lane in lanes["lanes"]:
+        lane["status"] = "entry_present_unprobed"
+    return lanes
 
 
 def _clean_limits() -> dict:
@@ -118,7 +126,9 @@ def _clean_keyallow_map() -> dict:
     }
 
 
-class DoctorTest(unittest.TestCase):
+class DoctorTestBase(unittest.TestCase):
+    """Shared fixture without tests, so other modules can reuse it."""
+
     def setUp(self) -> None:
         self._tmp = config_test_dir()
         self.cfg_dir = Path(os.path.realpath(self._tmp.name))
@@ -131,6 +141,7 @@ class DoctorTest(unittest.TestCase):
         self._old_state = os.environ.get("WORKRO_STATE_DIR")
         self._old_cap = os.environ.get("WORKRO_CAPACITY_SCRIPT")
         self._old_path = os.environ.get("PATH")
+        self._old_orca = os.environ.pop("ORCA_CLI_COMMAND", None)
         self._cmd_bin = self.cap_dir / "agent-bins"
         self.unused_state_dir = self.cfg_dir / "state-must-not-exist"
         os.environ["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
@@ -154,6 +165,10 @@ class DoctorTest(unittest.TestCase):
             os.environ.pop("PATH", None)
         else:
             os.environ["PATH"] = self._old_path
+        if self._old_orca is None:
+            os.environ.pop("ORCA_CLI_COMMAND", None)
+        else:
+            os.environ["ORCA_CLI_COMMAND"] = self._old_orca
         self._cap_tmp.cleanup()
         self._tmp.cleanup()
 
@@ -164,7 +179,7 @@ class DoctorTest(unittest.TestCase):
 
     def _write_clean_base(self, *, with_gateway: bool = False) -> None:
         self._write_json("routing.json", _clean_routing())
-        self._write_json("lanes.json", _clean_lanes())
+        self._write_json("lanes.json", _live_local_lanes())
         self._write_json("limits.json", _clean_limits())
         if with_gateway:
             self._write_json("config.json", _clean_gateway_config())
@@ -177,7 +192,7 @@ class DoctorTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def _write_grok_vm_lane(self, *, status: str = "entry_present_unprobed") -> None:
-        lanes = _clean_lanes()
+        lanes = _live_local_lanes()
         lanes["lanes"].append(
             _lane("grok-vm", "grok", "vm_pro", status=status, account_lane="grok", key="gateway")
         )
@@ -226,14 +241,13 @@ class DoctorTest(unittest.TestCase):
         return env
 
     def _install_commands(self, *names: str) -> Path:
-        """Place fake executables on PATH for local seat command checks."""
+        """Make a folder of fake executables the whole PATH; no command of the machine is reachable."""
         self._cmd_bin.mkdir(parents=True, exist_ok=True)
         for name in names:
             path = self._cmd_bin / name
             path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             path.chmod(0o755)
-        prefix = str(self._cmd_bin)
-        os.environ["PATH"] = prefix if self._old_path is None else f"{prefix}{os.pathsep}{self._old_path}"
+        os.environ["PATH"] = str(self._cmd_bin)
         return self._cmd_bin
 
     def _assert_no_secret_leak(self, payload: dict, *needles: str) -> None:
@@ -241,6 +255,8 @@ class DoctorTest(unittest.TestCase):
         for needle in ("vm-key-sentinel", "vmacct1", str(self.cap_dir), *needles):
             self.assertNotIn(needle, blob)
 
+
+class DoctorTest(DoctorTestBase):
     def test_clean_config_passes_exit_0_and_is_readonly(self) -> None:
         self._write_clean_base(with_gateway=True)
         before_files = {
@@ -345,7 +361,6 @@ class DoctorTest(unittest.TestCase):
         self._write_json(
             "local-exec.json",
             {
-                "repos": {},
                 "orca": {
                     "enabled": False,
                     "command": "orca",
@@ -367,7 +382,6 @@ class DoctorTest(unittest.TestCase):
         self._write_json(
             "local-exec.json",
             {
-                "repos": {},
                 "orca": {
                     "enabled": True,
                     "command": "orca",
@@ -1151,7 +1165,7 @@ class DoctorTest(unittest.TestCase):
     def _write_cloud_table_base(self, *, status: str) -> Path:
         self._install_commands("codex", "claude", "orca")
         self._write_clean_base()
-        lanes = _clean_lanes()
+        lanes = _live_local_lanes()
         lanes["lanes"].append(_lane("cursor-cloud", "cursor", "cursor_cloud", status=status))
         self._write_json("lanes.json", lanes)
         repos = {
@@ -1166,10 +1180,7 @@ class DoctorTest(unittest.TestCase):
         self._write_json("legacy-policy.json", {"repos": repos})
         table = self.cap_dir / "cloud-table.md"
         table.write_text("example/absent\n| \tExample/listed | example/second |\n", encoding="utf-8")
-        self._write_json(
-            "local-exec.json",
-            {"repos": {}, "cursor_cloud": {"cloud_lane_file": str(table)}},
-        )
+        self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(table)}})
         return table
 
     def test_cloud_table_names_each_allowed_repo_without_a_row(self) -> None:

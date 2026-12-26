@@ -7,11 +7,11 @@ import os
 import unittest
 
 from tests.test_doctor import (
-    DoctorTest,
+    DoctorTestBase,
     _clean_limits,
-    _clean_lanes,
     _clean_routing,
     _lane,
+    _live_local_lanes,
 )
 from workro import doctor
 
@@ -24,9 +24,9 @@ def _finding(agent: str, command: str) -> dict:
     return {"check": "agent_command_missing", "severity": "error", "detail": detail}
 
 
-class DoctorAgentCommandsTest(DoctorTest):
+class DoctorAgentCommandsTest(DoctorTestBase):
     def _minimal_local_exec(self) -> None:
-        self._write_json("local-exec.json", {"repos": {}})
+        self._write_json("local-exec.json", {})
 
     def _live_grok_local_lane(self, *, status: str = "live", extra_lane: dict | None = None) -> None:
         lanes = {"lanes": [_lane("grok-local", "grok", "local", status=status)]}
@@ -39,7 +39,7 @@ class DoctorAgentCommandsTest(DoctorTest):
     def test_all_seat_commands_present_no_finding(self) -> None:
         self._install_commands("codex", "claude", "grok", "cursor-agent", "agy", "orca")
         self._write_json("routing.json", _clean_routing())
-        self._write_json("lanes.json", _clean_lanes())
+        self._write_json("lanes.json", _live_local_lanes())
         self._write_json("limits.json", _clean_limits())
         self._minimal_local_exec()
 
@@ -53,7 +53,9 @@ class DoctorAgentCommandsTest(DoctorTest):
         bindir = self._install_commands("orca")
         grok = bindir / "grok"
         grok.symlink_to(bindir / "missing-target")
-        self.assertFalse(doctor.run_doctor(config_dir=self.cfg_dir)["ok"])
+        payload_link = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(payload_link["ok"])
+        self.assertEqual(payload_link["findings"], [_finding("grok", "grok")])
 
         grok.unlink()
         grok.mkdir()
@@ -92,6 +94,13 @@ class DoctorAgentCommandsTest(DoctorTest):
         self._minimal_local_exec()
         self.assertEqual(doctor.run_doctor(config_dir=self.cfg_dir)["findings"], [])
 
+    def test_unlisted_agent_is_not_checked_but_its_seat_needs_orca(self) -> None:
+        self._install_commands()
+        self._live_grok_local_lane(status="stopped", extra_lane=_lane("other-local", "other", "local"))
+        self._minimal_local_exec()
+        findings = doctor.run_doctor(config_dir=self.cfg_dir)["findings"]
+        self.assertEqual([f for f in findings if f["check"] == "agent_command_missing"], [_finding("orca", "orca")])
+
     def test_cursor_requires_cursor_agent_not_cursor_binary(self) -> None:
         self._install_commands("orca", "cursor")
         lanes = {
@@ -117,7 +126,7 @@ class DoctorAgentCommandsTest(DoctorTest):
         missing = self.cap_dir / "vendor" / "bin" / "gone-orca"
         self._write_json(
             "local-exec.json",
-            {"repos": {}, "entries": {"orca_cmd": str(missing)}},
+            {"entries": {"orca_cmd": str(missing)}},
         )
 
         payload = doctor.run_doctor(config_dir=self.cfg_dir)
@@ -128,9 +137,58 @@ class DoctorAgentCommandsTest(DoctorTest):
         self.assertNotIn(str(missing.parent), blob)
         self.assertNotIn("PATH", blob)
 
+    def _orca_findings(self, local_exec, **env: str) -> list:
+        """Findings for one live local grok lane whose own command is good."""
+        bindir = self._install_commands("grok")
+        self._live_grok_local_lane()
+        self._write_json("local-exec.json", local_exec)
+        env = {"PATH": str(bindir), "WORKRO_CAPACITY_SCRIPT": str(self.capacity_script), **env}
+        return doctor.run_doctor(config_dir=self.cfg_dir, env=env)["findings"]
+
+    def test_orca_cmd_absent_or_null_falls_back_to_environment_then_orca(self) -> None:
+        for local_exec in ({}, {"entries": {}}, {"entries": {"orca_cmd": None}}):
+            with self.subTest(local_exec=local_exec):
+                self.assertEqual(self._orca_findings(local_exec), [_finding("orca", "orca")])
+                self.assertEqual(
+                    self._orca_findings(local_exec, ORCA_CLI_COMMAND="/gone/env-orca"),
+                    [_finding("orca", "env-orca")],
+                )
+                self.assertEqual(self._orca_findings(local_exec, ORCA_CLI_COMMAND="grok"), [])
+
+    def test_orca_cmd_with_folder_is_named_without_it(self) -> None:
+        for command in ("secretdir/orca", "/secretdir/orca", "/secretdir/orca/"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self._orca_findings({"entries": {"orca_cmd": command}}), [_finding("orca", "orca")])
+
+    def test_absolute_orca_cmd_follows_link_to_executable(self) -> None:
+        bindir = self._install_commands("grok")
+        link = self.cap_dir / "linked-orca"
+        link.symlink_to(bindir / "grok")
+        self.assertEqual(self._orca_findings({"entries": {"orca_cmd": str(link)}}), [])
+
+    def test_env_path_is_used_instead_of_process_path(self) -> None:
+        self._install_commands("grok", "orca")
+        self._live_grok_local_lane()
+        self._minimal_local_exec()
+        empty = self.cap_dir / "empty"
+        empty.mkdir()
+        payload = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(empty)))
+        self.assertEqual(payload["findings"], [_finding("grok", "grok"), _finding("orca", "orca")])
+
+    def test_unreadable_or_malformed_local_exec_gives_no_finding(self) -> None:
+        self._install_commands()
+        self._live_grok_local_lane()
+        for text in ("{", "[]", '{"repos": []}', '{"entries": []}', '{"entries": {"orca_cmd": 7}}'):
+            with self.subTest(text=text):
+                (self.cfg_dir / "local-exec.json").write_text(text, encoding="utf-8")
+                checks = [f["check"] for f in doctor.run_doctor(config_dir=self.cfg_dir)["findings"]]
+                self.assertNotIn("agent_command_missing", checks)
+
     def test_no_local_exec_skips_command_checks(self) -> None:
+        self._install_commands()
         self._write_json("routing.json", _clean_routing())
-        self._write_json("lanes.json", _clean_lanes())
+        self._write_json("lanes.json", _live_local_lanes())
         self._write_json("limits.json", _clean_limits())
         payload = doctor.run_doctor(config_dir=self.cfg_dir)
         self.assertTrue(payload["ok"])
