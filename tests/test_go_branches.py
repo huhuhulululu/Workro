@@ -213,6 +213,25 @@ class BranchTests(test_go_scan.ScanFixture):
         self.assertEqual([read[0] for read in self.reads], [OTHER])
         self.assertEqual(present - self.branches(), {"workro/product"})
 
+    def test_product_review_branches_require_a_commit_kept_by_a_run_pull_request(self):
+        self.landed_remote()
+        runs = [self.add_landed(f"{prefix}-product", repo=OTHER) for prefix in ("rev", "revu")]
+        retained = {}
+        for run in runs:
+            # The original branch points at a PR head. Only this review branch keeps its child.
+            branch = f"workro/{run.name}-1-rev"
+            verdict = self.commit(branch, self.head)
+            self.git("update-ref", f"refs/heads/{branch}", verdict)
+            Ledger(str(run / "engine")).append(
+                dict(type="receipt", node="review", attempt=1, fence=1, status="completed", state="completed",
+                     branch=branch, commit=verdict))
+            retained[branch] = verdict
+
+        self.assertEqual(self.clean(*runs), ([], {run.name for run in runs}))
+        self.assertEqual(self.branches(), set(retained))
+        for branch, verdict in retained.items():
+            self.assertEqual(self.git("rev-parse", f"refs/heads/{branch}"), verdict)
+
     def test_skipped_runs_use_none_of_the_five_places(self):
         self.landed_remote()
         self.addresses(REPO, REFUSED)
