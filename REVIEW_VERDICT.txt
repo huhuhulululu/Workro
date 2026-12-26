@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 4c154afa19606b0bccef0a3d
+SHA: 3bc61904b67a4fcf6976fccc64d90b8e4ea9952f
+Task text matches the original goal.
+The vm_free writer lane holds the ledger lock through the write-ahead claim, frees the file lock at every depth around writer.execute, and takes the same depth back for the unknown-submit read and the outcome rows. on_submit takes the lock for its checks and the submit row.
+A failed lock call, an interrupt, or a replaced lock file lets the error go up, makes later appends on that ledger object raise LedgerError, and lets the outer lock levels end without a second error. A closed or replaced attempt, including a dispatch without a fence, writes no submit row. Undecodable ledger bytes at the last check keep final_gate_unreadable with the receipt and worker_release rows.
+ledger.py is unchanged and the prior lock class is gone. The three Verify commands passed, and the data-level test that calls _execute_vm_free_writer passed.
+Notes: the diff is 126 source lines and 283 test lines, above the about-330 / 90-source size. The ledger object's thread lock stays with the writer thread while the file lock is free; other Ledger objects can take the file lock. on_submit still opens the lock path, while taking the original lock back reuses the open descriptor.
