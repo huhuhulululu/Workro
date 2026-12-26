@@ -82,7 +82,8 @@ class BatchGuardrailTests(unittest.TestCase):
         for left_pat, right_pat, witness_path in overlap_cases:
             with self.subTest(kind="conflict", left=left_pat, right=right_pat):
                 self.assertTrue(accept.path_within_owned_files(witness_path, [left_pat]))
-                self.assertTrue(accept.path_within_owned_files(witness_path, [right_pat]))
+                # src/**/b does not cover src/a, but the two orders still conflict.
+                self.assertEqual(accept.path_within_owned_files(witness_path, [right_pat]), right_pat != "src/**/b")
                 with patch.dict(self.driver, {"run_task": Mock()}) as namespace:
                     error = self.run_batch(
                         [

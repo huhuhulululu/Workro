@@ -158,26 +158,17 @@ def path_within_owned_files(changed_path: str, owned_patterns: Sequence[str]) ->
     literal_path, err = _validate_git_literal_path(changed_path)
     if err is not None or literal_path is None:
         return False
-    changed_segs = tuple(literal_path.split("/"))
-    changed_has_meta = any(ch in literal_path for ch in _GLOB_META_CHARS)
+    # Letter case is ignored, except for a changed path that itself holds glob signs.
+    ignore_case = not any(ch in literal_path for ch in _GLOB_META_CHARS)
+    changed_segs = tuple((literal_path.lower() if ignore_case else literal_path).split("/"))
 
     for pat in owned_patterns:
         norm_pat, perr = _validate_owned_pattern(pat)
         if perr is not None or norm_pat is None:
             continue
-        pat_segs = tuple(norm_pat.split("/"))
-        if changed_has_meta:
-            if _literal_path_matches_pattern(changed_segs, pat_segs):
-                return True
-            continue
-        if not paths_overlap(literal_path, norm_pat):
-            continue
-        min_required = sum(1 for seg in pat_segs if seg != "**")
-        if len(changed_segs) < min_required:
-            continue
-        if pat_segs[-1] == "**" and len(pat_segs) > 1 and len(changed_segs) < len(pat_segs):
-            continue
-        return True
+        pat_segs = tuple((norm_pat.lower() if ignore_case else norm_pat).split("/"))
+        if _literal_path_matches_pattern(changed_segs, pat_segs):
+            return True
     return False
 
 _BATCH_GLOB_META_CHARS = frozenset({"*", "?", "[", "]"})
