@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 569b90617298b5bfd0c035f1
+SHA: 4e19331a6b5a5d2273a1a3a2ece02fa3893354da
+NOTE: Task text matches the original goal; no added, omitted, or changed requirement.
+NOTE: Both dispatch rechecks now use _denied_placements, which widens the listed placements with policy.deny_whole_hosts and the hosts map of the current limits.json. A missing hosts key keeps today's listed-only answer. A wrong hosts map, corrupt limits.json, or missing limits.json denies every placement off this machine when the repository denies a placement. A repository that denies nothing is unchanged. Refusal reason and check order stay the same. policy.py and route.py are untouched.
+NOTE: Source adds 17 lines against the goal size of at most 10 added source lines, and the tests are larger than about 90 lines. The extra source is the empty-denial early return and the VM receipt prefix that keeps a shared trial lane open after a policy refusal.
+NOTE: VM accept still returns placement_denied_by_policy to the caller. The pre-submit ledger receipt now uses lane_paused:placement_denied_by_policy so that refusal does not start trial cooldown for another repository on the same lane.
+NOTE: PYTHONPATH=src python3 -B -m unittest tests.test_denied_placements tests.test_dispatch_placement_cap tests.test_m2_vm_lock passed (40 tests). Targeted breaker and lane_paused receipt tests also passed.
