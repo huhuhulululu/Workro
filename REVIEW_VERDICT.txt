@@ -1,0 +1,5 @@
+VERDICT: REJECT
+NONCE: e5e5fe3d3606b2beb43d78cd
+SHA: 0e768966b609088f6eebbf2902c5e38dfddf55fb
+Finding: present test tests.test_rework_claude_first.WriterDecisionClaudeFirstUnitTests.test_c_anthropic_refused_or_previously_submitted_skips_claude_question fails. Location: tests/test_rework_claude_first.py:209, caused by src/workro/rework_writer.py:183-185 and 251-264. Invariant: a present test that fails is a reason to reject. Reproducer: PYTHONPATH=src python3 -B -m unittest tests.test_rework_claude_first.WriterDecisionClaudeFirstUnitTests.test_c_anthropic_refused_or_previously_submitted_skips_claude_question. Round 1 submit omits family and uses a Claude model, round 2 rejects openai; the test expects the peer route flags [--exclude-writer-family, openai], but this revision infers anthropic from the model and the first choice excludes anthropic as well.
+Note: both Verify commands passed. Task text and the original goal match. Placement-cap counting, dispatch seats, probe, and the google-then-anthropic / openai-then-google writer cases covered by the allowed tests behaved as ordered.
