@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,54 @@ from workro.vm_keyscan import CHUNK_SIZE, ErrorClass, KeyScanError
 
 MIN_KEY = 48
 WINDOW = 24
+
+# M1 also uses each word to select windows from the old result texts. Keep the
+# words found only in the removed scanner so both kinds of key stay covered.
+_REMOVED_SCANNER_WORDS = """
+ASCII An Any BLE001 Counts Directory Each Every Exceptions For Frame Git Immutable
+Inclusive Intermediate Iterable JSON KeyScanResult Leaving MAX_COUNT MiB Mutable No Not
+NotADirectoryError NotImplemented O_CLOEXEC O_DIRECTORY O_NOFOLLOW O_NONBLOCK O_PATH
+O_RDONLY Open Outcome Output PathLike PathLikeStr RESULT_FIELDS Reads Relative Rendering
+Resolve Results Return Returns STATUS_CLEAN STATUS_ERROR STATUS_HIT S_IMODE S_IRUSR
+S_ISDIR S_ISLNK S_ISREG Same Scan Split Symlinks Takes This TypeError Uses VALID_STATUSES
+ValueError WITHHELD_RENDERING Walk When Whenever Where Withhold _ERROR_CLASS_BY_VALUE
+_Fields _KIND_DIR _KIND_LEAF _KIND_SYMLINK _OWNER_RW_MASK _Resolved _Tally
+_WithheldKeyScanResult __delattr__ __eq__ __hash__ __reduce__ __setattr__ _cloexec
+_coerce_count _coerce_error_class _coerce_path_str _coerce_scan_paths _enter _error_result
+_fields _invalid_result _load_key_bytes _name_contains_key _open_dir_nofollow
+_open_readonly_nofollow _open_search_nofollow _render_audit _render_repr _resolve_nofollow
+_scan _scan_link _scan_regular_file _scan_target _split_path_parts _walk _withheld
+_withhold_if_rendered abc adds against already altsep always ancestor another anything
+anywhere are argv ascii atomic attribute audit audit_record available back backslash
+backslashes badly base_fd base_hit below bound bounded built but by carrying channels
+check checked child child_fd chunks clean closed coerced collections component components
+constant contain contents context correct counters current current_uid descriptors detect
+dfst dir dir_fd dir_has_key dir_name dir_st directly directory does dot dropped drops
+dumps either elsewhere empty ends ends_with_dot ends_with_sep endswith ensure_ascii entry
+enumerate environment errors escape escaped est even every exactly expected fail failing
+fails falls fields file_count fileno files final first_error fixed flags follow
+follow_symlinks followed following forcing form four frame frames frozenset fsencode
+fspath fst fstat fully function getattr geteuid git given gives had_dir_suffix has has_key
+has_non_dot hasattr hash held hit_count hits holding holds id index inspecting instances
+instead intermediate internal ints is_abs item itself json kept key_err key_file kind land
+last_index lead leaf leaf_st leak leave leaves let listdir listing live lmode loaded
+lookup lookups lst lstat made makes material may missing must name name_hit names needs
+non noqa normalized nothing o444 o600 o_path occur occurs offers once opened opened_st
+other otherwise outcome outranks outside overlapping own owned ownership parent parent_fd
+parent_st part part_st parts pass passed paths pending permission permits placed platform
+pop private protected pure raises rather raw_parts raw_path raw_target read readable
+reading readlink real record reference refused regular rel_dir rel_path relative rendered
+renderings reopen replacement reports resolution resolve_err resolved result returns root
+root_fd root_has_key same samestat scan scan_for_key scan_worktree scanned scanner scans
+search seen sep separator separators short single sort_keys sorted spans split st st_mode
+st_size st_uid stack startswith stat stat_result status stay step steps stops stores
+stricter subdirectories subdirectory subdirs succeed such suffix swapped symlink symlinks
+takes tally target_base target_paths targets their them then there these they those
+through time to too top_fd traceback traversed tree trees unconditionally under unless
+unlistable unreadable unverifiable up_fd up_st user using validate validation via views
+violation walk walked was way when where whether whole whose withheld withhold without
+worktree zero
+""".split()
 
 
 def _synthetic_fake_key() -> str:
@@ -96,12 +145,15 @@ def _result_texts(status: str, hit_count: int, file_count: int, error_class=None
 
 class _KeyscanTestBase(unittest.TestCase):
     def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory(prefix="workro-s9-keyscan-")
+        self.addCleanup(temp_dir.cleanup)
+        self.root = os.path.realpath(temp_dir.name)
         self.fake_key = _synthetic_fake_key()
         self.fake_key_bytes = self.fake_key.encode("utf-8")
 
     def _read_key(self, data: bytes):
         """Return what _read_key_fd makes of a key file holding ``data``."""
-        with tempfile.TemporaryFile() as fh:
+        with tempfile.TemporaryFile(dir=self.root) as fh:
             fh.write(data)
             fh.flush()
             fh.seek(0)
@@ -184,6 +236,9 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
     def test_e1_leading_space_24_byte_key_hits(self) -> None:
         raw_key = b" " + (b"Z" * 23) + (b"Y" * 24)
         self.assertEqual(len(raw_key), MIN_KEY)
+        with vm_keyscan._KeyMatcher(raw_key) as matcher:
+            self.assertTrue(matcher.matches(raw_key[:WINDOW]))
+            self.assertFalse(matcher.matches(raw_key[1:WINDOW]))
         self.assertFalse(hasattr(vm_keyscan, "_KEY_WHITESPACE"))
         # Only a single trailing LF or CRLF is removed.
         for ending in (b"", b"\n", b"\r\n"):
@@ -240,6 +295,7 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
     def test_m1_property_module_words_as_key_hit(self) -> None:
         source = Path(vm_keyscan.__file__).read_text(encoding="utf-8")
         words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", source))
+        words.update(_REMOVED_SCANNER_WORDS)
         words.update(member.value for member in ErrorClass)
         words.update(member.name for member in ErrorClass)
         words.update(("clean", "hit", "error", "KeyScanResult(withheld)"))
@@ -265,8 +321,10 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
             for text in texts:
                 windows.update(self._windows(text.encode("ascii"), raw))
         self.assertGreater(len(windows), 100)
+        keys.update(windows)
+        self.assertGreaterEqual(len(keys), 1220)  # Distinct keys before removing the scanner.
         error_texts = [text.encode("ascii") for text in _error_texts()]
-        for key in sorted(keys | windows):
+        for key in sorted(keys):
             self.assertGreaterEqual(len(key), MIN_KEY)
             loaded, _ = self._read_key(key + b"\n")
             self.assertEqual(loaded, key)
@@ -298,18 +356,15 @@ class TestVmKeyscanAcceptance(_KeyscanTestBase):
         self.assertEqual(self._read_key(b"\n"), (None, ErrorClass.KEY_FILE_EMPTY))
         # Whitespace is kept; the minimum length is the caller's check.
         self.assertEqual(self._read_key(b"   \r\n\t\n"), (bytearray(b"   \r\n\t"), None))
-        with tempfile.TemporaryDirectory(prefix="workro-s9-keyscan-") as td:
-            path = os.path.join(td, "gateway.key")
-            Path(path).write_bytes(self.fake_key_bytes)
-            fd = os.open(path, os.O_WRONLY)
-            self.assertEqual(
-                vm_keyscan._read_key_fd(fd), (None, ErrorClass.KEY_FILE_UNREADABLE)
-            )
-            with self.assertRaises(OSError):
-                os.fstat(fd)
-            # Control: a 0400 key file works.
-            os.chmod(path, 0o400)
-            key, error = vm_keyscan._read_key_fd(os.open(path, os.O_RDONLY))
+        path = os.path.join(self.root, "gateway.key")
+        Path(path).write_bytes(self.fake_key_bytes)
+        fd = os.open(path, os.O_WRONLY)
+        self.assertEqual(vm_keyscan._read_key_fd(fd), (None, ErrorClass.KEY_FILE_UNREADABLE))
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        # Control: a 0400 key file works.
+        os.chmod(path, 0o400)
+        key, error = vm_keyscan._read_key_fd(os.open(path, os.O_RDONLY))
         self.assertIsNone(error)
         with vm_keyscan._KeyMatcher(key) as matcher:
             self.assertTrue(matcher.matches(b"k=" + self.fake_key_bytes + b"\n"))
@@ -331,11 +386,13 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         ):
             with self.subTest(payload=payload):
                 self.assertTrue(matcher.matches(payload))
+        self.assertTrue(self._stream_hit(matcher, key + (b"C" * (CHUNK_SIZE + 64))))
         for payload in (
             b'{"task":"k1"}\n',
             b"diff --git a/x b/x\n",
             b"safe content\n",
             b"clean\n",
+            b"ok\n",
         ):
             with self.subTest(payload=payload):
                 self.assertFalse(matcher.matches(payload))
@@ -400,18 +457,17 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
         self.assertEqual(
             self._read_key(b"k" * (CHUNK_SIZE + 1)), (None, ErrorClass.KEY_FILE_TOO_LARGE)
         )
-        with tempfile.TemporaryDirectory(prefix="workro-s9-keyscan-") as td:
-            fifo = os.path.join(td, "fifo.key")
-            os.mkfifo(fifo, 0o600)
-            for path, expected in (
-                (td, ErrorClass.KEY_FILE_UNREADABLE),
-                (fifo, ErrorClass.KEY_FILE_EMPTY),
-            ):
-                with self.subTest(expected=expected):
-                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                    self.assertEqual(vm_keyscan._read_key_fd(fd), (None, expected))
-                    with self.assertRaises(OSError):
-                        os.fstat(fd)
+        fifo = os.path.join(self.root, "fifo.key")
+        os.mkfifo(fifo, 0o600)
+        for path, expected in (
+            (self.root, ErrorClass.KEY_FILE_UNREADABLE),
+            (fifo, ErrorClass.KEY_FILE_EMPTY),
+        ):
+            with self.subTest(expected=expected):
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                self.assertEqual(vm_keyscan._read_key_fd(fd), (None, expected))
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
 
     # K6: ordinary artifact names and bodies stay clean.
     def test_k6_clean_artifacts_stay_clean(self) -> None:
@@ -435,12 +491,17 @@ class TestVmKeyscanBehaviour(_KeyscanTestBase):
     def test_k7_in_process_no_subprocess_and_key_never_in_argv_or_env(self) -> None:
         argv_before = list(sys.argv)
         env_before = dict(os.environ)
-        unexpected = AssertionError("unexpected subprocess call")
-        with mock.patch.object(subprocess, "Popen", side_effect=unexpected), \
-                mock.patch.object(os, "system", side_effect=unexpected):
-            matcher = self._matcher(self.fake_key_bytes)
-            self.assertFalse(matcher.matches(b"safe\n"))
-            self.assertTrue(matcher.matches(b"val=" + self.fake_key_bytes + b"\n"))
+        spawn = mock.Mock(side_effect=AssertionError("unexpected subprocess call"))
+        with ExitStack() as stack:
+            for name in ("Popen", "run", "call", "check_call", "check_output"):
+                stack.enter_context(mock.patch.object(subprocess, name, spawn))
+            stack.enter_context(mock.patch.object(os, "system", spawn))
+            key, _ = self._read_key(self.fake_key_bytes + b"\n")
+            self.assertEqual(key, self.fake_key_bytes)
+            with vm_keyscan._KeyMatcher(key) as matcher:
+                self.assertFalse(matcher.matches(b"safe\n"))
+                self.assertTrue(matcher.matches(b"val=" + self.fake_key_bytes + b"\n"))
+        spawn.assert_not_called()
         self.assertEqual(sys.argv, argv_before)
         self.assertEqual(dict(os.environ), env_before)
         self.assertFalse(any(self.fake_key in arg for arg in sys.argv))
@@ -594,10 +655,12 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
                 ("b64-60b-slice", b64_60),
                 ("hex-60b-slice", hex_60),
             ]
-            for label, payload in cases:
-                with self.subTest(key_len=key_len, case=label):
-                    self.assertTrue(matcher.matches(payload))
-                    self.assertTrue(matcher.matches(b"hdr\n" + payload + b"\nftr\n"))
+            with vm_keyscan._KeyMatcher(key) as direct:
+                for label, payload in cases:
+                    with self.subTest(key_len=key_len, case=label):
+                        self.assertTrue(direct.matches(payload))
+                        self.assertTrue(matcher.matches(payload))
+                        self.assertTrue(matcher.matches(b"hdr\n" + payload + b"\nftr\n"))
 
     def test_h1_whitespace_stripped_chunk_overlap_across_1mib_boundary(self) -> None:
         key = _synthetic_long_key(108)
@@ -645,10 +708,12 @@ class TestVmKeyscanH1WrappedAndFragments(_KeyscanTestBase):
             ("short-23-b64-url-al2", base64.urlsafe_b64encode(b"!!" + short_23).rstrip(b"=")),
             ("random-23-raw-and-b64", rand_23 + b"\n" + base64.encodebytes(rand_23)),
         ]
-        for label, payload in controls:
-            with self.subTest(control=label):
-                self.assertFalse(matcher.matches(payload))
-                self.assertFalse(matcher.matches(b"hdr:\n" + payload + b"\n:ftr\n"))
+        with vm_keyscan._KeyMatcher(key) as direct:
+            for label, payload in controls:
+                with self.subTest(control=label):
+                    self.assertFalse(direct.matches(payload))
+                    self.assertFalse(matcher.matches(payload))
+                    self.assertFalse(matcher.matches(b"hdr:\n" + payload + b"\n:ftr\n"))
 
 
 if __name__ == "__main__":
