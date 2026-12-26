@@ -1,0 +1,23 @@
+VERDICT: REJECT
+NONCE: c642c08ded532e28e0c21a09
+SHA: 6cbe25ad2b6f60a7172d35f47c3fc3d35af20333
+BLOCK 1 - src/workro/doctor.py, _check_agent_commands: the check is silently skipped when local-exec.json has no "repos" key.
+  Invariant: "When local-exec.json exists in the configuration folder, run_doctor checks one command for each agent that has at least one lane with placement local and status live".
+  A file without "repos" is not a wrong form: _parse_local_exec_config_doc reads repos with a default of {} and accepts {} and {"entries":{"orca_cmd":"/gone/orca"}}.
+  Reproducer: one live local grok lane, env PATH=/nonexistent, local-exec.json = {} or {"entries":{"orca_cmd":"/gone/orca"}}: ok true and no agent_command_missing. With "repos":{} added to {}: ok false, grok and orca reported.
+  The present tests were given "repos": {} in their fixtures to reach the check, which hides this extra condition.
+BLOCK 2 - tests/test_doctor.py, _install_commands: it puts the test folder in front of the machine's old PATH instead of giving the folder as PATH.
+  Invariant: "Every test makes its own folder of commands and gives it as PATH; none depends on the commands of the machine".
+  Reproducer: with executable grok, cursor-agent and codex in a folder on the caller's PATH, the first Verify command fails 3 of 88 tests: test_cursor_requires_cursor_agent_not_cursor_binary, test_duplicate_live_lanes_one_finding, test_grok_broken_symlink_directory_not_executable ("True is not false"). shutil.which falls through to the machine's command. The Verify command thus fails on any machine that has these agents installed.
+BLOCK 3 - src/workro/doctor.py, _resolve_local_exec_orca_cmd: "orca_cmd": null gives no finding at all, for the agents as well.
+  Invariant: "without it, it is the environment variable ORCA_CLI_COMMAND, and without that the word orca, as exec_local_config reads it".
+  exec_local_config treats null as absent and falls back. Here the key test '"orca_cmd" in entries' returns None and the whole check ends.
+  Reproducer: {"repos":{},"entries":{"orca_cmd":null}}, live local grok lane, PATH=/nonexistent: ok true, no finding.
+BLOCK 4 - src/workro/doctor.py, _command_bare_label: a relative path with a folder is printed whole.
+  Invariant: "the command as a bare name" and "No other path ... appears".
+  Reproducer: "orca_cmd": "secretdir/orca", a value the config loader accepts, gives the detail "orca missing secretdir/orca".
+NOTE - An absolute orca_cmd with a trailing slash gives the detail "orca missing " with an empty name.
+NOTE - The link-without-target case asserts only ok false, not the one exact finding.
+NOTE - DoctorAgentCommandsTest inherits DoctorTest, so the present doctor tests run twice.
+NOTE - The task text and the original goal are the same; no departure found there.
+NOTE - Checks run: both Verify commands pass in this container (88 and 20 tests), which has no grok, cursor-agent, codex, agy or orca on PATH. The full suite was not run.
