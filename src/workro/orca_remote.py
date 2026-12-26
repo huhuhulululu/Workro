@@ -58,6 +58,8 @@ _FAILED_STATES = frozenset({"failed", "cancelled", "abandoned"})
 NON_TERMINAL_UNKNOWN_REASONS: FrozenSet[str] = frozenset({
     "server_record", "waiting_on_human_unknown", "invalid_waiting_on_human", "succeeded_waiting_on_human",
 })
+# worker-show names an open question as "<reason> (via <source>)", e.g. "interactive prompt (via hook)".
+_WAITING_REASON_RE = re.compile(r"\S.* \(via [^()\s][^()]*\)", re.DOTALL)
 _SAFE_ERR_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SEEN_DISPATCH_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(ctx_[a-z0-9]+)(?![A-Za-z0-9_])")
 _IDENTITY_NAME_BANNED = ("<", ">", "\n", "\r", "\x00")
@@ -926,7 +928,7 @@ def parse_worker_show_response(
     if isinstance(raw_stage, str) and raw_stage.strip().lower() == "server_record":
         return _poll_row("unknown", raw_state=norm_state, dispatch_id=valid_did, task_title=title, reason="server_record")
     raw_waiting = result.get("waitingOnHuman")
-    if raw_waiting == "true":
+    if raw_waiting == "true" or (isinstance(raw_waiting, str) and _WAITING_REASON_RE.fullmatch(raw_waiting)):
         raw_waiting = True
     elif raw_waiting == "false":
         raw_waiting = False
