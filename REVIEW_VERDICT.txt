@@ -1,0 +1,20 @@
+VERDICT: APPROVE
+NONCE: 27689f776eb0505beaa7f365
+SHA: 04ad6ed7eeff5e9673087252e1b2a6349faaa112
+No blocking findings. The task text and the original go goal agree; no requirement was added, dropped or changed. Only the seven allowed files changed.
+
+Checked against the goal:
+- Points 1 and 2: _check_placement_cap counts live seats plus unsettled submissions of the registered ledgers, deduplicated by attempt key, and leaves local on live seats only. _dispatch_seat takes the placement seat under the host lock before the submit, also under a driver and for vm_accept, and registers the ledger before the seat ends.
+- Point 3: a full placement is refused as workro_inflight_cap before the submit. probe names its lanes. The router asks again without the full lane, and the cap row stays in the answer so the caller can wait.
+- Point 4: uncapped and local placements read no other ledger. Seats with placement scope stay out of the total, plane and lane counts. An unreadable ledger refuses.
+- Point 5: the first peer choice excludes all rejected families, with the family inferred from the model when it is missing. No codex rewrite is asked for once openai was rejected. Only a refusal without a legal writer and without a clearable cap leads to the second choice.
+- The only changed present expectation is the one the goal names.
+
+Commands run (all passed):
+- Both Verify commands: 93 tests and 20 tests.
+- test_dispatch, test_dispatch_placement_cap, test_dispatch_placement_cap_e2e, test_lane_caps, test_s9_slot_hold, test_s9_remote_load_route, test_denied_placements, test_m2_vm_free_breaker, test_m2_route_vm_free_accept, test_m2_routing_fixtures, test_local_disk, test_local_load, test_remote_review, test_cursor_key_file, and the TestCase classes of test_remote_dispatch and test_scheduler.
+- The full suite was not run; it is left to the hosted CI.
+
+NOTE src/workro/slots.py placement_takes_cap_seat: the source calls it only with caps, so its branch that reads limits.json through config_dir is unused there and could be removed.
+NOTE src/workro/rework_writer.py writer_decision: if openai was rejected earlier and the identity of the last rejected writer is incomplete, the round now stops for a human instead of asking for a codex rewrite. This follows from point 5, but no test covers it.
+NOTE src/workro/slots.py _parse_slot_metadata: an older engine version running on the same machine reads the new scope key as slot_corrupt and refuses until the seat ends. This matters only while versions are mixed during an upgrade.
