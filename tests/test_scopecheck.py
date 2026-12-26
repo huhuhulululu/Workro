@@ -175,6 +175,63 @@ class ScopeCheckUnitTests(unittest.TestCase):
         covered = check_scope(task, ["pkg/a/*.py", "pkg/b/other.py"], repo)
         self.assertEqual(covered, {"ok": True, "outside": {}})
 
+    def test_check_scope_finds_each_whole_word_form_on_its_own(self) -> None:
+        repo = os.path.join(self.base, "forms_repo")
+        hits = {
+            "src/bracket.txt": "x[_ready]\n",
+            "src/dot.txt": "obj._ready = 2\n",
+            "src/end.txt": "x = _ready",
+            "src/quotes.txt": 'x = "_ready"\n',
+            "src/start.txt": "_ready = 1\n",
+            "src/word.txt": "x = _ready + 1\n",
+        }
+        misses = {
+            "src/digit_after.txt": "x = _ready2\n",
+            "src/letter_before.txt": "x = is_ready\n",
+            "src/underscore_after.txt": "x = _ready_\n",
+            "src/underscore_before.txt": "x = __ready\n",
+        }
+        _init_git_repo(repo, self.home, {**hits, **misses})
+        for base_sha in (None, "HEAD"):
+            with self.subTest(base_sha=base_sha):
+                result = check_scope("Rename `_ready`.", ["src/new.txt"], repo, base_sha=base_sha)
+                self.assertEqual(result, {"ok": False, "outside": {"_ready": sorted(hits)}})
+
+    def test_check_scope_literal_allowed_paths_match_exactly(self) -> None:
+        repo = os.path.join(self.base, "literal_repo")
+        files = ("app/[id].tsx", "app/tab\tname.txt", "app/foo.py", "lib/Foo.py", "lib/sub/x.py")
+        _init_git_repo(repo, self.home, {rel: "foo_x = 1\n" for rel in files})
+        for base_sha in (None, "HEAD"):
+            with self.subTest(base_sha=base_sha):
+                self.assertEqual(
+                    check_scope("Change `foo_x`.", files, repo, base_sha=base_sha),
+                    {"ok": True, "outside": {}},
+                )
+                # No case folding and no directory cover for paths without glob signs.
+                self.assertEqual(
+                    check_scope("Change `foo_x`.", [*files[:3], "lib/foo.py", "lib/sub"], repo, base_sha=base_sha),
+                    {"ok": False, "outside": {"foo_x": ["lib/Foo.py", "lib/sub/x.py"]}},
+                )
+
+    def test_companion_test_advice_for_untracked_literal_module(self) -> None:
+        repo = os.path.join(self.base, "new_module_repo")
+        _init_git_repo(repo, self.home, {
+            "src/workro/__init__.py": "",
+            "tests/test_bad.py": "def (",
+            "tests/test_new.py": "from workro import newmod\n",
+        })
+        for base_sha in (None, "HEAD"):
+            with self.subTest(base_sha=base_sha):
+                self.assertEqual(
+                    check_scope("Create newmod", ["src/workro/newmod.py"], repo, base_sha=base_sha),
+                    {
+                        "ok": True,
+                        "outside": {},
+                        "companion_tests": {"workro.newmod": ["tests/test_new.py"]},
+                        "not_parseable_tests": ["tests/test_bad.py"],
+                    },
+                )
+
     def test_check_scope_ok_when_references_confined_to_allowed_files(self) -> None:
         repo = os.path.join(self.base, "repo")
         _init_git_repo(

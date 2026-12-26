@@ -67,15 +67,6 @@ def _allowed_set(allowed_files: Iterable[str], real_repo: Optional[str] = None) 
     return {norm for raw in allowed_files for norm in (_normalize_path(str(raw), real_repo),) if norm}
 
 
-def _allowed_patterns(allowed_files: Iterable[str], real_repo: Optional[str] = None) -> List[str]:
-    patterns: List[str] = []
-    for raw in allowed_files:
-        norm = _normalize_path(str(raw), real_repo)
-        if norm is not None:
-            patterns.append(norm)
-    return patterns
-
-
 def _text_contains_identifier(text: str, ident: str) -> bool:
     return re.search(r"(?<![A-Za-z0-9_])" + re.escape(ident) + r"(?![A-Za-z0-9_])", text) is not None
 
@@ -257,18 +248,17 @@ def check_scope(
     files are read (legacy behaviour).
     """
     real_repo = os.path.realpath(os.fspath(repo_root))
-    allowed_list = list(allowed_files)
-    allowed_literals = _allowed_set(allowed_list, real_repo)
-    allowed_patterns = _allowed_patterns(allowed_list, real_repo)
+    allowed = _allowed_set(allowed_files, real_repo)
+    # Literal paths match exactly; only entries with glob signs go through the glob rules.
+    globs = sorted(entry for entry in allowed if any(ch in entry for ch in "*?["))
     if base_sha is None:
         env: Dict[str, str] = {}
         tracked: Dict[str, Any] = dict.fromkeys(_git_tracked_files(real_repo, git_cmd=git_cmd))
     else:
         env = _git_root_env(real_repo, git_cmd)
         tracked = _commit_regular_blobs(real_repo, _resolve_base_commit(real_repo, base_sha, git_cmd, env), git_cmd, env)
-    identifiers = extract_identifiers(task_text, allowed_literals, repo_root=real_repo)
-    allowed_rels = {rel for rel in tracked if path_within_owned_files(rel, allowed_patterns)}
-    modules = _allowed_workro_modules(allowed_rels)
+    identifiers = extract_identifiers(task_text, allowed, repo_root=real_repo)
+    modules = _allowed_workro_modules(allowed)
     if not identifiers and not modules:
         return {"ok": True, "outside": {}}
     outside: Dict[str, List[str]] = {}
@@ -276,7 +266,7 @@ def check_scope(
     not_parseable_tests: List[str] = []
     candidates: List[Tuple[str, Any, bool]] = []
     for rel in sorted(tracked):
-        if rel in allowed_rels:
+        if rel in allowed or path_within_owned_files(rel, globs):
             continue
         under_tests = bool(modules) and rel.startswith("tests/")
         if identifiers or under_tests:
