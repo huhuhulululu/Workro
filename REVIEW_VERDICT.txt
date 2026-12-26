@@ -1,0 +1,16 @@
+VERDICT: APPROVE
+NONCE: e13eb09a86cea63f91a0fb79
+SHA: 5fb97d73b6ec1085da6e31eefa4006ee98d1f911
+No blocking findings.
+
+Goal comparison: the task text and the original go goal state the same requirements, numbers, limits and order. No departure found.
+
+Checks run (Linux, Python 3.13):
+- The Verify command ran three times in sequence: 10 tests OK each time, about 11 s per run. The full suite was not run.
+- Direct probe of _end_group with real processes: a child that ignores SIGTERM was killed at 4.9 s; script and child both ignoring SIGTERM were killed at 4.9 s; a second SIGINT during the grace period still killed the child and was raised; a child left by an already exited script was ended; a group already gone raised no error. The script was reaped in every case.
+- By reading: only the two allowed files changed; the runner path, exit code mapping and closed standard streams are unchanged; no signal is sent after a normal end; no secret or private name found in the diff or commit messages.
+
+Notes (not reasons to reject):
+- NOTE src/workro/exec_local.py:274: execute_local passes a runner to run_review, so reviews dispatched that way do not reach the new group cleanup. The goal orders the runner path to stay as it is, and the first commit message states this limit. A separate task is needed to cover it.
+- NOTE src/workro/review_entry.py (_end_group): the case of a second interrupt during the grace period has no test in the suite. The probe above shows it behaves correctly.
+- NOTE src/workro/review_entry.py (run_review): an interrupt landing between the return of Popen and the entry of the inner try would skip the cleanup. The window is a few bytecodes; it was not reproduced.
