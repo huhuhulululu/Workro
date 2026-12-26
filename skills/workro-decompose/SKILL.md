@@ -9,6 +9,11 @@ Cut the goal into the smallest tasks that can each be reviewed and merged alone.
 Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order.
 Keep one task when a cut would make two tasks edit the same file.
 Each verify command is one plain command: no shell syntax, no pipe, no redirect, no command chain.
+Name the test runner the repository already uses, scoped to files or packages this task touches.
+Examples (pick the runner that matches the repo): Python
+`PYTHONPATH=src python3 -B -m unittest tests.test_module`; vitest
+`npx vitest run src/pkg/widget.test.ts`; Go `go test ./internal/pkg/...`; Rust
+`cargo test -p crate_name`; Swift `swift test --filter PackageTests`.
 
 Give each task one reviewable deliverable. Write its scope, acceptance criteria,
 and exclusions in `task_prompt`. In `task_prompt`, a name wrapped in backticks
@@ -48,9 +53,13 @@ A task with prerequisites starts only after each of them is written, reviewed, m
 ## Direct plan-to-task-spec workflow
 
 Author one plan JSON with a `tasks` list. Each task declares `id`, `title`,
-`task_prompt`, `allowed_files`, `verify`, `risk`, `depends_on`, optional
-`data_level`, and any needed evidence/routing fields (`reads`, `imports`,
-`owned_interfaces`, `shared_resources`, `placement_constraint`, `est_lines`).
+`task_prompt`, `allowed_files`, `verify`, `risk`, `depends_on`, `est_lines`,
+optional `data_level`, and any needed evidence/routing fields (`reads`,
+`imports`, `owned_interfaces`, `shared_resources`, `placement_constraint`).
+`est_lines` is a non-negative integer: expected changed lines including tests.
+Write it on every task. A plan without the field still passes `emit_task_specs`,
+but routing puts the task in the largest complexity class, so small tasks miss
+fast lanes.
 Each title is one short Chinese line that says what changes, with identifiers in their original form.
 
 ```json
@@ -64,6 +73,7 @@ Each title is one short Chinese line that says what changes, with identifiers in
       "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_config_lint"],
       "risk": "small",
       "depends_on": [],
+      "est_lines": 120,
       "data_level": "local_only",
       "owned_interfaces": ["config_lint.check"]
     },
@@ -77,6 +87,7 @@ Each title is one short Chinese line that says what changes, with identifiers in
       "depends_on": [
         {"id": "config-lint", "evidence": {"kind": "interface", "ref": "config_lint.check"}}
       ],
+      "est_lines": 40,
       "imports": ["config_lint.check"]
     }
   ]
