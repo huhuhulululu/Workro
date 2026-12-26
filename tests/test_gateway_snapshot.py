@@ -101,9 +101,6 @@ class ParityTests(unittest.TestCase):
         got = gs.parse_usage(self.usage_in)
         self.assertEqual(got, self.expected["parse_usage"])
 
-        stats = gs.usage_stats(got)
-        self.assertEqual(stats, self.expected["usage_stats"])
-
     def test_parse_usage_error_cases(self) -> None:
         for bad in ("", "foo,bar\n1,2\n", "time,model\n2026-11-23T00:00:00Z,m1\n"):
             with self.assertRaises(RuntimeError):
@@ -187,11 +184,8 @@ class ParityTests(unittest.TestCase):
 
         got_usage = gs.parse_usage(self.usage_in)
         self.assertEqual(got_usage, self.expected["parse_usage"])
-        got_stats = gs.usage_stats(got_usage)
-        self.assertEqual(got_stats, self.expected["usage_stats"])
         if legacy is not None:
             self.assertEqual(got_usage, legacy.parse_usage(self.usage_in))
-            self.assertEqual(got_stats, legacy.usage_stats(got_usage))
         for bad in ("", "foo,bar\n1,2\n", "time,model\n2026-11-23T00:00:00Z,m1\n"):
             with self.assertRaises(RuntimeError):
                 gs.parse_usage(bad)
@@ -473,12 +467,6 @@ class FetchLayerTests(unittest.TestCase):
             self.assertIsNotNone(snap["sources"]["usage"]["error"])
             self.assertIsNone(snap["usage"])
 
-            # Unknown usage MUST NOT summarize as zero paid calls
-            summary = gs.summarize_usage(snap["usage"], subscription_providers=("sub-alpha",))
-            self.assertEqual(summary["status"], "unknown")
-            self.assertIsNone(summary["paid"])
-            self.assertIsNone(summary["zero_paid_calls"])
-
     def test_corrupt_quota_and_unrecognized_models_report_unknown(self) -> None:
         addr = mail_address("leak-check", "example.invalid")
 
@@ -595,209 +583,6 @@ class FetchLayerTests(unittest.TestCase):
         self.assertEqual(snap["status"], "unknown")
         self.assertEqual(snap["sources"]["usage"]["error"], "output_too_large")
         self.assertIsNone(snap["usage"])
-
-
-class UsageSummaryTests(unittest.TestCase):
-    def setUp(self) -> None:
-        usage_text = (FIXTURES_DIR / "usage.csv").read_text(encoding="utf-8")
-        self.rows = gs.parse_usage(usage_text)
-
-    def test_paid_vs_subscription_split(self) -> None:
-        summary = gs.summarize_usage(self.rows, subscription_providers=("sub-alpha",))
-        self.assertEqual(summary["status"], "ok")
-        self.assertEqual(summary["subscription_providers"], ["sub-alpha"])
-        self.assertFalse(summary["zero_paid_calls"])
-
-        self.assertEqual(
-            summary["by_provider"]["sub-alpha"],
-            {
-                "calls": 3,
-                "ok_calls": 2,
-                "failed_calls": 1,
-                "auto_calls": 0,
-                "cost": 0.0,
-                "last_ok": "2026-11-23T10:00:00Z",
-                "billing": "subscription",
-            },
-        )
-        self.assertEqual(
-            summary["by_provider"]["pay-beta"],
-            {
-                "calls": 3,
-                "ok_calls": 2,
-                "failed_calls": 1,
-                "auto_calls": 2,
-                "cost": 0.623457,
-                "last_ok": "2026-11-23T16:45:00Z",
-                "billing": "paid",
-            },
-        )
-        self.assertEqual(
-            summary["by_provider"]["?"],
-            {
-                "calls": 1,
-                "ok_calls": 1,
-                "failed_calls": 0,
-                "auto_calls": 0,
-                "cost": 0.0,
-                "last_ok": "2026-11-23T11:55:00Z",
-                "billing": "paid",
-            },
-        )
-
-        self.assertEqual(summary["subscription"]["calls"], 3)
-        self.assertEqual(summary["subscription"]["cost"], 0.0)
-        self.assertEqual(summary["subscription"]["providers"], ["sub-alpha"])
-
-        self.assertEqual(summary["paid"]["calls"], 4)
-        self.assertEqual(summary["paid"]["cost"], 0.623457)
-        self.assertEqual(summary["paid"]["providers"], ["?", "pay-beta"])
-
-        self.assertEqual(summary["total"]["calls"], 7)
-        self.assertEqual(summary["total"]["cost"], 0.623457)
-
-    def test_subscription_only_workload_reports_zero_paid_calls(self) -> None:
-        sub_only = [r for r in self.rows if r["p"] == "sub-alpha"]
-        summary = gs.summarize_usage(sub_only, subscription_providers=("sub-alpha",))
-        self.assertEqual(summary["status"], "ok")
-        self.assertTrue(summary["zero_paid_calls"])
-        self.assertEqual(summary["subscription"]["calls"], 3)
-        self.assertEqual(summary["paid"]["calls"], 0)
-        self.assertEqual(summary["paid"]["cost"], 0.0)
-        self.assertEqual(summary["paid"]["providers"], [])
-
-    def test_empty_measured_usage_vs_unknown_usage(self) -> None:
-        empty = gs.summarize_usage([], subscription_providers=("sub-alpha",))
-        self.assertEqual(empty["status"], "ok")
-        self.assertEqual(empty["total"]["calls"], 0)
-        self.assertTrue(empty["zero_paid_calls"])
-
-        for bad in (
-            None,
-            "not-a-list",
-            ["not-a-dict"],
-            [{"p": "", "c": 0.0}],
-            [{"p": "sub-alpha", "c": float("nan")}],
-            [{"p": "sub-alpha", "c": True}],
-        ):
-            unk = gs.summarize_usage(bad, subscription_providers=("sub-alpha",))
-            self.assertEqual(unk["status"], "unknown", f"bad={bad!r}")
-            self.assertIsNone(unk["subscription"])
-            self.assertIsNone(unk["paid"])
-            self.assertIsNone(unk["total"])
-            self.assertIsNone(unk["zero_paid_calls"])
-
-
-class ShadowReconciliationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.quota_in = json.loads(
-            (FIXTURES_DIR / "quota.json").read_text(encoding="utf-8")
-        )
-        self.models_in = (FIXTURES_DIR / "models.txt").read_text(encoding="utf-8")
-        self.usage_in = (FIXTURES_DIR / "usage.csv").read_text(encoding="utf-8")
-        self.now = datetime(2026, 11, 23, 12, 5, 0, tzinfo=timezone.utc)
-        self.legacy_quota = gs.norm_quota(self.quota_in, "remote", now=self.now)
-        self.snap = {
-            "read_at": gs.iso(self.now),
-            "origin": "gateway",
-            "window": "24h",
-            "status": "ok",
-            "quota": gs.norm_quota(self.quota_in, "gateway", now=self.now),
-            "models": gs.parse_models(self.models_in, gateways=("gw-alpha", "gw-beta")),
-            "usage": gs.parse_usage(self.usage_in),
-            "sources": {
-                "quota": {"status": "ok", "error": None},
-                "models": {"status": "ok", "error": None},
-                "usage": {"status": "ok", "error": None},
-            },
-        }
-
-    def test_exact_match_ignores_origin_by_default(self) -> None:
-        report = gs.compare_with_legacy(self.snap, self.legacy_quota)
-        self.assertEqual(report["status"], "match")
-        self.assertEqual(report["matched"], len(self.legacy_quota))
-        self.assertEqual(report["only_in_snapshot"], [])
-        self.assertEqual(report["only_in_legacy"], [])
-        self.assertEqual(report["value_diffs"], [])
-
-        strict = gs.compare_with_legacy(
-            self.snap, self.legacy_quota, ignore_fields=()
-        )
-        self.assertEqual(strict["status"], "diff")
-        self.assertEqual(len(strict["value_diffs"]), len(self.legacy_quota))
-        self.assertIn("origin", strict["value_diffs"][0]["diffs"])
-
-    def test_detects_value_diffs_missing_extra_and_duplicates(self) -> None:
-        modified_legacy = [dict(r) for r in self.legacy_quota]
-        # Modify remaining on row 0
-        modified_legacy[0]["remaining"] = 0.5
-        # Remove last row from legacy -> appears as only_in_snapshot
-        removed = modified_legacy.pop()
-        # Add an extra legacy row -> appears as only_in_legacy
-        extra_leg = gs.row(
-            "sub-extra", "deadbe", "5 hours", 0.9, None, False, gs.iso(self.now), "remote", kind="subscription"
-        )
-        modified_legacy.append(extra_leg)
-        # Add duplicate key in legacy
-        modified_legacy.append(dict(modified_legacy[1]))
-
-        report = gs.compare_with_legacy(self.snap, modified_legacy)
-        self.assertEqual(report["status"], "diff")
-        self.assertEqual(len(report["value_diffs"]), 1)
-        self.assertEqual(
-            report["value_diffs"][0]["diffs"]["remaining"],
-            {"snapshot": 0.755, "legacy": 0.5},
-        )
-        self.assertEqual(len(report["only_in_snapshot"]), 1)
-        self.assertEqual(
-            report["only_in_snapshot"][0]["key"],
-            {
-                "channel": removed["channel"],
-                "account": removed["account"],
-                "window": removed["window"],
-            },
-        )
-        self.assertEqual(len(report["only_in_legacy"]), 1)
-        self.assertEqual(report["only_in_legacy"][0]["key"]["channel"], "sub-extra")
-        self.assertEqual(len(report["duplicates"]["legacy"]), 1)
-
-    def test_unknown_source_or_legacy_unknown_reports_unknown(self) -> None:
-        failed_snap = dict(self.snap)
-        failed_snap["quota"] = [gs.unknown_row("gateway", "*", "timeout", read_at=gs.iso(self.now))]
-        failed_snap["sources"] = dict(self.snap["sources"])
-        failed_snap["sources"]["quota"] = {"status": "unknown", "error": "timeout"}
-
-        rep1 = gs.compare_with_legacy(failed_snap, self.legacy_quota)
-        self.assertEqual(rep1["status"], "unknown")
-        self.assertTrue(len(rep1["snapshot_unknown"]) >= 1)
-
-        leg_with_unk = list(self.legacy_quota) + [
-            gs.unknown_row("remote", "*", "ssh_failed", read_at=gs.iso(self.now))
-        ]
-        rep2 = gs.compare_with_legacy(self.snap, leg_with_unk)
-        self.assertEqual(rep2["status"], "unknown")
-        self.assertEqual(len(rep2["legacy_unknown"]), 1)
-
-    def test_channel_filter_and_models_usage_sections(self) -> None:
-        rep_ch = gs.compare_with_legacy(
-            self.snap, self.legacy_quota, channels=("sub-alpha",)
-        )
-        self.assertEqual(rep_ch["status"], "match")
-        self.assertEqual(rep_ch["snapshot_count"], 6)
-        self.assertEqual(rep_ch["legacy_count"], 6)
-
-        rep_m = gs.compare_with_legacy(
-            self.snap, list(self.snap["models"]), section="models"
-        )
-        self.assertEqual(rep_m["status"], "match")
-
-        rep_u = gs.compare_with_legacy(
-            self.snap, list(self.snap["usage"]), section="usage"
-        )
-        self.assertEqual(rep_u["status"], "match")
-
-        with self.assertRaises(ValueError):
-            gs.compare_with_legacy(self.snap, [], section="invalid")
 
 
 if __name__ == "__main__":

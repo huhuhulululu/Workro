@@ -67,8 +67,6 @@ The CI scope script and high-risk path list have their own source commit recorde
 | `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
 | `WORKRO_VM_PROVIDERS_DIR` | `provider.sh` | 可选（非根目录绝对路径、无 `..`、非符号链接目录；未设默认同目录 `providers/`） | 服务商注册表目录覆盖 |
 | `WORKRO_INSTABOX_BIN` | `providers/instabox.sh` | 可选（缺省 `instabox`） | Instabox CLI 可执行路径覆盖（测试或隔离环境用） |
-| `GROK_AUTH_SOURCE` | `grok-cli/grok-home.sh` | 构造私有 `GROK_HOME` 时必填（绝对路径、无 `..`）；未设失败关闭 | Grok 源凭据文件路径（不默认回退 `$HOME/.grok/auth.json`） |
-| `GROK_AUDIT_MODEL` / `WORKRO_GROK_AUDIT_BASE` / `WORKRO_GROK_AUDIT_VERSIONS_FILE` | `grok-cli/audit.sh` | 模型与运行根目录必填（运行根目录须非根目录绝对路径、无 `..`）；未设以 `22` 失败关闭 | Grok 审计门模型、运行隔离目录与可选认证版本清单 |
 
 ## 行为变更（相对来源基线）
 
