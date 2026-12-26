@@ -5,7 +5,7 @@ helper's own documented test transport: VM_TEST_API (loopback only) plus VM_TEST
 Only ssh/scp are fakes (shared with test_suite_entry_vm). No real pool, VM or remote host.
 """
 
-from http.client import HTTPConnection
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -63,21 +65,18 @@ class _Stub:
 def _handler(stub):
     class H(BaseHTTPRequestHandler):
         def _do(self):
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                if n:
-                    self.rfile.read(n)
-                delay, code, body = stub.answer(self.command, self.path)
-                if delay:
-                    stub.release.wait(timeout=delay)
-                data = body.encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            delay, code, body = stub.answer(self.command, self.path)
+            if delay:
+                stub.release.wait(timeout=delay)
+            data = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         do_GET = do_POST = do_DELETE = _do
 
@@ -85,6 +84,15 @@ def _handler(stub):
             pass
 
     return H
+
+
+class _StubServer(ThreadingHTTPServer):
+    daemon_threads = False  # server_close() joins the request threads
+
+    def handle_error(self, request, client_address):
+        # Every request error passes here, also one raised while the request is still being read.
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
 
 
 @unittest.skipUnless(shutil.which("curl") and shutil.which("jq") and shutil.which("git"),
@@ -130,8 +138,7 @@ class SuiteEntryRealHelperTests(unittest.TestCase):
         subprocess.run(["tar", "-cf", str(self.tarball), "-C", str(r / "repo"), "."], check=True)
         self._stub_server_closed = False
         self.stub = _Stub()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self.stub))
-        self.server.daemon_threads = False
+        self.server = _StubServer(("127.0.0.1", 0), _handler(self.stub))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.env = {
@@ -288,28 +295,41 @@ class SuiteEntryRealHelperTests(unittest.TestCase):
                 self.assertEqual(self.stub.requests, ["POST /machines"], "no blind second POST")
                 self.assertTrue(self.marker.exists(), "create outcome unknown: marker must stay")
 
+    def connect_stub(self, data):
+        sock = socket.create_connection(self.server.server_address, timeout=10)
+        self.addCleanup(sock.close)
+        # Closing sends a reset, so the stand-in's next read or write fails every time.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.sendall(data)
+        return sock
+
     def test_delayed_request_disconnect_cleans_up_without_stderr(self):
-        host, port = self.server.server_address
+        self.stub.set("GET", "/broken", (200, None))
         self.stub.set("POST", "/machines", (202, OP_CREATE), delay=60.0)
-        stderr_capture = io.StringIO()
-        err_prev = sys.stderr
-        sys.stderr = stderr_capture
-        try:
-            conn = HTTPConnection(host, port, timeout=5)
-            conn.connect()
-            conn.sock.sendall(
-                b"POST /machines HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
-            conn.sock.close()
+        # Any other request error is still printed; the stand-in hangs up only after printing it.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.connect_stub(b"GET /broken HTTP/1.1\r\n\r\n").recv(1), b"")
+        self.assertIn("AttributeError", err.getvalue())
+
+        before = set(threading.enumerate())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            # Gone before the headers are complete. Connections are accepted in order, so this one
+            # has reached its request thread once the next request is recorded.
+            self.connect_stub(b"POST /machines HTTP/1.1\r\n").close()
+            client = self.connect_stub(b"POST /machines HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+            deadline = time.monotonic() + 10
+            while "POST /machines" not in self.stub.requests and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIn("POST /machines", self.stub.requests)
+            # Held here: server_close() forgets the threads it joined and never lists daemon ones.
+            request_threads = set(threading.enumerate()) - before
+            self.assertTrue(request_threads, "the delayed request must still be waiting")
+            client.close()
             t0 = time.monotonic()
             self._close_stub_server()
             self.assertLess(time.monotonic() - t0, 5.0, "stub server close must finish quickly")
-            tracked = getattr(self.server, "_threads", None)
-            if tracked is not None:
-                self.assertFalse(any(t.is_alive() for t in tracked),
-                                 "no stub request threads left after close")
-            self.assertEqual(stderr_capture.getvalue(), "")
-        finally:
-            sys.stderr = err_prev
+            self.assertEqual([t for t in request_threads if t.is_alive()], [])
+        self.assertEqual(err.getvalue(), "")
 
     def test_post_timeout_keeps_marker(self):
         self.stub.set("POST", "/machines", (202, OP_CREATE), delay=60.0)
