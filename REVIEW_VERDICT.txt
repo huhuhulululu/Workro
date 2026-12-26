@@ -1,0 +1,15 @@
+VERDICT: APPROVE
+NONCE: 9242e237498c4a3c39e45657
+SHA: 62e5481005ebb23c97a7bda85e9c76ee813cb8fe
+Task text and original goal match; no added, omitted, or changed requirement.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_s10_postdiff_review_tier tests.test_accept_remote_guard passed (74 tests).
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_accept_policy tests.test_s1a_review_roles passed (42 tests).
+Also ran tests.test_high_risk_gates and tests.test_s9_accept_guard_tail; both passed.
+Point 1: without a plan tier, _writer_tier takes the strictest handover or submit risk; a later lower row no longer lowers the tier; a plan tier still wins; a high row still counts.
+Point 2-3: high-risk paths are the repo high_risk_paths plus .github/workflows/** and scripts/deploy*; matching is the entry and everything below it, with merge-gate normalisation. Acceptance uses git name-only from the guard, never a writer list. A missing policy file or missing entry keeps the built-in patterns. A malformed list refuses with high_risk_paths_invalid. A changed workflow at tier normal with one passing review is refused; three high-tier seats accept and the pull request can be created. Creation rechecks those reviews when the accept row carries the proof keys.
+Point 4: review_revision sends the three high-tier seats when an allowed file can touch a high-risk path by paths_conflict. The security seat still starts only after both blind reviews pass.
+Point 5: when one blind seat ends with an error while the other still runs, one stderr line names the seat and the redacted reason; the other seat is collected; the original error is kept.
+NOTE: scheduler_graph.py still keeps blind families apart only when the implement node is risk high. That file is outside this task's allowed files. A writer planned as small or normal can receive two blind seats of one family after review_revision raises the seats to high; acceptance then refuses duplicate_reviewer_family. The refusal is closed. A run started with risk high is unaffected.
+NOTE: for a glob entry, is_high_risk_path also matches a path below a glob hit, for example conf/app.toml/part against conf/*.toml. Merge-gate glob matching uses fnmatch only. The extra match is stricter.
+NOTE: paths_conflict treats scripts/release.sh as able to touch scripts/deploy*, so review_revision sends three seats; acceptance of an actual scripts/release.sh change still follows the writer's own tier.
+NOTE: the diff is about 374 added lines, above the about-300 estimate.
