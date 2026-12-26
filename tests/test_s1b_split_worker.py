@@ -223,6 +223,38 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual((code, len(self._starts()), self._entries()), (0, 2, {}), err)
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["alpha.json", "alpha.md", "beta.json", "beta.md"])
 
+    def test_resume_after_invalid_json_collects_the_dispatched_revision(self):
+        (self.cfg / "limits.json").write_text('{"local_workers":[2,2]}', encoding="utf-8")
+        for first, mode in (("bad_json", "ok"), ("bad_json", "timeout"), ("deep", "ok")):
+            with self.subTest(first=first, revision=mode):
+                goal, out = self._case(f"{first}-{mode}")
+                before = len(self._starts())
+                self._set_orca(first)
+                dispatched = []
+
+                def interrupt(stage, directory):
+                    if stage == "dispatched":
+                        dispatched.append(directory)
+                        if len(dispatched) == 2:
+                            raise _SimulatedKill
+                        self._set_orca(mode)
+
+                with self.assertRaises(_SimulatedKill):
+                    self._run(goal, out, reply_source=self._clock_src(on_stage=interrupt))
+                self.assertEqual(len(self._entries()), 1)
+                if first == "deep":  # A run interrupted before split workers saved the finding.
+                    state = split_worker._load_state(dispatched[0])
+                    state.pop("finding", None)
+                    split_worker._save_state(dispatched[0], state)
+                self._set_orca("ok")
+                code, result, err = self._run(goal, out, reply_source=self._clock_src(poll_s=60))
+                self.assertEqual((len(self._starts()), self._entries()), (before + 2, {}), err)
+                if mode == "ok":
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(sorted(p.name for p in out.iterdir()), ["alpha.json", "alpha.md", "beta.json", "beta.md"])
+                else:
+                    self.assertEqual((code, self._kind(result), out.exists()), (1, "split_worker_timeout", False))
+
     def test_policy_must_match_at_launch(self):
         goal, out = self._case("policy")
         write_synthetic_repo_policy(self.cfg, "example/repo")

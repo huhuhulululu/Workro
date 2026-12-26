@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from workro import accept_fs, accept_policy, exec_local, exec_local_model, exec_local_support, host_reservations, orca_probe
-from workro.intake_split import ReplySource, SplitRefused, _derive_split_data_level, parse_plan_reply
+from workro.intake_split import ReplySource, RevisionBrief, SplitRefused, _derive_split_data_level, parse_plan_reply
 from workro.policy import resolve_config_dir
 from workro.slot_hold import DRIVER_SLOT_ENV
 
@@ -223,6 +223,8 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
     except (SplitRefused, RecursionError) as exc:
         refusal = exc if isinstance(exc, SplitRefused) else SplitRefused("invalid_plan_reply", "plan JSON is too deeply nested")
         state.update(status="closed", closed_reason=refusal.kind)
+        if refusal.kind == "invalid_plan_reply":
+            state["finding"] = refusal.message
         _save_state(work_dir, state)
         raise refusal
     state["status"] = "finished"
@@ -399,6 +401,16 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                 state = _load_state(work_dir)
                 if state.get("status") == "finished":
                     return _read_reply(work_dir, Path(state["reply_path"]))
+                if (state.get("status") == "closed" and state.get("closed_reason") == "invalid_plan_reply"
+                        and not isinstance(brief, RevisionBrief)):
+                    # Replay the first finding to recover the exact revision key. Only the revision can retry.
+                    finding = state.get("finding")
+                    if isinstance(finding, str) and finding.strip():
+                        raise SplitRefused("invalid_plan_reply", finding)
+                    # Older runs saved only the kind and the reply file.
+                    if isinstance(state.get("reply_path"), str):
+                        parse_plan_reply(_read_reply(work_dir, Path(state["reply_path"])))
+                    raise SplitRefused("split_state_unreadable", f"expected an invalid plan reply in {work_dir}")
                 if state.get("status") == "starting":
                     raise SplitRefused("split_start_unknown", f"split start intent has no dispatch id. Inspect {work_dir}")
                 cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)

@@ -457,6 +457,23 @@ class IntakeSplitTests(unittest.TestCase):
         paths, _ = self._publish_order(order)
         self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["risk"], "high")
 
+    def test_model_must_supply_commands_when_the_auto_order_has_no_tests(self) -> None:
+        self.goal.write_text("Tier: normal. Repo: example/repo.\nAllowed files: src/pkg/alpha.py\nVerify: auto", encoding="utf-8")
+        task = _task("alpha", ["src/pkg/alpha.py"])
+        # Even an executable named auto on PATH cannot turn the sentinel into a command.
+        program = self.root / "auto"
+        program.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        program.chmod(0o700)
+        for index, verify in enumerate(("auto", ["auto"], ["echo ok", "MODE=test 'auto'"])):
+            with self.subTest(verify=verify):
+                self.calls.clear()
+                self.out = self.root / f"out-{index}"
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join((str(self.root), os.environ["PATH"]))}):
+                    code, _, err = self._split({"tasks": [dict(task, verify=verify)]}, revision={"tasks": [task]},
+                                               extra=["--repo-id", "example/repo"])
+                self.assertEqual((code, len(self.calls)), (0, 2), err)
+                self.assertEqual(json.loads((self.out / "alpha.json").read_bytes())["verify"], task["verify"])
+
     def test_revise_rejected_verify_command_on_the_same_route(self) -> None:
         task = _task("alpha", ["src/pkg/alpha.py", "tests/test_alpha.py"])
         bad = {"tasks": [dict(task, verify=["make test | cat"])]}
@@ -1160,6 +1177,9 @@ class ParseOrderTests(unittest.TestCase):
                 with self.subTest(ext=ext, kind=kind):
                     self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: src/a.{ext}, src/a.{kind}.{ext}", large))
                     self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/a.{ext}, lib/a.{kind}.{ext}", large))
+                    stem = f"src/api.{kind}.config"
+                    self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: {stem}.{ext}, {stem}.{kind}.{ext}"))
+                    self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/api.config.{ext}, {stem}.{ext}"))
         self.assertIsNotNone(self._parse(tier, verify, "Allowed files: pkg/a.py, pkg/test_a.py", large))
         self.assertIsNone(self._parse(tier, verify, "Allowed files: src/a.test.ts, src/b.py", large))
         for pattern in ("src/*.py", "src/?.py", "src/[ab].py", "src/"):
@@ -1181,7 +1201,7 @@ class ParseOrderTests(unittest.TestCase):
             "doubled size": (*self.LINES, "Size: about 1 lines", "Size: about 1 lines"),
         }
         others = {
-            tier: (tier + "\r", "Tier: Normal. Repo: example/repo.",
+            tier: (tier + "\r", "Tier: small. Repo: example/repo.", "Tier: Normal. Repo: example/repo.",
                    "Tier: high. Repo: example/repo.", "Tier: normal. Repo: example/other.", "Tier:normal. Repo: example/repo."),
             files: ("Allowed files:", "Allowed files: ", "Allowed files: a,b", "Allowed files: a, ", "Allowed files: a, , b",
                     "Allowed files: a,  b", "Allowed files:  a", "Allowed files: a ", "Allowed files: a\r"),
@@ -1221,7 +1241,7 @@ class ParseOrderTests(unittest.TestCase):
                         self.assertEqual(task["verify"], ["make a", "make b"])
                         self.assertEqual(task["task_prompt"], "\n".join(lines))
         good_repo = "Repo: example/repo"
-        for bad_tier in ("Tier: high", "Tier: Normal", "Tier: normal ", "Tier: normal..", "Tier: normal work"):
+        for bad_tier in ("Tier: small", "Tier: high", "Tier: Normal", "Tier: normal ", "Tier: normal..", "Tier: normal work"):
             with self.subTest(bad_tier=bad_tier):
                 self.assertIsNone(self._parse(one, bad_tier, good_repo, files, verify_a, verify_b, *tail))
         good_tier = "Tier: normal"
