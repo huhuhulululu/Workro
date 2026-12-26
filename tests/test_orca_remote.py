@@ -758,6 +758,29 @@ class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
         )
         self.assertEqual((settled_yes.status, settled_yes.reason), ("unknown", "invalid_waiting_on_human"))
 
+    def test_worker_show_waiting_reason_with_source_matches_true(self) -> None:
+        """The text "<reason> (via <source>)" names an open question and equals boolean true."""
+        def show(state: str, waiting, **fields) -> orca_remote.WorkerPollResult:
+            return orca_remote.parse_worker_show_response(
+                json.dumps({"ok": True, "result": {"dispatchId": "ctx_why01", "state": state, "waitingOnHuman": waiting, **fields}}),
+                expected_dispatch_id="ctx_why01",
+            )
+
+        settled = {"stage": "settled", "liveness": "exited", "terminalState": "released"}
+        for state in ("running", "succeeded", "failed", "stopped"):
+            for text in ("permission (via hook)", "interactive prompt (via hook)"):
+                for fields in ({}, settled):
+                    with self.subTest(state=state, text=text, fields=fields):
+                        res = show(state, text, **fields)
+                        self.assertTrue(res.waiting_on_human)
+                        self.assertEqual(res, show(state, True, **fields))
+            for text in ("(via hook)", " (via hook)", "  (via hook)", "interactive prompt", "interactive prompt (via )",
+                         "interactive prompt (via  )", "interactive prompt (via)", "interactive prompt(via hook)",
+                         "interactive prompt (via hook", "interactive prompt (via hook) later", "interactive prompt (via hook)\n"):
+                with self.subTest(state=state, text=text):
+                    res = show(state, text)
+                    self.assertEqual((res.status, res.waiting_on_human, res.reason), ("unknown", False, "invalid_waiting_on_human"))
+
     def test_environment_binding_format_and_parse(self) -> None:
         self.assertEqual(
             orca_remote.format_environment_binding("remote-a-env", attempt_id=1),

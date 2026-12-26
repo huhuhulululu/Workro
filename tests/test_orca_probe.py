@@ -141,6 +141,27 @@ class OrcaContractTests(unittest.TestCase):
         self.assertIsNone(orca_probe.parse_receipt_line("dispatchId= ctx_bad_space state=ready\n"))
         self.assertIsNone(orca_probe.parse_receipt_line(""))
 
+    def test_receipt_line_prefers_first_complete_line(self) -> None:
+        short = "dispatchId=ctx_synth_0042"
+        other_short = "dispatchId=ctx_synth_0043 state=ready"
+        full = orca_probe.format_receipt_line("ctx_synth_0042", terminal="term_synth_01")
+        later_full = orca_probe.format_receipt_line("ctx_synth_0042", terminal="term_synth_02")
+        complete = dict(part.split("=", 1) for part in full.split())
+        self.assertEqual(set(complete), set(orca_probe.RECEIPT_KEYS))
+        for name, lines, expected in (
+            ("short before complete", (short, full), complete),
+            ("complete before short", (full, short), complete),
+            ("two complete", (short, full, later_full), complete),
+            ("only short", (short,), {"dispatchId": "ctx_synth_0042"}),
+            ("first of two short", (short, other_short), {"dispatchId": "ctx_synth_0042"}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(orca_probe.parse_receipt_line("\n".join(lines)), expected)
+        for key in orca_probe.RECEIPT_KEYS[1:]:
+            with self.subTest(missing=key):
+                partial = " ".join(part for part in full.split() if not part.startswith(f"{key}="))
+                self.assertEqual(orca_probe.parse_receipt_line(f"{partial}\n{later_full}")["terminal"], "term_synth_02")
+
     def test_worker_release_argv_contract(self) -> None:
         self.assertEqual(
             orca_probe.build_worker_release_argv("orca", "ctx_synth_0099"),
