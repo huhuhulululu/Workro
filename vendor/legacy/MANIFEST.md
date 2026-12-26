@@ -61,10 +61,10 @@ The CI scope script and high-risk path list have their own source commit recorde
 | `WORKRO_DEPLOY_KEY_FILE` | `agy-dispatch.sh` | 可选（无默认值；本机模式由 `--key-file` 显式传入） | 历史常量占位环境变量 |
 | `AGY_ORCA_WORKTREE` | `agy-dispatch.sh` | 无界面多工作区环境可选（亦可用 `--worktree` 传入） | Orca 工作区选择器 |
 | `AGY_QUOTA_MIN_PCT` | `agy-dispatch.sh` | 可选（默认 10） | 派发前额度预检下限百分比 |
-| `WORKRO_VM_STATE_BASE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 非测试模式必填（非根目录的绝对路径且不含 `..`）；未设或非法则失败关闭 | VM 状态根目录（`VM_STATE` / `VM_SHARED` / `CONSOLE_STATE` 覆盖均受其约束），无内置默认值 |
+| `WORKRO_VM_STATE_BASE` | `lease.sh`、`instabox-api.sh` | 非测试模式必填（非根目录的绝对路径且不含 `..`）；未设或非法则失败关闭 | VM 状态根目录（`VM_STATE` / `VM_SHARED` / `CONSOLE_STATE` 覆盖均受其约束），无内置默认值 |
 | `WORKRO_INSTABOX_KEY_DIR` | `instabox-api.sh` | 非测试模式且账户 `key_source=file` 时必填（绝对路径且不含 `..`）；未设则失败关闭 | Instabox 文件密钥目录（`<dir>/<id>`），无内置默认值 |
 | `WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX` | `instabox-api.sh` | 账户 `key_source=keychain` 时必填（仅 `[A-Za-z0-9._-]`）；未设则失败关闭 | Instabox Keychain 服务名前缀（`<prefix>.<id>`），无内置默认值 |
-| `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh`、`suite-entry.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
+| `VM_STATE` / `VM_SHARED` / `VM_TIERS` / `CONSOLE_STATE` | `lease.sh`、`instabox-api.sh` | 可选（非测试模式按 `WORKRO_VM_STATE_BASE` 约束生效；测试模式照单全收） | VM 租约状态目录、账户表、档次表与控制台状态目录 |
 | `WORKRO_VM_PROVIDERS_DIR` | `provider.sh` | 可选（非根目录绝对路径、无 `..`、非符号链接目录；未设默认同目录 `providers/`） | 服务商注册表目录覆盖 |
 | `WORKRO_INSTABOX_BIN` | `providers/instabox.sh` | 可选（缺省 `instabox`） | Instabox CLI 可执行路径覆盖（测试或隔离环境用） |
 

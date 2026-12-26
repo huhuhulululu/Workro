@@ -2400,7 +2400,14 @@ class VendorLegacySmokeTests(unittest.TestCase):
 
         # 3. Repo-originated shard stripped of 本仓新增 marker (and without 40-hex commit).
         tmp_repo_orig, tmp_vendor_orig = self._copy_vendor_tree_for_manifest_test("missing-marker")
-        shard_orig = tmp_vendor_orig / "manifest.d" / "scripts__vm__suite-entry.sh.md"
+        script_orig = tmp_vendor_orig / "scripts" / "vm" / "synthetic-entry.sh"
+        script_orig.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shard_orig = tmp_vendor_orig / "manifest.d" / "scripts__vm__synthetic-entry.sh.md"
+        shard_orig.write_text(
+            "# `vendor/legacy/scripts/vm/synthetic-entry.sh`\n- 来源路径：本仓新增（测试样本）\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(_collect_manifest_errors(tmp_repo_orig), [])
         shard_orig.write_text(
             shard_orig.read_text(encoding="utf-8").replace("本仓新增", "本地脚本"),
             encoding="utf-8",
