@@ -18,7 +18,7 @@ from tests.test_route_implement_ranking import (
     _live_lane,
     _load_real_configs,
 )
-from workro.route import route
+from workro.route import _is_test_path, route
 
 PLANE_CAPS = {"cloud": 4, "remote": 3, "vm": 3, "local": 3}
 LANE_CAPS = {"agy-cloud": 4, "grok-local": 3, "cursor-local": 3, "agy-local": 3, "grok-vm": 2}
@@ -92,6 +92,35 @@ class SmallFastLaneTests(unittest.TestCase):
                 node = _impl_node("example/repo", risk="normal", est_lines=est_lines, owned_files=["src/app.py"])
                 res = route(node, config, snapshot, NOW)
                 self.assertEqual(res.get("lane_id"), lane_id, res)
+
+    def test_test_files_do_not_count_toward_the_file_limit(self):
+        """One or two files that are no tests qualify, whatever the number of test files."""
+        config, snapshot = self._env(("agy-cloud", "cursor-local", "grok-local"))
+        tests = ["tests/test_app.py", "tests/unit/helpers.py"]
+        cases = (
+            ("one_source_two_tests", ["src/app.py", *tests], "grok-local"),
+            ("two_sources_one_test", ["src/app.py", "src/util.py", tests[0]], "cursor-local"),
+            ("three_sources", ["src/a.py", "src/b.py", "src/c.py"], "agy-cloud"),
+            ("three_sources_one_test", ["src/a.py", "src/b.py", "src/c.py", tests[0]], "agy-cloud"),
+            ("one_test_alone", tests[:1], "agy-cloud"),
+            ("tests_alone", tests, "agy-cloud"),
+            ("test_beside_sources_alone", ["src/app_test.py"], "agy-cloud"),
+        )
+        for name, files, lane_id in cases:
+            with self.subTest(name):
+                node = _impl_node("example/repo", risk="normal", est_lines=40, owned_files=files)
+                res = route(node, config, snapshot, NOW)
+                self.assertEqual(res.get("lane_id"), lane_id, res)
+
+    def test_which_paths_are_tests(self):
+        for path in ("tests/data.json", "pkg/tests/helpers.py", "./tests/x.py", "src/test_app.py",
+                     "src/app_test.py", "web/app.test.ts", "web/app.spec.tsx"):
+            with self.subTest(path):
+                self.assertTrue(_is_test_path(path))
+        for path in ("src/app.py", "tests", "src/tests.py", "src/latest_app.py", "src/contests/app.py",
+                     "src/test_app.sh", "src/testing/app.py"):
+            with self.subTest(path):
+                self.assertFalse(_is_test_path(path))
 
     def test_class_m_bounded_fix_at_limits_picks_exact_fit_fast_lane(self):
         config, snapshot = self._env(("agy-cloud", "cursor-local", "grok-local"))

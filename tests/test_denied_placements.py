@@ -488,6 +488,142 @@ class DeniedPlacementsRoutingTests(unittest.TestCase):
                                      {row["reason"] for row in res.get("excluded") or ()})
 
 
+def _host(*placements: str) -> dict:
+    return {"placements": list(placements), "max_total": 4, "max_heavy": 2}
+
+
+class DeniedHostTests(unittest.TestCase):
+    """One denied placement of a machine denies the other placements of that machine."""
+
+    DENIED = policy.PLACEMENT_DENIED_BY_POLICY_REASON
+
+    def _config(self, denied: list | None, hosts: object = policy.HOSTS_ABSENT) -> tuple[dict, dict]:
+        entry = {"local_only": False, "repo_class": "normal", **({"denied_placements": denied} if denied else {})}
+        cfg, snap = _example_live_config(main_entry=entry)
+        if hosts is not policy.HOSTS_ABSENT:
+            cfg["limits"]["hosts"] = hosts
+        return cfg, snap
+
+    def _implement(self, cfg: dict, snap: dict, *, est_lines: int = 400, **kwargs) -> dict:
+        # 400 lines: agy_cloud is the first choice when nothing denies it.
+        return route.route(_normal_node("implement", owned_files=["src/a.py"], est_lines=est_lines), cfg, snap, NOW_ISO, **kwargs)
+
+    def _review(self, cfg: dict, snap: dict) -> dict:
+        node = _normal_node("review", stage="review", review_role="blind_primary", writer=_writer_fact("openai"))
+        return route.route(node, cfg, snap, NOW_ISO, required_reviewer_families=1)
+
+    def _config_dir(self, cfg: dict, denied: list | None) -> Path:
+        tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-denied-host-")))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name in ("lanes", "limits", "routing"):
+            (tmp / f"{name}.json").write_text(json.dumps(cfg[name]), encoding="utf-8")
+        entry = {"local_only": False, "repo_class": "normal", **({"denied_placements": denied} if denied else {})}
+        write_synthetic_repo_policy(tmp, REPO_KEY, entry=entry)
+        return tmp
+
+    def test_rule(self) -> None:
+        hosts = {"m1": _host("remote-a", "agy_cloud", "local"), "m2": _host("vm_pro", "vm_free")}
+        rule = policy.deny_whole_hosts
+        self.assertEqual(rule({"remote-a"}, hosts), {"remote-a", "agy_cloud"})
+        self.assertEqual(rule({"remote-a", "vm_free"}, hosts), {"remote-a", "agy_cloud", "vm_pro", "vm_free"})
+        self.assertEqual(rule({"claude_cloud"}, hosts), {"claude_cloud"})
+        self.assertEqual(rule({"remote-a"}), {"remote-a"})
+        self.assertEqual(rule({"remote-a"}, {}), {"remote-a"})
+        for wrong in (None, [], "m1", {"m1": ["remote-a"]}, {"m1": {"placements": ["remote-a"]}},
+                      {"m1": _host("remote-a"), "m2": _host("remote-a")}):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(rule(set(), wrong), frozenset())
+                everything = rule({"remote-a"}, wrong)
+                self.assertTrue(everything)
+                self.assertNotIn("local", everything)
+                for placement in ("remote-a", "agy_cloud", "a-placement-of-no-list"):
+                    self.assertIn(placement, everything)
+
+    def test_implement_and_review_skip_the_machine_and_choose_elsewhere(self) -> None:
+        hosts = {"m1": _host("remote-a", "agy_cloud")}
+        cfg, snap = self._config(["remote-a"])
+        self.assertEqual(self._implement(cfg, snap).get("placement"), "agy_cloud", "without a map only the name is denied")
+        self.assertEqual(self._review(cfg, snap).get("placement"), "agy_cloud", "without a map only the name is denied")
+
+        cfg, snap = self._config(["remote-a"], hosts)
+        for lane in cfg["lanes"]["lanes"]:
+            if lane["id"] == "grok-vm":
+                lane["placement"] = "vm_free"
+        written, reviewed = self._implement(cfg, snap, est_lines=60), self._review(cfg, snap)
+        self.assertEqual(written.get("placement"), "vm_free", written)
+        self.assertEqual(reviewed.get("placement"), "claude_cloud", reviewed)
+        for res in (written, reviewed):
+            self.assertIn({"cand": "agy-cloud/gemini-4-neon", "reason": self.DENIED}, res["excluded"])
+
+    def test_vm_accept_skips_the_machine(self) -> None:
+        node = _normal_node("vm_accept")
+        cfg, snap = self._config(["vm_free"], {"m1": _host("vm_pro", "vm_free")})
+        res = route.route(node, cfg, snap, NOW_ISO)
+        self.assertIsNone(res.get("placement"), res)
+        self.assertIn({"cand": "instabox-vm", "reason": self.DENIED}, res["excluded"])
+        pinned = route.route(node, cfg, snap, NOW_ISO, placement_constraint="vm_pro")
+        self.assertEqual(pinned.get("reason"), self.DENIED, pinned)
+        for hosts in (policy.HOSTS_ABSENT, {"m1": _host("vm_free", "remote-a"), "m2": _host("vm_pro")}):
+            cfg, snap = self._config(["vm_free"], hosts)
+            self.assertEqual(route.route(node, cfg, snap, NOW_ISO).get("placement"), "vm_pro")
+
+    def test_local_stays_when_its_machine_holds_a_denied_placement(self) -> None:
+        cfg, snap = self._config(["remote-a"], {"m1": _host("local", "remote-a", "agy_cloud", "claude_cloud")})
+        for res in (self._implement(cfg, snap), self._review(cfg, snap),
+                    self._implement(cfg, snap, placement_constraint="local")):
+            self.assertEqual(res.get("placement"), "local", res)
+
+    def test_map_of_a_wrong_form(self) -> None:
+        for wrong in (None, [], {"m1": {"placements": ["remote-a"]}}):
+            with self.subTest(wrong=wrong):
+                cfg, snap = self._config(["vm_free"], wrong)
+                self.assertEqual(self._implement(cfg, snap).get("placement"), "local")
+                self.assertEqual(self._review(cfg, snap).get("placement"), "local")
+                self.assertIsNone(route.route(_normal_node("vm_accept"), cfg, snap, NOW_ISO).get("placement"))
+                tmp = self._config_dir(cfg, ["vm_free"])
+                err = route.preflight_lanes_config(tmp, repo=REPO_KEY, placement_constraint="agy_cloud")
+                self.assertTrue((err or "").startswith(self.DENIED), err)
+
+                cfg, snap = self._config(None, wrong)
+                self.assertEqual(self._implement(cfg, snap).get("placement"), "agy_cloud")
+                self.assertEqual(route.route(_normal_node("vm_accept"), cfg, snap, NOW_ISO).get("placement"), "vm_pro")
+                err = route.preflight_lanes_config(self._config_dir(cfg, None), repo=REPO_KEY, placement_constraint="agy_cloud")
+                self.assertFalse((err or "").startswith(self.DENIED), err)
+
+    def test_constraints_and_preflight_refuse_the_other_placement(self) -> None:
+        hosts = {"m1": _host("remote-a", "agy_cloud")}
+        cfg, snap = self._config(["remote-a"], hosts)
+        tmp = self._config_dir(cfg, ["remote-a"])
+        for pin in ("agy_cloud", "host:agy_cloud", "lane:agy-cloud"):
+            with self.subTest(pin=pin):
+                res = self._implement(cfg, snap, placement_constraint=pin)
+                self.assertEqual((res.get("placement"), res.get("reason")), (None, self.DENIED), res)
+                err = route.preflight_lanes_config(tmp, repo=REPO_KEY, placement_constraint=pin)
+                self.assertTrue((err or "").startswith(self.DENIED), err)
+
+        staged = copy.deepcopy(cfg)
+        for stage in staged["lanes"]["stages"]:
+            if stage["name"] == "build":
+                stage["placement_constraint"] = "host:agy_cloud"
+        self.assertEqual(self._implement(staged, snap).get("reason"), self.DENIED)
+
+        (tmp / "limits.json").write_text("{", encoding="utf-8")
+        err = route.preflight_lanes_config(tmp, repo=REPO_KEY, placement_constraint="agy_cloud")
+        self.assertTrue((err or "").startswith(self.DENIED), err)
+        (tmp / "limits.json").unlink()
+        err = route.preflight_lanes_config(tmp, repo=REPO_KEY, placement_constraint="agy_cloud")
+        self.assertFalse((err or "").startswith(self.DENIED), err)
+
+    def test_preflight_without_a_constraint_refuses_when_every_rated_lane_is_on_the_machine(self) -> None:
+        for hosts, refused in ((policy.HOSTS_ABSENT, False), ({"m1": _host("remote-a", "agy_cloud")}, True)):
+            with self.subTest(refused=refused):
+                cfg, _snap = self._config(["remote-a"], hosts)
+                cfg["lanes"]["lanes"] = [lane for lane in cfg["lanes"]["lanes"] if lane["id"] == "agy-cloud"]
+                cfg["routing"]["ratings"] = [r for r in cfg["routing"]["ratings"] if r["agent"] == "agy"]
+                err = route.preflight_lanes_config(self._config_dir(cfg, ["remote-a"]), repo=REPO_KEY)
+                self.assertEqual((err or "").startswith(self.DENIED), refused, err)
+
+
 class DeniedPlacementsDispatchTests(unittest.TestCase):
     """Acceptance D: dispatch re-checks current policy before send and again under the ledger lock."""
 

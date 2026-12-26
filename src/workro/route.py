@@ -15,9 +15,9 @@ import subprocess
 import sys
 from . import local_disk
 from .model_lineage import infer_family_from_model
-from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
+from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, HOSTS_ABSENT, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
                      PLACEMENT_DENIED_BY_POLICY_REASON, _entry_explicitly_allows_egress, _is_phi_token,
-                     _valid_legacy_policy_schema, _valid_repo_policy_schema, default_catalog_path,
+                     _valid_legacy_policy_schema, _valid_repo_policy_schema, default_catalog_path, deny_whole_hosts,
                      load_json_config, load_repo_policy, merge_repo_policies, policy_denied_placements,
                      policy_repo_is_phi, read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog)
@@ -705,7 +705,8 @@ def _catalog_effort_tier(by_effort, effort, task_type, configured_tier):
 
 _SMALL_FIX_KIND = "bounded_fix"
 _SMALL_FIX_MAX_LINES = 40
-_SMALL_FIX_MAX_FILES = 2
+_SMALL_FIX_MAX_FILES = 2  # files that are no tests
+_TEST_FILE_PATTERNS = ("test_*.py", "*_test.py", "*.test.*", "*.spec.*")
 _SMALL_FIX_MIN_WINDOW = 20
 # Only the literal small/normal risks qualify; aliases such as "low" or "medium" do not.
 _SMALL_FIX_RISKS = frozenset({"small", "normal"})
@@ -730,14 +731,23 @@ def _catalog_bounded_fix_fit(by_effort, effort):
     rows = [by_effort[effort]] if effort in by_effort else list(by_effort.values())
     return all(len(row) > 2 and _SMALL_FIX_KIND in row[2] and _SMALL_FIX_KIND not in row[1] for row in rows)
 
+def _is_test_path(path):
+    """True for a path below a folder ``tests`` or a file with a common test file name."""
+    *folders, name = _norm_rel_path(path).split("/")
+    return any(folder.casefold() == "tests" for folder in folders) or any(
+        fnmatch.fnmatchcase(name, pattern) for pattern in _TEST_FILE_PATTERNS)
+
 def _small_fix_task(node, risk, base_class):
     """Task-side gate for the implement small-fix preference (bounded size, not high risk, S/M class)."""
     if risk not in _SMALL_FIX_RISKS or base_class not in ("S", "M"):
         return False
     est_lines, est_ok = _extract_est_lines(node)
     files = node.get("owned_files")
+    if not isinstance(files, (list, tuple)) or any(_norm_str(path) is None for path in files):
+        return False
+    source_count = sum(1 for path in files if not _is_test_path(path))
     return (est_ok and est_lines is not None and est_lines <= _SMALL_FIX_MAX_LINES
-            and isinstance(files, (list, tuple)) and 0 < len(files) <= _SMALL_FIX_MAX_FILES)
+            and 0 < source_count <= _SMALL_FIX_MAX_FILES)
 
 def model_tier_from_catalog(model, config=None, *, effort=None, task_type=None, rating=None, catalog_path=None):
     """Return the tier for an effort, or the common tier if the model's efforts agree."""
@@ -1767,11 +1777,12 @@ def parse_repo_policy(policy, legacy_policy=None):
             denied.append((name, tuple(sorted(denied_for_repo))))
     return RepoPolicy(tuple(sorted(repos)), tuple(sorted(denied)))
 
-def _denied_placements_for_repo(effective_policy, repo):
+def _denied_placements_for_repo(effective_policy, repo, limits):
     name = _norm_str(repo)
     if effective_policy is None or name is None:
         return frozenset()
-    return frozenset(dict(effective_policy.denied_placements).get(name, ()))
+    hosts = limits.get("hosts", HOSTS_ABSENT) if isinstance(limits, Mapping) else HOSTS_ABSENT
+    return deny_whole_hosts(dict(effective_policy.denied_placements).get(name, ()), hosts)
 
 def parse_stage_register(lanes):
     if not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
@@ -2161,7 +2172,12 @@ def _repo_egress(repo, config_dir, *, repo_policy=_UNSET):
 
 def _repo_denied_placements(repo, config_dir, *, repo_policy=_UNSET):
     raw = load_repo_policy(config_dir=config_dir) if repo_policy is _UNSET else repo_policy
-    return _denied_placements_for_repo(parse_repo_policy(raw), repo)
+    try:
+        limits = read_config_object(Path(config_dir) / "limits.json")
+    except ConfigFileError as exc:
+        # An unreadable file may hold a hosts map: treat it like a map of a wrong form.
+        limits = {} if exc.kind == "missing" else {"hosts": None}
+    return _denied_placements_for_repo(parse_repo_policy(raw), repo, limits)
 
 def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placement_constraint=None, data_level=None, repo_policy=_UNSET):
     """Read-only startup check of lanes, rated catalog models, live status, and repo policy."""
@@ -2268,7 +2284,7 @@ def _route_vm_accept(node, config, snapshot, now, constraint, excluded_lanes, la
     policy = parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy"))
     if config.get("legacy_repo_policy", policy) is None or not may_egress(parse_node_egress(node, lanes), policy, parse_stage_register(lanes)):
         return stop("data_level_local_only")
-    denied_placements = _denied_placements_for_repo(policy, node.get("repo"))
+    denied_placements = _denied_placements_for_repo(policy, node.get("repo"), config.get("limits"))
     matched = lanes["lanes"]
     if constraint and constraint[0] != "any":
         error, matched = _resolve_run_constraint_lanes(constraint, matched)
@@ -2584,7 +2600,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     if "legacy_repo_policy" in config and config["legacy_repo_policy"] is None:
         effective_policy = None
     restricted = not may_egress( parse_node_egress(node, lanes_cfg), effective_policy, parse_stage_register(lanes_cfg) )
-    denied_placements = frozenset() if restricted else _denied_placements_for_repo(effective_policy, node.get("repo"))
+    denied_placements = frozenset() if restricted else _denied_placements_for_repo(effective_policy, node.get("repo"), limits)
     if denied_placements and matched_lanes and all(
         lane.get("placement") != "local" and lane.get("placement") in denied_placements
         for lane in matched_lanes
@@ -2889,7 +2905,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             #    capped, not live) is never promoted over an over-provisioned lane; between ineligible
             #    candidates today's order below decides.
             #    Active only for implement, risk small/normal, classify_complexity S or M,
-            #    est_lines <= 40, <= 2 owned_files, repo not restricted/local_only, and no placement
+            #    est_lines <= 40, 1 or 2 owned_files that are no tests, repo not restricted/local_only, and no placement
             #    constraint forcing off-machine. Eligible fast lane: catalog best_for has bounded_fix
             #    (not in avoid_for), cand_tier_excess == 0, live lane, weekly (7d) or model
             #    (cursor_models) window >= 20%,
