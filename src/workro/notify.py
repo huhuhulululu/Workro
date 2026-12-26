@@ -96,7 +96,8 @@ def _utc_written_line() -> str:
 
 def _headline(fields: Mapping[str, Any]) -> str:
     """Name the repo and its outcome, or its phase and state if the report has no outcome."""
-    return f"{fields['repo']} {fields.get('outcome') or fields['phase'] + ' ' + fields['state']}"
+    outcome = fields.get("outcome")
+    return f"{fields['repo']} {_redact_error_text(outcome) if outcome else fields['phase'] + ' ' + fields['state']}"
 
 
 def _render_report(fields: Mapping[str, Any]) -> str:
@@ -110,8 +111,11 @@ def _render_report(fields: Mapping[str, Any]) -> str:
         if fields.get(key) is None:
             raise ValueError(f"{key}: missing required field")
         req[key] = _check_str(fields[key], key)
+    req["reason"] = _redact_error_text(req["reason"])
     pr = _check_int(fields["pr"], "pr", 1) if fields.get("pr") is not None else None
     opt = {k: _check_str(fields[k], k) for k in _OPT_STR if fields.get(k) is not None}
+    if "next_step" in opt:
+        opt["next_step"] = _redact_error_text(opt["next_step"])
     hosts = _check_hosts(fields["hosts"]) if fields.get("hosts") is not None else []
 
     if fields.get("outcome") is not None:
@@ -159,6 +163,7 @@ def write_report(run_dir: Union[str, Path], fields: Mapping[str, Any]) -> Path:
     Required: phase, state, reason, repo. Optional: pr, head, merge_commit,
     hosts (label, commit, drift, release_hash), resume_command, next_step, and
     outcome, which replaces phase and state in the first line and the subject.
+    Secrets in reason, next_step and outcome are redacted.
     Raises ValueError naming the field before touching report.md.
     """
     report_path = Path(run_dir) / "report.md"
@@ -260,7 +265,7 @@ def notify(
     if not isinstance(message_type, str) or message_type not in _VALID_TYPES:
         raise ValueError("message_type: unsupported value")
     if subject is not None:
-        subject = _check_str(subject, "subject")
+        subject = _redact_error_text(_check_str(subject, "subject"))
     if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("timeout_s: must be positive finite number")
 

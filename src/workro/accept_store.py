@@ -10,16 +10,18 @@ def _store_file_path(ledger: Ledger, subdir: str, node: str) -> Path:
     return Path(ledger.state_dir) / "evidence" / subdir / f"{node_key}.json"
 
 def _write_store_json_atomic(path: Path, payload_bytes: bytes) -> Optional[str]:
-    """Atomically write regular JSON file inside Workro's state dir; refuse symlinks."""
+    """Atomically write regular JSON file inside Workro's state dir (folders 0700); refuse symlinks."""
     try:
         evidence_root = path.parent.parent
         for d in (evidence_root, path.parent):
-            if os.path.lexists(d):
-                st = os.lstat(d)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    return f"store directory is invalid or symlink: {d.name}"
-            else:
-                os.makedirs(d, exist_ok=True)
+            created = not os.path.lexists(d)
+            if created:
+                os.makedirs(d, mode=0o700, exist_ok=True)
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return f"store directory is invalid or symlink: {d.name}"
+            if created or st.st_mode & 0o077:
+                os.chmod(d, 0o700)  # The umask can also take rights from a new folder.
         if os.path.lexists(path):
             st = os.lstat(path)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
