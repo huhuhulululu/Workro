@@ -2030,12 +2030,10 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertFalse(rec["would_change"])
         self.assertLess(wall_ms, 100.0, f"preemptive timeout blocked caller for {wall_ms:.1f}ms (expected <100ms)")
 
-        # Wait for the late daemon worker to finish and prove it NEVER writes a duplicate/stale record.
+        # Wait for the late daemon worker to finish and prove cancel_event prevents any stale record write.
         self.assertTrue(worker_finished.wait(timeout=1.0))
         time.sleep(0.02)
-        records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["reason_code"], "shadow_timeout")
+        self.assertFalse((state_dir / shadow_route.SHADOW_LOG_FILENAME).exists())
 
         # Exhaust semaphore permits -> immediate fail-open shadow_busy in <10ms.
         acquired = 0
@@ -2178,6 +2176,161 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
                         self.assertEqual(head_run["result"], base_results[case["name"]]["result"])
                         self.assertEqual(head_run["ledger_after"], head_run["ledger_before"])
                         self.assertEqual(head_run["node_after"], head_run["node_before"])
+
+
+class Round3CodexReviewP2Tests(_IsolatedEnvMixin, unittest.TestCase):
+    """Targeted regression tests for the 3 Round-3 P2 review findings."""
+
+    def test_r3_1_colocated_test_and_spec_files_select_m_tier_in_shadow(self) -> None:
+        """Colocated *.test.* / *.spec.* files normalize for shadow complexity so shadow picks M-tier, not L-tier."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
+
+        orig_files = ["src/service.ts", "src/service.test.ts", "src/service.spec.ts"]
+        node = _make_impl_node(
+            "n-coloc-ts",
+            owned_files=list(orig_files),
+            extra={"observed_work_kinds": ["frontend"], "observed_est_lines": 72},
+        )
+        events = [{"type": "claim", "node": "n-coloc-ts", "graph": "run-r3-1", "attempt": 1, "fence": 1}]
+
+        run = self._run_route_case(
+            node=node,
+            config=copy.deepcopy(config_on),
+            snapshot=copy.deepcopy(snapshot),
+            now=NOW_ACTIVE,
+            events=events,
+            fence=1,
+            attempt=1,
+            cfg_dir=cfg_dir,
+            state_dir=state_dir,
+        )
+        # Live routing remains L-tier and caller's owned_files list is never mutated.
+        self.assertEqual(run["result"].get("lane_id"), "agy-cloud")
+        self.assertEqual(run["result"].get("model"), "gemini-synth-l")
+        self.assertEqual(run["node_after"]["owned_files"], orig_files)
+
+        records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertTrue(rec["card2_cell_match"])
+        self.assertEqual(rec["live_tier"], "L")
+        self.assertEqual(rec["shadow_tier"], "M")
+        self.assertEqual(rec["shadow_lane"], "cursor-cloud")
+        self.assertEqual(rec["shadow_model"], "composer-synth-m")
+        self.assertTrue(rec["would_change"])
+        self.assertEqual(rec["reason_code"], "eligible_card2_m_candidate")
+
+    def test_r3_2_global_cross_run_load_propagates_to_shadow(self) -> None:
+        """With 2 identical M-tier cloud lanes and global load=1 on lane 1, shadow balances to lane 2."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        # Replace cursor-cloud with 2 identical M-tier cloud lanes sharing identical priority & headroom.
+        config_on["lanes"]["lanes"] = [
+            lane for lane in config_on["lanes"]["lanes"] if lane["id"] != "cursor-cloud"
+        ] + [
+            make_lane("cursor-cloud-1", agent="cursor", account_lane="cursor-1", placement="cursor_cloud", priority=0),
+            make_lane("cursor-cloud-2", agent="cursor", account_lane="cursor-2", placement="cursor_cloud", priority=0),
+        ]
+        snapshot["accounts"] = [
+            acct for acct in snapshot["accounts"] if acct["lane"] != "cursor"
+        ] + [
+            make_account("acct-m1", lane="cursor-1", family="cursor", group="cursor", windows={"5h": 85, "7d": 85}),
+            make_account("acct-m2c", lane="cursor-2", family="cursor", group="cursor", windows={"5h": 85, "7d": 85}),
+        ]
+        config_on["routing"]["group_members"]["cursor"] = ["acct-m1", "acct-m2c"]
+        config_on["readings_map"]["lanes"]["cursor-1"] = {"required_windows": ["5h", "7d"]}
+        config_on["readings_map"]["lanes"]["cursor-2"] = {"required_windows": ["5h", "7d"]}
+        cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
+
+        node = _make_impl_node(
+            "n-load-bal",
+            owned_files=["src/service.py"],
+            extra={"observed_work_kinds": ["backend"], "observed_est_lines": 72},
+        )
+        events = [{"type": "claim", "node": "n-load-bal", "graph": "run-r3-2", "attempt": 1, "fence": 1}]
+
+        # Sanity check: without global load, shadow picks cursor-cloud-1 first (deterministic tie-break).
+        with patch.object(slots, "inflight_loads", return_value=({}, {})):
+            self._run_route_case(
+                node=copy.deepcopy(node),
+                config=copy.deepcopy(config_on),
+                snapshot=copy.deepcopy(snapshot),
+                now=NOW_ACTIVE,
+                events=events,
+                fence=1,
+                attempt=1,
+                cfg_dir=cfg_dir,
+                state_dir=state_dir,
+            )
+
+        # With global load=1 on cursor-cloud-1 from another run, shadow must load-balance to cursor-cloud-2.
+        with patch.object(slots, "inflight_loads", return_value=({"cursor-cloud-1": 1}, {"cloud": 1})):
+            self._run_route_case(
+                node=copy.deepcopy(node),
+                config=copy.deepcopy(config_on),
+                snapshot=copy.deepcopy(snapshot),
+                now=NOW_ACTIVE,
+                events=events,
+                fence=1,
+                attempt=1,
+                cfg_dir=cfg_dir,
+                state_dir=state_dir,
+            )
+
+        records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["shadow_lane"], "cursor-cloud-1")
+        self.assertEqual(records[1]["shadow_lane"], "cursor-cloud-2")
+        self.assertEqual(records[1]["shadow_model"], "composer-synth-m")
+
+    def test_r3_3_slow_append_shadow_log_stays_within_bounded_wall_clock(self) -> None:
+        """A 150ms slow append_shadow_log with timeout_ms=20 must return shadow_timeout in <100ms."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 20},
+        )
+        _, state_dir = self._setup_isolated_dirs(config_on["limits"])
+        node = _make_impl_node(
+            "n-slow-log",
+            owned_files=["src/service.py"],
+            extra={"observed_work_kinds": ["backend"], "observed_est_lines": 72},
+        )
+        log_done = shadow_route.threading.Event()
+        real_append = shadow_route.append_shadow_log
+
+        def _slow_150ms_append(sd: Any, rec: Mapping[str, Any]) -> Path:
+            try:
+                time.sleep(0.15)
+                return real_append(sd, rec)
+            finally:
+                log_done.set()
+
+        with patch.object(shadow_route, "append_shadow_log", side_effect=_slow_150ms_append):
+            t0 = time.perf_counter()
+            rec = shadow_route.maybe_run_shadow_route(
+                node=copy.deepcopy(node),
+                config=copy.deepcopy(config_on),
+                snapshot=copy.deepcopy(snapshot),
+                now=NOW_ACTIVE,
+                live_result={"lane_id": "agy-cloud", "model": "gemini-synth-l", "effort": "high"},
+                state_dir=state_dir,
+                run_id="run-slow-log",
+            )
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["reason_code"], "shadow_timeout")
+        self.assertFalse(rec["would_change"])
+        self.assertLess(wall_ms, 100.0, f"slow append_shadow_log stalled caller for {wall_ms:.1f}ms (expected <100ms)")
+        # Let the daemon worker finish cleanly before TemporaryDirectory teardown (zero ResourceWarnings).
+        self.assertTrue(log_done.wait(timeout=1.0))
 
 
 if __name__ == "__main__":

@@ -704,6 +704,25 @@ def _check_card2_eligibility(
     return True, "eligible_card2_m_candidate", files, effective_lines
 
 
+def _normalize_shadow_owned_files(files: Sequence[str]) -> List[str]:
+    """Map Card-2-recognized non-source test files under tests/ in the shadow copy only.
+
+    Protected-path checks have already run on the original file list. Mapping test
+    files recognized by ``_is_test_file`` (such as ``*.test.*`` or ``*.spec.*``)
+    under top-level ``tests/`` ensures ``route.classify_complexity`` counts the exact
+    same non-test source files as Card-2 eligibility without modifying ``route.py``.
+    """
+    normalized: List[str] = []
+    for path in files:
+        if _is_test_file(path):
+            first, sep, _ = path.partition("/")
+            if not (sep == "/" and first.casefold() == "tests"):
+                normalized.append(f"tests/{path}")
+                continue
+        normalized.append(path)
+    return normalized
+
+
 def _build_shadow_inputs(
     node: Mapping[str, Any],
     config: Any,
@@ -728,7 +747,7 @@ def _build_shadow_inputs(
     for key in _NON_EXTENDED_NODE_KEYS:
         shadow_node.pop(key, None)
 
-    shadow_node["owned_files"] = list(files)
+    shadow_node["owned_files"] = _normalize_shadow_owned_files(files)
     shadow_node["est_lines"] = effective_lines
     if "size" in shadow_node:
         if isinstance(shadow_node["size"], Mapping):
@@ -823,6 +842,8 @@ def evaluate_shadow_route(
     attempt: int = 1,
     inflight_by_lane: Optional[Mapping[str, Any]] = None,
     inflight_by_plane: Optional[Mapping[str, Any]] = None,
+    load_by_lane: Optional[Mapping[str, Any]] = None,
+    load_by_plane: Optional[Mapping[str, Any]] = None,
     excluded_lanes: Iterable[str] = (),
     review_excluded_families: Iterable[str] = (),
     required_reviewer_families: Optional[int] = None,
@@ -954,6 +975,8 @@ def evaluate_shadow_route(
         )
         by_lane_copy = copy.deepcopy(dict(inflight_by_lane)) if isinstance(inflight_by_lane, Mapping) else None
         by_plane_copy = copy.deepcopy(dict(inflight_by_plane)) if isinstance(inflight_by_plane, Mapping) else None
+        load_lane_copy = copy.deepcopy(dict(load_by_lane)) if isinstance(load_by_lane, Mapping) else None
+        load_plane_copy = copy.deepcopy(dict(load_by_plane)) if isinstance(load_by_plane, Mapping) else None
         excluded_copy = tuple(excluded_lanes) if excluded_lanes else ()
         rev_excl_copy = tuple(review_excluded_families) if review_excluded_families else ()
 
@@ -969,6 +992,11 @@ def evaluate_shadow_route(
             )
 
         router_fn = route.route if router is None else router
+        route_extra_kwargs: Dict[str, Any] = {}
+        if load_lane_copy is not None:
+            route_extra_kwargs["load_by_lane"] = load_lane_copy
+        if load_plane_copy is not None:
+            route_extra_kwargs["load_by_plane"] = load_plane_copy
         shadow_res = router_fn(
             shadow_node,
             shadow_config,
@@ -980,6 +1008,7 @@ def evaluate_shadow_route(
             review_excluded_families=rev_excl_copy,
             required_reviewer_families=required_reviewer_families,
             placement_constraint=placement_constraint,
+            **route_extra_kwargs,
         )
 
         t_post_route = time.monotonic()
@@ -1169,13 +1198,15 @@ def maybe_run_shadow_route(
     attempt: int = 1,
     inflight_by_lane: Optional[Mapping[str, Any]] = None,
     inflight_by_plane: Optional[Mapping[str, Any]] = None,
+    load_by_lane: Optional[Mapping[str, Any]] = None,
+    load_by_plane: Optional[Mapping[str, Any]] = None,
     excluded_lanes: Iterable[str] = (),
     review_excluded_families: Iterable[str] = (),
     required_reviewer_families: Optional[int] = None,
     placement_constraint: Optional[str] = None,
     router: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Run shadow route evaluation under a preemptive wall-clock budget; never raises or alters live routing."""
+    """Run shadow route evaluation and logging under one preemptive wall-clock budget; never raises or alters live routing."""
     try:
         shadow_cfg = parse_shadow_config(config, now)
         if shadow_cfg is None:
@@ -1184,7 +1215,7 @@ def maybe_run_shadow_route(
         budget_ms = shadow_cfg["timeout_ms"]
 
         if not _SHADOW_SEMAPHORE.acquire(blocking=False):
-            busy_rec = _fast_fallback_record(
+            return _fast_fallback_record(
                 node=node,
                 config=config,
                 now=now,
@@ -1193,12 +1224,6 @@ def maybe_run_shadow_route(
                 reason_code="shadow_busy",
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
-            if state_dir is not None:
-                try:
-                    append_shadow_log(state_dir, busy_rec)
-                except Exception:
-                    pass
-            return busy_rec
 
         worker_started = False
         try:
@@ -1208,10 +1233,13 @@ def maybe_run_shadow_route(
             live_result_copy = copy.deepcopy(dict(live_result)) if isinstance(live_result, Mapping) else copy.deepcopy(live_result)
             by_lane_copy = copy.deepcopy(dict(inflight_by_lane)) if isinstance(inflight_by_lane, Mapping) else None
             by_plane_copy = copy.deepcopy(dict(inflight_by_plane)) if isinstance(inflight_by_plane, Mapping) else None
+            load_lane_copy = copy.deepcopy(dict(load_by_lane)) if isinstance(load_by_lane, Mapping) else None
+            load_plane_copy = copy.deepcopy(dict(load_by_plane)) if isinstance(load_by_plane, Mapping) else None
             excluded_copy = tuple(excluded_lanes) if excluded_lanes else ()
             rev_excl_copy = tuple(review_excluded_families) if review_excluded_families else ()
 
             done_event = threading.Event()
+            cancel_event = threading.Event()
             log_lock = threading.Lock()
             outcome_claimed = {"claimed": False}
             result_box: Dict[str, Any] = {}
@@ -1228,6 +1256,8 @@ def maybe_run_shadow_route(
                         attempt=attempt,
                         inflight_by_lane=by_lane_copy,
                         inflight_by_plane=by_plane_copy,
+                        load_by_lane=load_lane_copy,
+                        load_by_plane=load_plane_copy,
                         excluded_lanes=excluded_copy,
                         review_excluded_families=rev_excl_copy,
                         required_reviewer_families=required_reviewer_families,
@@ -1235,6 +1265,11 @@ def maybe_run_shadow_route(
                         router=router,
                         timeout_ms=budget_ms,
                     )
+                    if state_dir is not None and not cancel_event.is_set():
+                        try:
+                            append_shadow_log(state_dir, rec)
+                        except Exception:
+                            pass
                     with log_lock:
                         if not outcome_claimed["claimed"]:
                             outcome_claimed["claimed"] = True
@@ -1258,30 +1293,22 @@ def maybe_run_shadow_route(
         remaining_s = max(0.0, (budget_ms / 1000.0) - (time.perf_counter() - t0))
         done_event.wait(timeout=remaining_s)
 
-        record: Optional[Dict[str, Any]] = None
         with log_lock:
             if "record" in result_box:
-                record = result_box["record"]
-            elif result_box.get("error"):
+                return result_box["record"]
+            if result_box.get("error"):
                 return None
-            else:
-                outcome_claimed["claimed"] = True
-                record = _fast_fallback_record(
-                    node=node_copy,
-                    config=config_copy,
-                    now=now,
-                    live_result=live_result_copy,
-                    run_id=run_id,
-                    reason_code="shadow_timeout",
-                    elapsed_ms=max(budget_ms, (time.perf_counter() - t0) * 1000.0),
-                )
-
-        if state_dir is not None and record is not None:
-            try:
-                append_shadow_log(state_dir, record)
-            except Exception:
-                pass
-        return record
+            cancel_event.set()
+            outcome_claimed["claimed"] = True
+            return _fast_fallback_record(
+                node=node_copy,
+                config=config_copy,
+                now=now,
+                live_result=live_result_copy,
+                run_id=run_id,
+                reason_code="shadow_timeout",
+                elapsed_ms=max(budget_ms, (time.perf_counter() - t0) * 1000.0),
+            )
     except Exception:
         return None
 

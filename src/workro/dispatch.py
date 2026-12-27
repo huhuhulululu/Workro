@@ -970,6 +970,8 @@ def route_after_dispatch_failures(
         else:
             shadow_config, shadow_by_lane, shadow_by_plane = config, by_lane, by_plane
             shadow_excluded = set(excluded | quota_lanes)
+        raw_load_lane = extra.get("load_by_lane")
+        raw_load_plane = extra.get("load_by_plane")
         shadow_route.submit_or_defer_shadow_route({
             "node": node,
             "config": shadow_config,
@@ -981,6 +983,8 @@ def route_after_dispatch_failures(
             "attempt": attempt,
             "inflight_by_lane": dict(shadow_by_lane),
             "inflight_by_plane": dict(shadow_by_plane),
+            "load_by_lane": dict(raw_load_lane) if isinstance(raw_load_lane, Mapping) else None,
+            "load_by_plane": dict(raw_load_plane) if isinstance(raw_load_plane, Mapping) else None,
             "excluded_lanes": shadow_excluded,
             "review_excluded_families": tuple(review_excluded_families) if review_excluded_families else (),
             "required_reviewer_families": required_reviewer_families,
