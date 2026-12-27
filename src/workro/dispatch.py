@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
+from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
 from . import host_busy, host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
@@ -929,6 +929,23 @@ def route_after_dispatch_failures(
     if not result.get("placement") and result.get("reason") in _CAP_WAIT_REASONS and isinstance(target_id, str):
         cap_reason = next((row.get("reason") for row in result.get("excluded") or () if row.get("reason") in _SEAT_CAP_REASONS), None)
         if cap_reason: _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason)
+    try:
+        shadow_run_id = (node.get("run_id") or node.get("graph") if isinstance(node, Mapping) else None) or next(
+            (ev.get("run_id") or ev.get("graph") for ev in reversed(events)
+             if isinstance(ev, Mapping) and (ev.get("run_id") or ev.get("graph"))),
+            None,
+        )
+        shadow_route.maybe_run_shadow_route(
+            node=node, config=config, snapshot=snapshot, now=now, live_result=result,
+            state_dir=state_dir, run_id=shadow_run_id, attempt=attempt,
+            inflight_by_lane=by_lane, inflight_by_plane=by_plane,
+            excluded_lanes=excluded | quota_lanes,
+            review_excluded_families=review_excluded_families,
+            required_reviewer_families=required_reviewer_families,
+            placement_constraint=placement_constraint,
+        )
+    except Exception:
+        pass
     return result
 
 

@@ -485,7 +485,16 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
         is_review = ho["kind"] == "review"
         seat_kind = "light" if is_review else "heavy"
         rewrite = not is_review and review_state.get("escalation") == "escalated"
-        if not is_review and a.est_lines is not None: ho["est_lines"] = a.est_lines
+        if not is_review:
+            if a.est_lines is not None: ho["est_lines"] = a.est_lines
+            observed_work_kinds = getattr(a, "observed_work_kind", None)
+            if observed_work_kinds is None:
+                observed_work_kinds = getattr(a, "observed_work_kinds", None)
+            if observed_work_kinds is not None:
+                ho["observed_work_kinds"] = list(observed_work_kinds)
+            observed_est_lines = getattr(a, "observed_est_lines", None)
+            if observed_est_lines is not None:
+                ho["observed_est_lines"] = observed_est_lines
         if not is_review or not ho.get("review_role"): node_ref[0] = nid
         hf, sf, rf = (run_dir / f"{nid}-{suffix}" for suffix in ("handover.json", "spec.md", "report.json"))
         remote_dispatch.reconcile_released_orca_failures(history)

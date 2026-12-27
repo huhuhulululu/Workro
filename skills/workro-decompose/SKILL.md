@@ -114,6 +114,22 @@ anything, writes one `<id>.json` task spec plus one `<id>.md` prompt file per
 task with no hand-written per-task glue, and returns the spec paths in
 topological order.
 
+### Observation-only task metadata
+
+Tasks may optionally include two observation-only metadata fields in the plan
+JSON (which `emit_task_specs` preserves on emitted task specs when present and
+omits when absent):
+
+- `observed_work_kinds`: optional non-empty list of unique strings drawn from
+  the closed allowlist: `frontend`, `plugin`, `multi_file`, `host_verify`,
+  `backend`, `docs_config`, `tests`, `infra_ops`.
+- `observed_est_lines`: optional non-negative integer (`>= 0`).
+
+Both `observed_work_kinds` and `observed_est_lines` are strictly
+observation-only metadata and NEVER change live routing. Live routing fields
+(`work_kinds`, `est_lines`, `size`, `risk`, `min_tier`) remain completely
+untouched and independent of these fields.
+
 ## Task-spec JSON
 
 Each emitted `<id>.json` matches the format accepted by
@@ -139,7 +155,9 @@ list, and deterministic `verify` commands that fail on regressions. Set
 required CLI `--data-level`. The `local_only` and `phi` levels keep both
 implementation and review local. Optional `placement_constraint` overrides
 `--implement-placement` for this task using a compatible placement,
-`host:<alias>`, `lane:<id>`, bare ID, or `<agent>@<placement>`.
+`host:<alias>`, `lane:<id>`, bare ID, or `<agent>@<placement>`. Optional
+`observed_work_kinds` and `observed_est_lines` may also appear on emitted task
+specs as observation-only metadata without affecting live routing.
 
 ## Risk and dispatch
 
