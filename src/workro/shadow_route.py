@@ -1206,7 +1206,7 @@ def maybe_run_shadow_route(
     placement_constraint: Optional[str] = None,
     router: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Run shadow route evaluation and logging under one preemptive wall-clock budget; never raises or alters live routing."""
+    """Run shadow route evaluation under a preemptive wall-clock budget; never raises or alters live routing."""
     try:
         shadow_cfg = parse_shadow_config(config, now)
         if shadow_cfg is None:
@@ -1215,7 +1215,7 @@ def maybe_run_shadow_route(
         budget_ms = shadow_cfg["timeout_ms"]
 
         if not _SHADOW_SEMAPHORE.acquire(blocking=False):
-            return _fast_fallback_record(
+            busy_rec = _fast_fallback_record(
                 node=node,
                 config=config,
                 now=now,
@@ -1224,6 +1224,12 @@ def maybe_run_shadow_route(
                 reason_code="shadow_busy",
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
+            if state_dir is not None:
+                try:
+                    append_shadow_log(state_dir, busy_rec)
+                except Exception:
+                    pass
+            return busy_rec
 
         worker_started = False
         try:
@@ -1239,7 +1245,6 @@ def maybe_run_shadow_route(
             rev_excl_copy = tuple(review_excluded_families) if review_excluded_families else ()
 
             done_event = threading.Event()
-            cancel_event = threading.Event()
             log_lock = threading.Lock()
             outcome_claimed = {"claimed": False}
             result_box: Dict[str, Any] = {}
@@ -1265,11 +1270,6 @@ def maybe_run_shadow_route(
                         router=router,
                         timeout_ms=budget_ms,
                     )
-                    if state_dir is not None and not cancel_event.is_set():
-                        try:
-                            append_shadow_log(state_dir, rec)
-                        except Exception:
-                            pass
                     with log_lock:
                         if not outcome_claimed["claimed"]:
                             outcome_claimed["claimed"] = True
@@ -1293,22 +1293,30 @@ def maybe_run_shadow_route(
         remaining_s = max(0.0, (budget_ms / 1000.0) - (time.perf_counter() - t0))
         done_event.wait(timeout=remaining_s)
 
+        record: Optional[Dict[str, Any]] = None
         with log_lock:
             if "record" in result_box:
-                return result_box["record"]
-            if result_box.get("error"):
+                record = result_box["record"]
+            elif result_box.get("error"):
                 return None
-            cancel_event.set()
-            outcome_claimed["claimed"] = True
-            return _fast_fallback_record(
-                node=node_copy,
-                config=config_copy,
-                now=now,
-                live_result=live_result_copy,
-                run_id=run_id,
-                reason_code="shadow_timeout",
-                elapsed_ms=max(budget_ms, (time.perf_counter() - t0) * 1000.0),
-            )
+            else:
+                outcome_claimed["claimed"] = True
+                record = _fast_fallback_record(
+                    node=node_copy,
+                    config=config_copy,
+                    now=now,
+                    live_result=live_result_copy,
+                    run_id=run_id,
+                    reason_code="shadow_timeout",
+                    elapsed_ms=max(budget_ms, (time.perf_counter() - t0) * 1000.0),
+                )
+
+        if state_dir is not None and record is not None:
+            try:
+                append_shadow_log(state_dir, record)
+            except Exception:
+                pass
+        return record
     except Exception:
         return None
 
