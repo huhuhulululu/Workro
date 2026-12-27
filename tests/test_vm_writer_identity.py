@@ -389,6 +389,42 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
         models, fams = extract_vm_writer_receipt_identity(pretty)
         self.assertEqual(resolve_vm_writer_observed_identity(models, fams), ("gpt-6.3-astra", "openai", None))
 
+        # Repro 1A: subtype-without-type execution record carrying conflicting model must NOT be dropped.
+        subtype_conflict = (
+            json.dumps({"type": "assistant", "message": {"model": "gpt-6.3-astra"}}) + "\n"
+            + json.dumps({
+                "subtype": "success",
+                "actual_model": "claude-fable-5-2",
+                "actual_family": "anthropic",
+                "modelUsage": {"claude-fable-5-2": {"inputTokens": 1}},
+            }) + "\n"
+        )
+        models, fams = extract_vm_writer_receipt_identity(subtype_conflict)
+        self.assertEqual(models, ("gpt-6.3-astra", "claude-fable-5-2"))
+        _, _, err = resolve_vm_writer_observed_identity(models, fams)
+        self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
+
+        # Repro 1B: duplicate type keys carrying conflicting modelUsage must NOT be silently discarded.
+        dup_type_conflict = (
+            json.dumps({"type": "assistant", "message": {"model": "gpt-6.3-astra"}}) + "\n"
+            + '{"type":"assistant","type":"result","modelUsage":{"claude-fable-5-2":{"inputTokens":1}}}\n'
+        )
+        models, fams = extract_vm_writer_receipt_identity(dup_type_conflict)
+        self.assertEqual(models, ("gpt-6.3-astra", "claude-fable-5-2"))
+        _, _, err = resolve_vm_writer_observed_identity(models, fams)
+        self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
+
+        # Duplicate type keys even with matching model must still fail closed.
+        dup_type_same_model = '{"type":"assistant","type":"result","modelUsage":{"gpt-6.3-astra":{"inputTokens":1}}}\n'
+        models, fams = extract_vm_writer_receipt_identity(dup_type_same_model)
+        self.assertEqual(resolve_vm_writer_observed_identity(models, fams), (None, None, VM_WRITER_IDENTITY_MISSING))
+
+        # Repro 2: padded diagnostic text with embedded JSON at 8192-byte tail boundary yields NO identity.
+        padded_diag = "Requested " + '{"type":"result","model":"gpt-6.3-astra"}\n'.rjust(8192)
+        models, fams = extract_vm_writer_receipt_identity(padded_diag)
+        self.assertEqual((models, fams), ((), ()))
+        self.assertEqual(resolve_vm_writer_observed_identity(models, fams), (None, None, VM_WRITER_IDENTITY_MISSING))
+
     def test_load_vm_writer_config_prelaunch_allowlist_and_launch_argv(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-id-cfg-") as td:
             cfg_dir = Path(os.path.realpath(td))
@@ -850,6 +886,10 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
             ("plain_text_stdout", "edited src/app.py cleanly\n"),
             ("system_init_only", json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"),
             ("diagnostic_requested_json", 'Requested {"model":"gpt-6.3-astra"}\n'),
+            (
+                "clipped_8192_tail_diagnostic_requested_result",
+                "Requested " + '{"type":"result","model":"gpt-6.3-astra"}\n'.rjust(8192),
+            ),
             ("bare_model_object_no_type", json.dumps({"model": "gpt-6.3-astra"}) + "\n"),
             ("empty_actual_model", json.dumps({"actual_model": "", "actual_family": "openai"}) + "\n"),
             ("unknown_model_name", json.dumps({"type": "result", "model": "mystery-model-99"}) + "\n"),
@@ -924,6 +964,25 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                     "result": "x" * 65536,
                     "modelUsage": {"claude-fable-5-2": {"inputTokens": 1}},
                 }) + "\n",
+            ),
+            (
+                "subtype_without_type_conflicting_execution_record",
+                json.dumps({"type": "assistant", "message": {"model": "gpt-6.3-astra"}}) + "\n"
+                + json.dumps({
+                    "subtype": "success",
+                    "actual_model": "claude-fable-5-2",
+                    "actual_family": "anthropic",
+                    "modelUsage": {"claude-fable-5-2": {"inputTokens": 1}},
+                }) + "\n",
+            ),
+            (
+                "duplicate_type_keys_conflicting_model_usage",
+                json.dumps({"type": "assistant", "message": {"model": "gpt-6.3-astra"}}) + "\n"
+                + '{"type":"assistant","type":"result","modelUsage":{"claude-fable-5-2":{"inputTokens":1}}}\n',
+            ),
+            (
+                "duplicate_type_keys_same_model_fails_closed",
+                '{"type":"assistant","type":"result","modelUsage":{"gpt-6.3-astra":{"inputTokens":1}}}\n',
             ),
         )
         for label, stdout_text in cases:
@@ -1115,6 +1174,23 @@ class VMAdapterAndDispatchDefenseInDepthTests(CliFlowMixin, unittest.TestCase):
                     run_res, {"actual_model": doc_m, "actual_family": doc_f}
                 )
                 self.assertTrue(conflict)
+
+        # Direct check: keyless_entry._resolve_report_identity never reparses clipped output_b64 tail.
+        ke = _load_keyless_entry_module()
+        import base64
+        clipped_b64 = base64.b64encode(b'{"type":"result","model":"gpt-6.3-astra"}\n').decode("ascii")
+        self.assertEqual(
+            ke._resolve_report_identity({"output_b64": [clipped_b64, ""]}),
+            (None, None, VM_WRITER_IDENTITY_MISSING),
+        )
+        self.assertEqual(
+            ke._resolve_report_identity({"observed_models": ["gpt-6.3-astra"], "identity_conflict": True}),
+            (None, None, VM_WRITER_IDENTITY_MISMATCH),
+        )
+        self.assertEqual(
+            ke._resolve_report_identity({"observed_models": ["gpt-6.3-astra"], "identity_truncated": True}),
+            (None, None, VM_WRITER_IDENTITY_MISSING),
+        )
 
     def test_vm_adapter_rejects_omitted_mismatched_and_conflicting_receipt_and_releases(self) -> None:
         cases = (

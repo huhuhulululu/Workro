@@ -387,49 +387,50 @@ def _record_receipt_field(
             overflow[0] = True
 
 
+def _extract_all_receipt_fields(
+    obj: _JsonPairs,
+    models: List[str],
+    families: List[str],
+    overflow: List[bool],
+    *,
+    include_top_model: bool,
+) -> None:
+    for k, v in obj:
+        if k == "message" and type(v) is _JsonPairs:
+            for mk, mv in v:
+                if mk in ("actual_model", "served_model", "model"):
+                    _record_receipt_field(models, mv, 256, overflow)
+                elif mk in ("actual_family", "family"):
+                    _record_receipt_field(families, mv, 64, overflow)
+        elif k == "modelUsage" and type(v) is _JsonPairs:
+            for uk, _uv in v:
+                _record_receipt_field(models, uk, 256, overflow)
+        elif k in ("actual_model", "served_model"):
+            _record_receipt_field(models, v, 256, overflow)
+        elif include_top_model and k == "model":
+            _record_receipt_field(models, v, 256, overflow)
+        elif k in ("actual_family", "family"):
+            _record_receipt_field(families, v, 64, overflow)
+
+
 def _extract_receipt_fields_from_pairs(
     obj: Any,
     models: List[str],
     families: List[str],
     overflow: List[bool],
+    conflict: List[bool],
 ) -> None:
     """Extract execution-outcome identity fields from a parsed _JsonPairs object.
 
-    Preserves duplicate JSON keys, ignores system/init or non-execution events, and
-    requires genuine execution-outcome structure rather than bare diagnostic/config dicts.
+    Preserves duplicate JSON keys, ignores pure system/init or non-execution events,
+    extracts execution evidence even on subtype-without-type objects (e.g. subtype="success"),
+    and marks duplicate/conflicting type keys as fail-closed conflicts rather than dropping them.
     """
     if type(obj) is not _JsonPairs:
         return
     types = [v for k, v in obj if k == "type"]
     subtypes = [v for k, v in obj if k == "subtype"]
-    if any(s == "init" for s in subtypes):
-        return
-    if types:
-        if any(type(t) is not str or t not in _EXECUTION_EVENT_TYPES for t in types):
-            return
-        event_types = set(types)
-        if len(event_types) != 1:
-            return
-        event_type = next(iter(event_types))
-        for k, v in obj:
-            if k == "message" and type(v) is _JsonPairs:
-                for mk, mv in v:
-                    if mk in ("actual_model", "served_model", "model"):
-                        _record_receipt_field(models, mv, 256, overflow)
-                    elif mk in ("actual_family", "family"):
-                        _record_receipt_field(families, mv, 64, overflow)
-            elif k == "modelUsage" and type(v) is _JsonPairs:
-                for uk, _uv in v:
-                    _record_receipt_field(models, uk, 256, overflow)
-            elif k in ("actual_model", "served_model"):
-                _record_receipt_field(models, v, 256, overflow)
-            elif event_type in ("result", "response") and k == "model":
-                _record_receipt_field(models, v, 256, overflow)
-            elif k in ("actual_family", "family"):
-                _record_receipt_field(families, v, 64, overflow)
-        return
-    if subtypes:
-        return
+    has_init = any(s == "init" for s in subtypes)
     has_exec_field = any(
         k in ("actual_model", "served_model")
         or (k == "modelUsage" and type(v) is _JsonPairs and len(v) > 0)
@@ -440,22 +441,36 @@ def _extract_receipt_fields_from_pairs(
         )
         for k, v in obj
     )
+    if types:
+        if len(types) == 1 and types[0] == "system" and not has_exec_field:
+            return
+        if len(types) > 1:
+            conflict[0] = True
+            _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+            return
+        event_type = types[0]
+        if type(event_type) is str and event_type in _EXECUTION_EVENT_TYPES:
+            if has_init:
+                if has_exec_field:
+                    conflict[0] = True
+                    _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+                return
+            _extract_all_receipt_fields(
+                obj, models, families, overflow, include_top_model=event_type in ("result", "response")
+            )
+            return
+        if has_exec_field:
+            conflict[0] = True
+            _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+        return
+    if has_init:
+        if has_exec_field:
+            conflict[0] = True
+            _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+        return
     if not has_exec_field:
         return
-    for k, v in obj:
-        if k in ("actual_model", "served_model"):
-            _record_receipt_field(models, v, 256, overflow)
-        elif k == "modelUsage" and type(v) is _JsonPairs:
-            for uk, _uv in v:
-                _record_receipt_field(models, uk, 256, overflow)
-        elif k == "message" and type(v) is _JsonPairs:
-            for mk, mv in v:
-                if mk in ("actual_model", "served_model", "model"):
-                    _record_receipt_field(models, mv, 256, overflow)
-                elif mk in ("actual_family", "family"):
-                    _record_receipt_field(families, mv, 64, overflow)
-        elif k in ("actual_family", "family"):
-            _record_receipt_field(families, v, 64, overflow)
+    _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=False)
 
 
 def extract_vm_writer_receipt_identity(
@@ -464,8 +479,9 @@ def extract_vm_writer_receipt_identity(
     """Extract raw observed execution model/family values from JSON or NDJSON writer output.
 
     Uses ``object_pairs_hook`` so duplicate JSON keys are never silently overwritten,
-    ignores ``system``/``init`` and unstructured diagnostic text, and fails closed
-    (returning empty tuples) if any JSON object line is truncated/malformed or overflows.
+    ignores pure ``system``/``init`` and unstructured diagnostic text, extracts
+    execution evidence from subtype-without-type records, and fails closed if any JSON
+    object line is truncated/malformed, overflows, or contains conflicting duplicate type keys.
     """
     if isinstance(raw_output, (bytes, bytearray)):
         text = raw_output.decode("utf-8", errors="replace")
@@ -476,6 +492,7 @@ def extract_vm_writer_receipt_identity(
     models: List[str] = []
     families: List[str] = []
     overflow: List[bool] = [False]
+    conflict: List[bool] = [False]
     bad_json_line = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -489,7 +506,7 @@ def extract_vm_writer_receipt_identity(
         except (ValueError, RecursionError):
             bad_json_line = True
             continue
-        _extract_receipt_fields_from_pairs(obj, models, families, overflow)
+        _extract_receipt_fields_from_pairs(obj, models, families, overflow, conflict)
     if bad_json_line:
         stripped = text.strip()
         parsed_single = False
@@ -502,12 +519,17 @@ def extract_vm_writer_receipt_identity(
                 models.clear()
                 families.clear()
                 overflow[0] = False
-                _extract_receipt_fields_from_pairs(doc, models, families, overflow)
+                conflict[0] = False
+                _extract_receipt_fields_from_pairs(doc, models, families, overflow, conflict)
                 parsed_single = True
         if not parsed_single:
             return (), ()
     if overflow[0]:
         return (), ()
+    if conflict[0]:
+        _, _, err = resolve_vm_writer_observed_identity(models, families)
+        if err is None:
+            return (), ()
     return tuple(models), tuple(families)
 
 
