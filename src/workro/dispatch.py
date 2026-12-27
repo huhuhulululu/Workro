@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
@@ -14,6 +14,7 @@ import shutil
 import stat
 import sys
 import tempfile
+from threading import local as _thread_local
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -822,6 +823,68 @@ def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed)
     return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
 
 
+_SHADOW_DEFER = _thread_local()
+
+
+@contextmanager
+def defer_shadow_routes(queue: List[Dict[str, Any]], *, state_dir: Optional[str] = None):
+    """Collect post-route shadow invocations in ``queue`` so they run outside a held lock."""
+    prev_queue = getattr(_SHADOW_DEFER, "queue", None)
+    prev_state_dir = getattr(_SHADOW_DEFER, "state_dir", None)
+    _SHADOW_DEFER.queue = queue
+    _SHADOW_DEFER.state_dir = state_dir
+    try:
+        yield queue
+    finally:
+        _SHADOW_DEFER.queue = prev_queue
+        _SHADOW_DEFER.state_dir = prev_state_dir
+
+
+def flush_deferred_shadow_routes(queue: Sequence[Mapping[str, Any]]) -> None:
+    """Execute deferred shadow route evaluations strictly outside the ledger lock."""
+    for item in queue:
+        try:
+            shadow_route.maybe_run_shadow_route(**item)
+        except Exception:
+            pass
+
+
+@contextmanager
+def deferred_shadow_after_lock(lock_cm: Any, *, state_dir: Optional[str] = None):
+    """Hold ``lock_cm`` during routing, deferring shadow evaluation until after the lock releases."""
+    queue: List[Dict[str, Any]] = []
+    try:
+        with lock_cm, defer_shadow_routes(queue, state_dir=state_dir):
+            yield
+    finally:
+        if queue:
+            flush_deferred_shadow_routes(queue)
+
+
+def _extract_shadow_run_id(
+    node: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    target_id: Optional[str],
+) -> Optional[str]:
+    """Return a strict scalar run_id belonging only to this node/run, or None."""
+    if isinstance(node, Mapping):
+        for key in ("run_id", "graph"):
+            cand = node.get(key)
+            if shadow_route.is_safe_run_id(cand):
+                return cand
+    if isinstance(target_id, str) and target_id:
+        for ev in reversed(events):
+            if not isinstance(ev, Mapping):
+                continue
+            if ev.get("type") == "handover" or ev.get("node") != target_id:
+                continue
+            for key in ("run_id", "graph"):
+                cand = ev.get(key)
+                if shadow_route.is_safe_run_id(cand):
+                    return cand
+    return None
+
+
 def route_after_dispatch_failures(
     router: Callable[..., Dict[str, Any]],
     node: Mapping[str, Any],
@@ -865,6 +928,7 @@ def route_after_dispatch_failures(
         if exc.code == "config_dir_invalid": return blocked("seats_unreadable", task_id=target_id)
     extra.update(_load_arguments())
     state_dir = _held_ledger_dir(events)
+    shadow_lanes: Dict[str, str] = {}
     if caps is None:
         result = ask(config, by_lane, by_plane, required_reviewer_families)
     else:
@@ -873,6 +937,7 @@ def route_after_dispatch_failures(
         key = slot_key(state_dir or "", held.task, held.node, held.number, held.fence)
         kind = "light" if node.get("type") == "review" else "heavy"
         lanes = _live_lanes(config)
+        shadow_lanes = lanes
 
         def ask_free(required):
             """Ask until the router names a lane with a free seat, or none."""
@@ -930,20 +995,37 @@ def route_after_dispatch_failures(
         cap_reason = next((row.get("reason") for row in result.get("excluded") or () if row.get("reason") in _SEAT_CAP_REASONS), None)
         if cap_reason: _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason)
     try:
-        shadow_run_id = (node.get("run_id") or node.get("graph") if isinstance(node, Mapping) else None) or next(
-            (ev.get("run_id") or ev.get("graph") for ev in reversed(events)
-             if isinstance(ev, Mapping) and (ev.get("run_id") or ev.get("graph"))),
-            None,
-        )
-        shadow_route.maybe_run_shadow_route(
-            node=node, config=config, snapshot=snapshot, now=now, live_result=result,
-            state_dir=state_dir, run_id=shadow_run_id, attempt=attempt,
-            inflight_by_lane=by_lane, inflight_by_plane=by_plane,
-            excluded_lanes=excluded | quota_lanes,
-            review_excluded_families=review_excluded_families,
-            required_reviewer_families=required_reviewer_families,
-            placement_constraint=placement_constraint,
-        )
+        shadow_run_id = _extract_shadow_run_id(node, events, target_id if isinstance(target_id, str) else None)
+        if full:
+            shadow_config, shadow_by_lane, shadow_by_plane = _present_full_lanes(
+                config, shadow_lanes or _live_lanes(config), full, by_lane, by_plane,
+            )
+            shadow_excluded = set(excluded | quota_lanes | set(full))
+        else:
+            shadow_config, shadow_by_lane, shadow_by_plane = config, by_lane, by_plane
+            shadow_excluded = set(excluded | quota_lanes)
+        defer_queue = getattr(_SHADOW_DEFER, "queue", None)
+        shadow_state_dir = state_dir or getattr(_SHADOW_DEFER, "state_dir", None)
+        shadow_kwargs = {
+            "node": node,
+            "config": shadow_config,
+            "snapshot": snapshot,
+            "now": now,
+            "live_result": result,
+            "state_dir": shadow_state_dir,
+            "run_id": shadow_run_id,
+            "attempt": attempt,
+            "inflight_by_lane": dict(shadow_by_lane),
+            "inflight_by_plane": dict(shadow_by_plane),
+            "excluded_lanes": shadow_excluded,
+            "review_excluded_families": tuple(review_excluded_families) if review_excluded_families else (),
+            "required_reviewer_families": required_reviewer_families,
+            "placement_constraint": placement_constraint,
+        }
+        if isinstance(defer_queue, list):
+            defer_queue.append(shadow_kwargs)
+        else:
+            shadow_route.maybe_run_shadow_route(**shadow_kwargs)
     except Exception:
         pass
     return result

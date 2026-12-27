@@ -168,7 +168,7 @@ def _validate_observed_work_kinds(val: Any, label: str) -> List[str]:
 
 
 def _validate_observed_est_lines(val: Any, label: str) -> int:
-    if not schema.validate(val, schema.INTEGER):
+    if not schema.validate(val, schema.OBSERVED_EST_LINES_SCHEMA):
         raise ValueError(f"{label}: invalid observed_est_lines {val!r}")
     return val
 

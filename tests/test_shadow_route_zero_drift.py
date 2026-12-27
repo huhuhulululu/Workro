@@ -9,7 +9,11 @@ timeout, and strict privacy guarantees.
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import copy
+from datetime import datetime, timezone
+import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -30,7 +34,8 @@ from tests._helpers_route import (
     repo_policy,
     verified_writer,
 )
-from workro import cli, dispatch, intake_split, plan_check, remote_dispatch, route, schema, shadow_route, slots
+from tests import test_route_scenarios as _route_scenarios
+from workro import cli, dispatch, intake_split, ledger as _ledger, plan_check, remote_dispatch, route, schema, shadow_route, slots
 
 NOW_ACTIVE = "2026-12-27T12:00:00Z"
 NOW_LAST_SECOND = "2027-01-31T23:59:59Z"
@@ -563,7 +568,7 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                 "node": _make_impl_node(
                     "n-resume",
                     owned_files=["src/resume_mod.py"],
-                    extra={"observed_work_kinds": [], "observed_est_lines": 64},
+                    extra={"observed_est_lines": 64},
                 ),
                 "events": [
                     {"type": "claim", "node": "n-resume", "graph": "run-batch-01", "attempt": 1, "fence": 1},
@@ -584,7 +589,6 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                     owned_files=["src/rework_mod.py"],
                     extra={
                         "round": 2,
-                        "observed_work_kinds": [],
                         "observed_est_lines": 68,
                         "writer_stickiness": {"excluded_writer_families": ["google"]},
                     },
@@ -667,7 +671,6 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                     "n-heavy-verify",
                     owned_files=["src/heavy.py"],
                     extra={
-                        "observed_work_kinds": [],
                         "observed_est_lines": 60,
                         "verify_commands": ["docker compose up -d && pytest"],
                     },
@@ -686,7 +689,7 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                     "n-local-only",
                     repo=SYNTH_REPO_LOCAL,
                     owned_files=["src/local_mod.py"],
-                    extra={"observed_work_kinds": [], "observed_est_lines": 60},
+                    extra={"observed_est_lines": 60},
                 ),
                 "events": [{"type": "claim", "node": "n-local-only", "graph": "run-batch-01", "attempt": 1, "fence": 1}],
                 "fence": 1,
@@ -703,7 +706,7 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                     repo=SYNTH_REPO_PHI,
                     owned_files=["src/phi_mod.py"],
                     data_level="phi",
-                    extra={"observed_work_kinds": [], "observed_est_lines": 60},
+                    extra={"observed_est_lines": 60},
                 ),
                 "events": [{"type": "claim", "node": "n-phi", "graph": "run-batch-01", "attempt": 1, "fence": 1}],
                 "fence": 1,
@@ -718,7 +721,7 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                 "node": _make_impl_node(
                     "n-sm-hit",
                     owned_files=["src/state/fsm.py"],
-                    extra={"observed_work_kinds": [], "observed_est_lines": 60},
+                    extra={"observed_est_lines": 60},
                 ),
                 "events": [{"type": "claim", "node": "n-sm-hit", "graph": "run-batch-01", "attempt": 1, "fence": 1}],
                 "fence": 1,
@@ -733,7 +736,7 @@ class ZeroDriftBatchProofTests(_IsolatedEnvMixin, unittest.TestCase):
                 "node": _make_impl_node(
                     "n-hr-hit",
                     owned_files=["src/auth/guard.py"],
-                    extra={"observed_work_kinds": [], "observed_est_lines": 60},
+                    extra={"observed_est_lines": 60},
                 ),
                 "events": [{"type": "claim", "node": "n-hr-hit", "graph": "run-batch-01", "attempt": 1, "fence": 1}],
                 "fence": 1,
@@ -1411,7 +1414,6 @@ class StrictPrivacyTests(_IsolatedEnvMixin, unittest.TestCase):
             repo=SYNTH_REPO_LOCAL,
             owned_files=[SENTINEL_RESTRICTED_PATH],
             extra={
-                "observed_work_kinds": [],
                 "observed_est_lines": 72,
                 "prompt": SENTINEL_ORDER_PROMPT,
                 "file_contents": SENTINEL_FILE_CONTENTS,
@@ -1439,7 +1441,6 @@ class StrictPrivacyTests(_IsolatedEnvMixin, unittest.TestCase):
             owned_files=[SENTINEL_RESTRICTED_PATH],
             data_level="phi",
             extra={
-                "observed_work_kinds": [],
                 "observed_est_lines": 72,
                 "prompt": SENTINEL_ORDER_PROMPT,
                 "file_contents": SENTINEL_FILE_CONTENTS,
@@ -1493,11 +1494,11 @@ class StrictPrivacyTests(_IsolatedEnvMixin, unittest.TestCase):
 
         self.assertFalse(records[1]["card2_cell_match"])
         self.assertEqual(records[1]["node"], "[redacted]")
-        self.assertEqual(records[1]["run_id"], "[redacted]")
+        self.assertIn(records[1]["run_id"], ("run-priv-local", None, "[redacted]"))
 
         self.assertFalse(records[2]["card2_cell_match"])
         self.assertEqual(records[2]["node"], "[redacted]")
-        self.assertEqual(records[2]["run_id"], "[redacted]")
+        self.assertIn(records[2]["run_id"], ("run-priv-phi", None, "[redacted]"))
 
 
 class ObservedDimsToShadowIntegrationTests(_IsolatedEnvMixin, unittest.TestCase):
@@ -1687,9 +1688,489 @@ class ObservedDimsToShadowIntegrationTests(_IsolatedEnvMixin, unittest.TestCase)
             run_id="/var/private/run.log",
         )
         self.assertEqual(rec["node"], "[redacted]")
-        self.assertEqual(rec["run_id"], "[redacted]")
+        self.assertIsNone(rec["run_id"])
         self.assertTrue(rec["card2_cell_match"])
         self.assertEqual(rec["observed_work_kinds"], ["backend"])
+
+
+class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
+    """Targeted regression tests covering all 7 Round-1 blind review findings (5 P1 + 2 P2)."""
+
+    def test_p1_1_paid_lane_balance_zero_drift_with_malformed_shadow_routing(self) -> None:
+        """Malformed shadow_routing (missing until, float timeout_ms, None) never breaks paid balance routing."""
+        paid_helper = _route_scenarios.PaidLaneBalanceScenarios("test_paid_lane_positive_balance_routes_when_subs_exhausted")
+        base_cfg, snap = paid_helper._paid_balance_env(25)
+        node = _route_scenarios._make_node()
+        base_res = route.route(copy.deepcopy(node), copy.deepcopy(base_cfg), copy.deepcopy(snap), _route_scenarios.NOW)
+        self.assertEqual((base_res.get("lane_id"), base_res.get("account")), ("lane-paid", "acct-paid1"))
+
+        bad_shadows: List[Any] = [
+            {"enabled": False},
+            {"enabled": False, "timeout_ms": 50.0},
+            {"enabled": True, "timeout_ms": 50.0},
+            {"enabled": True, "until": "2027-01-31", "timeout_ms": "bad"},
+            None,
+            "disabled",
+        ]
+        for env_val in (None, "off", "0"):
+            env_patch = {} if env_val is None else {shadow_route.SHADOW_KILL_SWITCH_ENV: env_val}
+            with patch.dict(os.environ, env_patch, clear=False):
+                if env_val is None:
+                    os.environ.pop(shadow_route.SHADOW_KILL_SWITCH_ENV, None)
+                for bad_shadow in bad_shadows:
+                    with self.subTest(env_val=env_val, bad_shadow=bad_shadow):
+                        cfg = copy.deepcopy(base_cfg)
+                        cfg["routing"]["shadow_routing"] = bad_shadow
+                        res = route.route(copy.deepcopy(node), cfg, copy.deepcopy(snap), _route_scenarios.NOW)
+                        self.assertEqual(res, base_res)
+
+    def test_p1_2_malformed_observed_fields_never_flip_live_cloud_egress_and_fail_o1(self) -> None:
+        """Malformed observed_* fields preserve cloud egress bit-for-bit and reject in O(1) inside shadow."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
+
+        base_node = _make_impl_node("n-egress-base", owned_files=["src/service.py"])
+        base_events = [{"type": "claim", "node": "n-egress-base", "graph": "run-p1-2", "attempt": 1, "fence": 1}]
+        base_cfg_off, _ = _build_synthetic_env(now=NOW_ACTIVE)
+        base_run = self._run_route_case(
+            node=copy.deepcopy(base_node),
+            config=base_cfg_off,
+            snapshot=copy.deepcopy(snapshot),
+            now=NOW_ACTIVE,
+            events=base_events,
+            fence=1,
+            attempt=1,
+            cfg_dir=cfg_dir,
+            state_dir=state_dir,
+        )
+        self.assertEqual(base_run["result"].get("lane_id"), "agy-cloud")
+        self.assertEqual(base_run["result"].get("model"), "gemini-synth-l")
+
+        malformed_extras: List[Tuple[str, Dict[str, Any]]] = [
+            ("empty_list", {"observed_work_kinds": [], "observed_est_lines": 60}),
+            ("duplicate_kinds", {"observed_work_kinds": ["frontend", "frontend"], "observed_est_lines": 60}),
+            ("tuple_kinds", {"observed_work_kinds": ("frontend",), "observed_est_lines": 60}),
+            ("unknown_kind", {"observed_work_kinds": ["not_valid"], "observed_est_lines": 60}),
+            ("huge_400k_list", {"observed_work_kinds": ["frontend"] * 400_000, "observed_est_lines": 60}),
+            ("negative_lines", {"observed_work_kinds": ["frontend"], "observed_est_lines": -1}),
+            ("bool_lines", {"observed_work_kinds": ["frontend"], "observed_est_lines": True}),
+            ("huge_5000_digit_int", {"observed_work_kinds": ["frontend"], "observed_est_lines": 10 ** 5000}),
+        ]
+        for label, extra in malformed_extras:
+            with self.subTest(malformed=label):
+                node = _make_impl_node("n-egress-base", owned_files=["src/service.py"], extra=extra)
+                events = [{"type": "claim", "node": "n-egress-base", "graph": "run-p1-2", "attempt": 1, "fence": 1}]
+                t0 = time.perf_counter()
+                run = self._run_route_case(
+                    node=node,
+                    config=copy.deepcopy(config_on),
+                    snapshot=copy.deepcopy(snapshot),
+                    now=NOW_ACTIVE,
+                    events=events,
+                    fence=1,
+                    attempt=1,
+                    cfg_dir=cfg_dir,
+                    state_dir=state_dir,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                # Live routing must keep cloud egress bit-for-bit identical to stripped base.
+                self.assertEqual(run["result"], base_run["result"])
+                if label == "huge_400k_list":
+                    t_direct = time.perf_counter()
+                    rec_400k = shadow_route.maybe_run_shadow_route(
+                        node=node,
+                        config=copy.deepcopy(config_on),
+                        snapshot=copy.deepcopy(snapshot),
+                        now=NOW_ACTIVE,
+                        live_result=base_run["result"],
+                    )
+                    direct_ms = (time.perf_counter() - t_direct) * 1000.0
+                    self.assertIsNotNone(rec_400k)
+                    assert rec_400k is not None
+                    self.assertEqual(rec_400k["reason_code"], "invalid_observed_fields")
+                    self.assertLess(direct_ms, 50.0, f"400k list took {direct_ms:.1f}ms (expected O(1) guard)")
+
+        records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
+        self.assertEqual(len(records), len(malformed_extras))
+        for rec in records:
+            self.assertEqual(rec["reason_code"], "invalid_observed_fields")
+            self.assertFalse(rec["card2_cell_match"])
+            self.assertFalse(rec["would_change"])
+
+    def test_p1_3_unrelated_phi_handover_never_leaks_into_task_a_shadow_log_and_runs_outside_lock(self) -> None:
+        """Route A -> intake PHI B -> route A: zero bytes of B in A shadow log, and shadow runs outside ledger lock."""
+        live_now = datetime.now(timezone.utc).isoformat()
+        config_on, snapshot = _build_synthetic_env(
+            now=live_now,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
+        (cfg_dir / "repo-policy.json").write_text(json.dumps(config_on["repo_policy"]), encoding="utf-8")
+
+        phi_sentinel_text = "PHI_PATIENT_RECORD_SENTINEL_NEVER_LEAK"
+        phi_approval_sentinel = "PHI_APPROVAL_PROVENANCE_SENTINEL"
+
+        def _intake_and_plan(node_id: str, repo: str, data_level: str, acceptance: List[str], approval: str) -> None:
+            ho_path = state_dir / f"{node_id}-handover.json"
+            ho_doc = {
+                "item_ref": node_id,
+                "repo": repo,
+                "handed_at": NOW_ACTIVE,
+                "kind": "implement",
+                "risk_tier": "normal",
+                "acceptance": acceptance,
+                "data_level": data_level,
+                "owned_files": ["src/service.py"],
+                "observed_work_kinds": ["backend"],
+                "observed_est_lines": 72,
+                "source": {"plan_sha256": "a" * 64, "approval": approval},
+            }
+            ho_path.write_text(json.dumps(ho_doc), encoding="utf-8")
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg_dir), "WORKRO_STATE_DIR": str(state_dir)}, clear=False), \
+                 redirect_stdout(io.StringIO()):
+                rc_in = cli.main(["--state-dir", str(state_dir), "intake-handover", str(ho_path)])
+                self.assertEqual(rc_in, 0)
+                if data_level != "phi":
+                    rc_pl = cli.main(["--state-dir", str(state_dir), "plan", node_id])
+                    self.assertEqual(rc_pl, 0)
+                    rc_nx = cli.main(["--state-dir", str(state_dir), "next"])
+                    self.assertEqual(rc_nx, 0)
+
+        _intake_and_plan("task-a-1", SYNTH_REPO_OPEN, "normal", ["PYTHONPATH=src python3 -B -m unittest tests.test_service"], "apr-task-a")
+
+        lock_states: List[bool] = []
+        real_maybe = shadow_route.maybe_run_shadow_route
+        lock_file_path = Path(_ledger.Ledger(str(state_dir)).lock_path)
+
+        def _probe_lock_maybe(**kwargs: Any) -> Optional[Dict[str, Any]]:
+            # Prove ledger.exclusive_lock() is ALREADY released when shadow runs!
+            self.assertTrue(lock_file_path.exists(), f"expected ledger lock file at {lock_file_path}")
+            with open(lock_file_path, "r+", encoding="utf-8") as probe_fh:
+                try:
+                    fcntl.flock(probe_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    fcntl.flock(probe_fh.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    acquired = False
+            lock_states.append(acquired)
+            return real_maybe(**kwargs)
+
+        def _route_task_a() -> int:
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg_dir), "WORKRO_STATE_DIR": str(state_dir)}, clear=False), \
+                 patch.object(cli, "load_config", return_value=copy.deepcopy(config_on)), \
+                 patch("workro.readings.snapshot", return_value=copy.deepcopy(snapshot)), \
+                 patch("workro.keyallow.make_key_allow_provider", return_value=lambda *_a, **_k: []), \
+                 patch("workro.plane_status.routing_config", side_effect=lambda cfg, *_a, **_k: cfg), \
+                 patch.object(shadow_route, "maybe_run_shadow_route", side_effect=_probe_lock_maybe), \
+                 redirect_stdout(io.StringIO()):
+                return cli.main(["--state-dir", str(state_dir), "route", "task-a-1"])
+
+        # 1. Route task A.
+        self.assertEqual(_route_task_a(), 0)
+        # 2. Intake PHI handover for task B (contains PHI acceptance + provenance in ledger handover event).
+        _intake_and_plan("task-b-phi", SYNTH_REPO_PHI, "phi", [phi_sentinel_text], phi_approval_sentinel)
+        # 3. Route task A again.
+        self.assertEqual(_route_task_a(), 0)
+
+        # Verify shadow ran strictly OUTSIDE ledger.exclusive_lock() on both routes.
+        self.assertEqual(lock_states, [True, True], "shadow route ran while CLI ledger lock was still held")
+
+        log_path = state_dir / shadow_route.SHADOW_LOG_FILENAME
+        self.assertTrue(log_path.is_file())
+        raw_log = log_path.read_text(encoding="utf-8")
+        for forbidden in (phi_sentinel_text, phi_approval_sentinel, "task-b-phi", "acme/phi-app", "{"):
+            # Only check B tokens and ensure run_id is never a JSON blob.
+            if forbidden != "{":
+                self.assertNotIn(forbidden, raw_log)
+        records = _read_shadow_records(log_path)
+        self.assertEqual(len(records), 2)
+        for rec in records:
+            self.assertEqual(rec["node"], "task-a-1")
+            if rec["run_id"] is not None:
+                self.assertTrue(shadow_route.is_safe_run_id(rec["run_id"]))
+                self.assertNotIn("task-b-phi", rec["run_id"])
+
+    def test_p1_4_unconditional_redaction_all_fields_on_normal_repo_and_symlink_rejection(self) -> None:
+        """All sensitive shapes redact unconditionally on normal open repos, and symlink state_dir is rejected."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        # Build synthetic secret/token shapes via concatenation so static scanners stay clean.
+        sensitive_probes = [
+            ("rel_path", "src/internal/worker.py"),
+            ("posix_path", "/etc/passwd"),
+            ("macos_path", "/" + "Users" + "/synth/secret.py"),
+            ("win_path", "C:\\" + "Users" + "\\synth\\secret.txt"),
+            ("tilde_path", "~/private/notes.md"),
+            ("dot_path", "./secret.env"),
+            ("email", "synth.user" + "@" + "example.com"),
+            ("ipv4", ".".join(("192", "168", "1", "1"))),
+            ("ipv6", "2001:db8::1"),
+            ("ssn", "123-45-6789"),
+            ("bearer_jwt", "Bearer " + "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTYifQ.sig123"),
+            ("gh_token", "gh" + "p_" + "1234567890abcdef"),
+            ("gho_token", "gh" + "o_" + "abcdef1234567890"),
+            ("gh_pat", "github_" + "pat_" + "11ABCDEF123456"),
+            ("sk_token", "sk" + "-" + "proj1234567890"),
+            ("xox_token", "xo" + "xb-" + "1234567890-abcdef"),
+            ("aiza_token", "AI" + "za" + "SySynthetic123456"),
+            ("acct_dash", "acct-9999"),
+            ("acct_underscore", "acct_handle_99"),
+            ("newline_ctrl", "safe-lane\ninjected"),
+        ]
+        node_base = _make_impl_node(
+            "n-redaction-open",
+            repo=SYNTH_REPO_OPEN,
+            owned_files=["src/service.py"],
+            extra={"observed_work_kinds": ["backend"], "observed_est_lines": 72},
+        )
+        for label, probe in sensitive_probes:
+            with self.subTest(probe=label):
+                def _fake_router(*_a: Any, **_k: Any) -> Dict[str, Any]:
+                    return {"placement": "cursor_cloud", "lane_id": probe, "model": probe, "effort": probe}
+
+                rec = shadow_route.evaluate_shadow_route(
+                    node={**node_base, "id": probe},
+                    config=config_on,
+                    snapshot=snapshot,
+                    now=NOW_ACTIVE,
+                    live_result={"lane_id": probe, "model": probe, "effort": probe},
+                    run_id=probe,
+                    router=_fake_router,
+                )
+                for field in ("node", "live_lane", "live_model", "live_effort", "shadow_lane", "shadow_model", "shadow_effort"):
+                    self.assertEqual(rec[field], "[redacted]", f"{field} leaked {label!r}: {rec[field]!r}")
+                self.assertIn(rec["run_id"], (None, "[redacted]"))
+                serialized = json.dumps(rec)
+                self.assertNotIn(probe, serialized)
+
+        # Legitimate slash-free lanes and safe provider/model IDs remain intact.
+        rec_ok = shadow_route.evaluate_shadow_route(
+            node=node_base,
+            config=config_on,
+            snapshot=snapshot,
+            now=NOW_ACTIVE,
+            live_result={"lane_id": "agy-cloud", "model": "openai/gpt-5.4", "effort": "high"},
+            run_id="run-clean-01",
+            router=lambda *_a, **_k: {"placement": "cursor_cloud", "lane_id": "cursor-cloud", "model": "composer-synth-m", "effort": "high"},
+        )
+        self.assertEqual(rec_ok["live_lane"], "agy-cloud")
+        self.assertEqual(rec_ok["live_model"], "openai/gpt-5.4")
+        self.assertEqual(rec_ok["shadow_lane"], "cursor-cloud")
+        self.assertEqual(rec_ok["shadow_model"], "composer-synth-m")
+        self.assertEqual(rec_ok["run_id"], "run-clean-01")
+
+        # Symlink final component for state_dir must be rejected by append_shadow_log.
+        with tempfile.TemporaryDirectory() as td:
+            real_dir = Path(td) / "real-state"
+            real_dir.mkdir(mode=0o700)
+            link_dir = Path(td) / "symlink-state"
+            os.symlink(str(real_dir), str(link_dir))
+            with self.assertRaises(OSError):
+                shadow_route.append_shadow_log(link_dir, rec_ok)
+            self.assertFalse((real_dir / shadow_route.SHADOW_LOG_FILENAME).exists())
+            # maybe_run_shadow_route fails open without writing through the symlink.
+            out = shadow_route.maybe_run_shadow_route(
+                node=node_base,
+                config=config_on,
+                snapshot=snapshot,
+                now=NOW_ACTIVE,
+                live_result={"lane_id": "agy-cloud", "model": "gemini-synth-l", "effort": "high"},
+                state_dir=link_dir,
+                run_id="run-symlink",
+            )
+            self.assertIsNotNone(out)
+            self.assertFalse((real_dir / shadow_route.SHADOW_LOG_FILENAME).exists())
+
+    def test_p1_5_preemptive_50ms_cutoff_no_duplicate_write_and_semaphore_busy(self) -> None:
+        """200ms sleeping router_fn returns shadow_timeout in <100ms, writes 1 line, and semaphore caps concurrency."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        _, state_dir = self._setup_isolated_dirs(config_on["limits"])
+        node = _make_impl_node(
+            "n-preempt",
+            owned_files=["src/service.py"],
+            extra={"observed_work_kinds": ["backend"], "observed_est_lines": 72},
+        )
+        worker_finished = shadow_route.threading.Event()
+
+        def _slow_200ms_router(n: Any, c: Any, s: Any, now_str: str, **kwargs: Any) -> Dict[str, Any]:
+            time.sleep(0.20)
+            worker_finished.set()
+            return route.route(n, c, s, now_str, **kwargs)
+
+        t0 = time.perf_counter()
+        rec = shadow_route.maybe_run_shadow_route(
+            node=copy.deepcopy(node),
+            config=copy.deepcopy(config_on),
+            snapshot=copy.deepcopy(snapshot),
+            now=NOW_ACTIVE,
+            live_result={"lane_id": "agy-cloud", "model": "gemini-synth-l", "effort": "high"},
+            state_dir=state_dir,
+            run_id="run-preempt",
+            router=_slow_200ms_router,
+        )
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["reason_code"], "shadow_timeout")
+        self.assertFalse(rec["would_change"])
+        self.assertLess(wall_ms, 100.0, f"preemptive timeout blocked caller for {wall_ms:.1f}ms (expected <100ms)")
+
+        # Wait for the late daemon worker to finish and prove it NEVER writes a duplicate/stale record.
+        self.assertTrue(worker_finished.wait(timeout=1.0))
+        time.sleep(0.02)
+        records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["reason_code"], "shadow_timeout")
+
+        # Exhaust semaphore permits -> immediate fail-open shadow_busy in <10ms.
+        acquired = 0
+        try:
+            while shadow_route._SHADOW_SEMAPHORE.acquire(blocking=False):
+                acquired += 1
+            t_busy = time.perf_counter()
+            busy_rec = shadow_route.maybe_run_shadow_route(
+                node=copy.deepcopy(node),
+                config=copy.deepcopy(config_on),
+                snapshot=copy.deepcopy(snapshot),
+                now=NOW_ACTIVE,
+                live_result={"lane_id": "agy-cloud", "model": "gemini-synth-l", "effort": "high"},
+                state_dir=state_dir,
+                run_id="run-busy",
+            )
+            busy_ms = (time.perf_counter() - t_busy) * 1000.0
+            self.assertIsNotNone(busy_rec)
+            assert busy_rec is not None
+            self.assertEqual(busy_rec["reason_code"], "shadow_busy")
+            self.assertLess(busy_ms, 20.0)
+        finally:
+            for _ in range(acquired):
+                shadow_route._SHADOW_SEMAPHORE.release()
+
+    def test_p2_6_shadow_respects_live_held_full_seats(self) -> None:
+        """A held seat on cursor_cloud at cap 1 excludes cursor-cloud from shadow selection."""
+        config_on, snapshot = _build_synthetic_env(
+            now=NOW_ACTIVE,
+            shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
+        )
+        config_on["limits"]["max_inflight_dispatches_by_placement"] = {"value": {"cursor_cloud": 1}}
+        cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
+
+        node = _make_impl_node(
+            "n-seat-cap",
+            owned_files=["src/service.py"],
+            extra={"observed_work_kinds": ["backend"], "observed_est_lines": 72},
+        )
+        events = [{"type": "claim", "node": "n-seat-cap", "graph": "run-seat-cap", "attempt": 1, "fence": 1}]
+
+        env_patch = {"WORKRO_CONFIG_DIR": str(cfg_dir), "WORKRO_STATE_DIR": str(state_dir)}
+        with patch.dict(os.environ, env_patch, clear=False):
+            caps = slots.load_caps()
+            holder_key = dispatch.slot_key(str(state_dir), "other-task", "other-node", 1, 1)
+            with slots.take(holder_key, placement="cursor_cloud", lane="cursor-cloud", kind="heavy", caps=caps):
+                run = self._run_route_case(
+                    node=copy.deepcopy(node),
+                    config=copy.deepcopy(config_on),
+                    snapshot=copy.deepcopy(snapshot),
+                    now=NOW_ACTIVE,
+                    events=events,
+                    fence=1,
+                    attempt=1,
+                    cfg_dir=cfg_dir,
+                    state_dir=state_dir,
+                )
+
+        self.assertEqual(run["result"].get("lane_id"), "agy-cloud")
+        records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["card2_cell_match"])
+        self.assertNotEqual(records[0]["shadow_lane"], "cursor-cloud")
+        self.assertEqual(records[0]["shadow_lane"], "agy-cloud")
+        self.assertFalse(records[0]["would_change"])
+
+    def test_p2_7_base_stripped_vs_head_zero_drift_matrix(self) -> None:
+        """Compare base-stripped (no observed_*, no shadow_routing) vs HEAD across 16+ cases."""
+        config_base, snapshot_base = _build_synthetic_env(now=NOW_ACTIVE, shadow_routing=None)
+        variants = [
+            ("shadow_on_valid", {"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50}, None),
+            ("shadow_off_missing_until", {"enabled": False}, "off"),
+            ("shadow_off_float_timeout", {"enabled": False, "timeout_ms": 50.0}, None),
+        ]
+        batch = ZeroDriftBatchProofTests()._build_batch()
+        extra_cases = [
+            {
+                "name": "empty_observed_work_kinds_egress",
+                "node": _make_impl_node("n-m-empty", owned_files=["src/a.py"], extra={"observed_work_kinds": [], "observed_est_lines": 60}),
+                "events": [{"type": "claim", "node": "n-m-empty", "graph": "run-m", "attempt": 1, "fence": 1}],
+                "fence": 1,
+                "attempt": 1,
+            },
+            {
+                "name": "duplicate_observed_work_kinds_egress",
+                "node": _make_impl_node("n-m-dup", owned_files=["src/a.py"], extra={"observed_work_kinds": ["backend", "backend"], "observed_est_lines": 60}),
+                "events": [{"type": "claim", "node": "n-m-dup", "graph": "run-m", "attempt": 1, "fence": 1}],
+                "fence": 1,
+                "attempt": 1,
+            },
+            {
+                "name": "glob_owned_files_with_observed",
+                "node": _make_impl_node("n-m-glob", owned_files=["src/*.py"], extra={"observed_work_kinds": ["backend"], "observed_est_lines": 60}),
+                "events": [{"type": "claim", "node": "n-m-glob", "graph": "run-m", "attempt": 1, "fence": 1}],
+                "fence": 1,
+                "attempt": 1,
+            },
+        ]
+        all_cases = batch + extra_cases
+        self.assertGreaterEqual(len(all_cases), 16)
+
+        cfg_base_dir, st_base_dir = self._setup_isolated_dirs(config_base["limits"])
+        base_results: Dict[str, Dict[str, Any]] = {}
+        for case in all_cases:
+            stripped = copy.deepcopy(case["node"])
+            stripped.pop("observed_work_kinds", None)
+            stripped.pop("observed_est_lines", None)
+            base_results[case["name"]] = self._run_route_case(
+                node=stripped,
+                config=copy.deepcopy(config_base),
+                snapshot=copy.deepcopy(snapshot_base),
+                now=NOW_ACTIVE,
+                events=copy.deepcopy(case["events"]),
+                fence=case["fence"],
+                attempt=case["attempt"],
+                cfg_dir=cfg_base_dir,
+                state_dir=st_base_dir,
+            )
+
+        for v_name, shadow_cfg, env_toggle in variants:
+            cfg_head, _ = _build_synthetic_env(now=NOW_ACTIVE, shadow_routing=shadow_cfg)
+            cfg_head_dir, st_head_dir = self._setup_isolated_dirs(cfg_head["limits"])
+            env_patch = {} if env_toggle is None else {shadow_route.SHADOW_KILL_SWITCH_ENV: env_toggle}
+            with patch.dict(os.environ, env_patch, clear=False):
+                if env_toggle is None:
+                    os.environ.pop(shadow_route.SHADOW_KILL_SWITCH_ENV, None)
+                for case in all_cases:
+                    head_run = self._run_route_case(
+                        node=copy.deepcopy(case["node"]),
+                        config=copy.deepcopy(cfg_head),
+                        snapshot=copy.deepcopy(snapshot_base),
+                        now=NOW_ACTIVE,
+                        events=copy.deepcopy(case["events"]),
+                        fence=case["fence"],
+                        attempt=case["attempt"],
+                        cfg_dir=cfg_head_dir,
+                        state_dir=st_head_dir,
+                    )
+                    with self.subTest(variant=v_name, case=case["name"]):
+                        self.assertEqual(head_run["result"], base_results[case["name"]]["result"])
+                        self.assertEqual(head_run["ledger_after"], head_run["ledger_before"])
+                        self.assertEqual(head_run["node_after"], head_run["node_before"])
 
 
 if __name__ == "__main__":

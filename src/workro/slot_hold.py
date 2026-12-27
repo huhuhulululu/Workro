@@ -12,7 +12,7 @@ import sys
 import time
 from threading import Event, Lock, Thread
 
-from . import slots
+from . import schema, slots
 from .accept_policy import parse_driver_response
 from .host_reservations import unknown_submitted_nodes
 from .ledger import LedgerError
@@ -491,9 +491,14 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
             if observed_work_kinds is None:
                 observed_work_kinds = getattr(a, "observed_work_kinds", None)
             if observed_work_kinds is not None:
-                ho["observed_work_kinds"] = list(observed_work_kinds)
+                raw_wk = list(observed_work_kinds) if isinstance(observed_work_kinds, (list, tuple)) else observed_work_kinds
+                if not schema.validate(raw_wk, schema.OBSERVED_WORK_KINDS_SCHEMA):
+                    raise ValueError(f"invalid observed_work_kinds: {observed_work_kinds!r}")
+                ho["observed_work_kinds"] = raw_wk
             observed_est_lines = getattr(a, "observed_est_lines", None)
             if observed_est_lines is not None:
+                if not schema.validate(observed_est_lines, schema.OBSERVED_EST_LINES_SCHEMA):
+                    raise ValueError(f"invalid observed_est_lines: {observed_est_lines!r}")
                 ho["observed_est_lines"] = observed_est_lines
         if not is_review or not ho.get("review_role"): node_ref[0] = nid
         hf, sf, rf = (run_dir / f"{nid}-{suffix}" for suffix in ("handover.json", "spec.md", "report.json"))

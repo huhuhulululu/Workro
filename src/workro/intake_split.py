@@ -174,7 +174,7 @@ def _sanitize_observed_task(task: Dict[str, Any]) -> None:
             task.pop("observed_work_kinds", None)
     if "observed_est_lines" in task:
         raw_lines = task["observed_est_lines"]
-        if not schema.validate(raw_lines, schema.INTEGER):
+        if not schema.validate(raw_lines, schema.OBSERVED_EST_LINES_SCHEMA):
             task.pop("observed_est_lines", None)
 
 

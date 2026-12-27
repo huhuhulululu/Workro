@@ -195,20 +195,25 @@ class SchemaAndHandoverValidationTests(unittest.TestCase):
         for bad in invalid_cases:
             with self.subTest(bad=bad):
                 self.assertFalse(schema.validate(bad, schema.OBSERVED_WORK_KINDS_SCHEMA))
-                self.assertFalse(schema.validate(_base_node(observed_work_kinds=bad), schema.NODE))
                 self.assertFalse(schema.validate(_base_handover(observed_work_kinds=bad), cli.HANDOVER))
+                # Live schema.NODE keeps observed_work_kinds permissive so route._EXTENDED_NODE
+                # never rejects a live node or changes cloud egress due to malformed metadata.
+                self.assertTrue(schema.validate(_base_node(observed_work_kinds=bad), schema.NODE))
 
     def test_observed_est_lines_accepts_nonneg_ints_and_rejects_invalid(self) -> None:
-        for valid in (0, 12, 500):
+        for valid in (0, 12, 500, schema.MAX_OBSERVED_EST_LINES):
             with self.subTest(valid=valid):
-                self.assertTrue(schema.validate(valid, schema.INTEGER))
+                self.assertTrue(schema.validate(valid, schema.OBSERVED_EST_LINES_SCHEMA))
                 self.assertTrue(schema.validate(_base_node(observed_est_lines=valid), schema.NODE))
                 self.assertTrue(schema.validate(_base_handover(observed_est_lines=valid), cli.HANDOVER))
 
-        for bad in (-1, -50, True, False, 0.0, 1.5, "10", "0", "", None, [10], {"lines": 10}):
+        for bad in (-1, -50, schema.MAX_OBSERVED_EST_LINES + 1, True, False, 0.0, 1.5, "10", "0", "", None, [10], {"lines": 10}):
             with self.subTest(bad=bad):
-                self.assertFalse(schema.validate(_base_node(observed_est_lines=bad), schema.NODE))
+                self.assertFalse(schema.validate(bad, schema.OBSERVED_EST_LINES_SCHEMA))
                 self.assertFalse(schema.validate(_base_handover(observed_est_lines=bad), cli.HANDOVER))
+                # Live schema.NODE keeps observed_est_lines permissive so route._EXTENDED_NODE
+                # never rejects a live node due to malformed observation metadata.
+                self.assertTrue(schema.validate(_base_node(observed_est_lines=bad), schema.NODE))
 
     def test_routing_shadow_routing_schema_valid_and_invalid(self) -> None:
         valid_blocks = [
@@ -253,9 +258,12 @@ class SchemaAndHandoverValidationTests(unittest.TestCase):
         for bad in invalid_blocks:
             with self.subTest(invalid_shadow=bad):
                 self.assertFalse(schema.validate(bad, schema.SHADOW_ROUTING))
+                # Live schema.ROUTING / _EXTENDED_ROUTING stay permissive for shadow_routing
+                # so malformed shadow config never causes live routing drift; shadow_route.py
+                # validates shadow_routing strictly and fails closed.
                 routing = _base_routing(shadow_routing=bad)
-                self.assertFalse(schema.validate(routing, schema.ROUTING))
-                self.assertFalse(schema.validate(routing, route._EXTENDED_ROUTING))
+                self.assertTrue(schema.validate(routing, schema.ROUTING))
+                self.assertTrue(schema.validate(routing, route._EXTENDED_ROUTING))
 
     def test_backward_compatibility_without_new_fields(self) -> None:
         self.assertTrue(schema.validate(_base_routing(), schema.ROUTING))

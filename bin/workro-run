@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> None:
     if not (WORKRO_BIN.is_file() and os.access(WORKRO_BIN, os.X_OK)): fail(f"sibling workro CLI missing or not executable: {WORKRO_BIN}")
     if a.est_lines is not None and (a.est_lines < 0 or a.task_spec): p.error("--est-lines requires single-task mode and a non-negative integer")
     if a.observed_work_kind is not None and (a.task_spec or len(set(a.observed_work_kind)) != len(a.observed_work_kind)): p.error("--observed-work-kind requires single-task mode and unique values")
-    if a.observed_est_lines is not None and (a.observed_est_lines < 0 or a.task_spec): p.error("--observed-est-lines requires single-task mode and a non-negative integer")
+    if a.observed_est_lines is not None and (a.observed_est_lines < 0 or a.observed_est_lines > schema.MAX_OBSERVED_EST_LINES or a.task_spec): p.error("--observed-est-lines requires single-task mode and a non-negative integer")
     if a.implement_placement is not None and route.parse_run_placement_constraint(a.implement_placement)[0] is not None: fail(f"invalid --implement-placement: {a.implement_placement!r}")
     if not a.task_spec:
         if not (a.task_file and a.allowed_file and a.title): p.error("single-task mode requires --task-file, --allowed-file and --title")

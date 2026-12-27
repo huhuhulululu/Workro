@@ -11,17 +11,19 @@ from collections.abc import Mapping
 import copy
 from datetime import date, datetime, timezone
 import fnmatch
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import re
 import stat
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import plan_check, policy, remote_dispatch, route, vm_adapter
-from .schema import ALLOWED_WORK_KINDS, OBSERVED_WORK_KINDS
+from .schema import ALLOWED_WORK_KINDS, MAX_OBSERVED_EST_LINES, OBSERVED_WORK_KINDS
 
 DEFAULT_SHADOW_UNTIL = "2027-01-31"
 HARD_EXPIRY_DATE = date(2027, 1, 31)
@@ -29,6 +31,9 @@ DEFAULT_TIMEOUT_MS = 50.0
 MAX_TIMEOUT_MS = 50.0
 SHADOW_KILL_SWITCH_ENV = "WORKRO_SHADOW_ROUTE"
 _ENV_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "disabled"})
+_MAX_SHADOW_INFLIGHT = 4
+_SHADOW_SEMAPHORE = threading.BoundedSemaphore(_MAX_SHADOW_INFLIGHT)
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 SHADOW_LOG_FILENAME = "shadow-route.jsonl"
 SHADOW_LOG_FIELDS: Tuple[str, ...] = (
     "timestamp",
@@ -60,9 +65,25 @@ _PRIVACY_PATH_EXTS = frozenset({
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".json", ".jsonl", ".md", ".txt", ".yaml", ".yml", ".toml",
     ".sh", ".bash", ".zsh", ".go", ".rs", ".java", ".c", ".h", ".cpp",
-    ".sql", ".csv", ".tsv", ".pdf", ".env", ".pem", ".key", ".log", ".xml", ".html", ".css",
+    ".sql", ".csv", ".tsv", ".pdf", ".env", ".pem", ".key", ".log",
+    ".xml", ".html", ".css", ".cfg", ".ini", ".conf", ".db", ".sqlite",
+    ".sqlite3", ".exe", ".dll", ".so", ".dylib", ".swift", ".rb", ".php", ".kt",
 })
+_COMMON_PATH_ROOTS = frozenset({
+    "src", "tests", "test", "bin", "lib", "etc", "var", "tmp", "usr",
+    "home", "opt", "root", "dev", "proc", "sys", "users", "library",
+    "applications", "windows", "program", "docs", "scripts", "config",
+    "configs", "private", "app", "pkg", "cmd", "internal",
+})
+_SAFE_PROVIDER_MODEL_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}/[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
+_WIN_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]")
 _EMAIL_LIKE_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_IPV4_RE = re.compile(r"(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])")
+_IPV6_CANDIDATE_RE = re.compile(r"[0-9A-Fa-f:.]{2,}")
+_SSN_RE = re.compile(r"(?<![0-9A-Za-z])\d{3}-\d{2}-\d{4}(?![0-9A-Za-z])")
+_BEARER_RE = re.compile(r"(?i)(?:^|[^A-Za-z0-9])bearer\s+\S+")
+_JWT_RE = re.compile(r"(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)?")
+_ACCT_HANDLE_RE = re.compile(r"(?i)(?:^|[^A-Za-z0-9])acct[-_][A-Za-z0-9._-]+")
 _SECRET_PREFIXES = (
     "sk" + "-",
     "gh" + "p_",
@@ -72,9 +93,10 @@ _SECRET_PREFIXES = (
     "gh" + "r_",
     "github_" + "pat_",
     "AK" + "IA",
+    "AI" + "za",
 )
 _SECRET_PREFIX_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9])(?:" + "|".join(re.escape(p) for p in _SECRET_PREFIXES) + r")"
+    r"(?:^|[^A-Za-z0-9])(?:" + "|".join(re.escape(p) for p in _SECRET_PREFIXES) + r"|xo" + r"x[a-zA-Z]-)"
 )
 _PRIVATE_KEY_MARKER = "PRIVATE" + " KEY"
 _NON_EXTENDED_NODE_KEYS = frozenset({
@@ -167,25 +189,53 @@ def parse_shadow_config(config: Any, now: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def is_safe_run_id(value: Any) -> bool:
+    """Return True iff value is a strict scalar run identifier safe to carry into shadow logs."""
+    return type(value) is str and bool(_SAFE_RUN_ID_RE.fullmatch(value))
+
+
 def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
 
 
-def _looks_like_secret_or_email(text: str) -> bool:
+def _looks_like_ipv6(text: str) -> bool:
+    if "::" not in text and text.count(":") < 2:
+        return False
+    for match in _IPV6_CANDIDATE_RE.finditer(text):
+        tok = match.group(0)
+        if tok.count(":") < 2:
+            continue
+        try:
+            ipaddress.IPv6Address(tok)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _looks_like_secret_or_pii(text: str) -> bool:
     if _EMAIL_LIKE_RE.search(text):
         return True
-    if _PRIVATE_KEY_MARKER in text:
+    if _PRIVATE_KEY_MARKER in text.upper():
+        return True
+    if _BEARER_RE.search(text) or _JWT_RE.search(text):
         return True
     if _SECRET_PREFIX_RE.search(text):
+        return True
+    if _IPV4_RE.search(text) or _looks_like_ipv6(text):
+        return True
+    if _SSN_RE.search(text):
+        return True
+    if _ACCT_HANDLE_RE.search(text):
         return True
     return False
 
 
-def _looks_like_path(text: str) -> bool:
-    if "/" in text or "\\" in text:
-        return True
-    if text.startswith((".", "~")):
-        return True
+def _looks_like_secret_or_email(text: str) -> bool:
+    return _looks_like_secret_or_pii(text)
+
+
+def _has_path_extension(text: str) -> bool:
     low = text.lower()
     for ext in _PRIVACY_PATH_EXTS:
         if low.endswith(ext) and len(low) > len(ext):
@@ -193,19 +243,54 @@ def _looks_like_path(text: str) -> bool:
     return False
 
 
-def _sanitize_str(value: Any, *, restricted_privacy: bool = False, max_len: int = 256) -> Optional[str]:
+def _looks_like_path(text: str, *, allow_provider_model: bool = False) -> bool:
+    if "\\" in text or _WIN_DRIVE_RE.search(text):
+        return True
+    if text.startswith(("/", ".", "~")) or ".." in text:
+        return True
+    if _has_path_extension(text):
+        return True
+    if "/" in text:
+        if not allow_provider_model:
+            return True
+        if not _SAFE_PROVIDER_MODEL_RE.fullmatch(text):
+            return True
+        prefix, suffix = text.split("/", 1)
+        if prefix.lower() in _COMMON_PATH_ROOTS or _has_path_extension(suffix):
+            return True
+    return False
+
+
+def _sanitize_str(
+    value: Any,
+    *,
+    restricted_privacy: bool = True,
+    allow_provider_model: bool = False,
+    max_len: int = 128,
+) -> Optional[str]:
+    del restricted_privacy  # Unconditional redaction applies regardless of repo privacy class.
     if type(value) is not str:
         return None
+    if _has_control_chars(value):
+        return "[redacted]"
     cleaned = value.strip()
     if not cleaned:
         return None
-    if _has_control_chars(cleaned) or _looks_like_secret_or_email(cleaned):
-        return "[redacted]"
-    if restricted_privacy and _looks_like_path(cleaned):
-        return "[redacted]"
     if len(cleaned) > max_len:
         return "[redacted]"
+    if _looks_like_secret_or_pii(cleaned):
+        return "[redacted]"
+    if _looks_like_path(cleaned, allow_provider_model=allow_provider_model):
+        return "[redacted]"
     return cleaned
+
+
+def _sanitize_run_id(value: Any) -> Optional[str]:
+    if type(value) is not str or not value.strip():
+        return None
+    if not is_safe_run_id(value):
+        return None
+    return _sanitize_str(value, allow_provider_model=False, max_len=64)
 
 
 def _safe_timestamp(now: Any) -> str:
@@ -306,16 +391,17 @@ def _validate_observed_work_kinds(node: Mapping[str, Any]) -> Tuple[bool, Option
     if "observed_work_kinds" not in node or node.get("observed_work_kinds") is None:
         return True, None
     raw = node.get("observed_work_kinds")
-    if not isinstance(raw, (list, tuple)):
+    if type(raw) is not list:
+        return False, None
+    if len(raw) == 0 or len(raw) > len(OBSERVED_WORK_KINDS):
         return False, None
     cleaned: List[str] = []
     seen = set()
     for item in raw:
-        if type(item) is not str or item not in OBSERVED_WORK_KINDS:
+        if type(item) is not str or item not in OBSERVED_WORK_KINDS or item in seen:
             return False, None
-        if item not in seen:
-            seen.add(item)
-            cleaned.append(item)
+        seen.add(item)
+        cleaned.append(item)
     return True, cleaned
 
 
@@ -323,7 +409,7 @@ def _validate_observed_est_lines(node: Mapping[str, Any]) -> Tuple[bool, Optiona
     if "observed_est_lines" not in node or node.get("observed_est_lines") is None:
         return True, None
     raw = node.get("observed_est_lines")
-    if type(raw) is not int or raw < 0:
+    if type(raw) is not int or raw < 0 or raw > MAX_OBSERVED_EST_LINES:
         return False, None
     return True, raw
 
@@ -751,20 +837,19 @@ def evaluate_shadow_route(
         return round(max(0.0, (cur - t0) * 1000.0), 3)
 
     is_phi, is_local_only = _classify_privacy(node, config)
-    restricted_privacy = is_phi or is_local_only
     timestamp = _safe_timestamp(now)
-    safe_run_id = _sanitize_str(run_id, restricted_privacy=True)
+    safe_run_id = _sanitize_run_id(run_id)
     raw_node_id = node.get("id") if isinstance(node, Mapping) else None
-    safe_node_id = _sanitize_str(raw_node_id, restricted_privacy=True)
+    safe_node_id = _sanitize_str(raw_node_id, allow_provider_model=False)
 
     live_lane = None
     live_model = None
     live_effort = None
     if isinstance(live_result, Mapping):
         raw_lane = live_result.get("lane_id") if live_result.get("lane_id") is not None else live_result.get("lane")
-        live_lane = _sanitize_str(raw_lane, restricted_privacy=restricted_privacy)
-        live_model = _sanitize_str(live_result.get("model"), restricted_privacy=restricted_privacy)
-        live_effort = _sanitize_str(live_result.get("effort"), restricted_privacy=restricted_privacy)
+        live_lane = _sanitize_str(raw_lane, allow_provider_model=False)
+        live_model = _sanitize_str(live_result.get("model"), allow_provider_model=True)
+        live_effort = _sanitize_str(live_result.get("effort"), allow_provider_model=False)
     live_tier = _compute_live_tier(node, config, live_result)
 
     def _finish(
@@ -929,9 +1014,9 @@ def evaluate_shadow_route(
         raw_shadow_lane = (
             shadow_res.get("lane_id") if shadow_res.get("lane_id") is not None else shadow_res.get("lane")
         )
-        shadow_lane = _sanitize_str(raw_shadow_lane, restricted_privacy=restricted_privacy)
-        shadow_model = _sanitize_str(shadow_res.get("model"), restricted_privacy=restricted_privacy)
-        shadow_effort = _sanitize_str(shadow_res.get("effort"), restricted_privacy=restricted_privacy)
+        shadow_lane = _sanitize_str(raw_shadow_lane, allow_provider_model=False)
+        shadow_model = _sanitize_str(shadow_res.get("model"), allow_provider_model=True)
+        shadow_effort = _sanitize_str(shadow_res.get("effort"), allow_provider_model=False)
         would_change = (
             shadow_lane != live_lane
             or shadow_model != live_model
@@ -968,8 +1053,17 @@ def append_shadow_log(state_dir: Union[str, os.PathLike], record: Mapping[str, A
     if not isinstance(record, Mapping):
         raise ValueError("shadow record must be a mapping")
     target_dir = Path(state_dir)
+    if target_dir.is_symlink():
+        raise OSError("shadow state_dir must not be a symlink")
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    if target_dir.is_symlink():
+        raise OSError("shadow state_dir must not be a symlink")
+    dir_st = os.lstat(str(target_dir))
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise OSError("shadow state_dir is not a real directory")
     log_path = target_dir / SHADOW_LOG_FILENAME
+    if log_path.is_symlink():
+        raise OSError("shadow log target must not be a symlink")
     projected = {field: record.get(field) for field in SHADOW_LOG_FIELDS}
     payload = (json.dumps(projected, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -991,6 +1085,72 @@ def append_shadow_log(state_dir: Union[str, os.PathLike], record: Mapping[str, A
     return log_path
 
 
+def _snapshot_node_o1(node: Any) -> Any:
+    """Copy caller node safely in O(1) for oversized/invalid observed_* fields."""
+    if not isinstance(node, Mapping):
+        return copy.deepcopy(node)
+    shallow = dict(node)
+    wk_ok, obs_wk = _validate_observed_work_kinds(shallow)
+    lines_ok, obs_lines = _validate_observed_est_lines(shallow)
+    if not wk_ok:
+        shallow["observed_work_kinds"] = "__invalid_observed_work_kinds__"
+    elif obs_wk is not None:
+        shallow["observed_work_kinds"] = list(obs_wk)
+    if not lines_ok:
+        shallow["observed_est_lines"] = -1
+    elif obs_lines is not None:
+        shallow["observed_est_lines"] = obs_lines
+    return copy.deepcopy(shallow)
+
+
+def _fast_fallback_record(
+    *,
+    node: Any,
+    config: Any,
+    now: Any,
+    live_result: Any,
+    run_id: Optional[str],
+    reason_code: str,
+    elapsed_ms: float,
+) -> Dict[str, Any]:
+    raw_node_id = node.get("id") if isinstance(node, Mapping) else None
+    live_lane = None
+    live_model = None
+    live_effort = None
+    if isinstance(live_result, Mapping):
+        raw_lane = live_result.get("lane_id") if live_result.get("lane_id") is not None else live_result.get("lane")
+        live_lane = _sanitize_str(raw_lane, allow_provider_model=False)
+        live_model = _sanitize_str(live_result.get("model"), allow_provider_model=True)
+        live_effort = _sanitize_str(live_result.get("effort"), allow_provider_model=False)
+    obs_wk = None
+    obs_lines = None
+    if isinstance(node, Mapping):
+        wk_ok, parsed_wk = _validate_observed_work_kinds(node)
+        lines_ok, parsed_lines = _validate_observed_est_lines(node)
+        if wk_ok and lines_ok:
+            obs_wk, obs_lines = parsed_wk, parsed_lines
+    live_tier = _compute_live_tier(node, config, live_result)
+    return _make_record(
+        timestamp=_safe_timestamp(now),
+        run_id=_sanitize_run_id(run_id),
+        node_id=_sanitize_str(raw_node_id, allow_provider_model=False),
+        observed_work_kinds=obs_wk,
+        observed_est_lines=obs_lines,
+        live_tier=live_tier,
+        live_lane=live_lane,
+        live_model=live_model,
+        live_effort=live_effort,
+        shadow_tier=None,
+        shadow_lane=None,
+        shadow_model=None,
+        shadow_effort=None,
+        would_change=False,
+        card2_cell_match=False,
+        elapsed_ms=round(max(0.0, elapsed_ms), 3),
+        reason_code=reason_code,
+    )
+
+
 def maybe_run_shadow_route(
     *,
     node: Any,
@@ -1009,29 +1169,108 @@ def maybe_run_shadow_route(
     placement_constraint: Optional[str] = None,
     router: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Run shadow route evaluation if enabled and unexpired; never raises or alters live routing."""
+    """Run shadow route evaluation under a preemptive wall-clock budget; never raises or alters live routing."""
     try:
         shadow_cfg = parse_shadow_config(config, now)
         if shadow_cfg is None:
             return None
-        record = evaluate_shadow_route(
-            node=node,
-            config=config,
-            snapshot=snapshot,
-            now=now,
-            live_result=live_result,
-            run_id=run_id,
-            attempt=attempt,
-            inflight_by_lane=inflight_by_lane,
-            inflight_by_plane=inflight_by_plane,
-            excluded_lanes=excluded_lanes,
-            review_excluded_families=review_excluded_families,
-            required_reviewer_families=required_reviewer_families,
-            placement_constraint=placement_constraint,
-            router=router,
-            timeout_ms=shadow_cfg["timeout_ms"],
-        )
-        if state_dir is not None:
+        t0 = time.perf_counter()
+        budget_ms = shadow_cfg["timeout_ms"]
+
+        if not _SHADOW_SEMAPHORE.acquire(blocking=False):
+            busy_rec = _fast_fallback_record(
+                node=node,
+                config=config,
+                now=now,
+                live_result=live_result,
+                run_id=run_id,
+                reason_code="shadow_busy",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            if state_dir is not None:
+                try:
+                    append_shadow_log(state_dir, busy_rec)
+                except Exception:
+                    pass
+            return busy_rec
+
+        worker_started = False
+        try:
+            node_copy = _snapshot_node_o1(node)
+            config_copy = copy.deepcopy(dict(config)) if isinstance(config, Mapping) else copy.deepcopy(config)
+            snapshot_copy = copy.deepcopy(dict(snapshot)) if isinstance(snapshot, Mapping) else copy.deepcopy(snapshot)
+            live_result_copy = copy.deepcopy(dict(live_result)) if isinstance(live_result, Mapping) else copy.deepcopy(live_result)
+            by_lane_copy = copy.deepcopy(dict(inflight_by_lane)) if isinstance(inflight_by_lane, Mapping) else None
+            by_plane_copy = copy.deepcopy(dict(inflight_by_plane)) if isinstance(inflight_by_plane, Mapping) else None
+            excluded_copy = tuple(excluded_lanes) if excluded_lanes else ()
+            rev_excl_copy = tuple(review_excluded_families) if review_excluded_families else ()
+
+            done_event = threading.Event()
+            log_lock = threading.Lock()
+            outcome_claimed = {"claimed": False}
+            result_box: Dict[str, Any] = {}
+
+            def _worker() -> None:
+                try:
+                    rec = evaluate_shadow_route(
+                        node=node_copy,
+                        config=config_copy,
+                        snapshot=snapshot_copy,
+                        now=now,
+                        live_result=live_result_copy,
+                        run_id=run_id,
+                        attempt=attempt,
+                        inflight_by_lane=by_lane_copy,
+                        inflight_by_plane=by_plane_copy,
+                        excluded_lanes=excluded_copy,
+                        review_excluded_families=rev_excl_copy,
+                        required_reviewer_families=required_reviewer_families,
+                        placement_constraint=placement_constraint,
+                        router=router,
+                        timeout_ms=budget_ms,
+                    )
+                    with log_lock:
+                        if not outcome_claimed["claimed"]:
+                            outcome_claimed["claimed"] = True
+                            result_box["record"] = rec
+                except Exception:
+                    with log_lock:
+                        if not outcome_claimed["claimed"]:
+                            outcome_claimed["claimed"] = True
+                            result_box["error"] = True
+                finally:
+                    done_event.set()
+                    _SHADOW_SEMAPHORE.release()
+
+            worker = threading.Thread(target=_worker, name="workro-shadow-route", daemon=True)
+            worker.start()
+            worker_started = True
+        finally:
+            if not worker_started:
+                _SHADOW_SEMAPHORE.release()
+
+        remaining_s = max(0.0, (budget_ms / 1000.0) - (time.perf_counter() - t0))
+        done_event.wait(timeout=remaining_s)
+
+        record: Optional[Dict[str, Any]] = None
+        with log_lock:
+            if "record" in result_box:
+                record = result_box["record"]
+            elif result_box.get("error"):
+                return None
+            else:
+                outcome_claimed["claimed"] = True
+                record = _fast_fallback_record(
+                    node=node_copy,
+                    config=config_copy,
+                    now=now,
+                    live_result=live_result_copy,
+                    run_id=run_id,
+                    reason_code="shadow_timeout",
+                    elapsed_ms=max(budget_ms, (time.perf_counter() - t0) * 1000.0),
+                )
+
+        if state_dir is not None and record is not None:
             try:
                 append_shadow_log(state_dir, record)
             except Exception:
