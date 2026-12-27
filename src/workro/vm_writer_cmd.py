@@ -38,12 +38,21 @@ _FORBIDDEN_MODEL_ALIASES = frozenset({"auto", "fast", "default", "inherit"})
 _WRITER_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$")
 _VENDOR_PREFIX_TO_FAMILY: Dict[str, str] = {
     "openai": "openai",
+    "codex": "openai",
     "anthropic": "anthropic",
+    "claude": "anthropic",
     "google": "google",
+    "gemini": "google",
     "xai": "xai",
     "x-ai": "xai",
+    "grok": "xai",
     "cursor": "cursor",
 }
+_EXECUTION_EVENT_TYPES = frozenset({"assistant", "result", "response"})
+
+
+class _JsonPairs(list):
+    """Distinct list wrapper for JSON object key/value pairs preserving duplicate keys."""
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _MAX_SYMLINK_TARGET_BYTES = 65536
@@ -183,9 +192,40 @@ def _read_allowed_models(cfg: VMWriterConfig, key_stat: os.stat_result) -> Optio
     return text.splitlines()
 
 
+def _resolve_config_model_in_allowlist(
+    cfg_model: str,
+    allowed_models: Sequence[str],
+) -> Optional[str]:
+    """Return the matching allowlist entry for cfg.model, or None if not allowed.
+
+    Rejects spoofed cross-family vendor prefixes (e.g. ``anthropic/gpt-6.3-astra``)
+    even if present verbatim, prefers an exact allowlist match, and falls back to
+    canonical (model, family) equivalence for known gateway prefixes (e.g.
+    ``codex/gpt-6.3-astra`` vs ``gpt-6.3-astra``).
+    """
+    if type(cfg_model) is not str or not cfg_model or cfg_model != cfg_model.strip():
+        return None
+    if _has_conflicting_vendor_prefix(cfg_model):
+        return None
+    if cfg_model in allowed_models:
+        return cfg_model
+    norm_cfg = normalize_vm_writer_model(cfg_model)
+    cfg_family = infer_family_from_model(cfg_model)
+    if norm_cfg is None or cfg_family is None:
+        return None
+    for candidate in allowed_models:
+        if type(candidate) is not str or not candidate or candidate != candidate.strip():
+            continue
+        if not _WRITER_MODEL_RE.fullmatch(candidate):
+            continue
+        if normalize_vm_writer_model(candidate) == norm_cfg and infer_family_from_model(candidate) == cfg_family:
+            return candidate
+    return None
+
+
 def _model_allowed(cfg: VMWriterConfig, key_stat: os.stat_result) -> bool:
     models = _read_allowed_models(cfg, key_stat)
-    return models is not None and cfg.model in models
+    return models is not None and _resolve_config_model_in_allowlist(cfg.model, models) is not None
 
 
 def resolve_vm_writer_model(
@@ -329,45 +369,104 @@ def verify_vm_writer_identity(
     return True, None, act_model, act_family
 
 
-def _record_receipt_field(bucket: List[str], value: Any, cap_len: int) -> None:
+def _record_receipt_field(
+    bucket: List[str],
+    value: Any,
+    cap_len: int,
+    overflow: List[bool],
+) -> None:
     if type(value) is str:
         cleaned = value.strip()
         item = cleaned if len(cleaned) <= cap_len else ""
     else:
         item = ""
-    if item not in bucket and len(bucket) < 16:
-        bucket.append(item)
+    if item not in bucket:
+        if len(bucket) < 16:
+            bucket.append(item)
+        else:
+            overflow[0] = True
 
 
-def _extract_receipt_fields_from_obj(
+def _extract_receipt_fields_from_pairs(
     obj: Any,
     models: List[str],
     families: List[str],
+    overflow: List[bool],
 ) -> None:
-    if type(obj) is not dict:
+    """Extract execution-outcome identity fields from a parsed _JsonPairs object.
+
+    Preserves duplicate JSON keys, ignores system/init or non-execution events, and
+    requires genuine execution-outcome structure rather than bare diagnostic/config dicts.
+    """
+    if type(obj) is not _JsonPairs:
         return
-    for key in ("actual_model", "model"):
-        if key in obj:
-            _record_receipt_field(models, obj[key], 256)
-    for key in ("actual_family", "family"):
-        if key in obj:
-            _record_receipt_field(families, obj[key], 64)
-    model_usage = obj.get("modelUsage")
-    if type(model_usage) is dict:
-        for mk in model_usage:
-            _record_receipt_field(models, mk, 256)
-    message = obj.get("message")
-    if type(message) is dict:
-        if "model" in message:
-            _record_receipt_field(models, message["model"], 256)
-        if "family" in message:
-            _record_receipt_field(families, message["family"], 64)
+    types = [v for k, v in obj if k == "type"]
+    subtypes = [v for k, v in obj if k == "subtype"]
+    if any(s == "init" for s in subtypes):
+        return
+    if types:
+        if any(type(t) is not str or t not in _EXECUTION_EVENT_TYPES for t in types):
+            return
+        event_types = set(types)
+        if len(event_types) != 1:
+            return
+        event_type = next(iter(event_types))
+        for k, v in obj:
+            if k == "message" and type(v) is _JsonPairs:
+                for mk, mv in v:
+                    if mk in ("actual_model", "served_model", "model"):
+                        _record_receipt_field(models, mv, 256, overflow)
+                    elif mk in ("actual_family", "family"):
+                        _record_receipt_field(families, mv, 64, overflow)
+            elif k == "modelUsage" and type(v) is _JsonPairs:
+                for uk, _uv in v:
+                    _record_receipt_field(models, uk, 256, overflow)
+            elif k in ("actual_model", "served_model"):
+                _record_receipt_field(models, v, 256, overflow)
+            elif event_type in ("result", "response") and k == "model":
+                _record_receipt_field(models, v, 256, overflow)
+            elif k in ("actual_family", "family"):
+                _record_receipt_field(families, v, 64, overflow)
+        return
+    if subtypes:
+        return
+    has_exec_field = any(
+        k in ("actual_model", "served_model")
+        or (k == "modelUsage" and type(v) is _JsonPairs and len(v) > 0)
+        or (
+            k == "message"
+            and type(v) is _JsonPairs
+            and any(mk in ("actual_model", "served_model", "model") for mk, _mv in v)
+        )
+        for k, v in obj
+    )
+    if not has_exec_field:
+        return
+    for k, v in obj:
+        if k in ("actual_model", "served_model"):
+            _record_receipt_field(models, v, 256, overflow)
+        elif k == "modelUsage" and type(v) is _JsonPairs:
+            for uk, _uv in v:
+                _record_receipt_field(models, uk, 256, overflow)
+        elif k == "message" and type(v) is _JsonPairs:
+            for mk, mv in v:
+                if mk in ("actual_model", "served_model", "model"):
+                    _record_receipt_field(models, mv, 256, overflow)
+                elif mk in ("actual_family", "family"):
+                    _record_receipt_field(families, mv, 64, overflow)
+        elif k in ("actual_family", "family"):
+            _record_receipt_field(families, v, 64, overflow)
 
 
 def extract_vm_writer_receipt_identity(
     raw_output: Union[str, bytes],
 ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
-    """Extract raw observed model/family values from JSON or NDJSON writer output."""
+    """Extract raw observed execution model/family values from JSON or NDJSON writer output.
+
+    Uses ``object_pairs_hook`` so duplicate JSON keys are never silently overwritten,
+    ignores ``system``/``init`` and unstructured diagnostic text, and fails closed
+    (returning empty tuples) if any JSON object line is truncated/malformed or overflows.
+    """
     if isinstance(raw_output, (bytes, bytearray)):
         text = raw_output.decode("utf-8", errors="replace")
     elif isinstance(raw_output, str):
@@ -376,39 +475,39 @@ def extract_vm_writer_receipt_identity(
         return (), ()
     models: List[str] = []
     families: List[str] = []
+    overflow: List[bool] = [False]
+    bad_json_line = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or not line.startswith("{") or not line.endswith("}"):
+        if not line or not line.startswith("{"):
+            continue
+        if not line.endswith("}"):
+            bad_json_line = True
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, object_pairs_hook=_JsonPairs)
         except (ValueError, RecursionError):
+            bad_json_line = True
             continue
-        _extract_receipt_fields_from_obj(obj, models, families)
-    if not models and not families:
+        _extract_receipt_fields_from_pairs(obj, models, families, overflow)
+    if bad_json_line:
         stripped = text.strip()
+        parsed_single = False
         if stripped.startswith("{") and stripped.endswith("}"):
             try:
-                obj = json.loads(stripped)
+                doc = json.loads(stripped, object_pairs_hook=_JsonPairs)
             except (ValueError, RecursionError):
-                obj = None
-            _extract_receipt_fields_from_obj(obj, models, families)
-        elif "{" in text:
-            decoder = json.JSONDecoder()
-            pos = 0
-            tried = 0
-            while tried < 32:
-                idx = text.find("{", pos)
-                if idx < 0:
-                    break
-                tried += 1
-                try:
-                    obj, end = decoder.raw_decode(text, idx)
-                except (ValueError, RecursionError):
-                    pos = idx + 1
-                    continue
-                _extract_receipt_fields_from_obj(obj, models, families)
-                pos = end
+                doc = None
+            if type(doc) is _JsonPairs:
+                models.clear()
+                families.clear()
+                overflow[0] = False
+                _extract_receipt_fields_from_pairs(doc, models, families, overflow)
+                parsed_single = True
+        if not parsed_single:
+            return (), ()
+    if overflow[0]:
+        return (), ()
     return tuple(models), tuple(families)
 
 
@@ -502,7 +601,12 @@ def load_vm_writer_config(
         raise ValueError("vm_writer_key_invalid") from None
     try:
         allowed_models = _read_allowed_models(cfg, st)
-        if allowed_models is None or cfg.model not in allowed_models:
+        resolved_cfg_model = (
+            _resolve_config_model_in_allowlist(cfg.model, allowed_models)
+            if allowed_models is not None
+            else None
+        )
+        if resolved_cfg_model is None:
             raise ValueError
     except (ValueError, OSError, RecursionError):
         raise ValueError(VM_WRITER_MODEL_NOT_ALLOWED) from None
@@ -518,7 +622,7 @@ def load_vm_writer_config(
         if err is not None or launch_model is None:
             raise ValueError(err or VM_WRITER_MODEL_NOT_ALLOWED)
         return cfg._replace(model=launch_model)
-    return cfg
+    return cfg._replace(model=resolved_cfg_model)
 
 
 

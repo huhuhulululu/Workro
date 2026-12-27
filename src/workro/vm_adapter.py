@@ -48,6 +48,8 @@ from .vm_writer_cmd import (
     VM_WRITER_IDENTITY_MISMATCH,
     VM_WRITER_IDENTITY_MISSING,
     load_vm_writer_config,
+    normalize_vm_writer_family,
+    normalize_vm_writer_model,
     verify_vm_writer_identity,
 )
 
@@ -1854,6 +1856,28 @@ def _extract_vm_patch_b64_from_stdout(stdout: str) -> Tuple[Optional[str], bool]
     return value, False
 
 
+def _models_canonically_agree(left: Any, right: Any) -> bool:
+    if type(left) is not str or type(right) is not str:
+        return False
+    norm_l = normalize_vm_writer_model(left)
+    norm_r = normalize_vm_writer_model(right)
+    fam_l = infer_family_from_model(left)
+    fam_r = infer_family_from_model(right)
+    if norm_l is not None and norm_r is not None and fam_l is not None and fam_r is not None:
+        return norm_l == norm_r and fam_l == fam_r
+    return left == right
+
+
+def _families_canonically_agree(left: Any, right: Any) -> bool:
+    if type(left) is not str or type(right) is not str:
+        return False
+    norm_l = normalize_vm_writer_family(left)
+    norm_r = normalize_vm_writer_family(right)
+    if norm_l is not None and norm_r is not None:
+        return norm_l == norm_r
+    return left.strip().lower() == right.strip().lower()
+
+
 def _extract_vm_writer_identity(
     run_res: RunResult,
     stdout_doc: Optional[Dict[str, Any]],
@@ -1864,9 +1888,9 @@ def _extract_vm_writer_identity(
     doc_model = stdout_doc.get("actual_model") if isinstance(stdout_doc, dict) else None
     doc_family = stdout_doc.get("actual_family") if isinstance(stdout_doc, dict) else None
     conflict = False
-    if top_model is not None and doc_model is not None and top_model != doc_model:
+    if top_model is not None and doc_model is not None and not _models_canonically_agree(top_model, doc_model):
         conflict = True
-    if top_family is not None and doc_family is not None and top_family != doc_family:
+    if top_family is not None and doc_family is not None and not _families_canonically_agree(top_family, doc_family):
         conflict = True
     raw_model = top_model if top_model is not None else doc_model
     raw_family = top_family if top_family is not None else doc_family
