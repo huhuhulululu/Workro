@@ -35,7 +35,7 @@ from .route import _valid_family, load_config, parse_repo_policy, parse_run_plac
 from .model_lineage import infer_family_from_model
 from .types import VALID_FAMILIES
 from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage, review_exclusion_order
-from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, TASK_SIZE, TEXT, validate
+from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, OBSERVED_EST_LINES_SCHEMA, OBSERVED_WORK_KINDS_SCHEMA, TASK_SIZE, TEXT, validate
 
 # Modules that only some commands use, by their name in this module. Importing cli loads none of them.
 # __getattr__ serves readers of cli.<name>. It does not serve a plain name inside a function here:
@@ -90,6 +90,8 @@ HANDOVER = {
     },
     "optional": {
         "est_lines": INTEGER,
+        "observed_work_kinds": OBSERVED_WORK_KINDS_SCHEMA,
+        "observed_est_lines": OBSERVED_EST_LINES_SCHEMA,
         "risk_tier": RISK_SCHEMA, "review_role": REVIEW_ROLE_SCHEMA, "source": _SOURCE_SCHEMA, "writer": WRITER_SCHEMA,
         "writer_node": {"type": "dict", "keys": {"id": TEXT, "type": {"type": "str", "enum": {"implement"}}, "risk": RISK_SCHEMA, "actual_family": TEXT, "mainline": TEXT}},
         "owned_files": _TEXT_LIST, "required_checks": _TEXT_LIST, "stages": _STAGE_LIST, "stage": TEXT, "base_sha": TEXT,
@@ -254,6 +256,10 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
         for _, filename, spec in specs:
             if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
                 raise ValueError(f"{filename}: invalid est_lines")
+            if "observed_work_kinds" in spec and not validate(spec["observed_work_kinds"], OBSERVED_WORK_KINDS_SCHEMA):
+                raise ValueError(f"{filename}: invalid observed_work_kinds")
+            if "observed_est_lines" in spec and not validate(spec["observed_est_lines"], OBSERVED_EST_LINES_SCHEMA):
+                raise ValueError(f"{filename}: invalid observed_est_lines")
         run_id = getattr(a, "run_id", None)
         sd = plan_check.state_dir(cfg_dir, getattr(a, "state_dir", None)) if run_id else None
         plan_check.preflight_batch_data_levels(
@@ -701,8 +707,17 @@ def _project_node_for_route(node, handover_record, handover_event, config, *, in
     )
     projected["data_level"] = data_level
     projected["acceptance"] = handover_record.get("acceptance", [])
-    if node.get("type") == "implement" and "est_lines" in handover_record:
-        projected["est_lines"] = handover_record["est_lines"]
+    if node.get("type") == "implement":
+        if "est_lines" in handover_record:
+            projected["est_lines"] = handover_record["est_lines"]
+        if "observed_work_kinds" in handover_record:
+            raw_obs_kinds = handover_record["observed_work_kinds"]
+            if validate(raw_obs_kinds, OBSERVED_WORK_KINDS_SCHEMA):
+                projected["observed_work_kinds"] = list(raw_obs_kinds)
+        if "observed_est_lines" in handover_record:
+            raw_obs_lines = handover_record["observed_est_lines"]
+            if validate(raw_obs_lines, OBSERVED_EST_LINES_SCHEMA):
+                projected["observed_est_lines"] = raw_obs_lines
     size = projected.get("size")
     if isinstance(size, dict) and validate(size, _SPLIT_SIZE_SCHEMA) and set(TASK_SIZE["keys"]) <= set(size): projected["size"] = {key: size[key] for key in size if key in _TASK_SIZE_ALLOWED_KEYS}
     derived = _derive_node_data(projected.get("repo"), data_level, config)
@@ -2489,7 +2504,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 raise ValueError("invalid implement provenance")
             persisted = {"item_ref": record["item_ref"], "kind": record["kind"], "acceptance": record["acceptance"], "data_level": record["data_level"]}
             if record["kind"] == "implement": persisted["source"] = record.get("source", {})
-            _copy_present(persisted, record, ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role", "est_lines"))
+            _copy_present(persisted, record, ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role", "est_lines", "observed_work_kinds", "observed_est_lines"))
             split_raw = None
             split_digest = None
             if "draft_split" in record:
@@ -2629,7 +2644,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "stop":
             return _emit_result(*_stop_node(ledger, args.node_id, args.reason.strip(), runner=runner, config_dir=args.config_dir))
         if args.command == "route":
-            with ledger.exclusive_lock():
+            from . import shadow_route as workro_shadow_route
+            with workro_shadow_route.deferred_shadow_after_lock(ledger.exclusive_lock(), state_dir=ledger.state_dir):
                 events = ledger.read_events()
                 accepted = _accepted_handovers(events)
                 if not accepted: return _route_excluded("graph_not_accepted")

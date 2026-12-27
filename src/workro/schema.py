@@ -9,6 +9,8 @@ def validate(value, schema):
     if "any_of" in schema:
         return any(validate(value, choice) for choice in schema["any_of"])
     kind = schema.get("type")
+    if kind == "any":
+        return True
     if kind == "dict":
         if type(value) is not dict:
             return False
@@ -22,7 +24,7 @@ def validate(value, schema):
         return type(value) is dict and all(validate(key, schema["key"]) and validate(item, schema["value"])
                                            for key, item in value.items())
     if kind == "list":
-        if type(value) is not list or len(value) < schema.get("min", 0):
+        if type(value) is not list or len(value) < schema.get("min", 0) or ("max" in schema and len(value) > schema["max"]):
             return False
         if not all(validate(item, schema["item"]) for item in value):
             return False
@@ -31,7 +33,7 @@ def validate(value, schema):
         return (type(value) is str and bool(value) and value == value.strip()
                 and (schema.get("enum") is None or value in schema["enum"]))
     if kind == "int":
-        return type(value) is int and value >= schema.get("min", float("-inf"))
+        return type(value) is int and value >= schema.get("min", float("-inf")) and value <= schema.get("max", float("inf"))
     if kind == "number":
         if type(value) is float:
             if not math.isfinite(value):
@@ -55,6 +57,7 @@ def valid_object(value, required, optional=()):
     return set(required) <= keys and keys <= set(required) | set(optional)
 
 
+ANY = {"type": "any"}
 TEXT = {"type": "str"}
 NULL = {"type": "null"}
 NULLABLE_TEXT = {"any_of": [TEXT, NULL]}
@@ -122,18 +125,23 @@ STAGE = {"type": "dict", "keys": {"name": TEXT, "placement_constraint": TEXT}}
 LANES = {"type": "dict", "keys": {"stages": {"type": "list", "item": STAGE, "unique": True, "min": 1}, "lanes": {"type": "list", "item": LANE, "unique": True, "min": 1}}}
 ALLOWED_WORK_KINDS = frozenset({"frontend", "plugin", "multi_file", "host_verify"})
 WORK_KINDS = {"type": "list", "item": {"type": "str", "enum": ALLOWED_WORK_KINDS}, "unique": True, "min": 1}
+OBSERVED_WORK_KINDS = frozenset({"frontend", "plugin", "multi_file", "host_verify", "backend", "docs_config", "tests", "infra_ops"})
+OBSERVED_WORK_KINDS_SCHEMA = {"type": "list", "item": {"type": "str", "enum": OBSERVED_WORK_KINDS}, "unique": True, "min": 1, "max": len(OBSERVED_WORK_KINDS)}
+MAX_OBSERVED_EST_LINES = 10_000_000
+OBSERVED_EST_LINES_SCHEMA = {"type": "int", "min": 0, "max": MAX_OBSERVED_EST_LINES}
 EFFORT = {"type": "str", "enum": {"low", "medium", "high", "xhigh"}}
 RISK_EFFORT = {"type": "dict", "keys": {tier: EFFORT for tier in ("small", "normal", "high")}}
 RATING = {"type": "dict", "keys": {"id": TEXT, "source": TEXT, "task_type": TEXT, "agent": TEXT, "family": TEXT, "group": TEXT, "model": TEXT, "effort": {"any_of": [EFFORT, RISK_EFFORT]}, "priority": INTEGER}, "optional": {"roles": TEXT_LIST, "tiers": TEXT_LIST, "lane_vendor": TEXT, "metered": BOOLEAN, "work_kinds": WORK_KINDS, "launch_model": TEXT}}
 TIER_TABLE_ENTRY = {"type": "dict", "keys": {"task_type": TEXT, "tier": TEXT}, "optional": {"min_lines": INTEGER, "max_lines": INTEGER}}
 PAID_ALLOW_ENTRY = {"type": "dict", "keys": {"family": TEXT, "quota_group": TEXT, "model_prefix": TEXT}}
 MODEL_FAMILY_ENTRY = {"type": "dict", "keys": {"prefix": TEXT, "family": TEXT}}
-ROUTING = {"type": "dict", "keys": {"ratings": {"type": "list", "item": RATING, "unique": True}, "groups": GROUPS, "group_members": MEMBERS}, "optional": {"paid_accounts": PAID_REGISTER, "account_windows": WINDOWS, "group_sources": {"type": "map", "key": TEXT, "value": TEXT}, "disabled_models": {"type": "list", "item": {"type": "dict", "keys": {"model": TEXT, "source": TEXT}}, "unique": True}, "agent_placement_bans": {"type": "list", "item": {"type": "dict", "keys": {"agent": TEXT, "placement": TEXT, "source": TEXT}}, "unique": True}, "tier_table": {"type": "list", "item": TIER_TABLE_ENTRY}, "paid_allow": {"type": "list", "item": PAID_ALLOW_ENTRY}, "model_family": {"type": "list", "item": MODEL_FAMILY_ENTRY}}}
+SHADOW_ROUTING = {"type": "dict", "keys": {"enabled": BOOLEAN, "until": TEXT}, "optional": {"timeout_ms": INTEGER}}
+ROUTING = {"type": "dict", "keys": {"ratings": {"type": "list", "item": RATING, "unique": True}, "groups": GROUPS, "group_members": MEMBERS}, "optional": {"paid_accounts": PAID_REGISTER, "account_windows": WINDOWS, "group_sources": {"type": "map", "key": TEXT, "value": TEXT}, "disabled_models": {"type": "list", "item": {"type": "dict", "keys": {"model": TEXT, "source": TEXT}}, "unique": True}, "agent_placement_bans": {"type": "list", "item": {"type": "dict", "keys": {"agent": TEXT, "placement": TEXT, "source": TEXT}}, "unique": True}, "tier_table": {"type": "list", "item": TIER_TABLE_ENTRY}, "paid_allow": {"type": "list", "item": PAID_ALLOW_ENTRY}, "model_family": {"type": "list", "item": MODEL_FAMILY_ENTRY}, "shadow_routing": ANY}}
 
 NODE_STAGE = {"type": "dict", "keys": {"name": TEXT}}
 WRITER = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "actual_families": FAMILY_LIST, "verified": BOOLEAN, "actual_verified": BOOLEAN, "verified_by": TEXT, "status": TEXT, "model": TEXT, "served_model": TEXT}}
 NODE_DATA = {"type": "dict", "keys": {"repo_class": TEXT, "task_local_only": BOOLEAN, "no_model_read": {"type": "list", "item": TEXT, "unique": True}}}
 TASK_SIZE = {"type": "dict", "keys": {"estimate_lines": INTEGER}}
 REVIEW_ROLE = {"type": "str", "enum": {"blind_accept", "blind_cross_family", "blind_primary", "blind_secondary", "security"}}
-NODE = {"type": "dict", "keys": {"repo": TEXT, "data": NODE_DATA}, "optional": {"id": TEXT, "type": TEXT, "risk": TEXT, "round": INTEGER, "writer": WRITER, "review_role": REVIEW_ROLE, "remote_repo": TEXT, "target_repo": TEXT, "data_level": {"type": "str", "enum": {"normal", "phi", "local_only"}}, "work_kinds": WORK_KINDS, "acceptance": {"type": "list", "item": TEXT, "min": 1}, "stages": {"type": "list", "item": NODE_STAGE, "unique": True, "min": 1}, "stage": {"any_of": [TEXT, NODE_STAGE]}, "bundle_assign": BOOLEAN, "size": TASK_SIZE, "prior_writer_family": TEXT, "submit_state": TEXT, "status": TEXT, "unknown_submitted": BOOLEAN}}
+NODE = {"type": "dict", "keys": {"repo": TEXT, "data": NODE_DATA}, "optional": {"id": TEXT, "type": TEXT, "risk": TEXT, "round": INTEGER, "writer": WRITER, "review_role": REVIEW_ROLE, "remote_repo": TEXT, "target_repo": TEXT, "data_level": {"type": "str", "enum": {"normal", "phi", "local_only"}}, "work_kinds": WORK_KINDS, "observed_work_kinds": ANY, "observed_est_lines": ANY, "acceptance": {"type": "list", "item": TEXT, "min": 1}, "stages": {"type": "list", "item": NODE_STAGE, "unique": True, "min": 1}, "stage": {"any_of": [TEXT, NODE_STAGE]}, "bundle_assign": BOOLEAN, "size": TASK_SIZE, "prior_writer_family": TEXT, "submit_state": TEXT, "status": TEXT, "unknown_submitted": BOOLEAN}}
 STAGE_CONFIG = {"type": "dict", "keys": {"stages": LANES["keys"]["stages"]}, "optional": {"lanes": LANES["keys"]["lanes"]}}

@@ -36,6 +36,7 @@ import time
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from workro import schema
 from workro.scheduler_graph import GraphError, _shared_overlap, extract_shared_resources
 
 EXIT_OK = 0
@@ -156,6 +157,22 @@ def _spec_error_label(filename: str, spec: Mapping[str, Any]) -> str:
     return filename
 
 
+def _validate_observed_work_kinds(val: Any, label: str) -> List[str]:
+    if not schema.validate(val, schema.OBSERVED_WORK_KINDS_SCHEMA):
+        expected = ", ".join(sorted(schema.OBSERVED_WORK_KINDS))
+        raise ValueError(
+            f"{label}: invalid observed_work_kinds {val!r} "
+            f"(expected non-empty list of unique strings from {expected})"
+        )
+    return list(val)
+
+
+def _validate_observed_est_lines(val: Any, label: str) -> int:
+    if not schema.validate(val, schema.OBSERVED_EST_LINES_SCHEMA):
+        raise ValueError(f"{label}: invalid observed_est_lines {val!r}")
+    return val
+
+
 def _validate_optional_fields(spec: Mapping[str, Any], label: str) -> None:
     if "verify" in spec:
         _validate_str_list(spec["verify"], label, "verify", allow_empty=True)
@@ -166,6 +183,10 @@ def _validate_optional_fields(spec: Mapping[str, Any], label: str) -> None:
             raise ValueError(f"{label}: invalid data_level {val!r} (expected {expected})")
     if "risk" in spec:
         _validate_risk(spec["risk"], label)
+    if "observed_work_kinds" in spec:
+        _validate_observed_work_kinds(spec["observed_work_kinds"], label)
+    if "observed_est_lines" in spec:
+        _validate_observed_est_lines(spec["observed_est_lines"], label)
 
 
 def _spec_allowed_files(spec: Mapping[str, Any], label: str) -> List[str]:
@@ -538,8 +559,14 @@ def prepare_dependency_batch(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     for _, path, spec in specs:
-        if isinstance(spec, dict) and "risk" in spec:
-            _validate_risk(spec["risk"], _spec_error_label(path, spec))
+        if isinstance(spec, dict):
+            label = _spec_error_label(path, spec)
+            if "risk" in spec:
+                _validate_risk(spec["risk"], label)
+            if "observed_work_kinds" in spec:
+                _validate_observed_work_kinds(spec["observed_work_kinds"], label)
+            if "observed_est_lines" in spec:
+                _validate_observed_est_lines(spec["observed_est_lines"], label)
     if not any(isinstance(spec, dict) and (
         "depends_on" in spec or ("hard_deps" in spec and spec["hard_deps"] != [])
         or spec.get("type") == "vm_accept"
@@ -860,6 +887,10 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     for _, filename, spec in specs:
         if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
             raise ValueError(f"{filename}: invalid est_lines")
+        if "observed_work_kinds" in spec:
+            _validate_observed_work_kinds(spec["observed_work_kinds"], filename)
+        if "observed_est_lines" in spec:
+            _validate_observed_est_lines(spec["observed_est_lines"], filename)
         if "risk" in spec:
             _validate_risk(spec["risk"], _spec_error_label(filename, spec))
     spec_cli_levels, _ = preflight_batch_data_levels(
@@ -902,9 +933,15 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
             args.risk = spec.get("risk", a.risk)
             args.implement_placement = spec.get("placement_constraint", a.implement_placement)
             args.est_lines = spec.get("est_lines")
+            args.observed_work_kind = list(spec["observed_work_kinds"]) if "observed_work_kinds" in spec else None
+            args.observed_est_lines = spec.get("observed_est_lines")
             cmd = [str(driver), "--repo", a.repo, "--data-level", args.data_level,
                    "--task-file", args.task_file, "--title", args.title, "--run-id", rid]
-            for flag in ("allowed_file", "verify", "config_dir", "state_dir", "risk", "base_branch", "base_sha", "plan_file", "poll_interval", "timeout", "implement_placement", "est_lines"):
+            for flag in (
+                "allowed_file", "verify", "config_dir", "state_dir", "risk",
+                "base_branch", "base_sha", "plan_file", "poll_interval", "timeout",
+                "implement_placement", "est_lines", "observed_work_kind", "observed_est_lines",
+            ):
                 value = getattr(args, flag)
                 for item in (value if isinstance(value, list) else [value]):
                     if item is not None:
@@ -2028,6 +2065,10 @@ def emit_task_specs(
             if type(task["est_lines"]) is not int or task["est_lines"] < 0:
                 raise ValueError(f"{task_id}: invalid est_lines {task['est_lines']!r}")
             spec["est_lines"] = task["est_lines"]
+        if "observed_work_kinds" in task:
+            spec["observed_work_kinds"] = _validate_observed_work_kinds(task["observed_work_kinds"], task_id)
+        if "observed_est_lines" in task:
+            spec["observed_est_lines"] = _validate_observed_est_lines(task["observed_est_lines"], task_id)
 
         emitted_specs.append(spec)
 

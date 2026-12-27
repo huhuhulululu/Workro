@@ -27,7 +27,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from workro import exec_local, ledger, plan_check, policy, route, scopecheck
+from workro import exec_local, ledger, plan_check, policy, route, schema, scopecheck
 
 DECOMPOSE_NODE_TYPE = "diagnose"
 DECOMPOSE_NODE_ID = "intake-split-decompose"
@@ -164,6 +164,20 @@ def route_decompose(route_fn: RouteFn, node: Mapping[str, Any]) -> Dict[str, Any
     return dict(decision)
 
 
+def _sanitize_observed_task(task: Dict[str, Any]) -> None:
+    """Keep valid observation-only metadata on a task and drop invalid values safely."""
+    if "observed_work_kinds" in task:
+        raw_kinds = task["observed_work_kinds"]
+        if schema.validate(raw_kinds, schema.OBSERVED_WORK_KINDS_SCHEMA):
+            task["observed_work_kinds"] = list(raw_kinds)
+        else:
+            task.pop("observed_work_kinds", None)
+    if "observed_est_lines" in task:
+        raw_lines = task["observed_est_lines"]
+        if not schema.validate(raw_lines, schema.OBSERVED_EST_LINES_SCHEMA):
+            task.pop("observed_est_lines", None)
+
+
 def parse_plan_reply(reply: Any) -> Dict[str, Any]:
     """Accept a bare JSON object or a single fenced JSON block; anything else refuses."""
     if not isinstance(reply, str) or not reply.strip():
@@ -180,6 +194,9 @@ def parse_plan_reply(reply: Any) -> Dict[str, Any]:
         except RecursionError as exc:
             raise SplitRefused("invalid_plan_reply", "plan JSON is too deeply nested") from exc
         if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
+            for task in doc["tasks"]:
+                if isinstance(task, dict):
+                    _sanitize_observed_task(task)
             return doc
         raise SplitRefused("invalid_plan_reply", "decompose reply must be one JSON object with a 'tasks' list")
     raise SplitRefused("invalid_plan_reply", "decompose reply is not one plan JSON object")
@@ -351,6 +368,9 @@ def _check_candidate(
     """Run the plan check and the scope check; one refusal carries the findings of both."""
     # Keep the model's declared risk available when the order replaces its allowed files.
     tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
+    for task in tasks:
+        if isinstance(task, dict):
+            _sanitize_observed_task(task)
     candidate = {**plan, "tasks": tasks}
     notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
     plan_exc = _collect_plan_check(candidate, repo_path, auto_order=auto_order)

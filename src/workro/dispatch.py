@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, slots, vm_adapter
+from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
 from . import host_busy, host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
@@ -822,6 +822,35 @@ def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed)
     return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
 
 
+defer_shadow_routes = shadow_route.defer_shadow_routes
+flush_deferred_shadow_routes = shadow_route.flush_deferred_shadow_routes
+deferred_shadow_after_lock = shadow_route.deferred_shadow_after_lock
+
+
+def _extract_shadow_run_id(
+    node: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    target_id: Optional[str],
+) -> Optional[str]:
+    """Return a strict scalar run_id belonging only to this node/run, or None."""
+    if isinstance(node, Mapping):
+        for key in ("run_id", "graph"):
+            cand = node.get(key)
+            if shadow_route.is_safe_run_id(cand):
+                return cand
+    if isinstance(target_id, str) and target_id:
+        for ev in reversed(events):
+            if not isinstance(ev, Mapping):
+                continue
+            if ev.get("type") == "handover" or ev.get("node") != target_id:
+                continue
+            for key in ("run_id", "graph"):
+                cand = ev.get(key)
+                if shadow_route.is_safe_run_id(cand):
+                    return cand
+    return None
+
+
 def route_after_dispatch_failures(
     router: Callable[..., Dict[str, Any]],
     node: Mapping[str, Any],
@@ -865,6 +894,7 @@ def route_after_dispatch_failures(
         if exc.code == "config_dir_invalid": return blocked("seats_unreadable", task_id=target_id)
     extra.update(_load_arguments())
     state_dir = _held_ledger_dir(events)
+    shadow_lanes: Dict[str, str] = {}
     if caps is None:
         result = ask(config, by_lane, by_plane, required_reviewer_families)
     else:
@@ -873,6 +903,7 @@ def route_after_dispatch_failures(
         key = slot_key(state_dir or "", held.task, held.node, held.number, held.fence)
         kind = "light" if node.get("type") == "review" else "heavy"
         lanes = _live_lanes(config)
+        shadow_lanes = lanes
 
         def ask_free(required):
             """Ask until the router names a lane with a free seat, or none."""
@@ -929,6 +960,38 @@ def route_after_dispatch_failures(
     if not result.get("placement") and result.get("reason") in _CAP_WAIT_REASONS and isinstance(target_id, str):
         cap_reason = next((row.get("reason") for row in result.get("excluded") or () if row.get("reason") in _SEAT_CAP_REASONS), None)
         if cap_reason: _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason)
+    try:
+        shadow_run_id = _extract_shadow_run_id(node, events, target_id if isinstance(target_id, str) else None)
+        if full:
+            shadow_config, shadow_by_lane, shadow_by_plane = _present_full_lanes(
+                config, shadow_lanes or _live_lanes(config), full, by_lane, by_plane,
+            )
+            shadow_excluded = set(excluded | quota_lanes | set(full))
+        else:
+            shadow_config, shadow_by_lane, shadow_by_plane = config, by_lane, by_plane
+            shadow_excluded = set(excluded | quota_lanes)
+        raw_load_lane = extra.get("load_by_lane")
+        raw_load_plane = extra.get("load_by_plane")
+        shadow_route.submit_or_defer_shadow_route({
+            "node": node,
+            "config": shadow_config,
+            "snapshot": snapshot,
+            "now": now,
+            "live_result": result,
+            "state_dir": state_dir,
+            "run_id": shadow_run_id,
+            "attempt": attempt,
+            "inflight_by_lane": dict(shadow_by_lane),
+            "inflight_by_plane": dict(shadow_by_plane),
+            "load_by_lane": dict(raw_load_lane) if isinstance(raw_load_lane, Mapping) else None,
+            "load_by_plane": dict(raw_load_plane) if isinstance(raw_load_plane, Mapping) else None,
+            "excluded_lanes": shadow_excluded,
+            "review_excluded_families": tuple(review_excluded_families) if review_excluded_families else (),
+            "required_reviewer_families": required_reviewer_families,
+            "placement_constraint": placement_constraint,
+        })
+    except Exception:
+        pass
     return result
 
 
