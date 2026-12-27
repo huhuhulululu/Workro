@@ -53,7 +53,11 @@ if argv[0] == "run" and "stage_patch" in resp:
     subprocess.run(["git", "-C", stage, "apply", "--index", "-"],
                    input=resp["stage_patch"].encode(), check=True)
     tree = subprocess.check_output(["git", "-C", stage, "write-tree"], text=True).strip()
-    resp["out"]["stdout"] = json.dumps({{"scanned_tree": tree}})
+    proof = {{"scanned_tree": tree}}
+    if "--expected-model" in argv and "--expected-family" in argv:
+        proof["actual_model"] = argv[argv.index("--expected-model") + 1]
+        proof["actual_family"] = argv[argv.index("--expected-family") + 1]
+    resp["out"]["stdout"] = json.dumps(proof)
 sys.stdout.write(json.dumps(resp.get("out", {{}})))
 sys.exit(resp.get("rc", 0))
 """
@@ -95,7 +99,8 @@ class VMWriterSharedTestBase(CliFlowMixin, unittest.TestCase):
         self.entry.chmod(0o700)
         self.set_scenario(_default_scenario())
         self.write_local_exec()
-        _write_writer_config(self.config_dir)
+        key = _write_writer_config(self.config_dir)
+        key.with_suffix(".models").write_text("synthetic-model\ngpt-5.4\n", encoding="utf-8")
         self._n = 0
 
     # -- fixtures ---------------------------------------------------------------------------
@@ -612,7 +617,9 @@ class Item8RunArgumentsAndUnchangedPathsTests(VMWriterSharedTestBase):
         self.assertFalse(Path(stage).parent.exists())
         tarball = argv[argv.index("--tarball") + 1]
         self.assertEqual(Path(tarball).name, "attempt-1.tar.gz")
-        self.assertEqual(argv, ["run", HANDLE, "--task-id", "task-1-a1-f1", "--max-turns", "40", "--tarball", tarball,
+        self.assertEqual(argv, ["run", HANDLE, "--task-id", "task-1-a1-f1", "--max-turns", "40",
+                                "--expected-model", "gpt-5.4", "--expected-family", "openai",
+                                "--tarball", tarball,
                                 "--suite-cmd", vm_writer_cmd.build_vm_writer_suite_cmd(VERIFY),
                                 "--vm-writer", "--writer-spec", str(self.files_under(ledger, "specs")[0]),
                                 "--writer-stage", stage, "--timeout", "600"])
@@ -620,9 +627,14 @@ class Item8RunArgumentsAndUnchangedPathsTests(VMWriterSharedTestBase):
         acquire = next(c for c in self.vm_calls() if c["argv"][0] == "acquire")["argv"]
         self.assertIn("--task-id", acquire)
         self.assertIn("--vm-writer", acquire)
+        self.assertEqual(acquire[acquire.index("--expected-model") + 1], "gpt-5.4")
+        self.assertEqual(acquire[acquire.index("--expected-family") + 1], "openai")
 
     def test_old_entry_without_scan_proof_cannot_deliver(self) -> None:
-        for response in ({"patch": PATCH}, {"scanned_tree": "1" * 40}):
+        for response in (
+            {"patch": PATCH},
+            {"scanned_tree": "1" * 40, "actual_model": "gpt-5.4", "actual_family": "openai"},
+        ):
             with self.subTest(response=tuple(response)):
                 self.scenario(run={"rc": 0, "out": {"status": "exited", "exit_code": 0,
                                                      "stdout": json.dumps(response)}})

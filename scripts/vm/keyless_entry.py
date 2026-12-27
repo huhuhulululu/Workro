@@ -38,7 +38,16 @@ if _REPO_SRC not in sys.path:
 from workro import vm_keyscan
 from workro.keyallow import _is_strict_command
 from workro.policy import read_config_object
-from workro.vm_writer_cmd import VMWriterConfig, load_vm_writer_config
+from workro.vm_writer_cmd import (
+    VM_WRITER_IDENTITY_MISMATCH,
+    VM_WRITER_IDENTITY_MISSING,
+    VMWriterConfig,
+    build_vm_writer_launch_argv,
+    extract_vm_writer_receipt_identity,
+    load_vm_writer_config,
+    resolve_vm_writer_observed_identity,
+    verify_vm_writer_identity,
+)
 from workro.vm_adapter import (
     DEFAULT_ACQUIRE_TIMEOUT_S,
     DENY_HTTP_CODES,
@@ -579,6 +588,48 @@ _REMOTE_WRITER_RUN_PY = (
     "tail = [b'']\n"
     "key_hit = []\n"
     "read_complete = []\n"
+    "obs_models = []\n"
+    "obs_families = []\n"
+    "def _rec_obs(bucket, val, cap):\n"
+    "    item = val.strip() if type(val) is str else ''\n"
+    "    if len(item) > cap: item = ''\n"
+    "    if item not in bucket and len(bucket) < 16: bucket.append(item)\n"
+    "def _obs_obj(obj):\n"
+    "    if type(obj) is not dict: return\n"
+    "    for k in ('actual_model', 'model'):\n"
+    "        if k in obj: _rec_obs(obs_models, obj[k], 256)\n"
+    "    for k in ('actual_family', 'family'):\n"
+    "        if k in obj: _rec_obs(obs_families, obj[k], 64)\n"
+    "    mu = obj.get('modelUsage')\n"
+    "    if type(mu) is dict:\n"
+    "        for mk in mu: _rec_obs(obs_models, mk, 256)\n"
+    "    msg = obj.get('message')\n"
+    "    if type(msg) is dict:\n"
+    "        if 'model' in msg: _rec_obs(obs_models, msg['model'], 256)\n"
+    "        if 'family' in msg: _rec_obs(obs_families, msg['family'], 64)\n"
+    "def _obs_json(raw_b):\n"
+    "    s = raw_b.strip()\n"
+    "    if not s or not s.startswith(b'{') or not s.endswith(b'}'): return\n"
+    "    try: obj = json.loads(s.decode('utf-8'))\n"
+    "    except (UnicodeDecodeError, ValueError, RecursionError): return\n"
+    "    _obs_obj(obj)\n"
+    "def _obs_text_fallback(raw_b):\n"
+    "    txt = raw_b.decode('utf-8', 'replace')\n"
+    "    st_txt = txt.strip()\n"
+    "    if st_txt.startswith('{') and st_txt.endswith('}'):\n"
+    "        try: _obs_obj(json.loads(st_txt)); return\n"
+    "        except (ValueError, RecursionError): pass\n"
+    "    dec = json.JSONDecoder()\n"
+    "    pos = 0\n"
+    "    tried = 0\n"
+    "    while tried < 32:\n"
+    "        idx = txt.find('{', pos)\n"
+    "        if idx < 0: break\n"
+    "        tried += 1\n"
+    "        try: obj, end = dec.raw_decode(txt, idx)\n"
+    "        except (ValueError, RecursionError): pos = idx + 1; continue\n"
+    "        _obs_obj(obj)\n"
+    "        pos = end\n"
     "def _has_large(blk, lkey, loffs):\n"
     "    if len(blk) < 24: return False\n"
     "    bl = len(blk)\n"
@@ -658,12 +709,21 @@ _REMOTE_WRITER_RUN_PY = (
     "    return compact != nows and _has_hex_run(compact)\n"
     "def _read_out():\n"
     "    raw_tail = nows_tail = nonul_tail = path_tail = b''\n"
+    "    line_buf = bytearray()\n"
+    "    doc_buf = bytearray()\n"
+    "    doc_over = False\n"
+    "    line_over = False\n"
     "    while True:\n"
     "        try:\n"
     "            chunk = proc.stdout.read(4096)\n"
     "        except (OSError, ValueError):\n"
     "            return\n"
     "        if not chunk:\n"
+    "            if gateway and not key_hit:\n"
+    "                if line_buf and not line_over:\n"
+    "                    _obs_json(bytes(line_buf))\n"
+    "                if not obs_models and not obs_families and not doc_over and doc_buf:\n"
+    "                    _obs_text_fallback(bytes(doc_buf))\n"
     "            read_complete.append(True)\n"
     "            return\n"
     "        if gateway and not key_hit:\n"
@@ -674,12 +734,34 @@ _REMOTE_WRITER_RUN_PY = (
     "            path_buf = path_tail + nows_chunk.replace(b'/', b'')\n"
     "            if _matches_views(raw_buf, nows_buf, nonul_buf, path_buf):\n"
     "                key_hit.append(True)\n"
+    "                obs_models.clear()\n"
+    "                obs_families.clear()\n"
+    "                line_buf.clear()\n"
+    "                doc_buf.clear()\n"
     "                raw_tail = nows_tail = nonul_tail = path_tail = b''\n"
     "            else:\n"
     "                raw_tail = raw_buf[-ov_len:]\n"
     "                nows_tail = nows_buf[-ov_len:]\n"
     "                nonul_tail = nonul_buf[-ov_len:]\n"
     "                path_tail = path_buf[-ov_len:]\n"
+    "                if not doc_over:\n"
+    "                    if len(doc_buf) + len(chunk) <= 262144:\n"
+    "                        doc_buf.extend(chunk)\n"
+    "                    else:\n"
+    "                        doc_over = True\n"
+    "                        doc_buf.clear()\n"
+    "                for part in chunk.splitlines(True):\n"
+    "                    if part.endswith(b'\\n'):\n"
+    "                        if not line_over and len(line_buf) + len(part) <= 65536:\n"
+    "                            line_buf.extend(part)\n"
+    "                            _obs_json(bytes(line_buf))\n"
+    "                        line_buf.clear()\n"
+    "                        line_over = False\n"
+    "                    elif not line_over and len(line_buf) + len(part) <= 65536:\n"
+    "                        line_buf.extend(part)\n"
+    "                    else:\n"
+    "                        line_buf.clear()\n"
+    "                        line_over = True\n"
     "        tail[0] = (tail[0] + chunk)[-8192:]\n"
     "reader = None\n"
     "if proc is not None:\n"
@@ -710,6 +792,9 @@ _REMOTE_WRITER_RUN_PY = (
     "    st = {'status': 'exited', 'exit_code': rc}\n"
     "if gateway:\n"
     "    st.update(key_hit=bool(key_hit), read_complete=bool(read_complete))\n"
+    "    if not key_hit:\n"
+    "        if obs_models: st['observed_models'] = obs_models\n"
+    "        if obs_families: st['observed_families'] = obs_families\n"
     "tmp_status = status_path + '.tmp'\n"
     "sfd = os.open(tmp_status, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n"
     "with os.fdopen(sfd, 'w', encoding='utf-8') as sfh:\n"
@@ -769,6 +854,11 @@ _REMOTE_WRITER_FINISH_PY = (
     "        return (126, None)\n"
     "    if gateway:\n"
     "        report['key_hit'] = wstat.get('key_hit')\n"
+    "        if not wstat.get('key_hit'):\n"
+    "            if type(wstat.get('observed_models')) is list:\n"
+    "                report['observed_models'] = wstat['observed_models']\n"
+    "            if type(wstat.get('observed_families')) is list:\n"
+    "                report['observed_families'] = wstat['observed_families']\n"
     "    if wstat.get('status') == 'killed':\n"
     "        write_err(writer_tail)\n"
     "        sig = wstat.get('signal')\n"
@@ -2050,15 +2140,21 @@ def _emit_run_result(
     invalid_utf8: bool = False, stdout: str = "", stderr: str = "", error: str = "",
     duration_ms: Optional[int] = None, raw_rc: Optional[int] = None,
     http_status: Optional[int] = None,
+    actual_model: Optional[str] = None, actual_family: Optional[str] = None,
 ) -> int:
-    return _emit({
+    payload: Dict[str, Any] = {
         "status": status, "exit_code": exit_code, "signal": signal_val,
         "timed_out": timed_out, "oom_killed": oom_killed,
         "truncated": truncated, "invalid_utf8": invalid_utf8,
         "stdout": stdout, "stderr": stderr, "error": error,
         "duration_ms": duration_ms, "raw_rc": raw_rc, "http_status": http_status,
         "ambiguous": False,
-    }, 0)
+    }
+    if actual_model is not None:
+        payload["actual_model"] = actual_model
+    if actual_family is not None:
+        payload["actual_family"] = actual_family
+    return _emit(payload, 0)
 
 
 def _decode_job_wait(raw: bytes, provider: str) -> Optional[Dict[str, Any]]:
@@ -2173,9 +2269,8 @@ def _write_writer_key(argv: Sequence[str], key: bytearray, deadline: float) -> T
     return False, http, retry
 
 
-def _claude_job(root: str, path: str, cfg: VMWriterConfig, turns: str) -> str:
-    command = [path, "-p", "--model", cfg.model, "--setting-sources", "", "--strict-mcp-config",
-               "--max-turns", turns, "--permission-mode", "acceptEdits", "--no-session-persistence"]
+def _claude_job(root: str, path: str, cfg: VMWriterConfig, turns: str, *, json_output: bool = False) -> str:
+    command = build_vm_writer_launch_argv(path, cfg, turns, json_output=json_output)
     return "exec " + shlex.join([
         "env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "sh", "-c", _REMOTE_CLAUDE_START, "writer", root,
         "python3", "-I", "-B", "-c", _REMOTE_WRITER_RUN_PY, root, json.dumps(command), cfg.gateway_base_url,
@@ -2338,6 +2433,10 @@ def _format_writer_failure_reason(result: Dict[str, Any]) -> str:
     return prefix
 
 
+_REQUIRED_WRITER_REPORT_KEYS = frozenset({"writer_status_read", "key_hit", "output_b64", "patch_b64"})
+_OPTIONAL_WRITER_REPORT_KEYS = frozenset({"observed_models", "observed_families", "actual_model", "actual_family"})
+
+
 def _scan_writer_return(
     stage: str, result: Dict[str, Any], report: Dict[str, Any], key: bytearray, deadline: float,
     matcher: Optional[vm_keyscan._KeyMatcher] = None,
@@ -2361,11 +2460,29 @@ def _scan_writer_return(
                 return None, failed
             if active_matcher.matches(data):
                 return None, "vm_writer_key_hit_rotate_key"
+        for opt_list_key in ("observed_models", "observed_families"):
+            if opt_list_key in report:
+                val = report[opt_list_key]
+                if type(val) is not list or len(val) > 16 or any(type(item) is not str for item in val):
+                    return None, failed
+                for item in val:
+                    if active_matcher.matches(item.encode("utf-8")):
+                        return None, "vm_writer_key_hit_rotate_key"
+        for opt_str_key in ("actual_model", "actual_family"):
+            if opt_str_key in report:
+                val = report[opt_str_key]
+                if type(val) is not str:
+                    return None, failed
+                if active_matcher.matches(val.encode("utf-8")):
+                    return None, "vm_writer_key_hit_rotate_key"
         if report.get("output_overflow"):
             return None, failed
         if not _successful_exec(result):
             return None, _format_writer_failure_reason(result)
-        if len(outputs) != 2 or set(report) != {"writer_status_read", "key_hit", "output_b64", "patch_b64"}:
+        report_keys = set(report)
+        if (len(outputs) != 2
+                or not _REQUIRED_WRITER_REPORT_KEYS.issubset(report_keys)
+                or not report_keys.issubset(_REQUIRED_WRITER_REPORT_KEYS | _OPTIONAL_WRITER_REPORT_KEYS)):
             return None, failed
         patch = decode_patch_b64(report["patch_b64"])
         if not patch:
@@ -2396,6 +2513,33 @@ def _scan_writer_return(
     finally:
         if own_matcher:
             active_matcher.close()
+
+
+def _resolve_report_identity(report: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Extract and validate observed writer (model, family) strictly from the VM report."""
+    models: List[str] = []
+    families: List[str] = []
+    if "actual_model" in report and type(report["actual_model"]) is str:
+        models.append(report["actual_model"])
+    if "observed_models" in report and type(report["observed_models"]) is list:
+        for item in report["observed_models"]:
+            if type(item) is str and item not in models:
+                models.append(item)
+    if "actual_family" in report and type(report["actual_family"]) is str:
+        families.append(report["actual_family"])
+    if "observed_families" in report and type(report["observed_families"]) is list:
+        for item in report["observed_families"]:
+            if type(item) is str and item not in families:
+                families.append(item)
+    if not models and not families:
+        outputs = report.get("output_b64")
+        if type(outputs) is list and outputs and type(outputs[0]) is str:
+            writer_bytes = decode_patch_b64(outputs[0])
+            if writer_bytes:
+                ext_models, ext_families = extract_vm_writer_receipt_identity(writer_bytes)
+                models.extend(ext_models)
+                families.extend(ext_families)
+    return resolve_vm_writer_observed_identity(models, families)
 
 
 def _run_writer_mode(
@@ -2694,7 +2838,12 @@ def _run_writer_mode(
                 return _quiet_stop(code, retry, "push_cooldown")
             if prompt_rc != 0:
                 return _refuse_start("writer_prompt_failed")
-            writer_wrapper = _claude_job(remote_root, cli, config, args.max_turns)
+            expected_model = getattr(args, "expected_model", None)
+            expected_family = getattr(args, "expected_family", None)
+            writer_wrapper = _claude_job(
+                remote_root, cli, config, args.max_turns,
+                json_output=(expected_model is not None or expected_family is not None),
+            )
             try:
                 key = _read_writer_key(config)
             except ValueError as exc:
@@ -2892,6 +3041,48 @@ def _run_writer_mode(
             clear_run_claim()
             if not tree:
                 return _emit_run_err(error, 4)
+            expected_model = getattr(args, "expected_model", None)
+            expected_family = getattr(args, "expected_family", None)
+            require_identity = expected_model is not None or expected_family is not None
+            actual_model, actual_family, id_err = _resolve_report_identity(report)
+            if require_identity:
+                if id_err is not None:
+                    return _emit_run_err(id_err, 4)
+                ok, verify_err, canon_model, canon_family = verify_vm_writer_identity(
+                    expected_model=expected_model,
+                    expected_family=expected_family,
+                    actual_model=actual_model,
+                    actual_family=actual_family,
+                )
+                if not ok or not canon_model or not canon_family:
+                    return _emit_run_err(verify_err or VM_WRITER_IDENTITY_MISMATCH, 4)
+                proof: Dict[str, Any] = {
+                    "scanned_tree": tree,
+                    "actual_model": canon_model,
+                    "actual_family": canon_family,
+                }
+                return _emit_run_result(
+                    status="exited",
+                    exit_code=0,
+                    stdout=json.dumps(proof),
+                    duration_ms=_elapsed_ms(),
+                    actual_model=canon_model,
+                    actual_family=canon_family,
+                )
+            if id_err is None and actual_model and actual_family:
+                proof = {
+                    "scanned_tree": tree,
+                    "actual_model": actual_model,
+                    "actual_family": actual_family,
+                }
+                return _emit_run_result(
+                    status="exited",
+                    exit_code=0,
+                    stdout=json.dumps(proof),
+                    duration_ms=_elapsed_ms(),
+                    actual_model=actual_model,
+                    actual_family=actual_family,
+                )
             return _emit_run_result(status="exited", exit_code=0, stdout=json.dumps({"scanned_tree": tree}),
                                     duration_ms=_elapsed_ms())
         if f_st != "exited" or f_parsed.get("exit_code") != 0:
@@ -3270,6 +3461,8 @@ def _build_parser() -> _JsonArgumentParser:
         command.add_argument("--vm-writer", action="store_true")
         command.add_argument("--task-id")
         command.add_argument("--max-turns")
+        command.add_argument("--expected-model")
+        command.add_argument("--expected-family")
     p_rel = sub.add_parser("release", add_help=False)
     p_rel.add_argument("handle")
     p_rel.add_argument("--delete-timeout", dest="delete_timeout", default=None)
@@ -3290,10 +3483,17 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
                 or "\x00" in writer_cmd
             )
         )
+        exp_model = getattr(parsed, "expected_model", None)
+        exp_family = getattr(parsed, "expected_family", None)
+        bad_expected = (
+            (not parsed.vm_writer and (exp_model is not None or exp_family is not None))
+            or any(opt is not None and _has_control_chars(opt) for opt in (exp_model, exp_family))
+        )
         if ((parsed.task_id is not None and (len(parsed.task_id) > MAX_VM_TASK_ID_LEN
                 or not _SAFE_TASK_ID_RE.fullmatch(parsed.task_id) or getattr(parsed, "task", None) is not None))
                 or _parse_int_range(parsed.max_turns, 1, 1, max(VM_WRITER_TURN_BUDGETS.values())) is None
-                or bad_writer_cmd):
+                or bad_writer_cmd
+                or bad_expected):
             return None, None, (_emit_run_err("invalid_writer_args", 2) if verb == "run" else
                                 _emit({"status": "denied", "reason": "invalid_writer_args"}, 2))
     if verb == "acquire":
@@ -3404,8 +3604,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config_dir = os.environ.get("WORKRO_CONFIG_DIR", "")
         if not os.path.isabs(config_dir):
             return err_out("vm_writer_config_invalid")
+        exp_model = getattr(parsed, "expected_model", None)
+        exp_family = getattr(parsed, "expected_family", None)
+        require_expected = exp_model is not None or exp_family is not None
         try:
-            parsed.writer_config = load_vm_writer_config(Path(config_dir), os.environ.get("PROVIDER_REPO"))
+            parsed.writer_config = load_vm_writer_config(
+                Path(config_dir),
+                os.environ.get("PROVIDER_REPO"),
+                expected_model=exp_model,
+                expected_family=exp_family,
+                require_expected=require_expected,
+            )
         except ValueError as exc:
             return err_out(str(exc))
         if verb in ("acquire", "run"):

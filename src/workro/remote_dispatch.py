@@ -2460,7 +2460,13 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         except (ValueError, OSError):
             return _done(dispatch, "rejected", "vm_entry_failed")
         try:
-            writer_config = vm_writer_cmd.load_vm_writer_config(lease.config_dir, repo_path)
+            writer_config = vm_writer_cmd.load_vm_writer_config(
+                lease.config_dir,
+                repo_path,
+                expected_model=dispatch.model,
+                expected_family=dispatch.family,
+                require_expected=True,
+            )
         except ValueError as exc:
             return _done(dispatch, "rejected", str(exc))
         assert initial_policy_snap is not None
@@ -2555,12 +2561,53 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
                 owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
                 on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
+                expected_model=dispatch.model, expected_family=dispatch.family, require_identity=True,
             )
         except (OSError, ValueError):
             # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
             res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
         finally:
             _unlink_quiet(tarball)
+        if res.status == "succeeded":
+            id_ok, id_reason, canon_model, canon_family = vm_writer_cmd.verify_vm_writer_identity(
+                expected_model=dispatch.model,
+                expected_family=dispatch.family,
+                actual_model=res.actual_model,
+                actual_family=res.actual_family,
+            )
+            if not id_ok or not canon_model or not canon_family:
+                res = dataclasses.replace(
+                    res,
+                    status="failed",
+                    reason=id_reason or vm_writer_cmd.VM_WRITER_IDENTITY_MISSING,
+                    receipt=None,
+                    delivery=None,
+                    actual_model=canon_model,
+                    actual_family=canon_family,
+                )
+            else:
+                res = dataclasses.replace(res, actual_model=canon_model, actual_family=canon_family)
+        if (lease.last_acquire is not None
+                and lease.last_acquire.status == "leased"
+                and not lease.last_acquire._consumed):
+            try:
+                rel = lease.release(lease.last_acquire, timeout=writer.cleanup_timeout_s)
+                if rel.status == "released":
+                    res = dataclasses.replace(res, released=True)
+            except (OSError, ValueError):
+                pass
+        elif (lease.last_acquire is None and lease.last_release is None
+              and not res.released and res.contract_lease is not None
+              and vm_adapter._clean_token(res.contract_lease.holder)):
+            try:
+                rel = lease.release(
+                    vm_adapter.LeaseResult("leased", handle=res.contract_lease.holder),
+                    timeout=writer.cleanup_timeout_s,
+                )
+                if rel.status == "released":
+                    res = dataclasses.replace(res, released=True)
+            except (OSError, ValueError):
+                pass
         if state["submitted"] is None:
             # The submit append raised and the ledger could not be read back then: read it again now.
             state["submitted"] = _rows_landed_state(ledger, [_submit_row(dispatch, placement, ts, **submit_kw)[1]])
@@ -2572,16 +2619,23 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
 
     submitted is None when a submit append raised and whether its row landed is still unknown: the
     slot is then held like an uncertain VM."""
+    from . import vm_writer_cmd
+
     leased, vm_uncertain = lease.vm_state(res)
     if submitted is None:
         vm_uncertain = True
+    identity_reasons = (
+        vm_writer_cmd.VM_WRITER_IDENTITY_MISSING,
+        vm_writer_cmd.VM_WRITER_IDENTITY_MISMATCH,
+    )
     code = (
         res.reason
         if res.reason in {vm_adapter.VM_LEASE_RUNTIME_EXCEEDED_REASON, "vm_writer_key_hit_rotate_key",
                           "vm_writer_config_invalid", "vm_writer_image_invalid",
                           "vm_writer_key_invalid", "vm_writer_key_has_slash",
                           "vm_writer_model_not_allowed", "vm_writer_cli_unverified",
-                          "vm_writer_key_write_failed", "vm_writer_scan_unconfirmed"}
+                          "vm_writer_key_write_failed", "vm_writer_scan_unconfirmed",
+                          *identity_reasons}
         else _VM_WRITER_STATUS_REASONS.get(res.status, "vm_writer_failed")
     )
     detail = _vm_provider_text(res.reason, res.detail)
@@ -2607,12 +2661,34 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
                     rows.append(_worker_release_row(dispatch, placement, ts, sample_ref=vm_task_id, reason="vm_released"))
                 _append_terminal_rows(ledger, rows)
                 return _done(dispatch, "rejected", reason, **common)
+            if res.status == "failed" and code in identity_reasons:
+                _append_terminal_rows(
+                    ledger,
+                    _failed_terminal_rows(
+                        dispatch, placement, ts, _vm_ledger_reason(code, detail),
+                        sample_ref=vm_task_id, branch=branch_out, exit_code=1,
+                        before_submit=True,
+                        worker_release_reason=("vm_released" if res.released else None),
+                    ),
+                )
+                return _done(dispatch, "failed", code, dispatch_id=vm_task_id, exit_code=1, **common)
             _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, _vm_ledger_reason(code, detail))])
             return _done(dispatch, "before_submit_point", code, **common)
         delivery = res.delivery
         if res.status == "succeeded" and delivery is not None and delivery.ok and delivery.sha:
-            _append_terminal_rows(ledger, _completed_terminal_rows(sub, placement, ts, sample_ref=vm_task_id, branch=branch_out, commit=delivery.sha, worker_release_reason="vm_released"))
-            return _done(sub, "completed", None, dispatch_id=vm_task_id, exit_code=0, **common)
+            if not (isinstance(res.actual_model, str) and res.actual_model
+                    and isinstance(res.actual_family, str) and res.actual_family):
+                code = vm_writer_cmd.VM_WRITER_IDENTITY_MISSING
+                detail = _vm_provider_text(code, res.detail)
+            else:
+                _append_terminal_rows(ledger, _completed_terminal_rows(sub, placement, ts, sample_ref=vm_task_id, branch=branch_out, commit=delivery.sha, worker_release_reason="vm_released"))
+                receipt_meta = {
+                    "actual_model": res.actual_model,
+                    "actual_family": res.actual_family,
+                    "commit": delivery.sha,
+                    "branch": branch_out,
+                }
+                return _done(sub, "completed", None, dispatch_id=vm_task_id, exit_code=0, receipt=receipt_meta, **common)
         _append_terminal_rows(ledger, _failed_terminal_rows(sub, placement, ts, _vm_ledger_reason(code, detail), sample_ref=vm_task_id, branch=branch_out, exit_code=1, worker_release_reason="vm_released"))
         return _done(sub, "failed", code, dispatch_id=vm_task_id, exit_code=1, **common)
     except (_ledger.LedgerError, OSError):

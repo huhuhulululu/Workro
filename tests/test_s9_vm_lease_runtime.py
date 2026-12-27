@@ -84,9 +84,15 @@ elif len(args) >= 2 and args[1] == "exec-json":
     if "verified_claude" in args[-1]:
         stdout_text = json.dumps({"verified_claude": "/synthetic/claude"})
     elif "writer.status.json" in args[-1]:
-        patch = json.loads(stdout_text)["patch"].encode()
-        stdout_text = json.dumps({"writer_status_read": True, "key_hit": False, "output_b64": ["", ""],
-                                  "patch_b64": base64.b64encode(patch).decode()})
+        doc = json.loads(stdout_text)
+        patch = doc["patch"].encode()
+        report = {"writer_status_read": True, "key_hit": False, "output_b64": ["", ""],
+                  "patch_b64": base64.b64encode(patch).decode()}
+        if "actual_model" in doc:
+            report["actual_model"] = doc["actual_model"]
+        if "actual_family" in doc:
+            report["actual_family"] = doc["actual_family"]
+        stdout_text = json.dumps(report)
     elif "workro-run-" in args[-1]:
         stdout_text = json.dumps({"root": str(root / "workro-run-fixture")})
     print(json.dumps({
@@ -401,7 +407,12 @@ class VMLeaseRuntimeTests(VMLeaseRuntimeTestBase):
         ).strip()
         subprocess.run(["git", "-C", str(self.base), "push", "-q", str(self.bare), "HEAD:refs/heads/main"], check=True)
 
-        (self.root / "exec_stdout.txt").write_text(json.dumps({"patch": _PATCH_TEXT}) + "\n", encoding="utf-8")
+        (self.root / "exec_stdout.txt").write_text(
+            json.dumps({"patch": _PATCH_TEXT, "actual_model": "gpt-5.4", "actual_family": "openai"}) + "\n",
+            encoding="utf-8",
+        )
+        writer_cfg = json.loads((self.cfg_dir / "vm-writer.json").read_text(encoding="utf-8"))
+        Path(writer_cfg["key_file"] + ".models").write_text("synthetic-model\ngpt-5.4\n", encoding="utf-8")
         write_repo_policy(self.cfg_dir, "example/repo", local_only=False)
         (self.cfg_dir / "config.json").write_text(
             json.dumps({

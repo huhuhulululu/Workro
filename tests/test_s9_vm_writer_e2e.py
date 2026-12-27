@@ -48,7 +48,7 @@ if (os.environb.get(b"ANTHROPIC_API_KEY") != expected
         or args[0] != "-p" or "--strict-mcp-config" not in args
         or args[args.index("--setting-sources") + 1] != ""
         or args[args.index("--max-turns") + 1] != "40"
-        or args[args.index("--model") + 1] != "synthetic-model"
+        or args[args.index("--model") + 1] != "gpt-5.4"
         or "make answer() return 42" not in sys.stdin.read()):
     sys.exit(72)
 
@@ -82,6 +82,10 @@ elif case == "spec":
         sys.stderr.buffer.write(base64.b64decode(spec["stderr_b64"]))
     if "stdout_b64" in spec:
         sys.stdout.buffer.write(base64.b64decode(spec["stdout_b64"]))
+    else:
+        sys.stdout.write(json.dumps({"actual_model": "gpt-5.4", "actual_family": "openai"}) + "\n")
+else:
+    sys.stdout.write(json.dumps({"actual_model": "gpt-5.4", "actual_family": "openai"}) + "\n")
 '''
 
 
@@ -154,6 +158,9 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
         self.key = _write_writer_config(self.config_dir, prefix=prefix)
         self.config = self.config_dir / "vm-writer.json"
         self.settings = json.loads(self.config.read_text())
+        self.settings["model"] = "gpt-5.4"
+        self.config.write_text(json.dumps(self.settings), encoding="utf-8")
+        self.key.with_suffix(".models").write_text("gpt-5.4\n", encoding="utf-8")
         self.scenario_doc = _default_provider_cfg()
         self.scenario_doc["exec_json"] = {"run_wrapper_locally": True}
         self.provider, self.provider_cfg, self.provider_state = _write_fake_provider(self.root, self.scenario_doc)
