@@ -1802,9 +1802,15 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
 
     def test_p1_3_unrelated_phi_handover_never_leaks_into_task_a_shadow_log_and_runs_outside_lock(self) -> None:
         """Route A -> intake PHI B -> route A: zero bytes of B in A shadow log, and shadow runs outside ledger lock."""
-        live_now = datetime.now(timezone.utc).isoformat()
+        pinned_dt = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+
+        class _PinnedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return pinned_dt if tz is not None else pinned_dt.replace(tzinfo=None)
+
         config_on, snapshot = _build_synthetic_env(
-            now=live_now,
+            now=NOW_ACTIVE,
             shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
         )
         cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
@@ -1860,6 +1866,7 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
 
         def _route_task_a() -> int:
             with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(cfg_dir), "WORKRO_STATE_DIR": str(state_dir)}, clear=False), \
+                 patch.object(cli, "datetime", _PinnedDatetime), \
                  patch.object(cli, "load_config", return_value=copy.deepcopy(config_on)), \
                  patch("workro.readings.snapshot", return_value=copy.deepcopy(snapshot)), \
                  patch("workro.keyallow.make_key_allow_provider", return_value=lambda *_a, **_k: []), \

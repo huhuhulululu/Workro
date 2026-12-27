@@ -8,6 +8,7 @@ effects on live routing, seats, quota holds, or the ledger.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 import copy
 from datetime import date, datetime, timezone
 import fnmatch
@@ -19,10 +20,11 @@ from pathlib import Path
 import re
 import stat
 import threading
+from threading import local as _thread_local
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from . import plan_check, policy, remote_dispatch, route, vm_adapter
+from . import plan_check, policy, route
 from .schema import ALLOWED_WORK_KINDS, MAX_OBSERVED_EST_LINES, OBSERVED_WORK_KINDS
 
 DEFAULT_SHADOW_UNTIL = "2027-01-31"
@@ -33,6 +35,7 @@ SHADOW_KILL_SWITCH_ENV = "WORKRO_SHADOW_ROUTE"
 _ENV_DISABLED_VALUES = frozenset({"0", "false", "off", "no", "disabled"})
 _MAX_SHADOW_INFLIGHT = 4
 _SHADOW_SEMAPHORE = threading.BoundedSemaphore(_MAX_SHADOW_INFLIGHT)
+_SHADOW_DEFER = _thread_local()
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 SHADOW_LOG_FILENAME = "shadow-route.jsonl"
 SHADOW_LOG_FIELDS: Tuple[str, ...] = (
@@ -618,6 +621,9 @@ def _has_heavy_verify(
             kinds.extend(x for x in raw if type(x) is str)
     if "host_verify" in kinds:
         return True
+
+    from . import remote_dispatch, vm_adapter
+
     if any(k in vm_adapter._UNSUITABLE_TASK_KINDS for k in kinds):
         return True
 
@@ -1278,3 +1284,50 @@ def maybe_run_shadow_route(
         return record
     except Exception:
         return None
+
+
+@contextmanager
+def defer_shadow_routes(queue: List[Dict[str, Any]], *, state_dir: Optional[str] = None):
+    """Collect post-route shadow invocations in ``queue`` so they run outside a held lock."""
+    prev_queue = getattr(_SHADOW_DEFER, "queue", None)
+    prev_state_dir = getattr(_SHADOW_DEFER, "state_dir", None)
+    _SHADOW_DEFER.queue = queue
+    _SHADOW_DEFER.state_dir = state_dir
+    try:
+        yield queue
+    finally:
+        _SHADOW_DEFER.queue = prev_queue
+        _SHADOW_DEFER.state_dir = prev_state_dir
+
+
+def flush_deferred_shadow_routes(queue: Sequence[Mapping[str, Any]]) -> None:
+    """Execute deferred shadow route evaluations strictly outside the ledger lock."""
+    for item in queue:
+        try:
+            maybe_run_shadow_route(**item)
+        except Exception:
+            pass
+
+
+@contextmanager
+def deferred_shadow_after_lock(lock_cm: Any, *, state_dir: Optional[str] = None):
+    """Hold ``lock_cm`` during routing, deferring shadow evaluation until after the lock releases."""
+    queue: List[Dict[str, Any]] = []
+    try:
+        with lock_cm, defer_shadow_routes(queue, state_dir=state_dir):
+            yield
+    finally:
+        if queue:
+            flush_deferred_shadow_routes(queue)
+
+
+def submit_or_defer_shadow_route(kwargs: Mapping[str, Any]) -> None:
+    """Queue shadow route kwargs when inside ``defer_shadow_routes``, else run immediately."""
+    defer_queue = getattr(_SHADOW_DEFER, "queue", None)
+    payload = dict(kwargs)
+    if not payload.get("state_dir"):
+        payload["state_dir"] = getattr(_SHADOW_DEFER, "state_dir", None)
+    if isinstance(defer_queue, list):
+        defer_queue.append(payload)
+    else:
+        maybe_run_shadow_route(**payload)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
@@ -14,7 +14,6 @@ import shutil
 import stat
 import sys
 import tempfile
-from threading import local as _thread_local
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -823,42 +822,9 @@ def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed)
     return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
 
 
-_SHADOW_DEFER = _thread_local()
-
-
-@contextmanager
-def defer_shadow_routes(queue: List[Dict[str, Any]], *, state_dir: Optional[str] = None):
-    """Collect post-route shadow invocations in ``queue`` so they run outside a held lock."""
-    prev_queue = getattr(_SHADOW_DEFER, "queue", None)
-    prev_state_dir = getattr(_SHADOW_DEFER, "state_dir", None)
-    _SHADOW_DEFER.queue = queue
-    _SHADOW_DEFER.state_dir = state_dir
-    try:
-        yield queue
-    finally:
-        _SHADOW_DEFER.queue = prev_queue
-        _SHADOW_DEFER.state_dir = prev_state_dir
-
-
-def flush_deferred_shadow_routes(queue: Sequence[Mapping[str, Any]]) -> None:
-    """Execute deferred shadow route evaluations strictly outside the ledger lock."""
-    for item in queue:
-        try:
-            shadow_route.maybe_run_shadow_route(**item)
-        except Exception:
-            pass
-
-
-@contextmanager
-def deferred_shadow_after_lock(lock_cm: Any, *, state_dir: Optional[str] = None):
-    """Hold ``lock_cm`` during routing, deferring shadow evaluation until after the lock releases."""
-    queue: List[Dict[str, Any]] = []
-    try:
-        with lock_cm, defer_shadow_routes(queue, state_dir=state_dir):
-            yield
-    finally:
-        if queue:
-            flush_deferred_shadow_routes(queue)
+defer_shadow_routes = shadow_route.defer_shadow_routes
+flush_deferred_shadow_routes = shadow_route.flush_deferred_shadow_routes
+deferred_shadow_after_lock = shadow_route.deferred_shadow_after_lock
 
 
 def _extract_shadow_run_id(
@@ -1004,15 +970,13 @@ def route_after_dispatch_failures(
         else:
             shadow_config, shadow_by_lane, shadow_by_plane = config, by_lane, by_plane
             shadow_excluded = set(excluded | quota_lanes)
-        defer_queue = getattr(_SHADOW_DEFER, "queue", None)
-        shadow_state_dir = state_dir or getattr(_SHADOW_DEFER, "state_dir", None)
-        shadow_kwargs = {
+        shadow_route.submit_or_defer_shadow_route({
             "node": node,
             "config": shadow_config,
             "snapshot": snapshot,
             "now": now,
             "live_result": result,
-            "state_dir": shadow_state_dir,
+            "state_dir": state_dir,
             "run_id": shadow_run_id,
             "attempt": attempt,
             "inflight_by_lane": dict(shadow_by_lane),
@@ -1021,11 +985,7 @@ def route_after_dispatch_failures(
             "review_excluded_families": tuple(review_excluded_families) if review_excluded_families else (),
             "required_reviewer_families": required_reviewer_families,
             "placement_constraint": placement_constraint,
-        }
-        if isinstance(defer_queue, list):
-            defer_queue.append(shadow_kwargs)
-        else:
-            shadow_route.maybe_run_shadow_route(**shadow_kwargs)
+        })
     except Exception:
         pass
     return result

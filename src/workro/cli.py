@@ -2644,8 +2644,8 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "stop":
             return _emit_result(*_stop_node(ledger, args.node_id, args.reason.strip(), runner=runner, config_dir=args.config_dir))
         if args.command == "route":
-            from . import dispatch as workro_dispatch
-            with workro_dispatch.deferred_shadow_after_lock(ledger.exclusive_lock(), state_dir=ledger.state_dir):
+            from . import shadow_route as workro_shadow_route
+            with workro_shadow_route.deferred_shadow_after_lock(ledger.exclusive_lock(), state_dir=ledger.state_dir):
                 events = ledger.read_events()
                 accepted = _accepted_handovers(events)
                 if not accepted: return _route_excluded("graph_not_accepted")
