@@ -128,6 +128,10 @@ def build_brief(skill_text: str, goal_text: str, *, repo: str, base_sha: str) ->
         "Use depends_on only where the evidence is a real producer and consumer, never for convenience or reading order. "
         "Keep one task when a cut would make two tasks edit the same file. "
         "Each verify command is one plain command: no shell syntax, no pipe, no redirect, no command chain.\n\n"
+        "Every task of risk small or normal must carry est_lines, your estimate of the changed lines including "
+        "tests, as a non-negative integer. A plan where it is missing, not an integer or below zero is refused, "
+        "with one revision allowed. observed_est_lines does not count as est_lines. "
+        "A task of risk high may leave est_lines out.\n\n"
         f"Repository: {repo}\nBase commit: {base_sha}\n\n"
         "# Goal\n\n"
         f"{goal_text.rstrip()}\n"
@@ -361,27 +365,47 @@ def _collect_scope_check(tasks: Sequence[Any], repo: str, base_sha: str) -> Opti
     return None
 
 
+def _collect_est_lines(tasks: Sequence[Any]) -> Optional[SplitRefused]:
+    """Refuse a task that is no object, has an invalid est_lines, or lacks it below tier high.
+
+    It reads the risk that the task declares, before repository policy can raise it."""
+    findings: List[str] = []
+    for index, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            findings.append(f"tasks[{index}]: a task must be a JSON object that carries est_lines")
+            continue
+        name = task["id"] if isinstance(task.get("id"), str) else f"tasks[{index}]"
+        if "est_lines" not in task:
+            if task.get("risk") != "high":
+                findings.append(f"{name}: est_lines is missing; a task of risk small or normal needs a non-negative integer")
+        elif type(task["est_lines"]) is not int or task["est_lines"] < 0:
+            findings.append(f"{name}: est_lines must be a non-negative integer")
+    return SplitRefused("missing_est_lines", "\n".join(findings)) if findings else None
+
+
 def _check_candidate(
     plan: Mapping[str, Any], repo_id: str, data_level: str, repo_path: str, base_sha: str,
     *, auto_order: bool = False,
 ) -> tuple[Dict[str, Any], List[str]]:
-    """Run the plan check and the scope check; one refusal carries the findings of both."""
+    """Run the est_lines, plan and scope checks; one refusal carries the findings of all of them."""
     # Keep the model's declared risk available when the order replaces its allowed files.
     tasks = [dict(task) if isinstance(task, dict) else task for task in plan["tasks"]]
     for task in tasks:
         if isinstance(task, dict):
             _sanitize_observed_task(task)
+    est_exc = _collect_est_lines(tasks)
     candidate = {**plan, "tasks": tasks}
     notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
     plan_exc = _collect_plan_check(candidate, repo_path, auto_order=auto_order)
     if plan_exc is not None:
         tasks = [task for task in tasks if _has_task_form(task, repo_path)]
     scope_exc = _collect_scope_check(tasks, repo_path, base_sha)
-    if plan_exc is not None and scope_exc is not None:
-        # The kind of the plan check keeps scope_unverified from hiding its finding.
-        raise SplitRefused(plan_exc.kind, f"{plan_exc.message}\n{scope_exc.message}")
-    if plan_exc is not None or scope_exc is not None:
-        raise plan_exc or scope_exc
+    refusals = [exc for exc in (est_exc, plan_exc, scope_exc) if exc is not None]
+    if len(refusals) == 1:
+        raise refusals[0]
+    if refusals:
+        # The first kind keeps scope_unverified from hiding a finding that the model can repair.
+        raise SplitRefused(refusals[0].kind, "\n".join(exc.message for exc in refusals))
     return candidate, notices
 
 
@@ -601,7 +625,8 @@ def parse_order(
 ) -> Optional[Dict[str, Any]]:
     """Return a one-task plan for a complete order small in size or scope, else None.
 
-    ``any_size`` skips only the rule on size, globs and the number of source files.
+    ``any_size`` skips only the rules on size, globs and the number of source files.
+    Below tier high an order without a Size line goes to the model, which must estimate it.
     Only exact lines count. A line that starts like an order line but does not match is
     another form, so the whole goal goes to the model. Nothing is guessed or refused here.
     A single ``Verify: auto`` stays the text ``auto``; the caller with the checkout decides on it."""
@@ -666,6 +691,8 @@ def parse_order(
             return None
         if _count_order_source_files(paths) > 1:
             return None
+    if not any_size and risk != "high" and "est_lines" not in found:
+        return None  # Without an estimate the writer route would take the highest tier.
     task: Dict[str, Any] = {
         "id": ORDER_TASK_ID,
         "title": _order_title(lines, found.get("title")),

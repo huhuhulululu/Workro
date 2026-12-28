@@ -1622,7 +1622,8 @@ class GoOrderPassTests(GoEndToEndTests):
     TIER = f"Tier: normal. Repo: {REPO}."
     FILES = "Allowed files: src/pkg/alpha.py"
     VERIFY = "Verify: python3 scripts/leak_scan.py"
-    ORDER = (ONE, TIER, FILES, VERIFY)
+    SIZE = "Size: about 40 lines"
+    ORDER = (ONE, TIER, FILES, VERIFY, SIZE)
 
     class _Kill(BaseException):
         pass
@@ -1672,7 +1673,7 @@ class GoOrderPassTests(GoEndToEndTests):
         self.assertEqual(set(self._plan(run_dir)), {"alpha.json", "alpha.md"})
 
     def test_a_complete_order_is_the_plan(self):
-        goal = (*self.ORDER, "Verify: echo two", "Title:  Change alpha ", "Size: about 40 lines, tests included.", "", "Neutral words.")
+        goal = (*self.ORDER, "Verify: echo two", "Title:  Change alpha ", "", "Neutral words.")
         run_dir = self._start(*goal)
         self._assert_passed(run_dir)
         plan = self._plan(run_dir)
@@ -1696,6 +1697,7 @@ class GoOrderPassTests(GoEndToEndTests):
         for wording in ((), (self.ONE, self.ONE), ("This is one task. Please do not split it.",)):
             with self.subTest(wording=wording):
                 self._assert_passed(self._start(*wording, *self.ORDER[1:]))
+                self._assert_model(self._start(*wording, *self.ORDER[1:-1]))  # No Size line, so no estimate.
         two = (self.ONE, self.TIER, self.FILES + ", src/pkg/beta.py", self.VERIFY)
         self._assert_passed(self._start(*two, "Size: about 100 lines"))
         self._assert_model(self._start(*two, "Size: about 101 lines"))
@@ -1717,14 +1719,15 @@ class GoOrderPassTests(GoEndToEndTests):
 
     def test_c_other_tier_or_repository_asks_the_model(self):
         small_order = (self.ONE, f"Tier: small. Repo: {REPO}.", self.FILES, self.VERIFY)
-        self._assert_passed(self._start(*small_order, risk="small"))
+        self._assert_model(self._start(*small_order, risk="small"))  # No Size line, so no estimate.
+        self._assert_passed(self._start(*small_order, self.SIZE, risk="small"))
         for lines, risk in ((self.ORDER, "high"), (self.ORDER, "small"), (small_order, "normal"),
                             ((self.ONE, "Tier: normal. Repo: other/repo.", self.FILES, self.VERIFY), "normal")):
             with self.subTest(lines=lines[1], risk=risk):
                 self._assert_model(self._start(*lines, risk=risk))
 
     def test_verify_auto_passes_when_the_checkout_gives_a_unittest_command(self):
-        order = (self.ONE, self.TIER, self.FILES, "Verify: auto")
+        order = (self.ONE, self.TIER, self.FILES, "Verify: auto", self.SIZE)
         self._assert_model(self._start(*order))  # Only the leak scan is derived.
         test = self.target / "tests/test_alpha.py"
         test.write_text("import unittest\nfrom pkg import alpha\n", encoding="utf-8")
@@ -1752,7 +1755,7 @@ class GoOrderPassTests(GoEndToEndTests):
             (Path(repo) / "tests/test_alpha.py").write_text("import unittest\n", encoding="utf-8")
 
         with mock.patch.object(intake_split, "_check_scope", side_effect=edit_after_check):
-            run_dir = self._start(self.ONE, self.TIER, self.FILES, "Verify: auto")
+            run_dir = self._start(self.ONE, self.TIER, self.FILES, "Verify: auto", self.SIZE)
         self._assert_passed(run_dir)
         expected = ["PYTHONPATH=src python3 -B -m unittest tests.test_alpha"]
         self.assertEqual(json.loads(self._plan(run_dir)["order.json"])["verify"], expected)
@@ -1779,7 +1782,7 @@ class GoOrderPassTests(GoEndToEndTests):
 
     def test_e_failed_check_uses_the_model_plan(self):
         for name, lines in {
-            "file list": (self.ONE, self.TIER, "Allowed files: ../outside.py", self.VERIFY),
+            "file list": (self.ONE, self.TIER, "Allowed files: ../outside.py", self.VERIFY, self.SIZE),
             "command": (*self.ORDER, "Verify: echo `beta_only`"),
         }.items():
             with self.subTest(name):

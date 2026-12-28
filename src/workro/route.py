@@ -956,6 +956,18 @@ def update_writer_stickiness(
         out["min_tier"] = _CLASS_BY_ORDER[eff_tier]
     return out
 
+def escalate_min_tier_for_substantive_failures(base_tier, substantive_failure_count, prior=None):
+    """Raise the writer floor one tier per substantive failure, up to L; a prior floor never drops."""
+    base = _parse_tier(base_tier)
+    if base is None:
+        raise ValueError("invalid base_tier")
+    if type(substantive_failure_count) is not int or substantive_failure_count < 0:
+        raise ValueError("invalid substantive_failure_count")
+    if substantive_failure_count == 0:
+        return update_writer_stickiness(prior)
+    raised = _CLASS_BY_ORDER[min(base + substantive_failure_count, COMPLEXITY_ORDER["L"])]
+    return update_writer_stickiness(prior, raised_min_tier=raised)
+
 def _resolve_node_writer_stickiness(node, extra_stickiness=None):
     """Extract and monotonically merge writer stickiness from node and optional extra state."""
     node_rev = None

@@ -311,6 +311,49 @@ def without_pre_submit_receipts(events, node_id):
                                         or _is_pool_cap_pre_submit_receipt(ev, node_id, submitted))]
 
 
+# Failures of the host, the vendor or the operator. They say nothing about the strength of the writer.
+_INFRA_FAILURE_REASONS = frozenset({
+    "before_submit_point", "pool_cap_reached", "workro_inflight_cap", "vm_plane_breaker_open", "timeout",
+    "operator_stopped", "operator_settled", "claude_cloud_no_delivery", "rate_limit",
+})
+_INFRA_FAILURE_PREFIXES = ("vm_acquire_", "vm_writer_identity_", "remote_stall", "claude_cloud_no_delivery")
+_INFRA_FAILURE_SUFFIXES = ("_timeout", "_rate_limit")
+
+
+def _is_substantive_failure_reason(reason):
+    """An absent reason is an ordinary non-zero writer exit; a malformed one proves nothing."""
+    if reason is None: return True
+    if not isinstance(reason, str): return False
+    return not any(
+        part in _INFRA_FAILURE_REASONS or part.startswith(_INFRA_FAILURE_PREFIXES) or part.endswith(_INFRA_FAILURE_SUFFIXES)
+        for part in (reason.strip(), *(segment.strip() for segment in reason.split(":")))
+    )
+
+
+def _substantive_failure_count(events, node_id):
+    """Count the attempts of node_id whose work was rejected or whose submitted writer failed, once per (attempt, fence)."""
+    submitted = _submitted_attempt_keys(events, node_id)
+    failed = set()
+    for ev in events:
+        if ev.get("node") != node_id: continue
+        key = (ev.get("attempt"), ev.get("fence"))
+        if any(type(part) is not int for part in key): continue
+        if ev.get("type") == "reject":
+            if ev.get("reason") == "review_rework": failed.add(key)
+        elif (ev.get("type") == "receipt" and ev.get("status") == "failed" and ev.get("state") != "before_submit_point"
+              and key in submitted and _is_substantive_failure_reason(ev.get("reason"))):
+            failed.add(key)
+    return len(failed)
+
+
+def _raise_min_tier(route_input, tier):
+    """Raise the writer floor of route_input to tier; never lower it. The router refuses an invalid floor itself."""
+    order = workro_route.COMPLEXITY_ORDER
+    current = route_input.get("min_tier")
+    if "min_tier" not in route_input or (isinstance(current, str) and current in order and order[tier] > order[current]):
+        route_input["min_tier"] = tier
+
+
 def _original_failed_lanes():
     """dispatch.failed_lanes as it was before _pre_submit_failures_keep_lane first replaced it."""
     return globals().get("_lanes_burned_by_events") or __getattr__("_lanes_burned_by_events")
@@ -1596,7 +1639,7 @@ def _run_split(args, reply_source, route_fn, runner, gateway_runner):
                                         reply_source=reply_source, risk=args.risk, repo_id=args.repo_id)
     except intake_split.SplitRefused as exc:
         message, payload = intake_split.render_refusal(exc)
-        if args.reply_file is None and (exc.kind == "scope" or exc.message.startswith("plan_check:")):
+        if args.reply_file is None and (exc.kind in ("scope", "missing_est_lines") or exc.message.startswith("plan_check:")):
             note = "The parsed plan failed validation. A new go run is needed."
             message = f"{message}\n{note}"
             payload = json.dumps({**exc.as_dict(), "note": note}, sort_keys=True)
@@ -1607,7 +1650,8 @@ def _run_split(args, reply_source, route_fn, runner, gateway_runner):
     return 0
 
 
-_PARSED_SPLIT_REFUSALS = frozenset({"scope", "plan_check", "data_level_policy_mismatch", "placement_constraint_policy_mismatch"})
+_PARSED_SPLIT_REFUSALS = frozenset({"scope", "plan_check", "missing_est_lines", "data_level_policy_mismatch",
+                                    "placement_constraint_policy_mismatch"})
 
 
 class _GoRunLock:
@@ -2725,6 +2769,10 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     return _route_excluded("data_level_local_only")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
+                if route_input.get("type") == "implement" and (failures := _substantive_failure_count(events, args.node_id)):
+                    floor = workro_route.escalate_min_tier_for_substantive_failures(
+                        workro_route.classify_complexity(route_input, config), failures)
+                    _raise_min_tier(route_input, floor["min_tier"])
                 codex_rewrite = route_input.get("type") == "implement" and args.codex_rewrite
                 if codex_rewrite:
                     route_input["excluded_writer_families"] = sorted(VALID_FAMILIES - {"openai"})
@@ -2764,7 +2812,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         current_tier = workro_route.classify_complexity(route_input, config)
                         order = workro_route.COMPLEXITY_ORDER
                         if order[original_tier] > order[current_tier]:
-                            route_input["min_tier"] = original_tier
+                            _raise_min_tier(route_input, original_tier)
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
                 router_fn = route_node
                 if allow_single_seat_last_resort:

@@ -88,6 +88,7 @@ def _task(task_id: str, allowed: list, prompt: str = None, depends_on: list = No
         "allowed_files": allowed,
         "verify": [f"PYTHONPATH=src python3 -B -m unittest tests.test_{task_id}"],
         "risk": "small",
+        "est_lines": 40,
         "depends_on": depends_on or [],
     }
 
@@ -452,7 +453,7 @@ class IntakeSplitTests(unittest.TestCase):
     def test_a_listed_path_raises_a_small_order(self) -> None:
         self._write_high_risk_paths(["src/pkg/alpha.py"])
         order = intake_split.parse_order(
-            b"Tier: small. Repo: example/repo.\nAllowed files: src/pkg/alpha.py\nVerify: make a",
+            b"Tier: small. Repo: example/repo.\nAllowed files: src/pkg/alpha.py\nVerify: make a\nSize: about 40 lines",
             repo_id="example/repo", risk="small")
         paths, _ = self._publish_order(order)
         self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["risk"], "high")
@@ -906,6 +907,7 @@ class IntakeSplitTests(unittest.TestCase):
                     "Tier: normal. Repo: example/repo.",
                     "Allowed files: src/pkg/alpha.py",
                     f"Verify: ls a{mark}{path}",
+                    "Size: about 40 lines",
                 ))
                 self.goal.write_text(text, encoding="utf-8")
                 code, out, err = self._split({"tasks": [_task("alpha", ["src/pkg/alpha.py"])]})
@@ -925,7 +927,7 @@ class IntakeSplitTests(unittest.TestCase):
         verify = [f"Verify: cat {value}" for value in _sensitive_values().values()]
         cases = {
             "passed_through": ("This is one task. Do not split it.", "Tier: normal. Repo: example/repo.",
-                               "Allowed files: src/pkg/alpha.py", *verify),
+                               "Allowed files: src/pkg/alpha.py", *verify, "Size: about 40 lines"),
             "model": ("Change alpha only.", *verify),
         }
         for via, lines in cases.items():
@@ -967,7 +969,8 @@ class IntakeSplitTests(unittest.TestCase):
         return plan["tasks"][0]["risk"], err.getvalue()
 
     def _small_order(self):
-        lines = ("Tier: normal. Repo: example/repo.", "Allowed files: src/pkg/alpha.py", "Verify: make a", "Change alpha.")
+        lines = ("Tier: normal. Repo: example/repo.", "Allowed files: src/pkg/alpha.py", "Verify: make a",
+                 "Size: about 40 lines", "Change alpha.")
         self.goal.write_text("\n".join(lines), encoding="utf-8")
         return intake_split.parse_order(self.goal.read_bytes(), repo_id="example/repo", risk="normal")
 
@@ -1070,7 +1073,7 @@ class IntakeSplitTests(unittest.TestCase):
             with self.subTest(path=bad):
                 self.assertEqual(self._risk_after_policy(["src/pkg/alpha.py", bad]), ("normal", ""))
         order = intake_split.parse_order(
-            b"Tier: normal. Repo: example/repo.\nAllowed files: ../docs/intro.md\nVerify: make a",
+            b"Tier: normal. Repo: example/repo.\nAllowed files: ../docs/intro.md\nVerify: make a\nSize: about 40 lines",
             repo_id="example/repo", risk="normal",
         )
         paths, err = self._publish_order(order)
@@ -1117,19 +1120,22 @@ class ParseOrderTests(unittest.TestCase):
     REPO_ID = "example/repo"
     LINES = ("This is one task. Do not split it.", "Tier: normal. Repo: example/repo.",
              "Allowed files: src/a.py, docs/b c.md", "Verify: make a", "Verify: make b", "Body text.")
+    SIZE = "Size: about 40 lines"
+    SIZED = (*LINES, SIZE)
 
     def _parse(self, *lines, risk="normal", repo_id=REPO_ID):
         return intake_split.parse_order("\n".join(lines).encode("utf-8"), repo_id=repo_id, risk=risk)
 
     def _swap(self, old, *new):
-        at = self.LINES.index(old)
-        return (*self.LINES[:at], *new, *self.LINES[at + 1:])
+        at = self.SIZED.index(old)
+        return (*self.SIZED[:at], *new, *self.SIZED[at + 1:])
 
     def test_complete_forms(self):
-        task, = self._parse(*self.LINES)["tasks"]
+        task, = self._parse(*self.SIZED)["tasks"]
         self.assertEqual(task, {
-            "id": "order", "title": self.LINES[0], "task_prompt": "\n".join(self.LINES), "risk": "normal",
+            "id": "order", "title": self.LINES[0], "task_prompt": "\n".join(self.SIZED), "risk": "normal",
             "allowed_files": ["src/a.py", "docs/b c.md"], "verify": ["make a", "make b"], "depends_on": [],
+            "est_lines": 40,
         })
         two = self._swap(self.LINES[1], "Repo: example/repo.", "body", "Tier: normal.")
         self.assertEqual(self._parse(*two)["tasks"][0]["risk"], "normal")
@@ -1137,12 +1143,12 @@ class ParseOrderTests(unittest.TestCase):
         self.assertEqual(self._parse(*high, risk="high")["tasks"][0]["risk"], "high")
         small = self._swap(self.LINES[1], "Tier: small. Repo: example/repo.")
         self.assertEqual(self._parse(*small, risk="small")["tasks"][0]["risk"], "small")
-        self.assertEqual(self._parse("", "  First line\t", *self.LINES)["tasks"][0]["title"], "First line")
-        self.assertEqual(self._parse(*self.LINES, "Title:  New name ")["tasks"][0]["title"], "New name")
+        self.assertEqual(self._parse("", "  First line\t", *self.SIZED)["tasks"][0]["title"], "First line")
+        self.assertEqual(self._parse(*self.SIZED, "Title:  New name ")["tasks"][0]["title"], "New name")
         for size, lines in (("0", ""), ("40", ""), ("40", ", tests included.")):
             self.assertEqual(self._parse(*self.LINES, f"Size: about {size} lines{lines}")["tasks"][0]["est_lines"], int(size))
         # Only a line that begins with a prefix is an order line, and only a line feed ends a line.
-        kept = self._parse(*self.LINES, " Verify: x", "body\r", "a\u2028Verify:", "a\x0cTier: x", "tier: x")
+        kept = self._parse(*self.SIZED, " Verify: x", "body\r", "a\u2028Verify:", "a\x0cTier: x", "tier: x")
         self.assertEqual(kept["tasks"][0]["verify"], ["make a", "make b"])
 
     def test_size_digit_boundary_is_independent_of_python_settings(self):
@@ -1166,7 +1172,8 @@ class ParseOrderTests(unittest.TestCase):
         for wording in ((), (one,), (one, one), (one + " ",), (one + "\r",), ("This is one task.",)):
             with self.subTest(wording=wording):
                 lines = (*wording, tier, verify)
-                self.assertIsNotNone(self._parse(*lines, files))
+                self.assertIsNone(self._parse(*lines, files))
+                self.assertIsNotNone(self._parse(*lines, files, self.SIZE))
                 self.assertIsNotNone(self._parse(*lines, two, "Size: about 100 lines"))
                 self.assertIsNone(self._parse(*lines, two, "Size: about 101 lines"))
                 self.assertIsNone(self._parse(*lines, two))
@@ -1178,8 +1185,8 @@ class ParseOrderTests(unittest.TestCase):
                     self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: src/a.{ext}, src/a.{kind}.{ext}", large))
                     self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/a.{ext}, lib/a.{kind}.{ext}", large))
                     stem = f"src/api.{kind}.config"
-                    self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: {stem}.{ext}, {stem}.{kind}.{ext}"))
-                    self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/api.config.{ext}, {stem}.{ext}"))
+                    self.assertIsNotNone(self._parse(tier, verify, f"Allowed files: {stem}.{ext}, {stem}.{kind}.{ext}", large))
+                    self.assertIsNone(self._parse(tier, verify, f"Allowed files: src/api.config.{ext}, {stem}.{ext}", large))
         self.assertIsNotNone(self._parse(tier, verify, "Allowed files: pkg/a.py, pkg/test_a.py", large))
         self.assertIsNone(self._parse(tier, verify, "Allowed files: src/a.test.ts, src/b.py", large))
         for pattern in ("src/*.py", "src/?.py", "src/[ab].py", "src/"):
@@ -1193,11 +1200,11 @@ class ParseOrderTests(unittest.TestCase):
         one, tier, files, verify = self.LINES[:4]
         cases = {
             **{f"missing {line}": self._swap(line) for line in (tier, files)},
-            **{f"doubled {line}": (*self.LINES, line) for line in (tier, files, verify)},
-            "no verify": (one, tier, files),
-            "both tier shapes": (*self.LINES, "Tier: normal."), "both repo shapes": (*self.LINES, "Repo: example/repo."),
+            **{f"doubled {line}": (*self.SIZED, line) for line in (tier, files, verify)},
+            "no verify": (one, tier, files, self.SIZE),
+            "both tier shapes": (*self.SIZED, "Tier: normal."), "both repo shapes": (*self.SIZED, "Repo: example/repo."),
             "tier without repo": self._swap(tier, "Tier: normal."), "repo without tier": self._swap(tier, "Repo: example/repo."),
-            "doubled title": (*self.LINES, "Title: a", "Title: a"),
+            "doubled title": (*self.SIZED, "Title: a", "Title: a"),
             "doubled size": (*self.LINES, "Size: about 1 lines", "Size: about 1 lines"),
         }
         others = {
@@ -1208,21 +1215,22 @@ class ParseOrderTests(unittest.TestCase):
             verify: ("Verify:", "Verify: ", "Verify:  make", "Verify: make ", "Verify: make\r", "Verify: \t"),
         }
         cases.update({f"other {line!r}": self._swap(old, line) for old, new in others.items() for line in new})
+        cases.update({f"extra {line!r}": (*self.SIZED, line, "tail") for line in ("Title:", "Title:  ", "Title: a\r")})
         cases.update({f"extra {line!r}": (*self.LINES, line, "tail") for line in (
-            "Title:", "Title:  ", "Title: a\r", "Size: 40", "Size: about 040 lines", "Size: about +4 lines", "Size: about 4 line",
+            "Size: 40", "Size: about 040 lines", "Size: about +4 lines", "Size: about 4 line",
             "Size: about -4 lines", "Size: about \u0664 lines", "Size: about 4 lines\r", f"Size: about {'9' * 5000} lines")})
         for name, lines in cases.items():
             with self.subTest(name):
                 self.assertIsNone(self._parse(*lines))
-        self.assertIsNone(self._parse(*self.LINES, risk="high"))
+        self.assertIsNone(self._parse(*self.SIZED, risk="high"))
         self.assertIsNone(self._parse(*self._swap(tier, "Tier: normal. Repo: example/repo."), risk="small"))
         for repo_id in ("repo", "a/b/c", "/b", "a/", "a b/c"):
             with self.subTest(repo_id=repo_id):
                 self.assertIsNone(self._parse(*self._swap(tier, f"Tier: normal. Repo: {repo_id}."), repo_id=repo_id))
-        self.assertIsNone(intake_split.parse_order(b"\xff\n" + "\n".join(self.LINES).encode(), repo_id=self.REPO_ID, risk="normal"))
+        self.assertIsNone(intake_split.parse_order(b"\xff\n" + "\n".join(self.SIZED).encode(), repo_id=self.REPO_ID, risk="normal"))
 
     def test_a_single_verify_auto_stays_a_text(self):
-        head = self.LINES[:3]
+        head = (*self.LINES[:3], self.SIZE)
         self.assertEqual(self._parse(*head, "Verify: auto")["tasks"][0]["verify"], "auto")
         for lines in (("Verify: auto", "Verify: make a"), ("Verify: make a", "Verify: auto"), ("Verify: auto", "Verify: auto")):
             with self.subTest(lines=lines):
@@ -1230,7 +1238,7 @@ class ParseOrderTests(unittest.TestCase):
 
     def test_tier_and_repo_period_optional(self):
         one, _, files, verify_a, verify_b, body = self.LINES
-        tail = (body,)
+        tail = (body, self.SIZE)
         for tier_line in ("Tier: normal.", "Tier: normal"):
             for repo_line in ("Repo: example/repo.", "Repo: example/repo"):
                 for header in ((f"{tier_line} {repo_line}",), (tier_line, repo_line), (repo_line, "between", tier_line)):
@@ -1256,7 +1264,7 @@ class ParseOrderTests(unittest.TestCase):
 
     def test_title_without_title_line(self):
         tier, files, verify_a, verify_b = self.LINES[1:5]
-        core = (tier, files, verify_a, verify_b)
+        core = (tier, files, verify_a, verify_b, self.SIZE)
         padded = "  A readable title sentence.  "
         self.assertEqual(self._parse(*core, "", padded)["tasks"][0]["title"], padded.strip())
         s120 = "x" * 120

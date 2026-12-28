@@ -259,7 +259,8 @@ raise SystemExit(process.returncode)
     def test_b2_rewrite_enforces_the_higher_of_original_and_current_tier(self):
         cases = (
             ("recorded L, current S", ["note.txt"], [], False, 20),
-            ("no record, current S", ["note.txt"], [], True, 0),
+            # The rejection raises the floor of the S task to M, above the only peer.
+            ("no record, current S", ["note.txt"], [], True, 20),
             ("no record, current L", [], ["note.txt"], True, 20),
             ("recorded S, current L", [], ["note.txt"], False, 20),
         )
@@ -285,14 +286,25 @@ raise SystemExit(process.returncode)
                 original_route = self._writer_events("route")[0]
                 expected_state = None if legacy else f"writer_min_tier:{'L' if original_paths else 'S'}"
                 self.assertEqual(original_route.get("state"), expected_state)
-                if expected_rc == 0:
-                    self.assertEqual(self.submits(), [(1, "anthropic"), (2, "xai")])
-                else:
-                    self.assertEqual(self.submits(), [(1, "anthropic")])
-                    self.assertIn("needs_human", proc.stderr)
-                    self.assertIn("round 2 rewrite excluding writer family anthropic", proc.stderr)
-                    refusals = json.loads(self.route_calls("r-impl")[-1]["body"])["excluded"]
-                    self.assertIn({"cand": f"grok-writer/{GROK}", "reason": "below_min_tier"}, refusals)
+                self.assertEqual(self.submits(), [(1, "anthropic")])
+                self.assertIn("needs_human", proc.stderr)
+                self.assertIn("round 2 rewrite excluding writer family anthropic", proc.stderr)
+                refusals = json.loads(self.route_calls("r-impl")[-1]["body"])["excluded"]
+                self.assertIn({"cand": f"grok-writer/{GROK}", "reason": "below_min_tier"}, refusals)
+
+    def test_b3_one_rejection_of_an_s_task_accepts_an_m_peer(self):
+        self.configure_family(xai_below=True)
+        routing_path = self.cfg_dir / "routing.json"
+        routing = read_json(routing_path)
+        # Neither writer could pass a floor of L. The equal tiers leave the first round to the priority.
+        routing["model_tiers"] = {CLAUDE: "M", GEMINI: "M"}
+        write_json(routing_path, routing)
+        proc = self._run_rework(None, "--est-lines", "42")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._writer_events("route")[0].get("state"), "writer_min_tier:S")
+        self.assertEqual(self.submits(), [(1, "anthropic"), (2, "google")])
+        refusals = self._writer_events("route")[-1]["excluded"]
+        self.assertIn({"cand": f"grok-writer/{GROK}", "reason": "below_min_tier"}, refusals)
 
     def test_w3_openai_writer_goes_straight_to_peer(self):
         self.configure_family(writer="openai")

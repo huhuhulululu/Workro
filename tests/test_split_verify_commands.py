@@ -208,6 +208,7 @@ class SplitVerifyCommandsTests(unittest.TestCase):
             "verify": list(verify),
             "risk": "small",
             "depends_on": [],
+            "est_lines": 40,
         }
 
     def _three_task_plan(self, last_verify: list[str]) -> dict:

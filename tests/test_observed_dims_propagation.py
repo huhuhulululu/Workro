@@ -405,6 +405,7 @@ class IntakeSplitPropagationTests(unittest.TestCase):
                         _plan_task(
                             "t1",
                             ["src/app.py"],
+                            est_lines=25,
                             observed_work_kinds=["backend"],
                             observed_est_lines=bad,
                         )
@@ -414,6 +415,7 @@ class IntakeSplitPropagationTests(unittest.TestCase):
                 cand, _ = intake_split._check_candidate(plan, "acme/app", "normal", str(self.repo), self.base)
                 self.assertEqual(cand["tasks"][0]["observed_work_kinds"], ["backend"])
                 self.assertNotIn("observed_est_lines", cand["tasks"][0])
+                self.assertEqual(cand["tasks"][0]["est_lines"], 25)
                 # Never mutates caller input.
                 self.assertEqual(plan, original)
 
@@ -423,10 +425,11 @@ class IntakeSplitPropagationTests(unittest.TestCase):
                 _plan_task(
                     "t1",
                     ["src/app.py"],
+                    est_lines=25,
                     observed_work_kinds=["backend", "docs_config"],
                     observed_est_lines=88,
                 ),
-                _plan_task("t2", ["src/helper.py"]),
+                _plan_task("t2", ["src/helper.py"], est_lines=12),
             ]
         }
         out = self.root / "out-split"
@@ -436,7 +439,8 @@ class IntakeSplitPropagationTests(unittest.TestCase):
         spec2 = json.loads((out / "t2.json").read_text(encoding="utf-8"))
         self.assertEqual(spec1["observed_work_kinds"], ["backend", "docs_config"])
         self.assertEqual(spec1["observed_est_lines"], 88)
-        for live_key in ("work_kinds", "est_lines", "size", "min_tier"):
+        self.assertEqual((spec1["est_lines"], spec2["est_lines"]), (25, 12))
+        for live_key in ("work_kinds", "size", "min_tier"):
             self.assertNotIn(live_key, spec1)
         self.assertEqual(spec1["risk"], "small")
         self.assertNotIn("observed_work_kinds", spec2)
@@ -444,7 +448,7 @@ class IntakeSplitPropagationTests(unittest.TestCase):
 
     def test_split_goal_single_task_order_and_direct_order_compatibility(self) -> None:
         # Single-task complete order going through _keep_order_text preserves model's observed fields
-        # without injecting live est_lines when Size line is absent.
+        # and its live est_lines when the Size line is absent.
         order_goal = self.root / "order.md"
         order_goal.write_text(
             "Tier: small. Repo: acme/app.\n"
@@ -459,6 +463,7 @@ class IntakeSplitPropagationTests(unittest.TestCase):
                 _plan_task(
                     "order-1",
                     ["src/app.py"],
+                    est_lines=25,
                     observed_work_kinds=["backend"],
                     observed_est_lines=15,
                 )
@@ -470,29 +475,25 @@ class IntakeSplitPropagationTests(unittest.TestCase):
         spec = json.loads(paths[0].read_text(encoding="utf-8"))
         self.assertEqual(spec["observed_work_kinds"], ["backend"])
         self.assertEqual(spec["observed_est_lines"], 15)
-        self.assertNotIn("est_lines", spec)
+        self.assertEqual(spec["est_lines"], 25)
         self.assertNotIn("work_kinds", spec)
 
-        # Direct order pass-through (parse_order + publish_order) stays 100% compatible.
-        parsed_order = intake_split.parse_order(order_goal.read_bytes(), repo_id="acme/app", risk="small")
+        # Without a Size line the order goes to the model. With one it passes through with live est_lines
+        # and still does not invent observed fields.
+        self.assertIsNone(intake_split.parse_order(order_goal.read_bytes(), repo_id="acme/app", risk="small"))
+        sized_goal = order_goal.read_text(encoding="utf-8") + "Size: about 25 lines\n"
+        parsed_order = intake_split.parse_order(sized_goal.encode("utf-8"), repo_id="acme/app", risk="small")
         self.assertIsNotNone(parsed_order)
-        self.assertNotIn("est_lines", parsed_order["tasks"][0])
+        self.assertEqual(parsed_order["tasks"][0]["est_lines"], 25)
         self.assertNotIn("observed_work_kinds", parsed_order["tasks"][0])
         self.assertNotIn("observed_est_lines", parsed_order["tasks"][0])
         out_direct = self.root / "out-direct"
         published = intake_split.publish_order(parsed_order, self.repo, self.base, out_direct, repo_id="acme/app")
         self.assertIsNotNone(published)
         direct_spec = json.loads(published[0].read_text(encoding="utf-8"))
-        self.assertNotIn("est_lines", direct_spec)
+        self.assertEqual(direct_spec["est_lines"], 25)
         self.assertNotIn("observed_work_kinds", direct_spec)
         self.assertNotIn("observed_est_lines", direct_spec)
-
-        # Direct order with Size line preserves live est_lines and still does not invent observed fields.
-        sized_goal = order_goal.read_text(encoding="utf-8") + "Size: about 25 lines\n"
-        parsed_sized = intake_split.parse_order(sized_goal.encode("utf-8"), repo_id="acme/app", risk="small")
-        self.assertIsNotNone(parsed_sized)
-        self.assertEqual(parsed_sized["tasks"][0]["est_lines"], 25)
-        self.assertNotIn("observed_est_lines", parsed_sized["tasks"][0])
 
 
 class PlanCheckPropagationTests(unittest.TestCase):
@@ -1323,6 +1324,7 @@ class CliProjectionResumeReworkAndZeroDriftTests(CliFlowMixin, unittest.TestCase
                     ["src/app.py"],
                     verify=["python3 -c 'assert True'"],
                     observed_work_kinds=["backend", "tests"],
+                    est_lines=25,
                     observed_est_lines=45,
                 )
             ]
@@ -1386,8 +1388,7 @@ class CliProjectionResumeReworkAndZeroDriftTests(CliFlowMixin, unittest.TestCase
         task_args, task_argv = forwarded[0]
         self.assertEqual(task_args.observed_work_kind, ["backend", "tests"])
         self.assertEqual(task_args.observed_est_lines, 45)
-        self.assertIsNone(task_args.est_lines)
-        self.assertNotIn("--est-lines", task_argv)
+        self.assertEqual(task_args.est_lines, 25)
 
         # 3. slot_hold.node_driver enriches handover -> real cli intake-handover -> plan -> next -> route
         run_dir = Path(self.state) / "runs" / "e2ebatch-1"
@@ -1434,11 +1435,14 @@ class CliProjectionResumeReworkAndZeroDriftTests(CliFlowMixin, unittest.TestCase
         projected, config = router.call_args.args[:2]
         self.assertEqual(projected["observed_work_kinds"], ["backend", "tests"])
         self.assertEqual(projected["observed_est_lines"], 45)
-        self.assertNotIn("est_lines", projected)
+        self.assertEqual(projected["est_lines"], 25)
         self.assertNotIn("work_kinds", projected)
         self.assertNotIn("size", projected)
         self.assertNotIn("min_tier", projected)
         self.assertEqual(projected["risk"], "small")
+        # The live estimate alone sets the class. Without it the observed one changes nothing.
+        self.assertEqual(route.classify_complexity(projected, config), "S")
+        del projected["est_lines"]
         self.assertEqual(route.classify_complexity(projected, config), "L")
 
 

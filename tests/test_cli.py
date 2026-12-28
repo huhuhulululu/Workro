@@ -1,11 +1,13 @@
+import io
 import json
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import config_test_dir
 from tests._helpers_cli_run import (
@@ -1677,6 +1679,82 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
 
     def test_class_m_codex_rewrite_uses_delivered_rating(self):
         self._assert_codex_rewrite(150, "M")
+
+    def _fail_attempt(self, attempt, fence, *, reject=True, reason=None, route_state=None):
+        """Record one submitted attempt of impl-1 that ended badly."""
+        base = {"node": "impl-1", "attempt": attempt, "fence": fence}
+        events = [{**base, "type": "submit", "status": "submitted", "placement": "local", "lane": "local_orca_worker",
+                   "family": "openai", "sha": self.base_sha}]
+        if route_state is not None:
+            events.insert(0, {**base, "type": "route", "reason": "routed", "state": route_state, "timestamp": 1.0})
+        if reject:
+            events += [{**base, "type": "receipt", "status": "completed", "state": "completed", "commit": "c" * 40,
+                        "sha": self.base_sha, "family": "openai"},
+                       {**base, "type": "reject", "reason": "review_rework", "commit": "c" * 40}]
+        else:
+            events.append({**base, "type": "receipt", "status": "failed", "state": "failed", "exit_code": 1,
+                           **({} if reason is None else {"reason": reason})})
+        Ledger(self.state).append_many(events)
+
+    def _routed_floor(self, *flags):
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()), \
+                patch.object(cli, "route_node", wraps=cli.route_node) as router:
+            code, rows, _ = self.invoke("route", "impl-1", *flags)
+        return code, rows[0], router.call_args.args[0].get("min_tier")
+
+    def _cap_writer_at_m(self):
+        routing = json.loads((self.config_dir / "routing.json").read_text())
+        routing["model_tiers"] = {"gpt-5.4": "M"}
+        self.write_operator_configs(routing=routing)
+
+    def test_rework_raises_the_writer_floor_of_an_s_task(self):
+        self._cap_writer_at_m()
+        claim = self.intake_plan_claim(est_lines=42)
+        code, row, floor = self._routed_floor()
+        self.assertEqual((code, floor), (0, None), row)
+        self._fail_attempt(claim["attempt"], claim["fence"])
+        claim = self.invoke("next")[1][0]
+        code, row, floor = self._routed_floor()
+        self.assertEqual((code, floor), (0, "M"), row)
+        self._fail_attempt(claim["attempt"], claim["fence"])
+        self.assertEqual(self.invoke("next")[0], 0)
+        code, row, floor = self._routed_floor()
+        self.assertEqual((code, floor), (1, "L"), row)
+        self.assertIn("below_min_tier", {item["reason"] for item in row["excluded"]})
+
+    def test_recorded_tier_never_lowers_the_raised_floor(self):
+        claim = self.intake_plan_claim(est_lines=42)
+        self._fail_attempt(claim["attempt"], claim["fence"], route_state="writer_min_tier:M")
+        claim = self.invoke("next")[1][0]
+        self.assertEqual(self._routed_floor("--codex-rewrite")[2], "M")
+        self._fail_attempt(claim["attempt"], claim["fence"])
+        self.assertEqual(self.invoke("next")[0], 0)
+        self.assertEqual(self._routed_floor("--codex-rewrite")[2], "L")
+
+    def test_second_missing_estimate_is_a_terminal_split_refusal(self):
+        from tests import test_s9_intake_split as split_harness
+        from workro import entry
+
+        fx = split_harness.IntakeSplitTests("test_s1_two_disjoint_tasks_emit_two_checked_specs")
+        self.addCleanup(fx.doCleanups)
+        fx.setUp()
+        task = split_harness._task("alpha", ["src/pkg/alpha.py"])
+        del task["est_lines"]
+        run_dir = fx.root / "run-estimate"
+        (run_dir / "plan").mkdir(parents=True)
+        goal = run_dir / "goal.md"
+        goal.write_text("Change alpha only.", encoding="utf-8")
+        deps = cli._GoDeps(Mock(resume=run_dir.name, repo="example/repo"), fx.root / "state-go", None, None, None, None)
+        deps._checkout = str(fx.repo)
+        deps._split_route_fn = fx._route()
+        deps._split_reply_source = fx._source({"tasks": [task]})
+        for _ in range(2):  # The second call is a resume.
+            with patch.object(deps, "_prepare_launch", return_value=(None, {})), redirect_stderr(io.StringIO()), \
+                    self.assertRaises(entry.PhaseRefused) as caught:
+                deps.split(goal, "example/repo", str(fx.repo), fx.base, run_dir / "plan", "normal")
+            self.assertEqual(caught.exception.reason, "missing_est_lines")
+            self.assertEqual(caught.exception.next_command, deps.go_command("example/repo", "normal"))
+            self.assertEqual(len(fx.calls), 2)
 
     def test_intake_projects_estimate_to_writer_route(self):
         from workro.route import classify_complexity
