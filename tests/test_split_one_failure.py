@@ -341,10 +341,22 @@ class GoScopeUnverifiedTests(unittest.TestCase):
         self.assertEqual((first["reason"], second, self.sleeps, len(fx._orca_starts())), ("scope", first, [], 3))
         self.assertNotIn("--resume", first["next_command"])
 
+    def test_second_missing_estimate_ends_the_run_and_asks_for_a_new_go(self) -> None:
+        fx = self._fixture(go_harness.GoEndToEndTests, "test_goal_write_failure_returns_go_result")
+        task = _task("alpha", ["src/pkg/alpha.py"])
+        del task["est_lines"]
+        fx._set_orca({"tasks": [task]})
+        rc, first, _, err = fx._go("No estimate.", "--repo", go_harness.REPO)
+        self.assertEqual((rc, first["phase"], first["reason"], len(fx._orca_starts())), (1, "split", "missing_est_lines", 2), err)
+        self.assertNotIn("--resume", first["next_command"])
+        _, second, _, _ = fx._go("--resume", first["run"])
+        self.assertEqual((second, len(fx._orca_starts())), (first, 2))
+
     def test_complete_order_is_checked_again_without_asking_a_model(self) -> None:
         fx = self._fixture(go_harness.GoEndToEndTests, "test_goal_write_failure_returns_go_result")
         order = "\n".join(["Update alpha", "This is one task. Do not split it.", f"Tier: normal. Repo: {go_harness.REPO}.",
-                           "Allowed files: src/pkg/alpha.py", "Verify: python3 scripts/leak_scan.py"])
+                           "Allowed files: src/pkg/alpha.py", "Verify: python3 scripts/leak_scan.py",
+                           "Size: about 40 lines"])
         self.assertEqual(self._refuse_then_resume(fx, order), 0)
 
 
