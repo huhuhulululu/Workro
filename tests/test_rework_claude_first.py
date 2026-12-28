@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -279,6 +280,26 @@ class WriterDecisionClaudeFirstUnitTests(unittest.TestCase):
         self.assertEqual(chosen, recorded_codex)
         self.assertEqual(calls, [])
 
+    def test_resume_with_a_recorded_plain_route_uses_the_rework_order(self):
+        codex = _route_decision("openai", CODEX, agent="codex")
+        claude = _route_decision("anthropic", CLAUDE, step="peer")
+        cases = (
+            ("google", GEMINI, _route_decision("google", GEMINI), codex, ["--codex-rewrite"], 30.0),
+            ("google", GEMINI, _route_decision("anthropic", CLAUDE), codex, ["--codex-rewrite"], 30.0),
+            ("google", GEMINI, _route_decision("openai", CODEX), codex, ["--codex-rewrite"], 30.0),
+            ("openai", CODEX, codex, claude, CLAUDE_FLAGS, 0),
+            ("openai", CODEX, _route_decision("google", GEMINI), claude, CLAUDE_FLAGS, 0),
+        )
+        for family, model, recorded, expected, flags, wait in cases:
+            with self.subTest(refused=family, recorded=(recorded["agent"], recorded["family"])):
+                chosen, calls, _ = self._run_decision(
+                    _round_events("r-impl", 1, 1, family, model),
+                    lambda _flags, _w, reply=expected: (0, {"routed": True, "decision": reply}, ""),
+                    decision=recorded,
+                )
+                self.assertEqual(chosen, expected)
+                self.assertEqual(calls, [{"flags": flags, "capacity_wait": wait}])
+
     def test_e_unknown_refused_family_uses_present_order(self):
         codex = _route_decision("openai", CODEX, agent="codex")
         events = [
@@ -529,6 +550,41 @@ class ReworkClaudeFirstEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCa
                              [[], ["--codex-rewrite"], [EXCLUDE, "anthropic", EXCLUDE, "openai"]])
             self.assertEqual([(row["attempt"], row["family"]) for row in self._writer_events("submit")],
                              [(1, "anthropic"), (2, "openai"), (3, "google")])
+
+    def _stop_after_plain_route_in_round_two(self):
+        """Replace the first rework route with a recorded plain route, then kill the driver."""
+        entry = self.driver.with_name("workro")
+        logger = entry.read_text()
+        shebang, body = logger.split("\n", 1)
+        entry.write_text(f"""{shebang}
+import os, signal, subprocess, sys
+if sys.argv[3] == "route" and sys.argv[4] == "r-impl" and len(sys.argv) > 5:
+    subprocess.run([sys.executable, "-B", "-m", "workro", *sys.argv[1:5]], check=True, stdout=subprocess.DEVNULL)
+    os.kill(os.getppid(), signal.SIGKILL)
+    raise SystemExit(1)
+{body}""")
+        killed = self._run_rework()
+        entry.write_text(logger)
+        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+
+    def test_e2e_resume_after_a_plain_route_keeps_the_rework_order(self):
+        for first, plain, flags, second in (
+            ("google", ("agy", "google"), ["--codex-rewrite"], "openai"),
+            ("openai", ("codex", "openai"), CLAUDE_FLAGS, "anthropic"),
+        ):
+            with self.subTest(first=first):
+                self.doCleanups()
+                self.setUp()
+                self._configure_with_claude_writer(blocks=1, first_writer=first)
+                self._stop_after_plain_route_in_round_two()
+                recorded = self._writer_events("route")[-1]
+                self.assertEqual((recorded["attempt"], recorded["agent"], recorded["family"], recorded.get("step")),
+                                 (2, *plain, None))
+                resumed = self._run_rework()
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [[], flags])
+                self.assertEqual([(row["attempt"], row["family"]) for row in self._writer_events("submit")],
+                                 [(1, first), (2, second)])
 
 
 if __name__ == "__main__":

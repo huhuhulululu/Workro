@@ -209,6 +209,9 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
 
     def test_invalid_model_fails_closed_before_launch(self):
         for model in (
+            "",
+            " ",
+            "claude-a\0b",
             "gpt-6.2-astra",
             "unknown-model",
             "--bad",

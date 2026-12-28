@@ -239,13 +239,13 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
                        or "openai" in _rejected_families(events, node))
     if openai_rejected:
         # A codex rewrite would route a rejected family again, so try Claude once then a peer.
-        if not decision.get("placement"):
-            claude = _try_claude_fallback(request, events, node, rejected)
-            if claude is not None:
-                return claude
+        claude = _try_claude_fallback(request, events, node, rejected)
+        if claude is not None:
+            return claude
         return _peer_decision(request, events, node, rejected, placement, None)
     try:
-        if not decision.get("placement"):
+        # Reuse only a recorded Codex route. Any other recorded route did not come from this rework order.
+        if not (decision.get("placement") and decision.get("family") == "openai" and decision.get("agent") == "codex"):
             decision = request("--codex-rewrite")
         if decision.get("family") == "openai" and decision.get("agent") == "codex":
             return decision
