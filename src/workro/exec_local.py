@@ -54,7 +54,7 @@ def _try_parse_orca_oauth_json_obj(output: str) -> Optional[Dict[str, Any]]:
     """
     try:
         return _try_parse_json_obj(output)
-    except (RecursionError, MemoryError, ValueError, TypeError):
+    except (RecursionError, MemoryError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -191,30 +191,48 @@ def _query_orca_worker_show(
     *,
     timeout_s: float,
 ) -> str:
-    """Query `orca orchestration worker-show` and return 'bound', 'absent', 'pending', or 'unconfirmed'."""
+    """Query `orca orchestration worker-show` and return 'bound', 'absent', 'pending', or 'unconfirmed'.
+
+    The response is untrusted: any unexpected shape or type classifies as
+    'unconfirmed' (fail closed) and no exception ever escapes this helper.
+    """
     try:
         argv = orca_probe.build_worker_show_argv(orca_cmd, dispatch_id)
         res = _invoke_runner(runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
+        return _classify_orca_worker_show(res, dispatch_id)
     except Exception:
         return "unconfirmed"
-    doc = _try_parse_orca_oauth_json_obj(res.stdout)
-    if doc is None and res.returncode != 0 and res.stderr:
-        doc = _try_parse_orca_oauth_json_obj(res.stderr)
+
+
+def _classify_orca_worker_show(res: Any, dispatch_id: str) -> str:
+    rc = res.returncode
+    stdout, stderr = res.stdout, res.stderr
+    if type(rc) is not int or not isinstance(stdout, str):
+        return "unconfirmed"
+    doc = _try_parse_orca_oauth_json_obj(stdout)
+    if doc is None and rc != 0 and isinstance(stderr, str) and stderr:
+        doc = _try_parse_orca_oauth_json_obj(stderr)
     if not isinstance(doc, dict):
         return "unconfirmed"
-    if res.returncode == 0 and doc.get("ok") is True:
+    if rc == 0 and doc.get("ok") is True:
         result = doc.get("result")
         if not isinstance(result, dict):
             return "unconfirmed"
         obs_did = result.get("dispatchId")
-        if obs_did is not None and obs_did != dispatch_id:
+        if obs_did is not None and (type(obs_did) is not str or obs_did != dispatch_id):
             return "unconfirmed"
-        if result.get("state") in _ORCA_WORKER_BOUND_STATES or result.get("liveness") == "exited":
+        state = result.get("state")
+        liveness = result.get("liveness")
+        # A present but non-string state/liveness is a malformed response, never a confirmation.
+        if (state is not None and type(state) is not str) or (liveness is not None and type(liveness) is not str):
+            return "unconfirmed"
+        if state in _ORCA_WORKER_BOUND_STATES or liveness == "exited":
             return "bound"
         return "pending"
     if doc.get("ok") is False:
         err = doc.get("error")
-        if isinstance(err, dict) and err.get("code") in _ORCA_WORKER_ABSENT_ERROR_CODES:
+        code = err.get("code") if isinstance(err, dict) else None
+        if type(code) is str and code in _ORCA_WORKER_ABSENT_ERROR_CODES:
             return "absent"
     return "unconfirmed"
 

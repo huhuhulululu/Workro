@@ -565,6 +565,73 @@ class OAuthCodexSelectTests(unittest.TestCase):
                         ledger=rec_ledger, runner=rec_runner, config_dir=h.config_dir, now=1700000100.0 + idx,
                     )
 
+    def test_malformed_worker_show_responses_fail_closed_without_raising(self) -> None:
+        did = "ctx_mal_0001"
+        malformed = (
+            ("state_list", CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": ["starting"]}}), "")),
+            ("state_dict", CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": {"ready": 1}}}), "")),
+            ("state_list_liveness_exited", CommandResult(0, json.dumps({"ok": True, "result": {"state": ["ready"], "liveness": "exited"}}), "")),
+            ("liveness_list", CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": "starting", "liveness": ["exited"]}}), "")),
+            ("dispatch_id_list", CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": [did], "state": "ready"}}), "")),
+            ("result_list", CommandResult(0, json.dumps({"ok": True, "result": ["ready"]}), "")),
+            ("error_code_dict", CommandResult(1, json.dumps({"ok": False, "error": {"code": {"nested": 1}}}), "")),
+            ("error_code_list", CommandResult(1, json.dumps({"ok": False, "error": {"code": ["dispatch_not_found"]}}), "")),
+            ("error_list", CommandResult(1, json.dumps({"ok": False, "error": ["dispatch_not_found"]}), "")),
+            ("stdout_none", CommandResult(0, None, "")),  # type: ignore[arg-type]
+        )
+        accounts = [{"id": "raw-codex-m1"}, {"id": "raw-codex-m2"}]
+        handle1, handle2 = _oauth_handle("raw-codex-m1"), _oauth_handle("raw-codex-m2")
+
+        for label, reply in malformed:
+            # 1. Post-start readiness polling: submitted result preserved, guard keeps dispatch_id.
+            with self.subTest(phase="post_start", case=label), _real_temp_dir() as root:
+                h = _setup_oauth_env(root)
+                pending_path = h.config_dir / ".orca-oauth-pending.json"
+                fake_ws = root / "orca-workspaces" / "ws-mal"
+                fake_ws.mkdir(parents=True, exist_ok=True)
+                receipt = orca_probe.format_receipt_line(
+                    did, state="starting", workspace=f"{SYNTH_PROJECT_ID}::{fake_ws}",
+                )
+                clock = FakeClock()
+                r1 = _wrap_oauth_runner(
+                    h, accounts=accounts, on_show=lambda _cmd, rep=reply: rep,
+                    worker_start_result=CommandResult(0, receipt + "\n", ""),
+                )
+                with patch.object(exec_local, "_oauth_monotonic", clock.monotonic), \
+                        patch.object(exec_local, "_oauth_sleep", clock.sleep), \
+                        patch.object(exec_local, "_ORCA_OAUTH_READY_TIMEOUT_S", 0.5), \
+                        patch.object(exec_local, "_ORCA_OAUTH_READY_POLL_INTERVAL_S", 0.25):
+                    res1 = run_exec(h, r1, task_id="task-mal-1", node_id="n-mal-1", account_handle=handle1, now=1700000001.0)
+                self.assertEqual((res1.status, res1.submitted, res1.dispatch_id), ("submitted", True, did), res1)
+                self.assertTrue(any(c[:3] == ["orca", "orchestration", "worker-show"] for c in r1.seq))
+                self.assertEqual(
+                    json.loads(pending_path.read_text(encoding="utf-8")),
+                    {
+                        "dispatch_id": did,
+                        "account_handle": handle1,
+                        "reason": "orca_oauth_binding_unconfirmed",
+                        "recorded_at": 1700000001.0,
+                    },
+                )
+                self.assertTrue(any(e["type"] == "submit" and e["sample_ref"] == did for e in h.ledger.read_events()))
+
+            # 2. Pre-launch guard check: fail closed, ZERO select, ZERO worker-start, guard kept.
+            with self.subTest(phase="pre_launch", case=label), _real_temp_dir() as root:
+                h = _setup_oauth_env(root)
+                pending_path = h.config_dir / ".orca-oauth-pending.json"
+                guard = json.dumps({
+                    "dispatch_id": did, "account_handle": handle1,
+                    "reason": "orca_oauth_binding_unconfirmed", "recorded_at": 1700000001.0,
+                })
+                pending_path.write_text(guard, encoding="utf-8")
+                r2 = _wrap_oauth_runner(h, accounts=accounts, on_show=lambda _cmd, rep=reply: rep)
+                res2 = run_exec(h, r2, task_id="task-mal-2", node_id="n-mal-2", account_handle=handle2, now=1700000002.0)
+                self.assertEqual((res2.status, res2.reason, res2.submitted, res2.slot_kept),
+                                 ("before_submit_point", "orca_oauth_binding_unconfirmed", False, False))
+                self.assertFalse(any(c[:3] == ["orca", "account", "select"] for c in r2.seq))
+                self.assertFalse(any(c[:3] == ["orca", "orchestration", "worker-start"] and "--help" not in c for c in r2.seq))
+                self.assertEqual(pending_path.read_text(encoding="utf-8"), guard)
+
     def test_write_ahead_initial_failure_and_enospc_on_post_start_update(self) -> None:
         raw1, raw2 = "raw-codex-e1", "raw-codex-e2"
         handle1, handle2 = _oauth_handle(raw1), _oauth_handle(raw2)
