@@ -1157,7 +1157,7 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual(answers[-1][0][-2:], [rework_writer.EXCLUDE_WRITER_FAMILY, "google"])
         state = {"escalation": "escalated", "started": time.time()}
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td, "review-state.json")
+            path = Path(os.path.realpath(td), "review-state.json")
             path.write_text(json.dumps(state))
             rework_writer.stop_review(path, dict(state), stop.exception, "status", Mock())
             return answers[-1][1], state, json.loads(path.read_text())
@@ -1182,6 +1182,7 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         self._cap_lanes("local_orca_worker")
         self._other_run("local_orca_worker")
         self._assert_peer_stop(node, True)
+        self.assertEqual([ev["reason"] for ev in self._waits()], ["lane_inflight_cap"])
 
         no_account, exhausted = self.fresh_snapshot(), self.fresh_snapshot()
         no_account["accounts"] = [row for row in no_account["accounts"] if row["lane"] != "codex"]

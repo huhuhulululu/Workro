@@ -229,7 +229,7 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
         """Let the driver stop on the refusal. Return the saved state and what it prints."""
         self.assertIsNone(self._choose(families, answers, **kwargs)[0])
         with tempfile.TemporaryDirectory() as td:
-            path, fail = Path(td, "review-state.json"), mock.Mock()
+            path, fail = Path(os.path.realpath(td), "review-state.json"), mock.Mock()
             path.write_text(json.dumps(self.OPEN))
             rework_writer.stop_review(path, dict(self.OPEN), self.stopped, "status", fail, deadline)
             fail.assert_called_once_with(mock.ANY, "status", rc=20)
@@ -296,7 +296,8 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
         driver = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "workro-run"))
         scope, task = driver["run_task"].__globals__, driver["_task"]
         with tempfile.TemporaryDirectory() as td, mock.patch.object(accept_policy, "time", fake):
-            path = Path(td, "review-state.json")
+            real_td = os.path.realpath(td)
+            path = Path(real_td, "review-state.json")
             path.write_text(json.dumps(self.OPEN))
 
             def work(*_):
@@ -304,7 +305,7 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
                 task.review_deadline = accept_policy.resume_review(task.review_state, budget)
                 clock.wall += wall_step
                 scope["run_json"](["workro", "route", "r-impl", rework_writer.EXCLUDE_WRITER_FAMILY, "anthropic"],
-                                  {}, td, "route r-impl", ["status"], capacity_wait=30.0)
+                                  {}, real_td, "route r-impl", ["status"], capacity_wait=30.0)
 
             def refuse(cmd, env):
                 return subprocess.CompletedProcess(cmd, 1, json.dumps(self.SEAT_WAIT), "")
@@ -327,3 +328,64 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
             with self.subTest(wall_step=wall_step):
                 state = self._drive_seat_wait(30.0, wall_step=wall_step)
                 self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
+
+    def test_cached_peer_route_and_codex_order_survive_earlier_waiting_messages(self):
+        row = dict(node="r-impl", attempt=1, fence=1)
+        writer = dict(row, family="google", model=self.MODELS["google"], effort="high", placement="local")
+        events = [
+            dict(row, type="claim"),
+            dict(writer, type="route"),
+            dict(writer, type="submit", state="submitted", status="submitted", sample_ref="ctx_1"),
+            dict(row, type="receipt", state="completed", status="completed", exit_code=0, sample_ref="ctx_1"),
+            dict(row, type="reject", reason="review_rework"),
+            dict(node="r-impl", attempt=2, fence=2, type="claim"),
+            dict(node="r-impl", attempt=2, fence=2, type="supervisor_message",
+                 status="waiting", reason="lane_inflight_cap"),
+            dict(node="r-impl", attempt=2, fence=2, type="supervisor_message",
+                 status="waiting", reason="lane_inflight_cap:peer_seat_wait"),
+        ]
+        cached = {"step": "peer", "placement": "local", "family": "anthropic", "attempt": 2, "fence": 2}
+        with tempfile.TemporaryDirectory() as td:
+            cfg = os.path.realpath(td)
+            run_json = mock.Mock(side_effect=AssertionError("cached peer decision must be reused"))
+            chosen = rework_writer.writer_decision(
+                cached, ["workro"], "r-impl", None, True, {}, cfg, [], run_json=run_json,
+                capacity_wait=lambda: 30.0, wait_lock=None, events=events, step="route r-impl",
+            )
+            self.assertEqual(chosen, cached)
+
+            calls = []
+
+            def respond(cmd, env, config_dir, step, status_cmd, *, capacity_wait, wait_lock):
+                calls.append(cmd[3:])
+                if "--codex-rewrite" in cmd:
+                    return {"decision": {"placement": "local", "family": "openai", "agent": "codex"}}
+                rework_writer.check_route_failure(cmd, config_dir, self.REFUSED, self.REFUSED["reason"])
+
+            chosen = rework_writer.writer_decision(
+                {}, ["workro"], "r-impl", None, True, {}, cfg, [], run_json=respond,
+                capacity_wait=lambda: 30.0, wait_lock=None, events=events, step="route r-impl",
+            )
+            self.assertEqual(chosen["agent"], "codex")
+            self.assertIn(["--codex-rewrite"], calls)
+
+    def test_already_needs_human_review_state_is_not_reopened(self):
+        error = rework_writer.StrongerWriterUnavailable("no peer writer available: no_legal_candidate", None, seat_wait=True)
+        for name, state in (
+            ("writer_stop", {"status": "needs_human", "escalation": "needs_human",
+                             "stronger_writer_placement": None, "reason": "previous stop"}),
+            ("plain_needs_human", {"status": "needs_human", "escalation": "needs_human",
+                                   "reason": "three reviewed revisions exhausted"}),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                real_td = os.path.realpath(td)
+                path = Path(real_td, "review-state.json")
+                path.write_text(json.dumps(state))
+                with self.assertRaises(accept_policy.ReviewNeedsHuman):
+                    rework_writer.review_deadline(path, dict(state), 3600.0, real_td, "r-impl", None)
+                fail = mock.Mock()
+                rework_writer.stop_review(path, dict(state), error, "status", fail, accept_policy.time.monotonic() + 600)
+                fail.assert_called_once_with(mock.ANY, "status", rc=20)
+                self.assertTrue(fail.call_args.args[0].startswith("needs_human: "))
+                saved = json.loads(path.read_text())
+                self.assertEqual((saved["status"], saved["escalation"]), ("needs_human", "needs_human"))

@@ -184,37 +184,6 @@ def review_route_step(events, writer, node):
     return f"route {node}"
 
 
-def seat_wait_recovery(events, node, state=None):
-    """Whether a proved peer seat wait permits the writer receipt to be retried."""
-    if isinstance(state, dict) and state.get("status") == state.get("escalation") == "needs_human":
-        return False
-    return any(
-        event.get("node") == node
-        and event.get("type") == "supervisor_message"
-        and event.get("status") == "waiting"
-        and isinstance(event.get("reason"), str)
-        and event["reason"].endswith(":peer_seat_wait")
-        for event in events
-    )
-
-
-def _peer_route_waited(events, node, decision):
-    if not (isinstance(decision, dict) and decision.get("placement")
-            and decision.get("step") == "peer"):
-        return False
-    attempt, fence = decision.get("attempt"), decision.get("fence")
-    return any(
-        event.get("node") == node
-        and event.get("type") == "supervisor_message"
-        and event.get("status") == "waiting"
-        and isinstance(event.get("reason"), str)
-        and event["reason"].endswith(":peer_seat_wait")
-        and (attempt is None or event.get("attempt") == attempt)
-        and (fence is None or event.get("fence") == fence)
-        for event in events
-    )
-
-
 def _submitted_family(event):
     return (accept_policy.normalize_family(event.get("family"))
             or accept_policy.infer_family_from_model(event.get("model")))
@@ -258,17 +227,14 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
 
     if not rewrite:
         return decision if decision.get("placement") else request()
-    retry_peer = _peer_route_waited(events, node, decision)
-    if decision.get("placement") and decision.get("step") == "peer" and not retry_peer:
+    if decision.get("placement") and decision.get("step") == "peer":
         return decision
-    if retry_peer:
-        decision = {}
     rejected = _last_rejected_writer(events, node)
     if not decision.get("placement"):
         claude = _try_claude_first(request, events, node, rejected)
         if claude is not None:
             return claude
-    if retry_peer or (rejected is not None and rejected["family"] == "openai") or "openai" in _rejected_families(events, node):
+    if (rejected is not None and rejected["family"] == "openai") or "openai" in _rejected_families(events, node):
         # A codex rewrite would route a rejected family again, so go straight to a peer.
         return _peer_decision(request, events, node, rejected, placement, None)
     try:
@@ -333,8 +299,10 @@ def _peer_decision(request, events, node, rejected, placement, stronger):
         raise StrongerWriterUnavailable(reason, placement, seat_wait=peer.seat_wait) from peer
 
 
-def _keeps_review_open(error, deadline):
+def _keeps_review_open(state, error, deadline):
     """Whether the stop is a pure seat wait that ended before the driver's review deadline."""
+    if state.get("status") == "needs_human" or state.get("escalation") == "needs_human":
+        return False
     if not (isinstance(error, StrongerWriterUnavailable) and error.seat_wait):
         return False
     try:
@@ -345,7 +313,7 @@ def _keeps_review_open(error, deadline):
 
 
 def stop_review(path, state, error, status_cmd, fail, deadline=None):
-    if _keeps_review_open(error, deadline):
+    if _keeps_review_open(state, error, deadline):
         # The saved state stays as it is, so the next resume asks for a writer of the same round.
         return fail(str(error), status_cmd, rc=20)
     if not isinstance(error, _ReplayWriterStop):

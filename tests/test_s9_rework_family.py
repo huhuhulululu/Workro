@@ -437,6 +437,13 @@ raise SystemExit(process.returncode)
         self.assertEqual(self.submits(), [(1, "openai")])
         state = self._review_state()
         self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
+        # A saved needs_human stop is not reopened even when a seat becomes available.
+        self._limit_peer_lane(1)
+        resumed = self._run_rework(None, "--timeout", "10")
+        self.assertEqual(resumed.returncode, 20, resumed.stderr)
+        self.assertIn("needs_human", resumed.stderr)
+        self.assertEqual(self.submits(), [(1, "openai")])
+        self.assertEqual(self._review_state(), state)
 
 
 if __name__ == "__main__":

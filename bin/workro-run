@@ -270,10 +270,6 @@ def _run_task(a, raw_argv, batch):
     if __name__ == "__main__" and engine.get("source") == "unenforced":
         print("workro-run: engine source=unenforced", file=sys.stderr)
     history = ledger.Ledger(sd)
-    # A proved peer seat wait may leave a pre-submit receipt on this claim.
-    # Allow this resume to obtain a fresh writer without requiring --retry-failed.
-    if rework_writer.seat_wait_recovery(history.read_events(), impl_id, review_state):
-        a.retry_failed = True
     try:
         policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
     except (OSError, ValueError, ledger.LedgerError) as exc:
