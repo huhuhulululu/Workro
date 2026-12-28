@@ -920,7 +920,7 @@ def _check_duplicate_and_caps(
             cap=caps.total,
             current=snap.total,
         )
-    if require_plane_cap and plane not in caps.plane:
+    if require_plane_cap and plane != "cloud" and plane not in caps.plane:
         raise SlotError(f"no configured plane cap for {plane!r}", code="plane_cap_unknown")
     if plane in caps.plane:
         cur_plane = snap.plane.get(plane, 0)
