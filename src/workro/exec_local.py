@@ -45,6 +45,19 @@ _oauth_sleep: Callable[[float], None] = time.sleep
 _oauth_monotonic: Callable[[], float] = time.monotonic
 
 
+def _try_parse_orca_oauth_json_obj(output: str) -> Optional[Dict[str, Any]]:
+    """Parse an untrusted Orca response without letting parser failures escape.
+
+    The shared parser normally handles malformed JSON, but deeply nested JSON
+    can raise ``RecursionError`` before it returns.  Account rotation and the
+    pending binding guard must fail closed in that case.
+    """
+    try:
+        return _try_parse_json_obj(output)
+    except (RecursionError, MemoryError, ValueError, TypeError):
+        return None
+
+
 @contextmanager
 def _orca_oauth_select_lock(config_dir: Path, timeout_s: Optional[float] = None) -> Iterator[None]:
     """Acquire exclusive host-wide flock protecting Orca's active Codex account selector."""
@@ -105,7 +118,7 @@ def _read_orca_oauth_pending(config_dir: Path) -> Tuple[str, Optional[Dict[str, 
         return "invalid", None
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError, MemoryError, TypeError):
         return "invalid", None
     if not isinstance(doc, dict) or "dispatch_id" not in doc:
         return "invalid", None
@@ -184,9 +197,9 @@ def _query_orca_worker_show(
         res = _invoke_runner(runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
     except Exception:
         return "unconfirmed"
-    doc = _try_parse_json_obj(res.stdout)
+    doc = _try_parse_orca_oauth_json_obj(res.stdout)
     if doc is None and res.returncode != 0 and res.stderr:
-        doc = _try_parse_json_obj(res.stderr)
+        doc = _try_parse_orca_oauth_json_obj(res.stderr)
     if not isinstance(doc, dict):
         return "unconfirmed"
     if res.returncode == 0 and doc.get("ok") is True:
@@ -245,7 +258,7 @@ def _select_managed_orca_oauth_codex_account(
         return "orca_oauth_account_list_failed", None
     if list_res.returncode != 0:
         return "orca_oauth_account_list_failed", list_res.returncode
-    list_doc = _try_parse_json_obj(list_res.stdout)
+    list_doc = _try_parse_orca_oauth_json_obj(list_res.stdout)
     list_result = list_doc.get("result") if isinstance(list_doc, dict) and list_doc.get("ok") is True else None
     raw_accounts = list_result.get("accounts") if isinstance(list_result, dict) else None
     if not isinstance(raw_accounts, list):
@@ -279,7 +292,7 @@ def _select_managed_orca_oauth_codex_account(
         return "orca_oauth_select_failed", None
     if select_res.returncode != 0:
         return "orca_oauth_select_failed", select_res.returncode
-    select_doc = _try_parse_json_obj(select_res.stdout)
+    select_doc = _try_parse_orca_oauth_json_obj(select_res.stdout)
     select_result = select_doc.get("result") if isinstance(select_doc, dict) and select_doc.get("ok") is True else None
     if not isinstance(select_result, dict):
         return "orca_oauth_select_failed", None
