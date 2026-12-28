@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: c7f66887d8db0d7ddef63b0f
+SHA: 18cebc2905b36bb42b90ff68ea9aa086a7985c94
+Task text matches the original goal; no added, omitted, or changed condition.
+Diff stays in the allowed files. route.py, entry_sweep.py, bin/workro-run, and capacity_exclusion_can_clear are unchanged.
+For an implement node with no placement and full shared seats, route_after_dispatch_failures asks again with empty counts, drops never-free lanes, and marks legal_with_free_seat only on the proven lane and lane/model cap rows.
+stop_review keeps review-state.json open only when the last exclude-writer-family answer is no_legal_candidate with legal_with_free_seat true and the review clock still has time; otherwise needs_human is saved as before.
+Verify commands as written fail here with ModuleNotFoundError: workro; CI sets PYTHONPATH=src. With PYTHONPATH=src, all six Verify commands passed, plus targeted tests that pin cap rows through route_after_dispatch_failures.
