@@ -266,8 +266,9 @@ raise SystemExit(process.returncode)
                          [(1, "agy", "google"), (2, "codex", "openai")])
         self.assertEqual([call["args"][2:] for call in self.route_calls("r-impl")], [
             [],
-            ["--exclude-writer-family", "cursor", "--exclude-writer-family", "google",
-             "--exclude-writer-family", "openai", "--exclude-writer-family", "xai"],
+            ["--exclude-writer-family", "cursor", "--exclude-writer-family", "deepseek",
+             "--exclude-writer-family", "google", "--exclude-writer-family", "openai",
+             "--exclude-writer-family", "xai"],
             ["--codex-rewrite"],
         ])
         self.assertFalse(any(row.get("step") == "peer" for row in routes))

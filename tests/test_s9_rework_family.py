@@ -301,7 +301,7 @@ raise SystemExit(process.returncode)
         self.assertNotIn(["--codex-rewrite"], self.route_args())
         self.assertEqual(self.route_args(), [
             [],
-            [EXCLUDE, "cursor", EXCLUDE, "google", EXCLUDE, "openai", EXCLUDE, "xai"],
+            [EXCLUDE, "cursor", EXCLUDE, "deepseek", EXCLUDE, "google", EXCLUDE, "openai", EXCLUDE, "xai"],
             [EXCLUDE, "openai"],
         ])
         self.assertEqual(self.writers(), [(1, "openai", "codex"), (2, "google", "agy")])

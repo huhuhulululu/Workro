@@ -50,6 +50,12 @@
 |---|---|---|---|---|---|
 | `composer-2.5` / `high` | `unlisted` | 无保留公开榜证据的窄范围机械修改备选；适配性属运维外推 | `bounded_fix`, `implement` | `review`, `diagnose` | 无保留公开榜数值（见 `gaps`） |
 
+### 6. DeepSeek（`deepseek`）
+
+| 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据 |
+|---|---|---|---|---|---|
+| `deepseek-v4.1-flash-sg` / `high`, `medium` | `unlisted` | 无保留公开榜证据的有界修改与轻度诊断备选；适配性属运维外推 | `bounded_fix`, `diagnose` | `block_impl`, `review` | 无保留公开榜数值（见 `gaps`） |
+
 ## 二、任务类型与首选 / 备选对照表
 
 | 任务类型 / 档位 | 首选（型号 / 思考档） | 备选（型号 / 思考档） | 公开依据与选型理由 |
@@ -64,7 +70,7 @@
 
 ## 三、暂无公开证据或未覆盖的维度清单
 
-1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high`、`composer-2.5/high` 与 `gpt-6-luna` / `gpt-6.1-sol` 的 `low` / `medium` 档当前无保留公开榜数值。
+1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high`、`composer-2.5/high`、`deepseek-v4.1-flash-sg`（`medium` / `high`）与 `gpt-6-luna` / `gpt-6.1-sol` 的 `low` / `medium` 档当前无保留公开榜数值。
 2. **DesignArena 迁移与失配**：`designarena.ai` 已重定向至 `intelligence.ai`，主榜不再展示 Elo，移动端榜单数值与旧录不符且未拆分思考档，`data-viz` 路径跳至 Website HTML 榜无数据可视化排名，原全部 Elo 已移入 `gaps`。
 3. **ARC-AGI 思考档与评测列说明**。历史条目在 `gaps` 中注明榜单的思考档缺口，并记录 ARC-AGI-3 的 **Standard** 列和 Provider adapter 列的区别。[ARC-AGI 榜单](https://arcprize.org/leaderboard)
 4. **CodeReviewBench 实盘榜与思考档缺口**。`gpt-6.3-astra` 的离线 harness 榜单行只给出型号级结果，分数记在目录 `gpt-6.3-astra/high` 条目的 `gaps` 中。前端通过 `/api/live.json` 加载的实盘采纳率（`applied`）同样是型号级指标。[CodeReviewBench 榜单](https://codereviewbench.com/leaderboard)

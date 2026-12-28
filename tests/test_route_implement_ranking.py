@@ -899,5 +899,256 @@ class ImplementRankingAndVmFreeTests(unittest.TestCase):
             self.assertEqual(res["excluded"], [])
 
 
+class ExpiringWeeklyFirstRankingTests(unittest.TestCase):
+    """Card 2B: expiring/weekly-first quota ordering for implement writers only."""
+
+    def setUp(self):
+        self.docs = _load_real_configs()
+
+    def _cursor_readings_map(self):
+        return {
+            "valid": True,
+            "lanes": {
+                "cursor": {"required_windows": ["cursor_models"]},
+                "grok": {"required_windows": ["5h", "7d"]},
+                "codex": {"required_windows": ["5h", "7d"]},
+                "claude": {"required_windows": ["5h", "7d"]},
+            },
+            "providers": {},
+        }
+
+    def _grok_vs_cursor_env(self, *, grok_windows, cursor_windows, grok_reset=None, cursor_reset=None,
+                            grok_cap=2, cursor_cap=4):
+        ratings = [
+            {
+                "id": "impl-cursor",
+                "source": "catalog/model-info.json#composer-2.5/high",
+                "task_type": "implement",
+                "agent": "cursor",
+                "family": "cursor",
+                "group": "cursor",
+                "model": "composer-2.5",
+                "effort": "high",
+                "tier": "S",
+                "priority": 1,
+            },
+            {
+                "id": "impl-grok",
+                "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement",
+                "agent": "grok",
+                "family": "xai",
+                "group": "xai",
+                "model": "grok-4.7",
+                "effort": "high",
+                "tier": "S",
+                "priority": 1,
+            },
+        ]
+        lanes = [
+            make_lane("cursor-cloud", agent="cursor", placement="cursor_cloud", priority=1),
+            make_lane("grok-vm-free", agent="grok", placement="vm_free", priority=1),
+        ]
+        accounts = [
+            make_account("acct-cursor", lane="cursor", family="cursor", group="cursor",
+                         windows=cursor_windows, reset_at=cursor_reset),
+            make_account("acct-grok", lane="grok", family="xai", group="xai",
+                         windows=grok_windows, reset_at=grok_reset),
+        ]
+        _, config, snapshot = _build_real_env(
+            self.docs,
+            lanes=lanes,
+            accounts=accounts,
+            ratings=ratings,
+            plane_caps={"cloud": 4, "remote": 4, "vm": grok_cap, "local": 3},
+            lane_caps={"cursor-cloud": cursor_cap, "grok-vm-free": grok_cap},
+        )
+        config["readings_map"] = self._cursor_readings_map()
+        return config, snapshot
+
+    def test_expiring_first_key_helper_cadence_and_horizon(self):
+        from datetime import datetime, timezone
+        import math
+        from workro.route import _expiring_first_key
+
+        now_dt = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+        rmap = self._cursor_readings_map()
+
+        acct_7d_soon = {"paid": False, "lane": "grok", "windows": {"5h": 80, "7d": 80}, "reset_at": "2026-12-10T12:00:00Z"}
+        acct_7d_no_reset = {"paid": False, "lane": "grok", "windows": {"5h": 80, "7d": 80}, "reset_at": None}
+        acct_cursor_soon = {"paid": False, "lane": "cursor", "windows": {"cursor_models": 95}, "reset_at": "2026-12-09T18:00:00Z"}
+        acct_30d = {"paid": False, "lane": "cursor", "windows": {"30d": 90}, "reset_at": "2026-12-15T12:00:00Z"}
+        acct_paid = {"paid": True, "lane": "openai", "windows": {"balance": 50}, "reset_at": "2026-12-09T13:00:00Z"}
+        acct_past = {"paid": False, "lane": "grok", "windows": {"7d": 80}, "reset_at": "2026-12-09T11:00:00Z"}
+
+        self.assertEqual(_expiring_first_key(acct_7d_soon, now_dt, rmap, False), (0, 86400.0))
+        self.assertEqual(_expiring_first_key(acct_7d_no_reset, now_dt, rmap, False), (0, math.inf))
+        self.assertEqual(_expiring_first_key(acct_cursor_soon, now_dt, rmap, False), (1, 21600.0))
+        self.assertEqual(_expiring_first_key(acct_30d, now_dt, rmap, False), (1, 6 * 86400.0))
+        self.assertEqual(_expiring_first_key(acct_paid, now_dt, rmap, False), (2, math.inf))
+        self.assertEqual(_expiring_first_key(acct_7d_soon, now_dt, rmap, True), (2, math.inf))
+        self.assertEqual(_expiring_first_key(acct_past, now_dt, rmap, False), (0, math.inf))
+        # Healthy 7d always beats monthly cursor_models even when cursor resets sooner or 7d lacks reset_at.
+        self.assertLess(
+            _expiring_first_key(acct_7d_no_reset, now_dt, rmap, False),
+            _expiring_first_key(acct_cursor_soon, now_dt, rmap, False),
+        )
+
+    def test_healthy_weekly_grok_beats_monthly_cursor_and_earlier_reset_wins_within_weekly(self):
+        # cursor-cloud has higher remaining quota (95% vs 50%), earlier lane id alphabetically,
+        # and even a sooner reset_at; healthy weekly grok (cadence_rank 0) must still win over
+        # monthly cursor_models (cadence_rank 1) for implement.
+        config, snapshot = self._grok_vs_cursor_env(
+            grok_windows={"5h": 50, "7d": 50},
+            cursor_windows={"cursor_models": 95},
+            grok_reset="2026-12-15T12:00:00Z",
+            cursor_reset="2026-12-10T12:00:00Z",
+        )
+        node = _impl_node("example/repo", risk="small", est_lines=60)
+        res = route(node, config, snapshot, NOW)
+        self.assertEqual((res["lane_id"], res["placement"], res["agent"]), ("grok-vm-free", "vm_free", "grok"), res)
+        self.assertEqual(res["excluded"], [])
+
+        # Even without reset_at on grok, healthy 7d (0, inf) beats monthly cursor (1, 24h).
+        snap_no_reset = copy.deepcopy(snapshot)
+        snap_no_reset["accounts"][1]["reset_at"] = None
+        res_no_reset = route(node, config, snap_no_reset, NOW)
+        self.assertEqual(res_no_reset["lane_id"], "grok-vm-free", res_no_reset)
+        self.assertEqual(res_no_reset["excluded"], [])
+
+        # Within two healthy weekly 7d accounts tied on priority/load, sooner future reset_at wins
+        # even with lower remaining quota and larger lane_id.
+        ratings = [
+            {
+                "id": "impl-codex",
+                "source": "catalog/model-info.json#gpt-6.2-sol/medium",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-6.2-sol",
+                "effort": "medium",
+                "tier": "S",
+                "priority": 1,
+            },
+            {
+                "id": "impl-grok",
+                "source": "catalog/model-info.json#grok-4.7/high",
+                "task_type": "implement",
+                "agent": "grok",
+                "family": "xai",
+                "group": "xai",
+                "model": "grok-4.7",
+                "effort": "high",
+                "tier": "S",
+                "priority": 1,
+            },
+        ]
+        lanes = [
+            make_lane("a-codex-vm", agent="codex", placement="vm_free", priority=1),
+            make_lane("z-grok-vm", agent="grok", placement="vm_free", priority=1),
+        ]
+        accounts = [
+            make_account("acct-codex", lane="codex", family="openai", group="openai",
+                         windows={"5h": 95, "7d": 95}, reset_at="2026-12-15T12:00:00Z"),
+            make_account("acct-grok", lane="grok", family="xai", group="xai",
+                         windows={"5h": 40, "7d": 40}, reset_at="2026-12-10T12:00:00Z"),
+        ]
+        _, cfg_w, snap_w = _build_real_env(
+            self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+            plane_caps={"cloud": 4, "remote": 4, "vm": 4, "local": 3},
+            lane_caps={"a-codex-vm": 4, "z-grok-vm": 4},
+        )
+        cfg_w["readings_map"] = self._cursor_readings_map()
+        res_w = route(node, cfg_w, snap_w, NOW)
+        self.assertEqual(res_w["lane_id"], "z-grok-vm", res_w)
+        self.assertEqual(res_w["excluded"], [])
+
+    def test_low_weekly_or_busy_vm_free_overflows_cleanly_to_cursor_cloud(self):
+        node = _impl_node("example/repo", risk="small", est_lines=60)
+
+        # 1. Low weekly (<20%) grok overflows cleanly to healthy monthly cursor_cloud.
+        config_low, snap_low = self._grok_vs_cursor_env(
+            grok_windows={"5h": 80, "7d": 15},
+            cursor_windows={"cursor_models": 90},
+            grok_reset="2026-12-10T12:00:00Z",
+            cursor_reset="2026-12-25T12:00:00Z",
+        )
+        res_low = route(node, config_low, snap_low, NOW)
+        self.assertEqual((res_low["lane_id"], res_low["placement"]), ("cursor-cloud", "cursor_cloud"), res_low)
+
+        # 2. Busy vm_free (loaded or capped) overflows cleanly to idle cursor_cloud.
+        config_ok, snap_ok = self._grok_vs_cursor_env(
+            grok_windows={"5h": 80, "7d": 80},
+            cursor_windows={"cursor_models": 90},
+            grok_reset="2026-12-10T12:00:00Z",
+            cursor_reset="2026-12-25T12:00:00Z",
+            grok_cap=2,
+            cursor_cap=4,
+        )
+        res_loaded = route(node, config_ok, snap_ok, NOW, inflight_by_lane={"grok-vm-free": 1, "cursor-cloud": 0})
+        self.assertEqual((res_loaded["lane_id"], res_loaded["placement"]), ("cursor-cloud", "cursor_cloud"), res_loaded)
+
+        res_capped = route(node, config_ok, snap_ok, NOW, inflight_by_lane={"grok-vm-free": 2, "cursor-cloud": 0})
+        self.assertEqual((res_capped["lane_id"], res_capped["placement"]), ("cursor-cloud", "cursor_cloud"), res_capped)
+        self.assertIn({"cand": "grok-vm-free/grok-4.7", "reason": "lane_inflight_cap"}, res_capped["excluded"])
+
+    def test_review_and_diagnose_ranking_unchanged_when_claude_lacks_reset_at(self):
+        # Claude (reset_at=None, higher remaining 95%) vs Codex (imminent reset_at in 1h, remaining 60%)
+        # tied on payment, plane, work_kind, weekly_band, plane_ratio, rating priority, and lane priority.
+        # For implement, expiring-first would promote Codex; for review and diagnose, Claude MUST win.
+        for task_type in ("review", "diagnose"):
+            with self.subTest(task_type=task_type):
+                ratings = [
+                    {
+                        "id": f"{task_type}-claude",
+                        "source": "catalog/model-info.json#claude-fable-5-2/xhigh",
+                        "task_type": task_type,
+                        "agent": "claude",
+                        "family": "anthropic",
+                        "group": "anthropic",
+                        "model": "claude-fable-5-2",
+                        "effort": "xhigh",
+                        "priority": 1,
+                    },
+                    {
+                        "id": f"{task_type}-codex",
+                        "source": "catalog/model-info.json#gpt-6.3-astra/xhigh",
+                        "task_type": task_type,
+                        "agent": "codex",
+                        "family": "openai",
+                        "group": "openai",
+                        "model": "gpt-6.3-astra",
+                        "effort": "xhigh",
+                        "priority": 1,
+                    },
+                ]
+                lanes = [
+                    make_lane("claude-local", agent="claude", placement="local", priority=1),
+                    make_lane("codex-local", agent="codex", placement="local", priority=1),
+                ]
+                accounts = [
+                    make_account("acct-claude", lane="claude", family="anthropic", group="anthropic",
+                                 windows={"5h": 95, "7d": 95}, reset_at=None),
+                    make_account("acct-codex", lane="codex", family="openai", group="openai",
+                                 windows={"5h": 60, "7d": 60}, reset_at="2026-12-09T13:00:00Z"),
+                ]
+                _, cfg, snap = _build_real_env(
+                    self.docs, lanes=lanes, accounts=accounts, ratings=ratings,
+                    plane_caps={"cloud": 4, "remote": 4, "vm": 2, "local": 4},
+                    lane_caps={"claude-local": 4, "codex-local": 4},
+                    local_workers=[2, 4],
+                )
+                cfg["readings_map"] = self._cursor_readings_map()
+                node = make_node(task_type=task_type, risk="normal", repo="example/repo",
+                                 stage=("review" if task_type == "review" else "build"))
+                if task_type == "review":
+                    node["writer"] = verified_writer("google")
+                res = route(node, cfg, snap, NOW)
+                self.assertEqual((res["agent"], res["family"], res["lane_id"]),
+                                 ("claude", "anthropic", "claude-local"), res)
+                self.assertEqual(res["excluded"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

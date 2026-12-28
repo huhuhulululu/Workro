@@ -465,6 +465,22 @@ class TestModelInfoCatalog(unittest.TestCase):
         res_prod = route(prod_node, cfg_prod, snap_prod, ROUTE_NOW)
         self.assertEqual((res_prod["agent"], res_prod["model"]), ("grok", "grok-4.7"), res_prod)
 
+    def test_deepseek_v4_1_flash_sg_unlisted_entries_and_docs(self) -> None:
+        entries = {(e["model"], e["effort"]): e for e in validate_model_info_catalog(CATALOG_PATH)}
+        for effort in ("medium", "high"):
+            with self.subTest(effort=effort):
+                entry = entries[("deepseek-v4.1-flash-sg", effort)]
+                self.assertEqual(entry["family"], "deepseek")
+                self.assertEqual(entry["vendor"], "DeepSeek")
+                self.assertEqual(entry["status"], "unlisted")
+                self.assertEqual(entry["best_for"], ["bounded_fix", "diagnose"])
+                self.assertEqual(entry["avoid_for"], ["block_impl", "review"])
+                self.assertEqual(entry["evidence"], [])
+                self.assertTrue(entry["gaps"] and all(isinstance(g, str) and g.strip() for g in entry["gaps"]))
+        docs_text = validate_model_info_docs(DOCS_PATH)
+        self.assertIn("deepseek-v4.1-flash-sg", docs_text)
+        self.assertLessEqual(len(docs_text.splitlines()), MAX_DOCS_LINES)
+
 
 class TestModelInfoCatalogNegative(unittest.TestCase):
     """Negative checks: broken catalogue copies in temp dirs must be rejected."""

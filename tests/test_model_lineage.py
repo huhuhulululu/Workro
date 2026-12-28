@@ -1276,6 +1276,42 @@ class ModelLineageTests(unittest.TestCase):
             result["excluded"],
         )
 
+    def test_unified_valid_families_and_deepseek_lineage_and_spoofs(self) -> None:
+        from workro import exec_local_model, model_lineage, scheduler_graph, types, vm_writer_cmd
+
+        self.assertIn("deepseek", types.VALID_FAMILIES)
+        for deferred in ("kimi", "minimax", "hunyuan"):
+            self.assertNotIn(deferred, types.VALID_FAMILIES)
+        self.assertIs(exec_local_model.VALID_FAMILIES, types.VALID_FAMILIES)
+        self.assertIs(vm_writer_cmd._VALID_WRITER_FAMILIES, types.VALID_FAMILIES)
+        self.assertIs(scheduler_graph.DEFAULT_CANDIDATE_FAMILIES, types.VALID_FAMILIES)
+
+        for model_id in (
+            "deepseek",
+            "  DeepSeek  ",
+            "deepseek-v4.1-flash-sg",
+            "deepseek-v4.1-flash",
+            "deepseek_v4",
+            "deepseek/deepseek-v4.1-flash-sg",
+            "deepseek/custom-model",
+            "openrouter/deepseek-v4.1-flash-sg",
+        ):
+            with self.subTest(valid_deepseek=model_id):
+                self.assertEqual(model_lineage.infer_family_from_model(model_id), "deepseek")
+
+        for spoof in (
+            "deepseek/gpt-6.3-astra",
+            "openai/deepseek-v4.1-flash-sg",
+            "anthropic/deepseek-v4.1-flash-sg",
+            "google/deepseek-v4.1-flash-sg",
+            "xai/deepseek-v4.1-flash-sg",
+            "deepseek/claude-fable-5-2",
+            "deepseek/grok-4.7",
+            "openrouter/deepseek",
+        ):
+            with self.subTest(spoof=spoof):
+                self.assertIsNone(model_lineage.infer_family_from_model(spoof))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1332,7 +1332,7 @@ class SecuritySeatExclusionTests(unittest.TestCase):
             _, scheduler = self.reviewed_writer(os.path.realpath(state))
             detail = scheduler.review_exclusion("sec")
             self.assertEqual(detail["excluded"], {"openai", "anthropic", "google"})
-            self.assertEqual(detail["eligible"], {"xai", "cursor"})
+            self.assertEqual(detail["eligible"], {"cursor", "deepseek", "xai"})
             self.assertEqual(list(review_exclusion_order(detail)), [detail["excluded"], {"openai"}])
             self.assertEqual((detail["blocked"], detail["reason"], detail["required_reviewer_families"]), (False, None, 1))
             self.assertEqual((detail["live_sibling"], detail["sibling_last_resort"], detail["sibling_accounts"]),
