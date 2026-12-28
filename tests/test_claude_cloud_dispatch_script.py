@@ -185,12 +185,52 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         self.assertIn(f'test "$(git rev-parse HEAD)" = {base}', prompt)
         self.assertNotIn("main", prompt.split("Write only these files")[0].replace("never push main", ""))
 
-    def test_catalog_model_is_not_forwarded(self):
-        self.spec["model"] = "claude-sonnet-4-6"
-        result = self.dispatch()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        record = json.loads(self.record.read_text(encoding="utf-8"))
-        self.assertEqual(len(record["args"]), 2)
+    def test_catalog_model_is_forwarded(self):
+        for model in (
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6[1m]",
+            "sonnet",
+            "opus",
+            "haiku",
+            "opusplan",
+            "opus[1m]",
+        ):
+            with self.subTest(model=model):
+                if self.record.exists():
+                    self.record.unlink()
+                self.spec["model"] = model
+                result = self.dispatch()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record = json.loads(self.record.read_text(encoding="utf-8"))
+                self.assertEqual(record["args"][0], "--cloud")
+                self.assertEqual(record["args"][2:], ["--model", model])
+
+    def test_invalid_model_fails_closed_before_launch(self):
+        for model in (
+            "gpt-6.2-astra",
+            "unknown-model",
+            "--bad",
+            "SONNET",
+            "Claude-sonnet-4-6",
+            "sonnet[1m][1m]",
+            "claude-fast-1",
+            "claude-sonnet-4-6-fast",
+            "claude-sonnet..4-6",
+            "claude-sonnet 4-6",
+            "claude-sonnet-4-6\n",
+        ):
+            with self.subTest(model=model):
+                if self.record.exists():
+                    self.record.unlink()
+                self.spec["model"] = model
+                result = self.dispatch()
+                self.assertEqual(result.returncode, 16, result.stderr)
+                self.assertIn(result.returncode, cursor_cloud._CLAUDE_PRE_SUBMIT_CODES)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"invalid model: {model}", result.stderr)
+                self.assertFalse(self.record.exists())
 
     def test_missing_checkout_does_not_launch_cli(self):
         self.spec["repo"] = "fixture/unmapped"

@@ -80,9 +80,19 @@ prompt = (f"Start branch {branch} at base commit {base} (a commit SHA, not a bra
           "End the commit message with the exact required attempt trailer in the goal.\n"
           f"Push only branch {branch}; never push main and do not open a PR.\n"
           f"真实样本：{sample}\n\nGoal:\n{goal}")
-argv = ["claude", "--cloud", prompt]
-if model.removesuffix("[1m]") in {"sonnet", "opus", "haiku", "opusplan"}:
-    argv.extend(("--model", model))
+_CLAUDE_ALIASES = frozenset({"sonnet", "opus", "haiku", "opusplan"})
+_CLAUDE_FULL_MODEL_RE = re.compile(r"\Aclaude-[a-z0-9][a-z0-9._-]{0,127}(?:\[1m\])?\Z", re.ASCII)
+
+
+def _valid_claude_model(value):
+    if any(ch.isspace() for ch in value) or ".." in value or "fast" in value.lower():
+        return False
+    return value.removesuffix("[1m]") in _CLAUDE_ALIASES or bool(_CLAUDE_FULL_MODEL_RE.fullmatch(value))
+
+
+if not _valid_claude_model(model):
+    fail(PRE_LAUNCH, f"invalid model: {model}")
+argv = ["claude", "--cloud", prompt, "--model", model]
 
 session = re.compile(rb"(?:https://claude\.ai/code/|\bsession[ _-]?id[\"']?\s*[:=]\s*[\"']?)"
                      rb"([a-z0-9][a-z0-9._-]{0,127})(?=[^a-z0-9._-])", re.I)
