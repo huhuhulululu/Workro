@@ -61,6 +61,7 @@ _FAILURE_EXCLUSION_REASONS = (
     "unknown_placement_constraint", "ambiguous_placement_constraint", "invalid_placement_constraint",
 )
 _SEAT_CAP_REASONS = ("lane_inflight_cap", "plane_inflight_cap")
+_PEER_SEAT_WAIT_SUFFIX = ":peer_seat_wait"
 # Refusals a driver polls while a cap exclusion is present.
 _CAP_WAIT_REASONS = ("no_legal_candidate", "backpressure")
 _SUBMIT_PROJECTION = ("attempt", "fence", "sample_ref", "placement", "node_type")
@@ -739,16 +740,32 @@ def _held_ledger_dir(events: Sequence[Mapping[str, Any]]) -> Optional[str]:
     return None
 
 
-def _record_cap_wait(events: Sequence[Mapping[str, Any]], state_dir: Optional[str], node_id: str, attempt: int, fence: int, reason: str) -> None:
+def _record_cap_wait(
+    events: Sequence[Mapping[str, Any]],
+    state_dir: Optional[str],
+    node_id: str,
+    attempt: int,
+    fence: int,
+    reason: str,
+    *,
+    seat_wait: bool = False,
+) -> None:
     """Append one line when a claim starts to wait for a full seat. The caller holds the ledger lock."""
     if state_dir is None or latest_scheduler_claim_index(events, node_id, fence) < 0: return
-    waiting = lambda ev: ev.get("type") == "supervisor_message" and ev.get("status") == "waiting" and ev.get("reason") in _SEAT_CAP_REASONS
+    waiting = lambda ev: (ev.get("type") == "supervisor_message" and ev.get("status") == "waiting"
+                          and (ev.get("reason") in _SEAT_CAP_REASONS
+                               or any(isinstance(ev.get("reason"), str)
+                                      and ev["reason"] == f"{cap}{_PEER_SEAT_WAIT_SUFFIX}"
+                                      for cap in _SEAT_CAP_REASONS)))
     last = _rfind(events, lambda ev: _bound_ids(ev, node_id, attempt, fence) and (ev.get("type") == "route" or waiting(ev)))
-    if last >= 0 and waiting(events[last]): return
-    event = _ledger.validate_event({
+    if last >= 0 and waiting(events[last]) and (not seat_wait or events[last].get("reason") == f"{reason}{_PEER_SEAT_WAIT_SUFFIX}"): return
+    fields = {
         "type": "supervisor_message", "node": node_id, "attempt": attempt, "fence": fence,
-        "status": "waiting", "reason": reason, "timestamp": datetime.now(timezone.utc).timestamp(),
-    })
+    "status": "waiting", "reason": reason, "timestamp": datetime.now(timezone.utc).timestamp(),
+    }
+    if seat_wait:
+        fields["reason"] = f"{reason}{_PEER_SEAT_WAIT_SUFFIX}"
+    event = _ledger.validate_event(fields)
     # Ledger.append would take the flock through a second file description and block on this process.
     with open(os.path.join(state_dir, "ledger.jsonl"), "a", encoding="utf-8") as out:
         out.write(json.dumps(event, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n")
@@ -955,7 +972,10 @@ def route_after_dispatch_failures(
                         rows = list(result.get("excluded") or ())
                         # The router can omit the cap row when its last-resort retry fails.
                         if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
-                                   and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
+                                   and (row.get("cand") == lane
+                                        or ("/" not in lane and isinstance(row.get("cand"), str)
+                                            and row["cand"].startswith(lane + "/")))
+                                   for row in rows):
                             rows.append({"cand": lane, "reason": full[lane]})
                         result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
                 if node.get("type") == "implement" and not result.get("placement"):
@@ -985,7 +1005,12 @@ def route_after_dispatch_failures(
             result["reason"] = "all_lanes_failed"
     if not result.get("placement") and result.get("reason") in _CAP_WAIT_REASONS and isinstance(target_id, str):
         cap_reason = next((row.get("reason") for row in result.get("excluded") or () if row.get("reason") in _SEAT_CAP_REASONS), None)
-        if cap_reason: _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason)
+        proof = any(isinstance(row, Mapping) and row.get("legal_with_free_seat") is True
+                    for row in result.get("excluded") or ())
+        if cap_reason:
+            _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason,
+                             seat_wait=(node.get("type") == "implement"
+                                        and 0 < len(review_excluded_families) <= 2 and proof))
     try:
         shadow_run_id = _extract_shadow_run_id(node, events, target_id if isinstance(target_id, str) else None)
         if full:
