@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from tests import test_s9_intake_split as split_harness
 from workro import cli, intake_split, route
@@ -77,6 +78,21 @@ class SplitEstimateTests(unittest.TestCase):
                 self.assertEqual(refusal.kind, "missing_est_lines")
                 self.assertIn("tasks[0]", refusal.message)
 
+    def test_non_object_is_refused_before_policy(self):
+        with mock.patch.object(intake_split, "_apply_repo_policy", wraps=intake_split._apply_repo_policy) as policy:
+            refusal = self._refusal(None, _task("beta", 4, data_level="local_only"))
+        self.assertEqual(refusal.kind, "missing_est_lines")
+        self.assertIn("tasks[0]", refusal.message)
+        policy.assert_not_called()
+
+    def test_policy_mismatch_does_not_mask_a_missing_estimate(self):
+        for fields in ({"data_level": "local_only"}, {"placement_constraint": "host:local"}):
+            with self.subTest(fields=fields):
+                refusal = self._refusal(_task(**fields))
+                self.assertEqual(refusal.kind, "missing_est_lines")
+                self.assertIn("alpha: est_lines is missing", refusal.message)
+                self.assertIn("Repository policy", refusal.message)
+
     def test_one_refusal_carries_all_findings(self):
         refusal = self._refusal(
             _task(task_prompt="Inline `beta_only` and `shared_helper`."),
@@ -99,6 +115,20 @@ class SplitEstimateTests(unittest.TestCase):
         self.assertIn("must carry est_lines", first.split("\nRepository: ")[0])
         self.assertIn("Finding (missing_est_lines): alpha: est_lines is missing", second)
         self.assertEqual(json.loads((self.fx.out / "alpha.json").read_text(encoding="utf-8"))["est_lines"], 12)
+
+    def test_invalid_estimate_does_not_mask_overlap_or_scope_in_the_revision(self):
+        shared = ["src/pkg/shared.py"]
+        first = _task(est_lines=-1, allowed_files=shared, task_prompt="Update `beta` only.")
+        bad = {"tasks": [first, _task("beta", 4, allowed_files=shared)]}
+        fixed = {"tasks": [_task(est_lines=8), _task("beta", 4)]}
+        code, _, err = self._split(bad, fixed)
+        self.assertEqual((code, len(self.fx.calls)), (0, 2), err)
+        brief = self.fx.calls[1][0]
+        self.assertIn("Finding (missing_est_lines): alpha: est_lines", brief)
+        self.assertNotIn("invalid est_lines", brief)
+        self.assertIn("file_overlap", brief)
+        self.assertIn("ref beta", brief)
+        self.assertIn('"est_lines": -1', brief)
 
     def test_the_second_miss_is_final(self):
         code, doc, err = self._split({"tasks": [_task()]}, {"tasks": [_task(observed_est_lines=9)]})
@@ -181,6 +211,14 @@ class SubstantiveFailureCountTests(unittest.TestCase):
         for attempt, fence in ((True, 1), (1, True), (None, 1), (1, None), ("1", 1)):
             with self.subTest(attempt=attempt, fence=fence):
                 self.assertEqual(self._count(self._reject(attempt, fence), *self._failed(attempt, fence)), 0)
+
+    def test_malformed_keys_cannot_establish_submission_for_an_integer_receipt(self):
+        receipt, = self._failed(submitted=False)
+        for attempt, fence in ((True, 1), (1, True), (1.0, 1), (1, 1.0), ([], 1), (1, {})):
+            with self.subTest(attempt=attempt, fence=fence):
+                submit, _ = self._failed(attempt, fence)
+                self.assertEqual(self._count(submit, receipt), 0)
+                self.assertEqual(self._count(dict(submit, type="receipt", sample_ref="dispatch"), receipt), 0)
 
 
 if __name__ == "__main__":

@@ -204,6 +204,21 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual((code, self._kind(out)), (1, "file_overlap"))
         self.assertNotIn("new go run", out + err)
 
+    def test_missing_estimate_with_a_surrogate_in_the_id_gets_one_revision(self):
+        goal, out = self._case("surrogate-id")
+        task = dict(self.plan["tasks"][0], id="alpha\ud800")
+        del task["est_lines"]
+        self._set_orca("ok", plan={"tasks": [task]})
+
+        def correct_reply(stage, _directory):
+            if stage == "reply":
+                self._set_orca("ok")
+
+        code, _, err = self._run(goal, out, reply_source=self._clock_src(on_stage=correct_reply))
+        self.assertEqual((code, len(self._starts()), self._entries()), (0, 2, {}), err)
+        self.assertIn("missing_est_lines", err)
+        self.assertTrue((out / "alpha.json").is_file())
+
     def test_resume_between_replies_collects_the_revision_without_a_third_worker(self):
         goal, out = self._case("revision")
         # JSON can carry a lone surrogate. The refusal must still fit in a UTF-8 worker brief.

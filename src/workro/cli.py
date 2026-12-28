@@ -332,12 +332,13 @@ def _is_substantive_failure_reason(reason):
 
 def _substantive_failure_count(events, node_id):
     """Count the attempts of node_id whose work was rejected or whose submitted writer failed, once per (attempt, fence)."""
-    submitted = _submitted_attempt_keys(events, node_id)
+    # Validate both sides before set membership, since True and 1 are equal as Python keys.
+    attempts = [ev for ev in events if ev.get("node") == node_id
+                and type(ev.get("attempt")) is int and type(ev.get("fence")) is int]
+    submitted = _submitted_attempt_keys(attempts, node_id)
     failed = set()
-    for ev in events:
-        if ev.get("node") != node_id: continue
-        key = (ev.get("attempt"), ev.get("fence"))
-        if any(type(part) is not int for part in key): continue
+    for ev in attempts:
+        key = (ev["attempt"], ev["fence"])
         if ev.get("type") == "reject":
             if ev.get("reason") == "review_rework": failed.add(key)
         elif (ev.get("type") == "receipt" and ev.get("status") == "failed" and ev.get("state") != "before_submit_point"
@@ -1627,13 +1628,71 @@ def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.
     return route_fn
 
 
-def _run_split(args, reply_source, route_fn, runner, gateway_runner):
+def _saved_go_revision(workers, brief, worker_dir):
+    """Recover the dispatched revision when validation now describes the same refused plan differently."""
+    from . import accept_fs, intake_split, split_worker
+    request, heading, findings = brief.rpartition("\n# Revise the plan\n")
+    _, marker, plan = findings.rpartition("\nRefused plan:\n")
+    if not heading or not marker:
+        return brief
+    requests = (request, request.replace(intake_split._ESTIMATE_REQUIREMENT, "", 1))
+    first_workers = {worker_dir(text) for text in requests}
+    for path in workers.glob("*/state.json"):
+        directory = path.parent
+        if directory in first_workers or directory.is_symlink():
+            continue
+        state = split_worker._load_state(directory)
+        if state.get("status") == "closed":
+            continue
+        attempt = state.get("attempt")
+        if type(attempt) is not int:
+            raise intake_split.SplitRefused("split_state_unreadable", f"invalid split attempt in {directory}")
+        spec, error = accept_fs._read_small_regular_text(
+            directory / f"attempt-{attempt}.spec.md", anchor_dir=workers,
+            max_bytes=len(brief.encode("utf-8")) + split_worker.MAX_REPLY_BYTES,
+        )
+        if error:
+            raise intake_split.SplitRefused("split_state_unreadable", f"invalid split spec in {directory}")
+        saved, _, _ = spec.rpartition("\n\n# Read-only worker contract\n")
+        revision = intake_split.RevisionBrief(saved + "\n")
+        if (any(revision.startswith(text + heading) for text in requests)
+                and revision.endswith(marker + plan) and worker_dir(revision) == directory):
+            return revision
+    return brief
+
+
+def _split_worker_source(root_dir, base_sha, runner, *, go_run=False):
+    """Resume a worker dispatched before the estimate paragraph changed the brief cache key."""
     from . import intake_split, split_worker
+    source = split_worker.worker_reply_source(root_dir, runner=runner)
+    workers = Path(os.path.realpath(root_dir)) / "split-workers"
+
+    def reply(brief, node, decision):
+        def worker_dir(text):
+            key = json.dumps([node["repo"], base_sha, text], ensure_ascii=True, separators=(",", ":"))
+            return workers / hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+        if workers.is_dir() and not os.path.lexists(worker_dir(brief) / "state.json"):
+            previous = brief.replace(intake_split._ESTIMATE_REQUIREMENT, "", 1)
+            directory = worker_dir(previous)
+            if os.path.lexists(directory / "state.json"):
+                # Keep the worker's locking, state validation and distinction between first and revised replies.
+                brief = type(brief)(previous)
+            elif go_run and isinstance(brief, intake_split.RevisionBrief):
+                # A go run has its own locked directory. Standalone split shares a root across goals.
+                brief = _saved_go_revision(workers, brief, worker_dir)
+        return source(brief, node, decision)
+
+    return reply
+
+
+def _run_split(args, reply_source, route_fn, runner, gateway_runner):
+    from . import intake_split
     if route_fn is None:
         route_fn = _split_route_fn(runner, gateway_runner)
     if reply_source is None:
         reply_source = (intake_split.reply_file_source(args.reply_file) if args.reply_file is not None
-                        else split_worker.worker_reply_source(args.state_dir or _state_dir(), runner=runner))
+                        else _split_worker_source(args.state_dir or _state_dir(), args.base_sha, runner))
     try:
         paths = intake_split.split_goal(args.goal, args.repo, args.base_sha, args.out, route_fn=route_fn,
                                         reply_source=reply_source, risk=args.risk, repo_id=args.repo_id)
@@ -2109,17 +2168,23 @@ class _GoDeps:
     def split(self, goal_path, repo, checkout, base_sha, plan_dir, risk):
         from . import entry, intake_split, split_worker
         plan_dir, run_dir = Path(plan_dir), Path(goal_path).parent
-        marker = plan_dir / ".plan-complete.json"
+        marker = plan_dir / intake_split.PLAN_MARKER
         manifest = run_dir / "entry-plan.json"
         retry = self.resume_command()
-        try: order = intake_split.parse_order(Path(goal_path).read_bytes(), repo_id=repo, risk=risk)
-        except OSError: order = None
-        if manifest.exists() or os.path.lexists(run_dir / "split-workers"):
-            order = None  # A model was already asked in this run. Its plan or its recovery stays in charge.
-        self.split_via = "model" if order is None else "passed_through"
-        if order is not None and not intake_split.order_marker_readable(plan_dir):
-            intake_split.discard_order_files(plan_dir)
+        order = None
+        self.split_via = "model"
         try:
+            # Once a model was asked, even a task named order belongs to its plan.
+            if not os.path.lexists(manifest) and not os.path.lexists(run_dir / "split-workers"):
+                goal = Path(goal_path).read_bytes()
+                order = intake_split.parse_order(goal, repo_id=repo, risk=risk)
+                if order is not None or (any(plan_dir.iterdir()) and intake_split.was_sizeless_order(goal, repo_id=repo, risk=risk)):
+                    if intake_split.order_marker_readable(plan_dir):
+                        self.split_via = "passed_through"
+                    else:
+                        intake_split.discard_order_files(plan_dir)
+                if order is not None:
+                    self.split_via = "passed_through"
             if marker.exists():  # Completion records from earlier runs list specs in execution order.
                 doc = _load_json(marker)
                 if doc["base_sha"] != base_sha:
@@ -2160,7 +2225,7 @@ class _GoDeps:
                         return self._read_specs(plan_dir, [p.name for p in paths])
                     self.split_via = "model"
                 route_fn = self._split_route_fn or _split_route_fn(self._runner, self._gateway_runner)
-                source = self._split_reply_source or split_worker.worker_reply_source(run_dir, runner=self._runner)
+                source = self._split_reply_source or _split_worker_source(run_dir, base_sha, self._runner, go_run=True)
                 paths = intake_split.split_goal(goal_path, checkout, base_sha, plan_dir, route_fn=route_fn,
                                                reply_source=reply_source, risk=risk, repo_id=repo)
         except intake_split.SplitRefused as exc:

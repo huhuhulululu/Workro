@@ -1815,6 +1815,76 @@ class GoOrderPassTests(GoEndToEndTests):
         self.assertEqual((doc["reason"], len(self._orca_starts())), ("stop_before_drive", 1), err)
         self.assertEqual((self._journal(run_dir)["split_via"], set(self._plan(run_dir))), ("model", {"alpha.json", "alpha.md"}))
 
+    def test_resume_collects_a_worker_started_before_the_estimate_requirement(self):
+        build = intake_split.build_brief
+
+        def old_brief(*args, **kwargs):
+            brief = build(*args, **kwargs)
+            start = brief.index("Every task of risk small or normal")
+            return brief[:start] + brief[brief.index("Repository: ", start):]
+
+        with mock.patch.object(intake_split, "build_brief", old_brief), \
+                mock.patch.object(split_worker, "_settle", side_effect=self._Kill), self.assertRaises(self._Kill):
+            self._go("Update alpha.", "--repo", REPO)
+        run_dir, = (self.state / "entry").iterdir()
+        worker, = (run_dir / "split-workers").iterdir()
+        self.assertEqual(split_worker._load_state(worker)["status"], "running")
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=entry.PhaseRefused("stop_before_drive")):
+            _, doc, _, err = self._go("--resume", run_dir.name)
+        self.assertEqual((doc["reason"], len(self._orca_starts())), ("stop_before_drive", 1), err)
+        self.assertEqual(split_worker._load_state(worker)["status"], "finished")
+        self.assertEqual(json.loads(self._plan(run_dir)["alpha.json"])["est_lines"], 40)
+
+    def test_resume_collects_the_revision_when_estimate_findings_change(self):
+        self._set_orca({"tasks": [dict(self.model_plan["tasks"][0], est_lines=-1)]})
+        revise = intake_split._revision_brief
+        settle = split_worker._settle
+
+        def old_revision(brief, refusal, original):
+            # Earlier plan checks repeated the estimate error, changing the revision key.
+            self._set_orca(self.model_plan)
+            message = refusal.message + "\nplan_check: alpha: invalid est_lines -1"
+            return revise(brief, intake_split.SplitRefused(refusal.kind, message), original)
+
+        def interrupt_revision(*args, **kwargs):
+            if len(self._orca_starts()) == 2:
+                raise self._Kill()
+            return settle(*args, **kwargs)
+
+        with mock.patch.object(intake_split, "_revision_brief", old_revision), \
+                mock.patch.object(split_worker, "_settle", interrupt_revision), self.assertRaises(self._Kill):
+            self._go("Update alpha.", "--repo", REPO)
+        run_dir, = (self.state / "entry").iterdir()
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=entry.PhaseRefused("stop_before_drive")):
+            _, doc, _, err = self._go("--resume", run_dir.name)
+        self.assertEqual((doc["reason"], len(self._orca_starts())), ("stop_before_drive", 2), err)
+        self.assertEqual(json.loads(self._plan(run_dir)["alpha.json"])["est_lines"], 40)
+
+    def test_resume_replaces_an_incomplete_sizeless_order_with_a_model_plan(self):
+        goal = "\n".join(self.ORDER[:-1])
+        old_order = intake_split.parse_order(goal.encode(), repo_id=REPO, risk="normal", any_size=True)
+        write = intake_split.exec_local._atomic_write_bytes
+
+        def stop_before_marker(path, data):
+            if Path(path).name == intake_split.PLAN_MARKER:
+                raise self._Kill()
+            write(path, data)
+
+        with mock.patch.object(intake_split, "parse_order", return_value=old_order), \
+                mock.patch.object(intake_split, "_collect_est_lines", return_value=None), \
+                mock.patch.object(intake_split.exec_local, "_atomic_write_bytes", stop_before_marker), \
+                self.assertRaises(self._Kill):
+            self._go(goal, "--repo", REPO)
+        run_dir, = (self.state / "entry").iterdir()
+        self.assertEqual(set(self._plan(run_dir)), {"order.json", "order.md"})
+        with mock.patch.object(cli._GoDeps, "drive", side_effect=entry.PhaseRefused("stop_before_drive")):
+            for _ in range(2):
+                _, doc, _, err = self._go("--resume", run_dir.name)
+                self.assertEqual((doc["reason"], len(self._orca_starts())), ("stop_before_drive", 1), err)
+        self.assertEqual(self._journal(run_dir)["split_via"], "model")
+        self.assertEqual(set(self._plan(run_dir)), {"alpha.json", "alpha.md"})
+        self.assertEqual(json.loads(self._plan(run_dir)["alpha.json"])["est_lines"], 40)
+
     def test_policy_refusal_is_not_passed_through(self):
         with mock.patch.object(intake_split, "_derive_split_data_level", side_effect=intake_split.SplitRefused("policy_test", "no")):
             doc, _ = self._split("\n".join(self.ORDER), "--repo", REPO)
