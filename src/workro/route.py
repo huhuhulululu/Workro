@@ -42,8 +42,11 @@ _ROUTE_RISK_TO_EFFORT = {
     "high": "high",
 }
 LANE_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_lane"
+PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 PLANE_CAP_KEY = "plane_caps"
 PLANES = frozenset({"cloud", "remote", "vm", "local"})
+REQUIRED_PLANES = frozenset({"local", "remote", "vm"})
+PURE_VENDOR_CLOUD_PLACEMENTS = frozenset({"cursor_cloud", "claude_cloud"})
 _LIMIT_MAP_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
 
 def _clean_cap_string(value):
@@ -77,22 +80,72 @@ def _parse_plane_caps(limits):
     prefix = "invalid threshold in limits.json: plane_caps"
     raw = limits.get(PLANE_CAP_KEY) if isinstance(limits, Mapping) else None
     if type(raw) is not dict or type(raw.get("value")) is not dict:
-        return None, f"{prefix}.value must be an object containing cloud, local, remote, vm"
+        return None, f"{prefix}.value must be an object containing local, remote, vm (optional cloud)"
     values = raw["value"]
-    missing, unexpected = PLANES - values.keys(), values.keys() - PLANES
+    missing, unexpected = REQUIRED_PLANES - values.keys(), values.keys() - PLANES
     if missing:
         return None, f"{prefix}.value missing " + ", ".join(sorted(missing))
     if unexpected:
         return None, f"{prefix}.value has unexpected keys: " + ", ".join(sorted(map(str, unexpected)))
-    bad = [plane for plane in sorted(PLANES) if type(values[plane]) is not int or values[plane] < 1]
-    if bad:
-        return None, f"{prefix}.value: {bad[0]} must be a positive integer"
+    parsed = {}
+    for plane in sorted(PLANES):
+        if plane not in values:
+            continue
+        val = values[plane]
+        if plane == "cloud" and val is None:
+            continue
+        if type(val) is not int or val < 1:
+            return None, f"{prefix}.value: {plane} must be a positive integer"
+        parsed[plane] = val
     if not _valid_cap_wrapper(raw):
         return None, f"{prefix} has invalid wrapper metadata"
     _, local_max, workers_ok = _parse_local_workers(limits)
-    if not workers_ok or values["local"] != local_max:
+    if not workers_ok or parsed["local"] != local_max:
         return None, f"{prefix}.value: local must match the valid local_workers hard cap"
-    return dict(values), None
+    return parsed, None
+
+def _parse_host_mapped_placements(limits_doc):
+    """Return (frozenset of host-mapped placements, error_or_None) from placement_exec_host union hosts."""
+    placement_hosts, valid = parse_placement_exec_hosts(limits_doc)
+    if not valid or placement_hosts is None:
+        return None, "invalid threshold in limits.json"
+    mapped = set(placement_hosts)
+    if isinstance(limits_doc, Mapping) and "hosts" in limits_doc:
+        from . import slots
+
+        try:
+            hosts = slots.parse_hosts(limits_doc["hosts"])
+        except slots.SlotError as exc:
+            return None, str(exc)
+        for host in hosts.values():
+            mapped.update(host.placements)
+    return frozenset(mapped), None
+
+def _is_uncapped_pure_vendor_cloud(
+    placement,
+    plane_caps,
+    *,
+    host_mapped_placements,
+    placement_caps=None,
+    lane=None,
+    lane_caps=None,
+):
+    """True iff placement is pure vendor cloud, cloud plane is uncapped, not host-mapped, and has no explicit cap."""
+    if not isinstance(plane_caps, Mapping) or "cloud" in plane_caps:
+        return False
+    if placement not in PURE_VENDOR_CLOUD_PLACEMENTS:
+        return False
+    if host_mapped_placements is None or placement in host_mapped_placements:
+        return False
+    if isinstance(placement_caps, Mapping):
+        pl_cap = placement_caps.get(placement)
+        if type(pl_cap) is int and pl_cap >= 0:
+            return False
+    if lane is not None and isinstance(lane_caps, Mapping):
+        ln_cap = lane_caps.get(lane)
+        if type(ln_cap) is int and ln_cap >= 0:
+            return False
+    return True
 
 REMOTE_HOST_LOAD_EXCLUSION = "remote_host_load"
 LOCAL_HOST_LOAD_EXCLUSION = "local_host_load"
@@ -1314,14 +1367,19 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
             return {"reason": f"launch_model_unqualified ({', '.join(unqualified)})"}
         if name == "limits":
             limits = config[name]
-            _, plane_error = _parse_plane_caps(limits)
+            plane_caps, plane_error = _parse_plane_caps(limits)
             if plane_error:
                 return {"reason": plane_error}
-            if not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]:
+            if (not _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)[1]
+                    or not _parse_inflight_cap_map(limits, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)[1]):
                 return {"reason": "invalid threshold in limits.json"}
             if (not parse_remote_load_limits(limits)[1] or not parse_local_load_limits(limits)[1]
                     or not parse_placement_exec_hosts(limits)[1]):
                 return {"reason": "invalid threshold in limits.json"}
+            if "cloud" not in plane_caps:
+                _, host_mapped_err = _parse_host_mapped_placements(limits)
+                if host_mapped_err is not None:
+                    return {"reason": host_mapped_err}
     local_dir = resolve_config_dir(config_dir, env)
     try:
         config["settings"] = read_optional_config_object(local_dir / "config.json")
@@ -2593,10 +2651,11 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
 
     limits = config.get("limits")
     lane_caps, lane_caps_ok = _parse_inflight_cap_map(limits, LANE_INFLIGHT_CAP_KEY, min_val=0)
+    placement_caps, placement_caps_ok = _parse_inflight_cap_map(limits, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
     plane_caps, plane_error = _parse_plane_caps(limits)
     if plane_error:
         return stop(plane_error)
-    if not lane_caps_ok or lane_caps is None:
+    if not lane_caps_ok or lane_caps is None or not placement_caps_ok or placement_caps is None:
         return stop("invalid threshold in limits.json")
     lane_inflight = inflight_by_lane if isinstance(inflight_by_lane, Mapping) else {}
 
@@ -2628,6 +2687,12 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     placement_hosts, valid = parse_placement_exec_hosts(limits)
     if error or not valid or not local_load_ok:
         return stop(error or "invalid threshold in limits.json")
+    if "cloud" not in plane_caps:
+        host_mapped_placements, host_mapped_err = _parse_host_mapped_placements(limits)
+        if host_mapped_err is not None or host_mapped_placements is None:
+            return stop(host_mapped_err or "invalid threshold in limits.json")
+    else:
+        host_mapped_placements = frozenset(placement_hosts)
     if static_preflight:
         remote_host_blocked = False
         local_load_max = None
@@ -2866,25 +2931,48 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         plane_cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
         return not (type(plane_cap) is int and _positive_count(plane_loads, plane) >= plane_cap)
 
-    def _plane_ratio(plane):
+    def _plane_ratio(plane, placement=None, lid=None):
         if not plane or not isinstance(plane_loads, Mapping):
             return math.inf
         raw = plane_loads.get(plane, 0)
         if type(raw) is not int or raw < 0:
             return math.inf
+        if _is_uncapped_pure_vendor_cloud(
+            placement, plane_caps,
+            host_mapped_placements=host_mapped_placements,
+            placement_caps=placement_caps,
+            lane=lid,
+            lane_caps=lane_caps,
+        ):
+            return 0.0
         raw = max(raw, _positive_count(load_by_plane, plane))
         cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
         if cap is None:
-            return raw / 1
+            if lid is not None and lid in lane_caps:
+                cap = lane_caps[lid]
+            elif placement is not None and placement in placement_caps:
+                cap = placement_caps[placement]
+            else:
+                return raw / 1
         return raw / cap if type(cap) is int and cap > 0 else math.inf
 
     def _ranked_lane_count(lid):
         return max(_positive_count(lane_inflight, lid), _positive_count(load_by_lane, lid))
 
-    def _lane_load_ratio(lid, plane):
+    def _lane_load_ratio(lid, plane, placement=None):
+        if _is_uncapped_pure_vendor_cloud(
+            placement, plane_caps,
+            host_mapped_placements=host_mapped_placements,
+            placement_caps=placement_caps,
+            lane=lid,
+            lane_caps=lane_caps,
+        ):
+            return 0.0
         cap = lane_caps.get(lid) if lid in lane_caps else (
             plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
         )
+        if cap is None and placement is not None and placement in placement_caps:
+            cap = placement_caps[placement]
         if cap is None:
             cap = 1
         if type(cap) is not int or cap <= 0:
@@ -2899,7 +2987,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     def _rank_key(cand):
         rating, lane, account, remaining, _norm_model, _norm_effort, cand_tier_excess = cand
         lid = lane.get("id", "")
-        plane = _plane_of(lane.get("placement"))
+        placement = lane.get("placement")
+        plane = _plane_of(placement)
         weekly_low_or_unk, weekly_unk = _weekly_band(account, readings_map)
         rem_known = _is_finite_number(remaining)
         unknown_in_band = weekly_unk or not rem_known
@@ -2940,7 +3029,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 weekly_low_or_unk,
                 cand_tier_excess,
                 _work_kind_rank(rating, node_work_kinds),
-                _lane_load_ratio(lid, plane),
+                _lane_load_ratio(lid, plane, placement=placement),
                 _priority(rating),
                 _priority(lane),
                 unknown_in_band,
@@ -2959,7 +3048,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             _work_kind_rank(rating, node_work_kinds),
             _review_backup_rank(rating, lane, account) if node_type == "review" else 0,
             weekly_low_or_unk,
-            _plane_ratio(plane),
+            _plane_ratio(plane, placement=placement, lid=lid),
             _priority(rating),
             _priority(lane),
             unknown_in_band,

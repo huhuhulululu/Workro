@@ -763,7 +763,7 @@ def _resolve_pool_cap(
         plane_caps, plane_err = _parse_plane_caps(limits_doc)
         if plane_err is not None or plane_caps is None:
             raise HostReservationError(plane_err or "invalid plane_caps in limits.json", code="invalid_pool_cap")
-        if pool in plane_caps:
+        if pool in plane_caps and type(plane_caps[pool]) is int:
             candidates.append(plane_caps[pool])
 
     if _PLACEMENT_CAP_KEY in limits_doc:

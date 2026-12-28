@@ -15,7 +15,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
 from . import host_busy, host_reservations
@@ -328,15 +328,32 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
     return {agent: tuple(sorted(models)) for agent, models in by_agent.items()}, None
 
 
-def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], Optional[Dict[str, int]], Optional[str]]:
+def _load_inflight_cap_bundle() -> Tuple[
+    Optional[int],
+    Optional[Dict[str, int]],
+    Optional[Dict[str, int]],
+    Optional[Dict[str, int]],
+    Optional[FrozenSet[str]],
+    Optional[str],
+]:
     limits_doc, cfg_err = _policy_doc("limits.json")
-    if cfg_err is not None: return None, None, None, str(cfg_err)
+    if cfg_err is not None: return None, None, None, None, None, str(cfg_err)
     placement_caps, map_ok = route._parse_inflight_cap_map(limits_doc, PLACEMENT_INFLIGHT_CAP_KEY, min_val=1)
     plane_caps, plane_error = route._parse_plane_caps(limits_doc)
-    if plane_error: return None, None, None, plane_error
+    if plane_error: return None, None, None, None, None, plane_error
     lane_caps, lane_ok = route._parse_inflight_cap_map(limits_doc, LANE_INFLIGHT_CAP_KEY, min_val=0)
     total_cap, total_ok = readings._extract_limit_number(limits_doc, ("max_inflight_dispatches",), sum(plane_caps.values()))
-    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None: return None, None, None, "invalid threshold in limits.json"
+    if not total_ok or not map_ok or not lane_ok or placement_caps is None or lane_caps is None:
+        return None, None, None, None, None, "invalid threshold in limits.json"
+    host_mapped, host_err = route._parse_host_mapped_placements(limits_doc)
+    if host_err is not None or host_mapped is None:
+        return None, None, None, None, None, host_err or "invalid threshold in limits.json"
+    return total_cap, dict(plane_caps), dict(placement_caps), dict(lane_caps), host_mapped, None
+
+
+def _load_all_inflight_caps() -> Tuple[Optional[int], Optional[Dict[str, int]], Optional[Dict[str, int]], Optional[str]]:
+    total_cap, plane_caps, placement_caps, lane_caps, _, err = _load_inflight_cap_bundle()
+    if err is not None or plane_caps is None or placement_caps is None: return None, None, None, err
     merged = dict(placement_caps)
     for key, cap in plane_caps.items(): merged[key] = min(merged[key], cap) if key in merged else cap
     return total_cap, merged, lane_caps, None
@@ -636,10 +653,34 @@ def count_inflight_dispatches(
 def _inflight_cap_exceeded(
     events: Sequence[Mapping[str, Any]], placement: str, total_cap: int, placement_caps: Mapping[str, int],
     lane: Optional[str] = None, lane_caps: Optional[Mapping[str, int]] = None,
+    *, plane_caps: Optional[Mapping[str, int]] = None, host_mapped_placements: Optional[Collection[str]] = None,
 ) -> bool:
-    total, counts, lane_counts = _inflight_totals(events)
-    if total >= total_cap: return True
+    inflight, unknown_nodes = _resolve_inflight_entries(events)
+    entries = [(sub["resolved_placement"], sub["resolved_lane"]) for sub in inflight] + list(unknown_nodes.values())
+    counts: Dict[str, int] = {}
+    lane_counts: Dict[str, int] = {}
+    eff_plane_caps = placement_caps if plane_caps is None else plane_caps
+    eff_host_mapped = (
+        frozenset(readings.DEFAULT_PLACEMENT_EXEC_HOST)
+        if host_mapped_placements is None
+        else frozenset(host_mapped_placements)
+    )
+    uncapped_cloud_inflight = 0
+    for pl, ln in entries:
+        if pl is not None: counts[pl] = counts.get(pl, 0) + 1
+        if ln is not None: lane_counts[ln] = lane_counts.get(ln, 0) + 1
+        if route._is_uncapped_pure_vendor_cloud(
+            pl, eff_plane_caps, host_mapped_placements=eff_host_mapped,
+            placement_caps=placement_caps, lane=ln, lane_caps=lane_caps,
+        ):
+            uncapped_cloud_inflight += 1
+    capped_total = len(entries) - uncapped_cloud_inflight
     target = _normalize_event_placement(placement)
+    target_uncapped_cloud = route._is_uncapped_pure_vendor_cloud(
+        target, eff_plane_caps, host_mapped_placements=eff_host_mapped,
+        placement_caps=placement_caps, lane=lane, lane_caps=lane_caps,
+    )
+    if not target_uncapped_cloud and capped_total >= total_cap: return True
     if target is not None:
         pl_cap = placement_caps.get(placement)
         if pl_cap is None and target != placement: pl_cap = placement_caps.get(target)
@@ -648,7 +689,7 @@ def _inflight_cap_exceeded(
         plane = route._plane_of(target)
         if plane:
             folded = sum(n for pl, n in counts.items() if route._plane_of(pl) == plane and type(n) is int and n > 0)
-            plane_cap = placement_caps.get(plane)
+            plane_cap = eff_plane_caps.get(plane)
             if type(plane_cap) is int and folded >= plane_cap: return True
     if lane is not None and lane_caps is not None and lane_caps.get(lane) is not None and lane_counts.get(lane, 0) >= lane_caps[lane]: return True
     return False
@@ -799,7 +840,7 @@ def _present_full_lanes(config, lanes, full, by_lane, by_plane):
     open_planes = {route._plane_of(placement) for lane, placement in lanes.items() if lane not in full}
     for lane, reason in full.items():
         plane = route._plane_of(lanes[lane])
-        if reason == "plane_inflight_cap" and plane not in open_planes:
+        if reason == "plane_inflight_cap" and plane not in open_planes and plane in plane_caps:
             by_plane[plane] = max(by_plane.get(plane, 0), plane_caps[plane])
         elif not any(ch.isspace() for ch in lane):  # The router reads any other lane ID as an invalid cap map.
             by_lane[lane] = max(by_lane.get(lane, 0), lane_caps.setdefault(lane, 1))
@@ -1061,7 +1102,112 @@ def route_after_dispatch_failures(
     return result
 
 
-def batch_worker_cap(config_dir: Optional[str], *, example_dir: Optional[Path] = None) -> int:
+def _spec_is_cloud_eligible(
+    spec: Mapping[str, Any],
+    *,
+    cli_data_level: Optional[str],
+    default_placement: Optional[str],
+    lane_placements: Mapping[str, str],
+    allowed_cloud_placements: FrozenSet[str],
+) -> bool:
+    if not allowed_cloud_placements or spec.get("type") == "vm_accept":
+        return False
+    spec_dl = spec.get("data_level") if "data_level" in spec else None
+    if cli_data_level is not None and spec_dl is not None:
+        if cli_data_level not in policy.VALID_DATA_LEVELS or spec_dl not in policy.VALID_DATA_LEVELS:
+            return False
+        eff_dl = policy._stricter_data_level(cli_data_level, spec_dl)
+    else:
+        eff_dl = spec_dl if spec_dl is not None else (cli_data_level if cli_data_level is not None else "normal")
+    if eff_dl != "normal":
+        return False
+    constraint = spec.get("placement_constraint", default_placement)
+    if constraint is None:
+        return True
+    err, parsed = route.parse_run_placement_constraint(constraint)
+    if err is not None or parsed is None:
+        return False
+    kind, val = parsed
+    if kind == "any":
+        return True
+    if kind == "placement":
+        return val in allowed_cloud_placements
+    if kind == "agent_placement":
+        return val[1] in allowed_cloud_placements
+    if kind == "lane":
+        return lane_placements.get(val) in allowed_cloud_placements
+    if kind == "auto":
+        return val in allowed_cloud_placements or lane_placements.get(val) in allowed_cloud_placements
+    return False
+
+
+def count_cloud_eligible_specs(
+    specs: Sequence[Tuple[int, str, Mapping[str, Any]]],
+    repo: str,
+    config_dir: Optional[str],
+    *,
+    example_dir: Optional[Path] = None,
+    data_level: Optional[str] = None,
+    default_placement: Optional[str] = None,
+) -> int:
+    """Count specs in a batch eligible for uncapped pure vendor cloud execution."""
+    resolved_cfg = os.path.realpath(str(policy.resolve_config_dir(config_dir)))
+    merged, err_reason, _ = policy.load_repo_policy_checked(config_dir=resolved_cfg)
+    if merged is None or err_reason is not None:
+        return 0
+    pdec = policy.classify_repo_policy(repo, merged)
+    if not pdec.ok or pdec.policy_level != "normal":
+        return 0
+    allowed_cloud = route.PURE_VENDOR_CLOUD_PLACEMENTS - policy.policy_denied_placements(repo, merged)
+    try:
+        limits_doc = policy.load_json_config(
+            "limits.json",
+            config_dir=resolved_cfg,
+            example_dir=example_dir,
+            fallback_to_example=example_dir is not None,
+            required=False,
+        )
+    except policy.ConfigFileError:
+        limits_doc = None
+    if isinstance(limits_doc, Mapping):
+        host_mapped, host_err = route._parse_host_mapped_placements(limits_doc)
+        if host_err is None and host_mapped is not None:
+            allowed_cloud = allowed_cloud - host_mapped
+    if not allowed_cloud:
+        return 0
+    lane_placements: Dict[str, str] = {}
+    try:
+        lanes_doc = policy.load_json_config(
+            "lanes.json",
+            config_dir=resolved_cfg,
+            example_dir=example_dir,
+            fallback_to_example=example_dir is not None,
+            required=False,
+        )
+    except policy.ConfigFileError:
+        lanes_doc = None
+    if isinstance(lanes_doc, Mapping) and isinstance(lanes_doc.get("lanes"), list):
+        for row in lanes_doc["lanes"]:
+            if isinstance(row, Mapping) and isinstance(row.get("id"), str) and isinstance(row.get("placement"), str):
+                lane_placements[row["id"]] = row["placement"]
+    return sum(
+        1 for _, _, spec in specs
+        if _spec_is_cloud_eligible(
+            spec,
+            cli_data_level=data_level,
+            default_placement=default_placement,
+            lane_placements=lane_placements,
+            allowed_cloud_placements=allowed_cloud,
+        )
+    )
+
+
+def batch_worker_cap(
+    config_dir: Optional[str],
+    *,
+    example_dir: Optional[Path] = None,
+    cloud_eligible_specs: Optional[int] = None,
+) -> int:
     """Return batch pool max_workers cap from limits.json (plane_caps sum, else local_workers upper bound)."""
     try:
         limits = policy.load_json_config(
@@ -1075,7 +1221,10 @@ def batch_worker_cap(config_dir: Optional[str], *, example_dir: Optional[Path] =
     if route.PLANE_CAP_KEY in limits:
         caps, error = route._parse_plane_caps(limits)
         if error: raise ValueError(f"batch: {error}")
-        return sum(caps.values())
+        base = sum(caps.values())
+        if "cloud" not in caps and type(cloud_eligible_specs) is int and cloud_eligible_specs > 0:
+            return max(base, min(64, base + cloud_eligible_specs))
+        return base
     _, hard, valid = readings._parse_local_workers(limits)
     if not valid or hard is None: raise ValueError("batch: invalid local_workers in limits.json")
     return hard
@@ -1160,6 +1309,8 @@ def prepare_batch(
     config_dir: Optional[str],
     *,
     example_dir: Optional[Path] = None,
+    data_level: Optional[str] = None,
+    default_placement: Optional[str] = None,
 ) -> Tuple[List[Tuple[int, str, Dict[str, Any]]], int]:
     """Load, schema-check, conflict-check, and compute worker cap for a --task-spec batch."""
     specs: List[Tuple[int, str, Dict[str, Any]]] = []
@@ -1178,7 +1329,10 @@ def prepare_batch(
         if any(not isinstance(value, str) or not value.strip() for value in (spec.get("task_file"), spec.get("title"), spec.get("id", Path(filename).name))): raise ValueError(f"{filename}: expected non-empty task_file, title and spec id")
         specs.append((index, filename, spec))
     validate_batch_specs(specs, repo)
-    return specs, batch_worker_cap(config_dir, example_dir=example_dir)
+    cloud_eligible = count_cloud_eligible_specs(
+        specs, repo, config_dir, example_dir=example_dir, data_level=data_level, default_placement=default_placement,
+    )
+    return specs, batch_worker_cap(config_dir, example_dir=example_dir, cloud_eligible_specs=cloud_eligible)
 
 
 def _resolve_dispatch_rules_digest(
@@ -1376,10 +1530,13 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
     lane_placement = lane["placement"]
     if error := plane_status.dispatch_block(events, route_ev, exec_local._resolve_now(now), ledger.state_dir):
         return _refuse_dispatch(error)
-    total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
+    total_cap, plane_caps, placement_caps, lane_caps, host_mapped, error = _load_inflight_cap_bundle()
     if error:
         return _refuse_dispatch(error)
-    if _inflight_cap_exceeded(events, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
+    if _inflight_cap_exceeded(
+        events, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps,
+        plane_caps=plane_caps, host_mapped_placements=host_mapped,
+    ):
         return _refuse_dispatch("workro_inflight_cap")
     inflight, _ = _resolve_inflight_entries(events)
     if unresolved_write_ahead(events, node["id"]) or any(row["node"] == node["id"] for row in inflight):
@@ -1427,10 +1584,13 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
                 return "lane_paused"
             if error := plane_status.dispatch_block(fresh, route_ev, instant, ledger.state_dir):
                 return error
-            total_cap, placement_caps, lane_caps, error = _load_all_inflight_caps()
+            total_cap, plane_caps, placement_caps, lane_caps, host_mapped, error = _load_inflight_cap_bundle()
             if error:
                 return error
-            if _inflight_cap_exceeded(fresh, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps):
+            if _inflight_cap_exceeded(
+                fresh, lane_placement, total_cap, placement_caps, consumed["lane"], lane_caps,
+                plane_caps=plane_caps, host_mapped_placements=host_mapped,
+            ):
                 return "workro_inflight_cap"
             if error := _vm_accept_egress(ctx, record, lane):
                 return error
@@ -1633,9 +1793,15 @@ def dispatch_node(
     try: raw_spec = read_regular_text(spec_file).strip()
     except (OSError, ValueError): return _refuse_dispatch("invalid_spec_file")
     if not raw_spec: return _refuse_dispatch("empty_spec_file")
-    inflight_cap, placement_caps, lane_caps, cap_err = _load_all_inflight_caps()
-    if cap_err is not None or inflight_cap is None or placement_caps is None or lane_caps is None: return _refuse_dispatch(cap_err or "invalid_config")
-    if _inflight_cap_exceeded(initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return _refuse_dispatch("workro_inflight_cap")
+    inflight_cap, plane_caps, placement_caps, lane_caps, host_mapped, cap_err = _load_inflight_cap_bundle()
+    if (cap_err is not None or inflight_cap is None or plane_caps is None
+            or placement_caps is None or lane_caps is None or host_mapped is None):
+        return _refuse_dispatch(cap_err or "invalid_config")
+    if _inflight_cap_exceeded(
+        initial_events, target_placement, inflight_cap, placement_caps, exec_lane, lane_caps,
+        plane_caps=plane_caps, host_mapped_placements=host_mapped,
+    ):
+        return _refuse_dispatch("workro_inflight_cap")
     risk = node.get("risk", "normal")
     allowed_models, models_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
     if models_err is not None or allowed_models is None: return _refuse_dispatch(models_err or "invalid_model_config")
@@ -1726,7 +1892,15 @@ def dispatch_node(
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
         if dl_recheck_err := _check_dispatch_data_level(cur): return dl_recheck_err
-        if _inflight_cap_exceeded(cur["events"], target_placement, inflight_cap, placement_caps, exec_lane, lane_caps): return "workro_inflight_cap"
+        fresh_cap, fresh_plane_caps, fresh_placement_caps, fresh_lane_caps, fresh_host_mapped, fresh_cap_err = _load_inflight_cap_bundle()
+        if (fresh_cap_err is not None or fresh_cap is None or fresh_plane_caps is None
+                or fresh_placement_caps is None or fresh_lane_caps is None or fresh_host_mapped is None):
+            return fresh_cap_err or "invalid_config"
+        if _inflight_cap_exceeded(
+            cur["events"], target_placement, fresh_cap, fresh_placement_caps, exec_lane, fresh_lane_caps,
+            plane_caps=fresh_plane_caps, host_mapped_placements=fresh_host_mapped,
+        ):
+            return "workro_inflight_cap"
         return None
 
     if target_placement != "local":

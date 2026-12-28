@@ -881,9 +881,20 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     if dag:
         entries, deps = dag
         specs = list(entries.values())
-        worker_cap = dispatch.batch_worker_cap(a.config_dir, example_dir=example_dir)
+        cloud_eligible = dispatch.count_cloud_eligible_specs(
+            specs, a.repo, a.config_dir,
+            example_dir=example_dir, data_level=a.data_level,
+            default_placement=getattr(a, "implement_placement", None),
+        )
+        worker_cap = dispatch.batch_worker_cap(
+            a.config_dir, example_dir=example_dir, cloud_eligible_specs=cloud_eligible,
+        )
     else:
-        specs, worker_cap = dispatch.prepare_batch(a.task_spec, a.repo, levels, a.config_dir, example_dir=example_dir)
+        specs, worker_cap = dispatch.prepare_batch(
+            a.task_spec, a.repo, levels, a.config_dir,
+            example_dir=example_dir, data_level=a.data_level,
+            default_placement=getattr(a, "implement_placement", None),
+        )
     for _, filename, spec in specs:
         if "est_lines" in spec and (type(spec["est_lines"]) is not int or spec["est_lines"] < 0):
             raise ValueError(f"{filename}: invalid est_lines")

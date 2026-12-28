@@ -240,12 +240,30 @@ class CommittedRoutingScenarios(unittest.TestCase):
             self.assertNotIn("reason", load_config(config_dir=cfg_dir))
             with patch.object(dispatch.policy, "resolve_config_dir", return_value=root):
                 self.assertIsNone(dispatch._load_all_inflight_caps()[-1])
+            for uncapped_cloud in (
+                {"value": {key: cap for key, cap in caps.items() if key != "cloud"}},
+                {"value": dict(caps, cloud=None)},
+            ):
+                with self.subTest(uncapped_cloud=uncapped_cloud):
+                    ok_limits = dict(limits, plane_caps=uncapped_cloud)
+                    (root / "limits.json").write_text(json.dumps(ok_limits))
+                    self.assertNotIn("reason", load_config(config_dir=cfg_dir))
+                    with patch.object(dispatch.policy, "resolve_config_dir", return_value=root):
+                        total_cap, merged_caps, _lane_caps, err = dispatch._load_all_inflight_caps()
+                        self.assertIsNone(err)
+                        self.assertNotIn("cloud", merged_caps)
+                        self.assertEqual(total_cap, sum(merged_caps.values()))
+                    self.assertEqual(route(node, dict(config, limits=ok_limits), snapshot, NOW)["lane_id"], "agy-remote")
             invalid_maps = [(None, "plane_caps.value"), (caps, "plane_caps.value"),
-                            ({"value": {key: cap for key, cap in caps.items() if key != "cloud"}}, "missing cloud"),
+                            ({"value": {key: cap for key, cap in caps.items() if key != "local"}}, "missing local"),
+                            ({"value": {key: cap for key, cap in caps.items() if key != "remote"}}, "missing remote"),
+                            ({"value": {key: cap for key, cap in caps.items() if key != "vm"}}, "missing vm"),
                             ({"value": dict(caps, extra=1)}, "unexpected keys: extra"),
                             ({"value": dict(caps, local=caps["local"] + 1)}, "plane_caps.value: local")]
             invalid_maps.extend(({"value": dict(caps, remote=bad)}, "plane_caps.value: remote")
                                 for bad in (0, -1, True, 1.5, "2"))
+            invalid_maps.extend(({"value": dict(caps, cloud=bad)}, "plane_caps.value: cloud")
+                                for bad in (0, -1, True, 1.5, "2", {}, []))
             for invalid, detail in invalid_maps:
                 with self.subTest(invalid=invalid):
                     bad_limits = dict(limits)
